@@ -12,8 +12,9 @@ export function unwrap<T>(reply: ({ ok: true } & T) | { ok: false; error: string
   return reply;
 }
 
-export function gridThumbnail(photo: PhotoRef, pixels: number): ThumbnailRequest | null {
+export function gridThumbnail(photo: PhotoRef, pixels: number, preferThumb = false): ThumbnailRequest | null {
   const { thumb, medium, large } = photo.asset.versions;
+  if (preferThumb) return thumb ? thumbnailRequest(photo, 'thumb') : null;
   // Apple's medium and large video resources contain the movie. A grid tile
   // only needs its poster. Photo libraries may expose JPEG Large without Medium.
   const larger = photo.asset.kind === 'video' ? null : medium ? 'medium' : large ? 'large' : null;
@@ -22,6 +23,10 @@ export function gridThumbnail(photo: PhotoRef, pixels: number): ThumbnailRequest
   const thumbEdge = Math.min(thumb?.width ?? Infinity, thumb?.height ?? Infinity);
   const version = thumb && (thumbEdge >= pixels || !larger) ? 'thumb' : larger;
   if (!version) return null;
+  return thumbnailRequest(photo, version);
+}
+
+function thumbnailRequest(photo: PhotoRef, version: ThumbnailVersion): ThumbnailRequest {
   const { width, height, bytes, type } = photo.asset.versions[version]!;
   const key = JSON.stringify([photo.library, photo.asset.id, version, width, height, bytes, type]);
   return { ...photo, key, version };
@@ -82,6 +87,19 @@ async function readCache(keys: string[]) {
       request.onerror = () => reject(request.error);
     })));
   } catch { return keys.map(() => undefined); }
+}
+
+/** Reuse a cached rendition when the viewer already has its exact version. */
+export async function viewerImage(rpc: Rpc, photo: PhotoRef, version: ThumbnailVersion, signal: AbortSignal) {
+  const { key } = thumbnailRequest(photo, version);
+  const [cached] = await readCache([key]);
+  signal.throwIfAborted();
+  if (cached) return cached;
+  const { library, asset } = photo;
+  const reply = unwrap(await rpc.call('photoVersionTickets', { library, ids: [asset.id], version }));
+  signal.throwIfAborted();
+  const ticket = Object.hasOwn(reply.tickets, asset.id) ? reply.tickets[asset.id] : null;
+  return ticket ? fetchPhotoVersion(ticket, signal) : null;
 }
 
 async function writeCache(key: string, blob: Blob) {

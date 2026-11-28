@@ -1,12 +1,26 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, CSSProperties } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, startTransition } from 'react';
+import type { CSSProperties } from 'react';
 import type { Asset, PhotoIndex, PhotoMonth, PhotoScope } from './contract.ts';
 import { gridThumbnail, JournalError, thumbnailQueue, unwrap } from './journal-images.ts';
 import type { PhotoRef, Rpc, ThumbnailQueue, ThumbnailRequest } from './journal-images.ts';
-import { gridGeometry, gridWindow, isGathering, monthAt, monthJump, PAGE_SIZE, pageOffsets } from './journal-model.ts';
+import { anchorGrid, gridAnchor, gridGeometry, gridLevel, gridWindow, isGathering, monthAt, monthJump,
+  nextPhotoIndex, PAGE_SIZE, pageOffsets, savedGridLevel, saveGridLevel, tileAction } from './journal-model.ts';
+import type { Point } from './journal-model.ts';
+import { useGridGestures } from './journal-grid-gestures.ts';
+import { JournalViewer } from './journal-viewer.tsx';
 
 export type Selection = PhotoRef & { preview?: Blob };
 export const photoIdentity = (photo: PhotoRef) => JSON.stringify([photo.library, photo.asset.id]);
+
+function focusTile(scroller: HTMLDivElement, index: number) {
+  const button = scroller.querySelector<HTMLButtonElement>(`[data-photo-index="${index}"]`);
+  button?.focus({ preventScroll: true });
+  return !!button;
+}
+
+function tileIndex(target: EventTarget | null) {
+  return target instanceof Element ? Number(target.closest<HTMLElement>('[data-photo-index]')?.dataset.photoIndex) : NaN;
+}
 const pageError = 'This part of your library couldn’t be opened.';
 
 type Page = { assets: Asset[]; expected: number; error?: string };
@@ -91,12 +105,17 @@ class PhotoPages {
 const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'long', timeZone: 'UTC' });
 const dayNumber = new Intl.NumberFormat();
 const monthFormatter = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+const labels = new WeakMap<Asset, string>();
 const captureFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' });
 export function photoLabel(photo: PhotoRef) {
+  const cached = labels.get(photo.asset);
+  if (cached) return cached;
   const { created, filename, kind } = photo.asset;
   const time = created ? Date.parse(created) : NaN;
   const label = kind === 'video' ? 'Video' : 'Photo';
-  return Number.isFinite(time) ? `${label} from ${captureFormatter.format(time)}` : filename || label;
+  const result = Number.isFinite(time) ? `${label} from ${captureFormatter.format(time)}` : filename || label;
+  labels.set(photo.asset, result);
+  return result;
 }
 
 function monthName(month: string) {
@@ -135,17 +154,24 @@ function MonthPicker({ months, active, onJump }: { months: PhotoMonth[]; active:
   </label>;
 }
 
-export function JournalGrid({ rpc, library, album, index, selection, onToggle }: {
+export function JournalGrid({ rpc, library, album, index, selecting, selection, onToggle }: {
   rpc: Rpc; library: string; album: string | null; index: PhotoIndex;
-  selection: Map<string, number>; onToggle(photo: Selection): void;
+  selecting: boolean; selection: Map<string, number>; onToggle(photo: Selection): void;
 }) {
   const scope = useMemo<PhotoScope>(() => ({ library, album, order: 'newest' }), [library, album]);
   const scroller = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLDivElement>(null);
+  const settleZoom = useRef<{ x: number; y: number; point: Point; scale: number; top: number }>(null);
+  const [zoom, setZoom] = useState(() => ({ level: savedGridLevel(), leading: 0 }));
+  const [viewing, setViewing] = useState<{ index: number; opener: number; top: number; photo: PhotoRef; thumb?: Blob } | null>(null);
+  const [viewTarget, setViewTarget] = useState<number | null>(null);
+  const [navigationFailed, setNavigationFailed] = useState(false);
   const frame = useRef(0);
   const lastTop = useRef(0);
   const idleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const repaint = useRef(0);
   const focusRequest = useRef<number | null>(null);
+  const restoreTop = useRef<number | null>(null);
   const [focus, setFocus] = useState<number | null>(null);
   const [measure, setMeasure] = useState({ width: 0, height: 0, ratio: 1 });
   const [position, setPosition] = useState({ top: 0, backwards: false, idle: true });
@@ -155,12 +181,19 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   const [monthRetry, setMonthRetry] = useState(0);
   const [data, setData] = useState<{ pages: PhotoPages; images: ThumbnailQueue }>();
   const [revision, setRevision] = useState(0);
-  const { columns, tile, stride } = gridGeometry(measure.width);
+  const geometry = gridGeometry(measure.width, zoom.level);
+  const { columns, tile, stride, gap } = geometry;
+  const leading = zoom.leading % columns;
+  const atRow = (row: number) => Math.max(0, row * columns - leading);
+  const rowOf = (index: number) => Math.floor((index + leading) / columns);
 
   useEffect(() => {
     const publish = () => {
       if (repaint.current) return;
-      repaint.current = requestAnimationFrame(() => { repaint.current = 0; setRevision(value => value + 1); });
+      repaint.current = requestAnimationFrame(() => {
+        repaint.current = 0;
+        startTransition(() => setRevision(value => value + 1));
+      });
     };
     const pages = new PhotoPages(rpc, scope, publish);
     const images = thumbnailQueue(rpc, publish);
@@ -188,9 +221,12 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   const available = album ? data?.pages.total ?? null : index.indexed;
   const total = album ? data?.pages.total ?? null : index.total ?? Math.max(data?.pages.total ?? 0, index.indexed);
   const showCount = Math.min(total ?? columns * 4, available ?? Infinity);
-  const rendered = gridWindow(total ?? columns * 4, columns, stride, position.top, measure.height);
-  const firstIndex = rendered.first * columns;
-  const visibleEnd = Math.min(rendered.end * columns, showCount);
+  const rendered = gridWindow((total ?? columns * 4) + leading, columns, stride, position.top, measure.height,
+    zoom.level >= 3 ? 1 : 2);
+  const firstIndex = atRow(rendered.first);
+  const visibleEnd = Math.min(atRow(rendered.end), showCount);
+  const adjacent = viewing ? pageOffsets(viewing.index - 1, viewing.index + 2, showCount) : [];
+  const targetPage = viewTarget === null ? [] : pageOffsets(viewTarget, viewTarget + 1, showCount);
   const snapshot = album ? 'album' : index.updatedAt ?? (index.state === 'ready' ? 'ready' : 'gathering');
   const monthGeneration = gathering ? Math.ceil(index.indexed / 500) : -1;
 
@@ -209,11 +245,11 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   const visiblePages = pageOffsets(firstIndex, visibleEnd, showCount, position.backwards);
   // The index count can be unknown for an album. Open its first page to size the grid.
   const offsets = [...new Set([
-    ...(total === null ? [0] : []), ...visiblePages,
-    ...pageOffsets(rendered.start * columns, rendered.stop * columns, showCount, position.backwards),
+    ...targetPage, ...adjacent, ...(total === null ? [0] : []), ...visiblePages,
+    ...pageOffsets(atRow(rendered.start), atRow(rendered.stop), showCount, position.backwards),
     ...(focus === null ? [] : pageOffsets(focus, focus + 1, showCount)),
-    ...(position.idle ? pageOffsets((position.backwards ? rendered.behind : rendered.end) * columns,
-      (position.backwards ? rendered.first : rendered.ahead) * columns, showCount, position.backwards) : []),
+    ...(position.idle ? pageOffsets(atRow(position.backwards ? rendered.behind : rendered.end),
+      atRow(position.backwards ? rendered.first : rendered.ahead), showCount, position.backwards) : []),
   ])].join(',');
   useEffect(() => {
     data?.pages.setTargets(offsets ? offsets.split(',').map(Number) : [], available, snapshot);
@@ -225,17 +261,24 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   };
   const pixels = Math.ceil(tile * measure.ratio);
   const pageVersion = data?.pages.version;
-  const requestAt = (at: number) => {
-    const photo = photoAt(at);
-    return photo ? gridThumbnail(photo, pixels) : null;
-  };
+  const preferThumb = zoom.level >= 3;
+  const requests = useMemo(() => new WeakMap<Asset, ThumbnailRequest | null>(), [library, preferThumb, pixels]);
+  function requestFor(photo: PhotoRef) {
+    if (!requests.has(photo.asset)) requests.set(photo.asset, gridThumbnail(photo, pixels, preferThumb));
+    return requests.get(photo.asset);
+  }
+  function thumbnailBlob(photo: PhotoRef) {
+    const request = gridThumbnail(photo, pixels, true);
+    return request?.version === 'thumb' ? data?.images.get(request.key)?.blob : undefined;
+  }
 
   useEffect(() => {
     if (!data) return;
     const range = (start: number, end: number, reverse = false) => {
       const requests: ThumbnailRequest[] = [];
       for (let at = start; at < Math.min(end, showCount); at++) {
-        const request = requestAt(at);
+        const photo = photoAt(at);
+        const request = photo && requestFor(photo);
         if (request) requests.push(request);
       }
       return reverse ? requests.reverse() : requests;
@@ -243,19 +286,134 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
     const foreground = range(firstIndex, visibleEnd, position.backwards);
     let background: ThumbnailRequest[] = [];
     if (position.idle) {
+      // At high densities, prefetch at most one metadata page of thumbnails.
+      const max = preferThumb ? PAGE_SIZE : Infinity;
       background = position.backwards
-        ? [...range(rendered.behind * columns, firstIndex, true), ...range(visibleEnd, rendered.stop * columns)]
-        : [...range(visibleEnd, rendered.ahead * columns), ...range(rendered.start * columns, firstIndex, true)];
+        ? [...range(Math.max(atRow(rendered.behind), firstIndex - max), firstIndex, true), ...range(visibleEnd, atRow(rendered.stop))]
+        : [...range(visibleEnd, Math.min(atRow(rendered.ahead), visibleEnd + max)), ...range(atRow(rendered.start), firstIndex, true)];
     }
     data.images.setTargets(foreground, background);
-  }, [data, pageVersion, library, pixels, columns, firstIndex, visibleEnd, showCount, position.backwards, position.idle,
+  }, [data, pageVersion, requests, preferThumb, columns, leading, firstIndex, visibleEnd, showCount, position.backwards, position.idle,
     rendered.ahead, rendered.behind, rendered.start, rendered.stop]);
 
+  useEffect(() => {
+    if (!viewing || viewTarget === null) return;
+    const photo = photoAt(viewTarget);
+    const issue = data?.pages.issue(targetPage);
+    if (photo) {
+      setViewing({ ...viewing, index: viewTarget, photo, thumb: thumbnailBlob(photo) });
+      setViewTarget(null);
+    } else if (viewTarget >= showCount || issue) {
+      setNavigationFailed(true);
+      setViewTarget(null);
+    }
+  }, [viewTarget, viewing, data, pageVersion, showCount]);
+
+  function navigateViewer(direction: -1 | 1) {
+    if (!viewing) return;
+    const next = nextPhotoIndex(viewing.index, direction, showCount);
+    if (next === null) return;
+    setNavigationFailed(false);
+    const photo = photoAt(next);
+    if (photo) {
+      setViewTarget(null);
+      setViewing({ ...viewing, index: next, photo, thumb: thumbnailBlob(photo) });
+    } else {
+      data?.pages.retry();
+      setViewTarget(next);
+    }
+  }
+
+  function closeViewer() {
+    const { opener, top } = viewing!;
+    focusRequest.current = opener;
+    restoreTop.current = top;
+    setFocus(opener);
+    setViewTarget(null);
+    setNavigationFailed(false);
+    setViewing(null);
+    // Touch dismissal can finish its native focus handling after the dialog
+    // closes. Restore the opener after that pointer sequence too.
+    requestAnimationFrame(() => {
+      const element = scroller.current;
+      if (!element || element.closest('.pa-journal')?.querySelector('dialog[open]')) return;
+      element.scrollTop = top;
+      focusTile(element, opener);
+    });
+  }
+
   useLayoutEffect(() => {
+    if (viewing) return;
+    if (restoreTop.current !== null && scroller.current) {
+      scroller.current.scrollTop = restoreTop.current;
+      restoreTop.current = null;
+    }
     if (focusRequest.current === null) return;
-    const button = scroller.current?.querySelector<HTMLButtonElement>(`[data-photo-index="${focusRequest.current}"]`);
-    if (button) { focusRequest.current = null; button.focus({ preventScroll: true }); }
-  }, [revision, position.top, focus, columns]);
+    if (scroller.current && focusTile(scroller.current, focusRequest.current)) focusRequest.current = null;
+  }, [revision, position.top, focus, columns, viewing]);
+
+  function changeZoom(steps: number, from?: Point, to?: Point, previewScale?: number) {
+    const element = scroller.current;
+    const level = gridLevel(zoom.level + steps);
+    if (!element || !measure.width || level === zoom.level) return false;
+    const point = from ?? { x: measure.width / 2, y: measure.height / 2 };
+    const focused = document.activeElement instanceof HTMLElement && document.activeElement.dataset.photoIndex;
+    if (!from && focused) {
+      const box = document.activeElement!.getBoundingClientRect();
+      const bounds = element.getBoundingClientRect();
+      point.x = box.left + box.width / 2 - bounds.left;
+      point.y = box.top + box.height / 2 - bounds.top;
+    }
+    const count = total ?? showCount;
+    const next = gridGeometry(measure.width, level);
+    const anchor = gridAnchor(geometry, leading, element.scrollTop, point, count);
+    const target = to ?? point;
+    const placement = count
+      ? anchorGrid(next, anchor, target, count, measure.height) : { leading: 0, x: target.x, y: target.y, top: 0 };
+    settleZoom.current = { ...placement, point: target,
+      scale: previewScale ? previewScale * geometry.tile / next.tile : geometry.tile / next.tile };
+    if (focused) focusRequest.current = Number(focused);
+    setJump(null);
+    setZoom({ level, leading: placement.leading });
+    setPosition({ top: placement.top, backwards: false, idle: true });
+    saveGridLevel(level);
+    return true;
+  }
+
+  useLayoutEffect(() => {
+    const next = settleZoom.current;
+    if (!next) return;
+    settleZoom.current = null;
+    const surface = canvas.current!;
+    const element = scroller.current!;
+    surface.getAnimations().forEach(animation => animation.cancel());
+    element.scrollTop = next.top;
+    lastTop.current = element.scrollTop;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const transformOrigin = `${next.x}px ${next.y + next.top}px`;
+    surface.animate([
+      { transformOrigin, transform: `translate(${next.point.x - next.x}px, ${next.point.y - next.y}px) scale(${Math.max(.76, Math.min(1.27, next.scale))})` },
+      { transformOrigin, transform: 'none' },
+    ], { duration: 185, easing: 'cubic-bezier(.2,.65,.25,1)' });
+  }, [zoom]);
+
+  useGridGestures(scroller, canvas, changeZoom);
+  const zoomKeys = useRef(changeZoom);
+  zoomKeys.current = changeZoom;
+  useEffect(() => {
+    function onKey(event: globalThis.KeyboardEvent) {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.closest('dialog, textarea, [contenteditable="true"]')) return;
+      const journal = scroller.current?.closest('.pa-journal');
+      if (!journal || !journal.getClientRects().length || journal.querySelector('dialog[open]')
+        || target !== document.body && !journal.contains(target)) return;
+      const step = event.key === '-' ? 1 : event.key === '+' || event.key === '=' ? -1 : 0;
+      if (step) { event.preventDefault(); zoomKeys.current(step); }
+    }
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, []);
 
   function onScroll() {
     if (!scroller.current || frame.current) return;
@@ -280,26 +438,42 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   function jumpToMonth(choice: number) {
     const month = months[choice];
     if (!month || !scroller.current) return;
-    scroller.current.scrollTop = monthJump(month, columns, stride);
+    canvas.current?.getAnimations().forEach(animation => animation.cancel());
+    scroller.current.scrollTop = monthJump({ ...month, offset: month.offset + leading }, columns, stride);
     setJump({ offset: month.offset, row: Math.floor(scroller.current.scrollTop / stride) });
   }
 
-  function onTileKey(event: KeyboardEvent<HTMLButtonElement>, at: number) {
+  function activateTile(at: number) {
+    const photo = photoAt(at);
+    if (!photo) return;
+    const action = tileAction(selecting, photo.asset.kind === 'video');
+    if (action === 'select') {
+      const request = requestFor(photo);
+      onToggle({ ...photo, preview: request ? data?.images.get(request.key)?.blob : undefined });
+    }
+    if (action === 'view' && scroller.current) {
+      // Give the native dialog an opener even on browsers that don't focus
+      // buttons when they are tapped.
+      focusTile(scroller.current, at);
+      setViewing({ index: at, opener: at, top: scroller.current.scrollTop, photo, thumb: thumbnailBlob(photo) });
+    }
+  }
+
+  function onTileKey(event: React.KeyboardEvent<HTMLDivElement>, at: number) {
     const destination = { ArrowUp: at - columns, ArrowDown: at + columns, ArrowLeft: at - 1, ArrowRight: at + 1,
-      Home: event.ctrlKey || event.metaKey ? 0 : Math.floor(at / columns) * columns,
-      End: event.ctrlKey || event.metaKey ? showCount - 1 : Math.ceil((at + 1) / columns) * columns - 1,
+      Home: event.ctrlKey || event.metaKey ? 0 : atRow(rowOf(at)),
+      End: event.ctrlKey || event.metaKey ? showCount - 1 : atRow(rowOf(at) + 1) - 1,
     }[event.key];
     const element = scroller.current;
     if (destination === undefined || !element) return;
     event.preventDefault();
     const next = Math.min(showCount - 1, Math.max(0, destination));
-    const top = Math.floor(next / columns) * stride;
+    const top = rowOf(next) * stride;
     if (top < element.scrollTop) element.scrollTop = top;
     if (top + tile > element.scrollTop + measure.height) element.scrollTop = Math.max(0, top + tile - measure.height);
     focusRequest.current = next;
     setFocus(next);
-    const button = element.querySelector<HTMLButtonElement>(`[data-photo-index="${next}"]`);
-    if (button) { focusRequest.current = null; button.focus({ preventScroll: true }); }
+    if (focusTile(element, next)) focusRequest.current = null;
   }
 
   const displayedIndex = jump?.row === rendered.first ? jump.offset : firstIndex;
@@ -315,7 +489,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   const issue = data?.pages.issue(total === null ? [0] : visiblePages);
   const rows = Array.from({ length: rendered.stop - rendered.start }, (_, i) => rendered.start + i);
   if (focus !== null && focus < showCount) {
-    const row = Math.floor(focus / columns);
+    const row = rowOf(focus);
     if (row < rendered.start || row >= rendered.stop) rows.push(row);
   }
   rows.sort((a, b) => a - b);
@@ -327,10 +501,19 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
       <div>
         {month && <h2 className="pa-journal__serif">{month}</h2>}
         {day && <span className="pa-journal__date-day">{day}</span>}
-        {!month && !day && gathering && firstIndex >= showCount && <span className="pa-journal__date-day">Gathering this part of your library…</span>}
-        {!month && !day && total === null && !issue && <span className="pa-journal__date-day" role="status">Opening this album…</span>}
+        {!month && !day && gathering && firstIndex >= showCount && <span className="pa-journal__date-day">Loading photos in this part of the library…</span>}
+        {!month && !day && total === null && !issue && <span className="pa-journal__date-day" role="status">Loading album…</span>}
       </div>
-      <MonthPicker months={months} active={activeMonth} onJump={jumpToMonth} />
+      <div className="pa-journal__grid-tools">
+        <MonthPicker months={months} active={activeMonth} onJump={jumpToMonth} />
+        <div className="pa-journal__zoom" role="group" aria-label="Grid zoom">
+          <button type="button" aria-label="Zoom out" title="Zoom out" aria-disabled={zoom.level === gridLevel(zoom.level + 1) || undefined}
+            onClick={() => changeZoom(1)}>−</button>
+          <button type="button" aria-label="Zoom in" title="Zoom in" aria-disabled={zoom.level === 0 || undefined}
+            onClick={() => changeZoom(-1)}>+</button>
+          <span className="pa-journal__sr" role="status">{columns} {columns === 1 ? 'column' : 'columns'}</span>
+        </div>
+      </div>
     </div>
     {issue && <div className="pa-journal__notice" role="alert">{issue}
       <button className="pa-journal__quiet" type="button" onClick={() => data?.pages.retry()}>Try again</button>
@@ -340,41 +523,71 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
     </div>}
     {total === 0 && !gathering && !issue && <p className="pa-journal__quiet-text">{album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}</p>}
     <div className="pa-journal__grid-area">
-      <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll} onBlur={event => {
-        if (!event.currentTarget.contains(event.relatedTarget)) { focusRequest.current = null; setFocus(null); }
-      }}>
-        <div className="pa-journal__canvas" style={{
-          height: rendered.rows ? (rendered.rows - 1) * stride + tile : 0, '--cols': columns, '--tile': `${tile}px`,
+      <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll}
+        onClick={event => {
+          const at = tileIndex(event.target);
+          if (Number.isInteger(at)) activateTile(at);
+        }}
+        onKeyDown={event => {
+          const at = tileIndex(event.target);
+          if (Number.isInteger(at)) onTileKey(event, at);
+        }}
+        onFocus={event => {
+          const at = tileIndex(event.target);
+          if (Number.isInteger(at)) setFocus(at);
+        }}
+        onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setFocus(null);
+        }}>
+        <div className={`pa-journal__canvas${tile <= 26 ? ' is-compact' : ''}`} ref={canvas} style={{
+          height: rendered.rows ? (rendered.rows - 1) * stride + tile : 0,
+          '--cols': columns, '--tile': `${tile}px`, '--gap': `${gap}px`,
         } as CSSProperties}>
           {measure.width > 0 && rows.map(row => <div className="pa-journal__grid-row" key={row}
             style={{ transform: `translateY(${row * stride}px)` }}>
-            {Array.from({ length: Math.min(columns, (total ?? columns * 4) - row * columns) }, (_, col) => {
-              const at = row * columns + col;
+            {Array.from({ length: Math.min(columns, (total ?? columns * 4) + leading - row * columns) }, (_, col) => {
+              const at = row * columns + col - leading;
+              if (at < 0) return <span key={at} aria-hidden="true" />;
               const photo = photoAt(at);
-              if (!photo) return <span key={at} className="pa-journal__skeleton" aria-hidden="true" />;
-              const request = requestAt(at);
+              const request = photo && requestFor(photo);
               const thumbnail = request ? data?.images.get(request.key) : undefined;
-              const order = selection.get(photoIdentity(photo)) ?? 0;
-              const video = photo.asset.kind === 'video';
-              const seconds = Math.floor(photo.asset.duration ?? 0);
-              return <button type="button" className={`pa-journal__tile${order ? ' is-picked' : ''}`} key={at}
-                aria-pressed={order > 0} aria-label={photoLabel(photo)} aria-disabled={video || undefined}
-                data-photo-index={at} tabIndex={at === firstTab ? 0 : -1}
-                onFocus={() => setFocus(at)} onKeyDown={event => onTileKey(event, at)}
-                onClick={() => { if (!video) onToggle({ ...photo, preview: thumbnail?.blob }); }}>
-                {request && thumbnail && <img src={thumbnail.url} alt="" decoding="async" draggable={false}
-                  onLoad={() => data?.images.imageLoaded(request.key, thumbnail.url)}
-                  onError={event => {
-                    if (event.currentTarget.isConnected) data?.images.imageFailed(request.key, thumbnail.url);
-                  }} />}
-                {video && <span className="pa-journal__duration" aria-hidden="true">{seconds > 0 && `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`}</span>}
-                {order > 0 && <span className="pa-journal__badge" aria-hidden="true">{order}</span>}
-              </button>;
+              const order = selecting && photo ? selection.get(photoIdentity(photo)) ?? 0 : 0;
+              return <GridTile key={at} at={at} photo={photo?.asset} label={photo ? photoLabel(photo) : undefined}
+                images={data?.images} keyVersion={request?.key} url={thumbnail?.url}
+                order={order} selecting={selecting} tab={at === firstTab} />;
             })}
           </div>)}
         </div>
       </div>
       <Timeline months={months} active={activeMonth} onJump={jumpToMonth} />
     </div>
+    {viewing && <JournalViewer rpc={rpc} photo={viewing.photo} thumb={viewing.thumb}
+      selected={selection.has(photoIdentity(viewing.photo))} previous={nextPhotoIndex(viewing.index, -1, showCount) !== null}
+      next={nextPhotoIndex(viewing.index, 1, showCount) !== null} pending={viewTarget !== null} navigationFailed={navigationFailed}
+      navigate={navigateViewer} onClose={closeViewer}
+      onToggle={preview => onToggle({ ...viewing.photo, preview })} />}
   </section>;
 }
+
+const GridTile = memo(function GridTile({ at, photo, label, images, keyVersion, url, order, selecting, tab }: {
+  at: number; photo?: Asset; label?: string; images?: ThumbnailQueue; keyVersion?: string; url?: string;
+  order: number; selecting: boolean; tab: boolean;
+}) {
+  // Keep a stable button as pages and images arrive. A touch sequence can
+  // otherwise lose its target while the gesture is still in progress.
+  if (!photo) return <button type="button" className="pa-journal__skeleton" aria-hidden="true" tabIndex={-1} />;
+  const video = photo.kind === 'video';
+  const seconds = Math.floor(photo.duration ?? 0);
+  return <button type="button" className={`pa-journal__tile${order ? ' is-picked' : ''}`}
+    aria-pressed={selecting && !video ? order > 0 : undefined}
+    aria-label={label} aria-disabled={selecting && video || undefined}
+    data-photo-index={at} tabIndex={tab ? 0 : -1}>
+    {keyVersion && url && <img src={url} alt="" decoding="async" draggable={false}
+      onLoad={() => images?.imageLoaded(keyVersion, url)}
+      onError={event => { if (event.currentTarget.isConnected) images?.imageFailed(keyVersion, url); }} />}
+    {video && <span className="pa-journal__duration" aria-hidden="true">
+      {seconds > 0 && `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`}
+    </span>}
+    {order > 0 && <span className="pa-journal__badge" aria-hidden="true">{order}</span>}
+  </button>;
+});

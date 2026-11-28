@@ -141,5 +141,5 @@ test('Journal keeps gallery text within Grain limits and does not pretend to pos
   assert.equal(clampBytes('Short', TITLE_LIMIT), 'Short');
   const result = await shareGallery({ title: 'A walk', words: '', photos: [] });
   assert.equal(result.ok, false);
-  assert.match(result.message, /isn’t connected yet/);
+  assert.match(result.message, /isn’t available yet/);
 });

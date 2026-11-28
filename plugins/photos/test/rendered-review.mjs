@@ -7,6 +7,16 @@ import { chromium } from 'playwright';
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
 const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? '/tmp/photos-rendered-review';
+const touchPoint = (x, y, id = 0) => ({ x, y, id });
+async function touchGesture(client, start, end) {
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: start });
+  for (let step = 1; step <= 8; step++) {
+    await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: start.map((point, i) =>
+      touchPoint(point.x + (end[i].x - point.x) * step / 8, point.y + (end[i].y - point.y) * step / 8, point.id)) });
+  }
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
 const fixtureUrl = 'https://photos.example.test/mcp';
 const photo = 'Café #1.png';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGKMAAAAASUVORK5CYII=', 'base64');
@@ -75,7 +85,7 @@ try {
     await page.keyboard.press('Tab');
     const refresh = apple.getByRole('button', { name: 'Refresh connection' });
     assert.equal(await refresh.evaluate(el => el === document.activeElement), true);
-    await page.screenshot({ path: `${artifacts}/setup-${width}.png` });
+    await page.screenshot({ path: `${artifacts}/journal4-settings-setup-${width}.png` });
     status.apple = 'unavailable';
     await refresh.click();
     await apple.getByText('iCloud plugin required').waitFor();
@@ -101,7 +111,7 @@ try {
     await grain.getByRole('button', { name: 'Connect Grain' }).click();
     await grain.getByText('MCP verified', { exact: true }).waitFor();
     assert.equal(await main.evaluate(element => element.scrollWidth > element.clientWidth), false);
-    await page.screenshot({ path: `${artifacts}/connected-${width}.png` });
+    await page.screenshot({ path: `${artifacts}/journal4-settings-connected-${width}.png` });
     grainError = true;
     await grain.getByRole('button', { name: 'Check connection' }).click();
     await grain.getByRole('alert').getByText('Grain rejected the credentials.').waitFor();
@@ -114,7 +124,7 @@ try {
     await sharing.getByText('family.example.test').waitFor();
     assert.deepEqual(status.group, { handle: 'family.example.test', did: null });
     assert.equal(await main.evaluate(element => element.scrollWidth > element.clientWidth), false);
-    await page.screenshot({ path: `${artifacts}/sharing-${width}.png`, fullPage: true });
+    await page.screenshot({ path: `${artifacts}/journal4-settings-sharing-${width}.png`, fullPage: true });
     await page.close();
     console.log(`Photos at ${width}px: shared-session setup, keyboard, album browser, preview, download, Grain and recovery passed`);
   }
@@ -146,8 +156,8 @@ try {
     [[103, 129, 156], [175, 208, 209], [71, 112, 128], [38, 57, 72]],
     [[113, 142, 137], [200, 202, 164], [80, 103, 77], [36, 68, 69]],
   ];
-  const picture = seed => {
-    const [width, height] = [256, 192];
+  const makePicture = (seed, width = 256) => {
+    const height = width * .75;
     const rows = Buffer.alloc((width * 3 + 1) * height);
     const palette = palettes[seed % palettes.length];
     const phase = seed * 1.393;
@@ -172,7 +182,8 @@ try {
     return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
       chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
   };
-  const pictures = Array.from({ length: 35 }, (_, i) => picture(i));
+  const pictures = Array.from({ length: 35 }, (_, i) => makePicture(i));
+  const largerPictures = new Map();
   const total = 10_000;
   const library = 'fixture-library';
   const monthStarts = Array.from({ length: total / 100 }, (_, i) => {
@@ -189,11 +200,15 @@ try {
   });
 
   for (const width of [1280, 390]) {
-    const context = await browser.newContext({ viewport: { width, height: 900 },
+    const mobile = width === 390;
+    const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',
       reducedMotion: width === 390 ? 'reduce' : 'no-preference',
     });
     const page = await context.newPage();
+    const client = mobile ? await context.newCDPSession(page) : null;
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(60_000);
     const status = { apple: 'disconnected', grain: fixtureUrl, group: { handle: 'family.example.test', did: null } };
     const pageCalls = [];
@@ -203,6 +218,7 @@ try {
     let ready = false;
     let indexOverride;
     let albumError = true;
+    const lastVersions = new Set();
     await page.route('**/api/v1/plugins/photos/rpc/**', async route => {
       const method = new URL(route.request().url()).pathname.split('/').at(-1);
       const body = route.request().postDataJSON();
@@ -230,7 +246,8 @@ try {
         result = { ok: true, months: input.album ? [] : monthStarts.slice(0, ready ? 100 : 32) };
       } else if (method === 'photoAlbums') {
         result = { ok: true, albums: [
-          { id: 'family', name: 'Family', parent: null, count: 12, kind: 'album' },
+          { id: 'folder', name: 'Trips', parent: null, count: null, kind: 'folder' },
+          { id: 'family', name: 'Family', parent: 'folder', count: 12, kind: 'album' },
           { id: 'empty', name: 'Empty', parent: null, count: 0, kind: 'album' },
           { id: 'hidden', name: 'Hidden', parent: null, count: null, kind: 'smart' },
         ] };
@@ -238,10 +255,10 @@ try {
         assert.ok(input.ids.length > 0 && input.ids.length <= 200);
         result = { ok: true, tickets: Object.fromEntries(input.ids.map(id => {
           const index = Number(id.split('-').at(-1));
-          const version = width === 1280 || index % 73 === 17 ? 'thumb' : index % 11 === 0 ? 'large' : 'medium';
-          assert.equal(input.version, version);
+          assert.ok(asset(index).versions[input.version], `Unexpected version ${input.version} for photo ${index}`);
+          lastVersions.add(input.version);
           const ticket = randomUUID();
-          issuedTickets.set(ticket, index);
+          issuedTickets.set(ticket, { index, version: input.version });
           return [id, ticket];
         })) };
       } else throw new Error(`Unexpected RPC ${method}`);
@@ -249,17 +266,19 @@ try {
     });
     await page.route(/\/api\/v1\/plugins\/icloud\/http\/photo-version/, route => {
       const ticket = new URL(route.request().url()).searchParams.get('ticket');
-      const id = issuedTickets.get(ticket);
+      const { index: id, version } = issuedTickets.get(ticket) ?? {};
       assert.ok(Number.isInteger(id) && id >= 0 && id < total);
       imageCalls.push(id);
-      return route.fulfill({ body: pictures[(id * 13 + Math.floor(id / 31)) % pictures.length], contentType: 'image/png' });
+      const seed = (id * 13 + Math.floor(id / 31)) % pictures.length;
+      if (version !== 'thumb' && !largerPictures.has(seed)) largerPictures.set(seed, makePicture(seed, 1080));
+      return route.fulfill({ body: version === 'thumb' ? pictures[seed] : largerPictures.get(seed), contentType: 'image/png' });
     });
     await page.route(/\/api\/v1\/plugins\/icloud\/http\/photo-download/, () => assert.fail('Journal requested an original'));
     await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
     const journal = page.locator('.pa-journal');
     const tiles = journal.locator('.pa-journal__tile');
     const scroller = page.locator('.pa-journal__scroll');
-    const capture = name => page.screenshot({ path: `${artifacts}/journal2-${name}-${width}.png`, animations: 'disabled' });
+    const capture = name => page.screenshot({ path: `${artifacts}/journal4-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
     const hasImage = index => page.waitForFunction(i => document.querySelector(`[data-photo-index="${i}"] img`)?.naturalWidth > 0, index);
     const fillVisible = () => page.waitForFunction(() => {
       const viewport = document.querySelector('.pa-journal__scroll').getBoundingClientRect();
@@ -274,7 +293,7 @@ try {
     status.apple = 'shared';
     const started = await page.evaluate(() => performance.now());
     await journal.getByRole('button', { name: 'Try again' }).click();
-    await journal.getByText('Gathering your library · 3,200 of 10,000').waitFor();
+    await journal.getByText('Loading photos · 3,200 of 10,000').waitFor();
     const progress = journal.getByRole('progressbar');
     assert.equal(await progress.getAttribute('value'), '3200');
     await hasImage(0);
@@ -295,8 +314,8 @@ try {
     await progress.waitFor({ state: 'hidden' });
     await journal.getByText('10,000 items', { exact: true }).waitFor();
     await refreshed;
-    assert.ok(Math.abs(await scroller.evaluate(element => element.scrollHeight) - initialHeight) < 4);
     const settledCalls = indexCalls;
+    assert.ok(Math.abs(await scroller.evaluate(element => element.scrollHeight) - initialHeight) < 4);
     await scroller.evaluate(element => { element.scrollTop = element.scrollHeight * .675; });
     await page.waitForFunction(() => [...document.querySelectorAll('[data-photo-index]')].some(
       button => Number(button.dataset.photoIndex) > 6700 && button.querySelector('img')?.naturalWidth > 0));
@@ -311,7 +330,7 @@ try {
     await capture('deep');
 
     const pick = journal.getByLabel('Jump to month');
-    await pick.selectOption('87');
+    await pick.selectOption('87', { force: true });
     await hasImage(8700);
     await fillVisible();
     const monthName = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
@@ -325,42 +344,67 @@ try {
     await hasImage(8800);
     await fillVisible();
     await capture('jump');
-    await pick.selectOption('87');
+    await pick.selectOption('87', { force: true });
     await hasImage(8700);
 
-    const first = journal.locator('[data-photo-index="8700"]');
-    const second = journal.locator('[data-photo-index="8701"]');
-    await first.focus();
-    await page.keyboard.press('Enter');
-    assert.equal(await first.getAttribute('aria-pressed'), 'true');
-    await page.keyboard.press('ArrowRight');
-    assert.equal(await second.evaluate(element => element === document.activeElement), true);
-    await page.keyboard.press('Space');
-    assert.equal(await first.textContent(), '1');
-    assert.equal(await second.textContent(), '2');
-    const tray = journal.getByRole('region', { name: 'Selected photos' });
-    await tray.getByText('2 photos').waitFor();
-    await capture('selected');
-    await tray.getByRole('button', { name: 'Make a gallery' }).click();
-    const sheet = page.getByRole('dialog', { name: 'New gallery' });
-    const title = sheet.getByLabel('Title');
-    assert.equal(await title.evaluate(element => element === document.activeElement), true);
-    await title.fill('Ä'.repeat(80));
-    assert.equal(Buffer.byteLength(await title.inputValue()), 100);
-    await title.fill('A quiet week');
-    const words = sheet.getByLabel('A few words');
-    await words.fill('🌲'.repeat(300));
-    assert.equal(Buffer.byteLength(await words.inputValue()), 1000);
-    await words.fill('A few photographs from the road.');
-    await sheet.getByText('Sharing with Family · private').waitFor();
-    await capture('compose');
-    await sheet.getByRole('button', { name: 'Share with Family' }).click();
-    await sheet.getByRole('status').getByText('Sharing isn’t connected yet').waitFor();
-    await page.keyboard.press('Escape');
-    await sheet.waitFor({ state: 'hidden' });
-
-    // Sample an animated scroll under the same request interception. The
-    // timing is a browser frame estimate, not a GPU/display trace.
+    const columns = async expected => {
+      try {
+        await page.waitForFunction(count =>
+          Number(document.querySelector('.pa-journal__canvas')?.style.getPropertyValue('--cols')) === count, expected);
+      } catch (error) {
+        const actual = await page.evaluate(() => document.querySelector('.pa-journal__canvas')?.style.getPropertyValue('--cols') ?? 'no grid');
+        throw new Error(`Expected ${expected} columns at ${width}px, found ${actual}`, { cause: error });
+      }
+    };
+    const canvas = page.locator('.pa-journal__canvas');
+    const stepOut = journal.getByRole('button', { name: 'Zoom out' });
+    const stepIn = journal.getByRole('button', { name: 'Zoom in' });
+    const push = locator => mobile ? locator.tap() : locator.click();
+    const gridCounts = mobile ? [3, 5, 9, 15] : [6, 10, 18, 30];
+    await columns(gridCounts[0]);
+    await fillVisible();
+    await capture('grid-default');
+    const gridBox = await scroller.boundingBox();
+    const pinchX = gridBox.x + gridBox.width * .46;
+    const pinchY = gridBox.y + 220;
+    const zoomAnchor = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-photo-index]')?.dataset.photoIndex,
+      { x: pinchX, y: pinchY });
+    assert.ok(zoomAnchor, 'Pinch starts over a photo');
+    const pinchGrid = (start, end) => touchGesture(client, [touchPoint(pinchX - start, pinchY, 0), touchPoint(pinchX + start, pinchY, 1)],
+      [touchPoint(pinchX - end, pinchY, 0), touchPoint(pinchX + end, pinchY, 1)]);
+    if (mobile) await pinchGrid(75, 55);
+    else {
+      await page.mouse.move(pinchX, pinchY);
+      await page.keyboard.down('Control');
+      await page.mouse.wheel(0, 80);
+      await page.keyboard.up('Control');
+    }
+    await columns(gridCounts[1]);
+    await fillVisible();
+    await canvas.evaluate(async element => { await Promise.allSettled(element.getAnimations().map(animation => animation.finished)); });
+    const anchored = await journal.locator(`[data-photo-index="${zoomAnchor}"]`).boundingBox();
+    assert.ok(anchored && pinchY >= anchored.y - 2 && pinchY <= anchored.y + anchored.height + 2);
+    assert.ok(pinchX >= anchored.x - anchored.width / 2 && pinchX <= anchored.x + anchored.width * 1.5);
+    await capture('grid-middle');
+    if (mobile) await pinchGrid(75, 55);
+    else await page.keyboard.press('Control+-');
+    await columns(gridCounts[2]);
+    lastVersions.clear();
+    // Let the touch recognizer settle before changing from a pinch to a tap.
+    if (mobile) await page.waitForTimeout(450);
+    await push(stepOut);
+    await columns(gridCounts[3]);
+    await scroller.evaluate(element => { element.scrollTop = element.scrollHeight * .62; });
+    await fillVisible();
+    assert.deepEqual([...lastVersions], ['thumb']);
+    const dense = await journal.evaluate(element => ({
+      nodes: element.querySelectorAll('*').length,
+      gridNodes: element.querySelector('.pa-journal__canvas').querySelectorAll('*').length,
+      tiles: element.querySelectorAll('.pa-journal__tile').length,
+      rows: element.querySelectorAll('.pa-journal__grid-row').length,
+    }));
+    assert.ok(dense.tiles < 1_000 && dense.gridNodes < 2_000);
+    await capture('grid-dense');
     const frameStats = await scroller.evaluate(element => new Promise(resolve => {
       const deltas = [];
       let previous;
@@ -376,20 +420,157 @@ try {
       requestAnimationFrame(frame);
     }));
     assert.equal(indexCalls, settledCalls);
+    await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
+    await columns(gridCounts[3]);
+    for (const expected of gridCounts.slice(0, 3).reverse()) { await push(stepIn); await columns(expected); }
+    if (mobile) await pinchGrid(55, 75);
+    else await page.keyboard.press('Meta+=');
+    await columns(mobile ? 1 : 2);
+    // Give the OS touch recognizer a chance to finish the pinch before the next tap.
+    if (mobile) await page.waitForTimeout(380);
+    await push(stepOut);
+    await columns(gridCounts[0]);
+    await pick.selectOption('87', { force: true });
+    await hasImage(8700);
+
+    const first = journal.locator('[data-photo-index="8700"]');
+    const second = journal.locator('[data-photo-index="8701"]');
+    const tray = journal.getByRole('region', { name: 'Selected photos' });
+    await first.scrollIntoViewIfNeeded();
+    const top = await scroller.evaluate(el => el.scrollTop);
+    if (mobile) await first.tap();
+    else { await first.focus(); await page.keyboard.press('Enter'); }
+    const viewer = page.getByRole('dialog', { name: 'Photo viewer' });
+    const full = viewer.locator('.pa-journal__viewer-full');
+    const stage = viewer.locator('.pa-journal__viewer-stage');
+    const picture = viewer.locator('.pa-journal__viewer-picture');
+    await full.waitFor();
+    await viewer.getByText('August 27, 2019').waitFor();
+    assert.equal(await full.evaluate(img => img.naturalWidth), 1080);
+    const initial = await full.getAttribute('src');
+    await page.keyboard.press('ArrowLeft');
+    await viewer.getByText('September 8, 2019').waitFor();
+    await full.waitFor();
+    assert.notEqual(await full.getAttribute('src'), initial);
+    await page.keyboard.press('ArrowRight');
+    await viewer.getByText('August 27, 2019').waitFor();
+    await full.waitFor();
+    await viewer.getByRole('button', { name: 'Add to selection' }).click();
+    await viewer.getByRole('button', { name: 'Remove from selection' }).click();
+    await viewer.getByRole('button', { name: 'Add to selection' }).click();
+    const box = await stage.boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    if (mobile) {
+      await touchGesture(client, [touchPoint(x - 35, y, 0), touchPoint(x + 35, y, 1)],
+        [touchPoint(x - 90, y, 0), touchPoint(x + 90, y, 1)]);
+      const before = await picture.evaluate(el => el.style.transform);
+      assert.match(before, /scale\(2\./);
+      await touchGesture(client, [touchPoint(x, y)], [touchPoint(x - 70, y + 35)]);
+      assert.notEqual(await picture.evaluate(el => el.style.transform), before);
+    } else {
+      await page.mouse.dblclick(x, y);
+      assert.match(await picture.evaluate(el => el.style.transform), /scale\(2\.5\)/);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 62, y, { steps: 8 });
+      await page.mouse.up();
+      assert.match(await picture.evaluate(el => el.style.transform), /translate3d\(62px/);
+    }
+    await capture('viewer-zoomed');
+    if (mobile) {
+      await page.touchscreen.tap(x, y);
+      await page.touchscreen.tap(x, y);
+      await page.waitForFunction(() => document.querySelector('.pa-journal__viewer-picture')?.style.transform.endsWith('scale(1)'));
+      const beforeSwipe = await full.getAttribute('src');
+      await touchGesture(client, [touchPoint(x + 80, y)], [touchPoint(x - 80, y)]);
+      await page.waitForFunction(src => {
+        const next = document.querySelector('.pa-journal__viewer-full')?.getAttribute('src');
+        return next && next !== src;
+      }, beforeSwipe);
+      await touchGesture(client, [touchPoint(x, y)], [touchPoint(x + 6, y + 130)]);
+    } else await page.keyboard.press('Escape');
+    await viewer.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement?.dataset.photoIndex === '8700', null, { timeout: 3000 })
+      .catch(async error => {
+        const active = await page.evaluate(() => ({
+          tag: document.activeElement?.tagName, index: document.activeElement?.dataset.photoIndex,
+          panelState: document.querySelector('[data-testid="secondary-panel-shelf"]')?.getAttribute('data-state'),
+          visualScale: visualViewport?.scale, dialog: document.querySelector('dialog[open]')?.className,
+        }));
+        throw new Error(`Viewer did not restore tile focus: ${JSON.stringify(active)}`, { cause: error });
+      });
+    assert.equal(await scroller.evaluate(el => el.scrollTop), top);
+
+    await journal.getByRole('button', { name: 'Select', exact: true }).click();
+    assert.equal(await first.textContent(), '1');
+    await first.focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await second.evaluate(element => element === document.activeElement), true);
+    await page.keyboard.press('Space');
+    assert.equal(await second.textContent(), '2');
+    await tray.getByText('2 photos').waitFor();
+    await capture('selected');
+    await journal.getByRole('button', { name: 'Cancel', exact: true }).click();
+    assert.equal(await first.getAttribute('aria-pressed'), null);
+    await tray.getByText('2 photos').waitFor();
+    await journal.getByRole('button', { name: 'Select', exact: true }).click();
+
+    const make = tray.getByRole('button', { name: 'Make a gallery' });
+    await make.click();
+    const sheet = page.getByRole('dialog', { name: 'New gallery' });
+    const cancel = sheet.getByRole('button', { name: 'Cancel', exact: true });
+    assert.equal(await cancel.evaluate(element => element === document.activeElement), true);
+    const title = sheet.getByLabel('Title');
+    await title.fill('Ä'.repeat(80));
+    assert.equal(Buffer.byteLength(await title.inputValue()), 100);
+    await title.fill('Late summer');
+    const words = sheet.getByPlaceholder('What was the story?');
+    await words.fill('🌲'.repeat(300));
+    assert.equal(Buffer.byteLength(await words.inputValue()), 1000);
+    await words.fill('');
+    await cancel.focus();
+    await sheet.getByText('Sharing with Family · private').waitFor();
+    await capture('compose');
+    const cancelTop = (await cancel.boundingBox()).y;
+    await sheet.locator('.pa-journal__sheet-body').evaluate(element => {
+      element.querySelector('textarea').style.height = '1000px';
+      element.scrollTop = element.scrollHeight;
+    });
+    assert.equal((await cancel.boundingBox()).y, cancelTop, 'Cancel stays visible when the sheet body scrolls');
+    await cancel.click();
+    await sheet.waitFor({ state: 'hidden' });
+    await tray.getByText('2 photos').waitFor();
+    await make.click();
+    assert.equal(await title.inputValue(), 'Late summer');
+    if (mobile) {
+      const bar = await sheet.locator('.pa-journal__sheet-bar').boundingBox();
+      const grabX = bar.x + bar.width / 2;
+      await touchGesture(client, [touchPoint(grabX, bar.y + 10)], [touchPoint(grabX + 8, bar.y + 120)]);
+    } else await page.keyboard.press('Escape');
+    await sheet.waitFor({ state: 'hidden' });
+    await tray.getByText('2 photos').waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Make a gallery');
 
     await journal.getByRole('button', { name: 'Albums' }).click();
     assert.equal(await journal.getByRole('button', { name: 'Hidden' }).count(), 0);
+    await journal.getByRole('button', { name: 'Trips' }).click();
+    await journal.getByRole('heading', { name: 'Trips' }).waitFor();
+    await page.keyboard.press('Escape');
+    await journal.getByRole('heading', { name: 'Albums' }).waitFor();
+    await journal.getByRole('button', { name: 'Trips' }).click();
     await journal.getByRole('button', { name: 'Family' }).click();
     await journal.getByRole('alert').getByText('This album couldn’t be opened.').waitFor();
     albumError = false;
     await journal.getByRole('alert').getByRole('button', { name: 'Try again' }).click();
     await hasImage(0);
     assert.equal(await tiles.count(), 12);
-    await journal.getByRole('button', { name: 'Albums' }).click();
+    await journal.getByRole('button', { name: '‹ Back' }).click();
+    await journal.getByRole('heading', { name: 'Trips' }).waitFor();
+    await journal.getByRole('button', { name: '‹ Back' }).click();
     await journal.getByRole('button', { name: 'Empty' }).click();
     await journal.getByText('There are no photos in this album yet.').waitFor();
-    await journal.getByRole('button', { name: 'Albums' }).click();
-    await journal.getByRole('button', { name: 'All Photos' }).click();
+    await page.keyboard.press('Escape');
+    await journal.getByRole('button', { name: 'Close', exact: true }).click();
     const beforeRevisit = imageCalls.filter(id => id === 0).length;
     await hasImage(0);
     assert.equal(imageCalls.filter(id => id === 0).length, beforeRevisit);
@@ -400,7 +581,7 @@ try {
     };
     const captureRecovery = async name => {
       assert.equal(await journal.evaluate(element => element.scrollWidth > element.clientWidth), false);
-      await page.screenshot({ path: `${artifacts}/journal3-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      await page.screenshot({ path: `${artifacts}/journal4-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
     };
     const indexError = 'Could not update the iCloud Photos index. Try again shortly.';
     await reopen({ state: 'error', error: indexError });
@@ -410,7 +591,7 @@ try {
     assert.equal(await journal.getByRole('alert').count(), 0);
     assert.equal(await journal.getByRole('link', { name: 'Open iCloud settings' }).count(), 0);
     await captureRecovery('refresh');
-    await journal.getByRole('button', { name: 'Albums' }).focus();
+    await journal.getByRole('button', { name: 'Select', exact: true }).focus();
     await page.keyboard.press('Tab');
     const retry = journal.getByRole('button', { name: 'Try again' });
     assert.equal(await retry.evaluate(element => element === document.activeElement && element.matches(':focus-visible')), true);
@@ -431,7 +612,12 @@ try {
     assert.equal(await alert.getByRole('link', { name: 'Open iCloud settings' }).getAttribute('href'), '/plugins/icloud?configure=icloud');
     await fillVisible();
     await captureRecovery('reconnect');
+    const hostClose = page.getByRole('button', { name: 'Close pane', exact: true });
+    assert.equal(await journal.getByRole('button', { name: 'Close', exact: true }).count(), 0);
+    await hostClose.click();
+    await journal.waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
     await context.close();
-    console.log(JSON.stringify({ width, firstTilesMs: firstTiles, deep, frameStats }));
+    console.log(JSON.stringify({ width, firstTilesMs: firstTiles, deep, dense, frameStats }));
   }
 } finally { await browser.close(); }

@@ -27,5 +27,5 @@ export type ShareResult = { ok: true; url: string | null } | { ok: false; messag
  * into the group's private space. Until then nothing is sent anywhere.
  */
 export async function shareGallery(_gallery: Gallery): Promise<ShareResult> {
-  return { ok: false, message: 'Sharing isn’t connected yet. It’s coming in the next version, and nothing has been posted.' };
+  return { ok: false, message: 'Sharing isn’t available yet. Nothing was posted.' };
 }

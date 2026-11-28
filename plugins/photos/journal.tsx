@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -7,8 +7,9 @@ import type { Selection } from './journal-grid.tsx';
 import { JournalError, unwrap } from './journal-images.ts';
 import type { Rpc } from './journal-images.ts';
 import type { PhotoAlbum, PhotoIndex, rpcContract } from './contract.ts';
-import { indexNotice, indexProgress, isGathering, observeIndex } from './journal-model.ts';
+import { indexNotice, indexProgress, isGathering, observeIndex, toggleSelection } from './journal-model.ts';
 import { byteLength, clampBytes, shareGallery, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
+import { journalDialogGestures, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
 import './journal.css';
 
 type Status = z.infer<typeof rpcContract.status.output>;
@@ -48,15 +49,11 @@ function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
   photos: Selection[]; group: Status['group']; title: string; words: string;
   setTitle(value: string): void; setWords(value: string): void; onClose(): void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const dialog = useJournalDialog();
+  const dismiss = useSwipeDismiss(onClose);
   const [sending, setSending] = useState(false);
   const reducedMotion = useReducedMotion();
   const [note, setNote] = useState('');
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
   const [cover, ...rest] = photos;
   const when = dateRange(photos);
   const titleLeft = TITLE_LIMIT - byteLength(title);
@@ -73,25 +70,32 @@ function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
     finally { setSending(false); }
   }
 
-  return <dialog ref={dialog} className="pa-journal__sheet" aria-labelledby="pa-journal-compose-title"
-    onCancel={event => { event.preventDefault(); onClose(); }}>
+  return <dialog ref={dialog} {...journalDialogGestures} className="pa-journal__sheet" aria-labelledby="pa-journal-compose-title"
+    onCancel={event => { event.preventDefault(); onClose(); }}
+    onKeyDown={event => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); }
+    }}>
+    <header className="pa-journal__sheet-bar" {...dismiss}>
+      <span className="pa-journal__grabber" aria-hidden="true" />
+      <button className="pa-journal__quiet" type="button" onClick={onClose}>Cancel</button>
+      <h2 id="pa-journal-compose-title" className="pa-journal__serif">New gallery</h2>
+    </header>
     <motion.div className="pa-journal__sheet-body" initial={reducedMotion ? false : { opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={spring}>
-      <h2 id="pa-journal-compose-title" className="pa-journal__sr">New gallery</h2>
       <figure className="pa-journal__cover"><Preview photo={cover} /></figure>
       {rest.length > 0 && <ul className="pa-journal__strip" aria-label="Other photos in this gallery">
         {rest.map(photo => <li key={photoIdentity(photo)}><Preview photo={photo} /></li>)}
       </ul>}
       <label className="pa-journal__field">
         <span>Title</span>
-        <input className="pa-journal__title-input" value={title} placeholder="Give it a title" autoFocus
+        <input className="pa-journal__title-input" value={title}
           onChange={event => setTitle(clampBytes(event.target.value, TITLE_LIMIT))} aria-describedby="pa-journal-title-left" />
         <small id="pa-journal-title-left" className="pa-journal__left" aria-live="polite">{titleLeft <= 20 ? titleLeft === 0 ? 'Title is full' : `${titleLeft} left` : ''}</small>
       </label>
       <label className="pa-journal__field">
         <span>A few words <em>(optional)</em></span>
-        <textarea className="pa-journal__words" value={words} rows={3} placeholder="What caught your eye?"
+        <textarea className="pa-journal__words" value={words} rows={3} placeholder="What was the story?"
           onChange={event => setWords(clampBytes(event.target.value, WORDS_LIMIT))} aria-describedby="pa-journal-words-left" />
-        <small id="pa-journal-words-left" className="pa-journal__left" aria-live="polite">{wordsLeft <= 60 ? wordsLeft === 0 ? 'That’s the limit' : `${wordsLeft} left` : ''}</small>
+        <small id="pa-journal-words-left" className="pa-journal__left" aria-live="polite">{wordsLeft <= 60 ? wordsLeft === 0 ? 'Limit reached' : `${wordsLeft} left` : ''}</small>
       </label>
       <div className="pa-journal__chips">
         <span className="pa-journal__chip">{photos.length === 1 ? '1 photo' : `${photos.length} photos`}{when ? ` · ${when}` : ''}</span>
@@ -100,7 +104,6 @@ function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
       </div>
       {note && <p className="pa-journal__note" role="status">{note}</p>}
       <div className="pa-journal__sheet-actions">
-        <button type="button" className="pa-journal__quiet" onClick={onClose}>Back</button>
         <button type="button" className="pa-journal__primary" disabled={sending || !group} onClick={() => void share()}>
           {sending ? 'Sharing…' : `Share with ${name ?? 'your group'}`}
         </button>
@@ -109,9 +112,10 @@ function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
   </dialog>;
 }
 
-function Albums({ rpc, library, onOpen }: { rpc: Rpc; library: string; onOpen(album: PhotoAlbum): void }) {
+function Albums({ rpc, library, parent, onOpen }: {
+  rpc: Rpc; library: string; parent: string | null; onOpen(album: PhotoAlbum): void;
+}) {
   const [albums, setAlbums] = useState<PhotoAlbum[] | null>(null);
-  const [parent, setParent] = useState<string | null>(null);
   const [failure, setFailure] = useState('');
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -122,22 +126,17 @@ function Albums({ rpc, library, onOpen }: { rpc: Rpc; library: string; onOpen(al
     }).catch(error => { if (active) setFailure(error instanceof JournalError ? error.message : 'Albums couldn’t be opened.'); });
     return () => { active = false; };
   }, [rpc, library, retry]);
-  const folder = albums?.find(album => album.id === parent);
   const folders = new Set(albums?.filter(album => album.kind === 'folder').map(album => album.id));
   const visible = albums?.filter(album => (album.parent && folders.has(album.parent) ? album.parent : null) === parent);
   return <section className="pa-journal__album-view" aria-label="Albums">
-    {folder && <div className="pa-journal__album-heading">
-      <button className="pa-journal__quiet" type="button" onClick={() => setParent(folder.parent && folders.has(folder.parent) ? folder.parent : null)}>‹ Back</button>
-      <h2 className="pa-journal__serif">{folder.name}</h2>
-    </div>}
     {failure && <div className="pa-journal__notice" role="alert">{failure}
       <button className="pa-journal__quiet" type="button" onClick={() => setRetry(value => value + 1)}>Try again</button>
     </div>}
-    {!albums && !failure && <p className="pa-journal__quiet-text" role="status">Opening your albums…</p>}
-    {visible?.length === 0 && <p className="pa-journal__quiet-text">There are no albums here yet.</p>}
+    {!albums && !failure && <p className="pa-journal__quiet-text" role="status">Loading albums…</p>}
+    {visible?.length === 0 && <p className="pa-journal__quiet-text">No albums here.</p>}
     {!!visible?.length && <ul className="pa-journal__albums">
       {visible.map(album => <li key={album.id}>
-        <button type="button" className="pa-journal__album" onClick={() => album.kind === 'folder' ? setParent(album.id) : onOpen(album)}>
+        <button type="button" className="pa-journal__album" onClick={() => onOpen(album)}>
           <span className="pa-journal__serif">{album.name}</span>
           <span className="pa-journal__album-detail">{album.kind === 'folder' ? 'Folder'
             : album.count === null ? '' : album.count.toLocaleString() + (album.count === 1 ? ' item' : ' items')}</span>
@@ -154,6 +153,14 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   const [retryIndex] = useState(() => new EventTarget());
   const [album, setAlbum] = useState<PhotoAlbum | null>(null);
   const [albumsOpen, setAlbumsOpen] = useState(false);
+  const [folders, setFolders] = useState<PhotoAlbum[]>([]);
+  const [selecting, setSelecting] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const albumsButton = useRef<HTMLButtonElement>(null);
+  const selectButton = useRef<HTMLButtonElement>(null);
+  const makeButton = useRef<HTMLButtonElement>(null);
+  const headerFocus = useRef<'back' | 'albums' | null>(null);
   const [selected, setSelected] = useState<Selection[]>([]);
   const [composing, setComposing] = useState(false);
   const [title, setTitle] = useState('');
@@ -172,37 +179,87 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   }
 
   function toggle(photo: Selection) {
-    const id = photoIdentity(photo);
-    setSelected(list => list.some(item => photoIdentity(item) === id)
-      ? list.filter(item => photoIdentity(item) !== id) : [...list, photo]);
+    setSelected(list => toggleSelection(list, photo, photoIdentity));
   }
+
+  function closeCompose() {
+    setComposing(false);
+    // Native dialog restoration depends on the opener already having focus.
+    requestAnimationFrame(() => makeButton.current?.focus({ preventScroll: true }));
+  }
+
+  function browseAlbums() {
+    setAlbumsOpen(true);
+    headerFocus.current = 'back';
+  }
+
+  function back() {
+    if (album) {
+      setAlbum(null);
+      browseAlbums();
+    } else if (folders.length) {
+      setFolders(trail => trail.slice(0, -1));
+      backButton.current?.focus({ preventScroll: true });
+    } else {
+      setAlbumsOpen(false);
+      headerFocus.current = 'albums';
+    }
+  }
+
+  useLayoutEffect(() => {
+    if (headerFocus.current === 'back') backButton.current?.focus({ preventScroll: true });
+    if (headerFocus.current === 'albums') albumsButton.current?.focus({ preventScroll: true });
+    headerFocus.current = null;
+  }, [albumsOpen, album]);
+
+  useEffect(() => {
+    if (!albumsOpen && !album && !selecting) return;
+    function onEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.closest('dialog') || root.current?.querySelector('dialog[open]')
+        || target !== document.body && !root.current?.contains(target)) return;
+      event.preventDefault();
+      if (albumsOpen || album) back();
+      else {
+        setSelecting(false);
+        selectButton.current?.focus({ preventScroll: true });
+      }
+    }
+    document.addEventListener('keydown', onEscape, true);
+    return () => document.removeEventListener('keydown', onEscape, true);
+  }, [albumsOpen, album, folders.length, selecting]);
 
   const gathering = index && isGathering(index) && !index.updatedAt;
   const notice = indexNotice(index);
-  const heading = albumsOpen ? 'Albums' : album?.name ?? 'All Photos';
+  const folder = folders.at(-1);
+  const heading = albumsOpen ? folder?.name ?? 'Albums' : album?.name ?? 'All Photos';
   const count = albumsOpen ? null : album ? album.count : index?.total;
 
-  return <>
+  return <div className="pa-journal__library" ref={root}>
     <header className="pa-journal__header">
-      <div>
+      <div className="pa-journal__heading">
+        {(albumsOpen || album) && <button className="pa-journal__quiet pa-journal__back" type="button" ref={backButton} onClick={back}>
+          {albumsOpen && !folder ? 'Close' : '‹ Back'}
+        </button>}
         <h1 className="pa-journal__serif">{heading}</h1>
         {count != null && !gathering && <p className="pa-journal__meta">{count.toLocaleString()} {count === 1 ? 'item' : 'items'}</p>}
       </div>
-      <div className="pa-journal__actions">
-        {libraries.length > 1 && <label className="pa-journal__library-picker">
+      {!albumsOpen && <div className="pa-journal__actions">
+        {!album && libraries.length > 1 && <label className="pa-journal__library-picker">
           <span className="pa-journal__sr">Photo library</span>
           <select value={library.id} onChange={event => onLibrary(event.currentTarget.value)}>
             {libraries.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </label>}
-        <button className="pa-journal__pill" type="button" aria-pressed={albumsOpen} onClick={() => {
-          if (albumsOpen) setAlbum(null);
-          setAlbumsOpen(open => !open);
-        }}>{albumsOpen ? 'All Photos' : 'Albums'}</button>
-      </div>
+        {!album && <button className="pa-journal__pill" type="button" ref={albumsButton} onClick={browseAlbums}>Albums</button>}
+        <button className="pa-journal__pill" type="button" ref={selectButton} onClick={() => setSelecting(value => !value)}>
+          {selecting ? 'Cancel' : 'Select'}
+        </button>
+      </div>}
     </header>
 
-    {!index && <p className="pa-journal__quiet-text" role="status">Opening your photos…</p>}
+    {!index && <p className="pa-journal__quiet-text" role="status">Loading photos…</p>}
     {gathering && !notice && <div className="pa-journal__progress">
       <span id="pa-journal-index-label" role="status">{indexProgress(index)}</span>
       <progress aria-labelledby="pa-journal-index-label" max={index.total || undefined}
@@ -220,12 +277,21 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
       <span>Reconnect Apple in iCloud settings.</span>
       <a className="pa-journal__quiet" href={settingsLink}>Open iCloud settings</a>
     </div>}
-    {albumsOpen ? <Albums rpc={rpc} library={library.id} onOpen={next => { setAlbum(next); setAlbumsOpen(false); }} />
+    {albumsOpen ? <Albums rpc={rpc} library={library.id} parent={folder?.id ?? null} onOpen={next => {
+      if (next.kind === 'folder') {
+        setFolders(trail => [...trail, next]);
+        backButton.current?.focus({ preventScroll: true });
+      } else {
+        setAlbum(next);
+        setAlbumsOpen(false);
+        headerFocus.current = 'back';
+      }
+    }} />
       : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={album ? `album:${album.id}` : 'all'}
-        rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selection={order} onToggle={toggle} />}
+        rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selecting={selecting} selection={order} onToggle={toggle} />}
 
     <AnimatePresence>
-      {selected.length > 0 && <motion.div className="pa-journal__tray" role="region" aria-label="Selected photos"
+      {!albumsOpen && selected.length > 0 && <motion.div className="pa-journal__tray" role="region" aria-label="Selected photos"
         initial={reducedMotion ? false : { opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}
         exit={reducedMotion ? undefined : { opacity: 0, y: 16 }} transition={spring}>
         <span className="pa-journal__tray-thumbs" aria-hidden="true">
@@ -233,13 +299,13 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
         </span>
         <span className="pa-journal__tray-count">{selected.length.toLocaleString()} {selected.length === 1 ? 'photo' : 'photos'}</span>
         <button type="button" className="pa-journal__tray-clear" onClick={() => setSelected([])}>Clear</button>
-        <button type="button" className="pa-journal__tray-make" onClick={() => setComposing(true)}>Make a gallery</button>
+        <button type="button" className="pa-journal__tray-make" ref={makeButton} onClick={() => setComposing(true)}>Make a gallery</button>
       </motion.div>}
     </AnimatePresence>
 
     {composing && selected.length > 0 && <Compose photos={selected} group={group} title={title} words={words}
-      setTitle={setTitle} setWords={setWords} onClose={() => setComposing(false)} />}
-  </>;
+      setTitle={setTitle} setWords={setWords} onClose={closeCompose} />}
+  </div>;
 }
 
 export function JournalPanel() {
@@ -283,7 +349,7 @@ export function JournalPanel() {
     <p role={failure ? 'alert' : 'status'}>{failure || (status?.apple === 'disconnected'
       ? 'Connect your Apple account in iCloud settings.'
       : status?.apple === 'unavailable' ? 'Enable or update the iCloud plugin in Settings.'
-        : libraries?.length === 0 ? 'No photo library was found in iCloud.' : 'Opening your photos…')}</p>
+        : libraries?.length === 0 ? 'No photo library was found in iCloud.' : 'Loading photos…')}</p>
     {showRecovery && <div className="pa-journal__row">
       <a className="pa-journal__primary" href={settingsLink}>Open iCloud settings</a>
       <button type="button" className="pa-journal__quiet" onClick={() => setRetry(value => value + 1)}>Try again</button>

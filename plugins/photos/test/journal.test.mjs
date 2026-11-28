@@ -4,7 +4,8 @@ import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
 import { fitJpeg, gridThumbnail, photoRendition, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
-import { gridGeometry, gridWindow, indexNotice, indexProgress, monthAt, monthJump, observeIndex, pageOffsets } from '../journal-model.ts';
+import { anchorGrid, gridAnchor, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
+  monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, tileAction, toggleSelection } from '../journal-model.ts';
 
 const library = 'fixture-library';
 const scope = { library, album: null, order: 'newest' };
@@ -102,6 +103,68 @@ test('Grid jumps to deep offsets and keeps a bounded window at desktop and narro
   }
 });
 
+test('Zoom levels fit phones and wider panes, and clamp at both ends', () => {
+  for (const [width, counts] of [[390, [1, 3, 5, 9, 15]], [768, [2, 5, 8, 15, 25]], [1280, [2, 7, 12, 21, 35]]]) {
+    assert.deepEqual(counts.map((_, level) => gridGeometry(width, level).columns), counts);
+    for (let level = 0; level < counts.length; level++) {
+      const { columns, tile, gap } = gridGeometry(width, level);
+      assert.ok(tile > 0);
+      assert.ok(Math.abs(columns * tile + (columns - 1) * gap - width) < 0.001);
+    }
+  }
+  assert.equal(gridLevel(-1), 0);
+  assert.equal(gridLevel(5), 4);
+  assert.equal(gridLevel(NaN), 1);
+});
+
+test('Reflow keeps the same photo under the nearest column and preserves its vertical anchor', () => {
+  const total = 10_000, height = 670;
+  for (const width of [390, 1280]) for (let from = 0; from < 5; from++) for (let to = 0; to < 5; to++) {
+    const previous = gridGeometry(width, from);
+    const next = gridGeometry(width, to);
+    const point = { x: width * .36, y: 247 };
+    const leading = previous.columns - 1;
+    const top = Math.floor(total * .45 / previous.columns) * previous.stride;
+    const anchor = gridAnchor(previous, leading, top, point, total);
+    const placed = anchorGrid(next, anchor, point, total, height);
+    assert.equal(placed.y, point.y);
+    assert.ok(Math.abs(placed.x - point.x) <= next.stride / 2);
+    const readBack = gridAnchor(next, placed.leading, placed.top, { x: placed.x, y: placed.y }, total);
+    assert.equal(readBack.index, anchor.index);
+    assert.ok(Math.abs(readBack.fractionY - anchor.fractionY) < .00001);
+  }
+  const first = gridAnchor(gridGeometry(390), 0, 0, { x: 1, y: 1 }, total);
+  assert.equal(anchorGrid(gridGeometry(390, 4), first, { x: 1, y: 600 }, total, height).top, 0);
+});
+
+test('Viewer navigates in the current order and never wraps at the ends', () => {
+  assert.equal(nextPhotoIndex(0, -1, 10_000), null);
+  assert.equal(nextPhotoIndex(99, 1, 10_000), 100);
+  assert.equal(nextPhotoIndex(100, -1, 10_000), 99);
+  assert.equal(nextPhotoIndex(9_999, 1, 10_000), null);
+  assert.equal(nextPhotoIndex(0, 1, 1), null);
+});
+
+test('Select mode changes tile action and ordered selection survives leaving it', () => {
+  const identity = photo => photo.id;
+  const first = { id: 'one' }, second = { id: 'two' };
+  let selected = toggleSelection([], first, identity);
+  selected = toggleSelection(selected, second, identity);
+  assert.equal(tileAction(true, false), 'select');
+  assert.equal(tileAction(true, true), 'none');
+  assert.equal(tileAction(false, false), 'view');
+  assert.equal(tileAction(false, true), 'view');
+  assert.deepEqual(selected, [first, second]);
+  assert.deepEqual(toggleSelection(selected, { ...first }, identity), [second]);
+});
+
+test('Sheet dismissal requires deliberate downward movement', () => {
+  assert.equal(isDismissSwipe({ x: 12, y: 88 }), true);
+  assert.equal(isDismissSwipe({ x: 8, y: 45 }), false);
+  assert.equal(isDismissSwipe({ x: 0, y: -100 }), false);
+  assert.equal(isDismissSwipe({ x: 80, y: 87 }), false);
+});
+
 test('Index notices distinguish progress, a usable library, first-run failure and reconnect', () => {
   const indexed = readIndex(8907, 8907, 'ready');
   const error = 'Could not update the iCloud Photos index. Try again shortly.';
@@ -138,7 +201,7 @@ test('Index polling keeps photos on read failure, backs off, and recovers withou
     await nextRound();
   }
   assert.deepEqual(seen.map(value => value.state), ['empty', 'indexing', 'ready']);
-  assert.equal(indexProgress(seen[1]), 'Gathering your library · 3,200 of 9,792');
+  assert.equal(indexProgress(seen[1]), 'Loading photos · 3,200 of 9,792');
   t.mock.timers.tick(60_000);
   await nextRound();
   assert.equal(indexNotice(seen.at(-1)), 'refresh-failed');
@@ -170,6 +233,10 @@ const nextRound = async () => { for (let i = 0; i < 5; i++) await setImmediate()
 
 test('Thumbnails select a version by pixel size and batch by version with an upper bound of 200', () => {
   assert.equal(preview(1).version, 'thumb');
+  assert.equal(gridThumbnail({ library, asset: asset(1) }, 300, true).version, 'thumb');
+  const withoutThumb = asset(1);
+  delete withoutThumb.versions.thumb;
+  assert.equal(gridThumbnail({ library, asset: withoutThumb }, 300, true), null);
   assert.equal(gridThumbnail({ library, asset: asset(1) }, 300).version, 'medium');
   const photo = asset(2);
   delete photo.versions.medium;
