@@ -7,7 +7,7 @@ import type { Selection } from './journal-grid.tsx';
 import { JournalError, unwrap } from './journal-images.ts';
 import type { Rpc } from './journal-images.ts';
 import type { PhotoAlbum, PhotoIndex, rpcContract } from './contract.ts';
-import { indexProgress, isGathering, observeIndex } from './journal-model.ts';
+import { indexNotice, indexProgress, isGathering, observeIndex } from './journal-model.ts';
 import { byteLength, clampBytes, shareGallery, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
 import './journal.css';
 
@@ -151,8 +151,7 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   rpc: Rpc; library: Library; libraries: Library[]; onLibrary(id: string): void; group: Status['group'];
 }) {
   const [index, setIndex] = useState<PhotoIndex | null>(null);
-  const [failure, setFailure] = useState('');
-  const [retry, setRetry] = useState(0);
+  const [retryIndex] = useState(() => new EventTarget());
   const [album, setAlbum] = useState<PhotoAlbum | null>(null);
   const [albumsOpen, setAlbumsOpen] = useState(false);
   const [selected, setSelected] = useState<Selection[]>([]);
@@ -164,13 +163,13 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
 
   useEffect(() => {
     const controller = new AbortController();
-    setFailure('');
-    void observeIndex(async () => unwrap(await rpc.call('photoIndexStatus', { library: library.id })), setIndex, controller.signal)
-      .catch(error => {
-        if (!controller.signal.aborted) setFailure(error instanceof JournalError ? error.message : 'Your library couldn’t be opened.');
-      });
+    void observeIndex(() => rpc.call('photoIndexStatus', { library: library.id }), setIndex, controller.signal, retryIndex);
     return () => controller.abort();
-  }, [rpc, library.id, retry]);
+  }, [rpc, library.id, retryIndex]);
+
+  function retry() {
+    retryIndex.dispatchEvent(new Event('retry'));
+  }
 
   function toggle(photo: Selection) {
     const id = photoIdentity(photo);
@@ -179,7 +178,7 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   }
 
   const gathering = index && isGathering(index) && !index.updatedAt;
-  const error = failure || (index?.state === 'error' ? index.error ?? 'Your library couldn’t be gathered.' : '');
+  const notice = indexNotice(index);
   const heading = albumsOpen ? 'Albums' : album?.name ?? 'All Photos';
   const count = albumsOpen ? null : album ? album.count : index?.total;
 
@@ -203,21 +202,26 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
       </div>
     </header>
 
-    {!index && !error && <p className="pa-journal__quiet-text" role="status">Opening your photos…</p>}
-    {gathering && !error && <div className="pa-journal__progress">
+    {!index && <p className="pa-journal__quiet-text" role="status">Opening your photos…</p>}
+    {gathering && !notice && <div className="pa-journal__progress">
       <span id="pa-journal-index-label" role="status">{indexProgress(index)}</span>
       <progress aria-labelledby="pa-journal-index-label" max={index.total || undefined}
         value={index.total ? Math.min(index.indexed, index.total) : undefined} />
     </div>}
-    {error && <div className="pa-journal__notice" role="alert">
-      <span>{error}</span>
-      <div className="pa-journal__actions">
-        <a className="pa-journal__quiet" href={settingsLink}>iCloud settings</a>
-        <button type="button" className="pa-journal__quiet" onClick={() => setRetry(value => value + 1)}>Try again</button>
-      </div>
+    {notice === 'refresh-failed' && <div className="pa-journal__refresh">
+      <span role="status">Couldn’t check for new photos.</span>
+      <button type="button" onClick={retry}>Try again</button>
+    </div>}
+    {notice === 'load-failed' && <div className="pa-journal__notice" role="alert">
+      <span>Couldn’t open your photos.</span>
+      <button type="button" className="pa-journal__quiet" onClick={retry}>Try again</button>
+    </div>}
+    {notice === 'reconnect' && <div className="pa-journal__notice" role="alert">
+      <span>Reconnect Apple in iCloud settings.</span>
+      <a className="pa-journal__quiet" href={settingsLink}>Open iCloud settings</a>
     </div>}
     {albumsOpen ? <Albums rpc={rpc} library={library.id} onOpen={next => { setAlbum(next); setAlbumsOpen(false); }} />
-      : index && (index.state !== 'error' || index.indexed > 0) && <JournalGrid key={album ? `album:${album.id}` : 'all'}
+      : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={album ? `album:${album.id}` : 'all'}
         rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selection={order} onToggle={toggle} />}
 
     <AnimatePresence>

@@ -185,13 +185,13 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   useEffect(() => () => { cancelAnimationFrame(frame.current); clearTimeout(idleTimer.current); }, []);
 
   const gathering = isGathering(index);
-  const available = album ? data?.pages.total ?? null : index.state === 'ready' ? index.total ?? index.indexed : index.indexed;
+  const available = album ? data?.pages.total ?? null : index.indexed;
   const total = album ? data?.pages.total ?? null : index.total ?? Math.max(data?.pages.total ?? 0, index.indexed);
   const showCount = Math.min(total ?? columns * 4, available ?? Infinity);
   const rendered = gridWindow(total ?? columns * 4, columns, stride, position.top, measure.height);
   const firstIndex = rendered.first * columns;
   const visibleEnd = Math.min(rendered.end * columns, showCount);
-  const snapshot = album ? 'album' : index.state === 'ready' ? index.updatedAt ?? 'ready' : 'gathering';
+  const snapshot = album ? 'album' : index.updatedAt ?? (index.state === 'ready' ? 'ready' : 'gathering');
   const monthGeneration = gathering ? Math.ceil(index.indexed / 500) : -1;
 
   useEffect(() => {
@@ -204,7 +204,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
       setMonthFailed(false);
     }).catch(() => { if (active) setMonthFailed(true); });
     return () => { active = false; };
-  }, [rpc, scope, monthGeneration, monthRetry]);
+  }, [rpc, scope, monthGeneration, monthRetry, index.updatedAt]);
 
   const visiblePages = pageOffsets(firstIndex, visibleEnd, showCount, position.backwards);
   // The index count can be unknown for an album. Open its first page to size the grid.
@@ -313,8 +313,6 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   const day = dateKnown ? `${weekday.format(capture)} ${dayNumber.format(new Date(capture).getUTCDate())}`
     : activePhoto ? 'No capture date' : '';
   const issue = data?.pages.issue(total === null ? [0] : visiblePages);
-  const imageIssue = !issue && Array.from({ length: Math.max(0, visibleEnd - firstIndex) }, (_, i) => requestAt(firstIndex + i))
-    .some(request => request && data?.images.get(request.key) === null);
   const rows = Array.from({ length: rendered.stop - rendered.start }, (_, i) => rendered.start + i);
   if (focus !== null && focus < showCount) {
     const row = Math.floor(focus / columns);
@@ -340,9 +338,6 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
     {monthFailed && <div className="pa-journal__notice" role="status">Dates couldn’t be loaded.
       <button className="pa-journal__quiet" type="button" onClick={() => setMonthRetry(value => value + 1)}>Reload dates</button>
     </div>}
-    {imageIssue && <div className="pa-journal__notice pa-journal__preview-error" role="status">Some previews couldn’t load.
-      <button className="pa-journal__quiet" type="button" onClick={() => data?.images.retry()}>Reload previews</button>
-    </div>}
     {total === 0 && !gathering && !issue && <p className="pa-journal__quiet-text">{album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}</p>}
     <div className="pa-journal__grid-area">
       <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll} onBlur={event => {
@@ -367,7 +362,11 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
                 data-photo-index={at} tabIndex={at === firstTab ? 0 : -1}
                 onFocus={() => setFocus(at)} onKeyDown={event => onTileKey(event, at)}
                 onClick={() => { if (!video) onToggle({ ...photo, preview: thumbnail?.blob }); }}>
-                {thumbnail && <img src={thumbnail.url} alt="" decoding="async" draggable={false} />}
+                {request && thumbnail && <img src={thumbnail.url} alt="" decoding="async" draggable={false}
+                  onLoad={() => data?.images.imageLoaded(request.key, thumbnail.url)}
+                  onError={event => {
+                    if (event.currentTarget.isConnected) data?.images.imageFailed(request.key, thumbnail.url);
+                  }} />}
                 {video && <span className="pa-journal__duration" aria-hidden="true">{seconds > 0 && `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`}</span>}
                 {order > 0 && <span className="pa-journal__badge" aria-hidden="true">{order}</span>}
               </button>;

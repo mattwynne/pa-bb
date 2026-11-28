@@ -201,6 +201,7 @@ try {
     const issuedTickets = new Map();
     let indexCalls = 0;
     let ready = false;
+    let indexOverride;
     let albumError = true;
     await page.route('**/api/v1/plugins/photos/rpc/**', async route => {
       const method = new URL(route.request().url()).pathname.split('/').at(-1);
@@ -211,7 +212,8 @@ try {
       else if (method === 'photoLibraries') result = { ok: true, libraries: [{ id: library, name: 'Personal library', kind: 'personal' }] };
       else if (method === 'photoIndexStatus') {
         indexCalls++;
-        result = { ok: true, state: ready ? 'ready' : 'indexing', total, indexed: ready ? total : 3200, updatedAt: null, error: null };
+        result = { ok: true, state: ready ? 'ready' : 'indexing', total, indexed: ready ? total : 3200,
+          updatedAt: ready ? '2026-11-28T00:00:00Z' : null, error: null, ...indexOverride };
       } else if (method === 'photoAssets') {
         assert.equal(input.library, library);
         assert.equal(input.order, 'newest');
@@ -391,6 +393,44 @@ try {
     const beforeRevisit = imageCalls.filter(id => id === 0).length;
     await hasImage(0);
     assert.equal(imageCalls.filter(id => id === 0).length, beforeRevisit);
+
+    const reopen = async override => {
+      indexOverride = override;
+      await page.reload({ waitUntil: 'domcontentloaded' });
+    };
+    const captureRecovery = async name => {
+      assert.equal(await journal.evaluate(element => element.scrollWidth > element.clientWidth), false);
+      await page.screenshot({ path: `${artifacts}/journal3-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+    };
+    const indexError = 'Could not update the iCloud Photos index. Try again shortly.';
+    await reopen({ state: 'error', error: indexError });
+    const refresh = journal.getByRole('status').filter({ hasText: 'Couldn’t check for new photos.' });
+    await refresh.waitFor();
+    await fillVisible();
+    assert.equal(await journal.getByRole('alert').count(), 0);
+    assert.equal(await journal.getByRole('link', { name: 'Open iCloud settings' }).count(), 0);
+    await captureRecovery('refresh');
+    await journal.getByRole('button', { name: 'Albums' }).focus();
+    await page.keyboard.press('Tab');
+    const retry = journal.getByRole('button', { name: 'Try again' });
+    assert.equal(await retry.evaluate(element => element === document.activeElement && element.matches(':focus-visible')), true);
+    indexOverride = undefined;
+    await page.keyboard.press('Enter');
+    await refresh.waitFor({ state: 'hidden' });
+    await hasImage(0);
+
+    await reopen({ state: 'error', indexed: 0, total: null, updatedAt: null, error: indexError });
+    const alert = journal.getByRole('alert');
+    await alert.getByText('Couldn’t open your photos.').waitFor();
+    assert.equal(await scroller.count(), 0);
+    await alert.getByRole('button', { name: 'Try again' }).waitFor();
+    await captureRecovery('first-run');
+
+    await reopen({ state: 'ready', error: 'Reconnect Apple in iCloud settings.' });
+    await alert.getByText('Reconnect Apple in iCloud settings.').waitFor();
+    assert.equal(await alert.getByRole('link', { name: 'Open iCloud settings' }).getAttribute('href'), '/plugins/icloud?configure=icloud');
+    await fillVisible();
+    await captureRecovery('reconnect');
     await context.close();
     console.log(JSON.stringify({ width, firstTilesMs: firstTiles, deep, frameStats }));
   }

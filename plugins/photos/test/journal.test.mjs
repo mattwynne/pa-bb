@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
 import { fitJpeg, gridThumbnail, photoRendition, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
-import { gridGeometry, gridWindow, indexProgress, monthAt, monthJump, observeIndex, pageOffsets } from '../journal-model.ts';
+import { gridGeometry, gridWindow, indexNotice, indexProgress, monthAt, monthJump, observeIndex, pageOffsets } from '../journal-model.ts';
 
 const library = 'fixture-library';
 const scope = { library, album: null, order: 'newest' };
@@ -102,17 +102,67 @@ test('Grid jumps to deep offsets and keeps a bounded window at desktop and narro
   }
 });
 
-test('Index progress publishes partial data and stops polling when ready or on cancellation', async () => {
-  const values = [readIndex(0, null, 'empty'), readIndex(3200, 9792), readIndex(9792, 9792, 'ready')];
+test('Index notices distinguish progress, a usable library, first-run failure and reconnect', () => {
+  const indexed = readIndex(8907, 8907, 'ready');
+  const error = 'Could not update the iCloud Photos index. Try again shortly.';
+  assert.equal(indexNotice(null), null);
+  assert.equal(indexNotice(indexed), null);
+  assert.equal(indexNotice(readIndex(3200, 8907)), null);
+  assert.equal(indexNotice(readIndex(0, null, 'empty')), null);
+  assert.equal(indexNotice({ ...indexed, state: 'error', error }), 'refresh-failed');
+  assert.equal(indexNotice({ ...indexed, error }), 'refresh-failed');
+  assert.equal(indexNotice({ ...readIndex(0, null, 'error'), error }), 'load-failed');
+  assert.equal(indexNotice(readIndex(0, null, 'error')), 'load-failed');
+  assert.equal(indexNotice({ ...readIndex(0, 0, 'error'), updatedAt: '2026-11-28T00:00:00Z', error }), 'refresh-failed');
+  for (const state of ['error', 'ready']) {
+    const reconnect = 'Reconnect Apple in iCloud settings.';
+    assert.equal(indexNotice({ ...indexed, state, error: reconnect }), 'reconnect');
+    assert.equal(indexNotice({ ...readIndex(0, null, state), error: reconnect }), 'reconnect');
+  }
+});
+
+test('Index polling keeps photos on read failure, backs off, and recovers without overlapping requests', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ready = { ...readIndex(9792, 9792, 'ready'), updatedAt: '2026-11-28T00:00:00Z' };
+  const indexed = [readIndex(0, null, 'empty'), readIndex(3200, 9792), ready];
+  const values = [...indexed.map(value => ({ ok: true, ...value })), { ok: false, error: 'Try again shortly.' },
+    { ok: true, ...ready, state: 'indexing' }, { ok: true, ...ready },
+    { ok: true, ...ready, error: 'Reconnect Apple in iCloud settings' }];
   const seen = [];
-  let pauses = 0;
+  const retry = new EventTarget();
   const controller = new AbortController();
-  await observeIndex(async () => values.shift(), value => seen.push(value), controller.signal, async () => { pauses++; });
+  const observing = observeIndex(async () => values.shift(), value => seen.push(value), controller.signal, retry);
+  await nextRound();
+  for (let i = 0; i < 2; i++) {
+    t.mock.timers.tick(2000);
+    await nextRound();
+  }
   assert.deepEqual(seen.map(value => value.state), ['empty', 'indexing', 'ready']);
   assert.equal(indexProgress(seen[1]), 'Gathering your library · 3,200 of 9,792');
-  assert.equal(pauses, 2);
-  await observeIndex(async () => seen[1], () => controller.abort(), controller.signal, async () => {});
-  assert.equal(controller.signal.aborted, true);
+  t.mock.timers.tick(60_000);
+  await nextRound();
+  assert.equal(indexNotice(seen.at(-1)), 'refresh-failed');
+  assert.equal(seen.at(-1).indexed, ready.indexed);
+  t.mock.timers.tick(59_999);
+  await nextRound();
+  assert.equal(seen.length, 4);
+  retry.dispatchEvent(new Event('retry'));
+  retry.dispatchEvent(new Event('retry'));
+  await nextRound();
+  assert.equal(seen.length, 5);
+  assert.equal(indexNotice(seen.at(-1)), 'refresh-failed');
+  t.mock.timers.tick(60_000);
+  await nextRound();
+  assert.equal(indexNotice(seen.at(-1)), null);
+  t.mock.timers.tick(60_000);
+  await observing;
+  assert.equal(indexNotice(seen.at(-1)), 'reconnect');
+
+  const cancelled = observeIndex(async () => ({ ok: true, ...ready }), value => seen.push(value), controller.signal);
+  await nextRound();
+  controller.abort();
+  await cancelled;
+  assert.equal(seen.length, 8);
 });
 
 const preview = index => gridThumbnail({ library, asset: asset(index) }, 170);
@@ -172,6 +222,73 @@ test('Thumbnail pool serves cache hits first, prioritizes visible tiles, and abo
     assert.deepEqual(downloads.at(-1), ['test-photo-99', 'high']);
     assert.equal(queue.get(preview(10).key), undefined);
     assert.ok(queue.get(preview(99).key));
+  } finally { queue.dispose(); }
+});
+
+test('Failed previews retry once after a delay and only while visible', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 5000 });
+  const photo = preview(1);
+  let downloads = 0;
+  const queue = new ThumbnailQueue({
+    read: async keys => keys.map(() => undefined),
+    write: async () => assert.fail('Failed preview should not be cached'),
+    tickets: async () => ({ [photo.asset.id]: 'preview' }),
+    download: async () => { downloads++; throw new Error('Failed preview'); },
+  }, () => assert.fail('A missing preview is already a placeholder'));
+  try {
+    queue.setTargets([photo], []);
+    await nextRound();
+    assert.equal(downloads, 1);
+    assert.equal(queue.get(photo.key), undefined);
+    t.mock.timers.tick(4999);
+    await nextRound();
+    assert.equal(downloads, 1);
+    queue.setTargets([], [photo]);
+    t.mock.timers.tick(5001);
+    await nextRound();
+    assert.equal(downloads, 1);
+    queue.setTargets([photo], []);
+    await nextRound();
+    assert.equal(downloads, 2);
+    queue.setTargets([], []);
+    queue.setTargets([photo], []);
+    t.mock.timers.tick(60_000);
+    await nextRound();
+    assert.equal(downloads, 2);
+  } finally { queue.dispose(); }
+});
+
+test('An image decode failure retries with fresh bytes and caches only after load', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 5000 });
+  const photo = preview(1);
+  const corrupted = new Blob(['corrupt'], { type: 'image/jpeg' });
+  const good = new Blob(['picture'], { type: 'image/jpeg' });
+  const writes = [];
+  let reads = 0;
+  const queue = new ThumbnailQueue({
+    read: async () => { reads++; return [corrupted]; },
+    write: async (key, blob) => { writes.push(blob); },
+    tickets: async () => ({ [photo.asset.id]: 'preview' }),
+    download: async () => good,
+  }, () => {});
+  try {
+    queue.setTargets([photo], []);
+    await nextRound();
+    const old = queue.get(photo.key);
+    assert.equal(old.blob, corrupted);
+    queue.imageFailed(photo.key, old.url);
+    assert.equal(queue.get(photo.key), undefined);
+    t.mock.timers.tick(5000);
+    await nextRound();
+    const current = queue.get(photo.key);
+    assert.equal(reads, 1);
+    assert.equal(current.blob, good);
+    assert.deepEqual(writes, []);
+    queue.imageFailed(photo.key, old.url);
+    assert.equal(queue.get(photo.key), current);
+    queue.imageLoaded(photo.key, current.url);
+    queue.imageLoaded(photo.key, current.url);
+    assert.deepEqual(writes, [good]);
   } finally { queue.dispose(); }
 });
 

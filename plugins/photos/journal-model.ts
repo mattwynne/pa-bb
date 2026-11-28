@@ -61,25 +61,47 @@ export function isGathering(index: PhotoIndex) {
   return index.state === 'empty' || index.state === 'indexing';
 }
 
-/** Poll serially, after each response, so a slow server cannot accumulate requests. */
+export function indexNotice(index: PhotoIndex | null) {
+  const error = index?.error?.replace(/\.$/, '');
+  if (error === 'Reconnect Apple in iCloud settings' || error === 'Open iCloud settings to connect or reconnect Apple') return 'reconnect';
+  if (index && (index.state === 'error' || error)) return index.indexed > 0 || index.updatedAt ? 'refresh-failed' : 'load-failed';
+  return null;
+}
+
+type IndexReply = ({ ok: true } & PhotoIndex) | { ok: false; error: string };
+
+/** iCloud gates refreshes and applies its own backoff. Check less often outside the initial scan. */
 export async function observeIndex(
-  read: () => Promise<PhotoIndex>, publish: (index: PhotoIndex) => void, signal: AbortSignal,
-  wait: (signal: AbortSignal) => Promise<void> = gentlePause,
+  read: () => Promise<IndexReply>, publish: (index: PhotoIndex) => void, signal: AbortSignal, retry?: EventTarget,
 ) {
+  let index: PhotoIndex = { state: 'empty', indexed: 0, total: null, updatedAt: null, error: null };
   while (!signal.aborted) {
-    const index = await read();
+    const reply = await read().catch(() => ({ ok: false as const, error: 'Your library couldn’t be opened.' }));
     if (signal.aborted) return;
+    if (!reply.ok) index = { ...index, state: 'error', error: reply.error };
+    else {
+      // Starting a retry doesn't confirm that the last check recovered.
+      const retrying = reply.state === 'indexing' && !reply.error && reply.updatedAt
+        && reply.updatedAt === index.updatedAt && indexNotice(index) === 'refresh-failed';
+      index = retrying ? { ...reply, error: index.error ?? 'Refresh failed.' } : reply;
+    }
     publish(index);
-    if (!isGathering(index)) return;
-    await wait(signal);
+    const notice = indexNotice(index);
+    if (notice === 'reconnect' || signal.aborted) return;
+    await pauseIndex(signal, !notice && isGathering(index) && !index.updatedAt ? 2000 : 60_000, retry);
   }
 }
 
-function gentlePause(signal: AbortSignal) {
+function pauseIndex(signal: AbortSignal, delay: number, retry?: EventTarget) {
   return new Promise<void>(resolve => {
-    const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
-    const timer = setTimeout(finish, 2000);
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      retry?.removeEventListener('retry', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delay);
     signal.addEventListener('abort', finish, { once: true });
-    if (signal.aborted) finish();
+    retry?.addEventListener('retry', finish, { once: true });
   });
 }

@@ -118,7 +118,8 @@ async function writeCache(key: string, blob: Blob) {
   } catch { /* optional browser cache */ }
 }
 
-type Thumbnail = { blob: Blob; url: string };
+type Thumbnail = { blob: Blob; url: string; cached: boolean };
+const PREVIEW_RETRY_DELAY = 5000;
 type ImageDependencies = {
   read(keys: string[]): Promise<(Blob | undefined)[]>;
   write(key: string, blob: Blob): Promise<void>;
@@ -140,8 +141,10 @@ export function thumbnailQueue(rpc: Rpc, publish: () => void) {
 export class ThumbnailQueue {
   private visible = new Map<string, ThumbnailRequest>();
   private ahead = new Map<string, ThumbnailRequest>();
-  private results = new Map<string, Thumbnail | null>();
+  private results = new Map<string, Thumbnail>();
+  private failures = new Map<string, number>();
   private active = new Map<string, AbortController>();
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private running = false;
   private disposed = false;
 
@@ -162,21 +165,33 @@ export class ThumbnailQueue {
     // A small recent window lets short reverse scrolls keep their painted tiles.
     const spare = [...this.results.keys()].filter(key => !this.wanted(key));
     for (const key of spare.slice(0, Math.max(0, spare.length - 96))) this.drop(key);
-    if (!this.running && !this.disposed) {
-      this.running = true;
-      void this.pump().finally(() => { this.running = false; });
+    this.start();
+  }
+
+  imageLoaded(key: string, url: string) {
+    const image = this.results.get(key);
+    if (image?.url !== url) return;
+    this.failures.delete(key);
+    if (!image.cached) {
+      image.cached = true;
+      void this.images.write(key, image.blob);
     }
   }
 
-  retry() {
-    for (const [key, value] of this.results) if (!value) this.results.delete(key);
-    this.setTargets([...this.visible.values()], [...this.ahead.values()]);
+  imageFailed(key: string, url: string) {
+    if (this.results.get(key)?.url !== url) return;
+    this.drop(key);
+    this.markFailed(key);
+    this.publish();
+    this.start();
   }
 
   dispose() {
     this.disposed = true;
+    clearTimeout(this.retryTimer);
     for (const controller of this.active.values()) controller.abort();
     for (const key of this.results.keys()) this.drop(key);
+    this.failures.clear();
   }
 
   private wanted(key: string) { return !this.disposed && (this.visible.has(key) || this.ahead.has(key)); }
@@ -187,49 +202,72 @@ export class ThumbnailQueue {
     this.results.delete(key);
   }
 
-  private finish(key: string, blob: Blob | null) {
+  private finish(key: string, blob: Blob, cached: boolean) {
     if (!this.wanted(key)) return;
-    this.results.set(key, blob ? { blob, url: URL.createObjectURL(blob) } : null);
+    this.results.set(key, { blob, url: URL.createObjectURL(blob), cached });
     this.publish();
   }
 
+  private markFailed(key: string, retryable = true) {
+    this.failures.set(key, retryable && !this.failures.has(key) ? Date.now() + PREVIEW_RETRY_DELAY : Infinity);
+  }
+
+  private start() {
+    clearTimeout(this.retryTimer);
+    if (this.running || this.disposed) return;
+    void this.pump();
+  }
+
   private async pump() {
-    while (!this.disposed) {
-      const urgent = [...this.visible.values()].filter(item => !this.results.has(item.key));
-      const requests = (urgent.length ? urgent : [...this.ahead.values()].filter(item => !this.results.has(item.key))).slice(0, 200);
-      if (!requests.length) return;
-      const cached = await this.images.read(requests.map(item => item.key));
-      const missing = requests.filter((item, index) => {
-        if (cached[index]) this.finish(item.key, cached[index]!);
-        return !cached[index] && this.wanted(item.key);
-      });
-      for (const batch of ticketBatches(missing)) {
-        const wanted = batch.filter(item => this.wanted(item.key));
-        if (!wanted.length) continue;
-        let tickets: Record<string, string | null> = {};
-        try { tickets = await this.images.tickets(wanted); } catch { /* show a retryable placeholder */ }
-        let next = 0;
-        const worker = async () => {
-          while (next < wanted.length) {
-            const { key, asset } = wanted[next++];
-            if (!this.wanted(key)) continue;
-            const ticket = Object.hasOwn(tickets, asset.id) ? tickets[asset.id] : null;
-            if (!ticket) { this.finish(key, null); continue; }
-            const controller = new AbortController();
-            this.active.set(key, controller);
-            try {
-              const blob = await this.images.download(ticket, controller.signal, this.visible.has(key) ? 'high' : 'low');
-              if (controller.signal.aborted) continue;
-              this.finish(key, blob);
-              void this.images.write(key, blob);
-            } catch {
-              if (!controller.signal.aborted) this.finish(key, null);
-            } finally { this.active.delete(key); }
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(6, wanted.length) }, worker));
+    this.running = true;
+    try {
+      while (!this.disposed) {
+        const now = Date.now();
+        const urgent = [...this.visible.values()].filter(({ key }) =>
+          !this.results.has(key) && (this.failures.get(key) ?? 0) <= now);
+        const requests = (urgent.length ? urgent : [...this.ahead.values()].filter(({ key }) =>
+          !this.results.has(key) && !this.failures.has(key))).slice(0, 200);
+        if (!requests.length) {
+          const retryAt = Math.min(...[...this.visible.keys()].map(key =>
+            this.results.has(key) ? Infinity : this.failures.get(key) ?? Infinity));
+          if (Number.isFinite(retryAt)) this.retryTimer = setTimeout(() => this.start(), retryAt - now);
+          return;
+        }
+        // A failed decode may have come from disk. Retries request fresh bytes.
+        const firstAttempts = requests.filter(({ key }) => !this.failures.has(key));
+        const cached = firstAttempts.length ? await this.images.read(firstAttempts.map(item => item.key)) : [];
+        firstAttempts.forEach(({ key }, index) => {
+          const blob = cached[index];
+          if (blob) this.finish(key, blob, true);
+        });
+        const missing = requests.filter(({ key }) => !this.results.has(key) && this.wanted(key));
+        for (const batch of ticketBatches(missing)) {
+          const wanted = batch.filter(item => this.wanted(item.key));
+          if (!wanted.length) continue;
+          let tickets: Record<string, string | null> = {};
+          try { tickets = await this.images.tickets(wanted); } catch { /* show a retryable placeholder */ }
+          let next = 0;
+          const worker = async () => {
+            while (next < wanted.length) {
+              const { key, asset } = wanted[next++];
+              if (!this.wanted(key) || (this.failures.has(key) && !this.visible.has(key))) continue;
+              const ticket = Object.hasOwn(tickets, asset.id) ? tickets[asset.id] : undefined;
+              if (!ticket) { this.markFailed(key, ticket !== null); continue; }
+              const controller = new AbortController();
+              this.active.set(key, controller);
+              try {
+                const blob = await this.images.download(ticket, controller.signal, this.visible.has(key) ? 'high' : 'low');
+                if (controller.signal.aborted) continue;
+                this.finish(key, blob, false);
+              } catch {
+                if (!controller.signal.aborted) this.markFailed(key);
+              } finally { this.active.delete(key); }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(6, wanted.length) }, worker));
+        }
       }
-    }
+    } finally { this.running = false; }
   }
 }
 
