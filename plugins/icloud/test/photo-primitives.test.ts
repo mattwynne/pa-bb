@@ -37,6 +37,7 @@ const input = { library, album: null, order: 'newest' as const, offset: 0, limit
 const count = (total: number) => Response.json({ batch: [{ records: [{ fields: fields({ itemCount: total }) }] }] });
 const zones = () => Response.json({ zones: [{ zoneID: zone.zoneID }] });
 const emptyChanges = () => Response.json({ zones: [{ records: [], syncToken: 'ready', moreComing: false }] });
+const changed = (now: number) => (value: { updatedAt: string | null }) => value.updatedAt === new Date(now).toISOString();
 const handler = (run: (path: string, body: any, init: RequestInit) => Response | Promise<Response>): typeof fetch =>
   async (url, init) => {
     assert.equal(init?.method, 'POST');
@@ -114,7 +115,7 @@ test('newest pages survive a stopped indexer, then paged deltas update metadata 
       }
       // The API may interleave or reorder records within a rank page.
       const values = marker ? Array.from({ length: 20 }, (_, i) => i) : Array.from({ length: 100 }, (_, i) => i + 20);
-      return Response.json({ records: [...values.map(masterRow), ...values.map(assetRow)],
+      return Response.json({ records: [...values.map(masterRow), ...values.map(n => n === 3 ? asset(n, { isFavorite: 1 }) : assetRow(n))],
         ...(marker ? { syncToken: 'later-query-token' } : { syncToken: 'seed', continuationMarker: 'next-page' }) });
     }
     if (path.endsWith('records/lookup')) {
@@ -129,7 +130,8 @@ test('newest pages survive a stopped indexer, then paged deltas update metadata 
     }
     if (since === 'ready') return Response.json({ zones: [{
       records: [
-        asset(3, { isFavorite: 1, assetDate: null }),
+        { recordName: 'asset-3', recordType: 'CPLAsset', fields: fields({ assetDate: null }) },
+        { recordName: 'asset-120', recordType: 'CPLAsset', fields: fields({ assetDate: Date.UTC(2024, 0, 1) }) },
         { recordName: 'asset-4', deleted: true },
         asset(5, { isHidden: 1 }),
         { recordName: 'master-6', recordType: 'CPLMaster', deleted: true },
@@ -158,9 +160,11 @@ test('newest pages survive a stopped indexer, then paged deltas update metadata 
     assert.equal(JSON.stringify(db.prepare('SELECT payload FROM photo_library_masters').all()).includes('SIGNED'), false);
     delta = true;
     now += 61_000;
-    assert.equal((await eventually(() => f.primitives.status(library), value => value.state === 'ready')).total, 118);
+    assert.equal((await eventually(() => f.primitives.status(library), changed(now))).total, 118);
     const after = await f.primitives.assets({ ...input, order: 'oldest' });
-    assert.ok(after.assets.find(row => row.id === 'asset-3')?.favorite);
+    const edited = after.assets.find(row => row.id === 'asset-3');
+    assert.deepEqual([edited?.favorite, edited?.created, edited?.added, edited?.versions.thumb?.type],
+      [true, null, new Date(Date.UTC(2025, 0, 1)).toISOString(), 'image/jpeg']);
     assert.equal((await f.primitives.months({ ...input, order: 'oldest' })).months[0].offset, 1);
     assert.ok(!after.assets.some(row => ['asset-4', 'asset-5', 'asset-6'].includes(row.id)));
     assert.equal((await f.primitives.assets(input)).assets[0].id, 'asset-120');
@@ -256,29 +260,86 @@ test('a rejected continuation restarts once, then a stalled cursor backs off wit
   } finally { await f.primitives.cancel(); db.close(); }
 });
 
-test('an expired cursor rebuilds and removes rows absent from the replacement scan', async () => {
-  let rebuilding = false;
+test('an expired cursor rebuilds in the background, with the old index readable until the replacement is complete', async () => {
+  let rebuilding = false, terminalStarted = false;
+  let resume!: () => void;
+  const terminal = new Promise<void>(resolve => { resume = resolve; });
   let now = Date.UTC(2026, 0, 1);
   const db = new Database(':memory:');
-  const f = fixture(db, handler((path, body) => {
+  const f = fixture(db, handler(async (path, body) => {
     if (path.endsWith('changes/database')) return zones();
-    if (path.endsWith('/batch')) return count(rebuilding ? 1 : 2);
+    if (path.endsWith('/batch')) return count(2);
     if (path.endsWith('records/query')) return Response.json({
-      records: rebuilding ? [asset(1), master(1)] : [asset(0), master(0), asset(1), master(1)], syncToken: rebuilding ? 'rebuilt' : 'seed',
+      records: rebuilding ? [asset(2), master(2)] : [asset(0), master(0), asset(1), master(1)], syncToken: rebuilding ? 'rebuilt' : 'seed',
     });
     if (body.zones[0].syncToken === 'ready') {
       assert.ok(rebuilding);
+      return Response.json({ zones: [{ records: [], syncToken: 'rollover', moreComing: true }] });
+    }
+    if (body.zones[0].syncToken === 'rollover') {
       return Response.json({ zones: [{ serverErrorCode: 'CHANGE_TOKEN_EXPIRED', reason: 'PRIVATE_PROVIDER_DETAIL' }] });
     }
-    return emptyChanges();
+    if (!rebuilding) return emptyChanges();
+    terminalStarted = true;
+    await terminal;
+    return Response.json({ zones: [{ records: [], syncToken: 'rebuilt', moreComing: false }] });
   }), () => now);
   try {
-    assert.equal((await eventually(() => f.primitives.status(library), value => value.state === 'ready')).indexed, 2);
+    const initial = await eventually(() => f.primitives.status(library), changed(now));
+    assert.equal(initial.indexed, 2);
     rebuilding = true;
     now += 61_000;
-    assert.equal((await eventually(() => f.primitives.status(library), value => value.state === 'ready')).indexed, 1);
-    assert.deepEqual((await f.primitives.assets(input)).assets.map(row => row.id), ['asset-1']);
+    assert.deepEqual(await eventually(() => f.primitives.status(library), () => terminalStarted), initial);
+    assert.deepEqual((await f.primitives.assets(input)).assets.map(row => row.id), ['asset-1', 'asset-0']);
+    resume();
+    assert.equal((await eventually(() => f.primitives.status(library), changed(now))).indexed, 1);
+    assert.deepEqual((await f.primitives.assets(input)).assets.map(row => row.id), ['asset-2']);
+    assert.deepEqual((await f.primitives.months(input)).months, [{ month: '2024-01', offset: 0, count: 1 }]);
+    assert.equal(db.prepare('SELECT count(*) FROM photo_library_index').pluck().get(), 1);
     assert.deepEqual(f.logs, []);
+  } finally { resume(); await f.primitives.cancel(); db.close(); }
+});
+
+test('a completed index stays ready through silent backoff, a no-op refresh, and an authentication stop', async () => {
+  const db = new Database(':memory:');
+  let now = Date.UTC(2026, 0, 1), refreshes = 0;
+  let reply: 'success' | 'transport' | 'auth' = 'success';
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
+    refreshes++;
+    if (reply === 'transport') throw new Error('PRIVATE_TRANSPORT_DETAIL');
+    if (reply === 'auth') return new Response('PRIVATE_AUTH_RESPONSE', { status: 421 });
+    return Response.json({ zones: [{ records: [], syncToken: body.zones[0].syncToken, moreComing: false }] });
+  }), () => now);
+  try {
+    const ready = await eventually(() => f.primitives.status(library), changed(now));
+    reply = 'transport';
+    now += 61_000;
+    assert.deepEqual(await eventually(() => f.primitives.status(library), () => refreshes === 2 && !f.primitives.active), ready);
+    now += 44_999;
+    assert.deepEqual(await f.primitives.status(library), ready);
+    assert.equal(refreshes, 2);
+    now += 1;
+    await eventually(() => f.primitives.status(library), () => refreshes === 3 && !f.primitives.active);
+    assert.deepEqual(f.logs, ['photo_index_refresh unavailable']);
+    reply = 'success';
+    now += 89_999;
+    assert.deepEqual(await f.primitives.status(library), ready);
+    assert.equal(refreshes, 3);
+    now += 1;
+    const refreshed = await eventually(() => f.primitives.status(library), changed(now));
+    assert.equal(refreshed.error, null);
+    reply = 'auth';
+    now += 61_000;
+    const needsAuth = await eventually(() => f.primitives.status(library), value => value.error !== null);
+    assert.deepEqual(needsAuth, { ...refreshed, error: 'Reconnect Apple in iCloud settings' });
+    assert.equal((await f.primitives.assets(input)).assets.length, 1);
+    now += 1_000_000;
+    assert.deepEqual(await f.primitives.status(library), needsAuth);
+    assert.equal(refreshes, 5);
+    assert.deepEqual(f.logs, ['photo_index_refresh unavailable', 'photo_index_refresh authentication']);
   } finally { await f.primitives.cancel(); db.close(); }
 });
 
@@ -451,8 +512,10 @@ test('the local version route batches cold link lookups and permits only six con
   const repository = new MemoryState();
   repository.value.connected = true;
   const lookupSizes: number[] = [];
+  let releaseLookup!: () => void;
+  const lookupReady = new Promise<void>(resolve => { releaseLookup = resolve; });
   let requests = 0;
-  const api = new CloudKitPhotos(async () => session, handler((path, body) => {
+  const api = new CloudKitPhotos(async () => session, handler(async (path, body) => {
     if (path.endsWith('changes/database')) return zones();
     if (path.endsWith('/batch')) return count(8);
     if (path.endsWith('changes/zone')) return emptyChanges();
@@ -461,6 +524,7 @@ test('the local version route batches cold link lookups and permits only six con
       syncToken: 'seed',
     });
     lookupSizes.push(body.records.length);
+    await lookupReady;
     return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => ({
       recordName, fields: fields({ resJPEGThumbRes: { downloadURL: 'https://photos.example.icloud.com/content?private=SIGNED' } }),
     })) });
@@ -478,17 +542,95 @@ test('the local version route batches cold link lookups and permits only six con
     const ids = Array.from({ length: 8 }, (_, i) => `asset-${i}`);
     const result = photosContract.photoVersionTickets.output.parse(await behavior.callRpc('photoVersionTickets', { library, ids, version: 'thumb' }, caller));
     assert.ok(result.ok);
-    const queued = ids.map(id => behavior.fetchHttp('GET', `/photo-version?ticket=${result.tickets[id]}`));
+    const coldClient = new AbortController();
+    const cold = behavior.fetchHttp('GET', `/photo-version?ticket=${result.tickets[ids[0]]}`, { signal: coldClient.signal });
+    await eventually(async () => lookupSizes.length, value => value === 1);
+    coldClient.abort();
+    assert.equal((await cold).status, 499);
+    assert.equal(requests, 0);
+    releaseLookup();
+    const client = new AbortController();
+    const queued = ids.map((id, i) => behavior.fetchHttp('GET', `/photo-version?ticket=${result.tickets[id]}`,
+      i === 6 ? { signal: client.signal } : undefined));
     const opened = await Promise.all(queued.slice(0, 6));
     assert.equal(requests, 6);
     assert.deepEqual(lookupSizes, [8]);
     assert.equal(opened[0].status, 200);
     assert.equal(opened[0].headers.get('content-type'), 'image/jpeg');
+    client.abort(new Error('PRIVATE_CLIENT_REASON'));
+    assert.equal((await queued[6]).status, 499);
     await opened[0].body!.cancel();
-    await opened[1].body!.cancel();
-    const rest = await Promise.all(queued.slice(6));
-    assert.equal(requests, 8);
-    await Promise.all([...opened.slice(2), ...rest].map(response => response.body!.cancel()));
+    const last = await queued[7];
+    assert.equal(requests, 7);
+    await Promise.all([...opened.slice(1), last].map(response => response.body!.cancel()));
     assert.deepEqual(lookupSizes, [8]);
+    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /photo_version|PRIVATE_CLIENT_REASON/);
+  } finally { releaseLookup(); await host.harness.lifecycle.dispose(); }
+});
+
+test('thumbnail request and stream cancellation stay quiet, while real failures have bounded diagnostics', async () => {
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const repository = new MemoryState();
+  repository.value.connected = true;
+  let outcome: 'pending' | 'open' | 'throttled' | 'network' | 'stream' | 'expired' = 'pending';
+  let started = 0, cancelledStreams = 0, lookups = 0;
+  const api = new CloudKitPhotos(async () => session, handler(path => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
+    lookups++;
+    return Response.json({ records: [master(0)] });
+  }), 0);
+  await plugin(host.bb, { provider: new FakeCloudProvider(), repository, photoCloud: api, photoVersionTransport: async (_url, init) => {
+    started++;
+    if (outcome === 'pending') {
+      await delay(10_000, undefined, { signal: init?.signal! });
+      assert.fail('The pending download should have been aborted');
+    }
+    if (outcome === 'open') return new Response(new ReadableStream<Uint8Array>({ cancel: () => { cancelledStreams++; } }));
+    if (outcome === 'throttled') return new Response('PRIVATE_PROVIDER_BODY', { status: 429 });
+    if (outcome === 'expired') return new Response('PRIVATE_PROVIDER_BODY', { status: 403 });
+    if (outcome === 'network') throw new TypeError('PRIVATE_NETWORK_ERROR', { cause: new Error('PRIVATE_CAUSE') });
+    return new Response(new ReadableStream<Uint8Array>({ pull: controller => controller.error(new Error('PRIVATE_STREAM_ERROR')) }));
+  } });
+  const { behavior, inspection } = host.harness;
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'photos' } };
+  try {
+    await eventually(async () => photosContract.photoIndexStatus.output.parse(await behavior.callRpc('photoIndexStatus', { library }, caller)),
+      value => value.ok && value.state === 'ready');
+    const result = photosContract.photoVersionTickets.output.parse(
+      await behavior.callRpc('photoVersionTickets', { library, ids: ['asset-0'], version: 'thumb' }, caller));
+    assert.ok(result.ok && result.tickets['asset-0']);
+    const path = `/photo-version?ticket=${result.tickets['asset-0']}`;
+    const clients = Array.from({ length: 6 }, () => new AbortController());
+    const pending = clients.map(client => behavior.fetchHttp('GET', path, { signal: client.signal }));
+    await eventually(async () => started, value => value === 6);
+    clients.forEach(client => client.abort(new Error('PRIVATE_ABORT_REASON')));
+    assert.deepEqual((await Promise.all(pending)).map(response => response.status), Array(6).fill(499));
+
+    outcome = 'open';
+    const streamClient = new AbortController();
+    const streaming = await behavior.fetchHttp('GET', path, { signal: streamClient.signal });
+    streamClient.abort();
+    await assert.rejects(streaming.arrayBuffer(), /interrupted/);
+    await eventually(async () => cancelledStreams, value => value === 1);
+    assert.doesNotMatch(JSON.stringify(inspection.logEntries), /photo_version/);
+
+    outcome = 'throttled';
+    assert.equal((await behavior.fetchHttp('GET', path)).status, 503);
+    outcome = 'network';
+    assert.equal((await behavior.fetchHttp('GET', path)).status, 502);
+    outcome = 'expired';
+    const rejected = await behavior.fetchHttp('GET', path);
+    assert.equal(rejected.status, 502);
+    assert.equal(lookups, 1);
+    assert.doesNotMatch(await rejected.text(), /PRIVATE_/);
+    outcome = 'stream';
+    await assert.rejects((await behavior.fetchHttp('GET', path)).arrayBuffer(), /unavailable/);
+    const messages = inspection.logEntries.filter(entry => entry.message.startsWith('iCloud photo_version'));
+    assert.deepEqual(messages.map(entry => entry.message), ['iCloud photo_version_download rate_limited',
+      'iCloud photo_version_download unavailable', 'iCloud photo_version_download provider_rejected', 'iCloud photo_version_stream unavailable']);
+    assert.doesNotMatch(JSON.stringify(inspection.logEntries), /PRIVATE_|SIGNED/);
   } finally { await host.harness.lifecycle.dispose(); }
 });

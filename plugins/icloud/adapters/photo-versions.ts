@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { CloudError } from '../core/ports.ts';
 import type { Diagnose } from '../core/ports.ts';
 import type { PhotoVersion } from '../core/photos-contract.ts';
-import { appleUrl } from './cloudkit-photos.ts';
+import { appleUrl, photoFailureCategory } from './cloudkit-photos.ts';
 import type { CloudKitPhotos, PhotoZone } from './cloudkit-photos.ts';
 import { field, mediaMime, object } from './icloud-photo-records.ts';
 import type { Resource } from './icloud-photo-records.ts';
@@ -13,6 +14,14 @@ type TicketGroup = { ids: string[]; started: boolean };
 type Ticket = Selection & { expires: number; group: TicketGroup };
 const ttl = 15 * 60_000;
 const minimumLifetime = 10 * 60_000;
+
+class PhotoVersionFailure extends CloudError {
+  constructor(readonly reason: 'cancelled' | 'rate_limited') {
+    super(reason === 'cancelled' ? 'interrupted' : 'unavailable');
+  }
+}
+export const photoVersionFailureCategory = (error: unknown) =>
+  error instanceof PhotoVersionFailure ? error.reason : photoFailureCategory(error);
 
 export class PhotoVersions {
   private readonly signed = new Map<string, Signed>();
@@ -153,7 +162,13 @@ export class PhotoVersions {
             if (!saved || saved.expires <= this.now()) void this.lookup(other, otherKey).catch(() => {});
           }
         }
-        await this.lookup(ticket, key);
+        // Let this request release its slot on abort while the shared lookup
+        // continues for other tickets in the batch.
+        const lookup = this.lookup(ticket, key);
+        await new Promise<void>((resolve, reject) => {
+          const listener = addAbortListener(signal, () => reject(signal.reason));
+          void lookup.then(resolve, reject).finally(() => listener[Symbol.dispose]());
+        });
         signal.throwIfAborted();
         cached = this.signed.get(key);
         if (!cached) throw new CloudError('invalid_selection');
@@ -161,7 +176,9 @@ export class PhotoVersions {
       const response = await this.transport(cached.url, { credentials: 'omit', redirect: 'error', signal, headers: { 'Accept-Encoding': 'identity' } });
       if (response.status === 200 && response.body) return response;
       await response.body?.cancel().catch(() => {});
-      if (attempt > 0 || ![401, 403, 404, 410].includes(response.status)) throw new CloudError('unavailable');
+      if (response.status === 429) throw new PhotoVersionFailure('rate_limited');
+      if (response.status >= 500) throw new CloudError('unavailable');
+      if (attempt > 0 || ![401, 403, 404, 410].includes(response.status)) throw new CloudError('provider_rejected');
       // Another stream may already have replaced the same rejected URL.
       if (this.signed.get(key) === cached) this.signed.delete(key);
       cached = this.signed.get(key);
@@ -170,12 +187,17 @@ export class PhotoVersions {
   }
 
   async download(id: string, request: AbortSignal, closed: () => void) {
+    const lifetime = this.lifetime.signal;
+    const cancelled = () => request.aborted || lifetime.aborted;
+    if (cancelled()) throw new PhotoVersionFailure('cancelled');
     const ticket = this.tickets.get(id);
     if (!ticket || ticket.expires <= this.now()) throw new CloudError('invalid_selection');
     if (this.cloud.authFailed) throw new CloudError('authentication');
-    const signal = AbortSignal.any([request, this.lifetime.signal, AbortSignal.timeout(60 * 60_000)]);
-    await this.acquire(signal);
+    const signal = AbortSignal.any([request, lifetime, AbortSignal.timeout(60 * 60_000)]);
+    let acquired = false;
     try {
+      await this.acquire(signal);
+      acquired = true;
       signal.throwIfAborted();
       if (this.tickets.get(id) !== ticket || ticket.expires <= this.now()) throw new CloudError('invalid_selection');
       const upstream = await this.get(ticket, signal);
@@ -199,27 +221,38 @@ export class PhotoVersions {
         this.release();
         closed();
       };
-      const abort = () => { void reader.cancel().catch(() => {}); finish(); };
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
+      let downstream: ReadableStreamDefaultController<Uint8Array>;
+      const abort = () => {
+        if (complete) return;
+        const failure = cancelled() ? new PhotoVersionFailure('cancelled') : new CloudError('unavailable');
+        if (!cancelled()) this.diagnose('photo_version_stream', 'unavailable');
+        downstream.error(failure);
+        void reader.cancel().catch(() => {});
+        finish();
+      };
       const body = new ReadableStream<Uint8Array>({
+        start: controller => { downstream = controller; },
         pull: async controller => {
           try {
             const { done, value } = await reader.read();
+            if (complete) return;
             if (!done) controller.enqueue(value);
             else { controller.close(); finish(); }
           } catch {
-            if (!signal.aborted) this.diagnose('photo_version_stream', 'unavailable');
+            if (complete) return;
+            this.diagnose('photo_version_stream', 'unavailable');
             controller.error(new CloudError('unavailable'));
             finish();
           }
         },
-        cancel: async () => { try { await reader.cancel(); } finally { finish(); } },
+        cancel: async () => { finish(); await reader.cancel().catch(() => {}); },
       });
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
       return new Response(body, { headers });
     } catch (error) {
-      this.release();
-      signal.throwIfAborted();
+      if (acquired) this.release();
+      if (cancelled()) throw new PhotoVersionFailure('cancelled');
       throw error instanceof CloudError ? error : new CloudError('unavailable');
     }
   }

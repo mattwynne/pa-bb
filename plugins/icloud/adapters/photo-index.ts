@@ -71,6 +71,13 @@ export class PhotoIndex {
     return (this.db.prepare('SELECT master FROM photo_library_assets WHERE scope = ? AND id = ?').get(scope, id) as { master: string } | undefined)?.master ?? null;
   }
 
+  assetRecord(scope: string, id: string) {
+    const row = this.db.prepare(`SELECT a.payload FROM photo_library_assets a JOIN photo_library_index i
+      ON i.scope = a.scope AND i.generation = a.generation WHERE a.scope = ? AND a.id = ?`)
+      .get(scope, id) as { payload: string } | undefined;
+    return row ? JSON.parse(row.payload) as AssetRecord : null;
+  }
+
   hasMaster(scope: string, id: string) {
     return !!this.db.prepare('SELECT 1 FROM photo_library_masters WHERE scope = ? AND id = ?').get(scope, id);
   }
@@ -119,6 +126,23 @@ export class PhotoIndex {
     if (!save.changes) throw new CloudError('interrupted');
   }
 
+  publishReplacement(scope: string, replacement: string, previous: IndexState, state: IndexState, updated: string) {
+    this.db.transaction(() => {
+      this.finish(replacement, state, updated, this.indexed(replacement, state));
+      const removed = this.db.prepare(`DELETE FROM photo_library_index
+        WHERE scope = ? AND generation = ? AND token IS ? AND updated IS ? AND rank IS NULL`)
+        .run(scope, previous.generation, previous.token, previous.updated);
+      if (!removed.changes) throw new CloudError('interrupted');
+      // Replace the index and its metadata atomically so clients can continue
+      // using the last snapshot while an expired cursor is rebuilt.
+      for (const table of ['photo_library_assets', 'photo_library_masters', 'photo_library_month_counts']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE scope = ?`).run(scope);
+        this.db.prepare(`UPDATE ${table} SET scope = ? WHERE scope = ?`).run(scope, replacement);
+      }
+      this.db.prepare('UPDATE photo_library_index SET scope = ? WHERE scope = ?').run(scope, replacement);
+    })();
+  }
+
   prune(scope: string, generation: number) {
     // Bounded write transactions keep a large reindex from holding SQLite or
     // the Node event loop while retiring old rows.
@@ -151,7 +175,8 @@ export class PhotoIndex {
       LEFT JOIN photo_library_masters m ON m.scope = a.scope AND m.id = a.master
       ORDER BY s.created ${direction}, s.id ${direction}
     `).all(scope, state.generation, limit, offset, scope) as Row[];
-    return { total: Math.max(state.total ?? 0, this.indexed(scope, state)), assets: rows.map(row => this.materialize(row).value) };
+    const indexed = this.indexed(scope, state);
+    return { total: state.updated ? indexed : Math.max(state.total ?? 0, indexed), assets: rows.map(row => this.materialize(row).value) };
   }
 
   months(scope: string, order: PhotoOrder) {

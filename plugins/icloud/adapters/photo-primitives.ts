@@ -15,6 +15,7 @@ type IndexedAsset = ReturnType<typeof materialize>;
 type CachedAsset = { value: IndexedAsset; asset: AssetRecord; expires: number };
 type Catalog<T> = { value: Promise<T>; expires: number };
 const retryDelay = 45_000;
+const maxRetryDelay = 15 * 60_000;
 const refreshInterval = 60_000;
 const catalogTtl = 5 * 60_000;
 // Descending library queries clamp an oversized startRank to the newest asset.
@@ -34,7 +35,7 @@ export class PhotoPrimitives {
   private albumAssets = new Map<string, Map<string, CachedAsset>>();
   private jobs = new Map<string, Promise<void>>();
   private running = new Set<Promise<void>>();
-  private failures = new Map<string, { reason: string; retry: number }>();
+  private failures = new Map<string, { reason: string; retry: number; delay: number }>();
   private lastBindingFailure: string | null = null;
 
   constructor(private readonly cloud: CloudKitPhotos, private readonly index: PhotoIndex, readonly versions: PhotoVersions,
@@ -118,20 +119,18 @@ export class PhotoPrimitives {
 
     const current = this.index.state(scope);
     const indexed = this.index.indexed(scope, current);
-    const total = current?.total == null ? null : Math.max(current.total, indexed);
-    if (this.cloud.authFailed) return {
-      state: 'error' as const, indexed, total,
-      updatedAt: current?.updated ?? null, error: reconnect,
-    };
+    const total = current?.updated ? indexed : current?.total == null ? null : Math.max(current.total, indexed);
     const fail = this.failures.get(scope);
+    const needsAuth = this.cloud.authFailed || fail?.reason === 'authentication';
     const interval = current?.token ? refreshInterval : catalogTtl;
     const due = !current?.updated || this.now() - Date.parse(current.updated) >= interval;
-    if (due && (!fail || fail.retry <= this.now()) && !this.jobs.has(scope) && this.jobs.size < 4) {
+    if (!needsAuth && due && (!fail || fail.retry <= this.now()) && !this.jobs.has(scope) && this.jobs.size < 4) {
       const task = this.refresh(id, scope, signal).then(() => { this.failures.delete(scope); }).catch(error => {
         if (signal.aborted || !this.allowed()) return;
         const reason = photoFailureCategory(error);
-        this.diagnose('photo_index_refresh', reason);
-        this.failures.set(scope, { reason, retry: reason === 'authentication' ? Infinity : this.now() + retryDelay });
+        if (fail?.reason !== reason) this.diagnose('photo_index_refresh', reason);
+        const delay = fail ? Math.min(fail.delay * 2, maxRetryDelay) : retryDelay;
+        this.failures.set(scope, { reason, delay, retry: this.now() + delay });
         if (this.failures.size > 32) this.failures.delete(this.failures.keys().next().value!);
       }).finally(() => {
         this.running.delete(task);
@@ -140,9 +139,9 @@ export class PhotoPrimitives {
       this.jobs.set(scope, task);
       this.running.add(task);
     }
-    const state = this.jobs.has(scope) ? 'indexing' : fail ? 'error' : current?.updated ? 'ready' : 'empty';
+    const state = current?.updated ? 'ready' : needsAuth ? 'error' : this.jobs.has(scope) ? 'indexing' : fail ? 'error' : 'empty';
     return { state: state as 'empty' | 'indexing' | 'ready' | 'error', indexed, total, updatedAt: current?.updated ?? null,
-      error: state === 'error' ? (fail?.reason === 'authentication' ? reconnect : indexError) : null,
+      error: needsAuth ? reconnect : state === 'error' ? indexError : null,
     };
   }
 
@@ -150,17 +149,21 @@ export class PhotoPrimitives {
     const zone = (await this.zones()).get(library);
     signal.throwIfAborted();
     if (!zone) throw new CloudError('invalid_selection');
-    let state = this.index.state(scope);
+    let published = this.index.state(scope);
+    const replacement = JSON.stringify([scope, 'replacement']);
+    let target = published?.updated && this.index.state(replacement) ? replacement : scope;
+    let state = this.index.state(target);
     for (let attempt = 0; ; attempt++) {
       try {
         // Checkpoints from the old rank walker must restart with the new fixed query.
         if (!state || (state.rank === null ? !state.token : state.rank !== newestRank)) {
+          if (published?.updated) target = replacement;
           const total = await this.cloud.count(zone, signal);
           signal.throwIfAborted();
-          state = this.index.begin(scope, total, newestRank);
+          state = this.index.begin(target, total, newestRank);
         }
         const seen = new Set(state.continuation ? [state.continuation] : []);
-        let indexed = this.index.indexed(scope, state), stalled = 0;
+        let indexed = this.index.indexed(target, state), stalled = 0;
         while (state.rank !== null) {
           if (!this.allowed()) return;
           const page = await this.cloud.page(zone, state.rank, 'newest', pageSize, signal, allPhotos, state.continuation);
@@ -168,13 +171,13 @@ export class PhotoPrimitives {
           if (page.marker && seen.has(page.marker)) throw new CloudError('source_changed');
           // The wire limit counts records. Several assets can share a master.
           // Checkpoint the cursor with the rows and retain the first page's sync token.
-          state = this.index.apply(scope, state, this.project(scope, page.records), {
+          state = this.index.apply(target, state, this.project(scope, page.records), {
             rank: page.marker ? state.rank : null, token: state.continuation ? state.token : page.token,
             continuation: page.marker,
           });
           if (page.marker) {
             seen.add(page.marker);
-            const nextIndexed = this.index.indexed(scope, state);
+            const nextIndexed = this.index.indexed(target, state);
             stalled = nextIndexed > indexed ? 0 : stalled + 1;
             indexed = nextIndexed;
             if (stalled >= maxStalledPages) throw new CloudError('source_changed');
@@ -183,30 +186,43 @@ export class PhotoPrimitives {
 
         const rebuilding = !state.updated;
         if (state.token) {
+          const cursors = new Set([state.token]);
           for (;;) {
             if (!this.allowed()) return;
-            const delta = await this.cloud.changes(zone, state.token!, signal);
+            const since = state.token!;
+            const delta = await this.cloud.changes(zone, since, signal);
             signal.throwIfAborted();
-            const projection = this.project(scope, delta.records);
+            if (cursors.has(delta.token) && (delta.more || delta.token !== since)) throw new CloudError('source_changed');
+            cursors.add(delta.token);
+            const projection = this.project(scope, delta.records, target);
             const present = new Set(projection.masters.map(master => master.id));
             const missing = [...new Set(projection.assets.map(asset => asset.master))]
-              .filter(master => !present.has(master) && !this.index.hasMaster(scope, master));
+              .filter(master => !present.has(master) && !this.index.hasMaster(target, master));
             if (missing.length) {
               const records = await this.cloud.lookup(zone, missing, signal);
               signal.throwIfAborted();
               projection.masters.push(...this.project(scope, records).masters);
             }
-            state = this.index.apply(scope, state, projection, { rank: null, token: delta.token, continuation: null });
-            this.versions.forget(scope, [...projection.deletedAssets, ...projection.deletedUnknown], [...projection.deletedMasters, ...projection.deletedUnknown]);
-            if (delta.records.length) this.albumAssets.delete(scope);
-            if (delta.records.some(row => row.recordType === 'CPLAlbum' || row.recordType === 'CPLContainerRelation' || row.deleted)) {
-              this.albumLists.delete(scope);
-              this.albumCounts.clear();
+            state = this.index.apply(target, state, projection, { rank: null, token: delta.token, continuation: null });
+            if (target === scope) {
+              published = state;
+              this.versions.forget(scope, [...projection.deletedAssets, ...projection.deletedUnknown], [...projection.deletedMasters, ...projection.deletedUnknown]);
+              if (delta.records.length) this.albumAssets.delete(scope);
+              if (delta.records.some(row => row.recordType === 'CPLAlbum' || row.recordType === 'CPLContainerRelation' || row.deleted)) {
+                this.albumLists.delete(scope);
+                this.albumCounts.clear();
+              }
             }
             if (!delta.more) break;
           }
         }
-        this.index.finish(scope, state, new Date(this.now()).toISOString(), this.index.indexed(scope, state));
+        const updated = new Date(this.now()).toISOString();
+        if (target === replacement && published?.updated) {
+          this.index.publishReplacement(scope, replacement, published, state, updated);
+          this.albumAssets.delete(scope);
+          this.albumLists.delete(scope);
+          this.albumCounts.clear();
+        } else this.index.finish(scope, state, updated, this.index.indexed(scope, state));
         if (rebuilding && state.generation > 1) {
           while (!signal.aborted && this.allowed() && this.index.prune(scope, state.generation)) await turn();
           let after: string | null = '';
@@ -224,9 +240,9 @@ export class PhotoPrimitives {
     }
   }
 
-  private project(scope: string, records: ObjectValue[]) {
+  private project(scope: string, records: ObjectValue[], deltaScope?: string) {
     return projectRecords(records, (record, key, url) => this.versions.remember(scope, record, key, url),
-      id => this.index.masterFor(scope, id));
+      deltaScope ? id => this.index.assetRecord(deltaScope, id) : undefined);
   }
 
   private async getAlbums({ scope, zone, signal }: BoundLibrary) {

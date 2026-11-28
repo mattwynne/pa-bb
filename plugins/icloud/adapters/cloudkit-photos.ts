@@ -324,16 +324,24 @@ export class CloudKitPhotos {
   }
 
   async changes(zone: PhotoZone, since: string, signal: AbortSignal) {
-    const data = await this.request(zone.area, 'changes/zone', { zones: [{
-      zoneID: zone.zoneID, syncToken: since, desiredKeys: photoKeys, resultsLimit: 200,
-    }] }, signal);
+    let data: ObjectValue;
+    try {
+      data = await this.request(zone.area, 'changes/zone', { zones: [{
+        zoneID: zone.zoneID, syncToken: since, desiredKeys: photoKeys, resultsLimit: 200,
+      }] }, signal);
+    } catch (error) {
+      if (error instanceof CloudKitFailure && error.reason === 'bad_request') throw new CloudError('source_changed');
+      throw error;
+    }
     const zones = rows(data.zones, 1);
     if (zones.length !== 1) throw new CloudError('provider_rejected');
     const result = zones[0], next = token(result.syncToken), more = flag(result.moreComing);
-    if (!next || (more && next === since)) throw new CloudError('provider_rejected');
     const records = rows(result.records, 1_000);
     for (const row of records) checkErrors(row, 200);
-    return { records, token: next, more };
+    // The terminal no-op can retain the same cursor. A continuation needs
+    // a distinct cursor, and changed records need a usable checkpoint.
+    if ((!next && (more || records.length || result.syncToken != null)) || (more && next === since)) throw new CloudError('source_changed');
+    return { records, token: next ?? since, more };
   }
 
   async lookup(zone: PhotoZone, ids: string[], signal: AbortSignal, desiredKeys = photoKeys) {

@@ -23,7 +23,7 @@ import type { PhotoRemote } from './adapters/photo-library.ts';
 import { CloudKitPhotos, photoFailureCategory, readPhotoSession } from './adapters/cloudkit-photos.ts';
 import { PhotoIndex } from './adapters/photo-index.ts';
 import { PhotoPrimitives } from './adapters/photo-primitives.ts';
-import { PhotoVersions } from './adapters/photo-versions.ts';
+import { PhotoVersions, photoVersionFailureCategory } from './adapters/photo-versions.ts';
 import { DirectPush } from './adapters/direct-push.ts';
 import type Database from 'better-sqlite3';
 
@@ -135,8 +135,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only the host-verified Photos plugin can access the photo library.' });
     }
   };
-  const photoFailure = (stage: string, error: unknown) => {
-    const kind = photoFailureCategory(error);
+  const photoFailure = (stage: string, error: unknown, kind = photoFailureCategory(error)) => {
     if (!['busy', 'invalid_selection'].includes(kind)) diagnose(stage, kind);
     return kind === 'busy' ? 'iCloud is busy. Wait for the current operation and try again.'
       : kind === 'invalid_selection' ? 'This selection expired or changed. Open the album again.'
@@ -384,8 +383,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     try { return await photoPrimitives.versions.download(ticket.data, context.req.raw.signal, close); }
     catch (error) {
       close();
-      const status = category(error) === 'invalid_selection' ? 404 : category(error) === 'busy' ? 503 : 502;
-      return context.text(photoFailure('photo_version_download', error), status, { 'Cache-Control': 'no-store' });
+      const kind = photoVersionFailureCategory(error);
+      const headers = { 'Cache-Control': 'no-store' };
+      if (kind === 'cancelled') return new Response('Photo download cancelled.', { status: 499, headers });
+      const status = kind === 'invalid_selection' ? 404 : kind === 'busy' || kind === 'rate_limited' ? 503 : kind === 'authentication' ? 401 : 502;
+      return context.text(photoFailure('photo_version_download', error, kind), status, headers);
     }
   }, { auth: 'local' });
 

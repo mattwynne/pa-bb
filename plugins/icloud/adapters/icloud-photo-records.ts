@@ -57,13 +57,18 @@ export const mediaMime = (type: unknown): string | null => {
     ? type.toLowerCase() : Object.hasOwn(mimeTypes, type) ? mimeTypes[type] : null;
 };
 
-function projectResources(row: ObjectValue, id: string, remember?: RememberUrl): Resources {
-  const result: Resources = {};
+function projectResources(row: ObjectValue, id: string, remember?: RememberUrl, prior?: Resources): Resources {
+  const result: Resources = { ...prior };
   for (const prefix of resourcePrefixes) {
     const key = `${prefix}Res` as const;
+    if (!Object.hasOwn(object(row.fields), key)) continue;
     const blob = object(field(row, key));
     // A projected resource can lack a URL. Its record and field still allow lookups.
-    if (!Object.keys(blob).length) continue;
+    if (!Object.keys(blob).length) {
+      delete result[prefix];
+      remember?.(id, key, undefined);
+      continue;
+    }
     const uti = field(row, `${prefix}FileType`);
     const type = mediaMime(uti) ?? (typeof uti === 'string' && /^[a-z\d.-]{1,128}$/i.test(uti) ? uti : null);
     result[prefix] = { record: id, key, metadata: {
@@ -75,7 +80,7 @@ function projectResources(row: ObjectValue, id: string, remember?: RememberUrl):
   return result;
 }
 
-export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, previousMaster?: (id: string) => string | null): Projection {
+export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, previousAsset?: (id: string) => AssetRecord | null): Projection {
   const result: Projection = { assets: [], masters: [], deletedAssets: [], deletedMasters: [], deletedUnknown: [] };
   for (const row of rows) {
     const id = recordId(row.recordName);
@@ -86,7 +91,7 @@ export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, prev
     if (deleted) {
       if (type === 'CPLAsset') result.deletedAssets.push(id);
       else if (type === 'CPLMaster') result.deletedMasters.push(id);
-      else if (type === undefined) result.deletedUnknown.push(id);
+      else if (type == null) result.deletedUnknown.push(id);
       continue;
     }
     if (type === 'CPLMaster') {
@@ -102,13 +107,24 @@ export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, prev
       result.deletedAssets.push(id);
       continue;
     }
-    const master = recordId(object(field(row, 'masterRef')).recordName) ?? previousMaster?.(id);
-    if (!master) throw new CloudError('provider_rejected');
-    const duration = field(row, 'duration');
-    result.assets.push({ id, master, created: date(field(row, 'assetDate')), added: date(field(row, 'addedDate')),
-      duration: typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? duration : null,
-      orientation: whole(field(row, 'orientation')), favorite: flag(field(row, 'isFavorite')),
-      live: field(row, 'assetSubtypeV2') === 2, resources: projectResources(row, id, remember) });
+    const reference = recordId(object(field(row, 'masterRef')).recordName);
+    const prior = reference ? null : previousAsset?.(id);
+    const master = reference ?? prior?.master;
+    if (!master) {
+      // Zone changes can contain an unlinked CPLAsset outside the visible library.
+      // Apple can return the same unlinked record from lookup. A later linked
+      // change can add it, while an already indexed asset can use its saved link.
+      if (previousAsset) continue;
+      throw new CloudError('provider_rejected');
+    }
+    const metadata = <T>(key: string, parse: (value: unknown) => T, fallback: T | undefined) =>
+      fallback !== undefined && !Object.hasOwn(object(row.fields), key) ? fallback : parse(field(row, key));
+    result.assets.push({ id, master,
+      created: metadata('assetDate', date, prior?.created), added: metadata('addedDate', date, prior?.added),
+      duration: metadata('duration', value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null, prior?.duration),
+      orientation: metadata('orientation', whole, prior?.orientation), favorite: metadata('isFavorite', flag, prior?.favorite),
+      live: metadata('assetSubtypeV2', value => value === 2, prior?.live),
+      resources: projectResources(row, id, remember, prior?.resources) });
   }
   return result;
 }
