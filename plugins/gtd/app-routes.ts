@@ -2,8 +2,9 @@ import { reference } from './contract.ts';
 
 type RecordRef = { source: string; id: string };
 export type PanelPath = 'areas' | 'projects';
-export type Destination = { panel: PanelPath; subPath?: string };
+export type Destination = { panel: PanelPath | 'actions'; subPath?: string };
 export const areasIndex: Destination = { panel: 'areas' };
+export const actionsIndex: Destination = { panel: 'actions' };
 export const unassignedArea: Destination = { panel: 'areas', subPath: 'unassigned' };
 
 export function recordDestination(panel: PanelPath, source: string, id: string): Destination & { subPath: string } {

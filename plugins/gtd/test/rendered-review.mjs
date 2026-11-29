@@ -111,7 +111,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'project-actions', 'create-project', 'area-standard', 'area-actions', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'project-actions', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -146,6 +146,8 @@ try {
     let homeStandard = '', firstHomeRead = true;
     let actionState = 'loading', releaseActions;
     let actionVersion = 'a'.repeat(64);
+    let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false;
+    const contextEdits = [];
     let areaActions = [
       { line: 1, text: 'Bring the [workshop plan](https://example.com/plan)', complete: false },
       { line: 2, text: 'Book the room', complete: true },
@@ -217,6 +219,17 @@ try {
       if (native) return route.continue();
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
       if (method === 'inventoryRevision') return route.fulfill({ json: { ok: true, result: watchRevision } });
+      if (method === 'listContexts') return route.fulfill({ json: {
+        ok: true, result: { source: 'one', names: contextPickerEmpty ? [] : ['Anna', 'Deep Work', 'Errands'], complete: true },
+      } });
+      if (method === 'browseActions') {
+        if (actionBrowseFailure) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
+        return route.fulfill({ json: { ok: true, result: { source: 'one', complete: true, nextComplete: true, actions: actionBrowseEmpty ? [] : [
+          { kind: 'project', id: projectId, title, line: 1, next: true, text: 'Measure boards [[Contexts/Deep Work]]' },
+          { kind: 'project', id: projectId, title, line: 2, next: false, text: 'Pick up tools [[Contexts/Errands]]' },
+          { kind: 'area', id: 'Areas/Learning.md', title: 'Learning', line: 1, next: true, text: 'Call the library' },
+        ] } } });
+      }
       if (mode === 'loading') { await new Promise(r => setTimeout(r, 15000)); if (page.isClosed()) return; }
       if (mode === 'error') return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
       let result;
@@ -303,6 +316,7 @@ try {
         result = { state: 'restored' };
       }
       if (method === 'readNoteActions') {
+        if (mode === 'action-contexts') result = { version: actionVersion, actions: areaActions };
         if ((mode === 'area-actions' && input.kind === 'area') || (mode === 'project-actions-list' && input.kind === 'project')) {
           if (input.id === 'Areas/Folder/') throw new Error('Folder-only Area requested an action read');
           if (input.id === 'Areas/Home.md' || failProjectActions) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
@@ -312,12 +326,13 @@ try {
         result ??= { version: actionVersion, actions: [] };
       }
       if (method === 'changeNoteAction') {
-        const projectActions = mode === 'project-actions-list';
+        const projectActions = mode === 'project-actions-list' || mode === 'action-contexts';
         assert.equal(input.kind, projectActions ? 'project' : 'area');
         assert.equal(input.id, projectActions ? projectId : 'Areas/Learning.md');
         if (refuseAction) result = { outcome: 'not_saved', reason: 'changed' };
         else {
           const { change } = input;
+          if (mode === 'action-contexts') contextEdits.push(change);
           if (change.operation === 'undoCompletion') {
             if (change.sectionVersion !== actionVersion)
               return route.fulfill({ json: { ok: true, result: { outcome: 'not_saved', reason: 'changed' } } });
@@ -325,7 +340,8 @@ try {
           } else if (change.operation === 'edit') {
             assert.equal(change.version, actionVersion);
             areaActions = areaActions.map(action => action.line === change.line ? {
-              ...action, complete: change.complete ?? action.complete, text: change.text ?? action.text,
+              ...action, complete: change.complete ?? action.complete,
+              text: change.text === undefined ? action.text : change.text + (change.contexts ?? []).map(name => ` [[Contexts/${name}]]`).join(''),
             } : action);
           } else {
             areaActions = [{ line: 1, text: change.text, complete: false },
@@ -558,7 +574,41 @@ try {
       await learning.press('Enter');
       await heading('Learning').waitFor();
     };
-    if (mode === 'browser-flow') {
+    if (mode === 'action-contexts') {
+      await link('Actions').press('Enter');
+      await heading('Actions').waitFor();
+      await nav.getByText('Measure boards', { exact: true }).waitFor();
+      await nav.getByText('Call the library', { exact: true }).waitFor();
+      assert.equal(await nav.getByText('Pick up tools', { exact: true }).count(), 0);
+      await nav.getByLabel('Context', { exact: true }).selectOption({ label: 'Errands' });
+      await nav.getByText('No matching actions.').waitFor();
+      await nav.getByRole('button', { name: 'All Actions' }).press('Enter');
+      await nav.getByText('Pick up tools', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, `context-filter-${width}.png`) });
+      actionBrowseFailure = true;
+      await nav.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await nav.getByRole('alert').waitFor();
+      actionBrowseFailure = false; actionBrowseEmpty = true;
+      await nav.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await nav.getByText('No matching actions.').waitFor();
+      actionBrowseEmpty = false;
+      await nav.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await link(title).press('Enter');
+      await heading(title).waitFor();
+      const actions = nav.getByRole('region', { name: 'Actions' });
+      await actions.getByLabel('Options for action Pack the tools').press('Enter');
+      await actions.getByRole('button', { name: 'Edit…' }).click();
+      await actions.locator('.gtd-context-picker summary').press('Enter');
+      await actions.getByRole('checkbox', { name: 'Anna', exact: true }).press('Space');
+      await actions.getByRole('checkbox', { name: 'Errands', exact: true }).check();
+      await actions.getByRole('button', { name: 'Save', exact: true }).click();
+      await actions.getByText('Action updated.').waitFor();
+      assert.deepEqual(contextEdits.at(-1)?.contexts, ['Anna', 'Errands']);
+      contextPickerEmpty = true;
+      await actions.getByRole('button', { name: 'Add action', exact: true }).click();
+      await actions.locator('.gtd-context-picker summary').press('Enter');
+      await actions.getByText('Create context notes', { exact: false }).waitFor();
+    } else if (mode === 'browser-flow') {
       await heading('Areas').waitFor();
       const header = nav.locator('.gtd-page-header');
       const indexHeader = await header.boundingBox();

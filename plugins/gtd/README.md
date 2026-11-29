@@ -66,11 +66,17 @@ In the BB composer, type `@` and part of a name to find **GTD projects** and **G
 
 Keep project and Area actions as Markdown checkboxes under `## TODO` in the Obsidian landing note. Area and project pages show open actions by default. Use **Filter** to see done actions or all actions, and **Add action** to create a task. Click a row or use its checkbox to complete or reopen the action.
 
+Open the **Actions** tab next to **Areas** for a combined list. **Next Actions** shows the first open top-level task from each active project and all open Area tasks. **All Actions** shows every open task from those projects and Areas. The **Context** filter narrows either list.
+
+Create one Markdown note per context directly inside the vault’s root-level `Contexts` folder. In GTD, expand **Contexts** when adding or editing an action to choose one or more. In Obsidian, the same task might look like `- [ ] Pick up the plans [[Contexts/Errands]] [[Contexts/Anna]]`. Context links go at the end of the checkbox line. Use **Refresh** in the Actions tab to pick up Obsidian changes.
+
 Open an action’s **…** menu and choose **Edit…** to change its text or **Start a thread** to open a personal BB thread linked to its project or Area. The thread starts work with the selected action as its objective and sets a BB Goal when the agent supports it.
 
-`bb gtd actions list --kind area --source <source> --id <note-path>` lists the actions with their line numbers and note version. Use `--kind project` for project notes. The `add` command takes `--text`. The `edit` and `delete` commands need `--line` and `--version` from a fresh listing. Edit accepts `--text`, `--status open|complete`, or both. All four commands accept `--json`.
+`bb gtd contexts --json` lists exact context names. `bb gtd actions browse --mode next --context "Deep Work" --json` filters across active projects and Areas. Use `--mode all` for all open actions or `--no-context` for untagged actions. Pass `nextOffset` as `--offset` with the same filters to continue a live listing.
 
-The equivalent agent tools are `gtd_list_actions`, `gtd_add_action`, `gtd_edit_action`, and `gtd_delete_action`.
+`bb gtd actions list --kind area --source <source> --id <note-path>` lists the actions with their line numbers and note version. Use `--kind project` for project notes. The `add` command takes `--text`. The `edit` and `delete` commands need `--line` and `--version` from a fresh listing. Use `--contexts '["Computer","Deep Work"]'` when adding or editing. Edit can replace contexts independently of text or status. Use `--contexts '[]'` to clear them. All four commands accept `--json`.
+
+Agent tools include `gtd_list_contexts`, `gtd_browse_actions`, `gtd_list_actions`, `gtd_add_action`, `gtd_edit_action`, and `gtd_delete_action`. The action menu workflows are also available through `gtd_start_action_thread`, `gtd_suggest_action_project_name`, `gtd_create_project_from_action`, and `gtd_restore_converted_action`.
 
 Opening a detail page directly from a native mention pill requires BB core support. The smallest extension would let a mention provider supply a structured, plugin-owned panel destination with the result, let BB validate it against that plugin's registered panels and retain it with the mention, and have BB use it for click and keyboard activation.
 

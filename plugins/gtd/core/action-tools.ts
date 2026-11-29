@@ -1,7 +1,8 @@
 import { cliCommand, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { actionInputs, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
-import type { standardSaveResult } from '../contract.ts';
+import { contextName, matchesActionContext, splitActionContexts } from './contexts.ts';
+import type { rpcContract, standardSaveResult } from '../contract.ts';
 
 type WriteResult = z.infer<typeof standardSaveResult> | {
   outcome: 'unchanged' | 'not_saved';
@@ -11,6 +12,95 @@ type Ports = {
   list(input: ActionTarget, signal: AbortSignal): Promise<{ version: string; actions: ReturnType<typeof listActions> }>;
   change(input: ActionChange, signal: AbortSignal): Promise<WriteResult>;
 };
+type BrowsePorts = {
+  listContexts(signal: AbortSignal): Promise<z.output<typeof rpcContract.listContexts.output>>;
+  browseActions(signal: AbortSignal): Promise<z.output<typeof rpcContract.browseActions.output>>;
+};
+export const actionBrowseToolNames = ['gtd_list_contexts', 'gtd_browse_actions'] as const;
+const offsetLimit = 10_000_000;
+const paging = z.object({ offset: z.number().int().min(0).max(offsetLimit).optional(), limit: z.number().int().min(1).max(200).optional() }).strict();
+const browseInput = paging.extend({
+  mode: z.enum(['next', 'all']).optional(),
+  context: contextName.nullable().optional().describe('Exact context name, null for actions with no context, or omit for all contexts.'),
+});
+function page<T>(rows: T[], { limit = 100, offset = 0 }: z.input<typeof paging>) {
+  const items: T[] = [];
+  let bytes = 0;
+  for (const row of rows.slice(offset, offset + limit)) {
+    bytes += Buffer.byteLength(JSON.stringify(row));
+    if (bytes > 48 * 1024 && items.length) break;
+    items.push(row);
+  }
+  const end = offset + items.length;
+  return { items, nextOffset: end < rows.length ? end : null };
+}
+
+export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
+  const contexts = async (input: z.input<typeof paging>, signal: AbortSignal) => {
+    const { source, complete, names } = await ports.listContexts(signal);
+    const { items, nextOffset } = page(names, input);
+    return { source, complete, names: items, nextOffset };
+  };
+  const actions = async (input: z.input<typeof browseInput>, signal: AbortSignal) => {
+    const { source, complete, nextComplete, actions: all } = await ports.browseActions(signal);
+    const mode = input.mode ?? 'next';
+    const rows = all.flatMap(action => {
+      const { body, names } = splitActionContexts(action.text);
+      return (mode === 'all' || action.next) && matchesActionContext(names, input.context)
+        ? [{ ...action, text: body, contexts: names }] : [];
+    });
+    const { items, nextOffset } = page(rows, input);
+    return { source, complete: mode === 'next' ? nextComplete : complete, mode, actions: items, nextOffset };
+  };
+  const failure = 'Could not read the GTD list. Check the configured Obsidian source and try again.';
+  function register<T>(name: string, parameters: z.ZodType<T>, description: string,
+    read: (input: T, signal: AbortSignal) => Promise<unknown>) {
+    bb.agents.registerTool({ name, parameters, description, async execute(input, context) {
+      try { return { content: [{ type: 'text', text: JSON.stringify(await read(input, context.signal)) }] }; }
+      catch { return { isError: true, content: [{ type: 'text', text: failure }] }; }
+    } });
+  }
+  register(actionBrowseToolNames[0], paging,
+    'List Obsidian context note names for the configured GTD vault. Pass nextOffset as offset until null. Use exact names to tag actions.', contexts);
+  register(actionBrowseToolNames[1], browseInput,
+    'List open GTD actions across active projects and Areas. Defaults to Next Actions. Filter by exact context name or null for untagged. Pass nextOffset as offset with the same filters until null. Pages read live data. For edits, get a fresh note version from gtd_list_actions.', actions);
+
+  const options = {
+    offset: { type: 'integer', min: 0, max: offsetLimit, description: 'Continue from the returned nextOffset' },
+    limit: { type: 'integer', min: 1, max: 200, description: 'Maximum rows per page (default 100)' },
+    json: { type: 'boolean', description: 'Emit structured results and continuation offset' },
+  } as const;
+  const footer = (result: { complete: boolean; nextOffset: number | null }) => [
+    ...(!result.complete ? ['Some results could not be loaded.'] : []),
+    ...(result.nextOffset === null ? [] : [`Continue with --offset ${result.nextOffset}`]),
+  ];
+  return {
+    contexts: cliCommand({ summary: 'List GTD contexts in Obsidian', options, async run(input, context) {
+      const { json, ...query } = input.options;
+      try {
+        const result = await contexts(query, context.signal ?? AbortSignal.timeout(30000));
+        return { exitCode: result.complete ? 0 : 2, stdout: json ? JSON.stringify(result)
+          : [...result.names.map(name => JSON.stringify(name)), ...footer(result)].join('\n') };
+      } catch { throw new PluginCliError(failure, { code: 'source_unavailable' }); }
+    } }),
+    'actions browse': cliCommand({ summary: 'Browse open actions across GTD projects and Areas', options: {
+      ...options,
+      mode: { type: 'enum', values: ['next', 'all'], description: 'Choose next actions (default) or all open actions' },
+      context: { type: 'string', description: 'Filter by exact context note name without .md' },
+      'no-context': { type: 'boolean', description: 'Show actions with no context' },
+    }, async run(input, context) {
+      const { json, 'no-context': noContext, context: name, ...query } = input.options;
+      const parsed = browseInput.safeParse({ ...query, context: noContext ? null : name });
+      if (!parsed.success || (noContext && name !== undefined))
+        throw new PluginCliError('Choose either --context or --no-context.', { code: 'invalid_input' });
+      try {
+        const result = await actions(parsed.data, context.signal ?? AbortSignal.timeout(30000));
+        return { exitCode: result.complete ? 0 : 2, stdout: json ? JSON.stringify(result)
+          : [...result.actions.map(action => `- ${JSON.stringify(action.title)} — ${JSON.stringify(action.text)}`), ...footer(result)].join('\n') };
+      } catch { throw new PluginCliError(failure, { code: 'source_unavailable' }); }
+    } }),
+  };
+}
 
 const messages = {
   changed: 'The note changed. List its actions again before editing or deleting.',
@@ -35,9 +125,9 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports) {
   const target = 'Use the kind and exact source and note ID returned by GTD inventory.';
   const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Inspect the returned operation ID before retrying an uncertain save.';
   register(actionToolNames[0], actionInputs.list, `List checkbox actions in a project or Area’s Obsidian TODO section. ${target}`, ports.list, readError);
-  register(actionToolNames[1], actionInputs.add, `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Inspect the returned operation ID before retrying an uncertain save.`,
+  register(actionToolNames[1], actionInputs.add, `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Inspect the returned operation ID before retrying an uncertain save.`,
     (input, signal) => ports.change({ ...input, operation: 'add' }, signal), writeError);
-  register(actionToolNames[2], actionInputs.edit, `On request, edit an action’s text or completion status. ${target} ${version}`,
+  register(actionToolNames[2], actionInputs.edit, `On request, edit an action’s text, contexts or completion status. Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
     (input, signal) => ports.change({ ...input, operation: 'edit' }, signal), writeError);
   register(actionToolNames[3], actionInputs.delete, `Delete one explicitly requested checkbox action from a project or Area’s Obsidian TODO section. ${target} ${version}`,
     (input, signal) => ports.change({ ...input, operation: 'delete' }, signal), writeError);
@@ -56,6 +146,12 @@ export function actionCommands(ports: Ports) {
     version: { type: 'string', required: true, description: 'Note version returned by actions list' },
   } as const;
   const text = { type: 'string', description: 'Single line of action text' } as const;
+  const contexts = { type: 'string', description: 'JSON array of exact context names without .md. Pass [] to clear on edit.' } as const;
+  const parseContexts = (value: string | undefined) => {
+    if (value === undefined) return undefined;
+    try { return JSON.parse(value) as unknown; }
+    catch { throw new PluginCliError('--contexts must be a JSON array of context names.', { code: 'invalid_input' }); }
+  };
   const parse = <T>(schema: z.ZodType<T>, input: unknown): T => {
     const result = schema.safeParse(input);
     if (!result.success) throw new PluginCliError('Invalid action options. Check the command’s help.', { code: 'invalid_input' });
@@ -84,15 +180,16 @@ export function actionCommands(ports: Ports) {
         return { exitCode: 0, stdout: json ? JSON.stringify(result) : [...(lines.length ? lines : ['No actions recorded.']), `Version: ${result.version}`].join('\n') };
       } catch { throw new PluginCliError(readError, { code: 'source_unavailable' }); }
     } }),
-    'actions add': cliCommand({ summary: 'Add an unchecked action', options: { ...target, text: { ...text, required: true } }, async run(input, context) {
-      const { json, ...options } = input.options;
-      return write({ ...parse(actionInputs.add, options), operation: 'add' }, json, context.signal ?? AbortSignal.timeout(30000));
+    'actions add': cliCommand({ summary: 'Add an unchecked action', options: { ...target, text: { ...text, required: true }, contexts }, async run(input, context) {
+      const { json, contexts, ...options } = input.options;
+      return write({ ...parse(actionInputs.add, { ...options, contexts: parseContexts(contexts) }), operation: 'add' }, json, context.signal ?? AbortSignal.timeout(30000));
     } }),
-    'actions edit': cliCommand({ summary: 'Edit action text or completion status', options: {
-      ...identity, text, status: { type: 'enum', values: ['open', 'complete'], description: 'Set the checkbox status' },
+    'actions edit': cliCommand({ summary: 'Edit action text, contexts or completion status', options: {
+      ...identity, text, contexts, status: { type: 'enum', values: ['open', 'complete'], description: 'Set the checkbox status' },
     }, async run(input, context) {
-      const { json, status, ...options } = input.options;
-      return write({ ...parse(actionInputs.edit, { ...options, ...(status ? { complete: status === 'complete' } : {}) }), operation: 'edit' }, json, context.signal ?? AbortSignal.timeout(30000));
+      const { json, status, contexts, ...options } = input.options;
+      return write({ ...parse(actionInputs.edit, { ...options, contexts: parseContexts(contexts),
+        ...(status ? { complete: status === 'complete' } : {}) }), operation: 'edit' }, json, context.signal ?? AbortSignal.timeout(30000));
     } }),
     'actions delete': cliCommand({ summary: 'Delete a checkbox action', options: identity, async run(input, context) {
       const { json, ...options } = input.options;

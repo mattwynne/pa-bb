@@ -1,10 +1,12 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { definePluginApp, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, Markdown, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import type { Area, Project, ProjectSnapshot } from './core/model.ts';
 import { enclosingArea } from './core/area-presentation.ts';
-import { areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type Destination, type PanelPath } from './app-routes.ts';
+import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type Destination, type PanelPath } from './app-routes.ts';
+import { ContextLabels, useContexts } from './context-controls.tsx';
+import { matchesActionContext, splitActionContexts } from './core/contexts.ts';
 import { ProjectCorrespondence } from './project-correspondence.tsx';
 import { useAreaMailStatus } from './area-mail-status.ts';
 import { AreaStandard } from './area-standard.tsx';
@@ -325,6 +327,88 @@ function PanelLink({ destination, onClick, ...props }: React.ComponentPropsWitho
   }} />;
 }
 
+function GtdTabs({ active }: { active: 'areas' | 'actions' }) {
+  return <nav className="gtd-view-tabs" aria-label="GTD views">
+    <PanelLink destination={areasIndex} aria-current={active === 'areas' ? 'page' : undefined}>Areas</PanelLink>
+    <PanelLink destination={actionsIndex} aria-current={active === 'actions' ? 'page' : undefined}>Actions</PanelLink>
+  </nav>;
+}
+
+type ActionsView = z.output<typeof rpcContract.browseActions.output>;
+
+function ActionsPanel() {
+  const contextId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const rpc = useRpc<typeof rpcContract>();
+  const client = useRef(rpc);
+  client.current = rpc;
+  const [mode, setMode] = useState<'next' | 'all'>('next');
+  const [context, setContext] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [state, setState] = useState<{ data?: ActionsView; error?: boolean }>({});
+  const { catalog, error: contextError, retry } = useContexts();
+
+  useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
+  useEffect(() => {
+    let current = true;
+    setState({});
+    void client.current.call('browseActions', null).then(
+      data => { if (current) setState({ data }); },
+      () => { if (current) setState({ error: true }); },
+    );
+    return () => { current = false; };
+  }, [revision]);
+
+  const { data, error } = state;
+  const catalogMatches = !!catalog && (!data || catalog.source === data.source);
+  const names = catalogMatches ? catalog.names : [];
+  const selected = context === '-' || names.includes(context.slice(1)) ? context : '';
+  const rows = (data?.actions ?? []).filter(action => mode === 'all' || action.next)
+    .map(action => ({ ...action, ...splitActionContexts(action.text) }))
+    .filter(action => matchesActionContext(action.names, selected === '-' ? null : selected ? selected.slice(1) : undefined));
+  const loading = !data && !error;
+  return <section className="gtd-nav" aria-label="Personal GTD actions">
+    <div className="gtd-content">
+      <header className="gtd-page-header">
+        <GtdTabs active="actions" />
+        <div className="gtd-page-heading">
+          <h1 ref={heading} tabIndex={-1}>Actions</h1>
+          <button type="button" disabled={loading} onClick={() => { setRevision(value => value + 1); retry(); }}>Refresh</button>
+        </div>
+      </header>
+      <div className="gtd-action-browser-filters">
+        <div className="gtd-action-modes" role="group" aria-label="Action filter">
+          <button type="button" aria-pressed={mode === 'next'} onClick={() => setMode('next')}>Next Actions</button>
+          <button type="button" aria-pressed={mode === 'all'} onClick={() => setMode('all')}>All Actions</button>
+        </div>
+        <label htmlFor={contextId}>Context</label>
+        <select id={contextId} value={selected} onChange={event => setContext(event.target.value)}>
+          <option value="">All contexts</option>
+          <option value="-">No context</option>
+          {names.map(name => <option key={name} value={`+${name}`}>{name}</option>)}
+        </select>
+      </div>
+      {(contextError || (catalog && (!catalogMatches || !catalog.complete))) &&
+        <p role="status">Some contexts could not be loaded. Use Refresh to try again.</p>}
+      {data && !(mode === 'all' ? data.complete : data.nextComplete) &&
+        <p role="status">Some actions could not be loaded. Use Refresh to try again.</p>}
+      {loading ? <p role="status">Loading actions…</p>
+        : error ? <p role="alert">Could not load actions. Check your GTD vault settings and try again.</p>
+          : !rows.length ? <p className="gtd-empty" role="status">No matching actions.</p>
+            : <ul className="gtd-action-list gtd-action-browser-list">
+              {rows.map(action => <li key={JSON.stringify([action.kind, action.id, action.line])}>
+                <div className="gtd-note-actions-text"><Markdown content={action.body} /></div>
+                <PanelLink className="gtd-action-owner"
+                  destination={recordDestination(action.kind === 'area' ? 'areas' : 'projects', data!.source, action.id)}>
+                  {action.title}
+                </PanelLink>
+                <ContextLabels names={action.names} />
+              </li>)}
+            </ul>}
+    </div>
+  </section>;
+}
+
 function useComposerProject({ threadId }: ExperimentalThreadContextSegmentInput) {
   const { threads } = useThreads();
   const topLevel = threads.find(thread => thread.id === threadId)?.parentThreadId === null;
@@ -625,6 +709,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     }}>
     <div className="gtd-content">
       <header className="gtd-page-header">
+        {route.kind === 'index' && <GtdTabs active="areas" />}
         {route.kind !== 'index' && <nav className="gtd-crumbs" aria-label="Breadcrumb">
           <PanelLink destination={areasIndex}>Areas</PanelLink>
           {project && (owningArea || !inventory.areasPartial || !project.areaId) && <>
@@ -741,6 +826,8 @@ export default definePluginApp(app => {
   // The former project browser URL still opens the Areas index.
   app.slots.navPanel({ id: 'project-pages', path: 'projects', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: props => <GtdPanel {...props} panel="projects" /> });
+  app.slots.navPanel({ id: 'actions', path: 'actions', title: 'GTD', icon: 'ListTodo',
+    experimental_hideFromNavigation: true, component: ActionsPanel });
   app.slots.experimental_threadContextSegment({
     id: 'gtd-project', title: 'GTD Project', group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 20,
     useVisible: input => !!useComposerProject(input), summary: ComposerProjectSummary,

@@ -6,6 +6,8 @@ import { actionText, actionTextLimit, projectName, rpcContract } from './contrac
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { RowActions } from './row-actions.tsx';
+import { ContextLabels, ContextPicker } from './context-controls.tsx';
+import { actionContexts, splitActionContexts, withActionContexts } from './core/contexts.ts';
 
 type Snapshot = z.output<typeof rpcContract.readNoteActions.output>;
 type Change = z.input<typeof rpcContract.changeNoteAction.input>['change'];
@@ -44,6 +46,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const [readState, setReadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [reload, setReload] = useState(0);
   const [draft, setDraft] = useState<string>();
+  const [contexts, setContexts] = useState<string[]>([]);
   const [editTarget, setEditTarget] = useState<{ line: number; version: string; trigger: HTMLElement }>();
   const [pending, setPending] = useState(false);
   const [namingProject, setNamingProject] = useState(false);
@@ -94,6 +97,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   };
   const closeForm = () => {
     setDraft(undefined);
+    setContexts([]);
     setEditTarget(undefined);
     (editTarget?.trigger.isConnected ? editTarget.trigger : addButton.current)?.focus();
   };
@@ -117,7 +121,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
         } else if (!undo && change.text !== undefined) {
           const { line, text } = change;
           setSnapshot(current => current?.version === change.version
-            ? { ...current, actions: current.actions.map(action => action.line === line ? { ...action, text } : action) }
+            ? { ...current, actions: current.actions.map(action => action.line === line
+              ? { ...action, text: withActionContexts(text, action.text, change.contexts) } : action) }
             : current);
           closeForm();
           setNotice('Action updated.');
@@ -310,6 +315,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   };
 
   const validDraft = actionText.safeParse(draft);
+  const validContexts = actionContexts.safeParse(contexts);
   const actions = (exiting?.snapshot ?? snapshot)?.actions.filter(action => matchesFilter(action.complete)) ?? [];
   const empty = filter === 'done' ? 'No done actions.' : snapshot?.actions.length ? 'No open actions.' : 'No actions recorded.';
   return <FoldableSection title="Actions" className="gtd-note-actions" tools={
@@ -327,17 +333,21 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   }>
     {editing && <form className="gtd-add-action" id={formId} onSubmit={event => {
       event.preventDefault();
-      if (!validDraft.success) return;
-      void save(editTarget ? { operation: 'edit', line: editTarget.line, version: editTarget.version, text: validDraft.data }
-        : { operation: 'add', text: validDraft.data });
+      if (!validDraft.success || !validContexts.success) return;
+      const fields = { text: validDraft.data,
+        ...(contexts.length || (editTarget && snapshot?.actions.some(action =>
+          action.line === editTarget.line && splitActionContexts(action.text).names.length)) ? { contexts } : {}) };
+      void save(editTarget ? { operation: 'edit', line: editTarget.line, version: editTarget.version, ...fields }
+        : { operation: 'add', ...fields });
     }} onKeyDown={event => {
       if (event.key === 'Escape' && !pending) { event.preventDefault(); closeForm(); }
     }}>
       <input ref={input} aria-label={editTarget ? 'Edit action' : 'Action'} value={draft} onChange={event => setDraft(event.target.value)}
         maxLength={actionTextLimit} readOnly={pending} />
+      <ContextPicker source={source} selected={contexts} onChange={setContexts} disabled={pending} />
       <div className="gtd-edit-actions">
         <button type="button" disabled={pending} onClick={closeForm}>Cancel</button>
-        <button type="submit" aria-disabled={!validDraft.success || !canWrite}>{pending ? 'Saving…' : editTarget ? 'Save' : 'Add'}</button>
+        <button type="submit" aria-disabled={!validDraft.success || !validContexts.success || !canWrite}>{pending ? 'Saving…' : editTarget ? 'Save' : 'Add'}</button>
       </div>
     </form>}
     {!hasNote ? <p>Add {kind === 'area' ? 'an Area' : 'a project'} note in Obsidian to record actions.</p>
@@ -351,6 +361,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
               const leaving = exiting?.line === action.line;
               const complete = leaving ? !action.complete : action.complete;
               const label = `${heading}-action-${action.line}`;
+              const { body, names } = splitActionContexts(action.text);
               return <li key={action.line} className={leaving ? 'gtd-action-row gtd-action-exiting' : 'gtd-action-row'}
                 inert={leaving} data-complete={complete || undefined} data-clickable={canChangeRows || undefined} onClick={event => {
                   if (!canChangeRows || event.defaultPrevented || !(event.target instanceof Element)
@@ -367,8 +378,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                       onClick={event => { if (!canChangeRows) event.preventDefault(); }}
                       onChange={event => void save({ operation: 'edit', line: action.line, version: snapshot.version, complete: event.target.checked }, event.currentTarget)} />
                   </label>
-                  <div className="gtd-note-actions-text" id={label}><Markdown content={action.text} /></div>
-                  <RowActions label={`Options for action ${action.text}`} actions={[{
+                  <div className="gtd-note-actions-text" id={label}><Markdown content={body} /><ContextLabels names={names} /></div>
+                  <RowActions label={`Options for action ${body}`} actions={[{
                     label: 'Start a thread', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
                     run: () => startThread({ line: action.line, version: snapshot.version, refresh }),
                   }, {
@@ -376,7 +387,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                     run: trigger => void suggestProject(action, snapshot.version, trigger),
                   }, { label: 'Edit…', disabled: !canWrite || editing, run: trigger => {
                     setEditTarget({ line: action.line, version: snapshot.version, trigger });
-                    setDraft(action.text);
+                    setDraft(body);
+                    setContexts(names);
                     setError('');
                     setNotice('');
                   } }]} />

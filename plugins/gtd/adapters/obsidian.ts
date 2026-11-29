@@ -1,6 +1,7 @@
 import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
+import { contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -206,6 +207,23 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   async readActions(target: ActionTarget, signal: AbortSignal) {
     return noteSection.parse(await vaultRpc(this.sdk, 'readNoteSection', this.actionTarget(target), signal));
+  }
+
+  async listContexts(signal: AbortSignal) {
+    const root = this.config.root ?? '';
+    const folder = this.scope(contextsFolder);
+    const generation = this.generation;
+    const inventory = await readVaultInventory(this.sdk, {
+      vaultId: this.config.vaultId, root, folders: [folder], fields: [],
+    }, signal);
+    this.checkGeneration(generation, signal);
+    const names = new Set<string>();
+    for (const { path } of inventory.notes) {
+      if (!immediate(path, folder)) continue;
+      const name = contextName.safeParse(posix.basename(path, '.md'));
+      if (name.success) names.add(name.data);
+    }
+    return { source: this.config.vaultId, names: [...names].sort((a, b) => a.localeCompare(b)), complete: !inventory.incomplete };
   }
 
   async writeActions(target: ActionTarget,

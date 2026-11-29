@@ -3,6 +3,112 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
+import { splitActionContexts } from '../core/contexts.ts';
+
+test('the Actions view reads active projects and Areas and preserves context suffixes across edits', async () => {
+  const root = 'Life';
+  const project = { kind: 'project', source: 'one', id: 'Life/Projects/Bench.md' };
+  const area = 'Life/Areas/Home.md';
+  const section = [
+    '- [x] Buy timber', '  - [ ] Nested task', '- [ ] Measure the boards [[Contexts/Deep Work]]',
+    '- [ ] Pick up the tools [[Contexts/Errands]]',
+  ].join('\n');
+  const sections = new Map([[project.id, section], [area, '- [ ] Replace the filter']]);
+  const hash = 'a'.repeat(64);
+  const attempted: string[] = [];
+  let failArea = false;
+  let limitProject = false;
+  const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Life' }, sdk: { plugins: {
+    async callRpc({ method, input }: any) {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'one', root, name: 'Vault' }], incomplete: false };
+      if (method === 'vaultInventory') {
+        assert.equal(input.root, root);
+        const paths = input.folders?.includes('Life/Contexts')
+          ? ['Life/Contexts/Anna.md', 'Life/Contexts/Deep Work.md', 'Life/Contexts/Errands.md', 'Life/Contexts/Nested/Other.md']
+          : [project.id, area, 'Life/Projects/Deferred/Tools.md', 'Life/Projects/Done/Finished.md'];
+        return {
+          source: { vaultId: 'one', name: 'Vault', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null },
+          folders: ['Life/Projects', 'Life/Areas', 'Life/Areas/Folder', 'Life/Contexts'], incomplete: false,
+          notes: paths.map(path => ({ path, properties: {}, malformed: false })),
+        };
+      }
+      assert.equal(input.heading, 'TODO');
+      assert.ok(sections.has(input.path));
+      if (method === 'readSectionTask') {
+        assert.equal(input.path, project.id);
+        return { text: 'Bring a tape measure [[Contexts/Errands]] [[Contexts/Anna]]' };
+      }
+      if (method === 'readNoteSection') {
+        attempted.push(input.path);
+        if (failArea && input.path === area) throw new Error('private-note-sentinel');
+        if (limitProject && input.path === project.id) throw new Error('synthetic oversized section');
+        return { hash, text: sections.get(input.path) };
+      }
+      assert.equal(method, 'writeNoteSection');
+      assert.equal(input.expectedHash, hash);
+      sections.set(input.path, input.text);
+      return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+    },
+  } } });
+  await plugin(bb);
+  try {
+    assert.deepEqual(await harness.behavior.callRpc('listContexts', null),
+      { source: 'one', names: ['Anna', 'Deep Work', 'Errands'], complete: true });
+    const browse = () => harness.behavior.callRpc('browseActions', null) as Promise<{
+      complete: boolean; nextComplete: boolean; actions: { text: string; next: boolean }[];
+    }>;
+    const result = await browse();
+    assert.equal(result.complete, true);
+    assert.deepEqual(attempted.sort(), [area, project.id].sort());
+    assert.deepEqual(result.actions.map(({ text, next }) => [splitActionContexts(text).body, next]), [
+      ['Nested task', false], ['Measure the boards', true], ['Pick up the tools', false], ['Replace the filter', true],
+    ]);
+    const agentRead = async (name: string, input: object) => {
+      const value = await harness.behavior.callAgentTool(name, input);
+      assert.ok(typeof value !== 'string' && !value.isError);
+      return JSON.parse((value.content[0] as { text: string }).text);
+    };
+    const firstContextPage = await agentRead('gtd_list_contexts', { limit: 2 });
+    assert.deepEqual(firstContextPage, { source: 'one', complete: true, names: ['Anna', 'Deep Work'], nextOffset: 2 });
+    assert.deepEqual((await agentRead('gtd_list_contexts', { offset: firstContextPage.nextOffset })).names, ['Errands']);
+    assert.deepEqual((await agentRead('gtd_browse_actions', { context: 'Errands' })).actions, []);
+    const filtered = await harness.behavior.runCli(['actions', 'browse', '--mode', 'all', '--context', 'Errands', '--json']);
+    assert.equal(filtered.exitCode, 0);
+    assert.deepEqual(JSON.parse(filtered.stdout!).actions.map((action: { text: string }) => action.text), ['Pick up the tools']);
+    const untagged = await harness.behavior.runCli(['actions', 'browse', '--no-context', '--json']);
+    assert.deepEqual(JSON.parse(untagged.stdout!).actions.map((action: { text: string }) => action.text), ['Replace the filter']);
+    const edit = (fields: object) => harness.behavior.callRpc('changeNoteAction', {
+      ...project, operationId: randomUUID(), change: { operation: 'edit', line: 3, version: hash, ...fields },
+    });
+    await edit({ text: 'Measure the oak' });
+    assert.match(sections.get(project.id)!, /Measure the oak \[\[Contexts\/Deep Work\]\]/);
+    const editFromCli = await harness.behavior.runCli(['actions', 'edit', '--kind', project.kind, '--source', project.source,
+      '--id', project.id, '--version', hash, '--line', '3', '--contexts', '["Deep Work","Anna","Anna"]', '--json']);
+    assert.equal(editFromCli.exitCode, 0);
+    await edit({ complete: true });
+    assert.match(sections.get(project.id)!, /\[x\] Measure the oak \[\[Contexts\/Deep Work\]\] \[\[Contexts\/Anna\]\]/);
+    assert.deepEqual((await browse()).actions.filter(action => action.next).map(action => splitActionContexts(action.text).body),
+      ['Pick up the tools', 'Replace the filter']);
+    await agentRead('gtd_edit_action', { ...project, line: 3, version: hash,
+      text: 'Measure the oak [[Contexts/Deep Work]] [[Contexts/Anna]]', contexts: [] });
+    assert.equal(sections.get(project.id)!.split('\n')[2], '- [x] Measure the oak');
+    await harness.behavior.callRpc('changeNoteAction', { ...project, operationId: randomUUID(),
+      change: { operation: 'add', text: 'Bring a tape measure', contexts: ['Errands', 'Anna'] } });
+    assert.match(sections.get(project.id)!, /^- \[ \] Bring a tape measure \[\[Contexts\/Errands\]\] \[\[Contexts\/Anna\]\]/);
+    limitProject = true;
+    const recovered = await browse();
+    assert.equal(recovered.complete, false);
+    assert.equal(recovered.nextComplete, true);
+    assert.deepEqual(recovered.actions.map(action => splitActionContexts(action.text).body),
+      ['Bring a tape measure', 'Replace the filter']);
+    limitProject = false;
+    failArea = true;
+    assert.equal((await browse()).nextComplete, false);
+    const logs = JSON.stringify(harness.inspection.logEntries);
+    assert.match(logs, /GTD actions_browse_notes partial/);
+    assert.doesNotMatch(logs, /private-note-sentinel/);
+  } finally { await harness.lifecycle.dispose(); }
+});
 
 test('action tools and CLI share the TODO section and check its note version before writing', async () => {
   const area = { kind: 'area', source: 'one', id: 'Life/Areas/Home.md' };

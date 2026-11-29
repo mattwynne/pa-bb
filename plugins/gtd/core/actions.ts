@@ -1,14 +1,15 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { z } from 'zod';
 import { actionLine, actionTarget, actionText } from '../contract.ts';
+import { actionContexts, splitActionContexts, withActionContexts } from './contexts.ts';
 
 const actionIdentity = actionTarget.extend({
   line: actionLine,
   version: z.string().regex(/^[a-f0-9]{64}$/),
 });
-const addAction = actionTarget.extend({ text: actionText });
-const editAction = actionIdentity.extend({ text: actionText.optional(), complete: z.boolean().optional() })
-  .refine(input => input.text !== undefined || input.complete !== undefined, 'Supply text or completion status.');
+const addAction = actionTarget.extend({ text: actionText, contexts: actionContexts.optional() });
+const editAction = actionIdentity.extend({ text: actionText.optional(), complete: z.boolean().optional(), contexts: actionContexts.optional() })
+  .refine(input => input.text !== undefined || input.complete !== undefined || input.contexts !== undefined, 'Supply text, contexts or completion status.');
 
 export const actionInputs = { list: actionTarget, add: addAction, edit: editAction, delete: actionIdentity };
 export const actionToolNames = ['gtd_list_actions', 'gtd_add_action', 'gtd_edit_action', 'gtd_delete_action'] as const;
@@ -51,6 +52,17 @@ export function listActions(section: string) {
   return actionSpans(section).map(span => span.action);
 }
 
+export function openActions(section: string, kind: ActionTarget['kind']) {
+  let foundNext = false;
+  return actionSpans(section).flatMap(({ action, itemStart }) => {
+    if (action.complete) return [];
+    const topLevel = itemStart === 0 || section[itemStart - 1] === '\n';
+    const next = kind === 'area' || (!foundNext && topLevel);
+    foundNext ||= next;
+    return [{ line: action.line, text: action.text, next }];
+  });
+}
+
 function removeAction(section: string, span: ActionSpan) {
   const start = span.itemStart === 0 ? 0 : section.lastIndexOf('\n', span.itemStart - 1) + 1;
   const end = section.indexOf('\n', span.itemEnd);
@@ -61,12 +73,12 @@ export function prepareActionProject(section: string, line: number) {
   const span = actionSpans(section).find(span => span.action.line === line);
   if (!span) return { state: 'changed' } as const;
   if (span.itemEnd > span.lineEnd) return { state: 'has_details' } as const;
-  return { state: 'ready', action: span.action.text, text: removeAction(section, span) } as const;
+  return { state: 'ready', action: splitActionContexts(span.action.text).body, text: removeAction(section, span) } as const;
 }
 
 export function changeActions(section: string, change: ActionChange) {
   const newline = section.includes('\r\n') ? '\r\n' : '\n';
-  if (change.operation === 'add') return { text: '- [ ] ' + change.text + (section ? newline + newline + section : '') };
+  if (change.operation === 'add') return { text: '- [ ] ' + withActionContexts(change.text, '', change.contexts) + (section ? newline + newline + section : '') };
 
   const spans = actionSpans(section);
   const span = spans.find(span => span.action.line === change.line);
@@ -81,8 +93,10 @@ export function changeActions(section: string, change: ActionChange) {
     ? section[span.markerStart + 1] : change.complete ? 'x' : ' ';
   const original = section.slice(span.textStart, span.lineEnd);
   const trailingSpace = original.slice(original.trimEnd().length);
+  const text = change.text === undefined && change.contexts === undefined ? original
+    : withActionContexts(change.text ?? splitActionContexts(original).body, original, change.contexts) + trailingSpace;
   return {
     text: section.slice(0, span.markerStart + 1) + marker + section.slice(span.markerStart + 2, span.textStart)
-      + (change.text === undefined ? original : change.text + trailingSpace) + section.slice(span.lineEnd),
+      + text + section.slice(span.lineEnd),
   };
 }

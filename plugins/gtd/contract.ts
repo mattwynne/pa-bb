@@ -1,6 +1,7 @@
 import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { actionContexts, contextName } from './core/contexts.ts';
 import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema } from './core/model.ts';
 export const reference = z.object({
   source: z.string().min(1).max(1100),
@@ -54,9 +55,9 @@ const versionedAction = actionTarget.extend({ line: actionLine, version: noteHas
 export const areaActionInput = reference.extend({
   operationId: z.uuid(),
   change: z.discriminatedUnion('operation', [
-    z.object({ operation: z.literal('add'), text: actionText }).strict(),
-    z.object({ operation: z.literal('edit'), line: actionLine, version: noteHash, complete: z.boolean().optional(), text: actionText.optional() }).strict()
-      .refine(change => change.complete !== undefined || change.text !== undefined, 'Supply text or completion status.'),
+    z.object({ operation: z.literal('add'), text: actionText, contexts: actionContexts.optional() }).strict(),
+    z.object({ operation: z.literal('edit'), line: actionLine, version: noteHash, complete: z.boolean().optional(), text: actionText.optional(), contexts: actionContexts.optional() }).strict()
+      .refine(change => change.complete !== undefined || change.text !== undefined || change.contexts !== undefined, 'Supply text, contexts or completion status.'),
   ]),
 });
 const actionChangeResult = z.discriminatedUnion('outcome', [
@@ -100,6 +101,16 @@ export const rpcContract = defineRpcContract({
     output: correspondenceChangeResult,
   },
   readNextAction: { input: reference, output: nextAction },
+  listContexts: { input: z.null(), output: z.object({
+    source: reference.shape.source, names: z.array(contextName), complete: z.boolean(),
+  }).strict() },
+  browseActions: { input: z.null(), output: z.object({
+    source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(),
+    actions: z.array(z.object({
+      kind: actionTarget.shape.kind, id: reference.shape.id, title: z.string(),
+      line: actionLine.nullable(), text: standardText, next: z.boolean(),
+    }).strict()),
+  }).strict() },
   readNoteActions: { input: actionTarget, output: actionsSnapshot },
   changeNoteAction: { input: noteActionInput, output: noteActionResult },
   suggestActionProjectName: {

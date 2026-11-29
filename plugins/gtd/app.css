@@ -88,11 +88,27 @@
 .gtd-action-content > .gtd-menu { flex: none; margin-inline-start: auto; }
 .gtd-note-actions-text a { text-decoration: underline; }
 .gtd-add-action { display: grid; gap: 8px; margin: 8px 0; }
-.gtd-add-action input {
+.gtd-add-action > input {
   box-sizing: border-box; min-width: 0; padding: 7px 9px;
   border: 1px solid var(--border); border-radius: 6px;
   background: var(--background); color: inherit; font: inherit; font-size: 16px;
 }
+.gtd-view-tabs { display: flex; gap: 12px; box-shadow: inset 0 -1px var(--border); }
+.gtd-view-tabs a { padding: var(--gtd-crumb-padding) 4px; color: var(--muted-foreground); }
+.gtd-view-tabs a[aria-current='page'] { color: var(--foreground); box-shadow: inset 0 -2px var(--primary); font-weight: 600; }
+.gtd-action-browser-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-block: 12px; }
+.gtd-action-browser-filters select { max-width: 100%; background: var(--background); }
+.gtd-action-modes { display: flex; gap: 4px; }
+.gtd-action-modes button[aria-pressed='true'] { background: var(--accent); font-weight: 600; }
+.gtd-action-browser-list > li { border-block-start: 1px solid var(--border); padding-block: 8px; }
+.gtd-action-browser-list p { margin: 0 0 4px; }
+.gtd-action-browser-list .gtd-action-owner { color: var(--muted-foreground); text-decoration: underline; text-underline-offset: 2px; }
+.gtd-context-picker summary { width: fit-content; cursor: pointer; }
+.gtd-context-options { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-block-start: 4px; }
+.gtd-context-options label { display: inline-flex; align-items: center; gap: 4px; }
+.gtd-context-options input { accent-color: var(--primary); }
+.gtd-context-labels { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 4px 0; padding: 0; }
+.gtd-context-labels li { border: 1px solid var(--border); border-radius: 4px; padding-inline: 5px; font-size: 12px; color: var(--muted-foreground); }
 .gtd-list-bar { margin: 14px 0 6px; }
 .gtd-section-header h2 { flex: 1; min-width: 0; }
 .gtd-nav .gtd-section-toggle {
