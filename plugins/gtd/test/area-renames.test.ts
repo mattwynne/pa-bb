@@ -135,6 +135,7 @@ async function setup(paired = false) {
 test('renames a path Area and its supporting tree, preserving plain, native-repaired and nested assignments', async t => {
   const f = await setup(true);
   t.after(() => f.handles.host.harness.lifecycle.dispose());
+  (f.notes.get('Projects/Nested.md')!.area as string[]).splice(1, 0, '[[Elsewhere]]');
   // Historical project-change rows play no role in the Area operation.
   f.handles.host.bb.storage.database().prepare('INSERT INTO project_change_plans(id, created, plan) VALUES(?,?,?)')
     .run(randomUUID(), Date.now(), '{}');
@@ -149,7 +150,7 @@ test('renames a path Area and its supporting tree, preserving plain, native-repa
   assert.deepEqual(f.notes.get('Projects/Active/Legacy.md'), { area: destination, keep: 'other property' });
   assert.equal(f.notes.get('Projects/Done/Repaired.md')?.area, '[[Community Club|Committee]]');
   assert.deepEqual(f.notes.get('Projects/Nested.md')?.area, [
-    toFolder + '/Committee/Minutes.md', '[[Areas/Community Club/Committee/Minutes.md|Agenda]]',
+    toFolder + '/Committee/Minutes.md', '[[Elsewhere]]', '[[Areas/Community Club/Committee/Minutes.md|Agenda]]',
   ]);
   assert.equal(f.notes.get('Projects/NestedFolder.md')?.area, toFolder + '/Committee/');
   assert.equal(f.notes.get('Projects/Unrelated.md')?.area, '[[Elsewhere]]');

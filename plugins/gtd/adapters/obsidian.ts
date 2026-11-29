@@ -5,7 +5,7 @@ import { contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { nextAction, noteSection, inventoryRevision, noteSaveReceipt, standardSaveResult, type areaStandardInput, type createProjectInput, type createProjectResult } from '../contract.ts';
+import { nextAction, noteSection, inventoryRevision, noteSaveReceipt, standardSaveResult, type areaStandardInput, type createProjectResult } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 
@@ -103,37 +103,36 @@ export function areaLookup(root: string, areaFolder: string, notes: Set<string>,
   };
   for (const path of notes) add(path);
   for (const path of folders) if (immediate(path, areaFolder) && !notes.has(path + '.md')) add(path + '/');
-  return (raw: unknown, source: string) => {
-    const refs = Array.isArray(raw) ? raw : [raw];
-    if (!refs.length || refs.length > 8) return;
-    let resolved: string | undefined;
-    for (const ref of refs) {
-      if (typeof ref !== 'string' || !ref.trim() || ref.length > 1024 || ref.startsWith('!')) return;
-      const directory = ref.slice(0, -1);
-      if (within(ref, areaFolder) && (notes.has(ref) ||
-          (ref.endsWith('/') && folders.has(directory) && !notes.has(directory + '.md')))) {
-        if (resolved && resolved !== ref) return;
-        resolved = ref;
-        continue;
-      }
-      let target: string;
-      try { target = decodeURIComponent(ref.trim().replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0]); }
-      catch { return; }
-      if (!target || target.includes('#') || /[\\\x00-\x1f\x7f]/.test(target) || /^[A-Za-z][\w+.-]*:/.test(target) || target.startsWith('//')) return;
-      target = target.replace(/^\//, '').replace(/\/$/, '');
-      let match: string | null | undefined;
-      if (target.includes('/')) {
-        const relative = target.startsWith('./') || target.startsWith('../');
-        const path = posix.normalize(relative ? posix.join(posix.dirname(source), target)
-          : root && !target.startsWith(root + '/') ? root + '/' + target : target);
-        const note = path.endsWith('.md') ? path : path + '.md';
-        match = notes.has(note) ? note : folders.has(path) ? path + '/' : undefined;
-      } else match = names.get(target.replace(/\.md$/, '').toLocaleLowerCase('und'));
-      if (!match || !within(match, areaFolder) || (resolved && resolved !== match)) return;
-      resolved = match;
+  return (ref: unknown, source: string): string | undefined => {
+    if (typeof ref !== 'string' || !ref.trim() || ref.length > 1024 || ref.startsWith('!')) return;
+    const directory = ref.slice(0, -1);
+    if (within(ref, areaFolder) && (notes.has(ref) ||
+        (ref.endsWith('/') && folders.has(directory) && !notes.has(directory + '.md')))) {
+      return ref;
     }
-    return resolved;
+    let target: string;
+    try { target = decodeURIComponent(ref.trim().replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0]); }
+    catch { return; }
+    if (!target || target.includes('#') || /[\\\x00-\x1f\x7f]/.test(target) || /^[A-Za-z][\w+.-]*:/.test(target) || target.startsWith('//')) return;
+    target = target.replace(/^\//, '').replace(/\/$/, '');
+    let match: string | null | undefined;
+    if (target.includes('/')) {
+      const relative = target.startsWith('./') || target.startsWith('../');
+      const path = posix.normalize(relative ? posix.join(posix.dirname(source), target)
+        : root && !target.startsWith(root + '/') ? root + '/' + target : target);
+      const note = path.endsWith('.md') ? path : path + '.md';
+      match = notes.has(note) ? note : folders.has(path) ? path + '/' : undefined;
+    } else match = names.get(target.replace(/\.md$/, '').toLocaleLowerCase('und'));
+    if (!match || !within(match, areaFolder)) return;
+    return match;
   };
+}
+
+export function resolveAreaDeclaration(resolve: ReturnType<typeof areaLookup>, raw: unknown, source: string): string[] {
+  const refs = Array.isArray(raw) ? raw : [raw];
+  if (refs.length > 8) return [];
+  const matches = refs.map(ref => resolve(ref, source));
+  return matches.every(match => match !== undefined) ? matches : [];
 }
 
 // Request-local file evidence used by explicit changes.
@@ -147,13 +146,12 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   invalidate() { this.generation++; }
 
-  async createProject(input: z.infer<typeof createProjectInput>, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
+  async createProject(input: { source: string; areaIds: string[]; name: string; operationId: string }, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
     const { vaultId, root = '', areasFolder, folder } = this.config;
+    const { areaIds } = input;
     if (input.source !== vaultId || !areasFolder) throw new GtdError('invalid_source');
     const areaFolder = this.scope(areasFolder);
     const projectFolder = this.scope(folder);
-    const areaPath = input.id.replace(/\/$/, '');
-    if (!relativeFolder.safeParse(areaPath).success || !immediate(areaPath, areaFolder)) throw new GtdError('invalid_source');
     const id = `${projectFolder}/${input.name}.md`;
     if (!relativeFolder.safeParse(id).success) throw new GtdError('invalid_source');
     const generation = this.generation;
@@ -163,10 +161,14 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     }, signal);
     const notes = new Set(inventory.notes.map(note => note.path));
     const folders = new Set(inventory.folders);
-    if (inventory.incomplete || !folders.has(projectFolder) ||
-        (input.id.endsWith('/') ? !folders.has(areaPath) || notes.has(areaPath + '.md')
-          : !areaPath.endsWith('.md') || !inventory.notes.some(note => note.path === areaPath && !note.malformed)) ||
-        areaLookup(root, areaFolder, notes, folders)(input.id, id) !== input.id) throw new GtdError('invalid_source');
+    if (inventory.incomplete || !folders.has(projectFolder) || !areaIds.length) throw new GtdError('invalid_source');
+    const resolve = areaLookup(root, areaFolder, notes, folders);
+    for (const areaId of areaIds) {
+      const areaPath = areaId.replace(/\/$/, '');
+      if (!relativeFolder.safeParse(areaPath).success || !immediate(areaPath, areaFolder) ||
+          (!areaId.endsWith('/') && !inventory.notes.some(note => note.path === areaId && !note.malformed)) ||
+          resolve(areaId, id) !== areaId) throw new GtdError('invalid_source');
+    }
     if (notes.has(id) || folders.has(id)) return { state: 'exists' };
 
     await beforeSave();
@@ -174,7 +176,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     try {
       const result = noteSaveReceipt.extend({ reason: z.literal('conflict').optional() }).parse(await vaultRpc(this.sdk, 'createNote', {
         vaultId, path: id, operationId: input.operationId,
-        text: `---\narea: ${JSON.stringify(input.id)}\n---\n`,
+        text: `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n`,
       }, signal));
       if (result.operationId !== input.operationId || result.outcome === 'uncertain') return { state: 'uncertain' };
       if (result.outcome === 'not_saved') return { state: result.reason === 'conflict' ? 'exists' : 'blocked' };
@@ -358,8 +360,9 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
             if (malformed && badProjects.length < 12) badProjects.push(path);
           } else if (project) {
             if (this.config.areasFolder && !projectWarnings.has('source_partial') && !projectWarnings.has('duplicate_id')) {
-              const areaId = resolveArea(properties.area, path);
-              if (areaId) project.areaId = areaId;
+              const ids = [...new Set(resolveAreaDeclaration(resolveArea, properties.area, path))];
+              if (ids[0]) project.areaId = ids[0];
+              if (ids.length > 1) project.areaIds = ids;
             }
             projectRows.push(project);
             this.evidence?.owners.set(path, properties);

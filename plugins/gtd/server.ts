@@ -3,7 +3,7 @@ import { nameActionProject } from './core/action-project-name.ts';
 import { actionBrowseSurfaces, actionBrowseToolNames, actionCommands, registerActionTools } from './core/action-tools.ts';
 import { actionToolNames, changeActions, listActions, openActions, prepareActionProject, type ActionChange, type ActionTarget } from './core/actions.ts';
 import { splitActionContexts } from './core/contexts.ts';
-import { enclosingArea } from './core/area-presentation.ts';
+import { projectAreas } from './core/area-presentation.ts';
 import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from './core/correspondence.ts';
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
@@ -120,7 +120,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select: () => Pro
   const createProject = (input: z.infer<typeof createProjectInput>, signal: AbortSignal) => withWrite(async () => {
     try {
       const selection = await configured('projectsFolder', true);
-      const result = await renames.withArea(input, () => backendFor(selection).createProject(input, signal, async () => {
+      const result = await renames.withArea(input, () => backendFor(selection).createProject({ ...input, areaIds: [input.id] }, signal, async () => {
         const latest = await configured('projectsFolder', true);
         if (closing || signal.aborted) throw new GtdError('cancelled');
         if (selection.key !== latest.key) throw new GtdError('invalid_source');
@@ -182,21 +182,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select: () => Pro
         const prepared = prepareActionProject(text, input.line);
         if (prepared.state !== 'ready') return { state: prepared.state };
 
-        let areaId = input.id;
+        let areaIds = [input.id];
         if (input.kind === 'project') {
           const { projects, areas } = await backend.readBoth(signal);
           const project = projects.projects.find(project => project.id === input.id);
-          const area = enclosingArea(areas.areas, project?.areaId);
-          if (!area) return { state: 'no_area' };
-          areaId = area.id;
+          areaIds = projectAreas(areas.areas, project).map(area => area.id);
+          if (!areaIds.length) return { state: 'no_area' };
         }
         const ensureCurrent = async () => {
           if ((await configured('projectsFolder', true)).key !== selection.key) throw new GtdError('invalid_source');
           if (closing || signal.aborted) throw new GtdError('cancelled');
         };
-        return await renames.withArea({ source: input.source, id: areaId }, async () => {
+        return await renames.withAreas(input.source, areaIds, async () => {
           const result = await backend.createProject({
-            source: input.source, id: areaId, name: input.name, operationId: input.operationId,
+            source: input.source, areaIds, name: input.name, operationId: input.operationId,
           }, signal, async () => {
             if ((await backend.readActions(input, signal)).hash !== hash) throw new ActionChangedError();
             await ensureCurrent();
@@ -455,14 +454,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select: () => Pro
     }});
   }
   changeTool(changeNames[0],browseInput,'Browse the selected Areas folder one level at a time. Pass an exact returned folder path to discover nested Area note targets. Distinguish identical names by full path. Read only.',changes.browse);
-  changeTool(changeNames[1],prepareInput,'Prepare one explicitly requested project change. Use the exact source and project ID and the complete owner note read hash. Set areaPath to the exact Area note path (null clears), OR status to the destination status folder. Returns a private plan. Use for a requested preview. For a direct requested change use gtd_change_project.',changes.prepare);
+  changeTool(changeNames[1],prepareInput,'Prepare one explicitly requested project change. Use the exact source and project ID and the complete owner note read hash. Set areaPaths to the complete list of exact Area paths ([] clears), or status to the destination status folder. areaPath is also accepted for a single Area note (null clears). Returns a private plan. Use for a requested preview. For a direct requested change use gtd_change_project.',changes.prepare);
   changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reads Obsidian’s durable move receipts. With finishLinks:true, resume a companion folder step that never started after the note move was confirmed, and reconcile captured conversations after both moves are confirmed. Inspect an uncertain receipt before starting another change.',changes.check);
   changeTool(changeNames[3], deferInput, 'Explicitly defer one project in the configured GTD source. Supply the exact project ID and a local calendar date (YYYY-MM-DD). Moves the project to Deferred, verifies existing links and the top-level defer-until field. Use the current Deferred ID to change the date. After uncertainty, inspect the returned operation IDs and retry only the same request to reconcile it.', async (input, signal) => {
     invalidate();
     try { return await changes.defer(input, signal); }
     finally { invalidate(); }
   });
-  changeTool(changeNames[4], changeInput, 'Apply one requested project change directly. Use its exact source and ID. Set areaPath to the exact Area note path (null clears), or status to a status folder. Keep the returned plan ID for recovery.', changes.change);
+  changeTool(changeNames[4], changeInput, 'Apply one requested project change directly. Use its exact source and ID. Set areaPaths to the complete list of exact Area paths ([] clears), or status to a status folder. areaPath is also accepted for a single Area note (null clears). Keep the returned plan ID for recovery.', changes.change);
   changeTool(changeNames[5], applyInput, 'Apply a previously reviewed GTD project change once. Supply its exact plan ID. Inspect any unconfirmed result before taking further action.', changes.apply);
   const renameTool = 'gtd_rename_area';
   bb.agents.registerTool({
@@ -661,9 +660,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select: () => Pro
         (input.areaId !== null && !areas.areas.some(area => area.id === input.areaId)))
       throw new GtdError('invalid_source');
     if (!projects.complete || !areas.complete) return [];
-    const matches = projects.projects.filter(project =>
-      (input.status === 'all' || project.status === input.status) &&
-      (enclosingArea(areas.areas, project.areaId)?.id ?? null) === input.areaId);
+    const matches = projects.projects.filter(project => {
+      if (input.status !== 'all' && project.status !== input.status) return false;
+      const assigned = projectAreas(areas.areas, project);
+      return input.areaId === null ? assigned.length === 0 : assigned.some(area => area.id === input.areaId);
+    });
     const backend = backendFor(selection);
     const result = await lookupAreaCorrespondence(matches.map(project => project.id), async id => {
       try { return (await backend.readCorrespondence({ source: input.source, id }, signal)).active; }

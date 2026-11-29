@@ -78,7 +78,7 @@ test('GTD registers a navigation panel and keeps area, project and thread action
   expect(slot.getByRole('link', { name: 'Areas' }).getAttribute('href')).toBe(panelHref(areasIndex));
   expect(slot.queryByLabelText('Actions for area Learning')).toBeNull();
   fireEvent.click(slot.getByLabelText(`Actions for project ${project.title}`));
-  expect(slot.getByRole('button', { name: 'Move to Area…' })).toBeTruthy();
+  expect(slot.getByRole('button', { name: 'Edit Areas…' })).toBeTruthy();
   expect(slot.getByRole('button', { name: 'Mark as done' })).toBeTruthy();
   expect(slot.queryByRole('button', { name: 'Rename' })).toBeNull();
   slot.lifecycle.unmount();

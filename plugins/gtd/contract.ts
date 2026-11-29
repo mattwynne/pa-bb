@@ -2,7 +2,7 @@ import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, pr
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { actionContexts, contextName } from './core/contexts.ts';
-import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema } from './core/model.ts';
+import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
 export const reference = z.object({
   source: z.string().min(1).max(1100),
   id: z.string().min(1).max(1024).describe('Exact path ID returned by the GTD inventory.'),
@@ -18,7 +18,7 @@ export const projectName = z.string().trim().min(1).max(240).refine(value =>
 export const projectActionInput = reference.extend({
   change: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('done') }).strict(),
-    z.object({ kind: z.literal('area'), areaPath: z.string().min(1).max(1024) }).strict(),
+    z.object({ kind: z.literal('area'), areaPaths: areaIdsSchema }).strict(),
     z.object({ kind: z.literal('rename'), name: projectName }).strict(),
   ]),
 });

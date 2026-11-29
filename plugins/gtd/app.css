@@ -206,7 +206,7 @@
 .gtd-project-dialog form, .gtd-project-dialog label { display: grid; gap: 12px; }
 .gtd-project-dialog label { gap: 6px; }
 .gtd-project-dialog h2 { font-size: 16px; font-weight: 600; margin: 0; }
-.gtd-project-dialog input {
+.gtd-project-dialog input:not([type="checkbox"]) {
   min-width: 0;
   padding: 7px 9px;
   border: 1px solid var(--border);
@@ -216,6 +216,10 @@
   font: inherit;
   font-size: 16px;
 }
+.gtd-area-options { min-width: 0; margin: 0; padding: 0; border: 0; }
+.gtd-area-options label { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow-wrap: anywhere; }
+.gtd-area-options input { flex: none; accent-color: var(--primary); }
+.gtd-area-options p { margin: 8px 0 0; color: var(--muted-foreground); }
 .gtd-create-description { margin: 0; overflow-wrap: anywhere; }
 .gtd-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .gtd-edit-actions button { padding-inline: 12px; }

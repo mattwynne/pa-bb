@@ -129,11 +129,11 @@ test('correspondence reads scoped landing-note links and routes saved URLs to bo
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
-test('Area mail only reads the selected Area and status, including nested Area assignments', async () => {
-  const note = (path: string, properties: Record<string, string> = {}) => ({ path, properties, malformed: false });
+test('Area mail filters by status and includes projects in each assigned Area', async () => {
+  const note = (path: string, properties: Record<string, unknown> = {}) => ({ path, properties, malformed: false });
   const notes = [
     note('Areas/Learning.md'), note('Areas/Learning/Nested.md'), note('Areas/Home.md'),
-    note('Projects/Active/Matches.md', { area: 'Areas/Learning/Nested.md' }),
+    note('Projects/Active/Matches.md', { area: ['Areas/Learning/Nested.md', 'Areas/Home.md', 'Areas/Learning.md'] }),
     note('Projects/Active/Other.md', { area: 'Areas/Home.md' }),
     note('Projects/Done/Finished.md', { area: 'Areas/Learning.md' }),
     note('Projects/Active/Unassigned.md'),
@@ -169,10 +169,16 @@ test('Area mail only reads the selected Area and status, including nested Area a
     const first = await Promise.all([rpc('readAreaMailStatus', area), rpc('readAreaMailStatus', area)]);
     for (const rows of first) assert.deepEqual(rows, [{ id: 'Projects/Active/Matches.md', state: 'unread' }]);
     assert.deepEqual(await rpc('readAreaMailStatus', { ...area, areaId: null }), [{ id: 'Projects/Active/Unassigned.md', state: 'clear' }]);
+    assert.deepEqual(await rpc('readAreaMailStatus', { ...area, areaId: 'Areas/Home.md' }), [
+      { id: 'Projects/Active/Matches.md', state: 'unread' }, { id: 'Projects/Active/Other.md', state: 'clear' },
+    ]);
     await assert.rejects(rpc('readAreaMailStatus', { ...area, source: 'wrong' }));
     incomplete = true;
     assert.deepEqual(await rpc('readAreaMailStatus', area), []);
-    assert.deepEqual(paths, [...Array(4).fill('Projects/Active/Matches.md'), ...Array(4).fill('Projects/Active/Unassigned.md')]);
+    assert.equal(paths.filter(path => path === 'Projects/Active/Matches.md').length, 8);
+    assert.equal(paths.filter(path => path === 'Projects/Active/Other.md').length, 4);
+    assert.equal(paths.filter(path => path === 'Projects/Active/Unassigned.md').length, 4);
+    assert.equal(paths.length, 16);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
@@ -341,8 +347,9 @@ test('creating a project uses the exact selected Area and never retries an uncer
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
-test('action conversion creates in the owning Area before removing the versioned action', async () => {
+test('action conversion creates in the owning Areas before removing the versioned action', async () => {
   const area = 'Areas/Learning.md';
+  const other = 'Areas/Family.md';
   const project = 'Projects/Active/Workshop.md';
   const projectId = 'Projects/Pack workshop tools.md';
   const source = { vaultId: 'one', name: 'Example', lastSuccess: null, cloudConnected: false, enabled: false, phase: 'paused', failure: null };
@@ -352,6 +359,7 @@ test('action conversion creates in the owning Area before removing the versioned
   for (const scenario of ['area', 'project', 'stale', 'concurrent_edit', 'exists', 'create_uncertain', 'remove_conflict', 'remove_uncertain', 'details', 'bad_name', 'agent_failed', 'undo_changed'] as const) {
     const kind = scenario === 'project' ? 'project' : 'area';
     const id = kind === 'project' ? project : area;
+    const assignment = kind === 'project' ? [area, other] : area;
     const writes: string[] = [];
     const workerCalls: string[] = [];
     const worker = makeThreadResponse({ id: 'naming-worker', status: 'idle', visibility: 'hidden' });
@@ -381,7 +389,8 @@ test('action conversion creates in the owning Area before removing the versioned
         plugins: { callRpc: async (args: any) => {
         if (args.method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'Example' }], incomplete: false };
         if (args.method === 'vaultInventory') return { source, folders: ['Projects', 'Areas'], incomplete: false,
-          notes: [{ path: area, properties: {}, malformed: false }, { path: project, properties: { area }, malformed: false },
+          notes: [{ path: area, properties: {}, malformed: false }, { path: other, properties: {}, malformed: false },
+            { path: project, properties: { area: [area, other] }, malformed: false },
             ...(scenario === 'exists' ? [{ path: projectId, properties: {}, malformed: false }] : [])] };
         if (args.method === 'readNoteSection') {
           assert.equal(args.input.path, id);
@@ -393,7 +402,7 @@ test('action conversion creates in the owning Area before removing the versioned
         const { operationId } = args.input;
         if (args.method === 'createNote') {
           assert.equal(args.input.path, projectId);
-          assert.equal(args.input.text, `---\narea: ${JSON.stringify(area)}\n---\n`);
+          assert.equal(args.input.text, `---\narea: ${JSON.stringify(assignment)}\n---\n`);
           if (scenario === 'create_uncertain') throw new Error('private provider content');
         } else {
           assert.equal(args.method, 'writeNoteSection');

@@ -3,14 +3,19 @@ import { z } from 'zod';
 export const statuses = ['active', 'deferred', 'someday', 'done'] as const;
 export const statusSchema = z.enum(statuses);
 export type ProjectStatus = z.infer<typeof statusSchema>;
+export const areaIdsSchema = z.array(z.string().min(1).max(1024)).max(8);
 export const projectSchema = z.object({
   // Backend-owned identity within the selected source, not a BB project ID.
   id: z.string().min(1).max(1024),
   title: z.string().min(1).max(240),
   status: statusSchema,
   areaId: z.string().min(1).max(1024).optional(),
+  areaIds: areaIdsSchema.optional(),
 }).strict();
 export type Project = z.infer<typeof projectSchema>;
+export function projectAreaIds(project?: Project): readonly string[] {
+  return project?.areaIds ?? (project?.areaId ? [project.areaId] : []);
+}
 export const sourceSchema = z.object({
   backend: z.string().min(1).max(64), id: z.string().min(1).max(128),
   name: z.string().min(1).max(240), scope: z.string().min(1).max(1024),
@@ -66,7 +71,7 @@ export const pageSchema = z.object({
 }).strict();
 export type ProjectPage = z.infer<typeof pageSchema>;
 
-export const areaSchema = projectSchema.omit({ status: true, areaId: true });
+export const areaSchema = projectSchema.omit({ status: true, areaId: true, areaIds: true });
 export type Area = z.infer<typeof areaSchema>;
 export const areaSnapshotSchema = snapshotSchema.omit({ projects: true }).extend({ areas: z.array(areaSchema).max(5000) });
 export type AreaSnapshot = z.infer<typeof areaSnapshotSchema>;

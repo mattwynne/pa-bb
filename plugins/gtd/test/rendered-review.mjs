@@ -139,7 +139,7 @@ try {
     let workshopArchived = false;
     let unread = 2, areaUnread = true;
     const homeArea = mode === 'project-actions' ? { id: 'Areas/🏡 Home.md', title: '🏡 Home' } : { id: 'Areas/Home.md', title: 'Home' };
-    let assignedArea = 'Areas/Learning.md', projectStatus = 'active', projectId = `Projects/${title}.md`;
+    let assignedAreas = ['Areas/Learning.md'], projectStatus = 'active', projectId = `Projects/${title}.md`;
     const standardSaves = [];
     let standardText = 'Practice weekly.', standardHash = 'a'.repeat(64);
     const standardReads = [];
@@ -237,12 +237,12 @@ try {
         inventoryReads++;
         await heldRead;
         if (failInventory) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
-        const projects = mode === 'empty' ? [] : [{ id: projectId, title, status: projectStatus, areaId: assignedArea }];
+        const projects = mode === 'empty' ? [] : [{ id: projectId, title, status: projectStatus, areaId: assignedAreas[0], ...(assignedAreas.length > 1 ? { areaIds: assignedAreas } : {}) }];
         if (extraProject) projects.push(extraProject);
         if (mode === 'area-mail') projects.push(
-          { id: 'Projects/Unknown.md', title: 'Unknown mail', status: 'active', areaId: assignedArea },
-          { id: 'Projects/Clear.md', title: 'Read mail', status: 'active', areaId: assignedArea },
-          { id: 'Projects/Skipped.md', title: 'Skipped check', status: 'active', areaId: assignedArea },
+          { id: 'Projects/Unknown.md', title: 'Unknown mail', status: 'active', areaId: assignedAreas[0] },
+          { id: 'Projects/Clear.md', title: 'Read mail', status: 'active', areaId: assignedAreas[0] },
+          { id: 'Projects/Skipped.md', title: 'Skipped check', status: 'active', areaId: assignedAreas[0] },
         );
         const areas = [{ id: 'Areas/Learning.md', title: 'Learning' }];
         if (mode === 'empty') areas.length = 0;
@@ -252,9 +252,9 @@ try {
         if (mode === 'browser-flow') {
           areas.push({ id: 'Areas/Empty #50% 木/', title: 'Empty Area' });
           projects.push(
-            { id: 'Projects/Someday/Bench.md', title: 'Build a bench', status: 'someday', areaId: assignedArea },
+            { id: 'Projects/Someday/Bench.md', title: 'Build a bench', status: 'someday', areaId: assignedAreas[0] },
             { id: 'Projects/Done/Hammer.md', title: 'Find a hammer', status: 'done', areaId: 'Areas/Home.md' },
-            { id: 'Projects/Deferred/Plane.md', title: 'Restore a plane', status: 'deferred', areaId: assignedArea },
+            { id: 'Projects/Deferred/Plane.md', title: 'Restore a plane', status: 'deferred', areaId: assignedAreas[0] },
           );
         }
         if (mode === 'area-boundary') {
@@ -291,7 +291,7 @@ try {
       }
       if (method === 'suggestActionProjectName' || method === 'createProjectFromAction') {
         assert.equal(input.kind, 'area');
-        assert.equal(input.id, assignedArea);
+        assert.equal(input.id, assignedAreas[0]);
         assert.equal(input.version, actionVersion);
         const action = areaActions.find(action => action.line === input.line);
         assert.equal(action?.text, 'Prepare the [workshop](https://example.com/workshop)');
@@ -427,8 +427,8 @@ try {
       if (method === 'changeProject') {
         projectChanges.push(input.change);
         if (input.change.kind === 'area') {
-          assignedArea = input.change.areaPath;
-          result = { state: 'assigned', message: 'Project assigned locally. iCloud sync is pending.' };
+          assignedAreas = input.change.areaPaths;
+          result = { state: 'assigned', message: 'Project Areas saved locally. iCloud sync is pending.' };
         } else if (input.change.kind === 'rename') {
           title = input.change.name;
           projectId = `${projectId.slice(0, projectId.lastIndexOf('/'))}/${title}.md`;
@@ -851,7 +851,7 @@ try {
       let resume;
       heldRead = new Promise(resolve => { resume = resolve; });
       const before = inventoryReads;
-      extraProject = { id: 'Projects/New project.md', title: 'New project', status: 'active', areaId: assignedArea };
+      extraProject = { id: 'Projects/New project.md', title: 'New project', status: 'active', areaId: assignedAreas[0] };
       publish(1);
       publish(2);
       for (let attempt = 0; inventoryReads === before && attempt < 60; attempt++)
@@ -1500,14 +1500,35 @@ try {
         }
       };
       await project.waitFor();
-      await activate('Move to Area…');
-      const move = nav.getByRole('dialog', { name: 'Move to Area' });
-      await move.getByRole('combobox', { name: 'Area' }).selectOption(homeArea.id);
-      await move.getByRole('button', { name: 'Move', exact: true }).click();
-      await nav.getByText('Project assigned locally. iCloud sync is pending.').waitFor();
-      assert.deepEqual(projectChanges, [{ kind: 'area', areaPath: homeArea.id }]);
+      await activate('Edit Areas…');
+      const areaEditor = nav.getByRole('dialog', { name: 'Edit Areas' });
+      const currentArea = areaEditor.getByRole('checkbox', { name: 'Learning' });
+      const additionalArea = areaEditor.getByRole('checkbox', { name: homeArea.title });
+      assert.ok(await currentArea.isChecked());
+      assert.ok(await areaEditor.getByRole('button', { name: 'Save Areas' }).isDisabled());
+      if (width === 390) await additionalArea.check();
+      else {
+        await additionalArea.focus();
+        await page.keyboard.press('Space');
+      }
+      await page.screenshot({ path: join(artifacts, `edit-areas-${width}.png`) });
+      await areaEditor.getByRole('button', { name: 'Save Areas', exact: true }).click();
+      await nav.getByText('Project Areas saved locally. iCloud sync is pending.').waitFor();
+      assert.deepEqual(projectChanges, [{ kind: 'area', areaPaths: ['Areas/Learning.md', homeArea.id] }]);
+      await project.waitFor();
+      await switchArea(homeArea.title);
+      await project.click();
+      await nav.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Learning' }).waitFor();
+      await nav.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: homeArea.title }).waitFor();
       await switchArea(homeArea.title);
       await project.waitFor();
+      await activate('Edit Areas…');
+      assert.ok(await additionalArea.isChecked());
+      await currentArea.uncheck();
+      await areaEditor.getByRole('button', { name: 'Save Areas' }).click();
+      await areaEditor.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => !document.querySelector('.gtd-project-row .gtd-row-action[disabled]'));
+      assert.deepEqual(projectChanges.at(-1), { kind: 'area', areaPaths: [homeArea.id] });
       await activate('Mark as done');
       const confirm = nav.getByRole('dialog', { name: 'Mark as done' });
       await confirm.getByText(/archive all its linked BB threads/).waitFor();

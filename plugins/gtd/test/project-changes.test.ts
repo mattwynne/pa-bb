@@ -287,6 +287,29 @@ test('Area browsing, preview, version-checked assignment, clear, and failed-writ
   assert.equal(Object.hasOwn(f.docs.get(owner)!, 'area'), false);
 });
 
+test('multi-Area changes validate and verify the whole assignment, including after a status move', async t => {
+  const f = await setup();
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  const other = 'Areas/Family.md';
+  f.docs.set(other, {});
+  const paths = [area, other];
+  const result = await f.tool('gtd_change_project', { source, id: owner, areaPaths: [...paths, area] });
+  assert.equal(result.state, 'verified');
+  assert.deepEqual(result.observedAreas, paths);
+  assert.deepEqual(f.docs.get(owner)!.area, paths);
+
+  // A relative reference must retain its target when the note moves into a status folder.
+  f.docs.get(owner)!.area = ['../Areas/Work/Example.md', '[[Family]]'];
+  const moved = await f.tool('gtd_change_project', { source, id: owner, status: 'done' });
+  assert.equal(moved.state, 'links_verified');
+  assert.deepEqual(f.docs.get(done)!.area, paths);
+
+  const clears = await f.tool('gtd_change_project', { source, id: done, areaPaths: [] });
+  assert.equal(clears.state, 'verified');
+  assert.deepEqual(clears.observedAreas, []);
+  assert.equal(Object.hasOwn(f.docs.get(done)!, 'area'), false);
+});
+
 test('deferral moves directly, verifies the date, and uses the current ID for later changes', async t => {
   const f = await setup();
   t.after(() => f.handles.host.harness.lifecycle.dispose());

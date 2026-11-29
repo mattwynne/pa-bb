@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { noteEvidence, ObsidianBackend, readVaultInventory, relativeFolder, vaultOptions, type ProjectEvidence } from '../adapters/obsidian.ts';
 import { readThreadReferences } from './thread-references.ts';
-import { statuses } from './model.ts';
+import { areaIdsSchema, projectAreaIds, statuses } from './model.ts';
 import { projectActionInput, reference } from '../contract.ts';
 import { noteSaveReceipt } from '../contract.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -46,9 +46,10 @@ const changeParameters = z.object({
   source: z.string().min(1).max(128),
   id: relativeFolder,
   areaPath: relativeFolder.nullable().optional(),
+  areaPaths: areaIdsSchema.optional(),
   status: z.enum(statuses).optional(),
 }).strict();
-const oneChange = (x: z.infer<typeof changeParameters>) => (x.areaPath !== undefined) !== (x.status !== undefined);
+const oneChange = (x: z.infer<typeof changeParameters>) => [x.areaPath, x.areaPaths, x.status].filter(value => value !== undefined).length === 1;
 export const prepareInput = changeParameters.extend({ expectedHash: hash }).refine(oneChange, 'Choose exactly one change.');
 export const changeInput = changeParameters.refine(oneChange, 'Choose exactly one change.');
 export const applyInput = z.object({ planId: z.string().uuid() }).strict();
@@ -95,9 +96,11 @@ type Plan = {
   owner: string;
   expectedHash: string;
   areaPath?: string | null;
+  areaPaths?: string[];
   destination?: string;
   project?: z.infer<typeof projectMove>;
   originalArea?: string;
+  originalAreas?: string[];
   settled?: true;
   threads: string[];
   direct?: true;
@@ -108,6 +111,15 @@ type Plan = {
   areaOperation?: string;
   status?: string;
 };
+const assignmentPaths = (plan: Plan) => plan.areaPaths ?? (plan.areaPath ? [plan.areaPath] : []);
+const originalAreaPaths = (plan: Plan) => plan.originalAreas ?? (plan.originalArea ? [plan.originalArea] : []);
+const areaValue = (paths: string[]) => paths.length === 1 ? paths[0] : paths;
+function assignmentMatches(plan: Plan, props: Record<string, unknown>, observed: readonly string[]) {
+  const paths = assignmentPaths(plan);
+  return paths.length
+    ? isDeepStrictEqual(props.area, areaValue(paths)) && isDeepStrictEqual(observed, paths)
+    : !Object.hasOwn(props, 'area') && observed.length === 0;
+}
 type Deferral = {
   owner: string;
   destination: string;
@@ -183,7 +195,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
   async function observeNote(vaultId: string, path: string, signal: AbortSignal, operationId?: string) {
     return noteEvidence.parse(await rpc('noteEvidence', { vaultId, path, operationId }, signal));
   }
-  async function writeProperties(vaultId: string, path: string, expectedHash: string, change: {set?: Record<string, string>; remove?: string[]}, signal: AbortSignal, operationId?: string) {
+  async function writeProperties(vaultId: string, path: string, expectedHash: string, change: {set?: Record<string, string | string[]>; remove?: string[]}, signal: AbortSignal, operationId?: string) {
     const result = noteSaveReceipt.parse(await rpc('writeProperties',
       { vaultId, path, expectedHash, operationId, ...change }, signal));
     if (operationId && result.operationId !== operationId) refuse('Unexpected property write receipt.');
@@ -193,6 +205,18 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     const result = await readVaultInventory(bb.sdk, { vaultId: s.source, root: s.root, folders: [posix.dirname(path)], fields: ['title'] }, signal);
     if (result.incomplete || result.notes.filter(note => note.path === path && !note.malformed).length !== 1)
       refuse('The exact Area note was not confirmed.');
+  }
+  async function confirmAreaTarget(s: Awaited<ReturnType<typeof scope>>, path: string, signal: AbortSignal) {
+    const target = path.replace(/\/$/, '');
+    if (!relativeFolder.safeParse(target).success || !target.startsWith(s.areas + '/'))
+      refuse('Select an exact Area target under the configured Areas folder.');
+    if (!path.endsWith('/')) {
+      if (!path.endsWith('.md')) refuse('Select an exact Area note or folder.');
+      return confirmArea(s, path, signal);
+    }
+    const result = await readVaultInventory(bb.sdk, { vaultId: s.source, root: s.root, folders: [posix.dirname(target)], fields: [] }, signal);
+    if (result.incomplete || !result.folders.includes(target) || result.notes.some(note => note.path === target + '.md'))
+      refuse('The exact Area folder was not confirmed.');
   }
   async function browse(input: z.infer<typeof browseInput>, signal: AbortSignal) {
     const s = await scope();
@@ -245,21 +269,14 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     const now = Date.now();
     const id = operationId(now);
     let next;
-    if ('areaPath' in input && input.areaPath !== undefined) {
+    if ('areaPath' in input && input.areaPath !== undefined || 'areaPaths' in input && input.areaPaths !== undefined) {
       p.areaPath = input.areaPath;
-      if (input.areaPath !== null) {
-        if (/[\[\]#|%]/.test(input.areaPath))
-          refuse('This path contains link syntax and cannot be used as a literal Area declaration.');
-        if (!input.areaPath.startsWith(s.areas + '/') || !input.areaPath.endsWith('.md'))
-          refuse('Select an exact Markdown target under the configured Areas folder.');
-        await confirmArea(s, input.areaPath, signal);
-      }
-      const props = e.owners.get(owner)!;
-      if (
-        input.areaPath === null
-          ? !Object.hasOwn(props, 'area')
-          : props.area === input.areaPath && item.areaId === input.areaPath
-      )
+      p.areaPaths = input.areaPaths === undefined ? undefined : [...new Set(input.areaPaths)];
+      const paths = assignmentPaths(p);
+      if (p.areaPath && (!p.areaPath.endsWith('.md') || /[\[\]#|%]/.test(p.areaPath)))
+        refuse('Select an exact Area note path without link syntax.');
+      for (const path of paths) await confirmAreaTarget(s, path, signal);
+      if (assignmentMatches(p, e.owners.get(owner)!, projectAreaIds(item)))
         return { state: 'already_complete', owner };
       next = { tool: 'gtd_apply_project_change' as const, input: { planId: id } };
     } else {
@@ -286,8 +303,9 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       if (p.destination === owner && item.status === p.status) return { state: 'already_complete', owner };
       if (!relativeFolder.safeParse(p.destination).success) refuse('Use a shorter project name.');
       p.originalArea = item.areaId;
+      p.originalAreas = item.areaIds;
       const declaration = e.owners.get(owner)?.area;
-      if (item.areaId && (Array.isArray(declaration) ? declaration : [declaration]).some(relativeAreaReference))
+      if (projectAreaIds(item).length && (Array.isArray(declaration) ? declaration : [declaration]).some(relativeAreaReference))
         p.relativeAreaDeclaration = declaration;
       if (e.entries.has(destinationStem) || e.entries.has(destinationStem + '.md'))
         refuse('Destination note or support folder already exists.');
@@ -320,6 +338,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       planId: id,
       owner,
       previousArea: item.areaId ?? null,
+      previousAreas: projectAreaIds(item),
       previousDeclaration: e.owners.get(owner)?.area ?? null,
       linkedThreads: p.threads.length,
       destination: p.destination,
@@ -395,25 +414,28 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         }
         if (folderReceipt?.outcome !== 'moved_locally_pending_sync') return;
       }
-      if (plan.relativeAreaDeclaration === undefined || !plan.originalArea || plan.areaOperation) return;
+      const paths = originalAreaPaths(plan);
+      if (plan.relativeAreaDeclaration === undefined || !paths.length || plan.areaOperation) return;
       const s = await scope();
       const { rows } = await inventory(s, signal);
       const item = rows.find(row => row.id === destination);
-      if (!item || item.areaId === plan.originalArea) return;
+      if (!item || isDeepStrictEqual(projectAreaIds(item), paths)) return;
       const current = await observeNote(plan.source, destination, signal);
       if (!isDeepStrictEqual(current.properties.area, plan.relativeAreaDeclaration)) return;
-      if (plan.originalArea.endsWith('/')) {
-        const folder = plan.originalArea.slice(0, -1);
-        const result = await readVaultInventory(bb.sdk, { vaultId: plan.source, root: s.root, folders: [folder], fields: [] }, signal);
-        if (result.incomplete || !result.folders.includes(folder)) return;
-      } else {
-        await confirmArea(s, plan.originalArea, signal);
+      for (const path of paths) {
+        if (path.endsWith('/')) {
+          const folder = path.slice(0, -1);
+          const result = await readVaultInventory(bb.sdk, { vaultId: plan.source, root: s.root, folders: [folder], fields: [] }, signal);
+          if (result.incomplete || !result.folders.includes(folder) || result.notes.some(note => note.path === folder + '.md')) return;
+        } else {
+          await confirmArea(s, path, signal);
+        }
       }
       await verifyBeforeWrite();
       if (!await confirmMoveDestination(planId, signal)) return;
       plan.areaOperation = operationId();
       recordPlan(planId, plan);
-      await writeProperties(plan.source, destination, current.hash, { set: { area: plan.originalArea } }, signal, plan.areaOperation);
+      await writeProperties(plan.source, destination, current.hash, { set: { area: areaValue(paths) } }, signal, plan.areaOperation);
     } finally {
       active.delete(planId);
     }
@@ -437,18 +459,14 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         const source = rows.find((r) => r.id === p.id);
         if (input.finishLinks || input.receipt) refuse('This plan has no move.');
         const props = e.owners.get(p.owner);
-        const ok =
-          source &&
-          source.id === p.owner &&
-          props &&
-          (p.areaPath === null
-            ? !Object.hasOwn(props, 'area') && source.areaId === undefined
-            : props.area === p.areaPath && source.areaId === p.areaPath);
+        const ok = source?.id === p.owner && props && assignmentMatches(p, props, projectAreaIds(source));
         return {
           state: ok ? 'verified' : 'not_verified',
           owner: p.owner,
           requestedArea: p.areaPath,
           observedArea: source?.areaId ?? null,
+          requestedAreas: assignmentPaths(p),
+          observedAreas: projectAreaIds(source),
         };
       }
       const operationId = p.direct || p.project ? input.planId : row.move_op ?? input.receipt?.operationId;
@@ -476,7 +494,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       if (
         source || e.entries.has(p.owner) || e.entries.has(sourceFolder) ||
         !destination ||
-        destination.status !== p.status || destination.areaId !== p.originalArea ||
+        destination.status !== p.status || !isDeepStrictEqual(projectAreaIds(destination), originalAreaPaths(p)) ||
         e.entries.has(stem) !== (p.project === 'paired')
       ) return {
         state: 'move_not_verified',
@@ -562,7 +580,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     try {
       const { e } = await inventory(s, signal);
       if (!e.owners.has(plan.owner)) refuse('A confirmed project landing note is required.');
-      if (plan.areaPath) await confirmArea(s, plan.areaPath, signal);
+      const paths = assignmentPaths(plan);
+      for (const path of paths) await confirmAreaTarget(s, path, signal);
       if (!plan.noteAttempted) {
         await unchanged(plan.config);
         signal.throwIfAborted();
@@ -570,7 +589,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         recordPlan(input.planId, plan);
         try {
           await writeProperties(plan.source, plan.owner, plan.expectedHash,
-            plan.areaPath ? { set: { area: plan.areaPath } } : { remove: ['area'] }, signal, input.planId);
+            paths.length ? { set: { area: areaValue(paths) } } : { remove: ['area'] }, signal, input.planId);
         } catch {
           bb.log.warn('GTD area_assignment reply_unconfirmed');
         }
@@ -635,12 +654,12 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       const change = input.change;
       const target = { source: input.source, id: input.id, expectedHash };
       const plan = await prepare(change.kind === 'rename' ? { ...target, name: change.name }
-        : prepareInput.parse({ ...target, ...(change.kind === 'done' ? { status: 'done' } : { areaPath: change.areaPath }) }),
+        : prepareInput.parse({ ...target, ...(change.kind === 'done' ? { status: 'done' } : { areaPaths: change.areaPaths }) }),
       signal, s, observed, true);
       await unchanged(s.config);
       if (!plan.next) {
         if (change.kind === 'rename') return { state: 'renamed' as const, id: input.id, message: 'The project already has this name.' };
-        if (change.kind === 'area') return { state: 'assigned' as const, message: 'Project is already assigned to this Area.' };
+        if (change.kind === 'area') return { state: 'assigned' as const, message: 'Project Areas are already up to date.' };
         moved = true;
         await archiveConversations(s.source, input.id, signal);
         return { state: 'done' as const, message: 'All linked threads are archived.' };
@@ -656,7 +675,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       writing = true;
       const result = await apply({ planId: plan.planId! }, signal);
       if (change.kind === 'area' && result.state === 'verified')
-        return { state: 'assigned' as const, message: 'Project assigned locally. iCloud sync is pending.' };
+        return { state: 'assigned' as const, message: 'Project Areas saved locally. iCloud sync is pending.' };
       if (change.kind === 'rename' && result.state === 'move_not_verified' && result.moveOutcome === 'not_moved') {
         const { plan: refusedPlan } = storedPlan(plan.planId!, true);
         refusedPlan.settled = true;

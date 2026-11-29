@@ -3,7 +3,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { areaFromNote, areaLookup, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from '../adapters/obsidian.ts';
+import { areaFromNote, areaLookup, noteEvidence, projectFromNote, readVaultInventory, resolveAreaDeclaration, relativeFolder, vaultIdSchema, vaultRpc } from '../adapters/obsidian.ts';
 import { noteSaveReceipt, reference } from '../contract.ts';
 import { readThreadReferences } from './thread-references.ts';
 
@@ -22,7 +22,9 @@ type Scope = { vaultId: string; projectsFolder: string; areasFolder: string };
 const storedScope = ({vaultId, projectsFolder, areasFolder}: Scope) =>
   JSON.stringify({vaultId, projectsFolder, areasFolder, identity: 'legacy'});
 type Move = { operationId: string; path: string; destination: string; attempted?: true; confirmed?: true };
-type Assignment = { path: string; declaration: string | string[]; target: string; operationId?: string };
+type Assignment = { path: string; declaration: string | string[]; target?: string; targets?: string[]; operationId?: string };
+const assignmentTargets = ({ declaration, targets, target }: Assignment) =>
+  targets ?? (Array.isArray(declaration) ? declaration : [declaration]).map(() => target!);
 type Plan = { note: Move; hash: string; folder?: Move; descendants: string[]; assignments: Assignment[]; threads: string[]; threadAttempts: string[] };
 type Inventory = Awaited<ReturnType<typeof readVaultInventory>>;
 const moveReceipt = z.object({
@@ -62,8 +64,10 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
     finally { for (const key of keys) held.delete(key); }
   }
   const areaKey = (vault: string, path: string) => JSON.stringify([vault, pathKey(path)]);
+  const withAreas = <T>(source: string, ids: string[], action: () => Promise<T>) =>
+    withKeys(active, [...new Set(ids.map(id => areaKey(source, id)))], action);
   const withArea = <T>(ref: { source: string; id: string }, action: () => Promise<T>) =>
-    withKeys(active, [areaKey(ref.source, ref.id)], action);
+    withAreas(ref.source, [ref.id], action);
   const withThread = <T>(threadId: string, action: () => Promise<T>) => withKeys(threadWrites, [threadId], action);
 
   async function rename(input: Input, signal: AbortSignal) {
@@ -147,11 +151,13 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
           const projected = areaLookup(root, areas, new Set([...current.notes].map(after)), new Set([...current.folders].map(after)));
           const assignments: Assignment[] = [];
           for (const [path, raw] of current.projectNotes) {
-            const before = current.resolve(raw, path);
-            if (before && after(before) !== before) {
-              assignments.push({ path, declaration: declaration.parse(raw), target: after(before) });
+            const before = resolveAreaDeclaration(current.resolve, raw, path);
+            const targets = before.map(after);
+            if (!isDeepStrictEqual(targets, before)) {
+              assignments.push({ path, declaration: declaration.parse(raw), targets });
             } else {
-              requireEvidence(projected(raw, path) === before, 'assignments', 'The new name would change another project’s Area resolution.');
+              requireEvidence(isDeepStrictEqual(resolveAreaDeclaration(projected, raw, path), before),
+                'assignments', 'The new name would change another project’s Area resolution.');
             }
           }
           return { note, folder, assignments, descendants: folder ? tree(current, folder.path) : [] };
@@ -215,7 +221,10 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
         const forget = () => db.prepare('DELETE FROM area_renames WHERE vault=? AND source=? AND destination=? AND request_id=?').run(...key);
         const noteOutcome = await advance(note, 'note', async () => {
           const fresh = preflight(await inventory());
-          requireEvidence(isDeepStrictEqual(fresh.assignments, assignments) && isDeepStrictEqual(fresh.descendants, descendants) &&
+          const comparable = (rows: Assignment[]) => rows.map(row => ({
+            path: row.path, declaration: row.declaration, targets: assignmentTargets(row),
+          }));
+          requireEvidence(isDeepStrictEqual(comparable(fresh.assignments), comparable(assignments)) && isDeepStrictEqual(fresh.descendants, descendants) &&
             fresh.folder?.path === folder?.path, 'preflight', 'Assignments or the supporting folder changed before the move.');
         }).catch(error => {
           if (!note.attempted) forget();
@@ -259,22 +268,25 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
         };
         verifyPaths(current);
         for (const assignment of assignments) {
-          const {path, target} = assignment;
+          const {path} = assignment;
+          const old = assignment.declaration;
+          const before = Array.isArray(old) ? old : [old];
+          const targets = assignmentTargets(assignment);
+          const matches = (raw: unknown) => isDeepStrictEqual(resolveAreaDeclaration(current.resolve, raw, path), targets);
           if (assignment.operationId) pendingAssignment = {path, operationId: assignment.operationId};
-          requireEvidence(current.projectNotes.has(path) && targetExists(target), stage, 'A captured project or its Area target is unavailable.');
+          requireEvidence(current.projectNotes.has(path) && targets.every(targetExists), stage, 'A captured project or its Area target is unavailable.');
           const observed = await observe(path, assignment.operationId);
-          if (current.resolve(observed.properties.area, path) === target) {
+          if (matches(observed.properties.area)) {
             pendingAssignment = undefined;
             continue;
           }
           requireEvidence(!assignment.operationId || observed.receipt === 'not_saved', stage,
             'Inspect the previous assignment save receipt and the project’s current Area declaration.');
-          const old = assignment.declaration;
           const actual = declaration.safeParse(observed.properties.area).data;
-          const before = Array.isArray(old) ? old : [old];
           const now = Array.isArray(actual) ? actual : [actual];
           requireEvidence(Array.isArray(old) === Array.isArray(actual) && before.length === now.length, stage, 'A project’s Area declaration changed independently.');
           const updated = now.map((entry, index) => {
+            const target = targets[index]!;
             if (entry && current.resolve(entry, path) === target) return entry;
             requireEvidence(entry === before[index], stage, 'A project’s Area declaration changed independently.');
             const canonical = target.replace(/%/g, '%25').replace(/\|/g, '%7C');
@@ -283,7 +295,7 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
           });
           const value = Array.isArray(old) ? updated : updated[0]!;
           // Resolve the replacement with the same rules used by the project list.
-          requireEvidence(current.resolve(value, path) === target, stage, 'The replacement Area declaration could not be resolved.');
+          requireEvidence(matches(value), stage, 'The replacement Area declaration could not be resolved.');
           await confirmMoves();
           await checkScope();
           assignment.operationId = randomUUID();
@@ -299,7 +311,7 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
           }
           requireEvidence(saved.operationId === assignment.operationId && saved.outcome === 'saved_locally_pending_sync', stage,
             'Inspect the assignment save receipt and repeat the same request.');
-          requireEvidence(current.resolve((await observe(path, assignment.operationId)).properties.area, path) === target, stage,
+          requireEvidence(matches((await observe(path, assignment.operationId)).properties.area), stage,
             'The saved assignment could not be verified.');
           pendingAssignment = undefined;
         }
@@ -328,10 +340,13 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
         const previousPath = (path: string) => mapped(path, { ...note, path: note.destination, destination: note.path },
           folder && { ...folder, path: folder.destination, destination: folder.path });
         const oldLookup = areaLookup(root, areas, new Set([...final.notes].map(previousPath)), new Set([...final.folders].map(previousPath)));
-        requireEvidence(assignments.every(({path, target}) => final.projectNotes.has(path) && final.resolve(final.projectNotes.get(path), path) === target) &&
+        requireEvidence(assignments.every(assignment => final.projectNotes.has(assignment.path) &&
+          isDeepStrictEqual(resolveAreaDeclaration(final.resolve, final.projectNotes.get(assignment.path), assignment.path),
+            assignmentTargets(assignment))) &&
           [...final.projectNotes].every(([path, raw]) => {
-            const old = oldLookup(raw, path);
-            return !old || mapped(old, note, folder) === old || final.resolve(raw, path) === mapped(old, note, folder);
+            const old = resolveAreaDeclaration(oldLookup, raw, path);
+            const targets = old.map(target => mapped(target, note, folder));
+            return isDeepStrictEqual(old, targets) || isDeepStrictEqual(resolveAreaDeclaration(final.resolve, raw, path), targets);
           }) && !finalThreads.some(ref => ref.id === id) &&
           plan.threads.every(threadId => finalThreads.some(ref => ref.threadId === threadId && ref.id === destination)), stage,
         'Project assignments or direct BB thread references changed during verification.');
@@ -348,5 +363,5 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
         'Evidence is unavailable. Inspect any returned operation IDs and repeat the same request to check the recorded steps.');
     }
   }
-  return { rename, withArea, withThread };
+  return { rename, withArea, withAreas, withThread };
 }

@@ -2,8 +2,8 @@ import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } f
 import { definePluginApp, Markdown, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
-import type { Area, Project, ProjectSnapshot } from './core/model.ts';
-import { enclosingArea } from './core/area-presentation.ts';
+import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
+import { enclosingArea, projectAreas } from './core/area-presentation.ts';
 import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type Destination, type PanelPath } from './app-routes.ts';
 import { ContextLabels, useContexts } from './context-controls.tsx';
 import { matchesActionContext, splitActionContexts } from './core/contexts.ts';
@@ -278,17 +278,21 @@ function CreateProjectDialog({ area, source, onClose }: {
   </dialog>;
 }
 function ProjectActionDialog({ action, project, areas, onClose }: {
-  action: ProjectChange['kind']; project: Project; areas: Area[]; onClose: (value?: string) => void;
+  action: ProjectChange['kind']; project: Project; areas: Area[]; onClose: (change?: ProjectChange) => void;
 }) {
   const headingId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [area, selectArea] = useState('');
+  const originalAreas = projectAreaIds(project);
+  const [selected, selectAreas] = useState(originalAreas);
   const [name, setName] = useState(project.title);
   const validName = projectName.safeParse(name);
   useLayoutEffect(() => { dialog.current?.showModal(); }, []);
-  const close = (value?: string) => { dialog.current?.close(); onClose(value); };
-  const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Move to Area' : project.status === 'done' ? 'Archive linked threads' : 'Mark as done';
-  const value = action === 'rename' ? validName.data : action === 'area' ? area || undefined : '';
+  const close = (change?: ProjectChange) => { dialog.current?.close(); onClose(change); };
+  const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Edit Areas' : project.status === 'done' ? 'Archive linked threads' : 'Mark as done';
+  const options = [...areas, ...originalAreas.filter(id => !areas.some(area => area.id === id)).map(id => ({ id, title: id }))];
+  const areasChanged = selected.length !== originalAreas.length || selected.some(id => !originalAreas.includes(id));
+  const change: ProjectChange | undefined = action === 'rename' ? (validName.success ? { kind: action, name: validName.data } : undefined)
+    : action === 'area' ? (areasChanged ? { kind: action, areaPaths: [...selected] } : undefined) : { kind: action };
   return <dialog ref={dialog} className="gtd-project-dialog" aria-labelledby={headingId}
     onCancel={event => { event.preventDefault(); close(); }}
     onKeyDown={event => {
@@ -297,14 +301,16 @@ function ProjectActionDialog({ action, project, areas, onClose }: {
       event.stopPropagation();
       close();
     }}>
-    <form onSubmit={event => { event.preventDefault(); if (value !== undefined) close(value); }}>
+    <form onSubmit={event => { event.preventDefault(); if (change) close(change); }}>
       <h2 id={headingId}>{title}</h2>
-      {action === 'area' ? <label>Area
-        <select value={area} onChange={event => selectArea(event.target.value)}>
-          <option value="">Choose an Area</option>
-          {areas.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-        </select>
-      </label> : action === 'rename' ? <label>Project name
+      {action === 'area' ? <fieldset className="gtd-area-options" aria-label="Project Areas">
+        {options.map(item => <label key={item.id}>
+          <input type="checkbox" checked={selected.includes(item.id)} disabled={selected.length >= 8 && !selected.includes(item.id)}
+            onChange={event => selectAreas(event.target.checked ? [...selected, item.id] : selected.filter(id => id !== item.id))} />
+          <span>{item.title}</span>
+        </label>)}
+        {selected.length >= 8 && <p role="status">Up to eight Areas per project.</p>}
+      </fieldset> : action === 'rename' ? <label>Project name
         <input value={name} onChange={event => setName(event.target.value)} maxLength={240} autoFocus />
       </label> : <p>{project.status === 'done'
         ? `Archive all BB threads linked to “${project.title}”.`
@@ -312,7 +318,7 @@ function ProjectActionDialog({ action, project, areas, onClose }: {
       {action === 'rename' && name.trim() && !validName.success && <p>Use a valid Obsidian filename.</p>}
       <div className="gtd-edit-actions">
         <button type="button" onClick={() => close()} autoFocus={action !== 'rename'}>Cancel</button>
-        <button type="submit" disabled={value === undefined}>{action === 'area' ? 'Move' : action === 'rename' ? 'Rename' : title}</button>
+        <button type="submit" disabled={!change}>{action === 'area' ? 'Save Areas' : action === 'rename' ? 'Rename' : title}</button>
       </div>
     </form>
   </dialog>;
@@ -614,7 +620,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     sessionStorage.setItem(k + ':completed', String(Date.now()));
     navigate.toThread(result.threadId); linksChanged();
   });
-  const eligibleAreas = inventory.areas.filter(area => (area.id.endsWith('.md') && !/[\[\]#|%]/.test(area.id)));
+  const eligibleAreas = inventory.areas;
   const changeProject = (project: Project, change: ProjectChange, trigger: HTMLElement) => {
     restoreAfterChange.current = { identity: key(inventory.source, project.id), trigger };
     const originalPage = currentPage.current;
@@ -644,7 +650,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   const sameSource = record?.source === inventory.source;
   const project = route.kind === 'project' && sameSource ? inventory.projects.find(item => item.id === record?.id) : undefined;
   const area = route.kind === 'area' && sameSource ? inventory.areas.find(item => item.id === record?.id) : undefined;
-  const owningArea = project && enclosingArea(inventory.areas, project.areaId);
+  const assignedAreas = projectAreas(inventory.areas, project);
   const unassigned = route.kind === 'unassigned';
   const partial = inventory.projectsPartial || inventory.areasPartial;
   const missing = ready && !inventory.error && !!record && !area && !project;
@@ -656,10 +662,12 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   const projectsByArea = useMemo(() => {
     const groups = new Map<string | undefined, Project[]>();
     for (const item of inventory.projects) {
-      const areaId = enclosingArea(inventory.areas, item.areaId)?.id;
-      const group = groups.get(areaId);
-      if (group) group.push(item);
-      else groups.set(areaId, [item]);
+      const assigned = projectAreas(inventory.areas, item);
+      for (const areaId of assigned.length ? assigned.map(area => area.id) : [undefined]) {
+        const group = groups.get(areaId);
+        if (group) group.push(item);
+        else groups.set(areaId, [item]);
+      }
     }
     return groups;
   }, [inventory.projects, inventory.areas]);
@@ -698,7 +706,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
       ...obsidianActions(project.id),
       { label: 'Rename…', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
-      ...(eligibleAreas.length ? [{ label: 'Move to Area…', disabled, run: (trigger: HTMLElement) => setProjectAction({ kind: 'area', project, trigger }) }] : []),
+      ...(eligibleAreas.length || projectAreaIds(project).length ? [{ label: 'Edit Areas…', disabled: disabled || partial, run: (trigger: HTMLElement) => setProjectAction({ kind: 'area', project, trigger }) }] : []),
       { label: project.status === 'done' ? 'Archive linked threads' : 'Mark as done', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
     ]} />;
   };
@@ -712,9 +720,12 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         {route.kind === 'index' && <GtdTabs active="areas" />}
         {route.kind !== 'index' && <nav className="gtd-crumbs" aria-label="Breadcrumb">
           <PanelLink destination={areasIndex}>Areas</PanelLink>
-          {project && (owningArea || !inventory.areasPartial || !project.areaId) && <>
+          {project && (assignedAreas.length > 0 || !inventory.areasPartial || !projectAreaIds(project).length) && <>
             <span aria-hidden="true">/</span>
-            <PanelLink destination={owningArea ? areaDestination(owningArea) : unassignedArea}>{owningArea?.title ?? 'Unassigned area'}</PanelLink>
+            {assignedAreas.length ? assignedAreas.map((item, index) => <React.Fragment key={item.id}>
+              {index > 0 && <span aria-hidden="true">·</span>}
+              <PanelLink destination={areaDestination(item)}>{item.title}</PanelLink>
+            </React.Fragment>) : <PanelLink destination={unassignedArea}>Unassigned area</PanelLink>}
           </>}
         </nav>}
         <div className="gtd-page-heading">
@@ -810,12 +821,11 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         refreshInventory(true);
       }
     }} />}
-    {projectAction && <ProjectActionDialog action={projectAction.kind} project={projectAction.project} areas={eligibleAreas} onClose={value => {
-      const { kind, project, trigger } = projectAction;
+    {projectAction && <ProjectActionDialog action={projectAction.kind} project={projectAction.project} areas={eligibleAreas} onClose={change => {
+      const { project, trigger } = projectAction;
       setProjectAction(undefined);
       (trigger.isConnected ? trigger : heading.current)?.focus({ preventScroll: true });
-      if (value !== undefined) changeProject(project, kind === 'done' ? { kind }
-        : kind === 'rename' ? { kind, name: value } : { kind, areaPath: value }, trigger);
+      if (change) changeProject(project, change, trigger);
     }} />}
   </section>;
 }
