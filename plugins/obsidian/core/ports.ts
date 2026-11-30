@@ -11,7 +11,7 @@ export type LocalCapability = { available: boolean; reason: 'ownership' | 'recov
 export type Source = { id: string; name: string; initialized: boolean; enabled: boolean; cloudConnected: boolean; phase: string; lastSuccess: string | null; failure: string | null; local: LocalCapability };
 export type SearchCapability = { version: 1; available: boolean; reason: 'missing_executable' | 'unsupported_version' | 'unavailable' | null };
 export type SearchQuery = { vaultId?: string; text?: string; tag?: string; pathGlob?: string; folders?: string[]; excludeFolders?: string[]; properties?: Array<{ key: string; equals: string | number | boolean | null }>; mode?: 'results' | 'count'; selectProperties?: string[]; cursor?: string; limit?: number };
-export type Catalog = { mirrorDirectoryGrantVersion?: 1; mirrorDirectoryGrantUnconfirmed?: true; filesystem?: Record<string, 'ready' | 'legacy_pending' | 'legacy_conflict' | 'unavailable'>; search?: SearchCapability; setup: string; nextAction: string | null; sources: Source[]; connected: boolean; compatible: boolean };
+export type Catalog = { orphanedConflictAccessVersion?: 1; mirrorDirectoryGrantVersion?: 1; mirrorDirectoryGrantUnconfirmed?: true; filesystem?: Record<string, 'ready' | 'legacy_pending' | 'legacy_conflict' | 'unavailable'>; search?: SearchCapability; setup: string; nextAction: string | null; sources: Source[]; connected: boolean; compatible: boolean };
 export interface MirrorCatalog {
   snapshot(options?: { fresh: true; signal?: AbortSignal }): Promise<Catalog>;
   desktopSnapshot?(signal?: AbortSignal): Promise<Catalog>;
@@ -23,6 +23,8 @@ export type AttachmentWrite = { mirrorId: string; revision: number; operationId:
 export type IncomingRead = { absent: true } | (CompleteNote & { absent: false });
 export type ConflictVersion = { source: 'canonical' | 'bb_conflict_copy' | 'icloud_conflict_copy'; modifiedMs: number; matchingSaveAt?: string };
 export type ConflictInspection = { token: string; logicalHash: string; incomingHash: string | null; incomingAbsent: boolean; logicalVersion?: ConflictVersion; incomingVersion?: ConflictVersion };
+export type OrphanInspection = { token: string; duplicatePath: string; hash: string; bytes: number; expiresAt: string };
+export type OrphanAction = { mirrorId: string; revision: number; path: string; token: string; action: 'cleanup' | 'verify' };
 export type SaveReceipt = { kind: 'save'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; hash: string; previousHash: string | null };
 export type ResolutionReceipt = { kind: 'resolution'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'adopted_content' | 'adopted_absence'; hash: string | null };
 export type Receipt = SaveReceipt | ResolutionReceipt;
@@ -76,6 +78,8 @@ export interface VaultFiles {
   read(vaultId: string, revision: number, path: string): Promise<CompleteNote>;
   readConflictLogical?(vaultId: string, revision: number, path: string, token: string): Promise<CompleteNote>;
   readIncoming(vaultId: string, revision: number, path: string, token: string): Promise<IncomingRead>;
+  inspectOrphan?(vaultId: string, revision: number, path: string): Promise<OrphanInspection | null>;
+  orphanAction?(input: OrphanAction, signal?: AbortSignal): Promise<unknown>;
   inspect(vaultId: string, revision: number, path: string): Promise<ConflictInspection | null>;
   commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean; expectedHash: string | null; text: string }): Promise<Omit<SaveReceipt, 'kind'>>;
   resolve(input: Resolution): Promise<Pick<ResolutionReceipt, 'outcome' | 'hash'>>;

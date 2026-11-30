@@ -200,6 +200,22 @@ Existing vault selections, source identities, baselines, receipts and recovery c
 
 Both conflicting edits are kept with numbered `icloud-conflict`/`bb-conflict` suffixes. Renames propagate as creation plus deletion. Normal initialized runs retain rclone's 50% maximum-deletion check and final listing checks and use stock rclone's default retries with `bisync --resilient --recover --max-lock 2m`. They never use force, automatic forced resync, bypass deletion checks or `--inplace`. Initial preparation uses resync only for a new empty local mirror with no existing baseline. When one side edits a file and the other deletes it, stock bisync may recreate the deleted file without a conflict copy. This layer does not detect cloud deletions independently; accepting an inspected incoming absence is not a general cloud-delete operation.
 
+Obsidian can request cleanup of a single numbered BB copy whose live bytes
+match its canonical note. When the copy lives in iCloud, cleanup requires
+matching cloud bytes and an unchanged entry on both sides of the native
+baseline. `baseline_required` means the copy needs a successful ordinary scan
+before a new cleanup attempt. `native_bisync_pending` means mirror removal was
+verified and an ordinary scan still needs to propagate it. Verification reads
+the selected cloud folder directly. If a later sync brings back a changed copy,
+inspect the candidates again.
+
+For recovery, the worker stores a private
+`orphaned-conflict-recovery/<recoveryId>.json` file in its data directory,
+outside the mirrors and baselines. It contains the original relative paths,
+SHA-256 and exact removed bytes in the `bytes` field as base64. The worker keeps
+up to 64 archives and refuses further cleanup at capacity. An operator can
+recover the bytes to an external file and retire an archive deliberately.
+
 **Sync is not a backup or an Undo feature.** From 0.1.10 onward, BB does not take whole-folder recovery copies, download file bodies for backups or run separate before/after cloud listings. Each attempt delegates directly to native bisync. Overwrites and deletions can propagate to both sides without a historical version being saved. There is no new automatic native backup-directory policy replacing the retired layer. Use a separate backup if recovery of arbitrary changes is required.
 
 Previously saved `backups/` files are not deleted, pruned, validated or used as a sync precondition. Their old 30-day/1 GiB policy no longer runs. Already saved capacity or critical blockers are not automatically cleared: review their provenance before using supported Retry or other recovery controls. Coordinated file saves retain the affected file’s previous version. Private overlay bytes and previous versions live outside synced mirrors under the same inherited native-owner flock as bisync. A durable local save is visible to coordinated reads immediately, including while bisync runs; it does not prove delivery to iCloud. Pending bytes allow 64 MiB/256 paths globally and 16 MiB/128 paths per mirror. Separate previous-version recovery allows 64 MiB; definite compact receipts allow 32,768 rows/64 MiB and retain the 30-day UUID replay fence. Uncertain references cannot be silently pruned. Capacity refuses new writes before publication. See the [note save and restoration contract](../obsidian/README.md#source-and-save-guarantees).

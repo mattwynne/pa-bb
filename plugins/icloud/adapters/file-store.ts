@@ -163,12 +163,12 @@ export class FileStore {
   // Bisync with --conflict-resolve none and --conflict-loser num appends the
   // configured suffix and a number. Inspect exact siblings under the anchored
   // parent; an unbounded/ambiguous set is uncertainty, never incoming absence.
-  async conflictCopies(root: string, path: string) {
+  async conflictCopies(root: string, path: string, caseInsensitive = false) {
     const parent = await this.parent(root, path);
     try {
       const name = path.split('/').at(-1)!;
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const pattern = new RegExp(`^${escaped}\\.(icloud-conflict|bb-conflict)([1-9][0-9]*)$`);
+      const pattern = new RegExp(`^${escaped}\\.(icloud-conflict|bb-conflict)([1-9][0-9]*)$`, caseInsensitive ? 'i' : '');
       const found: Array<{ side: 'icloud' | 'bb'; number: number; observation: NonNullable<Awaited<ReturnType<FileStore['readAt']>>> }> = [];
       const folder = await opendir(fdPath(parent.folder.fd), { bufferSize: 32 });
       let count = 0;
@@ -176,6 +176,7 @@ export class FileStore {
         if (++count > FILE_LIMITS.entries) throw new FileError('uncertain');
         const match = pattern.exec(entry.name); if (!match) continue;
         if (!entry.isFile() || found.length >= 32) throw new FileError('uncertain');
+        if (caseInsensitive && entry.name !== name + '.' + match[1].toLowerCase() + match[2]) throw new FileError('conflict');
         const number = Number(match[2]); if (!Number.isSafeInteger(number)) throw new FileError('uncertain');
         const observed = await this.readAt(join(fdPath(parent.folder.fd), entry.name));
         found.push({ side: match[1] === 'icloud-conflict' ? 'icloud' : 'bb', number, observation: observed });
@@ -186,6 +187,26 @@ export class FileStore {
       return found;
     } catch (e) { throw e instanceof FileError ? e : new FileError('uncertain'); }
     finally { await parent.close(); }
+  }
+  // The recovery archive and native turn are owned by the caller. This guard
+  // is specific to numbered BB note copies, never a general file removal port.
+  async removeOrphanedCopy(root: string, note: string, number: number,
+    expected: NonNullable<Awaited<ReturnType<FileStore['observe']>>>, check: () => Promise<void>) {
+    if (!note.endsWith('.md') || !Number.isSafeInteger(number) || number < 1) throw new FileError('invalid_path');
+    const path = `${note}.bb-conflict${number}`;
+    const parent = await this.parent(root, path);
+    try {
+      await check();
+      const fresh = await this.parent(root, path);
+      try {
+        if (!identity(await parent.folder.stat(), await fresh.folder.stat()) ||
+            !equivalent(await this.readAt(fresh.path), expected)) throw new FileError('conflict');
+        try {
+          await unlink(fresh.path);
+          await fresh.folder.sync();
+        } catch { throw new FileError('uncertain'); }
+      } finally { await fresh.close(); }
+    } finally { await parent.close(); }
   }
   private async writeDurable(path: string, data: string | Buffer) {
     const handle = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);

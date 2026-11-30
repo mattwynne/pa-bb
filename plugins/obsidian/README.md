@@ -116,6 +116,21 @@ when the preserved BB copy matches its predecessor. This case requires an
 explicit resolution. When evidence is incomplete, use `conflictFailure` and
 `conflictNextAction` to identify the problem and the available follow-up.
 
+### Clear an identical orphaned duplicate
+
+Exact-path `obsidian_status` can return `orphanedDuplicate` alongside
+`incoming_missing`. This is live mirror evidence that exactly one numbered BB
+copy is present and its bytes match the canonical note. With an explicit cleanup
+request, call `obsidian_orphaned_conflict` with `action: "cleanup"`, the same
+vault ID and canonical note path, and the unexpired token from status. iCloud
+rechecks both files, the cloud candidates and the native sync baseline before
+archiving and removing the numbered copy.
+
+Keep the token as the recovery ID. Call the tool with `action: "verify"` and the
+same arguments after an ordinary sync or a lost reply. `mirror_removed` includes
+the remaining cloud dependency. `cloud_absence_verified` confirms absence from
+an iCloud listing at the time of the check. A synced client can update later.
+
 ## Source and save guarantees
 
 - iCloud owns Apple setup, mirror storage and native sync. It grants directory

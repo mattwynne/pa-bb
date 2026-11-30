@@ -14,6 +14,8 @@ import { FileApplicationError, FileOverlay } from './file-overlay.ts';
 import type { Resolution } from './file-overlay.ts';
 import { RcloneProcess } from './rclone-process.ts';
 import { FileMoves, type MoveInput } from './file-move.ts';
+import { OrphanedCopies } from './orphaned-copy.ts';
+import { selectedRemote } from './rclone-cloud-provider.ts';
 
 const MAX_SAFE_BINDING_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const stageId = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -38,6 +40,8 @@ export class MirrorRuntime {
   private nativeRunning = false;
   private directoryReads = new Set<Promise<unknown>>();
   private pushes = new Set<Promise<unknown>>();
+  private checkingOrphan = false;
+  private orphanedCopies: OrphanedCopies;
   private entered = new Set<Promise<unknown>>();
   private closed = false;
   private stopped: Promise<void> | null = null;
@@ -59,6 +63,7 @@ export class MirrorRuntime {
     private diagnose: Diagnose = () => {}) {
     this.moves = new FileMoves(db, legacy, id => this.guard(id));
     this.overlay = new FileOverlay(join(root, 'overlay'), db, legacy, clock, undefined, id => this.guard(id));
+    this.orphanedCopies = new OrphanedCopies(root, legacy, (args, capture) => worker.run(args, capture), clock);
   }
   async start() {
     // No overlay migration or durable admission before actual inherited-flock ownership.
@@ -375,6 +380,46 @@ export class MirrorRuntime {
     const result = await this.legacyWrite(id, () => this.access(id, revision, root => this.overlay.resolve(root, id, path, semantic)));
     this.wake(); return result;
   }
+
+  inspectOrphan(input: { mirrorId: string; revision: number; path: string }) {
+    const { mirrorId, revision } = input;
+    return this.access(mirrorId, revision, root => this.orphanedCopies.inspect(root, input, () => {
+      this.guard(mirrorId, true);
+      if (!this.direct.has(mirrorId) || this.overlay.filesystemGate(mirrorId) !== 'ready') throw new FileError('conflict');
+    }), { requireBinding: true });
+  }
+
+  orphanAction(input: { mirrorId: string; revision: number; path: string; token: string; action: 'cleanup' | 'verify' }, signal: AbortSignal) {
+    const { mirrorId, revision, token, action } = input;
+    return this.turn(async () => {
+      this.checkingOrphan = true;
+      try {
+        await Promise.allSettled([...this.pushes]);
+        return await this.access(mirrorId, revision, async root => {
+          const mirror = this.mirror(mirrorId)!;
+          const check = () => {
+            this.guard(mirrorId, true);
+            if (!this.direct.has(mirrorId) || this.overlay.filesystemGate(mirrorId) !== 'ready') throw new FileError('conflict');
+            if (signal.aborted) throw new FileError('cancelled');
+          };
+          check();
+          const report = (failure: string) => this.diagnose(action === 'cleanup' ? 'file_cleanup_orphan' : 'file_verify_orphan', failure);
+          const remote = selectedRemote(mirror);
+          if (action === 'verify') return this.orphanedCopies.verify(root, input, token, remote, check, report);
+          const canSync = () => {
+            const current = this.mirror(mirrorId);
+            return this.state().connected && !!current?.enabled && current.blocker === null &&
+              (current.phase === 'ready' || current.phase === 'running') && !this.nativeBlocked.has(mirrorId);
+          };
+          if (!canSync()) return { status: 'blocked' as const, dependency: 'sync_unavailable' as const };
+          return this.orphanedCopies.cleanup(root, input, token, remote, join(this.root, 'baselines', mirrorId), () => {
+            check();
+            if (!canSync()) throw new FileError('busy');
+          }, report);
+        }, { requireBinding: true });
+      } finally { this.checkingOrphan = false; }
+    });
+  }
   // A turn holds native exclusivity from beforeRun through post-run inspection.
   // The bounded application quantum follows every command, even failed commands.
   private turn<T>(action: () => Promise<T>): Promise<T> {
@@ -391,7 +436,7 @@ export class MirrorRuntime {
   // A push only stats, copies or moves within the selected cloud folder. It
   // does not wait for a scan; a stopping generation drains it before the daemon exits.
   push(method: string, body: Record<string, unknown>) {
-    if (this.closed || !pushMethods.has(method)) return Promise.reject(new CloudError('busy'));
+    if (this.closed || this.checkingOrphan || !pushMethods.has(method)) return Promise.reject(new CloudError('busy'));
     if (this.pushes.size >= 8) return Promise.reject(new CloudError('busy'));
     const task = this.worker.call(method, body);
     this.pushes.add(task);

@@ -8,7 +8,7 @@ import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
 import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths, personBio, personBioEdit } from './person-avatar.ts';
 import { sourcePage } from './person-contract.ts';
-import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
+import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, OrphanAction, OrphanInspection, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
 export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 1024, scanMs: 3000, rows: 500, page: 50, cursors: 10, cursorMs: 60000, proofs: 256 } as const;
 export const READ_LIMITS = { sessions: 4, idleMs: 5 * 60000, lifetimeMs: 30 * 60000, bytes: MAX_NOTE_BYTES, serialized: 60000 } as const;
 type SourceContext = { source: Source; revision: number; catalog: Catalog };
@@ -122,7 +122,7 @@ export class Obsidian {
     validPath(path); const context = await this.source(vaultId); const note = await this.files.read(vaultId, context.revision, path); this.check(vaultId, context.revision);
     return { ...context, note };
   }
-  async status(input: { vaultId?: string; operationId?: string; path?: string; since?: string; limit?: number } = {}) {
+  async status(input: { vaultId?: string; operationId?: string; path?: string; since?: string; limit?: number } = {}, agent = false) {
     if (input.path) { validPath(input.path); if (!input.vaultId) throw new VaultError('invalid_query', 'Select an exact vault ID for path inspection.'); }
     if (input.vaultId && !this.state.vaultIds.includes(input.vaultId)) throw new VaultError('not_connected');
     const matchesPending = (pending: NonNullable<Configuration['pending']>[number]) => this.state.vaultIds.includes(pending.vaultId)
@@ -132,6 +132,8 @@ export class Obsidian {
     if (catalog.compatible) await this.remember(catalog);
     const vaults = this.inventoryVaults(catalog);
     let conflict: { vaultId: string; path: string; inspection: Awaited<ReturnType<VaultFiles['inspect']>> } | null = null;
+    let orphanedDuplicate: OrphanInspection | null = null;
+    let orphanedDuplicateFailure: string | undefined;
     let conflictFailure: string | null = null;
     let conflictNextAction: string | undefined;
     const recordConflictFailure = (error: unknown) => {
@@ -146,6 +148,17 @@ export class Obsidian {
         if (input.vaultId && input.path) {
           try { conflict = { vaultId: input.vaultId, path: input.path, inspection: await this.files.inspect(input.vaultId, revision, input.path) }; this.checkRevision(revision); }
           catch (e) { this.checkRevision(revision); recordConflictFailure(e); }
+          if (agent && catalog.orphanedConflictAccessVersion && !conflict?.inspection &&
+              (!conflictFailure || conflictFailure === 'incoming_missing')) {
+            try {
+              orphanedDuplicate = await this.files.inspectOrphan?.(input.vaultId, revision, input.path) ?? null;
+              this.checkRevision(revision);
+              if (orphanedDuplicate) conflictNextAction = 'Use the orphaned duplicate token only for expressly requested cleanup.';
+            } catch (error) {
+              this.checkRevision(revision);
+              orphanedDuplicateFailure = error instanceof VaultError ? error.category : 'unavailable';
+            }
+          }
         }
         for (const id of (input.vaultId ? [input.vaultId] : this.state.vaultIds)) {
           try {
@@ -187,7 +200,8 @@ export class Obsidian {
       ({ vaultId: mirrorId, operationId, path, at, kind })) ?? []), ...legacyPending];
     const uncertainOperationCount = (localPending?.count ?? 0) + legacyPending.length;
     const uncertainOperations = uncertain.slice(0, limit);
-    return { ...(this.files.desktopStatus ? { desktop: this.files.desktopStatus() } : {}), ...(this.files.children ? { childrenAccessVersion: 1 as const } : {}), search: catalog.search ?? { version: 1 as const, available: false, reason: 'unavailable' as const }, revision, conflict, conflictFailure, ...(conflictNextAction ? { conflictNextAction } : {}), setup: catalog.setup, nextAction: catalog.nextAction, vaults, eligible: catalog.compatible ? catalog.sources.filter(s => s.local.available && !this.state.vaultIds.includes(s.id)) : [], receipts: receipts.sort((a, b) => b.at.localeCompare(a.at)).slice(0, input.limit ?? 20), receiptFailures, uncertainOperations, uncertainOperationCount, uncertainOperationsIncomplete: uncertainOperations.length < uncertainOperationCount, configurationUnconfirmed: this.state.unconfirmedRevision === revision, evidenceOnly: true as const };
+    return { ...(this.files.desktopStatus ? { desktop: this.files.desktopStatus() } : {}), ...(this.files.children ? { childrenAccessVersion: 1 as const } : {}), search: catalog.search ?? { version: 1 as const, available: false, reason: 'unavailable' as const }, revision, ...(agent && catalog.orphanedConflictAccessVersion ? { orphanedConflictAccessVersion: 1 as const, orphanedDuplicate,
+      ...(orphanedDuplicateFailure ? { orphanedDuplicateFailure } : {}) } : {}), conflict, conflictFailure, ...(conflictNextAction ? { conflictNextAction } : {}), setup: catalog.setup, nextAction: catalog.nextAction, vaults, eligible: catalog.compatible ? catalog.sources.filter(s => s.local.available && !this.state.vaultIds.includes(s.id)) : [], receipts: receipts.sort((a, b) => b.at.localeCompare(a.at)).slice(0, input.limit ?? 20), receiptFailures, uncertainOperations, uncertainOperationCount, uncertainOperationsIncomplete: uncertainOperations.length < uncertainOperationCount, configurationUnconfirmed: this.state.unconfirmedRevision === revision, evidenceOnly: true as const };
   }
   private inventoryVaults(catalog: Catalog) {
     return this.state.vaultIds.map(vaultId => {
@@ -816,6 +830,17 @@ export class Obsidian {
       throw e;
     }
   }
+  async orphanAction({ vaultId, ...input }: Omit<OrphanAction, 'mirrorId' | 'revision'> & { vaultId: string }, signal?: AbortSignal) {
+    validPath(input.path);
+    const { revision, catalog } = await this.source(vaultId);
+    if (!catalog.orphanedConflictAccessVersion || !this.files.orphanAction)
+      throw new VaultError('unsupported', 'Load compatible Obsidian and iCloud plugins for orphaned duplicate cleanup.');
+    if (signal?.aborted) throw new VaultError('cancelled');
+    const result = await this.files.orphanAction({ ...input, mirrorId: vaultId, revision }, signal);
+    this.check(vaultId, revision);
+    return { vaultId, path: input.path, result };
+  }
+
   async recover(input: { vaultId: string; path: string; token: string; expectedLogicalHash: string; expectedIncomingHash: string | null; choice: Resolution['choice']; text?: string }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
     validPath(input.path); const { revision, source, catalog } = await this.source(input.vaultId);

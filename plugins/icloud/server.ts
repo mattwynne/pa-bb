@@ -173,7 +173,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       return { ...mirror, local: access, filesystem: runtime?.filesystemStatus(mirror.id, access.available) ?? 'unavailable' as const };
     }));
     const maintenance = maintenanceActivity();
-    return { ...snapshot, maintenance, updatePause: updatePause.status(), mirrors, mirrorFileAccessVersion: runtime ? 1 as const : null, mirrorAccessVersion: runtime ? 3 as const : null, available, prerequisite: available ? null : 'The Linux host needs stock rclone v1.75.2, util-linux flock, mounted procfs, persistent writable storage and private Unix sockets. Ask the host operator to check setup.' };
+    return { ...snapshot, ...(runtime ? { orphanedConflictAccessVersion: 1 as const } : {}), maintenance, updatePause: updatePause.status(), mirrors, mirrorFileAccessVersion: runtime ? 1 as const : null, mirrorAccessVersion: runtime ? 3 as const : null, available, prerequisite: available ? null : 'The Linux host needs stock rclone v1.75.2, util-linux flock, mounted procfs, persistent writable storage and private Unix sockets. Ask the host operator to check setup.' };
   };
   const inventory = async () => Promise.all(sync.inventory().map(async item => ({ ...item, local: await local(item.id) })));
   const clientOnly = (context: { experimental_caller: { kind: string } }) => {
@@ -276,6 +276,15 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       return fileAction('file_commit', () => runtime!.commit(revision, { ...input, bytes: Buffer.from(base64, 'base64') }));
     },
     fileReceipts(input, context) { assertMirrorCaller(context); return fileAction('file_receipts', () => runtime!.receipts(input.mirrorId, input.revision, input)); },
+    fileInspectOrphan(input, context) {
+      assertMirrorCaller(context);
+      return fileAction('file_inspect_orphan', () => runtime!.inspectOrphan(input));
+    },
+    fileOrphanAction(input, context) {
+      assertMirrorCaller(context);
+      return fileAction(input.action === 'cleanup' ? 'file_cleanup_orphan' : 'file_verify_orphan',
+        () => runtime!.orphanAction(input, context.experimental_signal));
+    },
     fileInspectConflict(input, context) { assertMirrorCaller(context); return fileAction('file_inspect_conflict', () => runtime!.access(input.mirrorId, input.revision, root => runtime!.overlay.inspect(input.mirrorId, input.path, root))); },
     fileResolveConflict({ version: _version, mirrorId, revision, path, base64, ...input }, context) {
       assertMirrorCaller(context);
