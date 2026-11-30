@@ -125,7 +125,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -1641,6 +1641,23 @@ try {
       await page.keyboard.press('Enter');
       await dialog.waitFor({ state: 'hidden' });
       await link('Check the meter').waitFor();
+    } else if (mode === 'project-done-return') {
+      await openLearning();
+      await link(title).click();
+      await heading(title).waitFor();
+      const menu = nav.getByLabel(`Actions for project ${title}`);
+      await menu.press('Enter');
+      const markDone = menu.locator('..').getByRole('button', { name: 'Mark as done', exact: true });
+      if (width === 390) await markDone.tap();
+      else await markDone.press('Enter');
+      const dialog = nav.getByRole('dialog', { name: 'Mark as done' });
+      await dialog.getByRole('button', { name: 'Mark as done', exact: true }).click();
+      await heading('Learning').waitFor();
+      await page.getByText('Project moved to Done locally and all linked threads archived.').waitFor();
+      await nav.getByText('No active projects in this Area.').waitFor();
+      assert.ok(await heading('Learning').evaluate(el => el.matches(':focus')));
+      assert.deepEqual(projectChanges, [{ kind: 'done' }]);
+      await page.screenshot({ path: join(artifacts, `project-done-return-${width}.png`) });
     } else if (mode === 'project-actions') {
       await openLearning();
       const project = link(title);

@@ -1,9 +1,10 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { definePluginApp, Markdown, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
-import { enclosingArea, projectAreas } from './core/area-presentation.ts';
+import { projectAreas } from './core/area-presentation.ts';
 import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
 import { ContextLabels, ContextPill, useContexts } from './context-controls.tsx';
 import { matchesActionContexts, splitActionContexts } from './core/contexts.ts';
@@ -643,11 +644,18 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     void run(project.id, async () => {
       try {
         const result = await rpc.call('changeProject', { source: inventory.source, id: project.id, change });
-        setNotice(result.message);
         if ('movedToDone' in result && result.movedToDone) {
-          const area = enclosingArea(inventory.areas, project.areaId);
-          celebrateProject(project.title, project.areaId?.split('/').at(-1), area?.title);
+          const [parent] = projectAreas(inventory.areas, project);
+          celebrateProject(project.title, project.areaId?.split('/').at(-1), parent?.title);
+          if (nav.current && currentPage.current === originalPage && route.kind === 'project' && record?.id === project.id) {
+            const destination = parent ? recordDestination('areas', inventory.source, parent.id)
+              : inventory.areasPartial && projectAreaIds(project).length ? areasIndex : unassignedArea;
+            navigate.toPluginPanel(destination.panel, { subPath: destination.subPath, replace: true });
+            toast(result.message);
+            return;
+          }
         }
+        setNotice(result.message);
         if (result.state === 'renamed' && result.id !== project.id) {
           restoreAfterChange.current = { identity: key(inventory.source, result.id), trigger };
           if (nav.current && currentPage.current === originalPage && route.kind === 'project' && record?.id === project.id) {
