@@ -3,9 +3,10 @@ import type { CSSProperties } from 'react';
 import type { Asset, PhotoIndex, PhotoMonth, PhotoScope } from './contract.ts';
 import { gridThumbnail, JournalError, thumbnailQueue, unwrap } from './journal-images.ts';
 import type { PhotoRef, Rpc, ThumbnailQueue, ThumbnailRequest } from './journal-images.ts';
-import { anchorGrid, gridAnchor, gridGeometry, gridLevel, gridWindow, isGathering, monthAt, monthJump,
-  nextPhotoIndex, PAGE_SIZE, pageOffsets, savedGridLevel, saveGridLevel, tileAction } from './journal-model.ts';
+import { GRID_LEVELS, anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, isGathering, monthAt, monthJump,
+  nextPhotoIndex, PAGE_SIZE, pageOffsets, pinchLevel, pinchSize, savedGridLevel, saveGridLevel, tileAction, zoomTransform } from './journal-model.ts';
 import type { Point } from './journal-model.ts';
+import type { GridGestures } from './journal-grid-gestures.ts';
 import { useGridGestures } from './journal-grid-gestures.ts';
 import { JournalViewer } from './journal-viewer.tsx';
 
@@ -154,6 +155,31 @@ function MonthPicker({ months, active, onJump }: { months: PhotoMonth[]; active:
   </label>;
 }
 
+type ZoomLayout = { level: number; leading: number; offset: number; spacer: number | null };
+type ZoomPlacement = ReturnType<typeof anchorGrid>;
+type GridView = ZoomPlacement & { level: number };
+type Pinch = {
+  sizes: number[];
+  level: number;
+  nativeTop: number;
+  canvasHeight: number;
+  direction: number;
+  anchor: ReturnType<typeof gridAnchor>;
+  point: Point;
+  size: number;
+  rawSize: number;
+  pending: GridView | null;
+  held: number[];
+  staged: number;
+  ended: boolean;
+  reduced: boolean;
+};
+
+const spring = 'linear(0, .38 18%, .77 38%, .97 60%, 1.015 79%, 1)';
+const settleEasing = typeof CSS !== 'undefined' && CSS.supports('animation-timing-function', spring)
+  ? spring : 'cubic-bezier(.15,.7,.25,1.04)';
+const softColors = ['#74848b', '#8d8175', '#737f75', '#82808a', '#818b8d', '#938680', '#7e8070'];
+
 export function JournalGrid({ rpc, library, album, index, selecting, selection, onToggle }: {
   rpc: Rpc; library: string; album: string | null; index: PhotoIndex;
   selecting: boolean; selection: Map<string, number>; onToggle(photo: Selection): void;
@@ -161,8 +187,16 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const scope = useMemo<PhotoScope>(() => ({ library, album, order: 'newest' }), [library, album]);
   const scroller = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
-  const settleZoom = useRef<{ x: number; y: number; point: Point; scale: number; top: number }>(null);
-  const [zoom, setZoom] = useState(() => ({ level: savedGridLevel(), leading: 0 }));
+  const surface = useRef<HTMLDivElement>(null);
+  const ghost = useRef<HTMLDivElement | null>(null);
+  const pinch = useRef<Pinch | null>(null);
+  const committed = useRef<GridView | null>(null);
+  const scrollSync = useRef<(() => void) | null>(null);
+  const syncFrame = useRef(0);
+  const [stage, setStage] = useState<GridView | null>(null);
+  const [zoomTiles, setZoomTiles] = useState<number[] | null>(null);
+  const finishTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const [zoom, setZoom] = useState<ZoomLayout>(() => ({ level: savedGridLevel(), leading: 0, offset: 0, spacer: null }));
   const [viewing, setViewing] = useState<{ index: number; opener: number; top: number; photo: PhotoRef; thumb?: Blob } | null>(null);
   const [viewTarget, setViewTarget] = useState<number | null>(null);
   const [navigationFailed, setNavigationFailed] = useState(false);
@@ -173,7 +207,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const focusRequest = useRef<number | null>(null);
   const restoreTop = useRef<number | null>(null);
   const [focus, setFocus] = useState<number | null>(null);
-  const [measure, setMeasure] = useState({ width: 0, height: 0, ratio: 1 });
+  const [measure, setMeasure] = useState({ width: 0, height: 0 });
   const [position, setPosition] = useState({ top: 0, backwards: false, idle: true });
   const [jump, setJump] = useState<{ offset: number; row: number } | null>(null);
   const [months, setMonths] = useState<PhotoMonth[]>([]);
@@ -182,7 +216,10 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const [data, setData] = useState<{ pages: PhotoPages; images: ThumbnailQueue }>();
   const [revision, setRevision] = useState(0);
   const geometry = gridGeometry(measure.width, zoom.level);
-  const { columns, tile, stride, gap } = geometry;
+  const { columns, tile, stride } = geometry;
+  // Use a fixed layout box for the regular zoom levels so their size only
+  // changes on the compositor. The single-photo layout can use full resolution.
+  const tileBox = zoom.level === 0 ? tile : 100;
   const leading = zoom.leading % columns;
   const atRow = (row: number) => Math.max(0, row * columns - leading);
   const rowOf = (index: number) => Math.floor((index + leading) / columns);
@@ -196,7 +233,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
       });
     };
     const pages = new PhotoPages(rpc, scope, publish);
-    const images = thumbnailQueue(rpc, publish);
+    const images = thumbnailQueue(rpc);
     setData({ pages, images });
     return () => {
       pages.dispose(); images.dispose();
@@ -207,7 +244,10 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   useLayoutEffect(() => {
     const element = scroller.current;
     if (!element) return;
-    const update = () => setMeasure({ width: element.clientWidth, height: element.clientHeight, ratio: devicePixelRatio || 1 });
+    const update = () => {
+      const { clientWidth: width, clientHeight: height } = element;
+      setMeasure(previous => previous.width === width && previous.height === height ? previous : { width, height });
+    };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(element);
@@ -215,7 +255,12 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     return () => { observer.disconnect(); window.removeEventListener('resize', update); };
   }, []);
 
-  useEffect(() => () => { cancelAnimationFrame(frame.current); clearTimeout(idleTimer.current); }, []);
+  useEffect(() => () => {
+    cancelAnimationFrame(frame.current);
+    clearTimeout(idleTimer.current);
+    clearTimeout(finishTimer.current);
+    cancelAnimationFrame(syncFrame.current);
+  }, []);
 
   const gathering = isGathering(index);
   const available = album ? data?.pages.total ?? null : index.indexed;
@@ -243,9 +288,14 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   }, [rpc, scope, monthGeneration, monthRetry, index.updatedAt]);
 
   const visiblePages = pageOffsets(firstIndex, visibleEnd, showCount, position.backwards);
+  const stagedGeometry = stage && gridGeometry(measure.width, stage.level);
+  const stagedWindow = stagedGeometry && gridWindow(showCount + stage!.leading, stagedGeometry.columns,
+    stagedGeometry.stride, stage!.top, measure.height, 1);
+  const stagedStart = stagedWindow ? Math.max(0, stagedWindow.first * stagedGeometry!.columns - stage!.leading) : 0;
+  const stagedEnd = stagedWindow ? Math.min(showCount, stagedWindow.end * stagedGeometry!.columns - stage!.leading) : 0;
   // The index count can be unknown for an album. Open its first page to size the grid.
   const offsets = [...new Set([
-    ...targetPage, ...adjacent, ...(total === null ? [0] : []), ...visiblePages,
+    ...targetPage, ...adjacent, ...(total === null ? [0] : []), ...visiblePages, ...pageOffsets(stagedStart, stagedEnd, showCount),
     ...pageOffsets(atRow(rendered.start), atRow(rendered.stop), showCount, position.backwards),
     ...(focus === null ? [] : pageOffsets(focus, focus + 1, showCount)),
     ...(position.idle ? pageOffsets(atRow(position.backwards ? rendered.behind : rendered.end),
@@ -259,16 +309,15 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     const asset = data?.pages.at(at);
     return asset ? { library, asset } : null;
   };
-  const pixels = Math.ceil(tile * measure.ratio);
   const pageVersion = data?.pages.version;
-  const preferThumb = zoom.level >= 3;
-  const requests = useMemo(() => new WeakMap<Asset, ThumbnailRequest | null>(), [library, preferThumb, pixels]);
+  const sharpPixels = zoom.level === 0 ? Math.ceil(tile * (devicePixelRatio || 1)) : 0;
+  const requests = useMemo(() => new WeakMap<Asset, ThumbnailRequest | null>(), [library, sharpPixels]);
   function requestFor(photo: PhotoRef) {
-    if (!requests.has(photo.asset)) requests.set(photo.asset, gridThumbnail(photo, pixels, preferThumb));
+    if (!requests.has(photo.asset)) requests.set(photo.asset, gridThumbnail(photo, sharpPixels));
     return requests.get(photo.asset);
   }
   function thumbnailBlob(photo: PhotoRef) {
-    const request = gridThumbnail(photo, pixels, true);
+    const request = gridThumbnail(photo, 0, true);
     return request?.version === 'thumb' ? data?.images.get(request.key)?.blob : undefined;
   }
 
@@ -283,17 +332,17 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
       }
       return reverse ? requests.reverse() : requests;
     };
-    const foreground = range(firstIndex, visibleEnd, position.backwards);
+    const foreground = [...range(firstIndex, visibleEnd, position.backwards), ...range(stagedStart, stagedEnd)];
     let background: ThumbnailRequest[] = [];
     if (position.idle) {
       // At high densities, prefetch at most one metadata page of thumbnails.
-      const max = preferThumb ? PAGE_SIZE : Infinity;
+      const max = zoom.level >= 3 ? PAGE_SIZE : Infinity;
       background = position.backwards
         ? [...range(Math.max(atRow(rendered.behind), firstIndex - max), firstIndex, true), ...range(visibleEnd, atRow(rendered.stop))]
         : [...range(visibleEnd, Math.min(atRow(rendered.ahead), visibleEnd + max)), ...range(atRow(rendered.start), firstIndex, true)];
     }
     data.images.setTargets(foreground, background);
-  }, [data, pageVersion, requests, preferThumb, columns, leading, firstIndex, visibleEnd, showCount, position.backwards, position.idle,
+  }, [data, pageVersion, requests, zoom.level, columns, leading, firstIndex, visibleEnd, stagedStart, stagedEnd, showCount, position.backwards, position.idle,
     rendered.ahead, rendered.behind, rendered.start, rendered.stop]);
 
   useEffect(() => {
@@ -352,52 +401,246 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     if (scroller.current && focusTile(scroller.current, focusRequest.current)) focusRequest.current = null;
   }, [revision, position.top, focus, columns, viewing]);
 
-  function changeZoom(steps: number, from?: Point, to?: Point, previewScale?: number) {
+  const band = gridBand(rendered.start, rendered.rows, stride, measure.height);
+  const base = band.start * stride;
+  const canvasHeight = rendered.rows ? (rendered.rows - 1) * stride + tile : 0;
+  const start = atRow(rendered.start);
+  const end = Math.min(atRow(rendered.stop), total ?? columns * 4);
+  const zoomWindow = useRef({ start, end });
+  zoomWindow.current = { start, end };
+  const count = total ?? showCount;
+  const place = (level: number, session: Pinch) => ({
+    level, ...anchorGrid(gridGeometry(measure.width, level), session.anchor, session.point, count, measure.height),
+  });
+
+  function configureStage(level: number, session: Pinch) {
+    if (level === session.staged || level === zoom.level) return;
+    session.staged = level;
+    const target = place(level, session);
+    startTransition(() => {
+      keepCurrentTiles();
+      setStage(target);
+    });
+  }
+
+  function keepCurrentTiles() {
+    const { start, end } = zoomWindow.current;
+    setZoomTiles(previous => previous ?? Array.from({ length: end - start }, (_, i) => start + i));
+  }
+
+  useEffect(() => {
+    if (!zoomTiles) return;
+    const wanted = new Set(zoomTiles);
+    const missing: number[] = [];
+    for (const [first, last] of [[firstIndex, visibleEnd], [stagedStart, stagedEnd], [start, end]]) {
+      for (let at = first; at < last && missing.length < 24; at++) {
+        if (!wanted.has(at)) { wanted.add(at); missing.push(at); }
+      }
+    }
+    if (!missing.length) return;
+    // Stage a small slice independently of input frames. A fast gesture can
+    // switch layouts before staging finishes without one large React commit.
+    const timeout = setTimeout(() => {
+      startTransition(() => setZoomTiles(tiles => tiles && [...tiles, ...missing]));
+    }, 20);
+    return () => clearTimeout(timeout);
+  }, [zoomTiles, firstIndex, visibleEnd, stagedStart, stagedEnd, start, end]);
+
+  function forgetGhost() {
+    ghost.current?.remove();
+    ghost.current = null;
+  }
+
+  function follow(session: Pinch, layout: GridView, offset: number) {
+    const element = surface.current!;
+    const scale = session.size / session.sizes[layout.level];
+    element.style.transform = zoomTransform(
+      { x: session.point.x, y: session.point.y + layout.top - offset },
+      { x: layout.x, y: layout.y + layout.top - offset }, scale,
+    );
+    if (ghost.current) {
+      const { top, left, y, size } = ghost.current.dataset;
+      ghost.current.style.transform = zoomTransform(
+        { x: session.point.x, y: session.point.y - Number(top) },
+        { x: Number(left), y: Number(y) - Number(top) }, session.size / Number(size),
+      );
+    }
+  }
+
+  function settle(session: Pinch) {
+    const element = surface.current!;
+    const layout = committed.current!;
+    pinch.current = null;
+    committed.current = null;
+    const transform = element.style.transform;
+    element.style.transform = '';
+    if (!session.reduced && transform) {
+      element.animate([{ transform }, { transform: 'none' }], { duration: 215, easing: settleEasing });
+    }
+    if (zoom.spacer !== null) {
+      // The virtual rows already display at the right viewport coordinates.
+      // Move the native scrollbar after the new layout has painted, so the
+      // scrollTop setter doesn't synchronously lay out hundreds of tiles.
+      canvas.current!.style.height = `${Math.max(canvasHeight, session.canvasHeight)}px`;
+      const sync = () => {
+        cancelAnimationFrame(syncFrame.current);
+        scrollSync.current = null;
+        scroller.current!.scrollTop = layout.top;
+        lastTop.current = layout.top;
+        element.style.top = `${base}px`;
+        canvas.current!.style.height = `${canvasHeight}px`;
+        if (ghost.current) ghost.current.style.top = `${Number(ghost.current.dataset.top) + layout.top}px`;
+        startTransition(() => setZoom(previous => ({ ...previous, offset: 0, spacer: null })));
+      };
+      scrollSync.current = sync;
+      syncFrame.current = requestAnimationFrame(() => { syncFrame.current = requestAnimationFrame(sync); });
+    }
+    const release = () => {
+      if (pinch.current) return;
+      element.classList.remove('is-zooming');
+      startTransition(() => {
+        setStage(null);
+        // Keep the overlapping DOM ready for reversals, bounded even if
+        // repeated pinches pan the viewport through the library.
+        setZoomTiles(tiles => tiles && tiles.length > 1400
+          ? tiles.filter(at => at >= start && at < end) : tiles);
+      });
+    };
+    clearTimeout(finishTimer.current);
+    finishTimer.current = setTimeout(release, 230);
+    if (zoom.level !== session.level) saveGridLevel(zoom.level);
+  }
+
+  function swap(level: number, session: Pinch) {
+    const target = place(level, session);
+    session.pending = target;
+    forgetGhost();
+    if (!session.reduced) {
+      // The old layer is inert and lives only for the cross-fade. Its bounded
+      // anchor neighbourhood keeps the photo under the fingers in both layouts.
+      const old = surface.current!;
+      const frozen = old.cloneNode(false) as HTMLDivElement;
+      frozen.classList.add('pa-journal__grid-ghost');
+      frozen.classList.remove('is-filling');
+      frozen.inert = true;
+      frozen.setAttribute('aria-hidden', 'true');
+      const layout = committed.current!;
+      const top = base - layout.top;
+      frozen.style.top = `${session.nativeTop + top}px`;
+      Object.assign(frozen.dataset, { top, left: layout.x, y: layout.y, size: session.sizes[layout.level] });
+      const start = Math.max(firstIndex, session.anchor.index - 24);
+      const end = Math.min(visibleEnd, session.anchor.index + 25);
+      for (const child of old.children) {
+        const at = Number((child as HTMLElement).dataset.gridSlot);
+        if (at < start) continue;
+        if (at >= end) break;
+        const copy = child.cloneNode(true) as HTMLElement;
+        copy.removeAttribute('data-photo-index');
+        frozen.append(copy);
+      }
+      ghost.current = frozen;
+      old.before(frozen);
+    }
+    clearTimeout(idleTimer.current);
+    startTransition(() => {
+      keepCurrentTiles();
+      setJump(null);
+      setZoom({ level, leading: target.leading, offset: session.nativeTop - target.top,
+        spacer: session.canvasHeight });
+      setPosition({ top: target.top, backwards: false, idle: true });
+    });
+  }
+
+  useLayoutEffect(() => {
+    const session = pinch.current;
+    const target = session?.pending;
+    if (!session || !target || target.level !== zoom.level) return;
+    session.pending = null;
+    session.staged = -1;
+    committed.current = target;
+    if (ghost.current) {
+      const frozen = ghost.current;
+      frozen.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 115, fill: 'forwards' })
+        .finished.then(() => { if (ghost.current === frozen) forgetGhost(); }).catch(() => {});
+    }
+    if (!session.reduced) follow(session, target, base);
+    if (session.ended) endPinch(false);
+    else movePinch(session.point, session.rawSize / session.sizes[session.level]);
+  }, [zoom]);
+
+  function beginPinch(point: Point, held: number[] = []) {
     const element = scroller.current;
+    const layer = surface.current;
+    if (!element || !layer || !measure.width || pinch.current) return false;
+    scrollSync.current?.();
+    layer.getAnimations().forEach(animation => animation.cancel());
+    clearTimeout(finishTimer.current);
+    forgetGhost();
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!reduced) layer.classList.add('is-zooming');
+    const sizes = GRID_LEVELS.map((_, level) => gridGeometry(measure.width, level).tile);
+    const top = element.scrollTop;
+    const size = sizes[zoom.level];
+    pinch.current = {
+      sizes, level: zoom.level, nativeTop: top, canvasHeight, direction: 0, anchor: gridAnchor(geometry, leading, top, point, count),
+      point, size, rawSize: size, pending: null, held, staged: -1, ended: false,
+      reduced,
+    };
+    committed.current = { level: zoom.level, leading, top, ...point };
+    return true;
+  }
+
+  function movePinch(point: Point, ratio: number) {
+    const session = pinch.current;
+    const layout = committed.current;
+    if (!session || !layout || session.ended) return;
+    session.point = point;
+    const size = ratio * session.sizes[session.level];
+    if (Math.abs(Math.log(size / session.rawSize)) > .005) session.direction = Math.sign(session.rawSize - size);
+    session.rawSize = size;
+    session.size = pinchSize(session.rawSize, session.sizes.at(-1)!, session.sizes[0]);
+    if (session.reduced) return;
+    follow(session, layout, base);
+    if (session.pending) return;
+    const level = pinchLevel(session.sizes, session.rawSize, layout.level);
+    const next = gridLevel(layout.level + session.direction);
+    if (Math.abs(Math.log(ratio)) > .075) configureStage(level === layout.level ? next : level, session);
+    if (level !== layout.level) swap(level, session);
+  }
+
+  function endPinch(cancelled: boolean) {
+    const session = pinch.current;
+    if (!session) return;
+    session.ended = true;
+    if (cancelled) session.rawSize = session.sizes[session.level];
+    if (session.pending) return;
+    const level = pinchLevel(session.sizes, session.rawSize, zoom.level);
+    if (level !== zoom.level) { swap(level, session); return; }
+    settle(session);
+  }
+
+  const gestures: GridGestures = { begin: beginPinch, move: movePinch, end: endPinch };
+  useGridGestures(scroller, gestures);
+
+  function changeZoom(steps: number) {
     const level = gridLevel(zoom.level + steps);
-    if (!element || !measure.width || level === zoom.level) return false;
-    const point = from ?? { x: measure.width / 2, y: measure.height / 2 };
-    const focused = document.activeElement instanceof HTMLElement && document.activeElement.dataset.photoIndex;
-    if (!from && focused) {
-      const box = document.activeElement!.getBoundingClientRect();
+    const element = scroller.current;
+    if (!element || level === zoom.level || pinch.current) return;
+    const point = { x: measure.width / 2, y: measure.height / 2 };
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.dataset.photoIndex && element.contains(focused)) {
+      const box = focused.getBoundingClientRect();
       const bounds = element.getBoundingClientRect();
       point.x = box.left + box.width / 2 - bounds.left;
       point.y = box.top + box.height / 2 - bounds.top;
     }
-    const count = total ?? showCount;
-    const next = gridGeometry(measure.width, level);
-    const anchor = gridAnchor(geometry, leading, element.scrollTop, point, count);
-    const target = to ?? point;
-    const placement = count
-      ? anchorGrid(next, anchor, target, count, measure.height) : { leading: 0, x: target.x, y: target.y, top: 0 };
-    settleZoom.current = { ...placement, point: target,
-      scale: previewScale ? previewScale * geometry.tile / next.tile : geometry.tile / next.tile };
-    if (focused) focusRequest.current = Number(focused);
-    setJump(null);
-    setZoom({ level, leading: placement.leading });
-    setPosition({ top: placement.top, backwards: false, idle: true });
-    saveGridLevel(level);
-    return true;
+    if (!beginPinch(point)) return;
+    const session = pinch.current!;
+    session.ended = true;
+    session.rawSize = session.sizes[level];
+    swap(level, session);
   }
 
-  useLayoutEffect(() => {
-    const next = settleZoom.current;
-    if (!next) return;
-    settleZoom.current = null;
-    const surface = canvas.current!;
-    const element = scroller.current!;
-    surface.getAnimations().forEach(animation => animation.cancel());
-    element.scrollTop = next.top;
-    lastTop.current = element.scrollTop;
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const transformOrigin = `${next.x}px ${next.y + next.top}px`;
-    surface.animate([
-      { transformOrigin, transform: `translate(${next.point.x - next.x}px, ${next.point.y - next.y}px) scale(${Math.max(.76, Math.min(1.27, next.scale))})` },
-      { transformOrigin, transform: 'none' },
-    ], { duration: 185, easing: 'cubic-bezier(.2,.65,.25,1)' });
-  }, [zoom]);
-
-  useGridGestures(scroller, canvas, changeZoom);
   const zoomKeys = useRef(changeZoom);
   zoomKeys.current = changeZoom;
   useEffect(() => {
@@ -416,10 +659,14 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   }, []);
 
   function onScroll() {
-    if (!scroller.current || frame.current) return;
+    if (!scroller.current || frame.current || pinch.current || scrollSync.current) return;
     frame.current = requestAnimationFrame(() => {
       frame.current = 0;
+      if (pinch.current || scrollSync.current) return;
       const top = scroller.current?.scrollTop ?? lastTop.current;
+      if (Math.abs(top - lastTop.current) < 1) return;
+      setZoomTiles(null);
+      setStage(null);
       const backwards = top < lastTop.current;
       lastTop.current = top;
       // Quantize updates at row boundaries. The browser translates the rest
@@ -438,7 +685,11 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   function jumpToMonth(choice: number) {
     const month = months[choice];
     if (!month || !scroller.current) return;
-    canvas.current?.getAnimations().forEach(animation => animation.cancel());
+    scrollSync.current?.();
+    surface.current?.getAnimations().forEach(animation => animation.cancel());
+    forgetGhost();
+    setZoomTiles(null);
+    setStage(null);
     scroller.current.scrollTop = monthJump({ ...month, offset: month.offset + leading }, columns, stride);
     setJump({ offset: month.offset, row: Math.floor(scroller.current.scrollTop / stride) });
   }
@@ -487,14 +738,16 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const day = dateKnown ? `${weekday.format(capture)} ${dayNumber.format(new Date(capture).getUTCDate())}`
     : activePhoto ? 'No capture date' : '';
   const issue = data?.pages.issue(total === null ? [0] : visiblePages);
-  const rows = Array.from({ length: rendered.stop - rendered.start }, (_, i) => rendered.start + i);
-  if (focus !== null && focus < showCount) {
-    const row = rowOf(focus);
-    if (row < rendered.start || row >= rendered.stop) rows.push(row);
-  }
-  rows.sort((a, b) => a - b);
-  const firstTab = focus !== null && photoAt(focus) ? focus : Array.from(
-    { length: Math.max(0, visibleEnd - firstIndex) }, (_, i) => firstIndex + i).find(at => photoAt(at));
+  const held = pinch.current?.held;
+  const indices = useMemo(() => {
+    const items = new Set(zoomTiles ?? Array.from({ length: end - start }, (_, i) => start + i));
+    for (const at of held ?? []) if (at < showCount) items.add(at);
+    if (focus !== null && focus < showCount) items.add(focus);
+    return [...items].sort((a, b) => a - b);
+  }, [start, end, zoomTiles, focus, showCount, held]);
+  const filling = zoomTiles && indices.filter(at => at >= firstIndex && at < visibleEnd).length < visibleEnd - firstIndex;
+  const firstTab = focus !== null && photoAt(focus) ? focus
+    : indices.find(at => at >= firstIndex && at < visibleEnd && photoAt(at));
 
   return <section className="pa-journal__browser" aria-label={album ? 'Album photos' : 'Library photos'}>
     <div className="pa-journal__date-bar">
@@ -540,23 +793,25 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
           if (!event.currentTarget.contains(event.relatedTarget)) setFocus(null);
         }}>
         <div className={`pa-journal__canvas${tile <= 26 ? ' is-compact' : ''}`} ref={canvas} style={{
-          height: rendered.rows ? (rendered.rows - 1) * stride + tile : 0,
-          '--cols': columns, '--tile': `${tile}px`, '--gap': `${gap}px`,
-        } as CSSProperties}>
-          {measure.width > 0 && rows.map(row => <div className="pa-journal__grid-row" key={row}
-            style={{ transform: `translateY(${row * stride}px)` }}>
-            {Array.from({ length: Math.min(columns, (total ?? columns * 4) + leading - row * columns) }, (_, col) => {
-              const at = row * columns + col - leading;
-              if (at < 0) return <span key={at} aria-hidden="true" />;
+          height: zoom.spacer ?? canvasHeight,
+        }}>
+          <div className={`pa-journal__grid-layer${zoom.level >= 3 ? ' is-dense' : ''}${pinch.current && !pinch.current.reduced ? ' is-zooming' : ''}${filling ? ' is-filling' : ''}`} ref={surface} style={{
+            top: base + zoom.offset, height: Math.max(0, (band.end - band.start) * stride),
+            '--tile': `${tile}px`, '--tile-box': `${tileBox}px`, '--tile-scale': tile / tileBox, '--stride': `${stride}px`,
+          } as CSSProperties}>
+            {measure.width > 0 && indices.map(at => {
               const photo = photoAt(at);
               const request = photo && requestFor(photo);
-              const thumbnail = request ? data?.images.get(request.key) : undefined;
               const order = selecting && photo ? selection.get(photoIdentity(photo)) ?? 0 : 0;
-              return <GridTile key={at} at={at} photo={photo?.asset} label={photo ? photoLabel(photo) : undefined}
-                images={data?.images} keyVersion={request?.key} url={thumbnail?.url}
+              const slot = at + leading;
+              const hidden = (at < start || at >= end) && at !== focus;
+              return <GridTile key={photo?.asset.id ?? `skeleton:${at}`} at={at} photo={photo?.asset}
+                label={photo ? photoLabel(photo) : undefined} hidden={hidden}
+                x={hidden ? 0 : slot % columns * stride} y={hidden ? 0 : (Math.floor(slot / columns) - band.start) * stride}
+                images={data?.images} keyVersion={request?.key}
                 order={order} selecting={selecting} tab={at === firstTab} />;
             })}
-          </div>)}
+          </div>
         </div>
       </div>
       <Timeline months={months} active={activeMonth} onJump={jumpToMonth} />
@@ -569,22 +824,59 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   </section>;
 }
 
-const GridTile = memo(function GridTile({ at, photo, label, images, keyVersion, url, order, selecting, tab }: {
-  at: number; photo?: Asset; label?: string; images?: ThumbnailQueue; keyVersion?: string; url?: string;
+function useTileImage(images?: ThumbnailQueue, key?: string) {
+  const ref = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    if (!images || !key || !ref.current) return;
+    const element = ref.current;
+    let active = true;
+    let pending = '';
+    let loaded = '';
+    let cancelPaint: (() => void) | undefined;
+    const paint = () => {
+      const url = images.get(key)?.url;
+      if (!url || url === loaded || url === pending) return;
+      pending = url;
+      // Decode off the visible element so a failed replacement doesn't erase
+      // the last successfully painted thumbnail.
+      const candidate = new Image();
+      candidate.src = url;
+      void candidate.decode().then(() => {
+        if (!active || pending !== url) return;
+        cancelPaint?.();
+        cancelPaint = images.paintSoon(() => {
+          if (!active || pending !== url) return;
+          loaded = url;
+          element.src = url;
+          element.classList.add('is-decoded');
+          images.imageLoaded(key, url);
+        });
+      }).catch(() => {
+        if (active && pending === url) { pending = ''; images.imageFailed(key, url); }
+      });
+    };
+    const unsubscribe = images.subscribe(key, paint);
+    paint();
+    return () => { active = false; cancelPaint?.(); unsubscribe(); };
+  }, [images, key]);
+  return ref;
+}
+
+const GridTile = memo(function GridTile({ at, photo, label, images, keyVersion, x, y, hidden, order, selecting, tab }: {
+  at: number; photo?: Asset; label?: string; images?: ThumbnailQueue; keyVersion?: string; x: number; y: number; hidden: boolean;
   order: number; selecting: boolean; tab: boolean;
 }) {
-  // Keep a stable button as pages and images arrive. A touch sequence can
-  // otherwise lose its target while the gesture is still in progress.
-  if (!photo) return <button type="button" className="pa-journal__skeleton" aria-hidden="true" tabIndex={-1} />;
+  const image = useTileImage(images, keyVersion);
+  const style = { transform: `translate(${x}px,${y}px) scale(var(--tile-scale))`, '--photo-placeholder': softColors[at % softColors.length] } as CSSProperties;
+  if (!photo) return <span data-grid-slot={at} className="pa-journal__skeleton" style={style} hidden={hidden}
+    aria-hidden="true" />;
   const video = photo.kind === 'video';
   const seconds = Math.floor(photo.duration ?? 0);
   return <button type="button" className={`pa-journal__tile${order ? ' is-picked' : ''}`}
     aria-pressed={selecting && !video ? order > 0 : undefined}
     aria-label={label} aria-disabled={selecting && video || undefined}
-    data-photo-index={at} tabIndex={tab ? 0 : -1}>
-    {keyVersion && url && <img src={url} alt="" decoding="async" draggable={false}
-      onLoad={() => images?.imageLoaded(keyVersion, url)}
-      onError={event => { if (event.currentTarget.isConnected) images?.imageFailed(keyVersion, url); }} />}
+    data-grid-slot={at} data-photo-index={at} hidden={hidden} tabIndex={tab ? 0 : -1} style={style}>
+    {keyVersion && <img ref={image} alt="" decoding="async" draggable={false} />}
     {video && <span className="pa-journal__duration" aria-hidden="true">
       {seconds > 0 && `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`}
     </span>}

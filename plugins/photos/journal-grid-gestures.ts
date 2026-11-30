@@ -1,88 +1,119 @@
 import { useEffect, useRef } from 'react';
 import type { RefObject } from 'react';
-import { clamp } from './journal-model.ts';
 import type { Point } from './journal-model.ts';
 
-type Zoom = (steps: number, from?: Point, to?: Point, previewScale?: number) => boolean;
+export type GridGestures = {
+  begin(point: Point, held?: number[]): boolean;
+  move(point: Point, ratio: number): void;
+  end(cancelled: boolean): void;
+};
 
-function touchPair(touches: TouchList, bounds: DOMRect) {
-  const [a, b] = [touches[0], touches[1]];
+type SafariGesture = MouseEvent & { scale: number };
+
+function midpoint(touches: TouchList, bounds: DOMRect) {
+  const [first, second] = [touches[0], touches[1]];
   return {
-    point: { x: (a.clientX + b.clientX) / 2 - bounds.left, y: (a.clientY + b.clientY) / 2 - bounds.top },
-    distance: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)),
+    point: { x: (first.clientX + second.clientX) / 2 - bounds.left, y: (first.clientY + second.clientY) / 2 - bounds.top },
+    distance: Math.max(1, Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY)),
   };
 }
 
-export function useGridGestures(
-  scroller: RefObject<HTMLDivElement | null>, canvas: RefObject<HTMLDivElement | null>, zoom: Zoom,
-) {
-  const apply = useRef(zoom);
-  apply.current = zoom;
+export function useGridGestures(scroller: RefObject<HTMLDivElement | null>, gestures: GridGestures) {
+  const controller = useRef(gestures);
+  controller.current = gestures;
   useEffect(() => {
     const element = scroller.current!;
-    const surface = canvas.current!;
-    let pinch: { bounds: DOMRect; from: Point; to: Point; top: number; distance: number; ratio: number } | undefined;
+    let source: 'touch' | 'wheel' | 'safari' | undefined;
+    let bounds: DOMRect;
+    let distance = 1;
+    let wheelLogRatio = 0;
     let blockClickUntil = 0;
-    let wheelDelta = 0;
-    let wheelAt = 0;
-    let wheelStepAt = -Infinity;
-    const relative = (x: number, y: number) => {
-      const box = element.getBoundingClientRect();
-      return { x: x - box.left, y: y - box.top };
-    };
+    let timeout: ReturnType<typeof setTimeout>;
+    let frame = 0;
+    let latest: { point: Point; ratio: number } | undefined;
+    const relative = (x: number, y: number) => ({ x: x - bounds.left, y: y - bounds.top });
+
+    function flush() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      if (latest) controller.current.move(latest.point, latest.ratio);
+      latest = undefined;
+    }
+    function update(point: Point, ratio: number) {
+      latest = { point, ratio };
+      if (!frame) frame = requestAnimationFrame(flush);
+    }
+    function finish(cancelled = false) {
+      clearTimeout(timeout);
+      if (!source) return;
+      // The last move can arrive in the same frame as touchend.
+      flush();
+      if (source === 'touch') blockClickUntil = performance.now() + 350;
+      source = undefined;
+      controller.current.end(cancelled);
+    }
+    function start(kind: typeof source, point: Point, held?: number[]) {
+      if (!controller.current.begin(point, held)) return false;
+      source = kind;
+      return true;
+    }
+
     const onWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey || !event.cancelable) return;
+      if (!event.ctrlKey) return;
       event.preventDefault();
-      const now = performance.now();
-      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1);
-      if (now - wheelAt > 180 || Math.sign(delta) !== Math.sign(wheelDelta)) wheelDelta = 0;
-      wheelAt = now;
-      if (now - wheelStepAt < 150) return;
-      wheelDelta += delta;
-      if (Math.abs(wheelDelta) >= 38) {
-        apply.current(Math.sign(wheelDelta), relative(event.clientX, event.clientY));
-        wheelDelta = 0;
-        wheelStepAt = now;
+      if (source && source !== 'wheel') return;
+      if (!source) {
+        bounds = element.getBoundingClientRect();
+        if (!start('wheel', relative(event.clientX, event.clientY))) return;
+        wheelLogRatio = 0;
       }
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1;
+      wheelLogRatio = Math.max(-5, Math.min(5, wheelLogRatio - event.deltaY * unit * .006));
+      update(relative(event.clientX, event.clientY), Math.exp(wheelLogRatio));
+      clearTimeout(timeout);
+      timeout = setTimeout(finish, 180);
     };
     const onTouchStart = (event: TouchEvent) => {
-      if (event.touches.length !== 2) return;
+      if (event.touches.length !== 2 || source === 'touch') return;
+      if (source) finish();
+      bounds = element.getBoundingClientRect();
+      const pair = midpoint(event.touches, bounds);
+      const held = Array.from(event.touches).flatMap(({ target }) => {
+        const slot = target instanceof Element && target.closest<HTMLElement>('[data-grid-slot]')?.dataset.gridSlot;
+        return typeof slot === 'string' ? [Number(slot)] : [];
+      });
+      if (!start('touch', pair.point, held)) return;
+      distance = pair.distance;
       event.preventDefault();
-      const bounds = element.getBoundingClientRect();
-      const { point, distance } = touchPair(event.touches, bounds);
-      pinch = { bounds, from: point, to: point, top: element.scrollTop, distance, ratio: 1 };
-      surface.getAnimations().forEach(animation => animation.cancel());
     };
     const onTouchMove = (event: TouchEvent) => {
-      if (!pinch) return;
+      if (source !== 'touch') return;
       event.preventDefault();
       if (event.touches.length !== 2) return;
-      const { point, distance } = touchPair(event.touches, pinch.bounds);
-      pinch.to = point;
-      pinch.ratio = distance / pinch.distance;
-      surface.style.transformOrigin = `${pinch.from.x}px ${pinch.from.y + pinch.top}px`;
-      surface.style.transform = `translate(${point.x - pinch.from.x}px, ${point.y - pinch.from.y}px) scale(${clamp(pinch.ratio, .78, 1.26)})`;
+      const pair = midpoint(event.touches, bounds);
+      update(pair.point, pair.distance / distance);
     };
     const onTouchEnd = (event: TouchEvent) => {
-      if (!pinch || event.type !== 'touchcancel' && event.touches.length >= 2) return;
+      if (source !== 'touch' || event.type === 'touchend' && event.touches.length >= 2) return;
       event.preventDefault();
-      blockClickUntil = performance.now() + 350;
-      const { from, to, top, ratio } = pinch;
-      pinch = undefined;
-      const scale = clamp(ratio, .78, 1.26);
-      surface.style.transform = '';
-      surface.style.transformOrigin = '';
-      const steps = Math.abs(Math.log(ratio)) < .19 ? 0 : (ratio < 1 ? 1 : -1) * (ratio < .46 || ratio > 2.17 ? 2 : 1);
-      if (event.type !== 'touchcancel' && steps && apply.current(steps, from, to, scale)) return;
-      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        surface.animate([
-          { transformOrigin: `${from.x}px ${from.y + top}px`, transform: `translate(${to.x - from.x}px, ${to.y - from.y}px) scale(${scale})` },
-          { transformOrigin: `${from.x}px ${from.y + top}px`, transform: 'none' },
-        ], { duration: 150, easing: 'ease-out' });
+      finish(event.type === 'touchcancel');
+    };
+    // Safari also delivers proprietary desktop trackpad gesture events. On
+    // touchscreens the two-touch stream already owns the gesture.
+    const onSafariGesture = (event: Event) => {
+      event.preventDefault();
+      if (source === 'touch' || source === 'wheel') return;
+      const { clientX, clientY, scale } = event as SafariGesture;
+      if (event.type === 'gesturestart') {
+        bounds = element.getBoundingClientRect();
+        start('safari', relative(clientX, clientY));
+      } else if (source === 'safari') {
+        if (event.type === 'gestureend') finish();
+        else if (scale > 0) update(relative(clientX, clientY), scale);
       }
     };
     const onClick = (event: MouseEvent) => {
-      if (event.detail && (pinch || performance.now() < blockClickUntil)) {
+      if (event.detail && (source === 'touch' || performance.now() < blockClickUntil)) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -92,6 +123,8 @@ export function useGridGestures(
     element.addEventListener('touchmove', onTouchMove, { passive: false });
     element.addEventListener('touchend', onTouchEnd, { passive: false });
     element.addEventListener('touchcancel', onTouchEnd);
+    const safariEvents = ['gesturestart', 'gesturechange', 'gestureend'];
+    for (const event of safariEvents) element.addEventListener(event, onSafariGesture);
     element.addEventListener('click', onClick, true);
     return () => {
       element.removeEventListener('wheel', onWheel);
@@ -99,8 +132,10 @@ export function useGridGestures(
       element.removeEventListener('touchmove', onTouchMove);
       element.removeEventListener('touchend', onTouchEnd);
       element.removeEventListener('touchcancel', onTouchEnd);
+      for (const event of safariEvents) element.removeEventListener(event, onSafariGesture);
       element.removeEventListener('click', onClick, true);
-      surface.getAnimations().forEach(animation => animation.cancel());
+      clearTimeout(timeout);
+      cancelAnimationFrame(frame);
     };
-  }, [scroller, canvas]);
+  }, [scroller]);
 }

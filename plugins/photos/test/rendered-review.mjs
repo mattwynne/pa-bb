@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { mkdir } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
+const pinchOnly = process.env.BB_REVIEW_PINCH_ONLY === '1';
+const baseline = process.env.BB_REVIEW_PINCH_BASELINE === '1';
+const pinchDiagnostics = process.env.BB_REVIEW_PINCH_DIAGNOSTICS === '1';
 const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? '/tmp/photos-rendered-review';
 const touchPoint = (x, y, id = 0) => ({ x, y, id });
 async function touchGesture(client, start, end) {
@@ -24,7 +28,7 @@ await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch({ headless: true,
   ...(process.env.BB_REVIEW_CHROME ? { executablePath: process.env.BB_REVIEW_CHROME } : {}) });
 try {
-  for (const width of [1280, 390]) {
+  if (!pinchOnly) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1000 }, acceptDownloads: true });
     page.setDefaultTimeout(60_000);
     const status = { apple: 'disconnected', grain: null, group: null };
@@ -199,26 +203,27 @@ try {
         : { [i % 11 === 0 ? 'large' : 'medium']: { width: 720, height: 480, bytes: 68_000, type: 'image/png' } }) },
   });
 
-  for (const width of [1280, 390]) {
+  for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
     const mobile = width === 390;
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',
-      reducedMotion: width === 390 ? 'reduce' : 'no-preference',
+      reducedMotion: mobile && !pinchOnly ? 'reduce' : 'no-preference',
     });
     const page = await context.newPage();
-    const client = mobile ? await context.newCDPSession(page) : null;
+    const client = await context.newCDPSession(page);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(60_000);
-    const status = { apple: 'disconnected', grain: fixtureUrl, group: { handle: 'family.example.test', did: null } };
+    const status = { apple: pinchOnly ? 'shared' : 'disconnected', grain: fixtureUrl, group: { handle: 'family.example.test', did: null } };
     const pageCalls = [];
     const imageCalls = [];
     const issuedTickets = new Map();
     let indexCalls = 0;
-    let ready = false;
+    let ready = pinchOnly;
     let indexOverride;
     let albumError = true;
     const lastVersions = new Set();
+    let nextBenchmarkThumbnail = 0;
     await page.route('**/api/v1/plugins/photos/rpc/**', async route => {
       const method = new URL(route.request().url()).pathname.split('/').at(-1);
       const body = route.request().postDataJSON();
@@ -264,12 +269,21 @@ try {
       } else throw new Error(`Unexpected RPC ${method}`);
       return route.fulfill({ json: { ok: true, result } });
     });
-    await page.route(/\/api\/v1\/plugins\/icloud\/http\/photo-version/, route => {
+    await page.route(/\/api\/v1\/plugins\/icloud\/http\/photo-version/, async route => {
       const ticket = new URL(route.request().url()).searchParams.get('ticket');
       const { index: id, version } = issuedTickets.get(ticket) ?? {};
       assert.ok(Number.isInteger(id) && id >= 0 && id < total);
       imageCalls.push(id);
       const seed = (id * 13 + Math.floor(id / 31)) % pictures.length;
+      if (pinchOnly) {
+        // Simulate the observed ~20 uncached previews/s with identical image
+        // decode work for each version on both builds.
+        const now = performance.now();
+        const slot = Math.max(now, nextBenchmarkThumbnail);
+        nextBenchmarkThumbnail = slot + 50;
+        await delay(slot - now);
+        return route.fulfill({ body: pictures[seed], contentType: 'image/png' });
+      }
       if (version !== 'thumb' && !largerPictures.has(seed)) largerPictures.set(seed, makePicture(seed, 1080));
       return route.fulfill({ body: version === 'thumb' ? pictures[seed] : largerPictures.get(seed), contentType: 'image/png' });
     });
@@ -288,6 +302,18 @@ try {
       });
       return visible.length > 10 && visible.every(button => button.querySelector('img')?.naturalWidth > 0);
     });
+    if (pinchOnly) {
+      await scroller.waitFor();
+      await page.waitForFunction(() => document.querySelector('.pa-journal__scroll')?.scrollHeight > 100_000);
+      // Start away from the ends of the library, where native scroll limits
+      // would otherwise prevent an exact vertical anchor.
+      await scroller.evaluate(element => { element.scrollTop = Math.floor(element.scrollHeight * .34); });
+      await fillVisible();
+      await benchmarkPinch(page, client, scroller, mobile);
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
+    }
     await journal.getByText('Your photos will appear here').waitFor();
     assert.equal(await journal.getByRole('link', { name: 'Open iCloud settings' }).getAttribute('href'), '/plugins/icloud?configure=icloud');
     status.apple = 'shared';
@@ -323,7 +349,7 @@ try {
     const deep = await journal.evaluate(element => ({
       nodes: element.querySelectorAll('*').length,
       tiles: element.querySelectorAll('.pa-journal__tile').length,
-      rows: element.querySelectorAll('.pa-journal__grid-row').length,
+      layers: element.querySelectorAll('.pa-journal__grid-layer').length,
     }));
     assert.ok(deep.tiles < 100 && deep.nodes < 400);
     assert.ok(pageCalls.some(offset => offset >= 6600 && offset <= 6800));
@@ -350,13 +376,13 @@ try {
     const columns = async expected => {
       try {
         await page.waitForFunction(count =>
-          Number(document.querySelector('.pa-journal__canvas')?.style.getPropertyValue('--cols')) === count, expected);
+          parseInt(document.querySelector('.pa-journal__zoom [role=status]')?.textContent, 10) === count, expected);
       } catch (error) {
-        const actual = await page.evaluate(() => document.querySelector('.pa-journal__canvas')?.style.getPropertyValue('--cols') ?? 'no grid');
+        const actual = await page.evaluate(() => document.querySelector('.pa-journal__zoom [role=status]')?.textContent ?? 'no grid');
         throw new Error(`Expected ${expected} columns at ${width}px, found ${actual}`, { cause: error });
       }
     };
-    const canvas = page.locator('.pa-journal__canvas');
+    const canvas = page.locator('.pa-journal__grid-layer:not(.pa-journal__grid-ghost)');
     const stepOut = journal.getByRole('button', { name: 'Zoom out' });
     const stepIn = journal.getByRole('button', { name: 'Zoom in' });
     const push = locator => mobile ? locator.tap() : locator.click();
@@ -386,7 +412,7 @@ try {
     assert.ok(anchored && pinchY >= anchored.y - 2 && pinchY <= anchored.y + anchored.height + 2);
     assert.ok(pinchX >= anchored.x - anchored.width / 2 && pinchX <= anchored.x + anchored.width * 1.5);
     await capture('grid-middle');
-    if (mobile) await pinchGrid(75, 55);
+    if (mobile) await pinchGrid(75, 48);
     else await page.keyboard.press('Control+-');
     await columns(gridCounts[2]);
     lastVersions.clear();
@@ -401,7 +427,7 @@ try {
       nodes: element.querySelectorAll('*').length,
       gridNodes: element.querySelector('.pa-journal__canvas').querySelectorAll('*').length,
       tiles: element.querySelectorAll('.pa-journal__tile').length,
-      rows: element.querySelectorAll('.pa-journal__grid-row').length,
+      layers: element.querySelectorAll('.pa-journal__grid-layer').length,
     }));
     assert.ok(dense.tiles < 1_000 && dense.gridNodes < 2_000);
     await capture('grid-dense');
@@ -423,7 +449,7 @@ try {
     await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
     await columns(gridCounts[3]);
     for (const expected of gridCounts.slice(0, 3).reverse()) { await push(stepIn); await columns(expected); }
-    if (mobile) await pinchGrid(55, 75);
+    if (mobile) await pinchGrid(48, 105);
     else await page.keyboard.press('Meta+=');
     await columns(mobile ? 1 : 2);
     // Give the OS touch recognizer a chance to finish the pinch before the next tap.
@@ -621,3 +647,119 @@ try {
     console.log(JSON.stringify({ width, firstTilesMs: firstTiles, deep, dense, frameStats }));
   }
 } finally { await browser.close(); }
+
+async function benchmarkPinch(page, client, scroller, mobile) {
+  const counts = mobile ? [3, 5, 9, 15] : [6, 10, 18, 30];
+  const box = await scroller.boundingBox();
+  const x = Math.round(box.x + box.width * .46);
+  const y = Math.round(box.y + box.height * .42);
+  const waitForColumns = columns => page.waitForFunction(expected =>
+    parseInt(document.querySelector('.pa-journal__zoom [role=status]')?.textContent, 10) === expected, columns);
+  const begin = () => page.evaluate(async ({ x, y, diagnose }) => {
+    const frames = [], tasks = [], longFrames = [];
+    let frame;
+    function sample(time) { frames.push(time); frame = requestAnimationFrame(sample); }
+    const observer = new PerformanceObserver(list => tasks.push(...list.getEntries()));
+    observer.observe({ type: 'longtask' });
+    const frameObserver = new PerformanceObserver(list => longFrames.push(...list.getEntries()));
+    if (diagnose) frameObserver.observe({ type: 'long-animation-frame' });
+    const anchor = document.elementFromPoint(x, y)?.closest('[data-photo-index]');
+    const anchorImage = anchor?.querySelector('img');
+    const anchorSource = anchorImage?.getAttribute('src');
+    const release = { time: Infinity };
+    const onRelease = () => { release.time = performance.now(); };
+    const onWheel = event => { if (event.ctrlKey) onRelease(); };
+    const scroller = document.querySelector('.pa-journal__scroll');
+    scroller.addEventListener('touchend', onRelease, { capture: true });
+    scroller.addEventListener('wheel', onWheel, { capture: true });
+    window.pinchReview = () => {
+      cancelAnimationFrame(frame);
+      tasks.push(...observer.takeRecords());
+      observer.disconnect();
+      longFrames.push(...frameObserver.takeRecords());
+      frameObserver.disconnect();
+      scroller.removeEventListener('touchend', onRelease, true);
+      scroller.removeEventListener('wheel', onWheel, true);
+      const intervals = frames.slice(1).map((end, i) => ({ end, delta: end - frames[i] }));
+      const rounded = values => Math.round(Math.max(0, ...values) * 10) / 10;
+      return {
+        samples: intervals.length,
+        dropped: intervals.reduce((sum, { delta }) => sum + Math.max(0, Math.round(delta / (1000 / 60)) - 1), 0),
+        longestFrameMs: rounded(intervals.map(({ delta }) => delta)),
+        longestTaskMs: rounded(tasks.map(task => task.duration)),
+        releaseFrameMs: rounded(intervals.filter(({ end, delta }) =>
+          end >= release.time && end - delta <= release.time + 420).map(({ delta }) => delta)),
+        longFrames: longFrames.map(frame => ({ duration: Math.round(frame.duration),
+          scripts: frame.scripts.map(script => ({ name: script.invoker, duration: Math.round(script.duration),
+            layout: Math.round(script.forcedStyleAndLayoutDuration) })) })),
+        anchorKept: Boolean(anchor?.isConnected && anchor === document.querySelector(
+          `[data-photo-index="${anchor.dataset.photoIndex}"]`)),
+        imageKept: anchorSource ? anchorImage === anchor?.querySelector('img')
+          && anchorImage?.getAttribute('src') === anchorSource && anchorImage.isConnected : null,
+      };
+    };
+    await new Promise(resolve => requestAnimationFrame(time => { sample(time); resolve(); }));
+  }, { x, y, diagnose: pinchDiagnostics });
+
+  async function gesture(ratio, { steps = 22, name, throttle = 1, expected } = {}) {
+    await begin();
+    const radius = 145 / Math.max(1, ratio);
+    const points = t => {
+      const half = radius * ratio ** t;
+      return [touchPoint(x - half, y, 0), touchPoint(x + half, y, 1)];
+    };
+    if (mobile) await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(0) });
+    const move = step => mobile
+      ? client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(step / steps) })
+      : client.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x, y, modifiers: 2, deltaX: 0, deltaY: -Math.log(ratio) / (.006 * steps),
+      });
+    if (name) {
+      for (let step = 1; step <= steps; step++) {
+        await move(step);
+        // Capture on a separate pass so screenshot encoding can't skew the benchmark.
+        if (step === Math.floor(steps * .72)) {
+          assert.equal(await scroller.locator('.pa-journal__grid-layer:not(.pa-journal__grid-ghost)')
+            .evaluate(el => el.classList.contains('is-zooming') && !!el.style.transform), true);
+          await page.screenshot({ path: `${artifacts}/journal5-${name}-mid-${mobile ? 390 : 1280}.png`, scale: 'css' });
+        }
+      }
+    } else {
+      // Keep input arriving at a trackpad-like cadence during renderer stalls.
+      // Waiting for each renderer acknowledgement can split a wheel gesture.
+      await Promise.all(Array.from({ length: steps }, (_, i) => delay(i * 26).then(() => move(i + 1))));
+    }
+    if (mobile) await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForTimeout(500);
+    if (name) await page.screenshot({ path: `${artifacts}/journal5-${name}-settled-${mobile ? 390 : 1280}.png`, scale: 'css' });
+    const { longFrames, ...metrics } = await page.evaluate(() => window.pinchReview());
+    if (pinchDiagnostics && longFrames.length) console.log(JSON.stringify({ longFrames }));
+    if (!name) console.log(JSON.stringify({ pinch: baseline ? 'before' : 'after',
+      width: mobile ? 390 : 1280, throttle, direction: ratio < 1 ? 'out' : 'in', span: steps,
+      columns: parseInt(await page.locator('.pa-journal__zoom [role=status]').textContent(), 10), ...metrics }));
+    if (expected !== undefined) await waitForColumns(expected);
+    if (!baseline) {
+      assert.equal(metrics.anchorKept, true, 'Anchor button survives the zoom');
+      if (metrics.imageKept !== null) assert.equal(metrics.imageKept, true, 'A painted anchor keeps its decoded source');
+    }
+  }
+
+  for (const throttle of [1, 4]) {
+    await client.send('Emulation.setCPUThrottlingRate', { rate: throttle });
+    // Compare adjacent levels with the same input on both builds. The old
+    // touch recognizer can advance at most two levels in a single pinch.
+    for (const [from, to] of [[0, 1], [1, 2], [2, 3], [3, 2], [2, 1], [1, 0]]) {
+      await gesture(to > from ? .64 : 1 / .64, { throttle, expected: counts[to] });
+    }
+    if (!baseline) {
+      await gesture(.2, { steps: 48, throttle, expected: counts[3] });
+      await gesture(5, { steps: 48, throttle, expected: counts[0] });
+    }
+  }
+  await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  if (!baseline && process.env.BB_REVIEW_PINCH_SCREENSHOTS !== '0') {
+    await page.waitForFunction(() => document.querySelector('.pa-journal__grid-layer:not(.pa-journal__grid-ghost) button:not([hidden]) img.is-decoded'));
+    await gesture(.2, { steps: 48, name: 'zoom-out', expected: counts[3] });
+    await gesture(5, { steps: 48, name: 'zoom-in', expected: counts[0] });
+  }
+}

@@ -48,6 +48,7 @@ export function gridAnchor(geometry: Geometry, leading: number, top: number, poi
 }
 
 export function anchorGrid(geometry: Geometry, anchor: ReturnType<typeof gridAnchor>, point: Point, total: number, height: number) {
+  if (!total) return { leading: 0, top: 0, ...point };
   const { columns, stride, tile } = geometry;
   // Shift the row breaks so the anchored photo can occupy the nearest column.
   // Only the first row can have leading empty cells.
@@ -57,6 +58,14 @@ export function anchorGrid(geometry: Geometry, anchor: ReturnType<typeof gridAnc
   const bottom = Math.max(0, (Math.ceil((total + leading) / columns) - 1) * stride + tile - height);
   const top = clamp(y - point.y, 0, bottom);
   return { leading, top, x: col * stride + anchor.fractionX * tile, y: y - top };
+}
+
+/** A scrolling window can shift many rows before its DOM layer needs a new origin. */
+export function gridBand(first: number, rows: number, stride: number, height: number) {
+  const screen = Math.ceil(height / stride);
+  const band = Math.max(4, screen * 2);
+  const start = Math.floor(first / band) * band;
+  return { start, end: Math.min(rows, start + band + screen + 6) };
 }
 
 export function nextPhotoIndex(index: number, direction: -1 | 1, total: number) {
@@ -173,4 +182,26 @@ function pauseIndex(signal: AbortSignal, delay: number, retry?: EventTarget) {
     signal.addEventListener('abort', finish, { once: true });
     retry?.addEventListener('retry', finish, { once: true });
   });
+}
+
+const zoomHysteresis = .035;
+
+/** Compare finger distance and tile sizes in log space, so each midpoint is symmetric. */
+export function pinchLevel(sizes: number[], size: number, current: number, hysteresis = zoomHysteresis) {
+  const logSize = Math.log(size);
+  let level = current;
+  while (level > 0 && logSize > (Math.log(sizes[level - 1]) + Math.log(sizes[level])) / 2 + hysteresis) level--;
+  while (level < sizes.length - 1 && logSize < (Math.log(sizes[level + 1]) + Math.log(sizes[level])) / 2 - hysteresis) level++;
+  return level;
+}
+
+export function pinchSize(size: number, min: number, max: number) {
+  const edge = clamp(size, min, max);
+  const excess = Math.log(size / edge);
+  // Within the grid's range, physical tile size follows finger distance exactly.
+  return edge * Math.exp(excess / (1 + 4 * Math.abs(excess)));
+}
+
+export function zoomTransform(point: Point, anchor: Point, scale: number) {
+  return `translate3d(${point.x - anchor.x * scale}px,${point.y - anchor.y * scale}px,0) scale(${scale})`;
 }

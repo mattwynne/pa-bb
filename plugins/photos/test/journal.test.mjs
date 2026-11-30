@@ -4,8 +4,8 @@ import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
 import { fitJpeg, gridThumbnail, photoRendition, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
-import { anchorGrid, gridAnchor, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
-  monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, tileAction, toggleSelection } from '../journal-model.ts';
+import { anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
+  monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, pinchLevel, pinchSize, tileAction, toggleSelection, zoomTransform } from '../journal-model.ts';
 
 const library = 'fixture-library';
 const scope = { library, album: null, order: 'newest' };
@@ -82,6 +82,32 @@ test('Journal RPCs pass typed bounded reads to iCloud under a client-only gate a
     assert.match(logs, /Photos photoAssets provider_failure/);
     assert.doesNotMatch(logs, new RegExp(privateValue));
   } finally { await host.harness.lifecycle.dispose(); }
+});
+
+test('Pinch follows physical size within the grid range and only resists at the endpoints', () => {
+  assert.equal(pinchSize(61, 25, 385), 61);
+  assert.ok(pinchSize(10, 25, 385) > 10 && pinchSize(10, 25, 385) < 25);
+  assert.ok(pinchSize(750, 25, 385) > 385 && pinchSize(750, 25, 385) < 750);
+  assert.equal(zoomTransform({ x: 70, y: 120 }, { x: 60, y: 80 }, 1.5), 'translate3d(-20px,0px,0) scale(1.5)');
+});
+
+test('Pinch crosses multiple levels in either direction and resists toggling at their midpoint', () => {
+  const sizes = [384, 126, 75, 41, 24];
+  assert.equal(pinchLevel(sizes, 25, 1), 4);
+  assert.equal(pinchLevel(sizes, 126, 4), 1);
+  const boundary = Math.sqrt(sizes[1] * sizes[2]);
+  assert.equal(pinchLevel(sizes, boundary, 1), 1);
+  assert.equal(pinchLevel(sizes, boundary, 2), 2);
+  assert.equal(pinchLevel(sizes, boundary * .95, 1), 2);
+  assert.equal(pinchLevel(sizes, boundary * 1.05, 2), 1);
+});
+
+test('The grid keeps a stable layer origin across row changes and clips the last band', () => {
+  assert.deepEqual(gridBand(10, 310, 24, 700), gridBand(20, 310, 24, 700));
+  assert.deepEqual(gridBand(60, 62, 24, 700), { start: 60, end: 62 });
+  assert.equal(gridBand(0, 0, 24, 700).end, 0);
+  assert.deepEqual(anchorGrid(gridGeometry(390, 4), gridAnchor(gridGeometry(390, 1), 0, 0, { x: 8, y: 20 }, 0),
+    { x: 8, y: 20 }, 0, 700), { x: 8, y: 20, top: 0, leading: 0 });
 });
 
 test('Grid jumps to deep offsets and keeps a bounded window at desktop and narrow widths', () => {
@@ -237,6 +263,9 @@ test('Thumbnails select a version by pixel size and batch by version with an upp
   const withoutThumb = asset(1);
   delete withoutThumb.versions.thumb;
   assert.equal(gridThumbnail({ library, asset: withoutThumb }, 300, true), null);
+  assert.equal(gridThumbnail({ library, asset: withoutThumb }, 0).version, 'medium');
+  assert.equal(gridThumbnail({ library, asset: asset(1) }, 0).key, preview(1).key);
+  assert.equal(gridThumbnail({ library, asset: { ...withoutThumb, kind: 'video' } }, 0), null);
   assert.equal(gridThumbnail({ library, asset: asset(1) }, 300).version, 'medium');
   const photo = asset(2);
   delete photo.versions.medium;
@@ -274,7 +303,7 @@ test('Thumbnail pool serves cache hits first, prioritizes visible tiles, and abo
         return jpg;
       } finally { active--; }
     },
-  }, () => {});
+  });
   try {
     queue.setTargets([preview(0), preview(1)], Array.from({ length: 20 }, (_, i) => preview(i + 10)));
     await nextRound();
@@ -301,7 +330,8 @@ test('Failed previews retry once after a delay and only while visible', async t 
     write: async () => assert.fail('Failed preview should not be cached'),
     tickets: async () => ({ [photo.asset.id]: 'preview' }),
     download: async () => { downloads++; throw new Error('Failed preview'); },
-  }, () => assert.fail('A missing preview is already a placeholder'));
+  });
+  queue.subscribe(photo.key, () => assert.fail('A missing preview is already a placeholder'));
   try {
     queue.setTargets([photo], []);
     await nextRound();
@@ -337,7 +367,7 @@ test('An image decode failure retries with fresh bytes and caches only after loa
     write: async (key, blob) => { writes.push(blob); },
     tickets: async () => ({ [photo.asset.id]: 'preview' }),
     download: async () => good,
-  }, () => {});
+  });
   try {
     queue.setTargets([photo], []);
     await nextRound();

@@ -31,3 +31,5 @@ In a conversation, the assistant can use `grain_list_tools` to discover the conn
 ## Verification
 
 Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
+
+Set `BB_REVIEW_PINCH_ONLY=1` to benchmark two-touch pinch at 390×844 and Ctrl+wheel at 1280×900. The benchmark samples animation frames and long tasks at normal speed and 4× CPU throttling. Use `BB_REVIEW_PINCH_BASELINE=1` against the original build for the comparable adjacent-level sweeps. Set `BB_REVIEW_ARTIFACTS` to choose where the new build saves the mid-gesture and settled screenshots.

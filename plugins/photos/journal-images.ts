@@ -138,6 +138,9 @@ async function writeCache(key: string, blob: Blob) {
 
 type Thumbnail = { blob: Blob; url: string; cached: boolean };
 const PREVIEW_RETRY_DELAY = 5000;
+const RECENT_THUMBNAILS = 960;
+const RECENT_BYTES = 48 * 1024 * 1024;
+const THUMBNAIL_BATCH = 48;
 type ImageDependencies = {
   read(keys: string[]): Promise<(Blob | undefined)[]>;
   write(key: string, blob: Blob): Promise<void>;
@@ -145,44 +148,78 @@ type ImageDependencies = {
   download(ticket: string, signal: AbortSignal, priority: RequestPriority): Promise<Blob>;
 };
 
-export function thumbnailQueue(rpc: Rpc, publish: () => void) {
+export function thumbnailQueue(rpc: Rpc) {
   return new ThumbnailQueue({
     read: readCache, write: writeCache, download: fetchPhotoVersion,
     async tickets(requests) {
       const { library, version } = requests[0];
       return unwrap(await rpc.call('photoVersionTickets', { library, version, ids: requests.map(item => item.asset.id) })).tickets;
     },
-  }, publish);
+  });
 }
 
-/** One pool per grid. Decode is left to the browser's async img decoder. */
+/** One pool per grid. Mounted tiles listen only for changes to their own rendition. */
 export class ThumbnailQueue {
   private visible = new Map<string, ThumbnailRequest>();
   private ahead = new Map<string, ThumbnailRequest>();
   private results = new Map<string, Thumbnail>();
   private failures = new Map<string, number>();
+  private listeners = new Map<string, Set<() => void>>();
+  private paintTasks = new Set<() => void>();
+  private paintFrame = 0;
   private active = new Map<string, AbortController>();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private running = false;
   private disposed = false;
 
   private readonly images: ImageDependencies;
-  private readonly publish: () => void;
-
-  constructor(images: ImageDependencies, publish: () => void) {
+  constructor(images: ImageDependencies) {
     this.images = images;
-    this.publish = publish;
   }
 
   get(key: string) { return this.results.get(key); }
+
+  subscribe(key: string, listener: () => void) {
+    const listeners = this.listeners.get(key) ?? new Set();
+    this.listeners.set(key, listeners);
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) this.listeners.delete(key);
+    };
+  }
+
+  /** Spread a burst of completed decodes over paints at dense levels. */
+  paintSoon(paint: () => void) {
+    if (this.disposed) return;
+    this.paintTasks.add(paint);
+    if (!this.paintFrame) this.paintFrame = requestAnimationFrame(this.flushPaint);
+    return () => this.paintTasks.delete(paint);
+  }
+
+  private flushPaint = () => {
+    let budget = 6;
+    for (const paint of this.paintTasks) {
+      this.paintTasks.delete(paint);
+      paint();
+      if (!--budget) break;
+    }
+    this.paintFrame = this.paintTasks.size ? requestAnimationFrame(this.flushPaint) : 0;
+  };
 
   setTargets(visible: ThumbnailRequest[], ahead: ThumbnailRequest[]) {
     this.visible = new Map(visible.map(item => [item.key, item]));
     this.ahead = new Map(ahead.filter(item => !this.visible.has(item.key)).map(item => [item.key, item]));
     for (const [key, controller] of this.active) if (!this.wanted(key)) controller.abort();
-    // A small recent window lets short reverse scrolls keep their painted tiles.
-    const spare = [...this.results.keys()].filter(key => !this.wanted(key));
-    for (const key of spare.slice(0, Math.max(0, spare.length - 96))) this.drop(key);
+    // Retain recent object URLs for reverse zoom/scroll. Mounted image
+    // elements keep their decoded pixels under the browser's memory budget.
+    let spare = 0;
+    let bytes = 0;
+    for (const [key, image] of [...this.results].reverse()) {
+      if (this.wanted(key) || this.listeners.has(key)) continue;
+      bytes += image.blob.size;
+      if (++spare > RECENT_THUMBNAILS || bytes > RECENT_BYTES) this.drop(key);
+    }
     this.start();
   }
 
@@ -190,6 +227,8 @@ export class ThumbnailQueue {
     const image = this.results.get(key);
     if (image?.url !== url) return;
     this.failures.delete(key);
+    this.results.delete(key);
+    this.results.set(key, image);
     if (!image.cached) {
       image.cached = true;
       void this.images.write(key, image.blob);
@@ -200,7 +239,6 @@ export class ThumbnailQueue {
     if (this.results.get(key)?.url !== url) return;
     this.drop(key);
     this.markFailed(key);
-    this.publish();
     this.start();
   }
 
@@ -210,6 +248,9 @@ export class ThumbnailQueue {
     for (const controller of this.active.values()) controller.abort();
     for (const key of this.results.keys()) this.drop(key);
     this.failures.clear();
+    this.listeners.clear();
+    this.paintTasks.clear();
+    if (this.paintFrame) cancelAnimationFrame(this.paintFrame);
   }
 
   private wanted(key: string) { return !this.disposed && (this.visible.has(key) || this.ahead.has(key)); }
@@ -223,7 +264,7 @@ export class ThumbnailQueue {
   private finish(key: string, blob: Blob, cached: boolean) {
     if (!this.wanted(key)) return;
     this.results.set(key, { blob, url: URL.createObjectURL(blob), cached });
-    this.publish();
+    for (const listener of this.listeners.get(key) ?? []) listener();
   }
 
   private markFailed(key: string, retryable = true) {
@@ -244,7 +285,7 @@ export class ThumbnailQueue {
         const urgent = [...this.visible.values()].filter(({ key }) =>
           !this.results.has(key) && (this.failures.get(key) ?? 0) <= now);
         const requests = (urgent.length ? urgent : [...this.ahead.values()].filter(({ key }) =>
-          !this.results.has(key) && !this.failures.has(key))).slice(0, 200);
+          !this.results.has(key) && !this.failures.has(key))).slice(0, THUMBNAIL_BATCH);
         if (!requests.length) {
           const retryAt = Math.min(...[...this.visible.keys()].map(key =>
             this.results.has(key) ? Infinity : this.failures.get(key) ?? Infinity));
