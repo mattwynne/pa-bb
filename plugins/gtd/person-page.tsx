@@ -1,0 +1,173 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { useRpc } from '@get-bb/plugin-sdk/app';
+import type { z } from 'zod';
+import { areasIndex, readRoute } from './app-routes.ts';
+import { rpcContract } from './contract.ts';
+import { PanelLink } from './panel-link.tsx';
+import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
+
+type Page = z.infer<typeof personPage>;
+type Results = z.infer<typeof avatarResults>;
+type Selection = z.infer<typeof avatarSave>['selection'];
+const formats = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const imageUrl = (image: { mime: string; base64: string }) => `data:${image.mime};base64,${image.base64}`;
+
+export function PersonPanel({ subPath = '' }: { subPath?: string }) {
+  const route = readRoute('people', subPath);
+  return <section className="gtd-nav gtd-person-page">
+    <div className="gtd-content">
+      <nav className="gtd-crumbs" aria-label="GTD"><PanelLink destination={areasIndex}>Areas</PanelLink></nav>
+      {route.kind === 'person' ? <Person key={subPath} record={route.record} />
+        : <p role="status">Open a person from an Area or project relationship.</p>}
+    </div>
+  </section>;
+}
+
+function Person({ record }: { record: z.infer<typeof personReference> }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const client = useRef(rpc);
+  client.current = rpc;
+  const [page, setPage] = useState<Page>();
+  const [loadError, setLoadError] = useState(false);
+  const [revision, refresh] = useState(0);
+  const [organization, setOrganization] = useState('');
+  const [results, setResults] = useState<Results>();
+  const [choice, setChoice] = useState<string>();
+  const [upload, setUpload] = useState<{ mime: string; base64: string }>();
+  const [uploadSource, setUploadSource] = useState('');
+  const [busy, setBusy] = useState<'lookup' | 'upload' | 'save'>();
+  const [status, setStatus] = useState('');
+  const [failedImage, setFailedImage] = useState<string>();
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => {
+    let current = true;
+    void client.current.call('readPerson', record).then(person => {
+      if (!current) return;
+      setPage(person);
+      setOrganization(value => value || person.organization || '');
+      setLoadError(false);
+    }, () => { if (current) { setLoadError(true); setPage(undefined); } });
+    return () => { current = false; };
+  }, [record.source, record.id, revision]);
+
+  async function search() {
+    setChoice(undefined); setResults(undefined); setStatus(''); setBusy('lookup');
+    try {
+      const response = await rpc.call('lookupPersonAvatar', { ...record, ...(organization.trim() ? { organization: organization.trim() } : {}) });
+      if (alive.current) {
+        if (response.version !== page?.version) {
+          setStatus('The People note changed. Search again after the page refreshes.');
+          refresh(value => value + 1);
+        } else setResults(response);
+      }
+    } catch { if (alive.current) setStatus('Could not search for photos. Try again or choose an image file.'); }
+    finally { if (alive.current) setBusy(undefined); }
+  }
+
+  async function chooseFile(file: File | undefined) {
+    setUpload(undefined); setChoice(undefined); setStatus('');
+    if (!file) return;
+    if (!formats.includes(file.type) || file.size > imageBytes || !file.size) {
+      setStatus('Choose a PNG, JPEG, WebP or GIF image up to 1 MiB.');
+      return;
+    }
+    setBusy('upload');
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 16_384) binary += String.fromCharCode(...bytes.subarray(offset, offset + 16_384));
+      if (alive.current) setUpload({ mime: file.type, base64: btoa(binary) });
+    } catch { if (alive.current) setStatus('Could not read the image file. Choose it again.'); }
+    finally { if (alive.current) setBusy(undefined); }
+  }
+
+  async function save(selection: Selection) {
+    if (!page || busy || unconfirmed) return;
+    const operationId = crypto.randomUUID(), attachmentOperationId = crypto.randomUUID();
+    setBusy('save'); setStatus('');
+    try {
+      const result = await rpc.call('savePersonAvatar', { ...record, expectedHash: page.version, operationId, attachmentOperationId, selection });
+      if (!alive.current) return;
+      if (result.outcome === 'saved_locally_pending_sync') {
+        setChoice(undefined); setUpload(undefined); setUploadSource(''); setResults(undefined);
+        setStatus('Photo saved in Obsidian.');
+        refresh(value => value + 1);
+      } else if (result.outcome === 'uncertain') {
+        setUnconfirmed(true);
+        setStatus(`Save unconfirmed. Check the People note and Obsidian receipts ${operationId} and ${attachmentOperationId}.`);
+        refresh(value => value + 1);
+      } else {
+        setStatus(result.reason === 'changed' ? 'The People note changed. Search or choose the image again.'
+          : result.reason === 'expired' ? 'This choice expired. Search again to refresh candidates.'
+          : result.reason === 'invalid_section' ? 'Could not embed the photo. Check the formatting of the People note.'
+          : result.reason === 'invalid_image' ? 'Choose a valid PNG, JPEG, WebP or GIF image up to 1 MiB.'
+          : result.reason === 'attachment_conflict' ? 'The photo filename is occupied. Choose a different image or inspect the file in Obsidian.'
+          : 'Could not save the photo. Try a different candidate or an image file.');
+        if (result.reason === 'changed') { setResults(undefined); setChoice(undefined); setUpload(undefined); refresh(value => value + 1); }
+      }
+    } catch {
+      if (alive.current) {
+        setUnconfirmed(true);
+        setStatus(`Save unconfirmed. Check the People note and Obsidian receipts ${operationId} and ${attachmentOperationId}.`);
+        refresh(value => value + 1);
+      }
+    } finally { if (alive.current) setBusy(undefined); }
+  }
+
+  if (!page) return <div><p role="status">{loadError ? 'Could not open this People note.' : 'Loading person…'}</p>
+    {loadError && <button type="button" onClick={() => { setLoadError(false); refresh(value => value + 1); }}>Retry</button>}</div>;
+
+  const current = page.avatar && imageUrl(page.avatar);
+  const parsedSource = uploadSource.trim() ? pageUrl.safeParse(uploadSource.trim()).data : undefined;
+  return <>
+    <header className="gtd-person-heading">
+      {current && failedImage !== current
+        ? <img className="gtd-person-avatar" alt="" src={current} onError={() => setFailedImage(current)} />
+        : <span className="gtd-person-avatar" aria-label="Initials" role="img">{page.initials}</span>}
+      <div><h1>{page.name}</h1>{page.organization && <p>{page.organization}</p>}
+      {page.avatar?.source && <Source href={page.avatar.source} />}</div>
+    </header>
+    {page.avatarUnavailable && <p role="status">The saved photo could not be opened. Check the attachment in Obsidian.</p>}
+    <form className="gtd-person-form" onSubmit={event => { event.preventDefault(); void search(); }}>
+      <label>Public organization or context<input value={organization} maxLength={160} onChange={event => setOrganization(event.target.value)} /></label>
+      <button type="submit" disabled={!!busy}>{busy === 'lookup' ? 'Searching…' : 'Find photo'}</button>
+    </form>
+    {results && <div>
+      <p role="status">{results.candidates.length ? 'Choose the photo that shows this person.' : 'No photo candidates found.'}
+        {results.providers.brave === 'unconfigured' && ' Configure Brave Image Search in GTD settings to search the web.'}
+        {results.providers.gravatar === 'unavailable' && ' Gravatar is unavailable.'}
+        {results.providers.brave === 'unavailable' && ' Brave Image Search is unavailable.'}</p>
+      {!!results.candidates.length && <fieldset className="gtd-person-candidates" disabled={!!busy || unconfirmed}>
+        <legend>Photo candidates</legend>
+        {results.candidates.map(item => <div className="gtd-person-candidate" key={item.id}>
+          <label><input type="radio" name="person-photo" checked={item.id === choice} onChange={() => { setChoice(item.id); setUpload(undefined); }} />
+            <img alt="" loading="lazy" referrerPolicy="no-referrer" src={'url' in item.thumbnail ? item.thumbnail.url : imageUrl(item.thumbnail)} />
+            <span>{item.label}</span></label>
+          {item.source && <Source href={item.source} candidate={item.label} />}
+        </div>)}
+        <button type="button" disabled={!choice} onClick={() => { if (choice) void save({ kind: 'candidate', candidateId: choice }); }}>Save selected photo</button>
+      </fieldset>}
+    </div>}
+    <div className="gtd-person-form">
+      <label>Choose image file<input type="file" accept={formats.join(',')} disabled={!!busy || unconfirmed} onChange={event => {
+        const file = event.currentTarget.files?.[0];
+        event.currentTarget.value = '';
+        void chooseFile(file);
+      }} /></label>
+      {upload && <>
+        <img className="gtd-person-avatar" alt="Selected image preview" src={imageUrl(upload)} />
+        <label>Photo source page (optional)<input type="url" maxLength={2048} value={uploadSource} onChange={event => setUploadSource(event.target.value)} /></label>
+        <button type="button" disabled={!!busy || unconfirmed || !!uploadSource.trim() && !parsedSource} onClick={() =>
+          void save({ kind: 'image', base64: upload.base64, ...(parsedSource ? { source: parsedSource } : {}) })}>Save image</button>
+      </>}
+    </div>
+    {(status || busy === 'save') && <p className="gtd-person-status" role="status">{status || 'Saving photo…'}</p>}
+  </>;
+}
+
+function Source({ href, candidate }: { href: string; candidate?: string }) {
+  return <a className="gtd-person-source" href={href} aria-label={candidate ? `Photo source for ${candidate}` : undefined}
+    target="_blank" rel="noreferrer">Photo source · {new URL(href).hostname}</a>;
+}

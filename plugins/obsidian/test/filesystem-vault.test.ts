@@ -10,6 +10,7 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { plugin } from '../server.ts';
 import { LocalNotes } from '../adapters/local-notes.ts';
+import { DesktopLinks } from '../adapters/desktop-links.ts';
 import { hash } from './fakes.ts';
 
 async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: string) => Promise<void>, indexLookup?: (signal: AbortSignal) => Promise<void>, grantVersion: 1 | null = 1, reactivationClock?: () => number) {
@@ -240,4 +241,96 @@ test('a section save preserves the rest of the Area note and checks the displaye
   assert.match(logs, /Obsidian rpc invalid_section/);
   assert.match(logs, /Obsidian rpc ambiguous_link/);
   assert.doesNotMatch(logs, /sentinel|Learning\.md|Ask better/);
+});
+
+test('GTD avatar publication preserves existing notes and binaries, supports exact retries and detects partial writes', async t => {
+  const f = await fixture(t);
+  const person = { vaultId: 'one', root: 'Synthetic', path: 'Synthetic/People/Avery Chen.md' };
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const call = (method: string, input: unknown) => f.harness.behavior.callRpc(method, input, gtd) as Promise<any>;
+  const folder = join(f.directory, 'Synthetic/People');
+  await mkdir(join(folder, 'Pictures'), { recursive: true });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtgAAAAASUVORK5CYII=', 'base64');
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const original = '---\r\norganization: Example Robotics\r\nprivate: synthetic sentinel\r\n---\r\n\r\n# Avery\r\n\r\n![Portrait](Pictures/previous.png)\r\n';
+  const note = join(f.directory, person.path);
+  await writeFile(note, original);
+  await writeFile(join(folder, 'Pictures/previous.png'), png);
+  const read = () => call('readPerson', person);
+  const before = await read();
+  assert.equal(before.avatar.path, 'Synthetic/People/Pictures/previous.png');
+  assert.equal(before.avatar.base64, png.toString('base64'));
+  assert.deepEqual(before.properties, { organization: 'Example Robotics' });
+  await assert.rejects(call('readPerson', { ...person, path: 'Different/People/Avery Chen.md' }));
+  await assert.rejects(f.harness.behavior.callRpc('readPerson', person, { experimental_caller: { kind: 'client' } }), /Only GTD/);
+
+  const change = { ...person, expectedHash: before.hash, base64: gif.toString('base64'),
+    source: 'https://example.org/staff/avery?source=directory&profile=avery', operationId: randomUUID(), attachmentOperationId: randomUUID() };
+  const save = () => call('savePersonAvatar', change);
+  // The attachment reaches disk but its receipt cannot be confirmed. The
+  // checked note edit stays pending until the user can establish that outcome.
+  f.controls.failFinish = true;
+  const interrupted = await save();
+  assert.equal(interrupted.outcome, 'uncertain');
+  assert.equal(await readFile(note, 'utf8'), original);
+  const fullPath = join(f.directory, interrupted.attachmentPath);
+  assert.deepEqual(await readFile(fullPath), gif);
+  const receipts = await f.tool('status', { vaultId: 'one', operationId: change.attachmentOperationId });
+  assert.equal(receipts.uncertainOperations[0].operationId, change.attachmentOperationId);
+  const settled = await f.tool('recover_receipts', { request: { action: 'check', operationId: change.attachmentOperationId, check: 'publication' } });
+  assert.equal(settled.status, 'proven');
+  f.controls.failFinish = false;
+  const confirmed = await f.tool('status', { vaultId: 'one', operationId: change.attachmentOperationId });
+  assert.equal(confirmed.receipts[0].outcome, 'saved_locally_pending_sync');
+
+  const saved = await save();
+  assert.equal(saved.outcome, 'saved_locally_pending_sync');
+  const rendered = await read();
+  assert.equal(rendered.avatar.base64, gif.toString('base64'));
+  assert.equal(rendered.avatar.path, saved.attachmentPath);
+  assert.equal(rendered.avatar.source, change.source);
+  const text = await readFile(note, 'utf8');
+  assert.ok(text.startsWith(original));
+  assert.match(text, /!\[Avatar\]\(<\.\/avatar-\w+\.gif>\)/);
+  assert.match(text, /\[Photo source\]\(<https:\/\/example.org/);
+  assert.deepEqual(await readFile(join(folder, 'Pictures/previous.png')), png);
+  assert.deepEqual(await save(), saved);
+  assert.equal(await readFile(note, 'utf8'), text);
+  assert.equal((await call('savePersonAvatar', { ...change, base64: png.toString('base64'), operationId: randomUUID(),
+    attachmentOperationId: randomUUID() })).reason, 'changed');
+
+  // A conflicting pre-existing file with the digest-derived name cannot be
+  // overwritten even when a fresh note version permits the edit.
+  const { avatarFilename } = await import('../core/person-avatar.ts');
+  await writeFile(join(folder, avatarFilename(png)!), gif);
+  const collision = await call('savePersonAvatar', { ...change, base64: png.toString('base64'),
+    expectedHash: rendered.hash, operationId: randomUUID(), attachmentOperationId: randomUUID() });
+  assert.equal(collision.reason, 'attachment_conflict');
+  assert.deepEqual(await readFile(join(folder, avatarFilename(png)!)), gif);
+  assert.equal(await readFile(note, 'utf8'), text);
+  if (process.env.PA_OBSIDIAN_TEST_DESKTOP && process.env.PA_OBSIDIAN_TEST_CLI) {
+    const root = join(f.directory, person.root);
+    await mkdir(join(root, '.obsidian'));
+    const runner = new DesktopLinks({ desktop: process.env.PA_OBSIDIAN_TEST_DESKTOP,
+      cli: process.env.PA_OBSIDIAN_TEST_CLI }, () => {});
+    t.after(() => runner.stop());
+    const target = { id: 'fixture', directory: root, identity: 'fixture' };
+    const run = (code: string) => runner.run(target, { kind: 'eval', code }, async () => {});
+    await runner.run(target, { kind: 'start' }, async () => {});
+    await run(`(async () => {
+      const leaf = app.workspace.getLeaf(true);
+      const file = app.vault.getAbstractFileByPath("People/Avery Chen.md");
+      await leaf.openFile(file, { state: { mode: "preview" } });
+      return true;
+    })()`);
+    let nativeRendered = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const reply = await run(`[...document.querySelectorAll(".markdown-preview-view img")].some(image =>
+        image.src.includes(${JSON.stringify(saved.attachmentPath.split('/').at(-1))}) && image.complete && image.naturalWidth === 1)`) as { value: boolean };
+      if (reply.value) { nativeRendered = true; break; }
+      await delay(150);
+    }
+    assert.equal(nativeRendered, true, 'Obsidian reading view loaded the stored image');
+  }
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /synthetic sentinel|sentinel-private/);
 });

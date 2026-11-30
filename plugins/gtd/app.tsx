@@ -4,13 +4,15 @@ import { rpcContract, reference, projectName, type projectActionInput } from './
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { enclosingArea, projectAreas } from './core/area-presentation.ts';
-import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type Destination, type PanelPath } from './app-routes.ts';
+import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
 import { ContextLabels, ContextPill, useContexts } from './context-controls.tsx';
 import { matchesActionContexts, splitActionContexts } from './core/contexts.ts';
 import { ProjectCorrespondence } from './project-correspondence.tsx';
 import { useAreaMailStatus } from './area-mail-status.ts';
 import { AreaStandard } from './area-standard.tsx';
 import { NoteActions } from './note-actions.tsx';
+import { PanelLink } from './panel-link.tsx';
+import { PersonPanel } from './person-page.tsx';
 import { NoteRelationships } from './note-relationships.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
@@ -330,15 +332,6 @@ function ProjectActionDialog({ action, project, areas, onClose }: {
       </div>
     </form>
   </dialog>;
-}
-function PanelLink({ destination, onClick, ...props }: React.ComponentPropsWithoutRef<'a'> & { destination: Destination }) {
-  const navigate = useBbNavigate();
-  return <a {...props} href={panelHref(destination)} onClick={event => {
-    onClick?.(event);
-    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    if (props['aria-current'] !== 'page') navigate.toPluginPanel(destination.panel, { subPath: destination.subPath });
-  }} />;
 }
 
 function GtdTabs({ active }: { active: 'areas' | 'actions' }) {
@@ -861,6 +854,8 @@ export default definePluginApp(app => {
   // The former project browser URL still opens the Areas index.
   app.slots.navPanel({ id: 'project-pages', path: 'projects', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: props => <GtdPanel {...props} panel="projects" /> });
+  app.slots.navPanel({ id: 'person-pages', path: 'people', title: 'Person', icon: 'UserRound',
+    experimental_hideFromNavigation: true, component: PersonPanel });
   app.slots.navPanel({ id: 'actions', path: 'actions', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: ActionsPanel });
   app.slots.experimental_threadContextSegment({

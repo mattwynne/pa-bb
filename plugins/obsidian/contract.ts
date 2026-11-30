@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { isAbsolute, normalize } from 'node:path';
 const searchCapabilitySchema = z.object({ version: z.literal(1), available: z.boolean(), reason: z.enum(['missing_executable', 'unsupported_version', 'unavailable']).nullable() }).strict();
 import { linkReturnDate } from './core/section-links.ts';
+import { avatarReceipt, imageBase64, sourcePage } from './core/person-contract.ts';
 const source = z.object({ id: z.string(), name: z.string(), initialized: z.boolean(), enabled: z.boolean(), cloudConnected: z.boolean(), phase: z.string(), lastSuccess: z.string().nullable(), failure: z.string().nullable(), local: z.object({ available: z.boolean(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict() }).strict();
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const receipt = z.discriminatedUnion('kind', [
@@ -21,6 +22,7 @@ const scalarProperty = z.union([z.string(), z.number().finite(), z.boolean(), z.
 const fields = z.array(z.string().min(1).max(128)).max(16);
 const property = z.union([scalarProperty, z.array(scalarProperty).max(256)]);
 const noteInput = vault.extend({ path: consumerFolder });
+const personTarget = noteInput.extend({ root: z.union([z.literal(''), consumerFolder]) });
 const sectionHeading = z.string().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/);
 const sectionInput = noteInput.extend({ heading: sectionHeading });
 const sectionText = z.string().max(16000);
@@ -34,6 +36,12 @@ const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
 });
 export const rpcContract = defineRpcContract({
+  readPerson: { input: personTarget, output: z.object({ hash, properties: z.record(z.string(), z.unknown()),
+    avatar: z.object({ path: consumerFolder, mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+      base64: imageBase64, source: sourcePage.optional() }).nullable(), avatarUnavailable: z.literal(true).optional() }) },
+  savePersonAvatar: { input: personTarget.extend({ expectedHash: hash, operationId, attachmentOperationId: operationId,
+    base64: imageBase64, source: sourcePage.optional() }),
+    output: avatarReceipt.extend({ attachmentOperationId: operationId, attachmentPath: consumerFolder.optional() }) },
   mirrorScanFinished: { input: z.object({ mirrorId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/) }).strict(), output: z.null() },
   inventoryRevision: {
     input: vault.extend({ folders: z.array(consumerFolder).min(1).max(2) }),

@@ -2,12 +2,13 @@ import { reference } from './contract.ts';
 
 type RecordRef = { source: string; id: string };
 export type PanelPath = 'areas' | 'projects';
-export type Destination = { panel: PanelPath | 'actions'; subPath?: string };
+type RecordPanel = PanelPath | 'people';
+export type Destination = { panel: RecordPanel | 'actions'; subPath?: string };
 export const areasIndex: Destination = { panel: 'areas' };
 export const actionsIndex: Destination = { panel: 'actions' };
 export const unassignedArea: Destination = { panel: 'areas', subPath: 'unassigned' };
 
-export function recordDestination(panel: PanelPath, source: string, id: string): Destination & { subPath: string } {
+export function recordDestination(panel: RecordPanel, source: string, id: string): Destination & { subPath: string } {
   // Keep a vault ID and record ID together. Keep the pair in one URL-safe
   // segment so slashes, percent escapes and Unicode survive BB's router.
   const bytes = new TextEncoder().encode(JSON.stringify([source, id]));
@@ -19,8 +20,8 @@ export function panelHref({ panel, subPath }: Destination) {
   return `/plugins/gtd/${panel}${subPath ? `/${subPath}` : ''}`;
 }
 
-type Route = { kind: 'index' | 'unassigned' | 'invalid' } | { kind: 'area' | 'project'; record: RecordRef };
-export function readRoute(panel: PanelPath, subPath: string): Route {
+type Route = { kind: 'index' | 'unassigned' | 'invalid' } | { kind: 'area' | 'project' | 'person'; record: RecordRef };
+export function readRoute(panel: RecordPanel, subPath: string): Route {
   if (!subPath) return { kind: 'index' };
   if (panel === 'areas' && subPath === unassignedArea.subPath) return { kind: 'unassigned' };
   if (/^[A-Za-z0-9_-]{1,12000}$/.test(subPath)) {
@@ -29,7 +30,7 @@ export function readRoute(panel: PanelPath, subPath: string): Route {
       const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(binary, char => char.charCodeAt(0))));
       if (Array.isArray(value) && value.length === 2) {
         const record = reference.safeParse({ source: value[0], id: value[1] }).data;
-        if (record) return { kind: panel === 'areas' ? 'area' : 'project', record };
+        if (record) return { kind: panel === 'areas' ? 'area' : panel === 'projects' ? 'project' : 'person', record };
       }
     } catch {
       // Treat malformed bookmarks as unavailable pages.

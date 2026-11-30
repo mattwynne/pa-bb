@@ -5,6 +5,8 @@ import { provenance } from './provenance.js';
 import { MAX_NOTE_BYTES, VaultError } from './ports.ts';
 import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
+import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths } from './person-avatar.ts';
+import { sourcePage } from './person-contract.ts';
 import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
 export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 1024, scanMs: 3000, rows: 500, page: 50, cursors: 10, cursorMs: 60000, proofs: 256 } as const;
 export const READ_LIMITS = { sessions: 4, idleMs: 5 * 60000, lifetimeMs: 30 * 60000, bytes: MAX_NOTE_BYTES, serialized: 60000 } as const;
@@ -14,6 +16,11 @@ type ReadSession = { vaultId: string; path: string; selector?: ReadInput['select
 const validPath = (path: string, directory?: true) => { if (!path || (!directory && !path.endsWith('.md')) || path.length > 1024 || /[\\\x00-\x1f\x7f]/.test(path) || path.split('/').some(p => !p || p === '.' || p === '..')) throw new VaultError('invalid_path'); return path; };
 const overlaps = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 const lines = (text: string) => Math.max(1, text.replace(/\r?\n$/, '').split('\n').length);
+type PersonTarget = { vaultId: string; root: string; path: string };
+function personPath({ root, path }: PersonTarget) {
+  if (root) validPath(root, true);
+  if (!validPath(path).startsWith(posix.join(root, 'People') + '/')) throw new VaultError('invalid_path');
+}
 export class Obsidian {
   private state: Configuration = { revision: 0, vaultIds: [], pending: [] };
   private proofs = new Map<string, { hash: string; revision: number; reader: string }>();
@@ -504,6 +511,108 @@ export class Obsidian {
       operationId: input.operationId, path: input.path, limit: 1 })).find(row => row.kind === 'save') : undefined;
     this.check(input.vaultId, revision);
     return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null };
+  }
+
+  async readPerson(input: PersonTarget, signal?: AbortSignal) {
+    personPath(input);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    const { vaultId, path, root } = input;
+    const { note, revision } = await this.note(vaultId, path);
+    const { properties: parsed, targets, source: savedSource } = avatarFields(this.parser, note.text);
+    const source = sourcePage.safeParse(savedSource).data;
+    const properties = Object.fromEntries(['name', 'organization', 'organisation', 'email'].flatMap(key =>
+      typeof parsed[key] === 'string' && parsed[key].length <= 320 ? [[key, parsed[key]]] : []));
+    const noAvatar = { hash: note.hash, properties, avatar: null };
+    if (!targets.length) return noAvatar;
+    if (!this.files.readAttachment) return { ...noAvatar, avatarUnavailable: true as const };
+    let avatarUnavailable = false;
+    const read = async (target: string) => {
+      let bytes;
+      try { bytes = await this.files.readAttachment!(vaultId, revision, validPath(target, true), signal); }
+      catch (error) {
+        if (signal?.aborted) throw new VaultError('cancelled');
+        if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
+        avatarUnavailable = true;
+        return null;
+      }
+      this.check(vaultId, revision);
+      const type = bytes && imageType(bytes);
+      return type ? { path: target, mime: type.mime, base64: bytes!.toString('base64') } : null;
+    };
+    const unresolved: string[] = [];
+    for (const [target, markdown] of targets) {
+      const paths = localImagePaths(root, path, target, markdown);
+      if (!paths.length) continue;
+      for (const image of paths) {
+        const avatar = await read(image);
+        if (avatar) return { hash: note.hash, properties, avatar: { ...avatar, ...(source && target === targets[0]?.[0] ? { source } : {}) } };
+      }
+      if (!target.startsWith('./') && !target.startsWith('../')) unresolved.push(target);
+    }
+    if (unresolved.length && this.files.desktopTargets) {
+      let resolved;
+      try { resolved = await this.files.desktopTargets(vaultId, revision, path, unresolved, signal); }
+      catch (error) {
+        if (signal?.aborted) throw new VaultError('cancelled');
+        if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', 'desktop_setup');
+      }
+      for (const entry of resolved ?? []) {
+        if (entry.status !== 'resolved' || !entry.target || !imageExtension.test(entry.target) || (root && !entry.target.startsWith(root + '/'))) continue;
+        const avatar = await read(entry.target);
+        if (avatar) return { hash: note.hash, properties, avatar };
+      }
+    }
+    this.check(vaultId, revision);
+    return { ...noAvatar, ...(avatarUnavailable ? { avatarUnavailable: true as const } : {}) };
+  }
+
+  async savePersonAvatar(input: PersonTarget & { expectedHash: string; operationId: string; attachmentOperationId: string; base64: string; source?: string }, signal?: AbortSignal) {
+    personPath(input);
+    const { vaultId, path, operationId, attachmentOperationId, source, expectedHash } = input;
+    if (operationId === attachmentOperationId) throw new VaultError('invalid_query');
+    const bytes = Buffer.from(input.base64, 'base64');
+    const filename = avatarFilename(bytes);
+    if (!filename) return { operationId, attachmentOperationId, outcome: 'not_saved' as const, reason: 'invalid_image' as const };
+    const attachmentPath = posix.join(posix.dirname(path), filename);
+    if (!this.files.readAttachment || !this.files.createAttachment) throw new VaultError('unsupported');
+    const { note, revision } = await this.note(vaultId, path);
+    const result = (outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain', reason?: 'changed' | 'invalid_section' | 'attachment_conflict') =>
+      ({ operationId, attachmentOperationId, attachmentPath, outcome, ...(reason ? { reason } : {}) });
+    if (this.parser.frontmatter(note.text).warnings.length) return result('not_saved', 'invalid_section');
+    let next;
+    try { next = avatarEdit(this.parser, note.text, filename, source); }
+    catch (error) {
+      if (error instanceof VaultError && error.category === 'invalid_section') return result('not_saved', 'invalid_section');
+      throw error;
+    }
+    const unchanged = next === note.text;
+    if (!unchanged && note.hash !== expectedHash) return result('not_saved', 'changed');
+    const read = () => this.files.readAttachment!(vaultId, revision, attachmentPath, signal);
+    const existing = await read();
+    if (existing && !existing.equals(bytes)) {
+      this.diagnose('rpc', 'conflict');
+      return result('not_saved', 'attachment_conflict');
+    }
+    this.check(vaultId, revision);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    if (!existing) {
+      try {
+        const receipt = await this.files.createAttachment({ mirrorId: vaultId, revision,
+          path: attachmentPath, operationId: attachmentOperationId, bytes });
+        if (receipt.outcome !== 'saved_locally_pending_sync') return result(receipt.outcome);
+        if (!(await read())?.equals(bytes)) throw new VaultError('uncertain');
+      } catch (error) {
+        if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', 'uncertain');
+        return result('uncertain');
+      }
+    }
+    this.check(vaultId, revision);
+    if (unchanged) {
+      const latest = await this.note(vaultId, path);
+      return latest.note.hash === note.hash ? result('saved_locally_pending_sync') : result('not_saved', 'changed');
+    }
+    const receipt = await this.writeCheckedNote(input, text => avatarEdit(this.parser, text, filename, source), signal);
+    return result(receipt.outcome, receipt.reason);
   }
 
   async readNoteSection(input: { vaultId: string; path: string; heading: string }, signal?: AbortSignal) {

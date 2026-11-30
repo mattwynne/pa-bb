@@ -22,13 +22,14 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === '
 export const identity = (a: Pick<Stats, 'dev' | 'ino'>, b: Pick<Stats, 'dev' | 'ino'>) => a.dev === b.dev && a.ino === b.ino;
 const same = (a: Stats, b: Stats) => identity(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 const isConflictCopy = (name: string) => /\.(?:icloud|bb)-conflict[1-9][0-9]*$/.test(name);
-type Observation = { text: string; hash: string; info: Stats };
-export const equivalent = (a: Observation | null, b: Observation | null) => a === null || b === null ? a === b : a.hash === b.hash && same(a.info, b.info);
+type Version = { hash: string; info: Stats };
+type Observation = Version & { text: string };
+export const equivalent = (a: Version | null, b: Version | null) => a === null || b === null ? a === b : a.hash === b.hash && same(a.info, b.info);
 export type SearchReader = { file: FileHandle; info: Stats; text: string; hash: string; readAt: string; verify(): Promise<void>; close(): Promise<void> };
 export type DirectoryGrant = { directory: string; rootDev: string; rootIno: string };
 // Positional reads never advance a descriptor inherited by ripgrep. Recheck the
 // same pinned inode and exact bytes, not a replacement opened by its pathname.
-export async function pinSearchFile(file: FileHandle, named: (info: Stats) => Promise<void>): Promise<SearchReader> {
+async function pinFile(file: FileHandle, named: (info: Stats) => Promise<void>) {
   try {
     const before = await file.stat(), stamp = await file.stat({ bigint: true });
     if (!before.isFile() || before.size > NOTE_LIMITS.bytes) throw new VaultError('unsupported');
@@ -39,10 +40,6 @@ export async function pinSearchFile(file: FileHandle, named: (info: Stats) => Pr
       return bytes.subarray(0, count);
     };
     const bytes = await read(), hash = digest(bytes);
-    let text: string;
-    try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
-    catch { throw new VaultError('unsupported'); }
-    if (text.includes('\0')) throw new VaultError('unsupported');
     const verify = async () => {
       const bytes = await read(), after = await file.stat({ bigint: true });
       // Exact nanosecond stamps avoid rounding a fast write down to the same
@@ -51,11 +48,22 @@ export async function pinSearchFile(file: FileHandle, named: (info: Stats) => Pr
       await named(before);
     };
     await verify(); let closed = false;
-    return { file, info: before, text, hash, readAt: new Date().toISOString(), verify, async close() { if (!closed) { closed = true; await file.close(); } } };
+    return { file, info: before, bytes, hash, readAt: new Date().toISOString(), verify, async close() { if (!closed) { closed = true; await file.close(); } } };
   } catch (error) { await file.close().catch(() => {}); throw error instanceof VaultError ? error : new VaultError('unavailable'); }
 }
+export async function pinSearchFile(file: FileHandle, named: (info: Stats) => Promise<void>): Promise<SearchReader> {
+  const { bytes, ...reader } = await pinFile(file, named);
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (text.includes('\0')) throw new VaultError('unsupported');
+    return { ...reader, text };
+  } catch {
+    await reader.close();
+    throw new VaultError('unsupported');
+  }
+}
 export class LocalNotes {
-  private async parent(root: string | FileHandle, path: string, validatedFolder = false) {
+  private async parent(root: string | FileHandle, path: string, validatedFolder = false, allowMissing = false) {
     if (!validatedFolder) validateRelativePath(path);
     const handles: FileHandle[] = [];
     try {
@@ -69,6 +77,7 @@ export class LocalNotes {
       return { handles, folder, path: join(fdPath(folder.fd), path.split('/').at(-1)!), close: async () => { await Promise.all(handles.map(h => h.close())); } };
     } catch (error) {
       await Promise.all(handles.map(h => h.close().catch(() => {})));
+      if (allowMissing && missing(error)) throw error;
       if (error instanceof VaultError) throw error;
       throw new VaultError('invalid_path');
     }
@@ -81,13 +90,24 @@ export class LocalNotes {
     try { return { text: reader.text, hash: reader.hash, info: reader.info }; }
     finally { await reader.close(); }
   }
+  private async readBytesAt(path: string) {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const reader = await pinFile(file, async info => {
+      if (!same(info, await lstat(path))) throw new VaultError('conflict');
+    });
+    try { return { bytes: reader.bytes, hash: reader.hash, info: reader.info }; }
+    finally { await reader.close(); }
+  }
   // Exact identity is internal collision evidence, never a consumer CAS hash.
-  async observe(root: string, path: string) {
+  observe(root: string, path: string) { return this.observeFile(root, path, entry => this.readAt(entry)); }
+  observeBytes(root: string, path: string) { return this.observeFile(root, path, entry => this.readBytesAt(entry), true); }
+  private async observeFile<T extends Version>(root: string, path: string, read: (entry: string) => Promise<T>, allowMissing = false) {
     let parent: Awaited<ReturnType<LocalNotes['parent']>> | undefined;
     try {
-      parent = await this.parent(root, path);
-      let result: Awaited<ReturnType<LocalNotes['readAt']>> | null;
-      try { result = await this.readAt(parent.path); }
+      try { parent = await this.parent(root, path, false, allowMissing); }
+      catch (error) { if (allowMissing && missing(error)) return null; throw error; }
+      let result: T | null;
+      try { result = await read(parent.path); }
       catch (e) { if (!missing(e)) throw e; result = null; }
       const fresh = await this.parent(root, path);
       try {
@@ -108,13 +128,15 @@ export class LocalNotes {
     if (!result) throw new VaultError('unavailable');
     return { text: result.text, hash: result.hash, readAt: new Date(Date.now()).toISOString(), complete: true as const };
   }
-  async conflictCopies(root: string, path: string) {
+  conflictCopies(root: string, path: string) { return this.scanConflictCopies(root, path, entry => this.readAt(entry)); }
+  binaryConflictCopies(root: string, path: string) { return this.scanConflictCopies(root, path, entry => this.readBytesAt(entry)); }
+  private async scanConflictCopies<T extends Version>(root: string, path: string, read: (entry: string) => Promise<T>) {
     const parent = await this.parent(root, path);
     try {
       const name = path.split('/').at(-1)!;
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const pattern = new RegExp(`^${escaped}\\.(icloud-conflict|bb-conflict)([1-9][0-9]*)$`);
-      const found: Array<{ path: string; side: 'icloud' | 'bb'; number: number; observation: NonNullable<Awaited<ReturnType<LocalNotes['readAt']>>> }> = [];
+      const found: Array<{ path: string; side: 'icloud' | 'bb'; number: number; observation: T }> = [];
       const folder = await opendir(fdPath(parent.folder.fd), { bufferSize: 32 });
       let count = 0;
       for await (const entry of folder) {
@@ -123,7 +145,7 @@ export class LocalNotes {
         if (!entry.isFile() || found.length >= 32) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
         const number = Number(match[2]); if (!Number.isSafeInteger(number)) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
         const copyPath = validateRelativePath(path.slice(0, path.length - name.length) + entry.name);
-        const observed = await this.readAt(join(fdPath(parent.folder.fd), entry.name));
+        const observed = await read(join(fdPath(parent.folder.fd), entry.name));
         found.push({ path: copyPath, side: match[1] === 'icloud-conflict' ? 'icloud' : 'bb', number, observation: observed });
       }
       const fresh = await this.parent(root, path);
@@ -212,10 +234,12 @@ export class LocalNotes {
 
   // Staging names are reserved in paired iCloud sync. Stage and destination
   // share a parent so publication is atomic (and creation never clobbers).
-  async publish(root: string, path: string, text: string, expected: Observation | null,
+  async publish(root: string, path: string, content: string | Buffer, expected: Version | null,
     before: (stage: Stats) => Promise<void>, check: () => Promise<void>, dispatch: () => void, committed: () => void) {
-    const bytes = Buffer.from(text);
-    if (bytes.length > NOTE_LIMITS.bytes || bytes.toString() !== text || text.includes('\0')) throw new VaultError('unsupported');
+    const binary = typeof content !== 'string';
+    const bytes = binary ? content : Buffer.from(content);
+    if (bytes.length > NOTE_LIMITS.bytes || (!binary && (bytes.toString() !== content || content.includes('\0')))) throw new VaultError('unsupported');
+    const observe = () => binary ? this.observeBytes(root, path) : this.observe(root, path);
     const parent = await this.parent(root, path);
     const stage = join(fdPath(parent.folder.fd), `.bb-mirror-${randomUUID()}.tmp`);
     let staged = false;
@@ -233,7 +257,7 @@ export class LocalNotes {
       await check();
       const fresh = await this.parent(root, path);
       try {
-        if (!identity(await parent.folder.stat(), await fresh.folder.stat()) || !equivalent(await this.observe(root, path), expected)) throw new VaultError('conflict');
+        if (!identity(await parent.folder.stat(), await fresh.folder.stat()) || !equivalent(await observe(), expected)) throw new VaultError('conflict');
         dispatch();
         if (expected) await rename(stage, fresh.path);
         else await link(stage, fresh.path);
@@ -241,7 +265,7 @@ export class LocalNotes {
         if (!expected) await unlink(stage);
         staged = false;
         await fresh.folder.sync();
-        const result = await this.observe(root, path);
+        const result = await observe();
         if (!result || !identity(info, result.info) || result.hash !== digest(bytes)) throw new VaultError('uncertain');
       } finally { await fresh.close(); }
     } catch (error) {

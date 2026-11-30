@@ -602,6 +602,14 @@ export class ICloud implements MirrorCatalog, VaultFiles {
       return note;
     });
   }
+  readAttachment(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
+    return this.route(mirrorId, files => files.readAttachment(mirrorId, revision, path, signal),
+      async () => { throw new VaultError('unsupported'); }, true);
+  }
+  createAttachment(input: Parameters<NonNullable<VaultFiles['createAttachment']>>[0]) {
+    return this.route(input.mirrorId, files => files.createAttachment(input),
+      async () => { throw new VaultError('unsupported'); }, true);
+  }
   async readIncoming(mirrorId: string, revision: number, path: string, token: string) {
     validateNotePath(path);
     return this.route(mirrorId, files => files.readIncoming(mirrorId, revision, path, token),

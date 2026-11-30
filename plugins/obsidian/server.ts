@@ -61,7 +61,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
       throw new Error('The vault operation did not complete. Check source access and any recorded operation receipt.');
     }
   };
+  const gtdPersonOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
+    if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request the People avatar operation.' });
+  };
   bb.rpc.register(rpcContract, {
+    readPerson(input, context) {
+      gtdPersonOnly(context);
+      return evidence(() => service.readPerson(input, context.experimental_signal), context);
+    },
+    savePersonAvatar(input, context) {
+      gtdPersonOnly(context);
+      return evidence(() => service.savePersonAvatar(input, context.experimental_signal), context);
+    },
     mirrorScanFinished({ mirrorId }, { experimental_caller: caller }) {
       if (caller.kind !== 'plugin' || caller.pluginId !== 'icloud')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only the iCloud plugin reports finished scans.' });

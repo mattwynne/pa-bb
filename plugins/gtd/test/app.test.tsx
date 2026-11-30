@@ -62,6 +62,7 @@ test('GTD registers a navigation panel and keeps area, project and thread action
   expect(app.navPanels).toMatchObject([
     { id: 'projects', path: 'areas', title: 'GTD' },
     { path: 'projects', experimental_hideFromNavigation: true },
+    { path: 'people', experimental_hideFromNavigation: true },
     { path: 'actions', experimental_hideFromNavigation: true },
   ]);
   const slot = setup();

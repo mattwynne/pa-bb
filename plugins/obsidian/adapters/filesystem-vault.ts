@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { VaultError } from '../core/ports.ts';
-import type { Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
+import type { AttachmentWrite, Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
 import { digest, equivalent, identity, LocalNotes, validateNotePath, validateRelativePath } from './local-notes.ts';
 import type { DirectoryGrant } from './local-notes.ts';
 import { fileIdentity, LocalReceipts } from './local-receipts.ts';
@@ -195,6 +195,16 @@ export class FilesystemVault {
     return this.access(id, revision, root => this.files.read(root, path), signal);
   }
 
+  readAttachment(id: string, revision: number, path: string, signal?: AbortSignal) {
+    return this.access(id, revision, async root => {
+      const observed = await this.files.observeBytes(root, path);
+      if (!observed) return null;
+      await this.clearPath(root, path, true);
+      if (!equivalent(observed, await this.files.observeBytes(root, path))) throw new VaultError('conflict');
+      return observed.bytes;
+    }, signal);
+  }
+
   private async conflict(root: string, path: string): Promise<Conflict | null> {
     validateNotePath(path);
     const copies = await this.files.conflictCopies(root, path);
@@ -290,12 +300,12 @@ export class FilesystemVault {
     });
   }
 
-  private mutate<T extends LocalReceipt>(target: Target & { directory?: true }, plan: (root: string, mutation: Mutation<T>) => Promise<T>) {
+  private mutate<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true }, plan: (root: string, mutation: Mutation<T>) => Promise<T>) {
     return this.ledger.run(async () => {
       const root = await this.directory(target.mirrorId, target.revision);
       let intent: T | undefined, changed = false;
       try {
-        (target.directory ? validateRelativePath : validateNotePath)(target.path);
+        (target.directory || target.attachment ? validateRelativePath : validateNotePath)(target.path);
         const rootIdentity = fileIdentity(await this.files.rootIdentity(root));
         const check = async () => {
           const authorized = await this.directory(target.mirrorId, target.revision);
@@ -325,25 +335,36 @@ export class FilesystemVault {
     });
   }
 
-  private async clearPath(root: string, path: string) {
-    if ((await this.files.conflictCopies(root, path)).length) throw new VaultError('conflict', 'Inspect and resolve the conflict copies first.');
+  private async clearPath(root: string, path: string, binary = false) {
+    const copies = await (binary ? this.files.binaryConflictCopies(root, path) : this.files.conflictCopies(root, path));
+    if (copies.length) throw new VaultError('conflict', 'Inspect and resolve the conflict copies first.');
   }
 
-  async commit(input: Parameters<VaultFiles['commit']>[0]) {
-    const { mirrorId, path, operationId, expectedHash, text } = input;
-    const row = await this.mutate<Extract<LocalReceipt, { kind: 'save' }>>(input, async (root, { check, begin, dispatch, committed, rootIdentity }) => {
-      const current = await this.files.observe(root, path);
+  commit({ text, ...input }: Parameters<VaultFiles['commit']>[0]) {
+    return this.commitContent(input, text);
+  }
+
+  createAttachment({ bytes, ...input }: AttachmentWrite) {
+    return this.commitContent({ ...input, expectedHash: null, kind: 'create' }, bytes);
+  }
+
+  private async commitContent(input: Target & { operationId: string; expectedHash: string | null; kind: 'create' | 'replace' }, content: string | Buffer) {
+    const { mirrorId, path, operationId, expectedHash } = input;
+    const binary = typeof content !== 'string';
+    const target = binary ? { ...input, attachment: true as const } : input;
+    const row = await this.mutate<Extract<LocalReceipt, { kind: 'save' }>>(target, async (root, { check, begin, dispatch, committed, rootIdentity }) => {
+      const current = await (binary ? this.files.observeBytes(root, path) : this.files.observe(root, path));
       if (input.kind === 'create' ? current || expectedHash !== null : !current || current.hash !== expectedHash) throw new VaultError('conflict');
-      await this.clearPath(root, path);
-      const base = { kind: 'save' as const, publication: 'atomic' as const, mirrorId, path, operationId, previousHash: expectedHash, hash: digest(text),
+      await this.clearPath(root, path, binary);
+      const base = { kind: 'save' as const, publication: 'atomic' as const, mirrorId, path, operationId, previousHash: expectedHash, hash: digest(content),
         root: rootIdentity, at: new Date().toISOString(), ...(current ? { previousIdentity: versionIdentity(current.info) } : {}) };
       let inode!: FileIdentity;
       let birthtime!: number;
-      await this.files.publish(root, path, text, current, async stage => {
+      await this.files.publish(root, path, content, current, async stage => {
         inode = fileIdentity(stage);
         birthtime = stage.birthtimeMs;
         await begin({ ...base, inode, birthtime, outcome: 'uncertain' });
-      }, async () => { await this.clearPath(root, path); await check(); }, dispatch, committed);
+      }, async () => { await this.clearPath(root, path, binary); await check(); }, dispatch, committed);
       return { ...base, inode, birthtime, outcome: 'saved_locally_pending_sync' };
     });
     return this.saveReceipt(row);
@@ -438,10 +459,10 @@ export class FilesystemVault {
           if (!target || !matchesVersion(target, { ...row.inode, birthtime: row.birthtime })) return review('move_endpoints_changed');
           return { status: 'proven', row: { ...row, outcome: 'moved_locally_pending_sync' }, witness: JSON.stringify(statWitness(target)) };
         }
-        const written = await this.files.observe(root, row.path);
+        const written = await this.files.observeBytes(root, row.path);
         if (!written || !identity(row.inode, written.info) || row.hash !== written.hash ||
             (row.birthtime !== undefined && row.birthtime !== written.info.birthtimeMs)) return review('note_identity_or_contents_differ');
-        if ((await this.files.conflictCopies(root, row.path)).length)
+        if ((await this.files.binaryConflictCopies(root, row.path)).length)
           return review(row.kind === 'resolution' ? 'conflict_cleanup_unconfirmed' : 'conflict_copies_present');
         const applied = row.kind === 'resolution' && row.choice === 'accept_incoming'
           ? { ...row, outcome: 'adopted_content' as const } : { ...row, outcome: 'saved_locally_pending_sync' as const };

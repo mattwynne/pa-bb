@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
+import { createHash } from 'node:crypto';
 const exec = promisify(execFile);
 const bb = process.env.BB_REVIEW_APP_ROOT; assert.ok(bb);
 const chrome = process.env.BB_REVIEW_CHROME; assert.ok(chrome);
@@ -22,6 +23,16 @@ await mkdir(join(root, 'home')); await mkdir(artifacts, { recursive: true });
 const base = `http://127.0.0.1:${port}`;
 const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'), BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
 const native = process.env.BB_REVIEW_MODE === 'native-refresh';
+const peoplePreview = process.env.BB_REVIEW_MODE?.split(',').includes('person-avatar');
+const avery = { source: 'one', id: 'People/Avery Chen.md' };
+const avatarBase64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const previewPhoto = color => {
+  const bytes = Buffer.from(avatarBase64, 'base64');
+  bytes[22] = 0;
+  for (const offset of [13, 16]) Buffer.from(color).copy(bytes, offset);
+  return bytes.toString('base64');
+};
+const exampleNote = '---\norganization: Example Robotics\n---\n\n# Avery Chen\n';
 const vault = join(root, 'synthetic-vault');
 if (native) {
   assert.ok(process.env.PA_OBSIDIAN_TEST_DESKTOP && process.env.PA_OBSIDIAN_TEST_CLI);
@@ -41,6 +52,8 @@ async function connectSyntheticVault(pkg) {
   await writeFile(join(vault, '.obsidian/app.json'), '{"alwaysUpdateLinks":true}');
   await writeFile(join(vault, 'Areas/Learning.md'), '# Learning\n\n## Standard\n\nPractice weekly.\n');
   await writeFile(join(vault, ref.id), projectNote('Legacy label'));
+  await mkdir(join(vault, 'People'));
+  await writeFile(join(vault, avery.id), exampleNote);
   const fixture = join(root, 'mirror-fixture');
   await mkdir(fixture);
   await symlink(join(pkg, 'node_modules'), join(fixture, 'node_modules'));
@@ -77,6 +90,7 @@ export default function (bb) {
   await cli('plugin', 'rpc', 'call', 'obsidian', 'connect', '--input-file', input, '--json');
   await cli('plugin', 'reload', 'gtd', '--json');
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
+  if (!native) return;
   const inventory = JSON.parse(await cli('gtd', 'projects', '--status', 'active', '--json'));
   assert.equal(inventory.coverage, 'complete');
   assert.deepEqual(inventory.projects.map(({ id, status }) => ({ id, status })), [{ id: ref.id, status: 'active' }]);
@@ -103,7 +117,7 @@ try {
   assert.ok(unconfigured, 'Harmless GTD read must fail honestly before vault selection');
   assert.match(await cli('plugin', 'logs', 'gtd', '-n', '5'), /GTD list unconfigured/);
   console.log('Runtime checks: Obsidian status and property-write caller refusal, GTD unconfigured guard and bounded diagnostic verified.');
-  if (native) await connectSyntheticVault(pkg);
+  if (native || peoplePreview) await connectSyntheticVault(pkg);
   // The disposable host has no coding agent to complete first-run onboarding.
   await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
   const setPreference = (key, value) => cli('settings', 'ui', 'set', key, value);
@@ -111,13 +125,15 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'project-actions', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390 });
     page.setDefaultTimeout(12000);
+    let avatarSearches = 0;
+    if (mode === 'person-avatar') await writeFile(join(vault, avery.id), exampleNote);
     const errors = []; const consoleErrors = []; page.on('pageerror', error => errors.push(error.message)); page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
     const projectEmoji = mode === 'project-actions' && width === 390 ? '👩🏽‍🚀' : '';
     let title = projectEmoji ? `${projectEmoji} Learn woodworking` : 'Learn woodworking', creations = 0;
@@ -219,6 +235,17 @@ try {
     await page.route('**/api/v1/plugins/gtd/rpc/**', async route => {
       if (native) return route.continue();
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
+      if (mode === 'person-avatar' && (method === 'readPerson' || method === 'savePersonAvatar')) return route.continue();
+      if (mode === 'person-avatar' && method === 'lookupPersonAvatar') {
+        assert.deepEqual(input, { ...avery, organization: 'Example Robotics' });
+        const candidates = ++avatarSearches === 1 ? ['Staff profile', 'Conference profile'].map((label, index) => ({
+          id: `00000000-0000-4000-8000-00000000000${index}`, provider: 'brave', label,
+          thumbnail: { mime: 'image/gif', base64: previewPhoto(index ? [122, 85, 153] : [48, 120, 104]) }, source: `https://example.org/avery/${index}`,
+        })) : [];
+        return route.fulfill({ json: { ok: true, result: { version: createHash('sha256').update(exampleNote).digest('hex'), candidates, providers: {
+          contacts: 'unsupported', gravatar: 'no_match', brave: candidates.length ? 'ready' : 'unavailable',
+        } } } });
+      }
       if (method === 'inventoryRevision') return route.fulfill({ json: { ok: true, result: watchRevision } });
       if (method === 'listContexts') return route.fulfill({ json: {
         ok: true, result: { source: 'one', names: contextPickerEmpty ? [] : ['Anna', 'Deep Work', 'Errands'],
@@ -339,8 +366,9 @@ try {
       if (method === 'readRelationships') {
         assert.notEqual(input.id, 'Areas/Folder/');
         const roles = { 'Areas/Learning.md': 'Workshop coordinator', [projectId]: 'Trainer' };
-        const role = mode === 'people-relationships' ? roles[input.id] : undefined;
-        const relationships = role ? [{ person: 'People/Jo Example.md', name: 'Jo Example', role }] : [];
+        const role = ['people-relationships', 'person-avatar'].includes(mode) ? roles[input.id] : undefined;
+        const relationships = role ? [{ person: mode === 'person-avatar' ? avery.id : 'People/Jo Example.md',
+          name: mode === 'person-avatar' ? 'Avery Chen' : 'Jo Example', role }] : [];
         result = mode === 'people-relationships' && input.id === projectId && watchRevision ?
           { state: 'invalid_section' } : { state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People', relationships };
       }
@@ -597,6 +625,56 @@ try {
       await learning.press('Enter');
       await heading('Learning').waitFor();
     };
+    if (mode === 'person-avatar') {
+      await openLearning();
+      const personLink = people().getByRole('link', { name: 'Avery Chen', exact: true });
+      await personLink.focus();
+      assert.equal(await personLink.evaluate(el => el.matches(':focus-visible')), true);
+      const href = await personLink.getAttribute('href');
+      await personLink.press('Enter');
+      const profile = page.locator('.gtd-person-page');
+      await profile.getByRole('heading', { name: 'Avery Chen' }).waitFor();
+      await profile.getByLabel('Initials').waitFor();
+      const find = profile.getByRole('button', { name: 'Find photo' });
+      await find.press('Enter');
+      const save = profile.getByRole('button', { name: 'Save selected photo' });
+      await save.waitFor();
+      assert.equal(await save.isDisabled(), true);
+      assert.equal(await profile.getByRole('link', { name: /Photo source for / }).count(), 2);
+      await profile.getByRole('radio', { name: 'Conference profile' }).press('Space');
+      assert.equal(await save.isEnabled(), true);
+      assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await page.screenshot({ path: join(artifacts, `person-candidates-${width}.png`) });
+      await find.press('Enter');
+      await profile.getByText('No photo candidates found.', { exact: false }).waitFor();
+      await profile.getByText('Brave Image Search is unavailable.', { exact: false }).waitFor();
+      await profile.getByLabel('Choose image file').setInputFiles({ name: 'avery.gif', mimeType: 'image/gif', buffer: Buffer.from(avatarBase64, 'base64') });
+      await profile.getByLabel('Photo source page (optional)').fill('https://example.org/staff/avery');
+      await profile.getByRole('button', { name: 'Save image' }).press('Enter');
+      await profile.getByText('Photo saved in Obsidian.').waitFor();
+      const image = profile.locator('.gtd-person-heading img');
+      await image.waitFor();
+      assert.equal(await image.evaluate(el => el.complete && el.naturalWidth === 1), true);
+      const stored = await readFile(join(vault, avery.id), 'utf8');
+      const filename = /!\[Avatar\]\(<\.\/(avatar-[a-f0-9]{64}\.gif)>\)/.exec(stored)?.[1];
+      assert.ok(filename);
+      assert.deepEqual(await readFile(join(vault, 'People', filename)), Buffer.from(avatarBase64, 'base64'));
+      assert.match(stored, /https:\/\/example.org\/staff\/avery/);
+      await page.screenshot({ path: join(artifacts, `person-saved-${width}.png`) });
+      await profile.getByRole('link', { name: 'Areas', exact: true }).press('Enter');
+      await openLearning();
+      await link('Learn woodworking').press('Enter');
+      const projectPerson = people().getByRole('link', { name: 'Avery Chen', exact: true });
+      await projectPerson.waitFor();
+      assert.equal(await projectPerson.getAttribute('href'), href);
+      await projectPerson.press('Enter');
+      await image.waitFor();
+      assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      assert.deepEqual(errors, []);
+      console.log(`person-avatar ${width}: rendered and checked with a synthetic vault attachment`);
+      await page.close();
+      continue;
+    }
     if (mode === 'people-relationships') {
       await openLearning();
       const section = people();

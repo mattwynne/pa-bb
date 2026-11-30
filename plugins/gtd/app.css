@@ -303,3 +303,112 @@
   color: var(--foreground);
   font-weight: 600;
 }
+
+.gtd-person-heading {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-block: .75rem 1.5rem;
+}
+.gtd-person-heading h1,
+.gtd-person-heading p {
+  margin: 0;
+}
+.gtd-person-avatar {
+  display: inline-grid;
+  width: 5rem;
+  height: 5rem;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  object-fit: cover;
+  font-weight: 600;
+}
+.gtd-person-heading p { color: var(--muted-foreground); }
+.gtd-person-page .gtd-person-source,
+.gtd-relationship-rows a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.gtd-person-form,
+.gtd-person-form label {
+  display: grid;
+  gap: .5rem;
+}
+.gtd-person-form { max-width: 28rem; }
+.gtd-person-form,
+.gtd-person-candidates {
+  margin-block: 1rem;
+}
+.gtd-person-form input:not([type="file"]) {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  color: inherit;
+  font-size: 16px;
+}
+.gtd-person-form input[type="file"]::file-selector-button {
+  padding: 4px 7px;
+  min-height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  color: inherit;
+  font: inherit;
+  margin-inline-end: 6px;
+}
+.gtd-person-form button,
+.gtd-person-candidates button {
+  justify-self: start;
+}
+.gtd-person-candidates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: .75rem;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  padding: .75rem;
+}
+.gtd-person-candidates legend { padding-inline: .25rem; }
+.gtd-person-candidate {
+  min-width: 0;
+  display: grid;
+  gap: .25rem;
+  align-content: start;
+}
+.gtd-person-candidate label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: .4rem;
+}
+.gtd-person-candidate img {
+  height: 7rem;
+  width: 100%;
+  object-fit: cover;
+  border-radius: .25rem;
+  background: var(--muted);
+}
+.gtd-person-candidate input { accent-color: var(--primary); }
+.gtd-person-candidate span {
+  grid-column: 2;
+}
+.gtd-person-candidates button {
+  grid-column: 1 / -1;
+}
+.gtd-person-form button[type="submit"],
+.gtd-person-candidates button:enabled {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.gtd-person-form button[type="submit"]:enabled:hover,
+.gtd-person-candidates button:enabled:hover {
+  background: color-mix(in srgb, var(--primary) 86%, var(--background));
+}

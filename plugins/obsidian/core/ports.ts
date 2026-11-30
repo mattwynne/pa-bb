@@ -17,6 +17,7 @@ export interface MirrorCatalog {
 export type CompleteNote = { text: string; hash: string; readAt: string; complete: true };
 // The iCloud note store applies this UTF-8 byte limit to whole reads and saves.
 export const MAX_NOTE_BYTES = 1024 * 1024;
+export type AttachmentWrite = { mirrorId: string; revision: number; operationId: string; path: string; bytes: Buffer };
 export type IncomingRead = { absent: true } | (CompleteNote & { absent: false });
 export type ConflictInspection = { token: string; logicalHash: string; incomingHash: string | null; incomingAbsent: boolean };
 export type SaveReceipt = { kind: 'save'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; hash: string; previousHash: string | null };
@@ -48,6 +49,8 @@ export type PendingStatus = {
   settledLegacy: string[];
 };
 export interface VaultFiles {
+  readAttachment?(vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<Buffer | null>;
+  createAttachment?(input: AttachmentWrite): Promise<Omit<SaveReceipt, 'kind'>>;
   localReceiptWrites?: true;
   statusPending?(vaultIds: string[], filter: { path?: string; operationId?: string; limit: number }, markers: PendingOperation[]): Promise<PendingStatus>;
 

@@ -193,3 +193,13 @@ Use BB's supported local-path build/reload lifecycle, preserving settings, ident
 Run `node test/mention-rendered-review.mjs` with the same BB and Chrome paths after building GTD. It uses a disposable BB server and host daemon, synthetic inventory and a local test agent to exercise native composer selection, send-time context, the real detail-link tool, and link activation at desktop and narrow widths.
 
 Run the same script with `BB_REVIEW_MODE=native-refresh`, `PA_OBSIDIAN_TEST_DESKTOP` and `PA_OBSIDIAN_TEST_CLI` to verify external edits, creates, moves and deletes through native Obsidian Desktop and both BB plugins. A fixture supplies local directory grants for a disposable vault.
+
+## People and photos
+
+Open a name in an Area's or project's **Relationships** section to view the exact People note. GTD uses its `name` and `organization` frontmatter when present. It shows the saved local portrait or the person's initials.
+
+**Find photo** checks Gravatar when the note has an `email`. GTD sends a SHA-256 hash of the trimmed, lowercase address. It searches Brave by name and public context when a Brave Image Search key is configured in GTD settings. The current contact integrations expose no saved contact photos to GTD. Choose a result after checking its source page, or select a PNG, JPEG, WebP or GIF image file up to 1 MiB. Start a fresh search if the candidates expire.
+
+GTD saves the chosen image beside the People note and adds an Obsidian image embed and a source link when available. The save runs through Obsidian's local vault access and requires a vault ready for direct filesystem access. Older attachments and existing note text are kept. If a save is unconfirmed, inspect both operation IDs in Obsidian before trying again.
+
+Agents can use `gtd_read_person`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar` with the exact source and note ID from `gtd_list_relationships`. Present candidate thumbnails and sources and save only the user's explicit selection or supplied image.
