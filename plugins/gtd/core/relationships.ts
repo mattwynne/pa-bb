@@ -3,6 +3,11 @@ import { z } from 'zod';
 export const relationshipsHeading = 'relationships';
 export const relationshipTable = '| Person | Role |\n| --- | --- |';
 
+export function isPersonNotePath(path: string, peopleFolder: string) {
+  const prefix = peopleFolder + '/';
+  return path.startsWith(prefix) && path.endsWith('.md') && !path.slice(prefix.length).includes('/');
+}
+
 export const personPath = z.string().max(1024).refine(path =>
   path.endsWith('.md') && path.split('/').length > 1 &&
   path.split('/').every(part => part && part === part.trim() && part !== '.' && part !== '..') &&

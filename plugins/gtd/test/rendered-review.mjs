@@ -25,6 +25,7 @@ const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'produ
 const native = process.env.BB_REVIEW_MODE === 'native-refresh';
 const peoplePreview = process.env.BB_REVIEW_MODE?.split(',').includes('person-avatar');
 const avery = { source: 'one', id: 'People/Avery Chen.md' };
+const averyReference = 'People/Avery Chen/Meeting notes.md';
 const avatarBase64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 const previewPhoto = color => {
   const bytes = Buffer.from(avatarBase64, 'base64');
@@ -54,6 +55,8 @@ async function connectSyntheticVault(pkg) {
   await writeFile(join(vault, ref.id), projectNote('Legacy label'));
   await mkdir(join(vault, 'People'));
   await writeFile(join(vault, avery.id), exampleNote);
+  await mkdir(join(vault, 'People/Avery Chen'));
+  await writeFile(join(vault, averyReference), '# Meeting notes\n');
   const fixture = join(root, 'mirror-fixture');
   await mkdir(fixture);
   await symlink(join(pkg, 'node_modules'), join(fixture, 'node_modules'));
@@ -833,6 +836,10 @@ try {
       await projectPerson.press('Enter');
       await image.waitFor();
       assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      const nestedRoute = Buffer.from(JSON.stringify([avery.source, averyReference])).toString('base64url');
+      await page.goto(`${base}/plugins/gtd/people/${nestedRoute}`);
+      await profile.getByText('Could not open this People note.').waitFor();
+      assert.equal(await profile.getByRole('heading', { name: 'Meeting notes' }).count(), 0);
       assert.deepEqual(errors, []);
       console.log(`person-avatar and bio ${width}: rendered and checked with a synthetic vault and research agent`);
       await page.close();

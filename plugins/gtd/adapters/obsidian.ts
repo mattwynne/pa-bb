@@ -1,7 +1,7 @@
 import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
-import { parseRelationships, relationshipTable, relationshipsHeading } from '../core/relationships.ts';
+import { isPersonNotePath, parseRelationships, relationshipTable, relationshipsHeading } from '../core/relationships.ts';
 import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -262,11 +262,12 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const generation = this.generation;
     const { vaultId, root = '' } = this.config;
     const inventory = await readVaultInventory(this.sdk, {
-      vaultId, root, folders: [this.peopleFolder], fields: ['name', 'organization', 'organisation'],
+      vaultId, root, folders: [this.peopleFolder], metadataFolders: [this.peopleFolder], metadataDepth: 1,
+      fields: ['name', 'organization', 'organisation'],
     }, signal);
     this.checkGeneration(generation, signal);
     return { source: vaultId, complete: !inventory.incomplete,
-      notes: inventory.notes.filter(note => within(note.path, this.peopleFolder)) };
+      notes: inventory.notes.filter(note => isPersonNotePath(note.path, this.peopleFolder)) };
   }
 
   async readPersonRelationships(id: string, signal: AbortSignal) {

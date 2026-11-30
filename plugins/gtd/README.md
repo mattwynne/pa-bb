@@ -200,7 +200,7 @@ Run the same script with `BB_REVIEW_MODE=native-refresh`, `PA_OBSIDIAN_TEST_DESK
 
 ## People, bios and photos
 
-Open the **People** tab to browse People notes, or select a name in an Area's or project's **Relationships** section. Both lists show round portraits and use initials for people without an available photo. Each profile links to the Areas and projects that record a role for that person.
+Open the **People** tab to browse profile notes stored directly in the People folder, or select a name in an Area's or project's **Relationships** section. Use subfolders under People for supporting notes and reference material. Both lists show round portraits and use initials for people without an available photo. Each profile links to the Areas and projects that record a role for that person.
 
 GTD shows the optional `## Bio` section alongside the saved portrait or initials. It also reads legacy `bio` properties when there is no body bio. Keep the bio to one or two sentences with verified public roles, affiliations and, when useful, professional location.
 

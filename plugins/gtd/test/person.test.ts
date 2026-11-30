@@ -12,7 +12,7 @@ const email = 'Avery@Example.test';
 const version = 'b'.repeat(64);
 
 test('exact People routes preserve vault and note identity', () => {
-  const id = 'Fixture/People/Nested/Avery 陳 % #.md';
+  const id = 'Fixture/People/Avery 陳 % #.md';
   assert.deepEqual(readRoute('people', recordDestination('people', 'one', id).subPath),
     { kind: 'person', record: { source: 'one', id } });
 });
@@ -20,7 +20,7 @@ test('exact People routes preserve vault and note identity', () => {
 test('People directory and reverse relationships share the configured vault and exact note paths', async () => {
   const area = 'Fixture/Areas/Learning.md';
   const project = 'Fixture/Projects/Done/Build a bench.md';
-  const nested = 'Fixture/People/Team/Jo Example.md';
+  const nested = 'Fixture/People/Avery Chen/Meeting notes.md';
   const wrongPath = 'Fixture/Areas/Support/Avery Chen.md';
   const source = { vaultId: 'one', name: 'Synthetic', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null };
   let refuseProject = false;
@@ -36,18 +36,19 @@ test('People directory and reverse relationships share the configured vault and 
         if (input.folders) assert.deepEqual(input.folders, ['Fixture/People']);
         return { notes, source, folders: ['Fixture/People', 'Fixture/Areas', 'Fixture/Projects'], incomplete: false };
       }
+      if (method === 'readPerson') return { hash: version, properties: {}, avatar: null };
       assert.equal(method, 'readNoteSection');
       assert.ok([area, project].includes(input.path));
       assert.equal(input.heading, 'relationships');
       if (input.path === project && refuseProject) throw new Error('private-note-sentinel');
       return { hash: version, text: '| Person | Role |\n| --- | --- |\n' + (input.path === area
         ? '| [[People/Avery Chen\\|Avery]] | Coordinator |'
-        : '| [[People/Avery Chen]] | Trainer |\n| [[People/Team/Jo Example]] | Member |') };
+        : '| [[People/Avery Chen]] | Trainer |\n| [[People/Avery Chen/Meeting notes]] | Member |') };
     } } } });
   await plugin(host.bb);
   try {
     const directory = { source: 'one', complete: true, nextOffset: null,
-      people: [{ id: person.id, name: 'Avery Chen', organization: 'Workshop' }, { id: nested, name: 'Jo Example' }] };
+      people: [{ id: person.id, name: 'Avery Chen', organization: 'Workshop' }] };
     const call = (method: string, input: unknown) => host.harness.behavior.callRpc(method, input);
     const tool = async (name: string, input: unknown) => {
       const result = await host.harness.behavior.callAgentTool(name, input, { signal: AbortSignal.timeout(5000) });
@@ -56,6 +57,8 @@ test('People directory and reverse relationships share the configured vault and 
     };
     assert.deepEqual(await call('listPeople', {}), directory);
     assert.deepEqual(await tool('gtd_list_people', {}), directory);
+    for (const method of ['readPerson', 'readPersonPortrait', 'listPersonRelationships'])
+      await assert.rejects(call(method, { ...person, id: nested }));
     const areaMatch = { kind: 'area', id: area, title: 'Learning', role: 'Coordinator' };
     const relationships = { complete: true, relationships: [areaMatch,
       { kind: 'project', id: project, title: 'Build a bench', role: 'Trainer' }] };

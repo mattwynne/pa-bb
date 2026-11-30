@@ -8,8 +8,10 @@ test('relationship tools share the UI read and apply checked batches without rew
   const area = { kind: 'area', source: 'one', id: 'Life/Areas/Learning.md' };
   const project = { kind: 'project', source: 'one', id: 'Life/Projects/Done/Workshop.md' };
   const jo = 'Life/People/Jo Example.md';
-  const sam = 'Life/People/Team/Sam Example.md';
-  const sections = new Map([[area.id, ''], [project.id, '| Person | Role |\n| --- | --- |\n| [[People/Jo Example\\|Jo]] | Trainer |']]);
+  const sam = 'Life/People/Sam Example.md';
+  const legacy = 'Life/People/Jo Example/Meeting notes.md';
+  const legacyRow = '| [[People/Jo Example/Meeting notes]] | Host |';
+  const sections = new Map([[area.id, ''], [project.id, '| Person | Role |\n| --- | --- |\n| [[People/Jo Example\\|Jo]] | Trainer |\n' + legacyRow]]);
   const version = (id: string) => createHash('sha256').update(id + sections.get(id)).digest('hex');
   const source = { vaultId: 'one', name: 'Vault', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null };
   let writes = 0;
@@ -21,7 +23,7 @@ test('relationship tools share the UI read and apply checked batches without rew
       if (method === 'vaultInventory') {
         assert.deepEqual(input.folders, ['Life/People']);
         return { source, folders: ['Life/People'], incomplete: false,
-          notes: [jo, sam].map(path => ({ path, properties: {}, malformed: false })) };
+          notes: [jo, sam, legacy].map(path => ({ path, properties: {}, malformed: false })) };
       }
       assert.equal(input.heading, 'relationships');
       assert.equal(input.vaultId, 'one');
@@ -63,11 +65,15 @@ test('relationship tools share the UI read and apply checked batches without rew
       { outcome: 'not_saved', reason: 'person_missing' });
     assert.deepEqual(await update(project, [set('Life/Areas/Other.md', 'Helper')]),
       { outcome: 'not_saved', reason: 'outside_people_folder' });
+    assert.deepEqual(await update(project, [set(legacy, 'Helper')]),
+      { outcome: 'not_saved', reason: 'outside_people_folder' });
+    assert.deepEqual((await tool('list_relationships', project)).relationships, [{ person: jo, name: 'Jo', role: 'Trainer' }]);
     assert.equal(writes, 1);
     const original = sections.get(project.id)!;
     assert.equal((await update(project, [set(sam, 'Host')])).outcome, 'saved_locally_pending_sync');
     assert.ok(sections.get(project.id)!.startsWith(original + '\n'));
-    assert.equal((await update(project, [set(jo, 'Mentor'), remove(sam)])).outcome, 'saved_locally_pending_sync');
+    assert.equal((await update(project, [set(jo, 'Mentor'), remove(sam), remove(legacy)])).outcome, 'saved_locally_pending_sync');
+    assert.ok(!sections.get(project.id)!.includes(legacyRow));
     assert.deepEqual((await tool('list_relationships', project)).relationships, [{ person: jo, name: 'Jo', role: 'Mentor' }]);
 
     lostReply = true;

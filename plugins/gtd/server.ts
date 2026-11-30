@@ -5,7 +5,7 @@ import { leadingEmoji } from './core/project-emoji.ts';
 import { actionBrowseSurfaces, actionBrowseToolNames, actionCommands, registerActionTools } from './core/action-tools.ts';
 import { actionToolNames, changeActions, listActions, openActions, prepareActionProject, type ActionChange, type ActionTarget } from './core/actions.ts';
 import { splitActionContexts } from './core/contexts.ts';
-import { editRelationships, parseRelationships } from './core/relationships.ts';
+import { editRelationships, isPersonNotePath, parseRelationships } from './core/relationships.ts';
 import { projectAreas } from './core/area-presentation.ts';
 import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from './core/correspondence.ts';
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
@@ -135,8 +135,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
     const [vaultId, ...path] = (config.vaultId ?? '').split('/');
     const root = path.join('/');
-    if (source !== vaultId || !relativeFolder.safeParse(id).success || !id.endsWith('.md') ||
-        !id.startsWith(posix.join(root, 'People') + '/')) throw new GtdError('invalid_source');
+    if (source !== vaultId || !relativeFolder.safeParse(id).success ||
+        !isPersonNotePath(id, posix.join(root, 'People'))) throw new GtdError('invalid_source');
     return { vaultId, root, path: id };
   };
   const personSettings = (config: Config) => createHash('sha256').update(JSON.stringify([
@@ -320,7 +320,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   bb.agents.registerTool({
     name: personToolNames[4], parameters: peopleListInput,
-    description: 'List People notes in the configured GTD vault. Pass nextOffset as offset to continue. Use the returned source and exact ID to open a profile.',
+    description: 'List profile notes directly in the configured People folder. Pass nextOffset as offset to continue. Use the returned source and exact ID to open a profile.',
     async execute(input, context) {
       try { return { content: [toolText(await listPeople(input, context.signal))] }; }
       catch { return { isError: true, content: [toolText('Could not load People. Check the configured Obsidian vault.')] }; }
@@ -445,7 +445,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         return { state: 'invalid_section' } as const;
       }
       return { state: 'ready', version: hash, peopleFolder: backend.peopleFolder,
-        relationships: table.rows.map(({ person, name, role }) => ({ person, name, role })) } as const;
+        relationships: table.rows.filter(row => isPersonNotePath(row.person, backend.peopleFolder))
+          .map(({ person, name, role }) => ({ person, name, role })) } as const;
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code !== 'cancelled') diagnose('relationships_read', code);
@@ -458,7 +459,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const { hash, table, backend, checkRelationshipScope } = await relationshipData(input, signal);
       if (hash !== input.version) return { outcome: 'not_saved', reason: 'changed' };
       if (!table) return { outcome: 'not_saved', reason: 'invalid_section' };
-      if (input.changes.some(change => !change.person.startsWith(backend.peopleFolder + '/')))
+      // A legacy row pointing to a reference note can still be removed by its exact path.
+      if (input.changes.some(change => change.operation === 'set'
+        ? !isPersonNotePath(change.person, backend.peopleFolder)
+        : !change.person.startsWith(backend.peopleFolder + '/')))
         return { outcome: 'not_saved', reason: 'outside_people_folder' };
       const text = editRelationships(table, input.changes);
       if (text === null) return { outcome: 'unchanged' };
@@ -488,7 +492,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   bb.agents.registerTool({
     name: relationshipToolNames[1], parameters: relationshipUpdate,
-    description: 'Apply user-authorized relationship changes to one GTD Area or project note. An explicit Area update request covers clear changes under the relationship review skill. Set adds a verified People note or updates its role; remove drops the row. Supply the reviewed version from gtd_list_relationships and a fresh operation UUID. Inspect the receipt after uncertainty.',
+    description: 'Apply user-authorized relationship changes to one GTD Area or project note. An explicit Area update request covers clear changes under the relationship review skill. Set adds a verified note directly in the People folder or updates its role; remove drops the row. Supply the reviewed version from gtd_list_relationships and a fresh operation UUID. Inspect the receipt after uncertainty.',
     async execute(input, context) {
       try { return { content: [{ type: 'text', text: JSON.stringify(await updateRelationships(input, context.signal)) }] }; }
       catch { return { isError: true, content: [{ type: 'text', text: 'The relationships tool is shutting down. Read again before making changes.' }] }; }
