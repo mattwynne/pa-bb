@@ -32,8 +32,10 @@ recovery. Connecting a vault installs the pinned, checksum-verified Desktop and 
   `backlinkSources` lists bounded referring filenames. Desktop does not
   report backlink occurrence spans. Use `obsidian_resolve_link` to follow an
   internal link from its source note.
-- `obsidian_list_tasks` returns the exact task marker and location. A blank
-  marker means incomplete. Use the version-checked `task` edit to change it.
+- `obsidian_list_tasks` returns the exact task marker, status and location.
+  Filter by `status` (`todo`, `in_progress` or `done`). The `complete: false`
+  filter includes both open states. Use the version-checked `task` edit with
+  a space, `/` or `x` to set the marker.
 - `obsidian_move_note` and `obsidian_move_folder` take exact paths and a fresh
   operation UUID. They run directly when automatic link updates are enabled.
   An occupied destination is refused. Obsidian rewrites links. Inspect the
@@ -158,8 +160,9 @@ The parser retains original UTF-8 text and source offsets, including BOM, Unicod
 and LF/CRLF endings. It extracts headings, inline/standalone block IDs, wikilinks,
 Markdown links, embeds, body/property tags and list tasks. Code, `%%` comments and
 HTML regions do not supply body links/tags/tasks; callout Markdown still counts.
-A blank task marker is incomplete; any nonblank marker is complete, with its
-original marker retained. No community-plugin task states are invented.
+A blank task marker is `todo`, `/` is `in_progress`, and all other markers
+count as `done`. Task metadata retains the original marker. The `complete`
+field is true for `done`.
 
 Links resolve within the explicit source vault: explicit root/relative paths,
 otherwise a unique filename candidate. Bare duplicate filenames are ambiguous;

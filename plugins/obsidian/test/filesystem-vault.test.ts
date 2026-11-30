@@ -180,7 +180,7 @@ test('GTD reads only the first open task in a top-level section, even when the s
     'Long background '.repeat(1050), '', '- [x] Finished', '- [-] Cancelled', '  - [ ] Nested under cancelled', '',
     '````md', '```', '- [ ] Code example', '````', '',
     '<!--', '- [ ] Hidden HTML draft', '-->', '', '%%', '- [ ] Hidden Obsidian draft', '%%', '',
-    '- [ ] Measure boards  ', '  Supporting detail', '- [ ] Cut boards', '', '## Waiting For', '- [ ] Delivery', '',
+    '- [/] Measure boards  ', '  Supporting detail', '- [ ] Cut boards', '', '## Waiting For', '- [ ] Delivery', '',
   ].join('\r\n');
   await writeFile(file, before);
   await assert.rejects(f.harness.behavior.callRpc('readSectionTask', target, { experimental_caller: { kind: 'client' } }), /Only GTD/);

@@ -7,6 +7,7 @@ import { parseDocument, isMap, isScalar, isSeq } from 'yaml';
 import type { Document } from 'yaml';
 import { MAX_NOTE_BYTES, VaultError } from '../core/ports.ts';
 import type { Metadata, NoteParser } from '../core/ports.ts';
+import { taskStatus } from '../core/task-status.ts';
 const MAX_BYTES = 64 * 1024; const MAX_NODES = 20000;
 const lineAt = (text: string, offset: number) => text.slice(0, offset).split('\n').length;
 const blank = (text: string) => text.replace(/[^\r\n]/g, ' ');
@@ -190,7 +191,11 @@ export class MarkdownNotes implements NoteParser {
       if (!linksOnly && node.type === 'listItem' && node.children?.[0]?.type === 'paragraph') {
         const paragraph = node.children[0]; const offset = paragraph.position.start.offset; const content = masked.slice(offset, paragraph.position.end.offset);
         const match = /^\[([^\]\r\n])\][ \t]+([^\r\n]*)/u.exec(content);
-        if (match) meta.tasks.push({ ...location(offset, offset + match[0].length), marker: match[1], markerOffset: offset + 1, complete: match[1].trim() !== '', text: text.slice(offset + match[0].length - match[2].length, offset + match[0].length) });
+        if (match) {
+          const status = taskStatus(match[1]);
+          meta.tasks.push({ ...location(offset, offset + match[0].length), marker: match[1], markerOffset: offset + 1,
+            status, complete: status === 'done', text: text.slice(offset + match[0].length - match[2].length, offset + match[0].length) });
+        }
       }
     });
     if (linksOnly) {

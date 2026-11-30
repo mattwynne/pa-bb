@@ -95,6 +95,23 @@ test('task edits and alias additions preserve original CRLF and other properties
   const updated = await service.read({ vaultId: 'one', path: 'Tasks.md' }); await service.properties({ vaultId: 'one', path: 'Tasks.md', expectedHash: updated.hash!, addAliases: ['Added'] });
   assert.match(files.notes.get('one/Tasks.md')!, /other: 1 # retain\r\n/); assert.match(files.notes.get('one/Tasks.md')!, /- \[x\] Ship \^task\r\n/); assert.deepEqual(new MarkdownNotes().parse(files.notes.get('one/Tasks.md')!).aliases, ['Existing', 'Added']);
 });
+test('slash task edits appear as in progress in metadata, open listings and status filters', async () => {
+  const { service, files } = await setup();
+  const target = { vaultId: 'one', path: 'Tasks.md' };
+  files.notes.set('one/Tasks.md', '- [ ] Start me\r\n- [ ] Later\r\n- [x] Done\r\n- [-] Closed\r\n');
+  const read = await service.read(target);
+  await service.edit({ ...target, expectedHash: read.hash!, task: { line: 1, marker: '/' } });
+  assert.equal(files.notes.get('one/Tasks.md'), '- [/] Start me\r\n- [ ] Later\r\n- [x] Done\r\n- [-] Closed\r\n');
+
+  const fields = ({ marker, status, complete }: { marker: string; status: string; complete: boolean }) => [marker, status, complete];
+  const open = [['/', 'in_progress', false], [' ', 'todo', false]];
+  const closed = [['x', 'done', true], ['-', 'done', true]];
+  assert.deepEqual((await service.metadata(target)).tasks.map(fields), [...open, ...closed]);
+  assert.deepEqual((await service.tasks({ ...target, complete: false })).results.map(fields), open);
+  assert.deepEqual((await service.tasks({ ...target, complete: true })).results.map(fields), closed);
+  assert.deepEqual((await service.tasks({ ...target, status: 'in_progress' })).results.map(fields), open.slice(0, 1));
+  assert.deepEqual((await service.tasks({ ...target, status: 'in_progress', complete: true })).results, []);
+});
 test('local capability, not cloud phase, enables running, paused, disconnected and failed-retry sources', async () => {
   const { service, catalog, files } = await setup();
   for (const phase of ['running', 'paused', 'failed'] as const) {

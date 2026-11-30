@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { provenance } from './provenance.js';
 import { MAX_NOTE_BYTES, VaultError } from './ports.ts';
+import { taskStatus, type TaskStatus } from './task-status.ts';
 import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
 import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths } from './person-avatar.ts';
@@ -466,16 +467,24 @@ export class Obsidian {
       totalMatches: result.incomplete || result.nextCursor && input.mode !== 'count' ? null : result.matchedNotesSoFar };
   }
 
-  tasks(input: { vaultId?: string; path?: string; folder?: string; complete?: boolean; cursor?: string; limit?: number }, signal?: AbortSignal) {
+  tasks(input: { vaultId?: string; path?: string; folder?: string; status?: TaskStatus; complete?: boolean; cursor?: string; limit?: number }, signal?: AbortSignal) {
     if (input.path) validPath(input.path);
     if (input.folder) validPath(input.folder, true);
     return this.pageRows(input, 'tasks', () => this.selected(input, async (vaultId, { source, revision }) => {
       const data = await this.desktop(vaultId, revision, { kind: 'tasks', path: input.path }, signal) as Array<{ file: string; line: number; status: string; text: string }>;
-      return { rows: data.filter(r => (!input.folder || r.file.startsWith(input.folder + '/')) &&
-        (input.complete === undefined || (r.status !== ' ') === input.complete)).map(r => ({
-        ...this.provenance(source, new Date(this.clock()).toISOString()), path: r.file, lineStart: r.line,
-        lineEnd: r.line, text: r.text.slice(0, 240), marker: r.status, complete: r.status !== ' ',
-      })), incomplete: !input.path };
+      const rows = [];
+      for (const row of data) {
+        if (input.folder && !row.file.startsWith(input.folder + '/')) continue;
+        const status = taskStatus(row.status);
+        const complete = status === 'done';
+        if ((input.status !== undefined && status !== input.status) ||
+          (input.complete !== undefined && complete !== input.complete)) continue;
+        rows.push({
+          ...this.provenance(source, new Date(this.clock()).toISOString()), path: row.file, lineStart: row.line,
+          lineEnd: row.line, text: row.text.slice(0, 240), marker: row.status, status, complete,
+        });
+      }
+      return { rows, incomplete: !input.path };
     }));
   }
 
