@@ -172,6 +172,8 @@ try {
     const snoozeDate = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
     let workshopArchived = false;
     let unread = 2, areaUnread = true;
+    const composerArea = { id: 'Areas/Practice/Café #50%.md', title: 'Café #50%' };
+    const composerAreaRef = { source: 'one', id: composerArea.id };
     const homeArea = mode === 'project-actions' ? { id: 'Areas/🏡 Home.md', title: '🏡 Home' } : { id: 'Areas/Home.md', title: 'Home' };
     let assignedAreas = ['Areas/Learning.md'], projectStatus = 'active', projectId = `Projects/${title}.md`;
     const standardSaves = [];
@@ -190,6 +192,8 @@ try {
     let refuseAction = false, failProjectActions = false, releaseProjectName;
     let conversionRequests = 0, removedAction;
     const conversionUndo = 'd4b5ed18-7bf0-42f4-9983-e6f06e9ac119';
+    const firstThreadTitle = () => mode === 'area-relationship-review' && reviewCreations.length > 1
+      ? 'Update relationships · Learning' : 'Choose tools';
     const associations = new Map(['fixture1', 'fixture2'].map(id => [id, mode === 'missing' ? { ...ref, id: 'Projects/Deleted.md' } : ref]));
     const thread = (id, projectId, title, updatedAt, archivedAt = null) => ({
       ...makeThreadResponse({ id, projectId, title, updatedAt, archivedAt, createdAt: 1,
@@ -210,10 +214,13 @@ try {
       const response = await route.fetch(); const value = await response.json();
       value.personalProject.threads = [
         thread('fixture2', value.personalProject.id, 'Practice joints', 200),
-        thread('fixture1', value.personalProject.id, 'Choose tools', 100),
+        thread('fixture1', value.personalProject.id, firstThreadTitle(), 100),
       ];
       if (mode === 'browser-flow') value.personalProject.threads.push(thread('area1', value.personalProject.id, 'Practice plan', 100));
-      if (mode === 'composer-project') value.personalProject.threads.push(thread('unlinked', value.personalProject.id, 'Unlinked thread', 100));
+      if (mode === 'composer-project') value.personalProject.threads.push(
+        thread('unlinked', value.personalProject.id, 'Unlinked thread', 100),
+        thread('area1', value.personalProject.id, 'Area conversation', 90),
+      );
       await route.fulfill({ response, json: value });
     });
     await page.route(/\/api\/v1\/threads\?.*archived=true/, route => {
@@ -227,14 +234,16 @@ try {
       return route.fulfill({ json: archived });
     });
     await page.route(/\/api\/v1\/threads\/fixture1(?:\?|$)/, route =>
-      route.fulfill({ json: thread('fixture1', 'proj_personal', 'Choose tools', 100) }));
+      route.fulfill({ json: thread('fixture1', 'proj_personal', firstThreadTitle(), 100) }));
     if (mode === 'composer-project') {
       await page.route(/\/api\/v1\/threads\/fixture2(?:\?|$)/, route =>
         route.fulfill({ json: thread('fixture2', 'proj_personal', 'Practice joints', 200) }));
       await page.route(/\/api\/v1\/threads\/unlinked(?:\?|$)/, route =>
         route.fulfill({ json: thread('unlinked', 'proj_personal', 'Unlinked thread', 100) }));
+      await page.route(/\/api\/v1\/threads\/area1(?:\?|$)/, route =>
+        route.fulfill({ json: thread('area1', 'proj_personal', 'Area conversation', 90) }));
     }
-    await page.route(/\/api\/v1\/threads\/(?:fixture1|fixture2|unlinked)\/timeline(?:\?|$)/, route =>
+    await page.route(/\/api\/v1\/threads\/(?:fixture1|fixture2|unlinked|area1)\/timeline(?:\?|$)/, route =>
       route.fulfill({ json: {
         rows: [], maxSeq: 0, contextBoundarySeq: null, completedTurnDisplay: 'collapse',
         activePromptMode: null, activeThinking: null, activeWorkflows: [], activeBackgroundCommands: [],
@@ -244,11 +253,20 @@ try {
     associations.set('fixture3', ref);
     associations.set('fixture4', ref);
     await page.route('**/api/v1/threads/plugin-metadata', route => route.fulfill({
-      json: { threads: route.request().postDataJSON().threadIds.map(threadId => ({
-        threadId, metadata: ['area1', 'area2'].includes(threadId) || (mode === 'area-relationship-review' && threadId === 'fixture1')
+      json: { threads: route.request().postDataJSON().threadIds.map(threadId => {
+        if (mode === 'composer-project') {
+          if (threadId === 'area1') return { threadId, metadata: { area: composerAreaRef } };
+          if (threadId === 'fixture1' || threadId === 'fixture2') return { threadId, metadata: { project: ref, area: composerAreaRef } };
+        }
+        if (mode === 'area-relationship-review' && threadId === 'fixture1' && reviewCreations.length > 1) {
+          const { source, id, requestId } = reviewCreations[1];
+          return { threadId, metadata: { area: { source, id }, creationRequest: requestId } };
+        }
+        const metadata = ['area1', 'area2'].includes(threadId)
           ? { area: { source: 'one', id: 'Areas/Learning.md' } }
-          : associations.has(threadId) ? { project: associations.get(threadId) } : {},
-      })) },
+          : associations.has(threadId) ? { project: associations.get(threadId) } : {};
+        return { threadId, metadata };
+      }) },
     }));
     await page.route('**/api/v1/plugins/gtd/rpc/**', async route => {
       if (native) return route.continue();
@@ -298,6 +316,7 @@ try {
           { id: 'Projects/Skipped.md', title: 'Skipped check', status: 'active', areaId: assignedAreas[0] },
         );
         const areas = [{ id: 'Areas/Learning.md', title: 'Learning' }];
+        if (mode === 'composer-project') areas.push(composerArea);
         if (mode === 'empty') areas.length = 0;
         if (mode === 'project-actions' || mode === 'browser-flow') areas.push(homeArea);
         if (mode === 'area-standard' || mode === 'area-actions' || mode === 'people-relationships')
@@ -537,6 +556,21 @@ try {
       await entry.waitFor();
     };
     const nav = page.locator('.gtd-nav');
+    const composerContext = page.getByLabel('Thread context before sending');
+    const openComposerPill = async (link, path, heading, screenshot) => {
+      await link.waitFor();
+      assert.equal(await link.getAttribute('href'), path);
+      for (let tab = 0; tab < 60 && !(await link.evaluate(el => el.matches(':focus'))); tab++) await page.keyboard.press('Tab');
+      assert.equal(await link.evaluate(el => el.matches(':focus-visible')), true);
+      assert.notEqual(await link.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
+      const bounds = await link.boundingBox();
+      assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width);
+      await page.screenshot({ path: join(artifacts, `${screenshot}-${width}.png`) });
+      await page.keyboard.press('Enter');
+      await page.waitForURL(`${base}${path}`);
+      await nav.getByRole('heading', { name: heading, exact: true }).waitFor();
+    };
+    const areaPath = id => `/plugins/gtd/areas/${Buffer.from(JSON.stringify(['one', id])).toString('base64url')}`;
     const olderRow = page.getByRole('button', { name: /^Open Choose tools/ });
     const newerRow = page.getByRole('button', { name: /^Open Practice joints/ });
     const archivedRow = page.getByText('Archived rehearsal', { exact: true });
@@ -553,8 +587,9 @@ try {
       if (await skip.isVisible()) await skip.click();
       await openSidebar();
       if (mode === 'composer-project') {
-        const context = page.getByLabel('Thread context before sending');
-        const projectLink = context.getByRole('link', { name: 'GTD Project Learn woodworking' });
+        const projectLink = composerContext.getByRole('link', { name: 'GTD Project Learn woodworking' });
+        const areaLink = composerContext.getByRole('link', { name: `GTD Area ${composerArea.title}` });
+        const gtdLink = composerContext.getByRole('link', { name: /^GTD (Project|Area) / });
         const projectPath = `/plugins/gtd/projects/${Buffer.from(JSON.stringify([ref.source, ref.id])).toString('base64url')}`;
         const openThread = async (id, title) => {
           await page.goto(`${base}/threads/${id}`);
@@ -562,20 +597,17 @@ try {
         };
         await openThread('fixture1', 'Choose tools');
         await projectLink.waitFor();
-        assert.equal(await projectLink.getAttribute('href'), projectPath);
-        await page.keyboard.press('Tab');
-        await projectLink.focus();
-        assert.equal(await projectLink.evaluate(el => el.matches(':focus-visible')), true);
-        assert.notEqual(await projectLink.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
-        await page.screenshot({ path: join(artifacts, `composer-project-${width}.png`) });
-        await page.keyboard.press('Enter');
-        await page.waitForURL(`${base}${projectPath}`);
-        await nav.getByRole('heading', { name: 'Learn woodworking', exact: true }).waitFor();
+        assert.equal(await areaLink.count(), 0);
+        await openComposerPill(projectLink, projectPath, 'Learn woodworking', 'composer-project');
+        await openThread('area1', 'Area conversation');
+        await areaLink.waitFor();
+        await page.reload();
+        await openComposerPill(areaLink, areaPath(composerArea.id), composerArea.title, 'composer-area');
         await openThread('fixture2', 'Practice joints');
-        await context.getByRole('link', { name: 'Choose tools' }).waitFor();
-        assert.equal(await context.getByRole('link', { name: /^GTD Project/ }).count(), 0);
+        await composerContext.getByRole('link', { name: 'Choose tools' }).waitFor();
+        assert.equal(await gtdLink.count(), 0);
         await openThread('unlinked', 'Unlinked thread');
-        assert.equal(await context.getByRole('link', { name: /^GTD Project/ }).count(), 0);
+        assert.equal(await gtdLink.count(), 0);
         assert.deepEqual(errors, []);
         console.log(`${mode} ${width}: rendered and checked`);
         await page.close();
@@ -1899,6 +1931,12 @@ try {
       assert.equal(reviewCreations[0].id, 'Areas/Learning.md');
       assert.match(reviewCreations[0].requestId, /^[0-9a-f-]{36}$/);
       assert.deepEqual(areaCreations, []);
+      const areaLink = composerContext.getByRole('link', { name: 'GTD Area Learning' });
+      await areaLink.waitFor();
+      await page.reload();
+      await page.getByTestId('app-page-header-content-row').getByText('Update relationships · Learning', { exact: true }).waitFor();
+      await openComposerPill(areaLink, areaPath(reviewCreations[0].id), 'Learning', 'composer-area-review');
+      assert.equal(reviewCreations.length, 2);
     } else if (mode === 'relationships') {
       await openLearning();
       await link('Learn woodworking').waitFor();

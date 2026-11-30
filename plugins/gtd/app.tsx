@@ -434,22 +434,28 @@ function ActionsPanel() {
   </section>;
 }
 
-function useComposerProject({ threadId }: ExperimentalThreadContextSegmentInput) {
+function useComposerRecord({ threadId }: ExperimentalThreadContextSegmentInput) {
   const { threads } = useThreads();
   const topLevel = threads.find(thread => thread.id === threadId)?.parentThreadId === null;
   const { links, hasCurrentRoster } = useLinks(topLevel ? [threadId] : []);
-  return topLevel && hasCurrentRoster ? reference.safeParse(links[threadId]?.project).data : undefined;
+  if (!topLevel || !hasCurrentRoster) return;
+  const project = reference.safeParse(links[threadId]?.project).data;
+  if (project) return { ...project, kind: 'Project' as const, panel: 'projects' as const };
+  const area = reference.safeParse(links[threadId]?.area).data;
+  if (area) return { ...area, kind: 'Area' as const, panel: 'areas' as const };
 }
 
-function ComposerProjectSummary(input: ExperimentalThreadContextSegmentInput) {
-  const project = useComposerProject(input);
-  if (!project) return null;
-  const title = project.id.split('/').at(-1)?.replace(/\.md$/, '') || project.id;
-  const label = `GTD Project ${title}`;
-  return <PanelLink className="gtd-composer-project" destination={recordDestination('projects', project.source, project.id)}
+function ComposerRecordSummary({ input, kind }: { input: ExperimentalThreadContextSegmentInput; kind: 'Project' | 'Area' }) {
+  const record = useComposerRecord(input);
+  if (record?.kind !== kind) return null;
+  const namePath = kind === 'Area' ? record.id.replace(/\/$/, '') : record.id;
+  const name = namePath.split('/').at(-1);
+  const title = (record.id.endsWith('/') ? name : name?.replace(/\.md$/, '')) || record.id;
+  const label = `GTD ${kind} ${title}`;
+  return <PanelLink className="gtd-composer-record" destination={recordDestination(record.panel, record.source, record.id)}
     aria-label={label} title={label}>
     <Icon name="ListTodo" aria-hidden="true" />
-    <span>GTD Project <span className="gtd-composer-project-title">{title}</span></span>
+    <span>GTD {kind} <span className="gtd-composer-record-title">{title}</span></span>
   </PanelLink>;
 }
 
@@ -875,9 +881,10 @@ export default definePluginApp(app => {
     experimental_hideFromNavigation: true, component: PersonPanel });
   app.slots.navPanel({ id: 'actions', path: 'actions', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: ActionsPanel });
-  app.slots.experimental_threadContextSegment({
-    id: 'gtd-project', title: 'GTD Project', group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 20,
-    useVisible: input => !!useComposerProject(input), summary: ComposerProjectSummary,
+  for (const kind of ['Project', 'Area'] as const) app.slots.experimental_threadContextSegment({
+    id: `gtd-${kind.toLowerCase()}`, title: `GTD ${kind}`, group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 20,
+    useVisible: input => useComposerRecord(input)?.kind === kind,
+    summary: input => <ComposerRecordSummary input={input} kind={kind} />,
   });
   app.slots.experimental_threadAction({ id: 'project', title: 'GTD project', icon: 'ListTodo', group: 'organize',
     useData: ({ threadIds }) => ({ inventory: useInventory(false, threadIds.length > 0), ...useLinks(threadIds), threadIds: new Set(threadIds), rpc: useRpc<typeof rpcContract>() }),
