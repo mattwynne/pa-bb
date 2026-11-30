@@ -575,7 +575,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const undo = input.operation === 'undoCompletion';
         if (undo ? input.sectionVersion !== actionSectionVersion(text) : input.operation !== 'add' && input.version !== hash)
           return { outcome: 'not_saved', reason: 'changed' } as const;
-        const updated = changeActions(text, undo ? { ...input, operation: 'edit', version: hash, complete: false } : input);
+        const updated = changeActions(text, undo ? { ...input, operation: 'edit', version: hash, status: input.previousStatus ?? 'todo' } : input);
         if (updated.reason) return { outcome: 'not_saved', reason: updated.reason } as const;
         if (updated.text === text) return { outcome: 'unchanged' } as const;
         if (updated.text.length > standardTextLimit) return { outcome: 'not_saved', reason: 'invalid_section' } as const;
@@ -585,8 +585,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const result = await backend.writeActions(input, { text: updated.text, expectedHash: hash, operationId }, signal);
         if (result.operationId !== operationId) throw new GtdError('source_unavailable');
         if (result.outcome !== 'saved_locally_pending_sync') diagnose('actions_write', result.reason ?? result.outcome);
-        if (result.outcome === 'saved_locally_pending_sync' && offerUndo && input.operation === 'edit' && input.complete === true)
-          return { ...result, completionVersion: actionSectionVersion(updated.text) };
+        if (result.outcome === 'saved_locally_pending_sync' && offerUndo && updated.previousStatus)
+          return { ...result, completionVersion: actionSectionVersion(updated.text), previousStatus: updated.previousStatus };
         return result;
       } catch (error) {
         diagnose('actions_write', safeError(error, signal).code);
@@ -610,7 +610,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const { outcome } = result;
       if (outcome === 'not_saved') return { outcome, reason: result.reason === 'nested_actions' ? 'unavailable' : result.reason };
       if (outcome === 'saved_locally_pending_sync' && 'completionVersion' in result && result.completionVersion)
-        return { outcome, completionVersion: result.completionVersion };
+        return { outcome, completionVersion: result.completionVersion,
+          ...(result.previousStatus === 'in_progress' ? { previousStatus: result.previousStatus } : {}) };
       return { outcome };
     } catch {
       return { outcome: 'not_saved', reason: 'unavailable' };
@@ -833,7 +834,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           if (owner.kind === 'project') {
             try {
               const { text } = await backend.readNextAction(target, signal);
-              return { all: false, next: true, rows: text ? [{ ...owner, text, line: null, next: true }] : [] };
+              return { all: false, next: true, rows: text ? [{ ...owner, text, line: null, next: true, status: null }] : [] };
             } catch { signal.throwIfAborted(); }
           }
           return { all: false, next: false, rows: [] };

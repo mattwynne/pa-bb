@@ -88,7 +88,7 @@ In the BB composer, type `@` and part of a name to find **GTD projects** and **G
 
 ### Actions
 
-Keep project and Area actions as Markdown checkboxes under `## TODO` in the Obsidian landing note. Area and project pages show open actions by default. Use **Filter** to see done actions or all actions, and **Add action** to create a task. Click a row or use its checkbox to complete or reopen the action.
+Keep project and Area actions as Markdown checkboxes under `## TODO` in the Obsidian landing note. Use `[ ]` for todo, `[/]` for in progress, and `[x]` for done. The Open filter shows todo and in-progress actions. Use **Add action** to create a todo, or choose **Mark in progress** or **Move to todo** from an action’s menu. Click a row or use its checkbox to complete or reopen the action. **Undo** restores the action’s status before completion.
 
 Open the **Actions** tab next to **Areas** for a combined list. **Next Actions** shows the first open top-level task from each active project and all open Area tasks. **All Actions** shows every open task from those projects and Areas. The **Context** filter narrows either list.
 
@@ -100,9 +100,9 @@ Open an action’s **…** menu and choose **Edit…** to change its text or **S
 
 `bb gtd contexts --json` lists exact context names and configured colors. `bb gtd actions browse --mode next --context "Deep Work" --json` filters across active projects and Areas. Use `--mode all` for all open actions, `--no-context` for untagged actions, or `--contexts '["Deep Work","Errands"]'` to match multiple contexts. Include `null` in that array to include untagged actions. Pass `nextOffset` as `--offset` with the same filters to continue a live listing.
 
-`bb gtd actions list --kind area --source <source> --id <note-path>` lists the actions with their line numbers and note version. Use `--kind project` for project notes. The `add` command takes `--text`. The `edit` and `delete` commands need `--line` and `--version` from a fresh listing. Use `--contexts '["Computer","Deep Work"]'` when adding or editing. Edit can replace contexts independently of text or status. Use `--contexts '[]'` to clear them. All four commands accept `--json`.
+`bb gtd actions list --kind area --source <source> --id <note-path>` lists the actions with their line numbers and note version. Use `--kind project` for project notes. The `add` command takes `--text`. The `edit` and `delete` commands need `--line` and `--version` from a fresh listing. Edit accepts `--status todo`, `--status in_progress`, or `--status done`. The aliases `open` and `complete` still map to todo and done. Use `--contexts '["Computer","Deep Work"]'` when adding or editing, or `--contexts '[]'` to clear them. All four commands accept `--json`.
 
-Agent tools include `gtd_list_contexts`, `gtd_browse_actions`, `gtd_list_actions`, `gtd_add_action`, `gtd_edit_action`, and `gtd_delete_action`. The action menu workflows are also available through `gtd_start_action_thread`, `gtd_suggest_action_project_name`, `gtd_create_project_from_action`, and `gtd_restore_converted_action`.
+Agent tools include `gtd_list_contexts`, `gtd_browse_actions`, `gtd_list_actions`, `gtd_add_action`, `gtd_edit_action`, and `gtd_delete_action`. Use `status` with `gtd_edit_action` for all three states. Legacy edits can pass `complete: true` for done or `complete: false` for todo. Action listings still include the `complete` boolean, which is true only for done actions. In a browse result, a text-only next action has a null status. The action menu workflows are also available through `gtd_start_action_thread`, `gtd_suggest_action_project_name`, `gtd_create_project_from_action`, and `gtd_restore_converted_action`.
 
 Opening a detail page directly from a native mention pill requires BB core support. The smallest extension would let a mention provider supply a structured, plugin-owned panel destination with the result, let BB validate it against that plugin's registered panels and retain it with the mention, and have BB use it for click and keyboard activation.
 

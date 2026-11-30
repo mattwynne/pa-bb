@@ -1,6 +1,6 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { z } from 'zod';
-import { actionLine, actionTarget, actionText } from '../contract.ts';
+import { actionLine, actionTarget, actionText, editActionInput, type ActionStatus } from '../contract.ts';
 import { actionContexts, splitActionContexts, withActionContexts } from './contexts.ts';
 
 const actionIdentity = actionTarget.extend({
@@ -8,18 +8,16 @@ const actionIdentity = actionTarget.extend({
   version: z.string().regex(/^[a-f0-9]{64}$/),
 });
 const addAction = actionTarget.extend({ text: actionText, contexts: actionContexts.optional() });
-const editAction = actionIdentity.extend({ text: actionText.optional(), complete: z.boolean().optional(), contexts: actionContexts.optional() })
-  .refine(input => input.text !== undefined || input.complete !== undefined || input.contexts !== undefined, 'Supply text, contexts or completion status.');
-
-export const actionInputs = { list: actionTarget, add: addAction, edit: editAction, delete: actionIdentity };
+export const actionInputs = { list: actionTarget, add: addAction, edit: editActionInput, delete: actionIdentity };
 export const actionToolNames = ['gtd_list_actions', 'gtd_add_action', 'gtd_edit_action', 'gtd_delete_action'] as const;
 export type ActionTarget = z.infer<typeof actionTarget>;
 export type ActionChange =
   | ({ operation: 'add' } & z.infer<typeof addAction>)
-  | ({ operation: 'edit' } & z.infer<typeof editAction>)
+  | ({ operation: 'edit' } & z.infer<typeof editActionInput>)
   | ({ operation: 'delete' } & z.infer<typeof actionIdentity>);
 
-type Action = { line: number; text: string; complete: boolean };
+export const actionMarkers: Record<ActionStatus, string> = { todo: ' ', in_progress: '/', done: 'x' };
+type Action = { line: number; text: string; status: ActionStatus; complete: boolean };
 type ActionSpan = { action: Action; itemStart: number; itemEnd: number; markerStart: number; textStart: number; lineEnd: number };
 
 function actionSpans(section: string) {
@@ -37,10 +35,13 @@ function actionSpans(section: string) {
         const end = section.indexOf('\n', markerStart);
         const lineEnd = end === -1 ? section.length : end - Number(section[end - 1] === '\r');
         const match = /^\[([^\]\r\n])\][ \t]+(\S.*)$/u.exec(section.slice(markerStart, lineEnd));
-        if (match) spans.push({
-          action: { line: paragraph.start.line, text: match[2].trimEnd(), complete: !!match[1].trim() },
-          itemStart, itemEnd, markerStart, lineEnd, textStart: lineEnd - match[2].length,
-        });
+        if (match) {
+          const state = match[1] === '/' ? 'in_progress' : match[1].trim() ? 'done' : 'todo';
+          spans.push({
+            action: { line: paragraph.start.line, text: match[2].trimEnd(), status: state, complete: state === 'done' },
+            itemStart, itemEnd, markerStart, lineEnd, textStart: lineEnd - match[2].length,
+          });
+        }
       }
     }
     if ('children' in node && node.type !== 'blockquote') nodes.push(...node.children);
@@ -55,11 +56,11 @@ export function listActions(section: string) {
 export function openActions(section: string, kind: ActionTarget['kind']) {
   let foundNext = false;
   return actionSpans(section).flatMap(({ action, itemStart }) => {
-    if (action.complete) return [];
+    if (action.status === 'done') return [];
     const topLevel = itemStart === 0 || section[itemStart - 1] === '\n';
     const next = kind === 'area' || (!foundNext && topLevel);
     foundNext ||= next;
-    return [{ line: action.line, text: action.text, next }];
+    return [{ line: action.line, text: action.text, status: action.status, next }];
   });
 }
 
@@ -89,13 +90,14 @@ export function changeActions(section: string, change: ActionChange) {
     return { text: removeAction(section, span) };
   }
 
-  const marker = change.complete === undefined || change.complete === span.action.complete
-    ? section[span.markerStart + 1] : change.complete ? 'x' : ' ';
+  const state = change.status ?? (change.complete === undefined ? span.action.status : change.complete ? 'done' : 'todo');
+  const marker = state === span.action.status ? section[span.markerStart + 1] : actionMarkers[state];
   const original = section.slice(span.textStart, span.lineEnd);
   const trailingSpace = original.slice(original.trimEnd().length);
   const text = change.text === undefined && change.contexts === undefined ? original
     : withActionContexts(change.text ?? splitActionContexts(original).body, original, change.contexts) + trailingSpace;
   return {
+    previousStatus: state === 'done' && span.action.status !== 'done' ? span.action.status : undefined,
     text: section.slice(0, span.markerStart + 1) + marker + section.slice(span.markerStart + 2, span.textStart)
       + text + section.slice(span.lineEnd),
   };

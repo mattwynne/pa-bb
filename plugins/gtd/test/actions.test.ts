@@ -10,10 +10,10 @@ test('the Actions view reads active projects and Areas and preserves context suf
   const project = { kind: 'project', source: 'one', id: 'Life/Projects/Bench.md' };
   const area = 'Life/Areas/Home.md';
   const section = [
-    '- [x] Buy timber', '  - [ ] Nested task', '- [ ] Measure the boards [[Contexts/Deep Work]]',
+    '- [X] Buy timber', '  - [/] Nested task', '- [/] Measure the boards [[Contexts/Deep Work]]',
     '- [ ] Pick up the tools [[Contexts/Errands]]',
   ].join('\n');
-  const sections = new Map([[project.id, section], [area, '- [ ] Replace the filter']]);
+  const sections = new Map([[project.id, section], [area, '- [/] Replace the filter']]);
   const hash = 'a'.repeat(64);
   const attempted: string[] = [];
   let failArea = false;
@@ -76,7 +76,10 @@ test('the Actions view reads active projects and Areas and preserves context suf
     assert.deepEqual((await agentRead('gtd_list_contexts', { offset: firstContextPage.nextOffset })).names, ['Errands']);
     assert.deepEqual((await agentRead('gtd_browse_actions', { context: 'Errands' })).actions, []);
     assert.deepEqual((await agentRead('gtd_browse_actions', { mode: 'all', contexts: ['Deep Work', 'Errands'] })).actions
-      .map((action: { text: string }) => action.text), ['Measure the boards', 'Pick up the tools']);
+      .map((action: { text: string; status: string }) => [action.text, action.status]),
+      [['Measure the boards', 'in_progress'], ['Pick up the tools', 'todo']]);
+    assert.deepEqual((await agentRead('gtd_browse_actions', { context: 'Deep Work' })).actions
+      .map((action: { status: string }) => action.status), ['in_progress']);
     const filtered = await harness.behavior.runCli(['actions', 'browse', '--mode', 'all', '--context', 'Errands', '--json']);
     assert.equal(filtered.exitCode, 0);
     assert.deepEqual(JSON.parse(filtered.stdout!).actions.map((action: { text: string }) => action.text), ['Pick up the tools']);
@@ -88,7 +91,8 @@ test('the Actions view reads active projects and Areas and preserves context suf
       ...project, operationId: randomUUID(), change: { operation: 'edit', line: 3, version: hash, ...fields },
     });
     await edit({ text: 'Measure the oak' });
-    assert.match(sections.get(project.id)!, /Measure the oak \[\[Contexts\/Deep Work\]\]/);
+    assert.match(sections.get(project.id)!, /\[\/\] Measure the oak \[\[Contexts\/Deep Work\]\]/);
+    assert.match(sections.get(project.id)!, /^- \[X\] Buy timber/);
     const editFromCli = await harness.behavior.runCli(['actions', 'edit', '--kind', project.kind, '--source', project.source,
       '--id', project.id, '--version', hash, '--line', '3', '--contexts', '["Deep Work","Anna","Anna"]', '--json']);
     assert.equal(editFromCli.exitCode, 0);
@@ -153,8 +157,8 @@ test('action tools and CLI share the TODO section and check its note version bef
     assert.deepEqual(await harness.behavior.callRpc('readAreaActions', areaRef), list);
     assert.deepEqual(await harness.behavior.callRpc('readNoteActions', area), list);
     assert.deepEqual(list.actions, [
-      { line: 5, text: 'Buy **paint**', complete: false },
-      { line: 6, text: 'Call the shop', complete: true },
+      { line: 5, text: 'Buy **paint**', status: 'todo', complete: false },
+      { line: 6, text: 'Call the shop', status: 'done', complete: true },
     ]);
     const help = await harness.behavior.runCli(['actions', '--help']);
     assert.equal(help.exitCode, 0);
@@ -184,15 +188,40 @@ test('action tools and CLI share the TODO section and check its note version bef
     assert.match(sections.get(area.id)!, /^- \[ \] Check the supplies\r\n/);
     const projectList = await tool('list_actions', project);
     assert.deepEqual(await harness.behavior.callRpc('readNoteActions', project), projectList);
-    const complete = () => harness.behavior.callRpc('changeNoteAction', { ...project, operationId: randomUUID(),
-      change: { operation: 'edit', line: 1, version: version(project.id), complete: true } }) as Promise<{ outcome: string; completionVersion: string }>;
+    const setProjectStatus = (status: 'todo' | 'in_progress' | 'done') => harness.behavior.callRpc('changeNoteAction', {
+      ...project, operationId: randomUUID(), change: { operation: 'edit', line: 1, version: version(project.id), status },
+    }) as Promise<{ outcome: string; completionVersion: string; previousStatus?: 'todo' | 'in_progress' }>;
+    const cliEdit = (status: string) => harness.behavior.runCli(['actions', 'edit', '--kind', 'project', '--source', 'one', '--id',
+      project.id, '--line', '1', '--version', version(project.id), '--status', status]);
+    assert.equal((await cliEdit('in_progress')).exitCode, 0);
+    assert.deepEqual((await tool('list_actions', project)).actions, [
+      { line: 1, text: 'Measure the boards', status: 'in_progress', complete: false },
+    ]);
+    assert.match((await harness.behavior.runCli(['actions', 'list', '--kind', 'project', '--source', 'one', '--id', project.id])).stdout!,
+      /\[\/\] Measure the boards/);
+    assert.equal((await tool('edit_action', { ...project, line: 1, version: version(project.id), complete: false })).outcome, 'saved_locally_pending_sync');
+    assert.equal(sections.get(project.id), '- [ ] Measure the boards');
+    assert.equal((await tool('edit_action', { ...project, line: 1, version: version(project.id), status: 'in_progress' })).outcome, 'saved_locally_pending_sync');
+    assert.equal(sections.get(project.id), '- [/] Measure the boards');
+    await assert.rejects(() => harness.behavior.callRpc('changeNoteAction', { ...project, operationId: randomUUID(),
+      change: { operation: 'edit', line: 1, version: version(project.id), status: 'in_progress', complete: true } }), /rpc input validation failed/);
+    const undo = (sectionVersion: string, previousStatus?: 'todo' | 'in_progress') => harness.behavior.callRpc('changeNoteAction', {
+      ...project, operationId: randomUUID(), change: { operation: 'undoCompletion', line: 1, sectionVersion, previousStatus },
+    });
+    const slashCompletion = await setProjectStatus('done');
+    assert.equal(slashCompletion.previousStatus, 'in_progress');
+    assert.equal(sections.get(project.id), '- [x] Measure the boards');
+    assert.deepEqual(await undo(slashCompletion.completionVersion, slashCompletion.previousStatus), { outcome: 'saved_locally_pending_sync' });
+    assert.equal(sections.get(project.id), '- [/] Measure the boards');
+    assert.equal((await cliEdit('complete')).exitCode, 0);
+    assert.equal(sections.get(project.id), '- [x] Measure the boards');
+    assert.equal((await cliEdit('open')).exitCode, 0);
+    assert.equal(sections.get(project.id), '- [ ] Measure the boards');
+    const complete = () => setProjectStatus('done');
     const completion = await complete();
     assert.equal(completion.outcome, 'saved_locally_pending_sync');
     assert.match(completion.completionVersion, /^[0-9a-f]{64}$/);
     assert.equal(sections.get(project.id), '- [x] Measure the boards');
-    const undo = (sectionVersion: string) => harness.behavior.callRpc('changeNoteAction', {
-      ...project, operationId: randomUUID(), change: { operation: 'undoCompletion', line: 1, sectionVersion },
-    });
     assert.deepEqual(await undo(completion.completionVersion), { outcome: 'saved_locally_pending_sync' });
     assert.equal(sections.get(project.id), '- [ ] Measure the boards');
     const secondCompletion = await complete();

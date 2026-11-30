@@ -1,8 +1,8 @@
 import { cliCommand, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { actionInputs, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
+import { actionInputs, actionMarkers, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
 import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
-import type { rpcContract, standardSaveResult } from '../contract.ts';
+import { actionStatus, type rpcContract, type standardSaveResult } from '../contract.ts';
 
 type WriteResult = z.infer<typeof standardSaveResult> | {
   outcome: 'unchanged' | 'not_saved';
@@ -66,7 +66,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
   register(actionBrowseToolNames[0], paging,
     'List Obsidian context note names and their configured colors. Pass nextOffset as offset until null. Use exact names to tag actions.', contexts);
   register(actionBrowseToolNames[1], browseInput,
-    'List open GTD actions across active projects and Areas. Defaults to Next Actions. Filter by any of the selected exact context names, with null for untagged. Pass nextOffset as offset with the same filters until null. Pages read live data. For edits, get a fresh note version from gtd_list_actions.', actions);
+    'List todo and in-progress GTD actions across active projects and Areas. Defaults to Next Actions. A text-only fallback can return a null status. Filter by any of the selected exact context names, with null for untagged. Pass nextOffset as offset with the same filters until null. For edits, get a fresh note version from gtd_list_actions.', actions);
 
   const options = {
     offset: { type: 'integer', min: 0, max: offsetLimit, description: 'Continue from the returned nextOffset' },
@@ -105,7 +105,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
       try {
         const result = await actions(parsed.data, context.signal ?? AbortSignal.timeout(30000));
         return { exitCode: result.complete ? 0 : 2, stdout: json ? JSON.stringify(result)
-          : [...result.actions.map(action => `- ${JSON.stringify(action.title)} — ${JSON.stringify(action.text)}`), ...footer(result)].join('\n') };
+          : [...result.actions.map(action => `- ${action.status ? `[${actionMarkers[action.status]}] ` : ''}${JSON.stringify(action.title)} — ${JSON.stringify(action.text)}`), ...footer(result)].join('\n') };
       } catch { throw new PluginCliError(failure, { code: 'source_unavailable' }); }
     } }),
   };
@@ -133,10 +133,10 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports) {
   }
   const target = 'Use the kind and exact source and note ID returned by GTD inventory.';
   const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Inspect the returned operation ID before retrying an uncertain save.';
-  register(actionToolNames[0], actionInputs.list, `List checkbox actions in a project or Area’s Obsidian TODO section. ${target}`, ports.list, readError);
+  register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) in a project or Area’s Obsidian TODO section. ${target}`, ports.list, readError);
   register(actionToolNames[1], actionInputs.add, `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Inspect the returned operation ID before retrying an uncertain save.`,
     (input, signal) => ports.change({ ...input, operation: 'add' }, signal), writeError);
-  register(actionToolNames[2], actionInputs.edit, `On request, edit an action’s text, contexts or completion status. Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
+  register(actionToolNames[2], actionInputs.edit, `On request, edit an action’s text, contexts or state (todo, in_progress, done). Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
     (input, signal) => ports.change({ ...input, operation: 'edit' }, signal), writeError);
   register(actionToolNames[3], actionInputs.delete, `Delete one explicitly requested checkbox action from a project or Area’s Obsidian TODO section. ${target} ${version}`,
     (input, signal) => ports.change({ ...input, operation: 'delete' }, signal), writeError);
@@ -185,7 +185,7 @@ export function actionCommands(ports: Ports) {
       const query = parse(actionInputs.list, options);
       try {
         const result = await ports.list(query, context.signal ?? AbortSignal.timeout(30000));
-        const lines = result.actions.map(action => `${action.line}. [${action.complete ? 'x' : ' '}] ${action.text}`);
+        const lines = result.actions.map(action => `${action.line}. [${actionMarkers[action.status]}] ${action.text}`);
         return { exitCode: 0, stdout: json ? JSON.stringify(result) : [...(lines.length ? lines : ['No actions recorded.']), `Version: ${result.version}`].join('\n') };
       } catch { throw new PluginCliError(readError, { code: 'source_unavailable' }); }
     } }),
@@ -193,12 +193,13 @@ export function actionCommands(ports: Ports) {
       const { json, contexts, ...options } = input.options;
       return write({ ...parse(actionInputs.add, { ...options, contexts: parseContexts(contexts) }), operation: 'add' }, json, context.signal ?? AbortSignal.timeout(30000));
     } }),
-    'actions edit': cliCommand({ summary: 'Edit action text, contexts or completion status', options: {
-      ...identity, text, contexts, status: { type: 'enum', values: ['open', 'complete'], description: 'Set the checkbox status' },
+    'actions edit': cliCommand({ summary: 'Edit action text, contexts or state', options: {
+      ...identity, text, contexts, status: { type: 'enum', values: [...actionStatus.options, 'open', 'complete'], description: 'Set the action state. Open and complete are aliases for todo and done.' },
     }, async run(input, context) {
       const { json, status, contexts, ...options } = input.options;
-      return write({ ...parse(actionInputs.edit, { ...options, contexts: parseContexts(contexts),
-        ...(status ? { complete: status === 'complete' } : {}) }), operation: 'edit' }, json, context.signal ?? AbortSignal.timeout(30000));
+      const actionStatusValue = status === 'open' ? 'todo' : status === 'complete' ? 'done' : status;
+      return write({ ...parse(actionInputs.edit, { ...options, contexts: parseContexts(contexts), status: actionStatusValue }),
+        operation: 'edit' }, json, context.signal ?? AbortSignal.timeout(30000));
     } }),
     'actions delete': cliCommand({ summary: 'Delete a checkbox action', options: identity, async run(input, context) {
       const { json, ...options } = input.options;

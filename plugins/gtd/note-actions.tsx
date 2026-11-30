@@ -2,7 +2,7 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'reac
 import { experimental_Icon as Icon, Markdown, useRpc } from '@get-bb/plugin-sdk/app';
 import { toast } from 'sonner';
 import type { z } from 'zod';
-import { actionText, actionTextLimit, projectName, rpcContract } from './contract.ts';
+import { actionText, actionTextLimit, projectName, rpcContract, type ActionStatus } from './contract.ts';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { RowActions } from './row-actions.tsx';
@@ -44,7 +44,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const runUndo = useRef<(change: UndoCompletion, event: React.MouseEvent<HTMLButtonElement>) => void>(undefined);
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [filter, setFilter] = useState<ActionFilter>('open');
-  const [exiting, setExiting] = useState<{ snapshot: Snapshot; line: number }>();
+  const [exiting, setExiting] = useState<{ snapshot: Snapshot; line: number; state: ActionStatus }>();
   const [readState, setReadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [reload, setReload] = useState(0);
   const [draft, setDraft] = useState<string>();
@@ -105,8 +105,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   };
   const canWrite = readState === 'ready' && !pending && !uncertainId && !exiting;
   const canChangeRows = canWrite && !editTarget;
-  const matchesFilter = (complete: boolean) => filter === 'all' || complete === (filter === 'done');
-  const save = async (change: Change, checkbox?: HTMLInputElement) => {
+  const matchesFilter = (state: ActionStatus) => filter === 'all' || (state === 'done') === (filter === 'done');
+  const save = async (change: Change, trigger?: HTMLElement) => {
     const undo = change.operation === 'undoCompletion';
     if ((!undo && !canWrite) || saving.current || uncertainId) return;
     saving.current = true;
@@ -128,24 +128,25 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
             : current);
           closeForm();
           setNotice('Action updated.');
-        } else if (!undo && snapshot && change.complete !== undefined) {
-          const complete = change.complete;
-          if (!matchesFilter(complete)) {
-            const row = checkbox?.closest('li');
+        } else if (!undo && snapshot && change.status !== undefined) {
+          const state = change.status;
+          if (!matchesFilter(state)) {
+            const row = trigger?.closest('li');
             if (row?.matches(':focus-within')) {
               const target = row.nextElementSibling?.querySelector('input')
                 ?? row.previousElementSibling?.querySelector('input') ?? input.current ?? addButton.current;
               target?.focus();
             }
-            setExiting({ snapshot, line: change.line });
+            setExiting({ snapshot, line: change.line, state });
           }
           setSnapshot(current => current?.version === change.version
             ? { ...current, actions: current.actions.map(action =>
-              action.line === change.line ? { ...action, complete } : action) } : current);
+              action.line === change.line ? { ...action, status: state, complete: state === 'done' } : action) } : current);
         }
         refresh();
         if (mounted.current && change.operation === 'edit' && 'completionVersion' in result) {
-          const reverse = { operation: 'undoCompletion', line: change.line, sectionVersion: result.completionVersion } as const;
+          const reverse = { operation: 'undoCompletion', line: change.line,
+            sectionVersion: result.completionVersion, previousStatus: result.previousStatus } as const;
           undoToast.current = toast.success('Action marked done', {
             id: undoToast.current,
             duration: undoToastDuration,
@@ -320,7 +321,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
 
   const validDraft = actionText.safeParse(draft);
   const validContexts = actionContexts.safeParse(contexts);
-  const actions = (exiting?.snapshot ?? snapshot)?.actions.filter(action => matchesFilter(action.complete)) ?? [];
+  const actions = (exiting?.snapshot ?? snapshot)?.actions.filter(action => matchesFilter(action.status)) ?? [];
   const empty = filter === 'done' ? 'No done actions.' : snapshot?.actions.length ? 'No open actions.' : 'No actions recorded.';
   return <FoldableSection title="Actions" className="gtd-note-actions" tools={
     hasNote && <FilterControls label="Action status" action={
@@ -363,7 +364,9 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
           : actions.length ? <ul className="gtd-action-list">
             {actions.map(action => {
               const leaving = exiting?.line === action.line;
-              const complete = leaving ? !action.complete : action.complete;
+              const state = leaving ? exiting.state : action.status;
+              const complete = state === 'done';
+              const inProgress = state === 'in_progress';
               const label = `${heading}-action-${action.line}`;
               const { body, names } = splitActionContexts(action.text);
               return <li key={action.line} className={leaving ? 'gtd-action-row gtd-action-exiting' : 'gtd-action-row'}
@@ -378,11 +381,18 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                 }}>
                 <div className="gtd-action-content">
                   <label className="gtd-action-checkbox">
-                    <input type="checkbox" aria-labelledby={label} checked={complete} aria-disabled={!canChangeRows}
+                    <input type="checkbox" aria-labelledby={label} aria-describedby={inProgress ? `${label}-status` : undefined}
+                      checked={complete} aria-disabled={!canChangeRows}
+                      ref={node => { if (node) node.indeterminate = inProgress; }}
                       onClick={event => { if (!canChangeRows) event.preventDefault(); }}
-                      onChange={event => void save({ operation: 'edit', line: action.line, version: snapshot.version, complete: event.target.checked }, event.currentTarget)} />
+                      onChange={event => {
+                        event.currentTarget.indeterminate = inProgress;
+                        void save({ operation: 'edit', line: action.line, version: snapshot.version,
+                          status: complete ? 'todo' : 'done' }, event.currentTarget);
+                      }} />
                   </label>
-                  <div className="gtd-note-actions-text" id={label}><Markdown content={body} />
+                  <div className="gtd-note-actions-text"><div id={label}><Markdown content={body} /></div>
+                    {inProgress && <span className="gtd-row-status" id={`${label}-status`}>In progress</span>}
                     <ContextLabels names={names} colors={contextCatalog?.source === source ? contextCatalog.colors : undefined} />
                   </div>
                   <RowActions label={`Options for action ${body}`} actions={[{
@@ -397,7 +407,11 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                     setContexts(names);
                     setError('');
                     setNotice('');
-                  } }]} />
+                  } }, {
+                    label: inProgress ? 'Move to todo' : 'Mark in progress', disabled: !canChangeRows,
+                    run: trigger => void save({ operation: 'edit', line: action.line, version: snapshot.version,
+                      status: inProgress ? 'todo' : 'in_progress' }, trigger),
+                  }]} />
                 </div>
               </li>;
             })}

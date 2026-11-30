@@ -416,6 +416,7 @@ function ActionsPanel() {
             : <ul className="gtd-action-list gtd-action-browser-list">
               {rows.map(action => <li key={JSON.stringify([action.kind, action.id, action.line])}>
                 <div className="gtd-note-actions-text"><Markdown content={action.body} /></div>
+                {action.status === 'in_progress' && <span className="gtd-row-status">In progress</span>}
                 <div className="gtd-action-owner">
                   {action.areas.map((area, index) => <React.Fragment key={area.id}>
                     {index > 0 && ', '}

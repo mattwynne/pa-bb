@@ -183,9 +183,9 @@ try {
     let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false;
     const contextEdits = [];
     let areaActions = [
-      { line: 1, text: 'Bring the [workshop plan](https://example.com/plan)', complete: false },
-      { line: 2, text: 'Book the room', complete: true },
-      { line: 3, text: 'Pack the tools', complete: false },
+      { line: 1, text: 'Bring the [workshop plan](https://example.com/plan)', status: 'todo', complete: false },
+      { line: 2, text: 'Book the room', status: 'done', complete: true },
+      { line: 3, text: 'Pack the tools', status: 'todo', complete: false },
     ];
     let refuseAction = false, failProjectActions = false, releaseProjectName;
     let conversionRequests = 0, removedAction;
@@ -277,9 +277,9 @@ try {
         if (actionBrowseFailure) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
         const learning = { id: 'Areas/Learning.md', title: 'Learning' };
         return route.fulfill({ json: { ok: true, result: { source: 'one', complete: true, nextComplete: true, actions: actionBrowseEmpty ? [] : [
-          { kind: 'project', id: projectId, title, areas: [learning], line: 1, next: true, text: 'Measure boards [[Contexts/Deep Work]]' },
-          { kind: 'project', id: projectId, title, areas: [learning], line: 2, next: false, text: 'Pick up tools [[Contexts/Errands]]' },
-          { kind: 'area', ...learning, areas: [learning], line: 1, next: true, text: 'Call the library' },
+          { kind: 'project', id: projectId, title, areas: [learning], line: 1, next: true, status: 'in_progress', text: 'Measure boards [[Contexts/Deep Work]]' },
+          { kind: 'project', id: projectId, title, areas: [learning], line: 2, next: false, status: 'todo', text: 'Pick up tools [[Contexts/Errands]]' },
+          { kind: 'area', ...learning, areas: [learning], line: 1, next: true, status: 'todo', text: 'Call the library' },
         ] } } });
       }
       if (mode === 'loading') { await new Promise(r => setTimeout(r, 15000)); if (page.isClosed()) return; }
@@ -401,24 +401,26 @@ try {
         if (refuseAction) result = { outcome: 'not_saved', reason: 'changed' };
         else {
           const { change } = input;
+          const previousStatus = areaActions.find(action => action.line === change.line)?.status;
           if (mode === 'action-contexts') contextEdits.push(change);
           if (change.operation === 'undoCompletion') {
             if (change.sectionVersion !== actionVersion)
               return route.fulfill({ json: { ok: true, result: { outcome: 'not_saved', reason: 'changed' } } });
-            areaActions = areaActions.map(action => action.line === change.line ? { ...action, complete: false } : action);
+            areaActions = areaActions.map(action => action.line === change.line
+              ? { ...action, status: change.previousStatus ?? 'todo', complete: false } : action);
           } else if (change.operation === 'edit') {
             assert.equal(change.version, actionVersion);
             areaActions = areaActions.map(action => action.line === change.line ? {
-              ...action, complete: change.complete ?? action.complete,
+              ...action, status: change.status ?? action.status, complete: (change.status ?? action.status) === 'done',
               text: change.text === undefined ? action.text : change.text + (change.contexts ?? []).map(name => ` [[Contexts/${name}]]`).join(''),
             } : action);
           } else {
-            areaActions = [{ line: 1, text: change.text, complete: false },
+            areaActions = [{ line: 1, text: change.text, status: 'todo', complete: false },
               ...areaActions.map(action => ({ ...action, line: action.line + 2 }))];
           }
           actionVersion = actionVersion === 'a'.repeat(64) ? 'b'.repeat(64) : 'a'.repeat(64);
           result = { outcome: 'saved_locally_pending_sync',
-            ...(change.operation === 'edit' && change.complete === true ? { completionVersion: actionVersion } : {}) };
+            ...(change.operation === 'edit' && change.status === 'done' ? { completionVersion: actionVersion, previousStatus } : {}) };
         }
       }
       if (method === 'readCorrespondence' || method === 'refreshCorrespondence') {
@@ -757,6 +759,7 @@ try {
       await nav.getByText('Measure boards', { exact: true }).waitFor();
       await nav.getByText('Call the library', { exact: true }).waitFor();
       const projectAction = nav.getByRole('listitem').filter({ hasText: 'Measure boards' }).first();
+      await projectAction.getByText('In progress', { exact: true }).waitFor();
       await projectAction.getByRole('link', { name: 'Learning' }).waitFor();
       await projectAction.getByRole('link', { name: title }).waitFor();
       const pillColor = locator => locator.evaluate(el => getComputedStyle(el).borderTopColor);
@@ -1137,11 +1140,29 @@ try {
       const completing = actions.getByRole('checkbox', { name: 'Pack the tools' });
       assert.equal(await remaining.isChecked(), false);
       assert.equal(await completing.isChecked(), false);
+      const completingMenu = actions.getByLabel('Options for action Pack the tools');
+      const changeTaskState = async label => {
+        await completingMenu.press('Enter');
+        const option = completingMenu.locator('..').getByRole('button', { name: label, exact: true });
+        for (let i = 0; i < 4; i++) await page.keyboard.press('Tab');
+        assert.ok(await option.evaluate(el => el.matches(':focus-visible')));
+        await page.keyboard.press('Enter');
+        await completing.locator('xpath=self::*[@aria-disabled="false"]').waitFor();
+      };
+      await changeTaskState('Mark in progress');
+      await actions.getByText('In progress', { exact: true }).waitFor();
+      assert.equal(await completing.evaluate(el => el.indeterminate), true);
+      await page.screenshot({ path: join(artifacts, `action-in-progress-${width}.png`) });
+      await changeTaskState('Move to todo');
+      assert.equal(await completing.evaluate(el => el.indeterminate), false);
+      await changeTaskState('Mark in progress');
+      assert.equal(await completing.evaluate(el => el.indeterminate), true);
       refuseAction = true;
       await completing.focus();
       await page.keyboard.press('Space');
       await actions.getByRole('alert').getByText(/Area note changed/).waitFor();
       assert.equal(await completing.isChecked(), false);
+      assert.equal(await completing.evaluate(el => el.indeterminate), true);
       assert.equal(await page.getByText('Action marked done', { exact: true }).count(), 0);
       refuseAction = false;
       await completing.locator('xpath=self::*[@aria-disabled="false"]').waitFor();
@@ -1162,6 +1183,7 @@ try {
       else { await undo.focus(); await page.keyboard.press('Enter'); }
       await completing.waitFor();
       assert.equal(await completing.isChecked(), false);
+      assert.equal(await completing.evaluate(el => el.indeterminate), true);
       await completing.locator('xpath=self::*[@aria-disabled="false"]').waitFor();
       await completing.press('Space');
       await completing.waitFor({ state: 'detached' });

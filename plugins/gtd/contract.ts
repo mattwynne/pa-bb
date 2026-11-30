@@ -65,12 +65,22 @@ export const actionText = z.string().trim().min(1).max(actionTextLimit).regex(/^
 export const actionLine = z.number().int().min(1).max(standardTextLimit);
 export const actionTarget = reference.extend({ kind: z.enum(['project', 'area']) });
 const versionedAction = actionTarget.extend({ line: actionLine, version: noteHash });
+const openActionStatus = z.enum(['todo', 'in_progress']);
+export const actionStatus = z.enum([...openActionStatus.options, 'done']);
+export type ActionStatus = z.infer<typeof actionStatus>;
+const actionEdit = z.strictObject({
+  line: actionLine, version: noteHash, text: actionText.optional(), contexts: actionContexts.optional(),
+  status: actionStatus.optional().describe('Set the action state. Supply status or complete.'),
+  complete: z.boolean().optional().describe('Legacy checkbox input. True sets done and false sets todo.'),
+}).refine(change => change.status === undefined || change.complete === undefined, 'Supply status or complete.')
+  .refine(change => change.status !== undefined || change.complete !== undefined || change.text !== undefined || change.contexts !== undefined,
+    'Supply text, contexts or action state.');
+export const editActionInput = actionEdit.safeExtend(actionTarget.shape);
 export const areaActionInput = reference.extend({
   operationId: z.uuid(),
   change: z.discriminatedUnion('operation', [
     z.object({ operation: z.literal('add'), text: actionText, contexts: actionContexts.optional() }).strict(),
-    z.object({ operation: z.literal('edit'), line: actionLine, version: noteHash, complete: z.boolean().optional(), text: actionText.optional(), contexts: actionContexts.optional() }).strict()
-      .refine(change => change.complete !== undefined || change.text !== undefined || change.contexts !== undefined, 'Supply text, contexts or completion status.'),
+    actionEdit.safeExtend({ operation: z.literal('edit') }),
   ]),
 });
 const actionChangeResult = z.discriminatedUnion('outcome', [
@@ -81,15 +91,15 @@ const noteActionInput = areaActionInput.extend({
   kind: actionTarget.shape.kind,
   change: z.discriminatedUnion('operation', [
     ...areaActionInput.shape.change.options,
-    z.object({ operation: z.literal('undoCompletion'), line: actionLine, sectionVersion: noteHash }).strict(),
+    z.object({ operation: z.literal('undoCompletion'), line: actionLine, sectionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
   ]),
 });
 const noteActionResult = actionChangeResult.or(
-  z.object({ outcome: z.literal('saved_locally_pending_sync'), completionVersion: noteHash }).strict(),
+  z.object({ outcome: z.literal('saved_locally_pending_sync'), completionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
 );
 const actionsSnapshot = z.object({
   version: noteHash,
-  actions: z.array(z.object({ line: actionLine, text: standardText, complete: z.boolean() }).strict()),
+  actions: z.array(z.object({ line: actionLine, text: standardText, status: actionStatus, complete: z.boolean() }).strict()),
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
@@ -136,7 +146,7 @@ export const rpcContract = defineRpcContract({
     actions: z.array(z.object({
       kind: actionTarget.shape.kind, id: reference.shape.id, title: z.string(),
       areas: z.array(z.object({ id: reference.shape.id, title: z.string() }).strict()),
-      line: actionLine.nullable(), text: standardText, next: z.boolean(),
+      line: actionLine.nullable(), text: standardText, next: z.boolean(), status: openActionStatus.nullable(),
     }).strict()),
   }).strict() },
   readNoteActions: { input: actionTarget, output: actionsSnapshot },
