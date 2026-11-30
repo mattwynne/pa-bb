@@ -14,6 +14,7 @@
 ## Repository workflow
 
 - Use trunk-based development: deliver verified, task-owned changes to `main` and push `origin/main` by default, unless the user explicitly places a hold. Temporary thread worktrees provide isolation, not long-lived feature or release branches. Fast-forward only when safe; never force-push or include unrelated work. A separate versioned release still requires an explicit request.
+- The repository owner has given standing approval to commit and push verified, task-owned changes to `origin/main` in this repository. Commit and push as part of completing each task unless the user places a hold. Runtime approval requirements still apply.
 - Use one implementation thread at a time per plugin (`plugins/<name>`); different plugins may be implemented in parallel in separate worktrees. Work that touches `shared/` or several plugins needs every affected plugin's owner, and shared roots belong to one integrator at a time. Record ownership with `bb toolsmith claim <plugin>` when the Toolsmith plugin is available. Do not fan one plugin's work out to parallel implementation agents. Read-only research/review may run independently.
 - For any plugin UI planning, implementation, or review, load the project-local `bb-plugin-ux` skill at `.agents/skills/bb-plugin-ux/SKILL.md`. Its rendered-BB review is a delivery gate, not a passing-build substitute.
 - Every user operation available in a plugin UI must also be available to an authorized agent through a supported tool. Follow the UI and agent parity standard in `docs/ux-standards.md`.
