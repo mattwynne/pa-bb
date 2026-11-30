@@ -28,6 +28,18 @@ Use `gtd_change_project` with the exact source and project ID. Pass a status or 
 
 GTD tells Obsidian Desktop to move the landing note and any same-name support folder directly to the selected status folder. Obsidian performs native link updates. GTD uses the recorded file outcomes to reconcile the captured conversation links. Keep the returned plan ID. `gtd_check_project_change` checks an interrupted request and can finish unstarted companion and conversation updates after verifying the note move. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 
+## People and roles
+
+Area and project details show the people and roles from the note's `## relationships` section. The section uses one Person and Role table with a vault-relative People wikilink per row.
+
+| Person | Role |
+| --- | --- |
+| [[People/Jo Example.md]] | Workshop coordinator |
+
+`gtd_list_relationships` reads the table and returns its note version and the source's People folder path. `gtd_update_relationships` applies explicit additions, role edits and removals in one note. It validates People note paths on additions and edits and creates the table on the first association if needed. The GTD detail pages are read-only.
+
+Use the [GTD relationship review skill](skills/gtd-review-relationships/SKILL.md) to investigate an Area and its projects across all statuses, review email and note evidence, and apply the changes you approve.
+
 ## Dated project reactivation
 
 Use `gtd_defer_project` to move a project to Deferred and set its landing note's top-level `defer-until` date in `YYYY-MM-DD` form. Use the current Deferred project ID to reschedule it.

@@ -111,7 +111,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'project-actions', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'project-actions', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -249,7 +249,8 @@ try {
         const areas = [{ id: 'Areas/Learning.md', title: 'Learning' }];
         if (mode === 'empty') areas.length = 0;
         if (mode === 'project-actions' || mode === 'browser-flow') areas.push(homeArea);
-        if (mode === 'area-standard' || mode === 'area-actions') areas.push({ id: 'Areas/Home.md', title: 'Home' }, { id: 'Areas/Folder/', title: 'Folder' });
+        if (mode === 'area-standard' || mode === 'area-actions' || mode === 'people-relationships')
+          areas.push({ id: 'Areas/Home.md', title: 'Home' }, { id: 'Areas/Folder/', title: 'Folder' });
         if (mode === 'create-project') areas.push({ id: 'Areas/Folder/', title: 'Folder' });
         if (mode === 'browser-flow') {
           areas.push({ id: 'Areas/Empty #50% 木/', title: 'Empty Area' });
@@ -333,6 +334,14 @@ try {
           if (actionState === 'ready') result = { version: actionVersion, actions: areaActions };
         }
         result ??= { version: actionVersion, actions: [] };
+      }
+      if (method === 'readRelationships') {
+        assert.notEqual(input.id, 'Areas/Folder/');
+        const roles = { 'Areas/Learning.md': 'Workshop coordinator', [projectId]: 'Trainer' };
+        const role = mode === 'people-relationships' ? roles[input.id] : undefined;
+        const relationships = role ? [{ person: 'People/Jo Example.md', name: 'Jo Example', role }] : [];
+        result = mode === 'people-relationships' && input.id === projectId && watchRevision ?
+          { state: 'invalid_section' } : { state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People', relationships };
       }
       if (method === 'changeNoteAction') {
         const projectActions = mode === 'project-actions-list' || mode === 'action-contexts';
@@ -578,12 +587,37 @@ try {
       await link(name).press('Enter');
       await heading(name).waitFor();
     };
+    const people = () => nav.getByRole('region', { name: 'Relationships', exact: true });
     const openLearning = async () => {
       const learning = link('Learning');
       await learning.press('Enter');
       await heading('Learning').waitFor();
     };
-    if (mode === 'action-contexts') {
+    if (mode === 'people-relationships') {
+      await openLearning();
+      const section = people();
+      const toggle = section.getByRole('button', { name: 'Relationships' });
+      await section.getByText('Workshop coordinator').waitFor();
+      assert.ok(await section.getByText('Jo Example').isVisible());
+      assert.equal(await section.getByRole('button').count(), 1);
+      await toggle.focus();
+      assert.ok(await toggle.evaluate(el => el.matches(':focus-visible')));
+      await toggle.press('Enter');
+      assert.equal(await section.getByText('Jo Example').isVisible(), false);
+      await toggle.press('Space');
+      await section.getByText('Jo Example').waitFor();
+      await page.screenshot({ path: join(artifacts, `people-relationships-${width}.png`) });
+      await link('Learn woodworking').press('Enter');
+      await people().getByText('Trainer', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, `project-people-relationships-${width}.png`) });
+      publish(1);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await people().getByText('Check the Person and Role table in Obsidian.').waitFor();
+      await switchArea('Home');
+      await people().getByText('No relationships recorded.').waitFor();
+      await switchArea('Folder');
+      await people().getByText('This Area needs an Obsidian note to store relationships.').waitFor();
+    } else if (mode === 'action-contexts') {
       await link('Actions').press('Enter');
       await heading('Actions').waitFor();
       await nav.getByText('Measure boards', { exact: true }).waitFor();
@@ -1031,7 +1065,7 @@ try {
       assert.equal(await toggleThreads.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
       assert.equal(await addThread.count(), 0);
       assert.equal(await filterThreads.count(), 0);
-      await assertDividers(4);
+      await assertDividers(5);
       await page.screenshot({ path: join(artifacts, `area-sections-folded-${width}.png`) });
       await toggleThreads.press('Space');
       await addThread.waitFor();
@@ -1040,7 +1074,7 @@ try {
       await addProject.waitFor();
       await toggleActions.press('Space');
       await draft.waitFor();
-      await assertDividers(4);
+      await assertDividers(5);
       assert.equal(await draft.inputValue(), 'Check the supplies');
       await draft.focus();
       await page.screenshot({ path: join(artifacts, `area-actions-add-${width}.png`) });
@@ -1280,7 +1314,7 @@ try {
       await toggleThreads.press('Enter');
       assert.equal(await filterThreads.count(), 0);
       assert.equal(await newThread.count(), 0);
-      await assertDividers(3);
+      await assertDividers(4);
       await toggleThreads.press('Enter');
       await newThread.waitFor();
       await page.screenshot({ path: join(artifacts, `project-actions-list-${width}.png`) });

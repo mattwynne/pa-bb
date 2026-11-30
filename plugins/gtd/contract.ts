@@ -1,6 +1,7 @@
 import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { relationshipChanges, relationshipRow } from './core/relationships.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
 import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
 export const reference = z.object({
@@ -91,6 +92,15 @@ const actionsSnapshot = z.object({
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
+const relationshipSnapshot = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('ready'), version: noteHash, peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
+  z.object({ state: z.literal('invalid_section') }).strict(),
+]);
+export const relationshipUpdate = actionTarget.extend({
+  version: noteHash.describe('Whole-note version from gtd_list_relationships.'),
+  operationId: z.uuid().describe('Fresh UUID for this save. Inspect its receipt after uncertainty.'),
+  changes: relationshipChanges,
+});
 export const nextAction = z.object({ text: standardText.nullable() }).strict();
 export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
@@ -124,6 +134,7 @@ export const rpcContract = defineRpcContract({
     }).strict()),
   }).strict() },
   readNoteActions: { input: actionTarget, output: actionsSnapshot },
+  readRelationships: { input: actionTarget, output: relationshipSnapshot },
   changeNoteAction: { input: noteActionInput, output: noteActionResult },
   suggestActionProjectName: {
     input: versionedAction,

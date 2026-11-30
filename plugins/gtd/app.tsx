@@ -11,6 +11,7 @@ import { ProjectCorrespondence } from './project-correspondence.tsx';
 import { useAreaMailStatus } from './area-mail-status.ts';
 import { AreaStandard } from './area-standard.tsx';
 import { NoteActions } from './note-actions.tsx';
+import { NoteRelationships } from './note-relationships.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { RowActions, type RowAction } from './row-actions.tsx';
@@ -798,6 +799,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         {area && <AreaStandard key={`standard:${key(inventory.source, area.id)}`} source={inventory.source} id={area.id} hasNote={area.id.endsWith('.md')} />}
         {area && <NoteActions key={`actions:${key(inventory.source, area.id)}`} kind="area" source={inventory.source} id={area.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
+        {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
         <FoldableSection key={`projects:${key(inventory.source, area?.id ?? '')}`} title="Projects" tools={
           <FilterControls label="Project status" action={area && <button ref={addProject} type="button" className="gtd-row-action"
             aria-label="Add project" title="Add project" disabled={!!busy || !!inventory.error}
@@ -829,6 +831,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       {project && <div className="gtd-detail-sections" key={key(inventory.source, project.id)}>
         <NoteActions kind="project" source={inventory.source} id={project.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(project, 'project', action)} refreshProjects={() => refreshInventory(true)} />
+        <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} />
         <ProjectCorrespondence key={JSON.stringify([inventory.source, project.id])} source={inventory.source} id={project.id} revision={inventory.revision} />
         <LinkedThreads kind="project" id={project.id} source={inventory.source} action={newThreadAction(project, 'project')} />
       </div>}

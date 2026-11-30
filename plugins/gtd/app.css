@@ -141,6 +141,8 @@
 .gtd-filter label:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -2px; }
 .gtd-rows { list-style: none; padding: 0; margin: 0; border-block: 1px solid var(--border); }
 .gtd-rows li + li { border-top: 1px solid var(--border); }
+.gtd-relationship-rows li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; padding: 8px 0; overflow-wrap: anywhere; }
+.gtd-relationship-role { color: var(--muted-foreground); }
 .gtd-browser-link { display: flex; align-items: center; gap: 8px; padding: 8px; min-height: 42px; border-radius: 5px; font-size: 14px; }
 .gtd-browser-link > svg:last-child { margin-left: auto; color: var(--muted-foreground); }
 .gtd-area-project-count { margin-left: auto; flex: none; color: var(--muted-foreground); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }

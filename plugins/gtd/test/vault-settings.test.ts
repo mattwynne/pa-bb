@@ -331,7 +331,7 @@ test('creating a project uses the exact selected Area and never retries an uncer
     const input = { source: 'one', id: folder, name: ' Café ', operationId: randomUUID() };
     const path = 'Life/Projects/Café.md';
     assert.deepEqual(await rpc('createProject', input), { state: 'created', id: path });
-    assert.deepEqual(writes, [{ vaultId: 'one', path, operationId: input.operationId, text: `---\narea: ${JSON.stringify(folder)}\n---\n` }]);
+    assert.deepEqual(writes, [{ vaultId: 'one', path, operationId: input.operationId, text: `---\narea: ${JSON.stringify(folder)}\n---\n\n## relationships\n\n| Person | Role |\n| --- | --- |\n` }]);
     const browse = await rpc('browseInventory', { includeAreas: true }) as { projects: { projects: unknown[] } };
     assert.deepEqual(browse.projects.projects, [{ id: path, title: 'Café', status: 'active', areaId: folder }]);
     assert.deepEqual(await rpc('createProject', { ...input, id: area, operationId: randomUUID() }), { state: 'exists' });
@@ -402,7 +402,7 @@ test('action conversion creates in the owning Areas before removing the versione
         const { operationId } = args.input;
         if (args.method === 'createNote') {
           assert.equal(args.input.path, projectId);
-          assert.equal(args.input.text, `---\narea: ${JSON.stringify(assignment)}\n---\n`);
+          assert.equal(args.input.text, `---\narea: ${JSON.stringify(assignment)}\n---\n\n## relationships\n\n| Person | Role |\n| --- | --- |\n`);
           if (scenario === 'create_uncertain') throw new Error('private provider content');
         } else {
           assert.equal(args.method, 'writeNoteSection');

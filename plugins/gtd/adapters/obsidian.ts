@@ -1,6 +1,7 @@
 import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
+import { relationshipTable, relationshipsHeading } from '../core/relationships.ts';
 import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -189,7 +190,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
     await beforeSave();
     this.checkGeneration(generation, signal);
-    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n`, input.operationId, signal);
+    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n`, input.operationId, signal);
   }
 
   async createProjectNote(input: { source: string; id: string; text: string; operationId: string }, signal: AbortSignal,
@@ -245,6 +246,30 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   async readActions(target: ActionTarget, signal: AbortSignal) {
     return noteSection.parse(await vaultRpc(this.sdk, 'readNoteSection', this.actionTarget(target), signal));
+  }
+
+  get peopleFolder() { return this.scope('People'); }
+
+  private relationshipTarget({ kind, source, id }: ActionTarget) {
+    return kind === 'area' ? this.areaSection(source, id, relationshipsHeading) : this.projectSection(source, id, relationshipsHeading);
+  }
+
+  async readRelationships(target: ActionTarget, signal: AbortSignal) {
+    return noteSection.parse(await vaultRpc(this.sdk, 'readNoteSection', this.relationshipTarget(target), signal));
+  }
+
+  async verifyPeople(paths: string[], signal: AbortSignal) {
+    if (!paths.length) return 'verified';
+    const { vaultId, root = '' } = this.config;
+    const inventory = await readVaultInventory(this.sdk, { vaultId, root, folders: [this.peopleFolder], fields: [] }, signal);
+    const notes = new Set(inventory.notes.map(note => note.path));
+    if (paths.every(path => notes.has(path))) return 'verified';
+    return inventory.incomplete ? 'unavailable' : 'person_missing';
+  }
+
+  async writeRelationships(target: ActionTarget,
+    change: { text: string; expectedHash: string; operationId: string }, signal: AbortSignal) {
+    return standardSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.relationshipTarget(target), ...change }, signal));
   }
 
   async listContexts(signal: AbortSignal) {
