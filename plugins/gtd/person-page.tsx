@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { peopleIndex, readRoute, recordDestination } from './app-routes.ts';
@@ -8,6 +8,8 @@ import { BioForm } from './person-bio-form.tsx';
 import { GtdTabs } from './gtd-tabs.tsx';
 import { imageUrl, PersonAvatar, PersonLink } from './person-link.tsx';
 import { obsidianNoteActions, RowActions } from './row-actions.tsx';
+import { FilterControls, FilterOption } from './filter-controls.tsx';
+import type { Area } from './core/model.ts';
 import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
 
 type Page = z.infer<typeof personPage>;
@@ -33,38 +35,77 @@ function PeopleDirectory() {
   const client = useRef(rpc);
   client.current = rpc;
   const heading = useRef<HTMLHeadingElement>(null);
+  const areaGroup = useId();
+  const [area, setArea] = useState<{ source: string; id: string }>();
+  const [areas, setAreas] = useState<{ source: string; items: Area[]; complete: boolean } | 'error'>();
+  const [areaRevision, refreshAreas] = useState(0);
   const [offset, setOffset] = useState(0);
   const [revision, refresh] = useState(0);
   const [result, setResult] = useState<z.output<typeof rpcContract.listPeople.output> | 'error'>();
   useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
   useEffect(() => {
     let current = true;
-    void client.current.call('listPeople', { offset }).then(value => {
+    void client.current.call('listPeople', { offset, ...(area ? { area } : {}) }).then(value => {
       if (current) setResult(value);
     }, () => { if (current) setResult('error'); });
     return () => { current = false; };
-  }, [offset, revision]);
+  }, [offset, revision, area]);
+  useEffect(() => {
+    let current = true;
+    async function loadAreas() {
+      const first = await client.current.call('listAreas', {});
+      const items = [...first.areas];
+      let cursor = first.nextCursor;
+      while (current && cursor) {
+        const next = await client.current.call('listAreas', { cursor });
+        items.push(...next.areas);
+        cursor = next.nextCursor;
+      }
+      if (current) setAreas({ source: first.source.id, items, complete: first.coverage === 'complete' });
+    }
+    void loadAreas().catch(() => { if (current) setAreas('error'); });
+    return () => { current = false; };
+  }, [areaRevision]);
 
   function showPage(next: number) {
     heading.current?.focus();
     setResult(undefined);
     setOffset(next);
   }
+  function selectArea(next?: { source: string; id: string }) {
+    setResult(undefined);
+    setOffset(0);
+    setArea(next);
+  }
 
   return <section className="gtd-nav" aria-label="Personal GTD People">
     <div className="gtd-content">
       <header className="gtd-page-header">
         <GtdTabs active="people" />
-        <div className="gtd-page-heading"><h1 ref={heading} tabIndex={-1}>People</h1></div>
+        <div className="gtd-page-heading">
+          <h1 ref={heading} tabIndex={-1}>People</h1>
+          <FilterControls label="Area of Focus" active={!!area}>
+            <FilterOption type="radio" name={areaGroup} label="All Areas" checked={!area} onChange={() => selectArea()} />
+            {areas === 'error' ? <div>
+              <p role="status">Could not load Areas.</p>
+              <button type="button" onClick={() => { setAreas(undefined); refreshAreas(value => value + 1); }}>Retry Areas</button>
+            </div> : !areas ? <p role="status">Loading Areas…</p> : <>
+              {areas.items.map(item => <FilterOption key={item.id} type="radio" name={areaGroup} label={item.title}
+                checked={area?.source === areas.source && area.id === item.id}
+                onChange={() => selectArea({ source: areas.source, id: item.id })} />)}
+              {!areas.complete && <p role="status">Some Areas could not be loaded.</p>}
+            </>}
+          </FilterControls>
+        </div>
       </header>
       {result === 'error' ? <div>
         <p role="status">Could not load People. Check the Obsidian vault in GTD settings.</p>
         <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry</button>
       </div> : !result ? <p role="status">Loading People…</p> : <>
-        {!result.complete && <p role="status">Some People notes could not be listed.</p>}
+        {!result.complete && <p role="status">{area ? 'Some people or relationships could not be loaded.' : 'Some People notes could not be listed.'}</p>}
         {result.people.length ? <ul className="gtd-rows gtd-people-rows">
           {result.people.map(person => <li key={person.id}><PersonLink source={result.source} {...person} /></li>)}
-        </ul> : result.complete && <p className="gtd-empty">No People notes found.</p>}
+        </ul> : result.complete && <p className="gtd-empty">{area ? 'No people linked to this Area.' : 'No People notes found.'}</p>}
         {(offset > 0 || result.nextOffset !== null) && <div className="gtd-people-pagination">
           <button type="button" disabled={offset === 0} onClick={() => showPage(Math.max(0, offset - 50))}>Previous</button>
           <button type="button" disabled={result.nextOffset === null} onClick={() => {

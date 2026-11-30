@@ -279,11 +279,22 @@ try {
       if (mode === 'person-avatar' && ['readPerson', 'readPersonPortrait', 'savePersonAvatar'].includes(method)) return route.continue();
       const portrait = { mime: 'image/gif', base64: previewPhoto([48, 120, 104]) };
       const readError = () => route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
+      if (method === 'listAreas') {
+        const next = '00000000-0000-4000-8000-000000000001';
+        assert.ok(!input.cursor || input.cursor === next);
+        return route.fulfill({ json: { ok: true, result: {
+          source: { ...source, scope: 'Areas' }, coverage: 'complete', warnings: [], totalAreas: 2,
+          consistency: 'Per-area local observations, not an atomic source snapshot. Sync timestamps do not verify cloud or device delivery.',
+          areas: [input.cursor ? { id: 'Areas/Learning.md', title: 'Learning' } : { id: 'Areas/Home.md', title: 'Home' }],
+          nextCursor: input.cursor ? null : next,
+        } } });
+      }
       if (method === 'listPeople') {
         if (directoryState === 'error') return readError();
-        const people = directoryState === 'empty' ? [] : [
+        if (input.area) assert.equal(input.area.source, 'one');
+        const people = directoryState === 'empty' || input.area?.id === 'Areas/Home.md' ? [] : [
           { id: avery.id, name: 'Avery Chen', organization: 'Example Robotics' },
-          { id: jo.id, name: 'Jo Example' },
+          ...(input.area ? [] : [{ id: jo.id, name: 'Jo Example' }]),
         ];
         return route.fulfill({ json: { ok: true, result: { source: 'one', complete: true, nextOffset: null, people } } });
       }
@@ -868,6 +879,21 @@ try {
       await averyLink.focus();
       assert.ok(await averyLink.evaluate(el => el.matches(':focus-visible')));
       await page.screenshot({ path: join(artifacts, `people-index-${width}.png`) });
+      const areaFilter = nav.getByLabel('Filter by area of focus');
+      await areaFilter.press('Enter');
+      const areaOptions = nav.getByRole('group', { name: 'Area of Focus' });
+      await areaOptions.getByRole('radio', { name: 'Home', exact: true }).press('Space');
+      await nav.getByText('No people linked to this Area.').waitFor();
+      await areaOptions.getByRole('radio', { name: 'Learning', exact: true }).press('Space');
+      await averyLink.waitFor();
+      assert.equal(await link('Jo Example').count(), 0);
+      assert.equal(await areaFilter.getAttribute('data-filter-active'), 'true');
+      await page.screenshot({ path: join(artifacts, `people-area-filter-${width}.png`) });
+      const allAreas = areaOptions.getByRole('radio', { name: 'All Areas' });
+      await allAreas.press('Space');
+      await link('Jo Example').waitFor();
+      await allAreas.press('Escape');
+      assert.equal(await areaFilter.getAttribute('data-filter-active'), null);
       await averyLink.press('Enter');
       await heading('Avery Chen').waitFor();
       await nav.getByText('Could not load relationships.', { exact: false }).waitFor();

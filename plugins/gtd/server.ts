@@ -180,13 +180,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       throw new Error('Could not open this People note. Check the vault and the relationship link.');
     }
   };
-  const listPeople = async ({ offset }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
+  const listPeople = async ({ offset, area }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
     try {
-      const selection = await configured('projectsFolder');
-      const { source, notes, complete } = await backendFor(selection).readPeople(signal);
-      if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
-      const people = [...new Map(notes.map(({ path, properties, malformed }) =>
-        [path, { id: path, ...personSummary(path, malformed ? {} : properties) }] as const)).values()];
+      const selection = await configured('projectsFolder', !!area);
+      const backend = backendFor(selection);
+      const [directory, filter] = await Promise.all([
+        backend.readPeople(signal),
+        area ? backend.readPeopleForArea(area, signal) : undefined,
+      ]);
+      if ((await configured('projectsFolder', !!area)).key !== selection.key) throw new GtdError('source_unavailable');
+      const { source, notes } = directory;
+      const complete = directory.complete && (filter?.complete ?? true);
+      const people = [...new Map(notes.filter(note => !filter || filter.ids.has(note.path))
+        .map(({ path, properties, malformed }) =>
+          [path, { id: path, ...personSummary(path, malformed ? {} : properties) }] as const)).values()];
       people.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
       if (!complete) bb.log.warn('GTD people_list partial');
       return { source, people: people.slice(offset, offset + 50), nextOffset: offset + 50 < people.length ? offset + 50 : null, complete };
@@ -320,7 +327,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   bb.agents.registerTool({
     name: personToolNames[4], parameters: peopleListInput,
-    description: 'List profile notes directly in the configured People folder. Pass nextOffset as offset to continue. Use the returned source and exact ID to open a profile.',
+    description: 'List profiles directly in the configured People folder. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue.',
     async execute(input, context) {
       try { return { content: [toolText(await listPeople(input, context.signal))] }; }
       catch { return { isError: true, content: [toolText('Could not load People. Check the configured Obsidian vault.')] }; }

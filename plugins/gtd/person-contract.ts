@@ -26,7 +26,13 @@ export const personAvatar = z.object({
   path: z.string().max(1024), mime: imageMime, base64: imageBase64, source: pageUrl.optional(),
 }).strict();
 export const personPortrait = personAvatar.pick({ mime: true, base64: true });
-export const peopleListInput = z.object({ offset: z.number().int().min(0).max(10000).default(0) }).strict();
+export const peopleListInput = z.object({
+  offset: z.number().int().min(0).max(10000).default(0),
+  area: z.object({
+    source: personReference.shape.source,
+    id: z.string().min(1).max(1024).describe('Exact Area ID from the GTD Areas inventory.'),
+  }).strict().optional(),
+}).strict();
 export const peopleList = z.object({
   source: personReference.shape.source,
   people: z.array(z.object({ id: personReference.shape.id, name: z.string(), organization: z.string().optional() }).strict()).max(50),

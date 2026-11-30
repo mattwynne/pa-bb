@@ -202,6 +202,8 @@ Run the same script with `BB_REVIEW_MODE=native-refresh`, `PA_OBSIDIAN_TEST_DESK
 
 Open the **People** tab to browse profile notes stored directly in the People folder, or select a name in an Area's or project's **Relationships** section. Use subfolders under People for supporting notes and reference material. Both lists show round portraits and use initials for people without an available photo. Each profile links to the Areas and projects that record a role for that person.
 
+Use **Filter by Area of Focus** in the People tab to show people with a role recorded in the selected Area or one of its assigned projects.
+
 GTD shows the optional `## Bio` section alongside the saved portrait or initials. It also reads legacy `bio` properties when there is no body bio. Keep the bio to one or two sentences with verified public roles, affiliations and, when useful, professional location.
 
 **Draft bio** uses the existing BB agent to review public references and fill gaps with public research. Review the sources and edit the text before selecting **Save bio**. If the People note changes while you review, start a new draft. A confirmed save writes the Bio section in the local vault and removes the legacy bio property.
@@ -210,4 +212,4 @@ GTD shows the optional `## Bio` section alongside the saved portrait or initials
 
 GTD saves the chosen image beside the People note and adds an Obsidian image embed and a source link when available. The save runs through Obsidian's local vault access and requires a vault ready for direct filesystem access. Older attachments and existing note text are kept. If a save is unconfirmed, inspect both operation IDs in Obsidian before trying again.
 
-Agents can use `gtd_list_people` to browse the directory and `gtd_list_person_relationships` to see linked Areas, projects and roles. Use the exact source and note ID from the directory or `gtd_list_relationships` with `gtd_read_person`, `gtd_draft_person_bio`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar`. The bio tool opens the editable approval form in the thread. Present photo candidates and sources for the user's explicit selection.
+Agents can use `gtd_list_people` to browse the directory, optionally passing an exact `area` reference from `gtd_list_areas`, and `gtd_list_person_relationships` to see linked Areas, projects and roles. Use the exact source and note ID from the directory or `gtd_list_relationships` with `gtd_read_person`, `gtd_draft_person_bio`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar`. The bio tool opens the editable approval form in the thread. Present photo candidates and sources for the user's explicit selection.
