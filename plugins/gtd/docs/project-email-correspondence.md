@@ -20,7 +20,7 @@ Use the same format for Fastmail and Gmail. Preserve the note's list order and u
 
 ## BB display
 
-The project page displays **Correspondence** alongside BB threads. Active conversations show the saved subject as a link and, when available, unread count, latest sender and message date. Archived conversations appear in a collapsed list of saved links. Older `## Correspondence` notes contribute to the active list unless the exact URL already appears in either explicit section.
+The project page displays **Correspondence** alongside BB threads. Active conversations show the saved subject as a link and, when available, unread count, latest sender and message date. Use the Correspondence filter to switch to Archived and see its saved links. Older `## Correspondence` notes contribute to the active list unless the exact URL already appears in either explicit section.
 
 Refresh on opening a project, returning to the BB window, and periodically while the GTD page is visible. Share in-flight lookups across views and limit concurrency. The Area-list indicator shows **Unread email** when an active conversation has confirmed unread mail. It shows **Mail status incomplete** when evidence is missing and none of the confirmed counts are positive.
 

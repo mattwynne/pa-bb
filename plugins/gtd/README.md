@@ -156,7 +156,7 @@ Sound local access remains usable when cloud sync is paused/disconnected. Sync t
 
 ## Email correspondence
 
-Add `## Active conversations` and `## Archived conversations` to the project landing note, with one Markdown bullet per email conversation. Use the thread subject as the link text. Move a bullet between sections in Obsidian when its project relevance changes. Archived conversations stay accessible in a collapsed list on the project page.
+Add `## Active conversations` and `## Archived conversations` to the project landing note, with one Markdown bullet per email conversation. Use the thread subject as the link text. Move a bullet between sections in Obsidian when its project relevance changes. Use the Correspondence filter on the project page to switch between Active and Archived.
 
 BB also reads older `## Correspondence` sections as active. BB preserves the note order for Active and Archived and shows each exact URL once. Entries under Snoozed, Active, and Archived take precedence over legacy entries, in that order.
 

@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { rpcContract, type correspondenceChange } from './contract.ts';
 import { correspondenceDate, mailProvider, uniqueConversations, type correspondenceLinks, type projectCorrespondence, type MailStatus } from './core/correspondence.ts';
 import { FoldableSection } from './foldable-section.tsx';
+import { FilterControls, FilterOption } from './filter-controls.tsx';
 
 const refreshInterval = 5 * 60_000;
 const statuses = {
@@ -17,6 +18,8 @@ const statuses = {
 
 type Change = z.infer<typeof correspondenceChange>;
 type Row = z.infer<typeof correspondenceLinks>['links'][number] & { returnDate?: string };
+const conversationFilters = { active: 'Active', archived: 'Archived' } as const;
+type ConversationFilter = keyof typeof conversationFilters;
 const dateLabel = (date: string) => new Date(date + 'T00:00:00Z').toLocaleDateString(undefined, { dateStyle: 'medium', timeZone: 'UTC' });
 const blocked = {
   not_listed: 'The conversation moved. Refresh email and try again.',
@@ -73,6 +76,8 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   const client = useRpc<typeof rpcContract>();
   const rpc = useRef(client);
   rpc.current = client;
+  const filterGroup = useId();
+  const [filter, setFilter] = useState<ConversationFilter>('active');
   const [conversations, setConversations] = useState<z.infer<typeof projectCorrespondence>>();
   const [mail, setMail] = useState<Map<string, MailStatus>>(new Map());
   const [readError, setReadError] = useState(false);
@@ -156,32 +161,30 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
     return saved;
   };
 
-  return <FoldableSection title="Correspondence" tools={
-    (!!conversations?.active.links.length || !!conversations?.snoozed.links.length || readError) &&
-      <button type="button" aria-disabled={busy || saving} onClick={() => refresh.current()}>Refresh email</button>
-  }>
+  const selected = conversations?.[filter];
+  const refreshButton = (!!conversations?.active.links.length || !!conversations?.snoozed.links.length || readError) &&
+    <button type="button" aria-disabled={busy || saving} onClick={() => refresh.current()}>Refresh email</button>;
+  return <FoldableSection title="Correspondence" tools={conversations ?
+    <FilterControls label="Conversation status" action={refreshButton} active={filter !== 'active'}>
+      {(Object.keys(conversationFilters) as ConversationFilter[]).map(value =>
+        <FilterOption key={value} type="radio" name={filterGroup} label={conversationFilters[value]}
+          checked={filter === value} onChange={() => setFilter(value)} />)}
+    </FilterControls> : refreshButton}>
     {readError && <p role="status">Correspondence could not refresh. Check the project note in Obsidian.</p>}
     {feedback && <p role="status">{feedback}</p>}
     {!conversations && !readError && <p role="status">Loading correspondence…</p>}
-    {conversations && <>
-      <h3 className="gtd-correspondence-heading">Active conversations</h3>
-      {conversations.active.incomplete && <p role="status">Some active conversations could not be read. Check the links in Obsidian.</p>}
-      {conversations.active.links.length
-        ? <ConversationRows links={conversations.active.links} mail={mail} busy={busy || saving} onChange={change} />
-        : !conversations.active.incomplete && <p className="gtd-empty">No active conversations.</p>}
-      {(!!conversations.snoozed.links.length || conversations.snoozed.incomplete) && <details className="gtd-correspondence-archive">
+    {conversations && selected && <>
+      {selected.incomplete && <p role="status">Some {filter} conversations could not be read. Check the links in Obsidian.</p>}
+      {selected.links.length
+        ? <ConversationRows key={filter} links={selected.links} mail={filter === 'active' ? mail : undefined}
+          busy={busy || saving} onChange={filter === 'active' ? change : undefined} />
+        : !selected.incomplete && <p className="gtd-empty" role="status">No {filter} conversations.</p>}
+      {(!!conversations.snoozed.links.length || conversations.snoozed.incomplete) && <details className="gtd-correspondence-snoozed">
         <summary>Snoozed conversations{!conversations.snoozed.incomplete && ` (${conversations.snoozed.links.length})`}</summary>
         {conversations.snoozed.incomplete && <p role="status">Some snoozed conversations could not be read. Check the links in Obsidian.</p>}
         {snoozedMailIncomplete && <p role="status">Unread status is unavailable for some snoozed conversations. Their return dates still apply.</p>}
         {!!conversations.snoozed.links.length && <ConversationRows links={conversations.snoozed.links} busy={busy || saving} onChange={change} />}
       </details>}
-      <details className="gtd-correspondence-archive">
-        <summary>Archived conversations{!conversations.archived.incomplete && ` (${conversations.archived.links.length})`}</summary>
-        {conversations.archived.incomplete && <p role="status">Some archived conversations could not be read. Check the links in Obsidian.</p>}
-        {conversations.archived.links.length
-          ? <ConversationRows links={conversations.archived.links} />
-          : !conversations.archived.incomplete && <p className="gtd-empty">No archived conversations.</p>}
-      </details>
     </>}
   </FoldableSection>;
 }

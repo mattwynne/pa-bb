@@ -134,7 +134,8 @@ try {
     const fastmailUnresolved = 'https://app.fastmail.com/mail/Archive/S_missing?u=1234abcd';
     const archivedMail = 'https://mail.google.com/mail/?authuser=example%40example.com#all/abba';
     let heldCorrespondence, heldStatus, correspondenceReads = 0;
-    let workshopReturnDate;
+    let workshopReturnDate, failCorrespondenceRead = false;
+    let archivedFixture = 'ready';
     const snoozeDate = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
     let workshopArchived = false;
     let unread = 2, areaUnread = true;
@@ -374,6 +375,9 @@ try {
         if (method === 'readCorrespondence') {
           correspondenceReads++;
           await heldCorrespondence;
+          if (failCorrespondenceRead) return route.fulfill({ json: {
+            ok: false, error: { code: 'handler_error', message: 'Synthetic correspondence read failure' },
+          } });
         } else await heldStatus;
         const workshop = { title: 'Workshop logistics', url: gmail };
         const returned = method === 'refreshCorrespondence' && workshopReturnDate && unread > 0
@@ -388,7 +392,7 @@ try {
             { title: 'Unresolved venue message', url: fastmailUnresolved },
             { title: 'Lookalike', url: 'https://mail.google.com.example/mail/example' },
           ] : [] },
-          archived: { incomplete: false, links: mode === 'correspondence' ? [
+          archived: { incomplete: archivedFixture === 'incomplete', links: mode === 'correspondence' && archivedFixture === 'ready' ? [
             { title: 'Previous booking', url: archivedMail }, ...(workshopArchived ? [workshop] : []),
           ] : [] },
           snoozed: { incomplete: false, links: workshopReturnDate ? [{ ...workshop, returnDate: workshopReturnDate }] : [] },
@@ -1370,7 +1374,6 @@ try {
       await correspondence.getByText('Checking mail…', { exact: true }).first().waitFor();
       await assertSingle([gmail, fastmail, fastmailReply, fastmailOther, fastmailUnresolved]);
       showStatus();
-      await correspondence.getByRole('heading', { name: 'Active conversations' }).waitFor();
       const workshop = correspondence.getByRole('link', { name: 'Workshop logistics' });
       await correspondence.getByText('2 unread', { exact: true }).waitFor();
       const visibleLinks = [gmail, fastmail, fastmailOther, fastmailUnresolved];
@@ -1390,24 +1393,38 @@ try {
       await toggle.press('Space');
       await refresh.waitFor();
       await assertSingle(visibleLinks);
+      const filter = correspondence.getByLabel('Filter by conversation status', { exact: true });
+      const menu = correspondence.getByRole('group', { name: 'Conversation status' });
+      const active = menu.getByRole('radio', { name: 'Active', exact: true });
+      const archived = menu.getByRole('radio', { name: 'Archived', exact: true });
+      const selectConversationStatus = async option => {
+        await filter.click();
+        await option.check();
+        await option.press('Escape');
+        await menu.waitFor({ state: 'hidden' });
+      };
       await refresh.focus();
       await page.keyboard.press('Tab');
-      assert.ok(await workshop.evaluate(node => node === document.activeElement));
-      const archive = correspondence.locator('details').filter({ hasText: 'Archived conversations' });
-      const summary = archive.locator('summary');
-      assert.equal(await summary.innerText(), 'Archived conversations (1)');
-      const previous = archive.getByRole('link', { name: 'Previous booking' });
-      assert.equal(await previous.isVisible(), false);
-      await summary.focus();
+      assert.ok(await filter.evaluate(node => node.matches(':focus-visible')));
       await page.keyboard.press('Enter');
-      await previous.waitFor();
       await page.keyboard.press('Tab');
+      assert.ok(await active.evaluate(node => node.checked && node === document.activeElement));
+      await page.keyboard.press('ArrowDown');
+      assert.ok(await archived.isChecked());
+      await assertSingle([archivedMail]);
+      await page.screenshot({ path: join(artifacts, `project-correspondence-filter-${width}.png`) });
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Tab');
+      const previous = correspondence.getByRole('link', { name: 'Previous booking' });
       assert.ok(await previous.evaluate(node => node === document.activeElement));
       assert.equal(await previous.getAttribute('href'), archivedMail);
-      assert.equal(await archive.locator('.gtd-correspondence-detail').count(), 0);
+      assert.equal(await correspondence.locator('.gtd-correspondence-detail, .gtd-correspondence-controls').count(), 0);
       assert.ok(await correspondence.evaluate(node => node.scrollWidth === node.clientWidth));
+      await page.screenshot({ path: join(artifacts, `project-correspondence-archived-${width}.png`) });
+      await selectConversationStatus(active);
+      await assertSingle(visibleLinks);
+      await correspondence.getByText('2 unread', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, `project-correspondence-${width}.png`) });
-      await summary.click();
       unread = 0;
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await correspondence.getByText('2 unread', { exact: true }).waitFor({ state: 'detached' });
@@ -1431,6 +1448,10 @@ try {
       await dateForm.getByLabel('Return date').fill(snoozeDate(8));
       await dateForm.getByRole('button', { name: 'Save date' }).click();
       await snoozed.locator(`time[datetime="${snoozeDate(8)}"]`).waitFor();
+      await selectConversationStatus(archived);
+      await previous.waitFor();
+      await snoozed.getByRole('button', { name: 'Unsnooze Workshop logistics' }).waitFor();
+      await selectConversationStatus(active);
       assert.ok(await correspondence.evaluate(node => node.scrollWidth === node.clientWidth));
       await page.screenshot({ path: join(artifacts, `project-correspondence-snoozed-${width}.png`) });
       unread = 2;
@@ -1469,11 +1490,29 @@ try {
       await assertSingle(visibleLinks);
       workshopArchived = true;
       publish(2);
-      await summary.getByText('Archived conversations (2)', { exact: true }).waitFor();
+      await workshop.waitFor({ state: 'detached' });
       await assertSingle(visibleLinks.slice(1));
       assert.equal(await correspondence.getByText('4 unread', { exact: true }).count(), 0);
-      await summary.click();
-      await archive.getByRole('link', { name: 'Workshop logistics' }).waitFor();
+      await selectConversationStatus(archived);
+      await workshop.waitFor();
+      await assertSingle([archivedMail, gmail]);
+      archivedFixture = 'empty';
+      await refresh.click();
+      const emptyArchive = correspondence.getByText('No archived conversations.', { exact: true });
+      await emptyArchive.waitFor();
+      archivedFixture = 'incomplete';
+      await refresh.click();
+      await correspondence.getByText('Some archived conversations could not be read. Check the links in Obsidian.').waitFor();
+      assert.equal(await emptyArchive.count(), 0);
+      failCorrespondenceRead = true;
+      await refresh.click();
+      const readError = correspondence.getByText('Correspondence could not refresh. Check the project note in Obsidian.');
+      await readError.waitFor();
+      failCorrespondenceRead = false;
+      archivedFixture = 'ready';
+      await refresh.click();
+      await readError.waitFor({ state: 'detached' });
+      await assertSingle([archivedMail, gmail]);
       assert.equal(await page.evaluate(() => window.duplicateCorrespondence), false);
     } else if (mode === 'create-project') {
       await openLearning();
