@@ -5,7 +5,7 @@ import { rpcContract } from './contract.ts';
 
 type Catalog = z.output<typeof rpcContract.listContexts.output>;
 
-export function useContexts(enabled = true) {
+export function useContexts(enabled = true, inventoryRevision = 0) {
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
@@ -20,14 +20,14 @@ export function useContexts(enabled = true) {
       () => { if (current) setState({ error: true }); },
     );
     return () => { current = false; };
-  }, [enabled, revision]);
+  }, [enabled, inventoryRevision, revision]);
   return { ...state, retry: () => setRevision(value => value + 1) };
 }
 
-export function ContextPicker({ source, selected, onChange, disabled }: {
-  source: string; selected: string[]; onChange: (names: string[]) => void; disabled: boolean;
+export function ContextPicker({ source, selected, onChange, disabled, contexts }: {
+  source: string; selected: string[]; onChange: (names: string[]) => void; disabled: boolean; contexts: ReturnType<typeof useContexts>;
 }) {
-  const { catalog, error, retry } = useContexts();
+  const { catalog, error, retry } = contexts;
   const known = catalog?.source === source ? catalog.names : [];
   const names = [...new Set([...known, ...selected])];
   const unavailable = error || (catalog && catalog.source !== source);
@@ -41,14 +41,20 @@ export function ContextPicker({ source, selected, onChange, disabled }: {
       {names.map(name => <label key={name}>
         <input type="checkbox" disabled={disabled} checked={selected.includes(name)} onChange={event =>
           onChange(event.target.checked ? [...selected, name] : selected.filter(value => value !== name))} />
-        {name}
+        <ContextPill name={name} colors={catalog?.source === source ? catalog.colors : undefined} />
       </label>)}
     </div>}
   </details>;
 }
 
-export function ContextLabels({ names }: { names: string[] }) {
+export function ContextPill({ name, colors }: { name: string; colors?: Catalog['colors'] }) {
+  const color = colors && Object.hasOwn(colors, name) ? colors[name] : undefined;
+  const style = color ? { '--gtd-context-color': color } as React.CSSProperties : undefined;
+  return <span className="gtd-context-pill" style={style}>{name}</span>;
+}
+
+export function ContextLabels({ names, colors }: { names: string[]; colors?: Catalog['colors'] }) {
   return names.length ? <ul className="gtd-context-labels" aria-label="Contexts">
-    {names.map(name => <li key={name}>{name}</li>)}
+    {names.map(name => <li key={name}><ContextPill name={name} colors={colors} /></li>)}
   </ul> : null;
 }

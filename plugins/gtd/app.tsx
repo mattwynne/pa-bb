@@ -5,8 +5,8 @@ import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { enclosingArea, projectAreas } from './core/area-presentation.ts';
 import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type Destination, type PanelPath } from './app-routes.ts';
-import { ContextLabels, useContexts } from './context-controls.tsx';
-import { matchesActionContext, splitActionContexts } from './core/contexts.ts';
+import { ContextLabels, ContextPill, useContexts } from './context-controls.tsx';
+import { matchesActionContexts, splitActionContexts } from './core/contexts.ts';
 import { ProjectCorrespondence } from './project-correspondence.tsx';
 import { useAreaMailStatus } from './area-mail-status.ts';
 import { AreaStandard } from './area-standard.tsx';
@@ -350,16 +350,16 @@ function GtdTabs({ active }: { active: 'areas' | 'actions' }) {
 type ActionsView = z.output<typeof rpcContract.browseActions.output>;
 
 function ActionsPanel() {
-  const contextId = useId();
+  const modeGroup = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
   const [mode, setMode] = useState<'next' | 'all'>('next');
-  const [context, setContext] = useState('');
+  const [selected, setSelected] = useState<(string | null)[]>([]);
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{ data?: ActionsView; error?: boolean }>({});
-  const { catalog, error: contextError, retry } = useContexts();
+  const { catalog, error: contextError } = useContexts(true, revision);
 
   useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
   useEffect(() => {
@@ -374,11 +374,16 @@ function ActionsPanel() {
 
   const { data, error } = state;
   const catalogMatches = !!catalog && (!data || catalog.source === data.source);
-  const names = catalogMatches ? catalog.names : [];
-  const selected = context === '-' || names.includes(context.slice(1)) ? context : '';
-  const rows = (data?.actions ?? []).filter(action => mode === 'all' || action.next)
-    .map(action => ({ ...action, ...splitActionContexts(action.text) }))
-    .filter(action => matchesActionContext(action.names, selected === '-' ? null : selected ? selected.slice(1) : undefined));
+  const colors = catalogMatches ? catalog.colors : undefined;
+  const actions = (data?.actions ?? []).map(action => ({ ...action, ...splitActionContexts(action.text) }));
+  const names = [...new Set([
+    ...(catalogMatches ? catalog.names : []),
+    ...actions.flatMap(action => action.names),
+    ...selected.filter(name => name !== null),
+  ])].sort((a, b) => a.localeCompare(b));
+  const rows = actions.filter(action => (mode === 'all' || action.next) && matchesActionContexts(action.names, selected));
+  const toggleContext = (name: string | null) => setSelected(current =>
+    current.includes(name) ? current.filter(value => value !== name) : [...current, name]);
   const loading = !data && !error;
   return <section className="gtd-nav" aria-label="Personal GTD actions">
     <div className="gtd-content">
@@ -386,21 +391,25 @@ function ActionsPanel() {
         <GtdTabs active="actions" />
         <div className="gtd-page-heading">
           <h1 ref={heading} tabIndex={-1}>Actions</h1>
-          <button type="button" disabled={loading} onClick={() => { setRevision(value => value + 1); retry(); }}>Refresh</button>
+          <FilterControls label="actions" active={mode !== 'next' || selected.length > 0} action={
+            <button type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>Refresh</button>
+          }>
+            <fieldset className="gtd-action-filter-group">
+              <legend>Show</legend>
+              <FilterOption type="radio" name={modeGroup} label="Next Actions" checked={mode === 'next'} onChange={() => setMode('next')} />
+              <FilterOption type="radio" name={modeGroup} label="All Actions" checked={mode === 'all'} onChange={() => setMode('all')} />
+            </fieldset>
+            <fieldset className="gtd-action-filter-group">
+              <legend>Contexts</legend>
+              <FilterOption type="checkbox" label="No context" checked={selected.includes(null)} onChange={() => toggleContext(null)} />
+              {names.map(name => <FilterOption key={name} type="checkbox" checked={selected.includes(name)} onChange={() => toggleContext(name)}>
+                <ContextPill name={name} colors={colors} />
+              </FilterOption>)}
+              <button type="button" aria-disabled={!selected.length} onClick={() => { if (selected.length) setSelected([]); }}>Clear contexts</button>
+            </fieldset>
+          </FilterControls>
         </div>
       </header>
-      <div className="gtd-action-browser-filters">
-        <div className="gtd-action-modes" role="group" aria-label="Action filter">
-          <button type="button" aria-pressed={mode === 'next'} onClick={() => setMode('next')}>Next Actions</button>
-          <button type="button" aria-pressed={mode === 'all'} onClick={() => setMode('all')}>All Actions</button>
-        </div>
-        <label htmlFor={contextId}>Context</label>
-        <select id={contextId} value={selected} onChange={event => setContext(event.target.value)}>
-          <option value="">All contexts</option>
-          <option value="-">No context</option>
-          {names.map(name => <option key={name} value={`+${name}`}>{name}</option>)}
-        </select>
-      </div>
       {(contextError || (catalog && (!catalogMatches || !catalog.complete))) &&
         <p role="status">Some contexts could not be loaded. Use Refresh to try again.</p>}
       {data && !(mode === 'all' ? data.complete : data.nextComplete) &&
@@ -411,11 +420,17 @@ function ActionsPanel() {
             : <ul className="gtd-action-list gtd-action-browser-list">
               {rows.map(action => <li key={JSON.stringify([action.kind, action.id, action.line])}>
                 <div className="gtd-note-actions-text"><Markdown content={action.body} /></div>
-                <PanelLink className="gtd-action-owner"
-                  destination={recordDestination(action.kind === 'area' ? 'areas' : 'projects', data!.source, action.id)}>
-                  {action.title}
-                </PanelLink>
-                <ContextLabels names={action.names} />
+                <div className="gtd-action-owner">
+                  {action.areas.map((area, index) => <React.Fragment key={area.id}>
+                    {index > 0 && ', '}
+                    <PanelLink destination={recordDestination('areas', data!.source, area.id)}>{area.title}</PanelLink>
+                  </React.Fragment>)}
+                  {action.kind === 'project' && <>
+                    {action.areas.length > 0 && <span aria-hidden="true"> / </span>}
+                    <PanelLink destination={recordDestination('projects', data!.source, action.id)}>{action.title}</PanelLink>
+                  </>}
+                </div>
+                <ContextLabels names={action.names} colors={colors} />
               </li>)}
             </ul>}
     </div>

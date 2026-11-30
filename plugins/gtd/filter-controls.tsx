@@ -36,12 +36,15 @@ export function useDisclosure() {
   return { detailsProps, trigger, close: () => { if (menu.current) closeAndFocus(menu.current); } };
 }
 
-export function FilterControls({ label, action, children }: { label: string; action?: React.ReactNode; children: React.ReactNode }) {
+export function FilterControls({ label, action, active, children }: {
+  label: string; action?: React.ReactNode; active?: boolean; children: React.ReactNode;
+}) {
   const { detailsProps, trigger } = useDisclosure();
   return <div className="gtd-list-actions">
     {action}
     <details className="gtd-menu gtd-filter" {...detailsProps}>
-      <summary className="gtd-row-action" ref={trigger} aria-label={`Filter by ${label.toLowerCase()}`} title="Filter">
+      <summary className="gtd-row-action" ref={trigger} aria-label={`Filter by ${label.toLowerCase()}`}
+        data-filter-active={active || undefined} aria-description={active ? 'Filters active' : undefined} title="Filter">
         <Icon name="SlidersHorizontal" aria-hidden="true" />
       </summary>
       <div className="gtd-menu-items" role="group" aria-label={label}>{children}</div>
@@ -49,11 +52,11 @@ export function FilterControls({ label, action, children }: { label: string; act
   </div>;
 }
 
-export function FilterOption({ type, name, label, checked, disabled, onChange }: {
-  type: 'radio' | 'checkbox'; name?: string; label: string; checked: boolean; disabled?: boolean; onChange: () => void;
+export function FilterOption({ type, name, label, children, checked, disabled, onChange }: {
+  type: 'radio' | 'checkbox'; name?: string; label?: string; children?: React.ReactNode; checked: boolean; disabled?: boolean; onChange: () => void;
 }) {
   return <label title={type === 'checkbox' && disabled ? 'Keep at least one filter selected' : undefined}>
     <input type={type} name={name} checked={checked} disabled={disabled} onChange={onChange} />
-    {label}{checked && <Icon name="Check" aria-hidden="true" />}
+    {children ?? label}{checked && <Icon name="Check" aria-hidden="true" />}
   </label>;
 }

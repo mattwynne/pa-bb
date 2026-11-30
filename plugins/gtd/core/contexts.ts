@@ -4,9 +4,10 @@ export const contextsFolder = 'Contexts';
 export const contextName = z.string().min(1).max(240).refine(name =>
   name === name.trim() && !name.startsWith('.') && !/[/\\[\]#|\^%<>:\u0000-\u001f\u007f]/u.test(name));
 export const actionContexts = z.array(contextName).max(100);
-export function matchesActionContext(names: string[], context?: string | null) {
-  if (context === undefined) return true;
-  return context === null ? !names.length : names.includes(context);
+export const contextColor = z.string().regex(/^#[0-9a-f]{6}$/i);
+export const contextFilters = z.array(contextName.nullable()).max(101);
+export function matchesActionContexts(names: string[], selected: readonly (string | null)[]) {
+  return !selected.length || selected.some(context => context === null ? !names.length : names.includes(context));
 }
 
 // Recognize only trailing, path-qualified links. Links in the action body

@@ -1,7 +1,7 @@
 import { cliCommand, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { actionInputs, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
-import { contextName, matchesActionContext, splitActionContexts } from './contexts.ts';
+import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
 import type { rpcContract, standardSaveResult } from '../contract.ts';
 
 type WriteResult = z.infer<typeof standardSaveResult> | {
@@ -22,7 +22,8 @@ const paging = z.object({ offset: z.number().int().min(0).max(offsetLimit).optio
 const browseInput = paging.extend({
   mode: z.enum(['next', 'all']).optional(),
   context: contextName.nullable().optional().describe('Exact context name, null for actions with no context, or omit for all contexts.'),
-});
+  contexts: contextFilters.optional().describe('Match any of these exact context names. Include null to also match untagged actions.'),
+}).refine(input => input.context === undefined || input.contexts === undefined, 'Supply context or contexts.');
 function page<T>(rows: T[], { limit = 100, offset = 0 }: z.input<typeof paging>) {
   const items: T[] = [];
   let bytes = 0;
@@ -37,16 +38,18 @@ function page<T>(rows: T[], { limit = 100, offset = 0 }: z.input<typeof paging>)
 
 export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
   const contexts = async (input: z.input<typeof paging>, signal: AbortSignal) => {
-    const { source, complete, names } = await ports.listContexts(signal);
+    const { source, complete, names, colors } = await ports.listContexts(signal);
     const { items, nextOffset } = page(names, input);
-    return { source, complete, names: items, nextOffset };
+    return { source, complete, names: items,
+      colors: Object.fromEntries(items.filter(name => Object.hasOwn(colors, name)).map(name => [name, colors[name]])), nextOffset };
   };
   const actions = async (input: z.input<typeof browseInput>, signal: AbortSignal) => {
     const { source, complete, nextComplete, actions: all } = await ports.browseActions(signal);
     const mode = input.mode ?? 'next';
+    const selected = input.contexts ?? (input.context === undefined ? [] : [input.context]);
     const rows = all.flatMap(action => {
       const { body, names } = splitActionContexts(action.text);
-      return (mode === 'all' || action.next) && matchesActionContext(names, input.context)
+      return (mode === 'all' || action.next) && matchesActionContexts(names, selected)
         ? [{ ...action, text: body, contexts: names }] : [];
     });
     const { items, nextOffset } = page(rows, input);
@@ -61,9 +64,9 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
     } });
   }
   register(actionBrowseToolNames[0], paging,
-    'List Obsidian context note names for the configured GTD vault. Pass nextOffset as offset until null. Use exact names to tag actions.', contexts);
+    'List Obsidian context note names and their configured colors. Pass nextOffset as offset until null. Use exact names to tag actions.', contexts);
   register(actionBrowseToolNames[1], browseInput,
-    'List open GTD actions across active projects and Areas. Defaults to Next Actions. Filter by exact context name or null for untagged. Pass nextOffset as offset with the same filters until null. Pages read live data. For edits, get a fresh note version from gtd_list_actions.', actions);
+    'List open GTD actions across active projects and Areas. Defaults to Next Actions. Filter by any of the selected exact context names, with null for untagged. Pass nextOffset as offset with the same filters until null. Pages read live data. For edits, get a fresh note version from gtd_list_actions.', actions);
 
   const options = {
     offset: { type: 'integer', min: 0, max: offsetLimit, description: 'Continue from the returned nextOffset' },
@@ -87,12 +90,18 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
       ...options,
       mode: { type: 'enum', values: ['next', 'all'], description: 'Choose next actions (default) or all open actions' },
       context: { type: 'string', description: 'Filter by exact context note name without .md' },
+      contexts: { type: 'string', description: 'JSON array of exact context names to match, with null for untagged actions' },
       'no-context': { type: 'boolean', description: 'Show actions with no context' },
     }, async run(input, context) {
-      const { json, 'no-context': noContext, context: name, ...query } = input.options;
-      const parsed = browseInput.safeParse({ ...query, context: noContext ? null : name });
+      const { json, 'no-context': noContext, context: name, contexts: selected, ...query } = input.options;
+      let filters: unknown;
+      if (selected !== undefined) {
+        try { filters = JSON.parse(selected); }
+        catch { throw new PluginCliError('--contexts requires a JSON array.', { code: 'invalid_input' }); }
+      }
+      const parsed = browseInput.safeParse({ ...query, context: noContext ? null : name, contexts: filters });
       if (!parsed.success || (noContext && name !== undefined))
-        throw new PluginCliError('Choose either --context or --no-context.', { code: 'invalid_input' });
+        throw new PluginCliError('Use one of --context, --contexts or --no-context.', { code: 'invalid_input' });
       try {
         const result = await actions(parsed.data, context.signal ?? AbortSignal.timeout(30000));
         return { exitCode: result.complete ? 0 : 2, stdout: json ? JSON.stringify(result)

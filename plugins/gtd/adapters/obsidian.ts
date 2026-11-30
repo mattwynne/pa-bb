@@ -1,7 +1,7 @@
 import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
-import { contextName, contextsFolder } from '../core/contexts.ts';
+import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -252,16 +252,20 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const folder = this.scope(contextsFolder);
     const generation = this.generation;
     const inventory = await readVaultInventory(this.sdk, {
-      vaultId: this.config.vaultId, root, folders: [folder], fields: [],
+      vaultId: this.config.vaultId, root, folders: [folder], metadataFolders: [folder], metadataDepth: 1, fields: ['color'],
     }, signal);
     this.checkGeneration(generation, signal);
     const names = new Set<string>();
-    for (const { path } of inventory.notes) {
+    const colors = new Map<string, string>();
+    for (const { path, properties, malformed } of inventory.notes) {
       if (!immediate(path, folder)) continue;
       const name = contextName.safeParse(posix.basename(path, '.md'));
-      if (name.success) names.add(name.data);
+      if (!name.success) continue;
+      names.add(name.data);
+      const color = contextColor.safeParse(properties.color);
+      if (!malformed && color.success) colors.set(name.data, color.data);
     }
-    return { source: this.config.vaultId, names: [...names].sort((a, b) => a.localeCompare(b)), complete: !inventory.incomplete };
+    return { source: this.config.vaultId, names: [...names].sort((a, b) => a.localeCompare(b)), colors: Object.fromEntries(colors), complete: !inventory.incomplete };
   }
 
   async writeActions(target: ActionTarget,

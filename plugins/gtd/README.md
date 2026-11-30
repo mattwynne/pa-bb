@@ -80,11 +80,13 @@ Keep project and Area actions as Markdown checkboxes under `## TODO` in the Obsi
 
 Open the **Actions** tab next to **Areas** for a combined list. **Next Actions** shows the first open top-level task from each active project and all open Area tasks. **All Actions** shows every open task from those projects and Areas. The **Context** filter narrows either list.
 
-Create one Markdown note per context directly inside the vault’s root-level `Contexts` folder. In GTD, expand **Contexts** when adding or editing an action to choose one or more. In Obsidian, the same task might look like `- [ ] Pick up the plans [[Contexts/Errands]] [[Contexts/Anna]]`. Context links go at the end of the checkbox line. Use **Refresh** in the Actions tab to pick up Obsidian changes.
+Create one Markdown note per context directly inside the GTD vault root’s `Contexts` folder. Set the note’s `color` property to a quoted six-digit hex value such as `color: "#7C3AED"` to use that color in GTD’s context pills and filter menu. In GTD, expand **Contexts** when adding or editing an action to choose one or more. In Obsidian, the same task might look like `- [ ] Pick up the plans [[Contexts/Errands]] [[Contexts/Anna]]`. Context links go at the end of the checkbox line. Use **Refresh** in the Actions tab to pick up Obsidian changes.
+
+Open the Actions filter menu to switch between **Next Actions** and **All Actions** or select multiple contexts. An action appears if it matches any selected context. Select **No context** to include untagged actions. Action rows link to their Areas and project where assigned.
 
 Open an action’s **…** menu and choose **Edit…** to change its text or **Start a thread** to open a personal BB thread linked to its project or Area. The thread starts work with the selected action as its objective and sets a BB Goal when the agent supports it.
 
-`bb gtd contexts --json` lists exact context names. `bb gtd actions browse --mode next --context "Deep Work" --json` filters across active projects and Areas. Use `--mode all` for all open actions or `--no-context` for untagged actions. Pass `nextOffset` as `--offset` with the same filters to continue a live listing.
+`bb gtd contexts --json` lists exact context names and configured colors. `bb gtd actions browse --mode next --context "Deep Work" --json` filters across active projects and Areas. Use `--mode all` for all open actions, `--no-context` for untagged actions, or `--contexts '["Deep Work","Errands"]'` to match multiple contexts. Include `null` in that array to include untagged actions. Pass `nextOffset` as `--offset` with the same filters to continue a live listing.
 
 `bb gtd actions list --kind area --source <source> --id <note-path>` lists the actions with their line numbers and note version. Use `--kind project` for project notes. The `add` command takes `--text`. The `edit` and `delete` commands need `--line` and `--version` from a fresh listing. Use `--contexts '["Computer","Deep Work"]'` when adding or editing. Edit can replace contexts independently of text or status. Use `--contexts '[]'` to clear them. All four commands accept `--json`.
 

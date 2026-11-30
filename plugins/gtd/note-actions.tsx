@@ -6,7 +6,7 @@ import { actionText, actionTextLimit, projectName, rpcContract } from './contrac
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { RowActions } from './row-actions.tsx';
-import { ContextLabels, ContextPicker } from './context-controls.tsx';
+import { ContextLabels, ContextPicker, useContexts } from './context-controls.tsx';
 import { actionContexts, splitActionContexts, withActionContexts } from './core/contexts.ts';
 
 type Snapshot = z.output<typeof rpcContract.readNoteActions.output>;
@@ -34,6 +34,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const client = useRef(rpc);
   client.current = rpc;
   const hasNote = id.endsWith('.md');
+  const contextState = useContexts(hasNote, revision);
+  const contextCatalog = contextState.catalog;
   const addButton = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const saving = useRef(false);
@@ -346,7 +348,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
     }}>
       <input ref={input} aria-label={editTarget ? 'Edit action' : 'Action'} value={draft} onChange={event => setDraft(event.target.value)}
         maxLength={actionTextLimit} readOnly={pending} />
-      <ContextPicker source={source} selected={contexts} onChange={setContexts} disabled={pending} />
+      <ContextPicker source={source} selected={contexts} onChange={setContexts} disabled={pending} contexts={contextState} />
       <div className="gtd-edit-actions">
         <button type="button" disabled={pending} onClick={closeForm}>Cancel</button>
         <button type="submit" aria-disabled={!validDraft.success || !validContexts.success || !canWrite}>{pending ? 'Saving…' : editTarget ? 'Save' : 'Add'}</button>
@@ -380,7 +382,9 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                       onClick={event => { if (!canChangeRows) event.preventDefault(); }}
                       onChange={event => void save({ operation: 'edit', line: action.line, version: snapshot.version, complete: event.target.checked }, event.currentTarget)} />
                   </label>
-                  <div className="gtd-note-actions-text" id={label}><Markdown content={body} /><ContextLabels names={names} /></div>
+                  <div className="gtd-note-actions-text" id={label}><Markdown content={body} />
+                    <ContextLabels names={names} colors={contextCatalog?.source === source ? contextCatalog.colors : undefined} />
+                  </div>
                   <RowActions label={`Options for action ${body}`} actions={[{
                     label: 'Start a thread', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
                     run: () => startThread({ line: action.line, version: snapshot.version, refresh }),

@@ -29,7 +29,8 @@ test('the Actions view reads active projects and Areas and preserves context suf
         return {
           source: { vaultId: 'one', name: 'Vault', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null },
           folders: ['Life/Projects', 'Life/Areas', 'Life/Areas/Folder', 'Life/Contexts'], incomplete: false,
-          notes: paths.map(path => ({ path, properties: {}, malformed: false })),
+          notes: paths.map(path => ({ path, properties: path === project.id ? { area: [area, 'Life/Areas/Folder/'] }
+            : path.endsWith('/Deep Work.md') ? { color: '#7C3AED' } : path.endsWith('/Errands.md') ? { color: 'red' } : {}, malformed: false })),
         };
       }
       assert.equal(input.heading, 'TODO');
@@ -53,13 +54,15 @@ test('the Actions view reads active projects and Areas and preserves context suf
   await plugin(bb);
   try {
     assert.deepEqual(await harness.behavior.callRpc('listContexts', null),
-      { source: 'one', names: ['Anna', 'Deep Work', 'Errands'], complete: true });
+      { source: 'one', names: ['Anna', 'Deep Work', 'Errands'], colors: { 'Deep Work': '#7C3AED' }, complete: true });
     const browse = () => harness.behavior.callRpc('browseActions', null) as Promise<{
-      complete: boolean; nextComplete: boolean; actions: { text: string; next: boolean }[];
+      complete: boolean; nextComplete: boolean; actions: { text: string; next: boolean; areas: { id: string; title: string }[] }[];
     }>;
     const result = await browse();
     assert.equal(result.complete, true);
     assert.deepEqual(attempted.sort(), [area, project.id].sort());
+    assert.deepEqual(result.actions[0]?.areas, [{ id: area, title: 'Home' }, { id: 'Life/Areas/Folder/', title: 'Folder' }]);
+    assert.deepEqual(result.actions.at(-1)?.areas, [{ id: area, title: 'Home' }]);
     assert.deepEqual(result.actions.map(({ text, next }) => [splitActionContexts(text).body, next]), [
       ['Nested task', false], ['Measure the boards', true], ['Pick up the tools', false], ['Replace the filter', true],
     ]);
@@ -69,12 +72,16 @@ test('the Actions view reads active projects and Areas and preserves context suf
       return JSON.parse((value.content[0] as { text: string }).text);
     };
     const firstContextPage = await agentRead('gtd_list_contexts', { limit: 2 });
-    assert.deepEqual(firstContextPage, { source: 'one', complete: true, names: ['Anna', 'Deep Work'], nextOffset: 2 });
+    assert.deepEqual(firstContextPage, { source: 'one', complete: true, names: ['Anna', 'Deep Work'], colors: { 'Deep Work': '#7C3AED' }, nextOffset: 2 });
     assert.deepEqual((await agentRead('gtd_list_contexts', { offset: firstContextPage.nextOffset })).names, ['Errands']);
     assert.deepEqual((await agentRead('gtd_browse_actions', { context: 'Errands' })).actions, []);
+    assert.deepEqual((await agentRead('gtd_browse_actions', { mode: 'all', contexts: ['Deep Work', 'Errands'] })).actions
+      .map((action: { text: string }) => action.text), ['Measure the boards', 'Pick up the tools']);
     const filtered = await harness.behavior.runCli(['actions', 'browse', '--mode', 'all', '--context', 'Errands', '--json']);
     assert.equal(filtered.exitCode, 0);
     assert.deepEqual(JSON.parse(filtered.stdout!).actions.map((action: { text: string }) => action.text), ['Pick up the tools']);
+    const multi = await harness.behavior.runCli(['actions', 'browse', '--contexts', '["Deep Work",null]', '--json']);
+    assert.deepEqual(JSON.parse(multi.stdout!).actions.map((action: { text: string }) => action.text), ['Measure the boards', 'Replace the filter']);
     const untagged = await harness.behavior.runCli(['actions', 'browse', '--no-context', '--json']);
     assert.deepEqual(JSON.parse(untagged.stdout!).actions.map((action: { text: string }) => action.text), ['Replace the filter']);
     const edit = (fields: object) => harness.behavior.callRpc('changeNoteAction', {

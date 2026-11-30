@@ -220,14 +220,16 @@ try {
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
       if (method === 'inventoryRevision') return route.fulfill({ json: { ok: true, result: watchRevision } });
       if (method === 'listContexts') return route.fulfill({ json: {
-        ok: true, result: { source: 'one', names: contextPickerEmpty ? [] : ['Anna', 'Deep Work', 'Errands'], complete: true },
+        ok: true, result: { source: 'one', names: contextPickerEmpty ? [] : ['Anna', 'Deep Work', 'Errands'],
+          colors: contextPickerEmpty ? {} : { Anna: '#DB2777', 'Deep Work': '#7C3AED', Errands: '#EA580C' }, complete: true },
       } });
       if (method === 'browseActions') {
         if (actionBrowseFailure) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
+        const learning = { id: 'Areas/Learning.md', title: 'Learning' };
         return route.fulfill({ json: { ok: true, result: { source: 'one', complete: true, nextComplete: true, actions: actionBrowseEmpty ? [] : [
-          { kind: 'project', id: projectId, title, line: 1, next: true, text: 'Measure boards [[Contexts/Deep Work]]' },
-          { kind: 'project', id: projectId, title, line: 2, next: false, text: 'Pick up tools [[Contexts/Errands]]' },
-          { kind: 'area', id: 'Areas/Learning.md', title: 'Learning', line: 1, next: true, text: 'Call the library' },
+          { kind: 'project', id: projectId, title, areas: [learning], line: 1, next: true, text: 'Measure boards [[Contexts/Deep Work]]' },
+          { kind: 'project', id: projectId, title, areas: [learning], line: 2, next: false, text: 'Pick up tools [[Contexts/Errands]]' },
+          { kind: 'area', ...learning, areas: [learning], line: 1, next: true, text: 'Call the library' },
         ] } } });
       }
       if (mode === 'loading') { await new Promise(r => setTimeout(r, 15000)); if (page.isClosed()) return; }
@@ -586,12 +588,29 @@ try {
       await heading('Actions').waitFor();
       await nav.getByText('Measure boards', { exact: true }).waitFor();
       await nav.getByText('Call the library', { exact: true }).waitFor();
+      const projectAction = nav.getByRole('listitem').filter({ hasText: 'Measure boards' }).first();
+      await projectAction.getByRole('link', { name: 'Learning' }).waitFor();
+      await projectAction.getByRole('link', { name: title }).waitFor();
+      const pillColor = locator => locator.evaluate(el => getComputedStyle(el).borderTopColor);
+      assert.equal(await pillColor(projectAction.locator('.gtd-context-pill')), 'rgb(124, 58, 237)');
       assert.equal(await nav.getByText('Pick up tools', { exact: true }).count(), 0);
-      await nav.getByLabel('Context', { exact: true }).selectOption({ label: 'Errands' });
+      const filterTrigger = nav.getByLabel('Filter by actions', { exact: true });
+      await filterTrigger.press('Enter');
+      const filters = nav.getByRole('group', { name: 'actions', exact: true });
+      await filters.getByRole('checkbox', { name: 'Errands' }).press('Space');
       await nav.getByText('No matching actions.').waitFor();
-      await nav.getByRole('button', { name: 'All Actions' }).press('Enter');
+      await filters.getByRole('radio', { name: 'All Actions' }).press('Space');
       await nav.getByText('Pick up tools', { exact: true }).waitFor();
+      await filters.getByRole('checkbox', { name: 'Deep Work' }).press('Space');
+      await nav.getByText('Measure boards', { exact: true }).waitFor();
+      assert.equal(await nav.getByText('Call the library', { exact: true }).count(), 0);
+      await filters.getByRole('checkbox', { name: 'No context' }).press('Space');
+      await nav.getByText('Call the library', { exact: true }).waitFor();
+      assert.equal(await pillColor(filters.getByText('Deep Work', { exact: true })), 'rgb(124, 58, 237)');
       await page.screenshot({ path: join(artifacts, `context-filter-${width}.png`) });
+      await filters.getByRole('checkbox', { name: 'No context' }).press('Escape');
+      assert.equal(await filterTrigger.evaluate(el => el.matches(':focus')), true);
+      assert.equal(await filters.isVisible(), false);
       actionBrowseFailure = true;
       await nav.getByRole('button', { name: 'Refresh', exact: true }).click();
       await nav.getByRole('alert').waitFor();
@@ -600,7 +619,7 @@ try {
       await nav.getByText('No matching actions.').waitFor();
       actionBrowseEmpty = false;
       await nav.getByRole('button', { name: 'Refresh', exact: true }).click();
-      await link(title).press('Enter');
+      await link(title).first().press('Enter');
       await heading(title).waitFor();
       const actions = nav.getByRole('region', { name: 'Actions' });
       await actions.getByLabel('Options for action Pack the tools').press('Enter');
@@ -611,7 +630,10 @@ try {
       await actions.getByRole('button', { name: 'Save', exact: true }).click();
       await actions.getByText('Action updated.').waitFor();
       assert.deepEqual(contextEdits.at(-1)?.contexts, ['Anna', 'Errands']);
+      assert.equal(await pillColor(actions.locator('.gtd-context-pill').getByText('Anna', { exact: true })), 'rgb(219, 39, 119)');
       contextPickerEmpty = true;
+      await page.reload();
+      await heading(title).waitFor();
       await actions.getByRole('button', { name: 'Add action', exact: true }).click();
       await actions.locator('.gtd-context-picker summary').press('Enter');
       await actions.getByText('Create context notes', { exact: false }).waitFor();

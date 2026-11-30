@@ -555,14 +555,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const { projects, areas } = await browseInventory(true, signal);
     const source = projects.source.id;
     const backend = backendFor(selection);
-    const owners = new Map<string, { kind: ActionTarget['kind']; id: string; title: string }>();
-    for (const { id, title, status } of projects.projects) {
-      if (status === 'active') owners.set(id, { id, title, kind: 'project' });
+    type BrowseRow = z.output<typeof rpcContract.browseActions.output>['actions'][number];
+    const owners = new Map<string, Pick<BrowseRow, 'kind' | 'id' | 'title' | 'areas'>>();
+    for (const project of projects.projects) {
+      const { id, title, status } = project;
+      if (status === 'active') owners.set(id, { id, title, kind: 'project',
+        areas: projectAreas(areas?.areas ?? [], project).map(({ id, title }) => ({ id, title })) });
     }
     for (const { id, title } of areas?.areas ?? []) {
-      if (id.endsWith('.md') && !owners.has(id)) owners.set(id, { id, title, kind: 'area' });
+      if (id.endsWith('.md') && !owners.has(id)) owners.set(id, { id, title, kind: 'area', areas: [{ id, title }] });
     }
-    const actions: z.output<typeof rpcContract.browseActions.output>['actions'] = [];
+    const actions: BrowseRow[] = [];
     const inventoryComplete = projects.complete && !!areas?.complete;
     let failures = 0;
     let nextFailures = 0;

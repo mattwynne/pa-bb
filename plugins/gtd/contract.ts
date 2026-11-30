@@ -1,7 +1,7 @@
 import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { actionContexts, contextName } from './core/contexts.ts';
+import { actionContexts, contextColor, contextName } from './core/contexts.ts';
 import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
 export const reference = z.object({
   source: z.string().min(1).max(1100),
@@ -113,12 +113,13 @@ export const rpcContract = defineRpcContract({
   },
   readNextAction: { input: reference, output: nextAction },
   listContexts: { input: z.null(), output: z.object({
-    source: reference.shape.source, names: z.array(contextName), complete: z.boolean(),
+    source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor), complete: z.boolean(),
   }).strict() },
   browseActions: { input: z.null(), output: z.object({
     source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(),
     actions: z.array(z.object({
       kind: actionTarget.shape.kind, id: reference.shape.id, title: z.string(),
+      areas: z.array(z.object({ id: reference.shape.id, title: z.string() }).strict()),
       line: actionLine.nullable(), text: standardText, next: z.boolean(),
     }).strict()),
   }).strict() },
