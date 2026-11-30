@@ -9,6 +9,8 @@ Use this for a user-requested Area-wide review or update. A direct request to ch
 
 **Update relationships** in the Area menu or an explicit request to update the Area authorizes incremental changes supported by the evidence. A request to review or report authorizes research only. Respect any limits the user sets. The lead owns writes and decisions. Research children are read-only.
 
+Keep the review at the level of who people are, how they fit into the Area or project, and what they broadly own. Focus on roles that help the user know whom to contact, consult, or rely on months later. Use meeting assignments and handoffs as evidence for those broader roles. Leave task ownership, document follow-up, and one-off assignments in the project records unless they establish or change a broader responsibility or the user asks for that detail.
+
 ## Reconnaissance and candidate research
 
 Verify the linked Area using `gtd_list_areas` and its exact source and ID. Follow all cursors and stop if the linked Area no longer resolves. Ask which Area the user means when multiple Areas fit.
@@ -29,6 +31,8 @@ Record candidate keys, child IDs, compact evidence pointers and write outcomes i
 
 As each handoff arrives, check the exact person, the target and the role against dated evidence. Prefer first-hand evidence and check for superseding decisions. A project-specific responsibility belongs on the project unless the evidence supports an Area role too. A removal requires affirmative evidence that it is warranted.
 
+Write roles that still make sense when the next meeting, handoff or milestone has passed. Use the enduring responsibility, such as partner liaison, when the evidence supports it. Keep dates and specific assignments in the evidence. Put the term or period in the role itself when it matters to interpretation, such as an interim appointment or a significant past contribution. Describe historical involvement as historical.
+
 For an authorized update, apply each sufficiently supported change as soon as it can be verified. Resolve or create the People note first, then save the relationship and read it back. Leave uncertain changes pending while other candidates proceed. For a read-only review, record the findings and report the material ones without writing.
 
 - Use the exact People folder and check for duplicates and aliases with complete scoped coverage before creating a missing People note. Recheck immediately before creation. Use `obsidian_create_note` with the exact connected vault and verified path. Start with the person's name, relevant project links and verified references. Add a brief public bio only when useful and supported by public evidence. Keep private material out of public copy. Leave optional profile details for a separate request when they do not affect the relationship review.
@@ -37,7 +41,7 @@ For an authorized update, apply each sufficiently supported change as soon as it
 
 ## Ask only for decisions that need the user
 
-Do the reasonable research first. Ask when a material identity, role, target or conflicting source leaves a decision that the user can resolve. Record gaps or optional work that can stand on its own without a question.
+Do the reasonable research first. Ask only when the answer could change who belongs in the relationship list or how a person's broad role is described. For example, clarify who is the ongoing contact for a partner organization when the sources disagree. Leave the question of who finished a particular agreement in the project records unless it affects that ongoing role. Apply the same filter when the user asks to be interviewed. Record material gaps that can stand on their own without a question.
 
 Show one open question in a visual card in the lead thread. Use the person's name and the exact Area or project in plain language. Include the current relationship, the possible change, the relevant dated evidence and links, what remains unclear, and the effect of each choice. Include any dependent People-note creation in the same decision with its proposed contents if it is material to the choice. Offer plain-language buttons and allow a typed correction. Keep later questions in thread storage until the current question is answered or skipped. Continue independent work without posting more approval requests. An answer applies only to the decision shown.
 
