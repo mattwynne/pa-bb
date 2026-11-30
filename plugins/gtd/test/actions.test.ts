@@ -80,6 +80,13 @@ test('the Actions view reads active projects and Areas and preserves context suf
       [['Measure the boards', 'in_progress'], ['Pick up the tools', 'todo']]);
     assert.deepEqual((await agentRead('gtd_browse_actions', { context: 'Deep Work' })).actions
       .map((action: { status: string }) => action.status), ['in_progress']);
+    const inProgress = await agentRead('gtd_browse_actions', { status: 'in_progress' });
+    assert.equal(inProgress.mode, 'all');
+    assert.deepEqual(inProgress.actions.map((action: { text: string }) => action.text), ['Nested task', 'Measure the boards', 'Replace the filter']);
+    assert.deepEqual((await agentRead('gtd_browse_actions', { status: 'in_progress', context: 'Errands' })).actions, []);
+    const cliInProgress = await harness.behavior.runCli(['actions', 'browse', '--status', 'in_progress', '--json']);
+    assert.equal(cliInProgress.exitCode, 0);
+    assert.deepEqual(JSON.parse(cliInProgress.stdout!).actions, inProgress.actions);
     const filtered = await harness.behavior.runCli(['actions', 'browse', '--mode', 'all', '--context', 'Errands', '--json']);
     assert.equal(filtered.exitCode, 0);
     assert.deepEqual(JSON.parse(filtered.stdout!).actions.map((action: { text: string }) => action.text), ['Pick up the tools']);

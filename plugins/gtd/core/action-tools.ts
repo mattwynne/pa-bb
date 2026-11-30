@@ -2,7 +2,7 @@ import { cliCommand, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk
 import { z } from 'zod';
 import { actionInputs, actionMarkers, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
 import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
-import { actionStatus, type rpcContract, type standardSaveResult } from '../contract.ts';
+import { actionStatus, openActionStatus, type rpcContract, type standardSaveResult } from '../contract.ts';
 
 type WriteResult = z.infer<typeof standardSaveResult> | {
   outcome: 'unchanged' | 'not_saved';
@@ -21,6 +21,7 @@ const offsetLimit = 10_000_000;
 const paging = z.object({ offset: z.number().int().min(0).max(offsetLimit).optional(), limit: z.number().int().min(1).max(200).optional() }).strict();
 const browseInput = paging.extend({
   mode: z.enum(['next', 'all']).optional(),
+  status: openActionStatus.optional().describe('Filter by open action status. Defaults to searching all open actions when supplied.'),
   context: contextName.nullable().optional().describe('Exact context name, null for actions with no context, or omit for all contexts.'),
   contexts: contextFilters.optional().describe('Match any of these exact context names. Include null to also match untagged actions.'),
 }).refine(input => input.context === undefined || input.contexts === undefined, 'Supply context or contexts.');
@@ -45,15 +46,18 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
   };
   const actions = async (input: z.input<typeof browseInput>, signal: AbortSignal) => {
     const { source, complete, nextComplete, actions: all } = await ports.browseActions(signal);
-    const mode = input.mode ?? 'next';
+    const mode = input.mode ?? (input.status ? 'all' : 'next');
     const selected = input.contexts ?? (input.context === undefined ? [] : [input.context]);
     const rows = all.flatMap(action => {
       const { body, names } = splitActionContexts(action.text);
-      return (mode === 'all' || action.next) && matchesActionContexts(names, selected)
+      return (mode === 'all' || action.next)
+        && (input.status === undefined || action.status === input.status)
+        && matchesActionContexts(names, selected)
         ? [{ ...action, text: body, contexts: names }] : [];
     });
     const { items, nextOffset } = page(rows, input);
-    return { source, complete: mode === 'next' ? nextComplete : complete, mode, actions: items, nextOffset };
+    const coverageComplete = mode === 'next' && input.status === undefined ? nextComplete : complete;
+    return { source, complete: coverageComplete, mode, actions: items, nextOffset };
   };
   const failure = 'Could not read the GTD list. Check the configured Obsidian source and try again.';
   function register<T>(name: string, parameters: z.ZodType<T>, description: string,
@@ -66,7 +70,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
   register(actionBrowseToolNames[0], paging,
     'List Obsidian context note names and their configured colors. Pass nextOffset as offset until null. Use exact names to tag actions.', contexts);
   register(actionBrowseToolNames[1], browseInput,
-    'List todo and in-progress GTD actions across active projects and Areas. Defaults to Next Actions. A text-only fallback can return a null status. Filter by any of the selected exact context names, with null for untagged. Pass nextOffset as offset with the same filters until null. For edits, get a fresh note version from gtd_list_actions.', actions);
+    'List todo and in-progress GTD actions across active projects and Areas. Defaults to Next Actions. Supply status to filter all open actions unless mode is also specified. A text-only fallback can return a null status. Filter by any of the selected exact context names, with null for untagged. Pass nextOffset as offset with the same filters until null. For edits, get a fresh note version from gtd_list_actions.', actions);
 
   const options = {
     offset: { type: 'integer', min: 0, max: offsetLimit, description: 'Continue from the returned nextOffset' },
@@ -88,7 +92,8 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
     } }),
     'actions browse': cliCommand({ summary: 'Browse open actions across GTD projects and Areas', options: {
       ...options,
-      mode: { type: 'enum', values: ['next', 'all'], description: 'Choose next actions (default) or all open actions' },
+      mode: { type: 'enum', values: ['next', 'all'], description: 'Choose next actions or all open actions' },
+      status: { type: 'enum', values: openActionStatus.options, description: 'Filter open actions by status, across all open actions by default' },
       context: { type: 'string', description: 'Filter by exact context note name without .md' },
       contexts: { type: 'string', description: 'JSON array of exact context names to match, with null for untagged actions' },
       'no-context': { type: 'boolean', description: 'Show actions with no context' },

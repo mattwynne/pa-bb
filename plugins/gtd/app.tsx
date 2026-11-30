@@ -351,7 +351,7 @@ function ActionsPanel() {
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
-  const [mode, setMode] = useState<'next' | 'all'>('next');
+  const [mode, setMode] = useState<'next' | 'all' | 'in_progress'>('next');
   const [selected, setSelected] = useState<(string | null)[]>([]);
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{ data?: ActionsView; error?: boolean }>({});
@@ -377,7 +377,9 @@ function ActionsPanel() {
     ...actions.flatMap(action => action.names),
     ...selected.filter(name => name !== null),
   ])].sort((a, b) => a.localeCompare(b));
-  const rows = actions.filter(action => (mode === 'all' || action.next) && matchesActionContexts(action.names, selected));
+  const rows = actions.filter(action => (mode !== 'next' || action.next)
+    && (mode !== 'in_progress' || action.status === 'in_progress')
+    && matchesActionContexts(action.names, selected));
   const toggleContext = (name: string | null) => setSelected(current =>
     current.includes(name) ? current.filter(value => value !== name) : [...current, name]);
   const loading = !data && !error;
@@ -394,6 +396,7 @@ function ActionsPanel() {
               <legend>Show</legend>
               <FilterOption type="radio" name={modeGroup} label="Next Actions" checked={mode === 'next'} onChange={() => setMode('next')} />
               <FilterOption type="radio" name={modeGroup} label="All Actions" checked={mode === 'all'} onChange={() => setMode('all')} />
+              <FilterOption type="radio" name={modeGroup} label="In progress" checked={mode === 'in_progress'} onChange={() => setMode('in_progress')} />
             </fieldset>
             <fieldset className="gtd-action-filter-group">
               <legend>Contexts</legend>
@@ -408,7 +411,7 @@ function ActionsPanel() {
       </header>
       {(contextError || (catalog && (!catalogMatches || !catalog.complete))) &&
         <p role="status">Some contexts could not be loaded. Use Refresh to try again.</p>}
-      {data && !(mode === 'all' ? data.complete : data.nextComplete) &&
+      {data && !(mode === 'next' ? data.nextComplete : data.complete) &&
         <p role="status">Some actions could not be loaded. Use Refresh to try again.</p>}
       {loading ? <p role="status">Loading actions…</p>
         : error ? <p role="alert">Could not load actions. Check your GTD vault settings and try again.</p>

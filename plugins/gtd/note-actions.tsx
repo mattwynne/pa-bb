@@ -13,7 +13,9 @@ type Snapshot = z.output<typeof rpcContract.readNoteActions.output>;
 type Change = z.input<typeof rpcContract.changeNoteAction.input>['change'];
 type UndoCompletion = Extract<Change, { operation: 'undoCompletion' }>;
 const undoToastDuration = 10_000;
-const actionFilters = { open: 'Open', done: 'Done', all: 'All' } as const;
+const actionFilters = { open: 'Open', in_progress: 'In progress', done: 'Done', all: 'All' } as const;
+const nextActionStatus: Record<ActionStatus, ActionStatus> = { todo: 'in_progress', in_progress: 'done', done: 'todo' };
+const actionStatusLabel: Record<ActionStatus, string> = { todo: 'Move to todo', in_progress: 'Mark in progress', done: 'Mark done' };
 type ActionFilter = keyof typeof actionFilters;
 
 export function NoteActions({ kind, source, id, revision, startingThread, startThread, refreshProjects }: z.input<typeof rpcContract.readNoteActions.input> & {
@@ -105,7 +107,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   };
   const canWrite = readState === 'ready' && !pending && !uncertainId && !exiting;
   const canChangeRows = canWrite && !editTarget;
-  const matchesFilter = (state: ActionStatus) => filter === 'all' || (state === 'done') === (filter === 'done');
+  const matchesFilter = (state: ActionStatus) => filter === 'all' || (filter === 'open' ? state !== 'done' : state === filter);
   const save = async (change: Change, trigger?: HTMLElement) => {
     const undo = change.operation === 'undoCompletion';
     if ((!undo && !canWrite) || saving.current || uncertainId) return;
@@ -322,7 +324,12 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const validDraft = actionText.safeParse(draft);
   const validContexts = actionContexts.safeParse(contexts);
   const actions = (exiting?.snapshot ?? snapshot)?.actions.filter(action => matchesFilter(action.status)) ?? [];
-  const empty = filter === 'done' ? 'No done actions.' : snapshot?.actions.length ? 'No open actions.' : 'No actions recorded.';
+  const empty = {
+    open: snapshot?.actions.length ? 'No open actions.' : 'No actions recorded.',
+    in_progress: 'No actions in progress.',
+    done: 'No done actions.',
+    all: 'No actions recorded.',
+  }[filter];
   return <FoldableSection title="Actions" className="gtd-note-actions" tools={
     hasNote && <FilterControls label="Action status" action={
       <button type="button" ref={addButton} className="gtd-row-action" aria-label="Add action" title="Add action"
@@ -382,13 +389,13 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                 <div className="gtd-action-content">
                   <label className="gtd-action-checkbox">
                     <input type="checkbox" aria-labelledby={label} aria-describedby={inProgress ? `${label}-status` : undefined}
-                      checked={complete} aria-disabled={!canChangeRows}
+                      checked={complete} aria-disabled={!canChangeRows} title={actionStatusLabel[nextActionStatus[state]]}
                       ref={node => { if (node) node.indeterminate = inProgress; }}
                       onClick={event => { if (!canChangeRows) event.preventDefault(); }}
                       onChange={event => {
                         event.currentTarget.indeterminate = inProgress;
                         void save({ operation: 'edit', line: action.line, version: snapshot.version,
-                          status: complete ? 'todo' : 'done' }, event.currentTarget);
+                          status: nextActionStatus[state] }, event.currentTarget);
                       }} />
                   </label>
                   <div className="gtd-note-actions-text"><div id={label}><Markdown content={body} /></div>
