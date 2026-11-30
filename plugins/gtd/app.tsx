@@ -450,16 +450,22 @@ function useComposerRecord({ threadId }: ExperimentalThreadContextSegmentInput) 
 
 function ComposerRecordSummary({ input, kind }: { input: ExperimentalThreadContextSegmentInput; kind: 'Project' | 'Area' }) {
   const record = useComposerRecord(input);
+  const inventory = useInventory(true, record?.kind === 'Project' && kind === 'Project');
   if (record?.kind !== kind) return null;
-  const namePath = kind === 'Area' ? record.id.replace(/\/$/, '') : record.id;
-  const name = namePath.split('/').at(-1);
-  const title = (record.id.endsWith('/') ? name : name?.replace(/\.md$/, '')) || record.id;
-  const label = `GTD ${kind} ${title}`;
-  return <PanelLink className="gtd-composer-record" destination={recordDestination(record.panel, record.source, record.id)}
-    aria-label={label} title={label}>
+  const project = kind === 'Project' && inventory.source === record.source
+    ? inventory.projects.find(item => item.id === record.id) : undefined;
+  const areas = projectAreas(inventory.areas, project);
+  const name = record.id.replace(/\/$/, '').split('/').at(-1);
+  const title = project?.title ?? ((record.id.endsWith('/') ? name : name?.replace(/\.md$/, '')) || record.id);
+  return <span className="gtd-composer-record">
     <Icon name="ListTodo" aria-hidden="true" />
-    <span>GTD {kind} <span className="gtd-composer-record-title">{title}</span></span>
-  </PanelLink>;
+    {areas.map((area, index) => <React.Fragment key={area.id}>
+      {index > 0 && <span aria-hidden="true">·</span>}
+      <PanelLink destination={recordDestination('areas', record.source, area.id)} title={area.title}>{area.title}</PanelLink>
+    </React.Fragment>)}
+    {areas.length > 0 && <span aria-hidden="true">/</span>}
+    <PanelLink destination={recordDestination(record.panel, record.source, record.id)} title={title}>{title}</PanelLink>
+  </span>;
 }
 
 function ThreadRow({ thread, showArchived }: { thread: PluginSidebarThread; showArchived?: boolean }) {
@@ -886,7 +892,7 @@ export default definePluginApp(app => {
   app.slots.navPanel({ id: 'actions', path: 'actions', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: ActionsPanel });
   for (const kind of ['Project', 'Area'] as const) app.slots.experimental_threadContextSegment({
-    id: `gtd-${kind.toLowerCase()}`, title: `GTD ${kind}`, group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 20,
+    id: `gtd-${kind.toLowerCase()}`, title: kind, group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 20,
     useVisible: input => useComposerRecord(input)?.kind === kind,
     summary: input => <ComposerRecordSummary input={input} kind={kind} />,
   });
