@@ -116,6 +116,28 @@ when the preserved BB copy matches its predecessor. This case requires an
 explicit resolution. When evidence is incomplete, use `conflictFailure` and
 `conflictNextAction` to identify the problem and the available follow-up.
 
+### Merge one note from files
+
+After checking exact-path status, use this command to resolve one eligible
+Markdown conflict in a connected filesystem vault:
+
+```sh
+bb obsidian merge-conflict --vault-id '<vault-id>' --path 'Folder/Note.md'
+```
+
+The command uses the existing one-sided addition shortcut. For divergent
+copies, it runs the server's signed-in Codex CLI on Linux with a restricted
+filesystem profile. Shell tools can read the two temporary inputs and write
+the merge in a separate temporary output directory. The worker examines the
+two copies directly because the resolver has no verified common ancestor.
+Each input and the result can be up to 1 MiB. The worker has three minutes.
+
+The command reports an operation ID and a bounded outcome. Before publishing,
+Obsidian checks the result and revalidates the inspected conflict and both
+hashes. A successful resolution is local and follows the normal receipt and
+iCloud sync path. If the command reports an unconfirmed outcome, inspect the
+operation receipt and exact conflict before retrying.
+
 ### Clear an identical orphaned duplicate
 
 Exact-path `obsidian_status` can return `orphanedDuplicate` alongside
@@ -168,8 +190,10 @@ an iCloud listing at the time of the check. A synced client can update later.
   - A file that isn't a note, such as `.obsidian/workspace.json`, keeps its
     newest version.
   Removed copies reach iCloud's Recently Deleted through the next sync. A
-  conflict that can't be settled, such as an ambiguous set, a note over 60,000
-  characters or a rejected merge, is left in place and retried after an hour.
+  conflict that can't be settled, such as an ambiguous set, a divergent note
+  pair over 60,000 characters combined or a rejected merge, is left in place and
+  retried after an hour. File-based resolution runs only through the explicit
+  `merge-conflict` command.
 - Durable filesystem receipts record operation IDs, hashes and inode evidence
   in Obsidian's private storage. They contain metadata only. Uncertain
   operations are inspected by ID without replaying the file mutation.

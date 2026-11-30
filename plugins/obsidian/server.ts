@@ -15,8 +15,10 @@ import { MarkdownNotes } from './adapters/markdown-notes.ts';
 import { sectionLinks } from './core/section-links.ts';
 import { bbState } from './adapters/bb-state.ts';
 import { diagnosticLogger } from './adapters/diagnostic-log.ts';
-import { ConflictSweeper, SweepTrigger, type Merge } from './adapters/conflict-sweeper.ts';
+import { ConflictSweeper, SweepTrigger, resolveNoteConflict, type Merge } from './adapters/conflict-sweeper.ts';
 import { agentMerge } from './adapters/conflict-merge.ts';
+import { fileMerge } from './adapters/file-conflict-merge.ts';
+import { validateNotePath } from './adapters/local-notes.ts';
 export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCatalog; files: VaultFiles; parser?: NoteParser; repository?: StateRepository; merge?: Merge }) {
   const diagnose = diagnosticLogger(message => bb.log.warn(message)); const parser = dependencies?.parser ?? new MarkdownNotes();
   const settings = bb.settings.define({
@@ -163,7 +165,35 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
     async remove({ vaultId }, context) { clientOnly(context); try { await admission.run(() => service.remove(vaultId)); return await service.status(); } catch (error) { if (!(error instanceof VaultError && error.diagnosticReported)) diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable'); throw new Error('Removal was not confirmed. Check again after the current operation finishes. Notes and iCloud settings were not deleted.'); } },
     async recovery(input, context) { clientOnly(context); try { const result = await admission.run(() => service.recover(input)); return { operationId: result.operationId, receipt: result.receipt, message: result.message }; } catch (error) { if (!(error instanceof VaultError && error.diagnosticReported)) diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable'); throw new Error('Resolution was not confirmed. Inspect the exact operation receipt and conflict again; do not repeat it blindly.'); } },
   });
-  bb.cli.register(defineCli({ name: 'obsidian', summary: 'Obsidian receipt recovery', commands: {
+  const mergeFiles = fileMerge();
+  bb.cli.register(defineCli({ name: 'obsidian', summary: 'Obsidian conflict resolution and receipt recovery', commands: {
+    'merge-conflict': cliCommand({
+      summary: 'Resolve one exact Markdown conflict using an isolated file worker when needed',
+      options: {
+        'vault-id': { type: 'string', required: true, description: 'Exact connected vault ID' },
+        path: { type: 'string', required: true, description: 'Exact vault-relative path to the canonical Markdown note' },
+      },
+      async run({ options }, context) {
+        const operationId = randomUUID();
+        const signal = context.signal ? AbortSignal.any([context.signal, sweepStop.signal]) : sweepStop.signal;
+        let outcome: string;
+        try {
+          outcome = await admission.run(async () => {
+            const path = validateNotePath(options.path);
+            const { vault, targets } = icloud.conflictAccess();
+            const target = targets.find(candidate => candidate.mirrorId === options['vault-id']);
+            if (!vault || !target) throw new VaultError('unavailable');
+            return resolveNoteConflict(vault, target, path, mergeFiles, signal, operationId, true);
+          });
+        } catch (error) {
+          outcome = error instanceof VaultError && /^[a-z_]{1,32}$/.test(error.category) ? error.category : 'unavailable';
+        }
+        const output = JSON.stringify({ operationId, outcome });
+        if (['merged', 'kept_local', 'kept_icloud', 'gone'].includes(outcome)) return { exitCode: 0, stdout: output };
+        bb.log.warn(`Obsidian conflict_merge ${outcome}`);
+        return { exitCode: 1, stdout: output, stderr: 'Resolution not confirmed. Inspect the operation receipt and exact conflict before attempting it again.' };
+      },
+    }),
     'recovery-needed': cliCommand({ summary: 'Check for outstanding local receipts without opening any notes', async run(_, context) {
       try {
         const scope = service.receiptScope();

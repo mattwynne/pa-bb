@@ -32,6 +32,21 @@ export function keepsSharedLines(local: string, icloud: string, merged: string) 
   return merged.trim().length > 0 || (!local.trim() && !icloud.trim());
 }
 
+export async function resolveNoteConflict(vault: Pick<Vault, 'conflictVersions' | 'resolve'>, target: Target,
+  path: string, merge: Merge, signal: AbortSignal, operationId: string, manual = false) {
+  if (signal.aborted) throw new VaultError('cancelled');
+  const versions = await vault.conflictVersions(target.mirrorId, target.revision, path, manual);
+  if (!versions) return 'gone';
+  const { local, icloud } = versions;
+  const plain = plainResolution(local.text, icloud.text);
+  const text = plain ? undefined : await merge({ path, local, icloud }, signal);
+  if (text !== undefined && !keepsSharedLines(local.text, icloud.text, text)) return 'rejected';
+  if (signal.aborted) throw new VaultError('cancelled');
+  await vault.resolve({ ...target, path, operationId, token: versions.token,
+    expectedLogicalHash: local.hash, expectedIncomingHash: icloud.hash, choice: plain ?? 'replace', text });
+  return plain === 'keep_local' ? 'kept_local' : plain === 'accept_incoming' ? 'kept_icloud' : 'merged';
+}
+
 // Resolves sync conflict copies in connected vaults without user setup. Notes
 // are merged; other files keep their newest version. A conflict the sweeper
 // cannot settle is retried after an hour.
@@ -51,28 +66,15 @@ export class ConflictSweeper {
         if ((this.deferred.get(key) ?? 0) > this.clock()) continue;
         const kind = path.endsWith('.md') ? 'note' : 'file';
         let outcome: string;
-        try { outcome = kind === 'note' ? await this.note(target, path, signal) : await this.vault.keepNewest(target.mirrorId, target.revision, path); }
+        try { outcome = kind === 'note'
+          ? await resolveNoteConflict(this.vault, target, path, this.merge, signal, randomUUID())
+          : await this.vault.keepNewest(target.mirrorId, target.revision, path); }
         catch (error) { outcome = error instanceof VaultError ? error.category : 'unavailable'; }
         if (!['merged', 'kept_local', 'kept_icloud', 'kept_newest', 'gone'].includes(outcome)) this.deferred.set(key, this.clock() + 60 * 60_000);
         else this.deferred.delete(key);
         this.report(outcome, kind);
       }
     }
-  }
-
-  private async note(target: Target, path: string, signal: AbortSignal) {
-    const versions = await this.vault.conflictVersions(target.mirrorId, target.revision, path);
-    if (!versions) return 'gone';
-    const { local, icloud } = versions;
-    const plain = plainResolution(local.text, icloud.text);
-    let text: string | undefined;
-    if (!plain) {
-      text = await this.merge({ path, local, icloud }, signal);
-      if (!keepsSharedLines(local.text, icloud.text, text)) return 'rejected';
-    }
-    await this.vault.resolve({ ...target, path, operationId: randomUUID(), token: versions.token,
-      expectedLogicalHash: local.hash, expectedIncomingHash: icloud.hash, choice: plain ?? 'replace', text });
-    return plain === 'keep_local' ? 'kept_local' : plain === 'accept_incoming' ? 'kept_icloud' : 'merged';
   }
 }
 

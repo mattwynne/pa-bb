@@ -278,13 +278,13 @@ export class FilesystemVault {
   }
 
   // Both versions of a conflicted note, with a token for resolve().
-  conflictVersions(mirrorId: string, revision: number, path: string) {
+  conflictVersions(mirrorId: string, revision: number, path: string, manual = false) {
     return this.access(mirrorId, revision, async root => {
       const target = { mirrorId, revision, path };
-      const conflict = await this.conflict(root, target, false);
+      const conflict = await this.conflict(root, target, manual);
       if (!conflict) return null;
       const version = (o: NonNullable<Observed>) => ({ text: o.text, hash: o.hash, modifiedMs: o.info.mtimeMs });
-      return { token: await this.issueToken(root, target, conflict, false),
+      return { token: await this.issueToken(root, target, conflict, manual),
         local: version(conflict.logical), icloud: version(conflict.incoming) };
     });
   }
