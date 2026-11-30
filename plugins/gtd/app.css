@@ -133,6 +133,8 @@
 .gtd-menu { position: relative; }
 .gtd-menu-items { display: grid; min-width: max-content; padding: 4px; background: var(--popover); color: var(--popover-foreground, var(--foreground)); position: absolute; right: 0; z-index: 10; border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 2px 8px #0003; }
 .gtd-nav .gtd-menu-items button { border: 0; text-align: start; }
+.gtd-row-menu-items button { display: flex; align-items: center; gap: 8px; }
+.gtd-row-menu-items button > svg { width: 16px; height: 16px; flex: none; }
 .gtd-filter label:hover { background: var(--accent); }
 .gtd-filter .gtd-menu-items { top: calc(100% + 4px); min-width: 10rem; }
 .gtd-filter label { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 4px 10px; border-radius: 4px; cursor: pointer; }

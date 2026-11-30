@@ -396,19 +396,19 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                     <ContextLabels names={names} colors={contextCatalog?.source === source ? contextCatalog.colors : undefined} />
                   </div>
                   <RowActions label={`Options for action ${body}`} actions={[{
-                    label: 'Start a thread', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
+                    label: 'Start a thread', icon: 'MessageSquarePlus', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
                     run: () => startThread({ line: action.line, version: snapshot.version, refresh }),
                   }, {
-                    label: 'Create project', disabled: !canWrite || editing,
+                    label: 'Create project', icon: 'FolderPlus', disabled: !canWrite || editing,
                     run: trigger => void suggestProject(action, snapshot.version, trigger),
-                  }, { label: 'Edit…', disabled: !canWrite || editing, run: trigger => {
+                  }, { label: 'Edit…', icon: 'Edit', disabled: !canWrite || editing, run: trigger => {
                     setEditTarget({ line: action.line, version: snapshot.version, trigger });
                     setDraft(body);
                     setContexts(names);
                     setError('');
                     setNotice('');
                   } }, {
-                    label: inProgress ? 'Move to todo' : 'Mark in progress', disabled: !canChangeRows,
+                    label: inProgress ? 'Move to todo' : 'Mark in progress', icon: inProgress ? 'Circle' : 'Play', disabled: !canChangeRows,
                     run: trigger => void save({ operation: 'edit', line: action.line, version: snapshot.version,
                       status: inProgress ? 'todo' : 'in_progress' }, trigger),
                   }]} />

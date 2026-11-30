@@ -731,21 +731,22 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     const prefix = root ? `${root}/` : '';
     if (!id.startsWith(prefix)) return [];
     const url = `obsidian://open?vault=${encodeURIComponent(vault)}&file=${encodeURIComponent(id.slice(prefix.length))}`;
-    return [{ label: 'Open in Obsidian', run: () => {
+    return [{ label: 'Open in Obsidian', icon: 'ExternalLink', run: () => {
       if (!navigate.openUrl(url)) setNotice('This BB client could not open the Obsidian link.');
     } }];
   };
   const areaActions: RowAction[] = area ? [
     ...obsidianActions(area.id),
-    { label: 'Update relationships', disabled: !!busy, run: () => newThread(area, 'area', 'relationship-review') },
+    { label: 'Update relationships', icon: 'UserRound', disabled: !!busy, run: () => newThread(area, 'area', 'relationship-review') },
   ] : [];
   const projectMenu = (project: Project) => {
     const disabled = !!busy || !project.id.endsWith('.md');
     return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
       ...obsidianActions(project.id),
-      { label: 'Rename…', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
-      ...(eligibleAreas.length || projectAreaIds(project).length ? [{ label: 'Edit Areas…', disabled: disabled || partial, run: (trigger: HTMLElement) => setProjectAction({ kind: 'area', project, trigger }) }] : []),
-      { label: project.status === 'done' ? 'Archive linked threads' : 'Mark as done', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
+      { label: 'Rename…', icon: 'Edit', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
+      ...(eligibleAreas.length || projectAreaIds(project).length ? [{ label: 'Edit Areas…', icon: 'FolderEdit', disabled: disabled || partial, run: (trigger: HTMLElement) => setProjectAction({ kind: 'area', project, trigger }) }] : []),
+      { label: project.status === 'done' ? 'Archive linked threads' : 'Mark as done',
+        icon: project.status === 'done' ? 'Archive' : 'Check', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
     ]} />;
   };
   return <section className="gtd-nav" aria-label="Personal GTD projects" ref={nav}
