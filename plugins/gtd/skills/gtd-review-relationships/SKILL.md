@@ -41,6 +41,8 @@ Do the reasonable research first. Ask when a material identity, role, target or 
 
 Show one open question in a visual card in the lead thread. Use the person's name and the exact Area or project in plain language. Include the current relationship, the possible change, the relevant dated evidence and links, what remains unclear, and the effect of each choice. Include any dependent People-note creation in the same decision with its proposed contents if it is material to the choice. Offer plain-language buttons and allow a typed correction. Keep later questions in thread storage until the current question is answered or skipped. Continue independent work without posting more approval requests. An answer applies only to the decision shown.
 
+For an identity question, put the proposed person's direct profile link, such as LinkedIn, a team page or a portfolio, inside the card above the answer buttons. Include any relevant public detail that helps distinguish the person, and link separately to the dated project record that names them. Explain what connects the two and what is still missing. If there are plausible alternatives, show the same evidence for each. If a profile is unavailable, say so and include the best links you have for identifying the person. Label an unverified profile as a possible match.
+
 ## Close the review
 
 After each answer or skip, record the decision and verify any resulting save. Reopen the saved review record in the same turn. Continue outstanding work, including dependent links and uncertain saves, using fresh reads and existing receipts. Then present the next material question if one is ready. A save confirmation alone leaves the user without a next step.
