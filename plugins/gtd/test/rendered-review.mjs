@@ -43,7 +43,7 @@ if (native) {
 const fd = openSync(join(root, 'server.log'), 'w', 0o600);
 const server = spawn(process.execPath, [join(bb, 'server/dist/index.js')], { env, cwd: root, stdio: ['ignore', fd, fd] }); closeSync(fd);
 const cli = async (...args) => (await exec(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args], { env, cwd: root, timeout: 120000 })).stdout;
-let browser;
+let browser, daemon;
 const ref = { source: 'one', id: 'Projects/Learn woodworking.md' };
 const source = { backend: 'obsidian', id: 'one', name: 'Synthetic vault', obsidian: { vault: 'Synthetic vault', root: '' }, scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null };
 const projectNote = legacyTitle => `---\ntitle: ${legacyTitle}\narea: Areas/Learning.md\n---\n`;
@@ -118,7 +118,24 @@ try {
   assert.match(await cli('plugin', 'logs', 'gtd', '-n', '5'), /GTD list unconfigured/);
   console.log('Runtime checks: Obsidian status and property-write caller refusal, GTD unconfigured guard and bounded diagnostic verified.');
   if (native || peoplePreview) await connectSyntheticVault(pkg);
-  // The disposable host has no coding agent to complete first-run onboarding.
+  if (peoplePreview) {
+    const log = openSync(join(root, 'daemon.log'), 'w', 0o600);
+    daemon = spawn(process.execPath, [join(bb, 'dist/bb-app.js'), 'host-daemon', 'join', '--server-url', base],
+      { env, cwd: root, stdio: ['ignore', log, log] });
+    closeSync(log);
+    await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
+      id: 'gtd-review', displayName: 'Synthetic GTD review', command: process.execPath,
+      args: [fileURLToPath(new URL('./mention-review-agent.mjs', import.meta.url))],
+    }]));
+    await cli('settings', 'general', 'defaultProviderId', 'acp-gtd-review');
+    let connected = false;
+    for (let i = 0; i < 60; i++) {
+      if (JSON.parse(await cli('machine', 'list', '--json')).some(host => host.status === 'connected')) { connected = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    assert.ok(connected, 'Synthetic BB host daemon connected');
+  }
+  // Skip first-run onboarding inside the disposable host.
   await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
   const setPreference = (key, value) => cli('settings', 'ui', 'set', key, value);
   await setPreference('sidebar.chronologicalSort', 'updated');
@@ -132,7 +149,7 @@ try {
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390 });
     page.setDefaultTimeout(12000);
-    let avatarSearches = 0;
+    let avatarSearches = 0, bioSearches = 0;
     if (mode === 'person-avatar') await writeFile(join(vault, avery.id), exampleNote);
     const errors = []; const consoleErrors = []; page.on('pageerror', error => errors.push(error.message)); page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
     const projectEmoji = mode === 'project-actions' && width === 390 ? '👩🏽‍🚀' : '';
@@ -236,8 +253,13 @@ try {
       if (native) return route.continue();
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
       if (mode === 'person-avatar' && (method === 'readPerson' || method === 'savePersonAvatar')) return route.continue();
+      if (mode === 'person-avatar' && method === 'draftPersonBio') {
+        if (++bioSearches === 1) return route.fulfill({ json: { ok: true, result: { outcome: 'insufficient_evidence' } } });
+        return route.continue();
+      }
+      if (mode === 'person-avatar' && method === 'savePersonBio') return route.continue();
       if (mode === 'person-avatar' && method === 'lookupPersonAvatar') {
-        assert.deepEqual(input, { ...avery, organization: 'Example Robotics' });
+        assert.deepEqual(input, avery);
         const candidates = ++avatarSearches === 1 ? ['Staff profile', 'Conference profile'].map((label, index) => ({
           id: `00000000-0000-4000-8000-00000000000${index}`, provider: 'brave', label,
           thumbnail: { mime: 'image/gif', base64: previewPhoto(index ? [122, 85, 153] : [48, 120, 104]) }, source: `https://example.org/avery/${index}`,
@@ -649,7 +671,7 @@ try {
       await profile.getByText('No photo candidates found.', { exact: false }).waitFor();
       await profile.getByText('Brave Image Search is unavailable.', { exact: false }).waitFor();
       await profile.getByLabel('Choose image file').setInputFiles({ name: 'avery.gif', mimeType: 'image/gif', buffer: Buffer.from(avatarBase64, 'base64') });
-      await profile.getByLabel('Photo source page (optional)').fill('https://example.org/staff/avery');
+      await profile.getByLabel('Photo source page (optional)').fill('https://example.test/staff/avery');
       await profile.getByRole('button', { name: 'Save image' }).press('Enter');
       await profile.getByText('Photo saved in Obsidian.').waitFor();
       const image = profile.locator('.gtd-person-heading img');
@@ -659,8 +681,38 @@ try {
       const filename = /!\[Avatar\]\(<\.\/(avatar-[a-f0-9]{64}\.gif)>\)/.exec(stored)?.[1];
       assert.ok(filename);
       assert.deepEqual(await readFile(join(vault, 'People', filename)), Buffer.from(avatarBase64, 'base64'));
-      assert.match(stored, /https:\/\/example.org\/staff\/avery/);
+      assert.match(stored, /https:\/\/example.test\/staff\/avery/);
       await page.screenshot({ path: join(artifacts, `person-saved-${width}.png`) });
+      const draftBio = profile.getByRole('button', { name: 'Draft bio' });
+      const editor = profile.getByRole('textbox', { name: 'Bio draft' });
+      const saveBio = profile.getByRole('button', { name: 'Save bio' });
+      await draftBio.press('Enter');
+      await profile.getByText(/Public sources did not establish a bio/).waitFor();
+      assert.equal(await saveBio.count(), 0);
+      await draftBio.press('Enter');
+      await editor.waitFor({ timeout: 90000 });
+      assert.equal(await editor.evaluate(el => el === document.activeElement), true);
+      assert.equal(await profile.getByRole('link', { name: /Synthetic council board/ }).getAttribute('href'), 'https://example.org/board/avery');
+      assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await page.screenshot({ path: join(artifacts, `person-bio-review-${width}.png`) });
+      const path = join(vault, avery.id);
+      assert.equal(await readFile(path, 'utf8'), stored);
+      await writeFile(path, stored + '\nVerified synthetic edit.\n');
+      await saveBio.press('Enter');
+      await profile.getByText(/The People note changed. Draft a new bio/).waitFor();
+      assert.doesNotMatch(await readFile(path, 'utf8'), /^bio:/m);
+      await draftBio.press('Enter');
+      await editor.waitFor({ timeout: 90000 });
+      const editedBio = 'Avery Chen is a director of the North Shore Arts Council.';
+      await editor.fill(editedBio);
+      await saveBio.press('Enter');
+      await profile.getByText('Bio saved in Obsidian.').waitFor();
+      await profile.getByText(editedBio, { exact: true }).waitFor();
+      assert.equal(await profile.getByLabel('Public organization or context').inputValue(), 'North Shore Arts Council');
+      const withBio = await readFile(path, 'utf8');
+      assert.ok(withBio.includes(editedBio));
+      assert.ok(withBio.endsWith('Verified synthetic edit.\n'));
+      await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
       await profile.getByRole('link', { name: 'Areas', exact: true }).press('Enter');
       await openLearning();
       await link('Learn woodworking').press('Enter');
@@ -671,7 +723,7 @@ try {
       await image.waitFor();
       assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
       assert.deepEqual(errors, []);
-      console.log(`person-avatar ${width}: rendered and checked with a synthetic vault attachment`);
+      console.log(`person-avatar and bio ${width}: rendered and checked with a synthetic vault and research agent`);
       await page.close();
       continue;
     }
@@ -1831,14 +1883,17 @@ try {
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({
     rendered: true, reviewedModes, widths: [1280, 390],
     runtimeReads: ['obsidian.status (empty vaults)', 'obsidian.writeProperties caller refusal before note access', 'gtd.projects (unconfigured)', 'bounded GTD read diagnostic'],
-    accountWrites: false, providerRuns: false,
+    accountWrites: false, providerRuns: peoplePreview ? 'synthetic only' : false,
   }));
   console.log(`Evidence: ${artifacts}`);
 } catch (error) {
   await copyFile(join(root, 'server.log'), join(artifacts, 'server.log'));
+  if (daemon) await copyFile(join(root, 'daemon.log'), join(artifacts, 'daemon.log'));
   console.error(`Disposable BB diagnostics: ${artifacts}`);
   throw error;
 } finally {
-  await browser?.close(); server.kill('SIGTERM'); await Promise.race([new Promise(r => server.once('exit', r)), new Promise(r => setTimeout(r, 10000))]);
+  await browser?.close();
+  daemon?.kill('SIGTERM');
+  server.kill('SIGTERM'); await Promise.race([new Promise(r => server.once('exit', r)), new Promise(r => setTimeout(r, 10000))]);
   if (server.exitCode === 0) await rm(root, { recursive: true, force: true }); else console.error('Retained disposable root:', root);
 }

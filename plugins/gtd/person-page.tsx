@@ -4,11 +4,13 @@ import type { z } from 'zod';
 import { areasIndex, readRoute } from './app-routes.ts';
 import { rpcContract } from './contract.ts';
 import { PanelLink } from './panel-link.tsx';
+import { BioForm } from './person-bio-form.tsx';
 import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
 
 type Page = z.infer<typeof personPage>;
 type Results = z.infer<typeof avatarResults>;
 type Selection = z.infer<typeof avatarSave>['selection'];
+type Draft = Extract<z.infer<typeof rpcContract.draftPersonBio.output>, { outcome: 'draft' }>;
 const formats = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 const imageUrl = (image: { mime: string; base64: string }) => `data:${image.mime};base64,${image.base64}`;
 
@@ -30,7 +32,12 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   const [page, setPage] = useState<Page>();
   const [loadError, setLoadError] = useState(false);
   const [revision, refresh] = useState(0);
-  const [organization, setOrganization] = useState('');
+  const [organization, setOrganization] = useState<string>();
+  const [draft, setDraft] = useState<Draft>();
+  const [drafting, setDrafting] = useState(false);
+  const [bioStatus, setBioStatus] = useState('');
+  const [bioUnconfirmed, setBioUnconfirmed] = useState(false);
+  const draftButton = useRef<HTMLButtonElement>(null);
   const [results, setResults] = useState<Results>();
   const [choice, setChoice] = useState<string>();
   const [upload, setUpload] = useState<{ mime: string; base64: string }>();
@@ -46,16 +53,60 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     void client.current.call('readPerson', record).then(person => {
       if (!current) return;
       setPage(person);
-      setOrganization(value => value || person.organization || '');
       setLoadError(false);
     }, () => { if (current) { setLoadError(true); setPage(undefined); } });
     return () => { current = false; };
   }, [record.source, record.id, revision]);
 
+  async function draftBio() {
+    setDrafting(true); setBioStatus('');
+    try {
+      const result = await rpc.call('draftPersonBio', record);
+      if (!alive.current) return;
+      if (result.outcome === 'draft') setDraft(result);
+      else setBioStatus(result.outcome === 'insufficient_evidence'
+        ? 'Public sources did not establish a bio. Add a public profile link in Obsidian and try again.'
+        : 'Bio research is unavailable. Try again when your BB agent can search the public web.');
+    } catch {
+      if (alive.current) setBioStatus('Could not draft a bio. Try again.');
+    } finally { if (alive.current) setDrafting(false); }
+  }
+
+  function closeDraft() {
+    setDraft(undefined);
+    requestAnimationFrame(() => draftButton.current?.focus());
+  }
+
+  async function saveBio(text: string) {
+    if (!draft || bioUnconfirmed) return;
+    const operationId = crypto.randomUUID();
+    try {
+      const result = await rpc.call('savePersonBio', { ...record, draftId: draft.draftId, text, operationId });
+      if (!alive.current) return;
+      if (result.outcome === 'saved_locally_pending_sync') setBioStatus('Bio saved in Obsidian.');
+      else if (result.outcome === 'not_saved') setBioStatus(result.reason === 'changed'
+        ? 'The People note changed. Draft a new bio to review the current note.'
+        : result.reason === 'expired' ? 'This draft expired. Draft a new bio.'
+        : 'Could not save the bio. Check the People note in Obsidian, then try again.');
+      else {
+        setBioUnconfirmed(true);
+        setBioStatus(`Save unconfirmed. Check Obsidian receipt ${operationId}.`);
+      }
+    } catch {
+      if (alive.current) {
+        setBioUnconfirmed(true);
+        setBioStatus(`Save unconfirmed. Check Obsidian receipt ${operationId}.`);
+      }
+    }
+    if (alive.current) {
+      closeDraft(); refresh(value => value + 1);
+    }
+  }
+
   async function search() {
     setChoice(undefined); setResults(undefined); setStatus(''); setBusy('lookup');
     try {
-      const response = await rpc.call('lookupPersonAvatar', { ...record, ...(organization.trim() ? { organization: organization.trim() } : {}) });
+      const response = await rpc.call('lookupPersonAvatar', { ...record, ...(organization === undefined ? {} : { organization: organization.trim() }) });
       if (alive.current) {
         if (response.version !== page?.version) {
           setStatus('The People note changed. Search again after the page refreshes.');
@@ -129,15 +180,23 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
       <div><h1>{page.name}</h1>{page.organization && <p>{page.organization}</p>}
       {page.avatar?.source && <Source href={page.avatar.source} />}</div>
     </header>
+    <div className="gtd-person-bio">
+      {page.bio && <p>{page.bio}</p>}
+      {draft ? <BioForm key={draft.draftId} draft={draft} onSave={saveBio} onCancel={closeDraft} />
+        : <button type="button" ref={draftButton} disabled={drafting || bioUnconfirmed} onClick={() => void draftBio()}>Draft bio</button>}
+      {(drafting || bioStatus) && <p role="status">{drafting ? 'Researching public sources…' : bioStatus}</p>}
+    </div>
     {page.avatarUnavailable && <p role="status">The saved photo could not be opened. Check the attachment in Obsidian.</p>}
     <form className="gtd-person-form" onSubmit={event => { event.preventDefault(); void search(); }}>
-      <label>Public organization or context<input value={organization} maxLength={160} onChange={event => setOrganization(event.target.value)} /></label>
+      <label>Public organization or context<input value={organization ?? page.photoContext ?? page.organization ?? ''} maxLength={160}
+        onChange={event => setOrganization(event.target.value)} /></label>
       <button type="submit" disabled={!!busy}>{busy === 'lookup' ? 'Searching…' : 'Find photo'}</button>
     </form>
     {results && <div>
       <p role="status">{results.candidates.length ? 'Choose the photo that shows this person.' : 'No photo candidates found.'}
         {results.providers.brave === 'unconfigured' && ' Configure Brave Image Search in GTD settings to search the web.'}
         {results.providers.gravatar === 'unavailable' && ' Gravatar is unavailable.'}
+        {results.providers.profiles === 'unavailable' && ' Some linked profiles could not be checked.'}
         {results.providers.brave === 'unavailable' && ' Brave Image Search is unavailable.'}</p>
       {!!results.candidates.length && <fieldset className="gtd-person-candidates" disabled={!!busy || unconfirmed}>
         <legend>Photo candidates</legend>

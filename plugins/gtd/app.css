@@ -342,7 +342,8 @@
 .gtd-person-candidates {
   margin-block: 1rem;
 }
-.gtd-person-form input:not([type="file"]) {
+.gtd-person-form input:not([type="file"]),
+.gtd-bio-form textarea {
   box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
@@ -353,6 +354,13 @@
   color: inherit;
   font-size: 16px;
 }
+.gtd-person-bio { margin-block: 1rem; overflow-wrap: anywhere; }
+.gtd-person-bio > p { max-width: 44rem; white-space: pre-line; }
+.gtd-bio-form { overflow-wrap: anywhere; }
+.gtd-bio-form textarea { width: 100%; resize: vertical; }
+.gtd-bio-form a { text-decoration: underline; }
+.gtd-bio-form ul { margin-block: .25rem; padding-inline-start: 1.5rem; }
+.gtd-bio-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .gtd-person-form input[type="file"]::file-selector-button {
   padding: 4px 7px;
   min-height: 30px;

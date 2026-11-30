@@ -14,6 +14,7 @@ import { AreaStandard } from './area-standard.tsx';
 import { NoteActions } from './note-actions.tsx';
 import { PanelLink } from './panel-link.tsx';
 import { PersonPanel } from './person-page.tsx';
+import { BioInteraction } from './person-bio-form.tsx';
 import { NoteRelationships } from './note-relationships.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
@@ -856,6 +857,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   </section>;
 }
 export default definePluginApp(app => {
+  app.slots.pendingInteraction({ id: 'person-bio', component: BioInteraction });
   app.slots.experimental_appOverlay?.({ id: 'project-fireworks', component: ProjectFireworks });
   app.slots.navPanel({ id: 'projects', path: 'areas', title: 'GTD', icon: 'ListTodo',
     component: props => <GtdPanel {...props} panel="areas" /> });

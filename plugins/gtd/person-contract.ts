@@ -7,6 +7,18 @@ export const pageUrl = z.url({ protocol: /^https?$/ }).max(2048)
   .refine(value => /^https?:\/\//i.test(value) && !/[\s<>\\\x00-\x1f\x7f]/.test(value) && !/^https?:\/\/[^/?#]*@/i.test(value));
 const version = z.string().regex(/^[a-f0-9]{64}$/);
 const uuid = z.string().uuid();
+export const bioText = z.string().trim().min(1).max(600).regex(/^[^\x00-\x1f\x7f]+$/);
+export const bioSource = z.object({ title: z.string().trim().min(1).max(160), url: pageUrl }).strict();
+export const bioReview = z.object({ text: bioText, sources: z.array(bioSource).min(1).max(6) }).strict();
+export const bioResearch = z.discriminatedUnion('outcome', [
+  bioReview.extend({ outcome: z.literal('draft') }),
+  z.object({ outcome: z.literal('insufficient_evidence') }).strict(),
+]);
+export const bioDraftResult = z.discriminatedUnion('outcome', [
+  bioResearch.options[0].extend({ draftId: uuid }),
+  bioResearch.options[1],
+  z.object({ outcome: z.literal('unavailable') }).strict(),
+]);
 export const personReference = z.object({
   source: z.string().min(1).max(64), id: z.string().min(1).max(1024).describe('Exact People note path from GTD relationships.'),
 }).strict();
@@ -15,20 +27,28 @@ export const personAvatar = z.object({
 }).strict();
 export const personPage = z.object({
   name: z.string(), organization: z.string().optional(), initials: z.string(), version,
+  bio: z.string().max(4096).optional(), photoContext: z.string().max(160).optional(),
   avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(), href: z.string(),
 }).strict();
 export const avatarLookup = personReference.extend({
-  organization: z.string().trim().min(1).max(160).optional().describe('Public organization or context for the name search.'),
+  organization: z.string().trim().max(160).optional().describe('Public context to override the suggested affiliation for Brave. Use an empty string for name only.'),
 });
+export const bioSave = personReference.extend({ draftId: uuid, text: bioText, operationId: uuid });
+export const bioSaved = z.object({
+  operationId: uuid,
+  outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']),
+  reason: z.enum(['changed', 'expired', 'invalid_section', 'unavailable']).optional(),
+}).strict();
 export const photoCandidate = z.object({
-  id: uuid, provider: z.enum(['gravatar', 'brave']), label: z.string().max(200),
+  id: uuid, provider: z.enum(['profile', 'gravatar', 'brave']), label: z.string().max(200),
   thumbnail: z.union([z.object({ url: pageUrl }), z.object({ mime: imageMime, base64: imageBase64 })]),
   source: pageUrl.optional(),
 }).strict();
 export const avatarResults = z.object({
   version,
-  candidates: z.array(photoCandidate).max(7),
+  candidates: z.array(photoCandidate).max(9),
   providers: z.object({
+    profiles: z.enum(['no_links', 'no_match', 'ready', 'unavailable']).optional(),
     contacts: z.literal('unsupported'),
     gravatar: z.enum(['disabled', 'no_email', 'no_match', 'ready', 'unavailable']),
     brave: z.enum(['unconfigured', 'no_match', 'ready', 'unavailable']),

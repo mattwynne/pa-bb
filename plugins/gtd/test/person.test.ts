@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { recordDestination, readRoute } from '../app-routes.ts';
+import { publicTarget } from '../core/person-profile.ts';
 import { plugin } from '../server.ts';
 
 const person = { source: 'one', id: 'Fixture/People/Avery Chen.md' };
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtgAAAAASUVORK5CYII=';
 const email = 'Avery@Example.test';
 const version = 'b'.repeat(64);
-const abort = AbortSignal.timeout(5000);
 
 test('exact People routes preserve vault and note identity', () => {
   const id = 'Fixture/People/Nested/Avery 陳 % #.md';
@@ -59,13 +59,14 @@ test('UI and agent can review candidates or supply an image using the same exact
     const details = await call('readPerson');
     assert.equal(details.initials, 'AC');
     assert.equal(details.avatar, null);
+    assert.equal(details.bio, undefined);
     assert.match(details.href, /^\/plugins\/gtd\/people\//);
     assert.equal(requestLog.length, 0);
     await assert.rejects(call('readPerson', { ...person, id: 'Fixture/Other/Avery Chen.md' }));
     assert.equal(changes.length, 0);
 
     const tool = async (name: string, input: unknown) => {
-      const result = await host.harness.behavior.callAgentTool(name, input, { signal: abort });
+      const result = await host.harness.behavior.callAgentTool(name, input, { signal: AbortSignal.timeout(5000) });
       assert.ok(typeof result !== 'string' && !result.isError);
       return JSON.parse((result.content[0] as { text: string }).text);
     };
@@ -98,4 +99,125 @@ test('UI and agent can review candidates or supply an image using the same exact
     assert.match(JSON.stringify(host.harness.inspection.logEntries), /GTD avatar_brave transport/);
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /provider-api-key-private-sentinel|Avery@Example/);
   } finally { await host.harness.lifecycle.dispose(); }
+});
+
+test('profile portraits precede other providers and only the public bio affiliation goes to Brave', async t => {
+  const profile = 'https://example.org/board/avery';
+  const wrong = 'https://example.org/board/jordan';
+  const queried: string[] = [];
+  const reads: string[] = [];
+  let sparse = false;
+  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture', braveImageKey: 'fixture' },
+    sdk: { plugins: { async callRpc({ method, input }) {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
+      assert.equal(method, 'readPerson');
+      const references = !sparse && input && typeof input === 'object' && 'references' in input && input.references
+        ? [profile + '?token=synthetic', wrong, 'https://127.0.0.1/profile'] : undefined;
+      return { hash: version, properties: sparse ? {} : { bio: 'Avery Chen serves on the North Shore Arts Council. Private contact: avery@example.test.' },
+        avatar: null, ...(references ? { references } : {}) };
+    } } } });
+  t.after(() => host.harness.lifecycle.dispose());
+  await plugin(host.bb, {
+    publicRead: async (url, kind) => {
+      reads.push(url.href);
+      if (kind === 'image') {
+        assert.equal(url.href, 'https://example.org/avery.png');
+        return { url, type: 'image/png', bytes: Buffer.from(png, 'base64') };
+      }
+      const name = url.href === profile ? 'Avery Chen' : 'Jordan Chen';
+      const html = `<title>${name} | Board</title><script type="application/ld+json">${JSON.stringify({
+        '@type': 'Person', name, image: name === 'Avery Chen' ? '/avery.png' : '/jordan.png',
+      })}</script>`;
+      return { url, type: 'text/html', bytes: Buffer.from(html) };
+    },
+    avatarFetch: async input => {
+      queried.push(new URL(input.toString()).searchParams.get('q')!);
+      throw new Error('private provider detail');
+    },
+  });
+  const page = await host.harness.behavior.callRpc('readPerson', person) as any;
+  assert.match(page.bio, /North Shore Arts Council/);
+  assert.equal(page.photoContext, 'North Shore Arts Council');
+  const found = await host.harness.behavior.callRpc('lookupPersonAvatar', person) as any;
+  assert.deepEqual(found.candidates.map(({ provider, source }: any) => [provider, source]), [['profile', profile]]);
+  assert.equal(found.providers.brave, 'unavailable');
+  assert.deepEqual(queried, ['Avery Chen North Shore Arts Council']);
+  assert.deepEqual(reads.sort(), [profile, wrong, 'https://example.org/avery.png'].sort());
+  await host.harness.behavior.callRpc('lookupPersonAvatar', { ...person, organization: '' });
+  assert.equal(queried.at(-1), 'Avery Chen');
+  sparse = true;
+  const sparseResults = await host.harness.behavior.callRpc('lookupPersonAvatar', person) as any;
+  assert.deepEqual(sparseResults.candidates, []);
+  assert.equal(sparseResults.providers.gravatar, 'no_email');
+  assert.equal(queried.at(-1), 'Avery Chen');
+  assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /private provider detail|example\.test/);
+  for (const url of ['http://example.org', 'https://user@example.org', 'https://localhost', 'https://[::ffff:127.0.0.1]', 'https://example.org:444'])
+    assert.equal(publicTarget(url), null);
+});
+
+test('a bio draft uses exact note evidence, only approval writes, and an intervening edit invalidates approval', async t => {
+  const profile = 'https://example.org/board/avery';
+  const original = 'Avery serves on the North Shore Arts Council.';
+  const proposed = 'Avery Chen is a director on the North Shore Arts Council.';
+  const approved = 'Avery Chen is a director of the North Shore Arts Council.';
+  let bio = original;
+  let hash = version;
+  let evidence: 'draft' | 'insufficient_evidence' | 'unavailable' = 'draft';
+  let writes = 0;
+  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture' },
+    sdk: { plugins: { async callRpc({ method, input }: any) {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
+      assert.equal(input.path, person.id);
+      if (method === 'readPerson') return { hash, properties: { bio, email: 'private@example.test' }, avatar: null,
+        ...(input.references ? { references: [profile] } : {}) };
+      assert.equal(method, 'savePersonBio');
+      if (input.expectedHash !== hash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+      assert.equal(input.bio, approved);
+      writes++;
+      bio = input.bio;
+      return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+    } } } });
+  t.after(() => host.harness.lifecycle.dispose());
+  await plugin(host.bb, { researchBio: async seed => {
+    assert.deepEqual(seed, { name: 'Avery Chen', affiliation: 'North Shore Arts Council', references: [profile] });
+    if (evidence === 'unavailable') throw new Error('private account response');
+    return evidence === 'draft' ? { outcome: 'draft', text: proposed, sources: [{ title: 'Council board', url: profile }] } : { outcome: evidence };
+  } });
+  const call = (method: string, input: unknown = person) => host.harness.behavior.callRpc(method, input) as Promise<any>;
+  const draft = await call('draftPersonBio');
+  assert.equal(draft.text, proposed);
+  assert.equal(draft.sources[0].url, profile);
+  assert.equal((await call('readPerson')).bio, original);
+  assert.equal(writes, 0);
+  hash = 'a'.repeat(64);
+  const save = { ...person, draftId: draft.draftId, text: approved, operationId: randomUUID() };
+  assert.equal((await call('savePersonBio', save)).reason, 'changed');
+  assert.equal((await call('savePersonBio', save)).reason, 'expired');
+  assert.equal(writes, 0);
+  evidence = 'insufficient_evidence';
+  assert.deepEqual(await call('draftPersonBio'), { outcome: evidence });
+  evidence = 'unavailable';
+  assert.deepEqual(await call('draftPersonBio'), { outcome: evidence });
+  assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /private account response/);
+  evidence = 'draft';
+  const review = () => host.harness.behavior.callAgentTool('gtd_draft_person_bio', person, { signal: AbortSignal.timeout(5000) });
+  const interaction = async () => {
+    for (let tries = 0; tries < 30; tries++) {
+      const form = host.harness.inspection.pendingInteractions[0];
+      if (form) return form;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('Expected an approval form');
+  };
+  const cancelled = review();
+  const form = await interaction();
+  assert.deepEqual(form.payload, { text: proposed, sources: [{ title: 'Council board', url: profile }] });
+  host.harness.behavior.cancelInteraction(form.id);
+  await cancelled;
+  assert.equal(writes, 0);
+  const confirmed = review();
+  host.harness.behavior.submitInteraction((await interaction()).id, approved);
+  await confirmed;
+  assert.equal(writes, 1);
+  assert.equal((await call('readPerson')).bio, approved);
 });

@@ -23,7 +23,9 @@
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.157",
     "canvas-confetti": "1.9.4",
+    "ipaddr.js": "2.2.0",
     "mdast-util-from-markdown": "2.1.0",
+    "parse5": "7.3.0",
     "zod": "4.6.7"
   },
   "devDependencies": {

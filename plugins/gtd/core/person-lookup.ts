@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { imageBytes, pageUrl, type avatarResults, type photoCandidate } from '../person-contract.ts';
+import { profileEvidence, publicReferences, publicTarget, readPublic, type PublicRead } from './person-profile.ts';
 
 type Candidate = z.infer<typeof photoCandidate>;
 type Scope = { source: string; id: string; version: string; settings: string };
@@ -52,7 +53,8 @@ async function image(response: Response): Promise<Image> {
 
 export class PersonLookup {
   private entries = new Map<string, Entry>();
-  constructor(private request: typeof fetch, private diagnose: (stage: 'gravatar' | 'brave' | 'candidate', category: ProviderFailure) => void, private now = Date.now) {}
+  constructor(private request: typeof fetch, private diagnose: (stage: 'profile' | 'gravatar' | 'brave' | 'candidate', category: ProviderFailure) => void,
+    private now = Date.now, private publicRead: PublicRead = readPublic) {}
 
   private async get(url: URL, signal: AbortSignal, headers?: Record<string, string>) {
     return this.request(url, { headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(6500)]) });
@@ -65,16 +67,53 @@ export class PersonLookup {
     return { ...candidate, id };
   }
 
-  async search(scope: Scope, input: { name: string; organization?: string; email?: string },
+  async search(scope: Scope, input: { name: string; organization?: string; email?: string; references?: string[] },
     config: { gravatarEnabled: boolean; braveImageKey?: string }, signal: AbortSignal): Promise<z.infer<typeof avatarResults>> {
     const candidates: Candidate[] = [];
-    const [gravatar, brave] = await Promise.all([
+    const [profiles, gravatar, brave] = await Promise.all([
+      this.profiles(scope, input.name, publicReferences(input.references ?? []), signal),
       this.gravatar(scope, input.email, config.gravatarEnabled, signal),
       this.brave(scope, input.name, input.organization, config.braveImageKey, signal),
     ]);
-    candidates.push(...gravatar.candidates, ...brave.candidates);
+    candidates.push(...profiles.candidates, ...gravatar.candidates, ...brave.candidates);
     if (signal.aborted) throw new Error('cancelled');
-    return { version: scope.version, candidates, providers: { contacts: 'unsupported', gravatar: gravatar.state, brave: brave.state } };
+    return { version: scope.version, candidates, providers: { contacts: 'unsupported', gravatar: gravatar.state, brave: brave.state,
+      ...(input.references?.length ? { profiles: profiles.state } : {}) } };
+  }
+
+  private async profiles(scope: Scope, name: string, references: string[], signal: AbortSignal) {
+    const candidates: Candidate[] = [];
+    if (!references.length) return { state: 'no_links' as const, candidates };
+    let failed = false;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(9500)]);
+    const matches = await Promise.all(references.map(async href => {
+      try {
+        const page = await this.publicRead(new URL(href), 'html', deadline);
+        if (!page) return null;
+        const profile = profileEvidence(page.bytes.toString('utf8'), name);
+        for (const value of profile.images) {
+          const url = publicTarget(value, page.url);
+          if (!url) continue;
+          try {
+            const image = await this.publicRead(url, 'image', deadline);
+            const mime = raster.safeParse(image?.type);
+            if (!image?.bytes.length || !mime.success) continue;
+            return { photo: { mime: mime.data, base64: image.bytes.toString('base64') }, source: href };
+          } catch { failed = true; }
+        }
+        return null;
+      } catch { failed = true; return null; }
+    }));
+    if (failed && !signal.aborted) this.diagnose('profile', 'transport');
+    const seen = new Set<string>();
+    for (const match of matches) {
+      if (!match || seen.has(match.photo.base64)) continue;
+      seen.add(match.photo.base64);
+      candidates.push(this.add(scope, match.photo, { provider: 'profile',
+        label: `Linked profile · ${new URL(match.source).hostname}`.slice(0, 200), thumbnail: match.photo, source: match.source }));
+      if (candidates.length === 2) break;
+    }
+    return { state: failed ? 'unavailable' as const : candidates.length ? 'ready' as const : 'no_match' as const, candidates };
   }
 
   private async gravatar(scope: Scope, email: string | undefined, enabled: boolean, signal: AbortSignal) {
@@ -98,7 +137,8 @@ export class PersonLookup {
   private async brave(scope: Scope, name: string, org: string | undefined, key: string | undefined, signal: AbortSignal) {
     const candidates: Candidate[] = [];
     if (!key?.trim()) return { state: 'unconfigured' as const, candidates };
-    const query = [name, org].filter(Boolean).join(' ').replace(/\S*@\S*/g, '').replace(/\s+/g, ' ').trim().slice(0, 250);
+    const query = [name, org].filter(Boolean).join(' ').replace(/\S*(?:@|:\/\/)\S*/g, '')
+      .replace(/\+?\d(?:[\d(). -]*\d){6,}/g, '').replace(/\s+/g, ' ').trim().slice(0, 250);
     if (!query) return { state: 'no_match' as const, candidates };
     try {
       const url = new URL('https://api.search.brave.com/res/v1/images/search');

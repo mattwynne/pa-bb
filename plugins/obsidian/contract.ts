@@ -36,9 +36,14 @@ const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
 });
 export const rpcContract = defineRpcContract({
-  readPerson: { input: personTarget, output: z.object({ hash, properties: z.record(z.string(), z.unknown()),
+  readPerson: { input: personTarget.extend({ references: z.literal(true).optional() }),
+    output: z.object({ hash, properties: z.record(z.string(), z.unknown()), references: z.array(sourcePage).max(16).optional(),
     avatar: z.object({ path: consumerFolder, mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
       base64: imageBase64, source: sourcePage.optional() }).nullable(), avatarUnavailable: z.literal(true).optional() }) },
+  savePersonBio: {
+    input: personTarget.extend({ expectedHash: hash, operationId, bio: z.string().trim().min(1).max(600).regex(/^[^\x00-\x1f\x7f]+$/) }),
+    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section']).optional() }).strict(),
+  },
   savePersonAvatar: { input: personTarget.extend({ expectedHash: hash, operationId, attachmentOperationId: operationId,
     base64: imageBase64, source: sourcePage.optional() }),
     output: avatarReceipt.extend({ attachmentOperationId: operationId, attachmentPath: consumerFolder.optional() }) },

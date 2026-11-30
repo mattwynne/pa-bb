@@ -194,12 +194,14 @@ Run `node test/mention-rendered-review.mjs` with the same BB and Chrome paths af
 
 Run the same script with `BB_REVIEW_MODE=native-refresh`, `PA_OBSIDIAN_TEST_DESKTOP` and `PA_OBSIDIAN_TEST_CLI` to verify external edits, creates, moves and deletes through native Obsidian Desktop and both BB plugins. A fixture supplies local directory grants for a disposable vault.
 
-## People and photos
+## People, bios and photos
 
-Open a name in an Area's or project's **Relationships** section to view the exact People note. GTD uses its `name` and `organization` frontmatter when present. It shows the saved local portrait or the person's initials.
+Open a name in an Area's or project's **Relationships** section to view the exact People note. GTD shows the optional top-level `bio` text property alongside the saved portrait or initials. Keep the bio to one or two sentences with verified public roles, affiliations and, when useful, professional location.
 
-**Find photo** checks Gravatar when the note has an `email`. GTD sends a SHA-256 hash of the trimmed, lowercase address. It searches Brave by name and public context when a Brave Image Search key is configured in GTD settings. The current contact integrations expose no saved contact photos to GTD. Choose a result after checking its source page, or select a PNG, JPEG, WebP or GIF image file up to 1 MiB. Start a fresh search if the candidates expire.
+**Draft bio** uses the existing BB agent to review public references and fill gaps with public research. Review the sources and edit the text before selecting **Save bio**. If the People note changes while you review, start a new draft. A confirmed save updates the bio property in the local vault.
+
+**Find photo** shows matching portraits from HTTPS profiles linked in the note before Gravatar and Brave candidates. Add a profile as a Markdown link or as a URL in a property such as `profile` or `website`. GTD checks Gravatar using a SHA-256 hash of the trimmed, lowercase email when enabled. Brave receives the name and editable public context, which GTD suggests from the bio's affiliation or the organization property. Clear the context to search by name alone. Brave requires an existing Image Search key in GTD settings. Choose a result after checking its source page, or select a PNG, JPEG, WebP or GIF image file up to 1 MiB.
 
 GTD saves the chosen image beside the People note and adds an Obsidian image embed and a source link when available. The save runs through Obsidian's local vault access and requires a vault ready for direct filesystem access. Older attachments and existing note text are kept. If a save is unconfirmed, inspect both operation IDs in Obsidian before trying again.
 
-Agents can use `gtd_read_person`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar` with the exact source and note ID from `gtd_list_relationships`. Present candidate thumbnails and sources and save only the user's explicit selection or supplied image.
+Agents can use `gtd_read_person`, `gtd_draft_person_bio`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar` with the exact source and note ID from `gtd_list_relationships`. The bio tool opens the editable approval form in the thread. Present photo candidates and sources for the user's explicit selection.

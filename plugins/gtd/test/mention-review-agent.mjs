@@ -47,7 +47,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (method === 'session/prompt') {
       const prompt = params.prompt.map(block => block.text ?? '').join('\n');
       const mention = /Selected GTD (?:project|Area) metadata[^\n]*kind "(project|area)"[^\n]*\n(\{[^\n]+\})/.exec(prompt);
-      const text = mention
+      const text = prompt.includes('Draft a short professional bio for one person') && prompt.includes('Avery Chen')
+        ? JSON.stringify({ outcome: 'draft', text: 'Avery Chen serves on the North Shore Arts Council.',
+          sources: [{ title: 'Synthetic council board', url: 'https://example.org/board/avery' }] })
+        : mention
         ? await (async () => {
             const { source, id } = JSON.parse(mention[2]);
             const { title, href } = await detailLink({ kind: mention[1], source, id });

@@ -35,7 +35,7 @@ export function avatarFields(parser: NoteParser, text: string) {
   }
   for (const link of links)
     if (link.embed && !targets.has(link.target)) targets.set(link.target, link.syntax === 'markdown');
-  return { properties: parsed.warnings.length ? {} : parsed.properties,
+  return { properties: parsed.warnings.length ? {} : parsed.properties, links,
     targets: [...targets].filter(([target]) => imageExtension.test(target)).slice(0, 8),
     source: primary?.[2]?.replaceAll('&amp;', '&') };
 }

@@ -334,3 +334,28 @@ test('GTD avatar publication preserves existing notes and binaries, supports exa
   }
   assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /synthetic sentinel|sentinel-private/);
 });
+
+test('GTD can read the People bio and public reference fields and update just the bio', async t => {
+  const f = await fixture(t);
+  const person = { vaultId: 'one', root: 'Synthetic', path: 'Synthetic/People/Avery Chen.md' };
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const call = (method: string, input: unknown) => f.harness.behavior.callRpc(method, input, gtd) as Promise<any>;
+  await mkdir(join(f.directory, 'Synthetic/People'), { recursive: true });
+  const note = join(f.directory, person.path);
+  const body = '# Avery Chen\r\n\r\n[Board](https://example.org/board/avery)\r\n\r\n![](https://example.org/unrelated.png)\r\n';
+  const original = '---\r\nbio: Former director.\r\nprivate: synthetic sentinel # keep\r\nwebsite: https://example.org/avery\r\n---\r\n\r\n' + body;
+  await writeFile(note, original);
+  const before = await call('readPerson', { ...person, references: true });
+  assert.deepEqual(before.properties, { bio: 'Former director.' });
+  assert.deepEqual(before.references, ['https://example.org/avery', 'https://example.org/board/avery']);
+  assert.equal((await call('readPerson', person)).references, undefined);
+  const bio = 'Avery Chen serves on the North Shore Arts Council.';
+  const change = { ...person, expectedHash: before.hash, operationId: randomUUID(), bio };
+  await assert.rejects(f.harness.behavior.callRpc('savePersonBio', change, { experimental_caller: { kind: 'client' } }), /Only GTD/);
+  const saved = await call('savePersonBio', change);
+  assert.equal(saved.outcome, 'saved_locally_pending_sync');
+  assert.equal((await call('readPerson', person)).properties.bio, bio);
+  assert.match(await readFile(note, 'utf8'), /private: synthetic sentinel # keep\r\nwebsite: https:\/\/example.org\/avery\r\n/);
+  assert.equal((await readFile(note, 'utf8')).endsWith(body), true);
+  assert.equal((await call('savePersonBio', { ...change, operationId: randomUUID() })).reason, 'changed');
+});

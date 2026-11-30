@@ -2,7 +2,7 @@ import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, pr
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { relationshipChanges, relationshipRow } from './core/relationships.ts';
-import { avatarLookup, avatarResults, avatarSave, avatarSaved, personPage, personReference } from './person-contract.ts';
+import { avatarLookup, avatarResults, avatarSave, avatarSaved, bioDraftResult, bioSave, bioSaved, personPage, personReference } from './person-contract.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
 import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
 export const reference = z.object({
@@ -107,6 +107,8 @@ export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['chan
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 export const rpcContract = defineRpcContract({
   readPerson: { input: personReference, output: personPage },
+  draftPersonBio: { input: personReference, output: bioDraftResult },
+  savePersonBio: { input: bioSave, output: bioSaved },
   lookupPersonAvatar: { input: avatarLookup, output: avatarResults },
   savePersonAvatar: { input: avatarSave, output: avatarSaved },
   inventoryRevision: { input: z.null(), output: inventoryRevision },

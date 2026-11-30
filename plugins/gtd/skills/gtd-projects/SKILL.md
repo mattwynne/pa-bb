@@ -95,3 +95,5 @@ For `unconfirmed` or `partial`, keep the move operation IDs, inspect Obsidian's 
 ## Open a person or find a photo
 
 Use the source and exact People note path returned by `gtd_list_relationships` with `gtd_read_person`. Offer the verified page link. Run `gtd_lookup_person_avatar` on request, using public organization context, and show the candidates and source pages for the user's review. Once they choose a candidate or supply an image, use `gtd_save_person_avatar` with the reviewed version and two fresh operation IDs. After an unconfirmed save, inspect both Obsidian receipts by ID before attempting another save.
+
+On request, use `gtd_draft_person_bio` with the same exact People reference. The tool reviews public evidence and opens an editable draft and source links for the user to approve. A confirmed save updates the top-level `bio` text property. If the note changed, make a fresh draft. If the result is unconfirmed, inspect its Obsidian receipt before trying again.

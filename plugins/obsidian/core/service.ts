@@ -513,16 +513,25 @@ export class Obsidian {
     return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null };
   }
 
-  async readPerson(input: PersonTarget, signal?: AbortSignal) {
+  async readPerson(input: PersonTarget & { references?: true }, signal?: AbortSignal) {
     personPath(input);
     if (signal?.aborted) throw new VaultError('cancelled');
     const { vaultId, path, root } = input;
     const { note, revision } = await this.note(vaultId, path);
-    const { properties: parsed, targets, source: savedSource } = avatarFields(this.parser, note.text);
+    const { properties: parsed, targets, source: savedSource, links } = avatarFields(this.parser, note.text);
     const source = sourcePage.safeParse(savedSource).data;
     const properties = Object.fromEntries(['name', 'organization', 'organisation', 'email'].flatMap(key =>
       typeof parsed[key] === 'string' && parsed[key].length <= 320 ? [[key, parsed[key]]] : []));
-    const noAvatar = { hash: note.hash, properties, avatar: null };
+    if (typeof parsed.bio === 'string' && parsed.bio.length <= 4096) properties.bio = parsed.bio;
+    const referenceFields = ['profile', 'profiles', 'website', 'url', 'links', 'sources'];
+    const references = input.references ? [...new Set([
+      ...referenceFields.flatMap(key => Array.isArray(parsed[key]) ? parsed[key] : [parsed[key]]),
+      ...links.filter(link => !link.embed).map(link => link.target),
+    ].flatMap(value => {
+      const url = sourcePage.safeParse(value);
+      return url.success ? [url.data] : [];
+    }))].slice(0, 16) : undefined;
+    const noAvatar = { hash: note.hash, properties, ...(references ? { references } : {}), avatar: null };
     if (!targets.length) return noAvatar;
     if (!this.files.readAttachment) return { ...noAvatar, avatarUnavailable: true as const };
     let avatarUnavailable = false;
@@ -545,7 +554,7 @@ export class Obsidian {
       if (!paths.length) continue;
       for (const image of paths) {
         const avatar = await read(image);
-        if (avatar) return { hash: note.hash, properties, avatar: { ...avatar, ...(source && target === targets[0]?.[0] ? { source } : {}) } };
+        if (avatar) return { ...noAvatar, avatar: { ...avatar, ...(source && target === targets[0]?.[0] ? { source } : {}) } };
       }
       if (!target.startsWith('./') && !target.startsWith('../')) unresolved.push(target);
     }
@@ -559,7 +568,7 @@ export class Obsidian {
       for (const entry of resolved ?? []) {
         if (entry.status !== 'resolved' || !entry.target || !imageExtension.test(entry.target) || (root && !entry.target.startsWith(root + '/'))) continue;
         const avatar = await read(entry.target);
-        if (avatar) return { hash: note.hash, properties, avatar };
+        if (avatar) return { ...noAvatar, avatar };
       }
     }
     this.check(vaultId, revision);
@@ -621,6 +630,11 @@ export class Obsidian {
     const { text } = noteSection(this.parser, note.text, input.heading);
     if (text.length > 16000) throw new VaultError('output_limit', 'Open the section in Obsidian to read it in full.');
     return { hash: note.hash, text };
+  }
+
+  savePersonBio(input: PersonTarget & { expectedHash: string; operationId: string; bio: string }, signal?: AbortSignal) {
+    personPath(input);
+    return this.writeCheckedNote(input, text => this.parser.properties(text, { set: { bio: input.bio }, remove: [] }), signal);
   }
 
   async readSectionTask(input: { vaultId: string; path: string; heading: string }, signal?: AbortSignal) {
