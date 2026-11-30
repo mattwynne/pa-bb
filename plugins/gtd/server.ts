@@ -12,7 +12,7 @@ import { correspondenceActions, correspondenceToolNames, conversationId, registe
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
-import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, personAvatar, personPage, personReference } from './person-contract.ts';
+import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, personAvatar, personPage, personReference } from './person-contract.ts';
 import { PersonLookup } from './core/person-lookup.ts';
 import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
 import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from './core/person-profile.ts';
@@ -128,7 +128,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     enteredWrites.add(task);
     try { return await task; } finally { enteredWrites.delete(task); }
   }
-  const personToolNames = ['gtd_read_person', 'gtd_lookup_person_avatar', 'gtd_save_person_avatar', 'gtd_draft_person_bio'] as const;
+  const personToolNames = ['gtd_read_person', 'gtd_lookup_person_avatar', 'gtd_save_person_avatar', 'gtd_draft_person_bio',
+    'gtd_list_people', 'gtd_list_person_relationships'] as const;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => bb.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
   const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
@@ -147,13 +148,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(),
   }).strict();
   const noteText = z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/);
+  const personSummary = (id: string, properties: Record<string, unknown>) => {
+    const name = noteText.safeParse(properties.name).data ?? posix.basename(id, '.md');
+    const organization = noteText.safeParse(properties.organization ?? properties.organisation).data;
+    return { name, ...(organization ? { organization } : {}) };
+  };
   const readPersonData = async (ref: z.infer<typeof personReference>, config: Config, signal: AbortSignal, includeReferences = false) => {
     const target = personTarget(ref, config);
     const evidence = personEvidence.parse(await vaultRpc(bb.sdk, 'readPerson',
       includeReferences ? { ...target, references: true } : target, signal));
     const { properties } = evidence;
-    const name = noteText.safeParse(properties.name).data ?? posix.basename(ref.id, '.md');
-    const organization = noteText.safeParse(properties.organization ?? properties.organisation).data;
+    const { name, organization } = personSummary(ref.id, properties);
     const bio = z.string().trim().min(1).max(4096).safeParse(properties.bio).data;
     const photoContext = bioAffiliation(bio) ?? organization;
     const email = z.email().safeParse(typeof properties.email === 'string' ? properties.email.trim() : undefined).data;
@@ -168,6 +173,36 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     catch {
       if (!signal.aborted) bb.log.warn('GTD person_read unavailable');
       throw new Error('Could not open this People note. Check the vault and the relationship link.');
+    }
+  };
+  const listPeople = async ({ offset }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
+    try {
+      const selection = await configured('projectsFolder');
+      const { source, notes, complete } = await backendFor(selection).readPeople(signal);
+      if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
+      const people = [...new Map(notes.map(({ path, properties, malformed }) =>
+        [path, { id: path, ...personSummary(path, malformed ? {} : properties) }] as const)).values()];
+      people.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      if (!complete) bb.log.warn('GTD people_list partial');
+      return { source, people: people.slice(offset, offset + 50), nextOffset: offset + 50 < people.length ? offset + 50 : null, complete };
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      if (code !== 'cancelled') bb.log.warn(`GTD people_list ${code}`);
+      throw new Error(code === 'unconfigured' ? 'Choose an Obsidian vault in GTD settings.' : 'Could not load People. Check the Obsidian vault and try again.');
+    }
+  };
+  const listPersonRelationships = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
+    try {
+      const selection = await configured('projectsFolder', true);
+      personTarget(ref, selection.config);
+      const result = await backendFor(selection).readPersonRelationships(ref.id, signal);
+      if ((await configured('projectsFolder', true)).key !== selection.key) throw new GtdError('source_unavailable');
+      if (!result.complete) bb.log.warn('GTD person_relationships partial');
+      return result;
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      if (code !== 'cancelled') bb.log.warn(`GTD person_relationships ${code}`);
+      throw new Error('Could not load related Areas and projects. Check the Obsidian vault and try again.');
     }
   };
   const lookupPersonAvatar = async (input: z.infer<typeof avatarLookup>, signal: AbortSignal) => {
@@ -269,13 +304,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     },
   });
   bb.agents.registerTool({
-    name: personToolNames[0], description: 'Open a People note by exact source and ID from GTD relationships. Returns the page link, avatar if stored, and current version.',
+    name: personToolNames[0], description: 'Open a People note by exact source and ID from the People directory or GTD relationships. Returns the page link, avatar if stored, and current version.',
     parameters: personReference, async execute(input, context) {
       try {
         const { avatar, ...page } = await readPerson(input, context.signal);
         return { content: [toolText({ ...page, avatar: avatar && { path: avatar.path, source: avatar.source } }),
           ...(avatar ? [{ type: 'image' as const, mimeType: avatar.mime, data: avatar.base64 }] : [])] };
       } catch { return { isError: true, content: [toolText('Could not open this People note.')] }; }
+    },
+  });
+  bb.agents.registerTool({
+    name: personToolNames[4], parameters: peopleListInput,
+    description: 'List People notes in the configured GTD vault. Pass nextOffset as offset to continue. Use the returned source and exact ID to open a profile.',
+    async execute(input, context) {
+      try { return { content: [toolText(await listPeople(input, context.signal))] }; }
+      catch { return { isError: true, content: [toolText('Could not load People. Check the configured Obsidian vault.')] }; }
+    },
+  });
+  bb.agents.registerTool({
+    name: personToolNames[5], parameters: personReference,
+    description: 'List Areas and projects with a recorded role for an exact People note. Read-only. A partial result may omit relationships.',
+    async execute(input, context) {
+      try { return { content: [toolText(await listPersonRelationships(input, context.signal))] }; }
+      catch { return { isError: true, content: [toolText('Could not load related Areas and projects.')] }; }
     },
   });
   bb.agents.registerTool({
@@ -1060,6 +1111,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   bb.rpc.register(rpcContract, {
     readPerson(input, context) { return readPerson(input, context.experimental_signal); },
+    async readPersonPortrait(input, context) {
+      const { avatar } = await readPerson(input, context.experimental_signal);
+      return avatar && { mime: avatar.mime, base64: avatar.base64 };
+    },
+    listPeople: (input, context) => listPeople(input, context.experimental_signal),
+    listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
     draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
     savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },
     lookupPersonAvatar(input, context) { return lookupPersonAvatar(input, context.experimental_signal); },

@@ -2,8 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { rpcContract } from './contract.ts';
-import { PanelLink } from './panel-link.tsx';
-import { recordDestination } from './app-routes.ts';
+import { PersonLink } from './person-link.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 
 type Snapshot = z.output<typeof rpcContract.readRelationships.output>;
@@ -39,7 +38,7 @@ export function NoteRelationships({ kind, source, id, revision }: z.output<typeo
     {result && result !== 'error' && result.state === 'ready' && result.relationships.length ?
       <ul className="gtd-rows gtd-relationship-rows">
         {result.relationships.map(({ person, name, role }) => <li key={person}>
-          <PanelLink destination={recordDestination('people', source, person)}>{name}</PanelLink>
+          <PersonLink source={source} id={person} name={name} revision={revision} />
           <span className="gtd-relationship-role">{role}</span>
         </li>)}
       </ul> : <p className="gtd-empty" role="status">{message}</p>}

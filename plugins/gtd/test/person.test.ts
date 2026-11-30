@@ -17,6 +17,58 @@ test('exact People routes preserve vault and note identity', () => {
     { kind: 'person', record: { source: 'one', id } });
 });
 
+test('People directory and reverse relationships share the configured vault and exact note paths', async () => {
+  const area = 'Fixture/Areas/Learning.md';
+  const project = 'Fixture/Projects/Done/Build a bench.md';
+  const nested = 'Fixture/People/Team/Jo Example.md';
+  const wrongPath = 'Fixture/Areas/Support/Avery Chen.md';
+  const source = { vaultId: 'one', name: 'Synthetic', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null };
+  let refuseProject = false;
+  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture' },
+    sdk: { plugins: { async callRpc({ method, input }: any) {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
+      assert.equal(input.vaultId, 'one');
+      if (method === 'vaultInventory') {
+        assert.equal(input.root, 'Fixture');
+        const notes = (input.folders ? [nested, person.id] : [area, project, wrongPath]).map(path => ({
+          path, properties: path === person.id ? { name: 'Avery Chen', organisation: 'Workshop', email: 'private@example.test' } : {}, malformed: false,
+        }));
+        if (input.folders) assert.deepEqual(input.folders, ['Fixture/People']);
+        return { notes, source, folders: ['Fixture/People', 'Fixture/Areas', 'Fixture/Projects'], incomplete: false };
+      }
+      assert.equal(method, 'readNoteSection');
+      assert.ok([area, project].includes(input.path));
+      assert.equal(input.heading, 'relationships');
+      if (input.path === project && refuseProject) throw new Error('private-note-sentinel');
+      return { hash: version, text: '| Person | Role |\n| --- | --- |\n' + (input.path === area
+        ? '| [[People/Avery Chen\\|Avery]] | Coordinator |'
+        : '| [[People/Avery Chen]] | Trainer |\n| [[People/Team/Jo Example]] | Member |') };
+    } } } });
+  await plugin(host.bb);
+  try {
+    const directory = { source: 'one', complete: true, nextOffset: null,
+      people: [{ id: person.id, name: 'Avery Chen', organization: 'Workshop' }, { id: nested, name: 'Jo Example' }] };
+    const call = (method: string, input: unknown) => host.harness.behavior.callRpc(method, input);
+    const tool = async (name: string, input: unknown) => {
+      const result = await host.harness.behavior.callAgentTool(name, input, { signal: AbortSignal.timeout(5000) });
+      assert.ok(typeof result !== 'string' && !result.isError);
+      return JSON.parse((result.content[0] as { text: string }).text);
+    };
+    assert.deepEqual(await call('listPeople', {}), directory);
+    assert.deepEqual(await tool('gtd_list_people', {}), directory);
+    const areaMatch = { kind: 'area', id: area, title: 'Learning', role: 'Coordinator' };
+    const relationships = { complete: true, relationships: [areaMatch,
+      { kind: 'project', id: project, title: 'Build a bench', role: 'Trainer' }] };
+    assert.deepEqual(await call('listPersonRelationships', person), relationships);
+    assert.deepEqual(await tool('gtd_list_person_relationships', person), relationships);
+    await assert.rejects(call('listPersonRelationships', { ...person, id: wrongPath }));
+    refuseProject = true;
+    assert.deepEqual(await call('listPersonRelationships', person), { complete: false, relationships: [areaMatch] });
+    assert.match(JSON.stringify(host.harness.inspection.logEntries), /GTD person_relationships partial/);
+    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /private-note-sentinel/);
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
 test('UI and agent can review candidates or supply an image using the same exact People note boundary', async () => {
   const requestLog: URL[] = [];
   const changes: Record<string, unknown>[] = [];

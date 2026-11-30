@@ -6,6 +6,7 @@ type RecordPanel = PanelPath | 'people';
 export type Destination = { panel: RecordPanel | 'actions'; subPath?: string };
 export const areasIndex: Destination = { panel: 'areas' };
 export const actionsIndex: Destination = { panel: 'actions' };
+export const peopleIndex: Destination = { panel: 'people' };
 export const unassignedArea: Destination = { panel: 'areas', subPath: 'unassigned' };
 
 export function recordDestination(panel: RecordPanel, source: string, id: string): Destination & { subPath: string } {

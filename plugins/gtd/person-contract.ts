@@ -25,6 +25,20 @@ export const personReference = z.object({
 export const personAvatar = z.object({
   path: z.string().max(1024), mime: imageMime, base64: imageBase64, source: pageUrl.optional(),
 }).strict();
+export const personPortrait = personAvatar.pick({ mime: true, base64: true });
+export const peopleListInput = z.object({ offset: z.number().int().min(0).max(10000).default(0) }).strict();
+export const peopleList = z.object({
+  source: personReference.shape.source,
+  people: z.array(z.object({ id: personReference.shape.id, name: z.string(), organization: z.string().optional() }).strict()).max(50),
+  nextOffset: z.number().int().nullable(),
+  complete: z.boolean(),
+}).strict();
+export const personRelationships = z.object({
+  relationships: z.array(z.object({
+    kind: z.enum(['area', 'project']), id: z.string().max(1024), title: z.string(), role: z.string().max(512),
+  }).strict()).max(200),
+  complete: z.boolean(),
+}).strict();
 export const personPage = z.object({
   name: z.string(), organization: z.string().optional(), initials: z.string(), version,
   bio: z.string().max(4096).optional(), photoContext: z.string().max(160).optional(),

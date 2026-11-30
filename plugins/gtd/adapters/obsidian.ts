@@ -1,7 +1,7 @@
 import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
-import { relationshipTable, relationshipsHeading } from '../core/relationships.ts';
+import { parseRelationships, relationshipTable, relationshipsHeading } from '../core/relationships.ts';
 import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -256,6 +256,47 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   async readRelationships(target: ActionTarget, signal: AbortSignal) {
     return noteSection.parse(await vaultRpc(this.sdk, 'readNoteSection', this.relationshipTarget(target), signal));
+  }
+
+  async readPeople(signal: AbortSignal) {
+    const generation = this.generation;
+    const { vaultId, root = '' } = this.config;
+    const inventory = await readVaultInventory(this.sdk, {
+      vaultId, root, folders: [this.peopleFolder], fields: ['name', 'organization', 'organisation'],
+    }, signal);
+    this.checkGeneration(generation, signal);
+    return { source: vaultId, complete: !inventory.incomplete,
+      notes: inventory.notes.filter(note => within(note.path, this.peopleFolder)) };
+  }
+
+  async readPersonRelationships(id: string, signal: AbortSignal) {
+    const generation = this.generation;
+    const source = this.config.vaultId;
+    const { projects, areas } = await this.readBoth(signal);
+    const targets = [
+      ...areas.areas.filter(area => area.id.endsWith('.md')).map(area => ({ ...area, kind: 'area' as const })),
+      ...projects.projects.map(project => ({ ...project, kind: 'project' as const })),
+    ];
+    const matches: { kind: ActionTarget['kind']; id: string; title: string; role: string }[] = [];
+    let complete = projects.complete && areas.complete;
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(8, targets.length) }, async () => {
+      while (!signal.aborted && next < targets.length) {
+        const { kind, id: targetId, title } = targets[next++];
+        try {
+          const { text } = await this.readRelationships({ kind, source, id: targetId }, signal);
+          const table = parseRelationships(text, this.peopleFolder);
+          if (!table) complete = false;
+          const row = table?.rows.find(row => row.person === id);
+          if (row) matches.push({ kind, id: targetId, title, role: row.role });
+        } catch {
+          complete = false;
+        }
+      }
+    }));
+    this.checkGeneration(generation, signal);
+    matches.sort((a, b) => a.kind.localeCompare(b.kind) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+    return { relationships: matches.slice(0, 200), complete: complete && matches.length <= 200 };
   }
 
   async verifyPeople(paths: string[], signal: AbortSignal) {

@@ -142,7 +142,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -150,6 +150,8 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390 });
     page.setDefaultTimeout(12000);
     let avatarSearches = 0, bioSearches = 0;
+    let directoryState = 'error', relationshipFailure = true;
+    const jo = { source: 'one', id: 'People/Jo Example.md' };
     if (mode === 'person-avatar') await writeFile(join(vault, avery.id), exampleNote);
     const errors = []; const consoleErrors = []; page.on('pageerror', error => errors.push(error.message)); page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
     const projectEmoji = mode === 'project-actions' && width === 390 ? '👩🏽‍🚀' : '';
@@ -271,7 +273,33 @@ try {
     await page.route('**/api/v1/plugins/gtd/rpc/**', async route => {
       if (native) return route.continue();
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
-      if (mode === 'person-avatar' && (method === 'readPerson' || method === 'savePersonAvatar')) return route.continue();
+      if (mode === 'person-avatar' && ['readPerson', 'readPersonPortrait', 'savePersonAvatar'].includes(method)) return route.continue();
+      const portrait = { mime: 'image/gif', base64: previewPhoto([48, 120, 104]) };
+      const readError = () => route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
+      if (method === 'listPeople') {
+        if (directoryState === 'error') return readError();
+        const people = directoryState === 'empty' ? [] : [
+          { id: avery.id, name: 'Avery Chen', organization: 'Example Robotics' },
+          { id: jo.id, name: 'Jo Example' },
+        ];
+        return route.fulfill({ json: { ok: true, result: { source: 'one', complete: true, nextOffset: null, people } } });
+      }
+      if (method === 'readPersonPortrait') return route.fulfill({ json: { ok: true, result: input.id === avery.id ? portrait : null } });
+      if (method === 'readPerson' && mode === 'people-directory') {
+        const isAvery = input.id === avery.id;
+        return route.fulfill({ json: { ok: true, result: {
+          name: isAvery ? 'Avery Chen' : 'Jo Example', initials: isAvery ? 'AC' : 'JE',
+          avatar: isAvery ? { ...portrait, path: 'People/avery.gif' } : null, version: 'a'.repeat(64), href: '/fixture',
+        } } });
+      }
+      if (method === 'listPersonRelationships') {
+        if (mode === 'people-directory' && relationshipFailure) return readError();
+        const relationships = mode === 'people-directory' && input.id === avery.id ? [
+          { kind: 'area', id: 'Areas/Learning.md', title: 'Learning', role: 'Workshop coordinator' },
+          { kind: 'project', id: projectId, title, role: 'Trainer' },
+        ] : [];
+        return route.fulfill({ json: { ok: true, result: { complete: true, relationships } } });
+      }
       if (mode === 'person-avatar' && method === 'draftPersonBio') {
         if (++bioSearches === 1) return route.fulfill({ json: { ok: true, result: { outcome: 'insufficient_evidence' } } });
         return route.continue();
@@ -408,9 +436,9 @@ try {
       if (method === 'readRelationships') {
         assert.notEqual(input.id, 'Areas/Folder/');
         const roles = { 'Areas/Learning.md': 'Workshop coordinator', [projectId]: 'Trainer' };
-        const role = ['people-relationships', 'person-avatar'].includes(mode) ? roles[input.id] : undefined;
-        const relationships = role ? [{ person: mode === 'person-avatar' ? avery.id : 'People/Jo Example.md',
-          name: mode === 'person-avatar' ? 'Avery Chen' : 'Jo Example', role }] : [];
+        const role = ['people-relationships', 'person-avatar', 'people-directory'].includes(mode) ? roles[input.id] : undefined;
+        const relationshipPerson = mode === 'people-relationships' ? jo : avery;
+        const relationships = role ? [{ person: relationshipPerson.id, name: relationshipPerson === jo ? 'Jo Example' : 'Avery Chen', role }] : [];
         result = mode === 'people-relationships' && input.id === projectId && watchRevision ?
           { state: 'invalid_section' } : { state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People', relationships };
       }
@@ -769,11 +797,16 @@ try {
       assert.doesNotMatch(withBio, /^bio:/m);
       assert.ok(withBio.endsWith('Verified synthetic edit.\n\n## Bio\n\n' + editedBio + '\n'));
       await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
-      await profile.getByRole('link', { name: 'Areas', exact: true }).press('Enter');
+      directoryState = 'ready';
+      await profile.getByRole('link', { name: 'People', exact: true }).press('Enter');
+      await link(/^Avery Chen/).locator('img').waitFor();
+      await link('Areas').press('Enter');
       await openLearning();
       await link('Learn woodworking').press('Enter');
+      await heading('Learn woodworking').waitFor();
       const projectPerson = people().getByRole('link', { name: 'Avery Chen', exact: true });
-      await projectPerson.waitFor();
+      await projectPerson.scrollIntoViewIfNeeded();
+      await projectPerson.locator('img').waitFor();
       assert.equal(await projectPerson.getAttribute('href'), href);
       await projectPerson.press('Enter');
       await image.waitFor();
@@ -783,7 +816,57 @@ try {
       await page.close();
       continue;
     }
-    if (mode === 'people-relationships') {
+    if (mode === 'people-directory') {
+      const tabs = nav.getByRole('navigation', { name: 'GTD views' });
+      assert.deepEqual(await tabs.getByRole('link').allTextContents(), ['Areas', 'Actions', 'People']);
+      await link('People').press('Enter');
+      await heading('People').waitFor();
+      assert.equal(await link('People').getAttribute('aria-current'), 'page');
+      await nav.getByText('Could not load People.', { exact: false }).waitFor();
+      directoryState = 'empty';
+      await nav.getByRole('button', { name: 'Retry', exact: true }).press('Enter');
+      await nav.getByText('No People notes found.').waitFor();
+      directoryState = 'ready';
+      await link('Areas').press('Enter');
+      await heading('Areas').waitFor();
+      await link('People').press('Enter');
+      await heading('People').waitFor();
+      const averyLink = link(/^Avery Chen/);
+      const avatar = averyLink.locator('img');
+      await avatar.waitFor();
+      assert.equal(await avatar.evaluate(el => getComputedStyle(el).borderRadius), '50%');
+      assert.equal(await link('Jo Example').locator('.gtd-person-avatar').textContent(), 'JE');
+      await averyLink.focus();
+      assert.ok(await averyLink.evaluate(el => el.matches(':focus-visible')));
+      await page.screenshot({ path: join(artifacts, `people-index-${width}.png`) });
+      await averyLink.press('Enter');
+      await heading('Avery Chen').waitFor();
+      await nav.getByText('Could not load relationships.', { exact: false }).waitFor();
+      relationshipFailure = false;
+      await nav.getByRole('button', { name: 'Retry relationships' }).press('Enter');
+      const related = nav.getByRole('region', { name: 'Related Areas and projects' });
+      await related.getByText('Workshop coordinator').waitFor();
+      await related.getByText('Trainer').waitFor();
+      await page.screenshot({ path: join(artifacts, `person-relationships-${width}.png`) });
+      await related.getByRole('link', { name: 'Learn woodworking' }).press('Enter');
+      await heading('Learn woodworking').waitFor();
+      const relationshipLink = people().getByRole('link', { name: 'Avery Chen' });
+      await relationshipLink.scrollIntoViewIfNeeded();
+      await relationshipLink.locator('img').waitFor();
+      await relationshipLink.press('Enter');
+      await heading('Avery Chen').waitFor();
+      await link('Learning').press('Enter');
+      await heading('Learning').waitFor();
+      await relationshipLink.scrollIntoViewIfNeeded();
+      await relationshipLink.locator('img').waitFor();
+      await areasCrumb.press('Enter');
+      await heading('Areas').waitFor();
+      await link('Actions').press('Enter');
+      await heading('Actions').waitFor();
+      await link('People').press('Enter');
+      await link('Jo Example').press('Enter');
+      await nav.getByText('No Area or project relationships recorded.').waitFor();
+    } else if (mode === 'people-relationships') {
       await openLearning();
       const section = people();
       const toggle = section.getByRole('button', { name: 'Relationships' });

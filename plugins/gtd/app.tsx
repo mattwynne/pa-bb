@@ -5,7 +5,7 @@ import { rpcContract, reference, projectName, type projectActionInput } from './
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
-import { actionsIndex, areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
+import { areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
 import { ContextLabels, ContextPill, useContexts } from './context-controls.tsx';
 import { matchesActionContexts, splitActionContexts } from './core/contexts.ts';
 import { ProjectCorrespondence } from './project-correspondence.tsx';
@@ -13,6 +13,7 @@ import { useAreaMailStatus } from './area-mail-status.ts';
 import { AreaStandard } from './area-standard.tsx';
 import { NoteActions } from './note-actions.tsx';
 import { PanelLink } from './panel-link.tsx';
+import { GtdTabs } from './gtd-tabs.tsx';
 import { PersonPanel } from './person-page.tsx';
 import { BioInteraction } from './person-bio-form.tsx';
 import { NoteRelationships } from './note-relationships.tsx';
@@ -334,13 +335,6 @@ function ProjectActionDialog({ action, project, areas, onClose }: {
       </div>
     </form>
   </dialog>;
-}
-
-function GtdTabs({ active }: { active: 'areas' | 'actions' }) {
-  return <nav className="gtd-view-tabs" aria-label="GTD views">
-    <PanelLink destination={areasIndex} aria-current={active === 'areas' ? 'page' : undefined}>Areas</PanelLink>
-    <PanelLink destination={actionsIndex} aria-current={active === 'actions' ? 'page' : undefined}>Actions</PanelLink>
-  </nav>;
 }
 
 type ActionsView = z.output<typeof rpcContract.browseActions.output>;
@@ -887,7 +881,7 @@ export default definePluginApp(app => {
   // The former project browser URL still opens the Areas index.
   app.slots.navPanel({ id: 'project-pages', path: 'projects', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: props => <GtdPanel {...props} panel="projects" /> });
-  app.slots.navPanel({ id: 'person-pages', path: 'people', title: 'Person', icon: 'UserRound',
+  app.slots.navPanel({ id: 'person-pages', path: 'people', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: PersonPanel });
   app.slots.navPanel({ id: 'actions', path: 'actions', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: ActionsPanel });

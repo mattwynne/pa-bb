@@ -1,10 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import { areasIndex, readRoute } from './app-routes.ts';
+import { peopleIndex, readRoute, recordDestination } from './app-routes.ts';
 import { rpcContract } from './contract.ts';
 import { PanelLink } from './panel-link.tsx';
 import { BioForm } from './person-bio-form.tsx';
+import { GtdTabs } from './gtd-tabs.tsx';
+import { imageUrl, PersonAvatar, PersonLink } from './person-link.tsx';
 import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
 
 type Page = z.infer<typeof personPage>;
@@ -12,16 +14,98 @@ type Results = z.infer<typeof avatarResults>;
 type Selection = z.infer<typeof avatarSave>['selection'];
 type Draft = Extract<z.infer<typeof rpcContract.draftPersonBio.output>, { outcome: 'draft' }>;
 const formats = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
-const imageUrl = (image: { mime: string; base64: string }) => `data:${image.mime};base64,${image.base64}`;
 
 export function PersonPanel({ subPath = '' }: { subPath?: string }) {
   const route = readRoute('people', subPath);
+  if (route.kind === 'index') return <PeopleDirectory />;
   return <section className="gtd-nav gtd-person-page">
     <div className="gtd-content">
-      <nav className="gtd-crumbs" aria-label="GTD"><PanelLink destination={areasIndex}>Areas</PanelLink></nav>
+      <nav className="gtd-crumbs" aria-label="Breadcrumb"><PanelLink destination={peopleIndex}>People</PanelLink></nav>
       {route.kind === 'person' ? <Person key={subPath} record={route.record} />
-        : <p role="status">Open a person from an Area or project relationship.</p>}
+        : <p role="status">This People link is invalid.</p>}
     </div>
+  </section>;
+}
+
+function PeopleDirectory() {
+  const rpc = useRpc<typeof rpcContract>();
+  const client = useRef(rpc);
+  client.current = rpc;
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [offset, setOffset] = useState(0);
+  const [revision, refresh] = useState(0);
+  const [result, setResult] = useState<z.output<typeof rpcContract.listPeople.output> | 'error'>();
+  useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
+  useEffect(() => {
+    let current = true;
+    void client.current.call('listPeople', { offset }).then(value => {
+      if (current) setResult(value);
+    }, () => { if (current) setResult('error'); });
+    return () => { current = false; };
+  }, [offset, revision]);
+
+  function showPage(next: number) {
+    heading.current?.focus();
+    setResult(undefined);
+    setOffset(next);
+  }
+
+  return <section className="gtd-nav" aria-label="Personal GTD People">
+    <div className="gtd-content">
+      <header className="gtd-page-header">
+        <GtdTabs active="people" />
+        <div className="gtd-page-heading"><h1 ref={heading} tabIndex={-1}>People</h1></div>
+      </header>
+      {result === 'error' ? <div>
+        <p role="status">Could not load People. Check the Obsidian vault in GTD settings.</p>
+        <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry</button>
+      </div> : !result ? <p role="status">Loading People…</p> : <>
+        {!result.complete && <p role="status">Some People notes could not be listed.</p>}
+        {result.people.length ? <ul className="gtd-rows gtd-people-rows">
+          {result.people.map(person => <li key={person.id}><PersonLink source={result.source} {...person} /></li>)}
+        </ul> : result.complete && <p className="gtd-empty">No People notes found.</p>}
+        {(offset > 0 || result.nextOffset !== null) && <div className="gtd-people-pagination">
+          <button type="button" disabled={offset === 0} onClick={() => showPage(Math.max(0, offset - 50))}>Previous</button>
+          <button type="button" disabled={result.nextOffset === null} onClick={() => {
+            if (result.nextOffset !== null) showPage(result.nextOffset);
+          }}>Next</button>
+        </div>}
+      </>}
+    </div>
+  </section>;
+}
+
+function PersonRelationships({ record }: { record: z.infer<typeof personReference> }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const client = useRef(rpc);
+  client.current = rpc;
+  const [revision, refresh] = useState(0);
+  const [result, setResult] = useState<z.output<typeof rpcContract.listPersonRelationships.output> | 'error'>();
+  useEffect(() => {
+    let current = true;
+    void client.current.call('listPersonRelationships', { source: record.source, id: record.id }).then(value => {
+      if (current) setResult(value);
+    }, () => { if (current) setResult('error'); });
+    return () => { current = false; };
+  }, [record.source, record.id, revision]);
+
+  return <section className="gtd-person-relationships" aria-label="Related Areas and projects">
+    <h2>Related Areas and projects</h2>
+    {!result ? <p role="status">Loading relationships…</p> : result === 'error' ? <div>
+      <p role="status">Could not load relationships. Check the Obsidian vault and try again.</p>
+      <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry relationships</button>
+    </div> : <>
+      {!result.complete && <p role="status">Some relationships could not be listed.</p>}
+      {result.relationships.length ? <ul className="gtd-rows gtd-relationship-rows">
+        {result.relationships.map(({ kind, id, title, role }) => <li key={`${kind}:${id}`}>
+          <div>
+            <PanelLink destination={recordDestination(kind === 'area' ? 'areas' : 'projects', record.source, id)}>{title}</PanelLink>
+            <span className="gtd-person-organization">{kind === 'area' ? 'Area' : 'Project'}</span>
+          </div>
+          <span className="gtd-relationship-role">{role}</span>
+        </li>)}
+      </ul> : result.complete && <p className="gtd-empty">No Area or project relationships recorded.</p>}
+    </>}
   </section>;
 }
 
@@ -44,7 +128,6 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   const [uploadSource, setUploadSource] = useState('');
   const [busy, setBusy] = useState<'lookup' | 'upload' | 'save'>();
   const [status, setStatus] = useState('');
-  const [failedImage, setFailedImage] = useState<string>();
   const [unconfirmed, setUnconfirmed] = useState(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -170,13 +253,10 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   if (!page) return <div><p role="status">{loadError ? 'Could not open this People note.' : 'Loading person…'}</p>
     {loadError && <button type="button" onClick={() => { setLoadError(false); refresh(value => value + 1); }}>Retry</button>}</div>;
 
-  const current = page.avatar && imageUrl(page.avatar);
   const parsedSource = uploadSource.trim() ? pageUrl.safeParse(uploadSource.trim()).data : undefined;
   return <>
     <header className="gtd-person-heading">
-      {current && failedImage !== current
-        ? <img className="gtd-person-avatar" alt="" src={current} onError={() => setFailedImage(current)} />
-        : <span className="gtd-person-avatar" aria-label="Initials" role="img">{page.initials}</span>}
+      <PersonAvatar name={page.name} image={page.avatar} />
       <div><h1>{page.name}</h1>{page.organization && <p>{page.organization}</p>}
       {page.avatar?.source && <Source href={page.avatar.source} />}</div>
     </header>
@@ -186,6 +266,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
         : <button type="button" ref={draftButton} disabled={drafting || bioUnconfirmed} onClick={() => void draftBio()}>Draft bio</button>}
       {(drafting || bioStatus) && <p role="status">{drafting ? 'Researching public sources…' : bioStatus}</p>}
     </div>
+    <PersonRelationships record={record} />
     {page.avatarUnavailable && <p role="status">The saved photo could not be opened. Check the attachment in Obsidian.</p>}
     <form className="gtd-person-form" onSubmit={event => { event.preventDefault(); void search(); }}>
       <label>Public organization or context<input value={organization ?? page.photoContext ?? page.organization ?? ''} maxLength={160}
