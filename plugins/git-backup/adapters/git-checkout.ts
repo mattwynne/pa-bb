@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { GitHubAccessError } from './github.js';
 import { fileFingerprint } from '../core/backup-run.js';
 import { conflictFilename, readConflict, writeConflict } from './conflict-evidence.js';
-import type { BackupConflict, BackupRepositoryPort, GitDestination, OngoingBackupRepositoryPort, Reconciliation, SourceDelta, SourceSnapshot } from '../core/ports.js';
+import type { BackupConflict, BackupRepositoryPort, ExistingBranchChanges, GitDestination, OngoingBackupRepositoryPort, Reconciliation, SnapshotFile, SourceDelta, SourceSnapshot } from '../core/ports.js';
 
 const execute = promisify(execFile);
 type Authentication = string | { verify(remote: string): Promise<void> };
@@ -283,7 +283,49 @@ export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositor
     }
   }
 
-  async firstSnapshot(destination: GitDestination, snapshot: SourceSnapshot): Promise<string> {
+  private async fetchBaseline(directory: string, destination: GitDestination, baseline: string): Promise<void> {
+    await this.verifyRemote(destination.remote);
+    await this.run(directory, 'fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+      '--', destination.remote, `refs/heads/${destination.branch}:${fetchedRef}`);
+    const actual = (await this.run(directory, 'rev-parse', '--verify', `${fetchedRef}^{commit}`)).stdout.trim();
+    if (actual !== baseline) throw new GitCheckoutError('inspect', 'checkout_changed');
+  }
+
+  private async baselineChanges(directory: string, baseline: string, snapshot: SourceSnapshot): Promise<ExistingBranchChanges> {
+    const { stdout } = await this.run(directory, 'ls-tree', '-rzt', '--full-tree', baseline);
+    const entries = new Map(parseTree(stdout).map(entry => [entry.path, entry]));
+    const added: string[] = [], modified: string[] = [];
+    const sourcePaths = new Set(snapshot.files.map(file => file.path));
+    for (const file of snapshot.files) {
+      const segments = backupPath(file.path);
+      for (let end = 1; end < segments.length; end++) {
+        const parent = entries.get(segments.slice(0, end).join('/'));
+        if (parent && parent.mode !== '040000') throw new GitCheckoutError('inspect', 'checkout_changed');
+      }
+      const previous = entries.get(file.path);
+      if (!previous) { added.push(file.path); continue; }
+      if (previous.mode !== '100644' && previous.mode !== '100755') throw new GitCheckoutError('inspect', 'checkout_changed');
+      const mode = file.executable ? '100755' : '100644';
+      const blob = createHash(baseline.length === 64 ? 'sha256' : 'sha1')
+        .update('blob ' + file.bytes.length + '\0').update(file.bytes).digest('hex');
+      if (previous.oid !== blob || previous.mode !== mode) modified.push(file.path);
+    }
+    const retained = Array.from(entries.values()).filter(entry => entry.mode !== '040000' && !sourcePaths.has(entry.path)).length;
+    return { added, modified, retained };
+  }
+
+  async compareBaseline(destination: GitDestination, baseline: string, snapshot: SourceSnapshot): Promise<ExistingBranchChanges> {
+    const directory = await mkdtemp(join(dirname(this.directory), 'baseline-'));
+    try {
+      await this.run(directory, 'init', '--bare', '--template=', baseline.length === 64 ? '--object-format=sha256' : '--object-format=sha1');
+      await this.fetchBaseline(directory, destination, baseline);
+      return await this.baselineChanges(directory, baseline, snapshot);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  async firstSnapshot(destination: GitDestination, snapshot: SourceSnapshot, baseline: string | null = null): Promise<string> {
     let directory: string;
     try {
       directory = join(await realpath(dirname(this.directory)), basename(this.directory));
@@ -297,11 +339,21 @@ export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositor
     }
 
     try {
-      await this.run(directory, 'init', '--template=', '--initial-branch', destination.branch);
+      await this.run(directory, 'init', '--template=', '--initial-branch', destination.branch,
+        ...(baseline?.length === 64 ? ['--object-format=sha256'] : []));
       const info = join(directory, '.git', 'info');
       await mkdir(info, { recursive: true });
       await writeFile(join(info, 'attributes'), '* -text -eol -filter -working-tree-encoding -ident\n');
-      for (const file of snapshot.files) {
+      let files: readonly SnapshotFile[] = snapshot.files;
+      if (baseline !== null) {
+        await this.fetchBaseline(directory, destination, baseline);
+        const changes = await this.baselineChanges(directory, baseline, snapshot);
+        await this.run(directory, 'checkout', '--no-recurse-submodules', '-B', destination.branch, baseline);
+        const changed = new Set([...changes.added, ...changes.modified]);
+        if (changed.size === 0) return baseline;
+        files = files.filter(file => changed.has(file.path));
+      }
+      for (const file of files) {
         const path = (await checkoutPath(directory, file.path, true))!;
         await writeSnapshotFile(path, file.bytes, file.executable ? 0o700 : 0o600);
       }

@@ -2,9 +2,9 @@
 
 Git Backup runs on the BB server and records versions of a local folder or connected Obsidian vault in an external private Git repository. Each job has its own working checkout in plugin storage. Source files are read only.
 
-Create a private repository with an empty target branch. In Git Backup settings, select a vault by name or browse the BB host for a folder. For GitHub, enter `owner/repository` and use the GitHub CLI login on the BB server. BB checks repository privacy and write access before previewing the first snapshot. Git uses the existing login through GitHub CLI's credential helper.
+Create a private repository and choose a target branch. In Git Backup settings, select a vault by name or browse the BB host for a folder. For GitHub, enter `owner/repository` and use the GitHub CLI login on the BB server. BB checks repository privacy and write access before previewing the first snapshot. Git uses the existing login through GitHub CLI's credential helper.
 
-For another SSH remote, select **SSH deploy key** and add the public key to the repository with write access. The server needs Git and either an authenticated GitHub CLI for GitHub or OpenSSH with a trusted SSH host key for the remote. Review the destination and included files before enabling backup. The first successful push confirms branch write access.
+For another SSH remote, select **SSH deploy key** and add the public key to the repository with write access. The server needs Git and either an authenticated GitHub CLI for GitHub or OpenSSH with a trusted SSH host key for the remote. Review the destination and included files before enabling backup. For an existing branch, the first preview compares the selected files with the branch tip and lists additions and edits. Files present only on the branch are kept. The first successful push confirms branch write access.
 
 The watcher waits for 60 seconds of quiet, with a ten-minute cap during sustained changes. Startup and five-minute scans catch changes that missed the watcher. Delivery retries independently. The plugin reconciles remote history in its private checkout and pauses delivery on conflict, retaining the conflicting versions. A conflict requires operator review. Restore by cloning or checking out the desired backup commit into a separate directory.
 

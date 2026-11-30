@@ -1,18 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { sourceManifest } from './backup-run.js';
-import type { BackupPlan, BackupRepositoryPort, BackupSourcePort, GitDestination, SourceManifestStore, SourceSnapshot } from './ports.js';
+import type { BackupPlan, BackupRepositoryPort, BackupSourcePort, ExistingBranchChanges, GitDestination, SourceManifestStore, SourceSnapshot } from './ports.js';
 
 export type BackupPreview = {
   id: string;
   destination: GitDestination;
   includedPaths: readonly string[];
   exclusions: readonly string[];
+  changes?: ExistingBranchChanges & { baseline: string };
 };
 
 type ReviewedBackup = {
   id: string;
   plan: BackupPlan;
   fingerprint: string;
+  baseline: string | null;
 };
 
 export class BackupSetupError extends Error {
@@ -43,17 +45,18 @@ export class BackupSetup {
   async review(plan: BackupPlan): Promise<BackupPreview> {
     const selected = structuredClone(plan);
     const snapshot = await this.source.capture(selected.source, selected.exclusions);
-    if (await this.repository.remoteHead(selected.destination) !== null) {
-      throw new BackupSetupError('destination_changed');
-    }
+    const baseline = await this.repository.remoteHead(selected.destination);
+    const changes = baseline === null ? undefined :
+      { baseline, ...await this.repository.compareBaseline(selected.destination, baseline, snapshot) };
 
     const id = randomUUID();
-    this.reviewed = { id, plan: selected, fingerprint: snapshotFingerprint(snapshot) };
+    this.reviewed = { id, plan: selected, fingerprint: snapshotFingerprint(snapshot), baseline };
     return {
       id,
       destination: { ...selected.destination },
       includedPaths: snapshot.files.map(file => file.path),
       exclusions: [...selected.exclusions],
+      ...(changes ? { changes } : {}),
     };
   }
 
@@ -62,14 +65,14 @@ export class BackupSetup {
     if (!selected || selected.id !== previewId) throw new BackupSetupError('review_required');
     this.reviewed = undefined;
 
-    const { plan, fingerprint } = selected;
+    const { plan, fingerprint, baseline } = selected;
     const snapshot = await this.source.capture(plan.source, plan.exclusions);
     if (snapshotFingerprint(snapshot) !== fingerprint) throw new BackupSetupError('source_changed');
-    if (await this.repository.remoteHead(plan.destination) !== null) {
+    if (await this.repository.remoteHead(plan.destination) !== baseline) {
       throw new BackupSetupError('destination_changed');
     }
 
-    const commit = await this.repository.firstSnapshot(plan.destination, snapshot);
+    const commit = await this.repository.firstSnapshot(plan.destination, snapshot, baseline);
     await this.manifests.save(sourceManifest(snapshot));
     await this.repository.push(plan.destination);
     return commit;

@@ -16,6 +16,7 @@ function fixture() {
   const state = { head: null as string | null, snapshot: snapshot('reviewed'), writes: [] as string[] };
   const repo: BackupRepositoryPort = {
     async remoteHead() { return state.head; },
+    async compareBaseline() { return { added: [], modified: ['note.md'], retained: 1 }; },
     async firstSnapshot(destination) {
       state.writes.push(destination.branch);
       return 'local-commit';
@@ -41,6 +42,16 @@ test('a destination branch that appears after review is preserved', async () => 
   const { setup, state, plan } = fixture();
   const preview = await setup.review(plan);
   state.head = 'another-commit';
+  await assert.rejects(setup.enable(preview.id), { code: 'destination_changed' });
+  assert.deepEqual(state.writes, []);
+});
+
+test('a reviewed existing branch is pinned and previews additions and edits separately', async () => {
+  const { setup, state, plan } = fixture();
+  state.head = 'existing-tip';
+  const preview = await setup.review(plan);
+  assert.deepEqual(preview.changes, { baseline: 'existing-tip', added: [], modified: ['note.md'], retained: 1 });
+  state.head = 'advanced-tip';
   await assert.rejects(setup.enable(preview.id), { code: 'destination_changed' });
   assert.deepEqual(state.writes, []);
 });

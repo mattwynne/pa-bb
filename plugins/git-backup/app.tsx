@@ -151,9 +151,14 @@ function Settings() {
       {draft && preview && <>
         {draft.login && <p>GitHub account {draft.login}</p>}
         <p>{preview.destination.remote} · {preview.destination.branch}</p>
-        <p>{preview.includedPaths.length} {preview.includedPaths.length === 1 ? 'file' : 'files'} will be copied to this Git branch.</p>
+        {preview.changes
+          ? <p>{preview.changes.added.length} added · {preview.changes.modified.length} updated · {preview.changes.retained} kept from the branch</p>
+          : <p>{preview.includedPaths.length} {preview.includedPaths.length === 1 ? 'file' : 'files'} will be copied to this Git branch.</p>}
         {preview.exclusions.length > 0 && <p>Exclusions: {preview.exclusions.join(', ')}</p>}
-        <details><summary>Included files</summary><ul>{preview.includedPaths.map(file => <li key={file}>{file}</li>)}</ul></details>
+        {preview.changes ? <>
+          <details><summary>New files</summary><ul>{preview.changes.added.map(file => <li key={file}>{file}</li>)}</ul></details>
+          <details><summary>Updated files</summary><ul>{preview.changes.modified.map(file => <li key={file}>{file}</li>)}</ul></details>
+        </> : <details><summary>Included files</summary><ul>{preview.includedPaths.map(file => <li key={file}>{file}</li>)}</ul></details>}
         <div className="pa-git-backup-actions">
           <button type="button" className="primary" disabled={busy} onClick={() => void act(async () => {
             await rpc.call('enable', { id: draft.id, previewId: preview.id });

@@ -29,9 +29,16 @@ export interface BackupSourcePort {
   capture(source: BackupSource, exclusions: readonly string[]): Promise<SourceSnapshot>;
 }
 
+export type ExistingBranchChanges = {
+  added: readonly string[];
+  modified: readonly string[];
+  retained: number;
+};
+
 export interface BackupRepositoryPort {
   remoteHead(destination: GitDestination): Promise<string | null>;
-  firstSnapshot(destination: GitDestination, snapshot: SourceSnapshot): Promise<string>;
+  compareBaseline(destination: GitDestination, baseline: string, snapshot: SourceSnapshot): Promise<ExistingBranchChanges>;
+  firstSnapshot(destination: GitDestination, snapshot: SourceSnapshot, baseline: string | null): Promise<string>;
   push(destination: GitDestination): Promise<void>;
 }
 

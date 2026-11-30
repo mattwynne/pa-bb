@@ -34,7 +34,7 @@ function failure(error: unknown): { code: string; message: string } {
     const messages = {
       review_required: 'Review the snapshot before enabling backup.',
       source_changed: 'The source changed after review. Preview the snapshot again.',
-      destination_changed: 'The destination branch has commits. Choose an empty branch for a new backup.',
+      destination_changed: 'The destination branch changed after review. Preview the snapshot again.',
     };
     return { code: error.code, message: messages[error.code] };
   }
@@ -186,7 +186,11 @@ export default async function plugin(bb: BbPluginApi) {
 
   const previewOutput = async (draft: Draft) => {
     const preview = await draft.setup.review(draft.job.plan);
-    return { ...preview, includedPaths: [...preview.includedPaths], exclusions: [...preview.exclusions] };
+    const { changes } = preview;
+    return {
+      ...preview, includedPaths: [...preview.includedPaths], exclusions: [...preview.exclusions],
+      changes: changes && { ...changes, added: [...changes.added], modified: [...changes.modified] },
+    };
   };
 
   const prepare = async (plan: BackupPlan, access?: GitHubAccess) => {

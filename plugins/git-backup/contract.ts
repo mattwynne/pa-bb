@@ -17,7 +17,10 @@ const destination = z.object({ remote: z.union([sshRemote, githubRemote]), branc
 export const setupSchema = z.object({ source: sourceSchema, destination: sshDestination, exclusions: z.array(z.string().min(1).max(1024)).max(128) });
 
 const githubSetup = setupSchema.omit({ destination: true }).extend({ repository: githubRepository, branch });
-const snapshotPreview = z.object({ id, destination, includedPaths: z.array(z.string()), exclusions: z.array(z.string()) });
+const snapshotPreview = z.object({
+  id, destination, includedPaths: z.array(z.string()), exclusions: z.array(z.string()),
+  changes: z.object({ baseline: z.string(), added: z.array(z.string()), modified: z.array(z.string()), retained: z.number() }).optional(),
+});
 
 export const vaultList = z.object({
   vaults: z.array(z.object({ id: z.string(), root: z.string(), name: z.string() })).max(2000),
