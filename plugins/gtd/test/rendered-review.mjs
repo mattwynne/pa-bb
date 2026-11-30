@@ -284,8 +284,15 @@ try {
         projectCreations.push(input);
         if (input.name === 'Uncertain') result = { state: 'uncertain' };
         else if (input.name === 'Existing') result = { state: 'exists' };
+        else if (input.name === 'Check the meter') {
+          extraProject = { id: 'Projects/Check the meter.md', title: input.name, status: 'active', areaId: input.id };
+          result = { state: 'created', id: extraProject.id, emojiRecovery: {
+            planId: '12345678-1234-4123-8123-123456789abc', destination: 'Projects/📏 Check the meter.md',
+          } };
+        }
         else {
-          extraProject = { id: `Projects/${input.name}.md`, title: input.name, status: 'active', areaId: input.id };
+          const title = `🪚 ${input.name}`;
+          extraProject = { id: `Projects/${title}.md`, title, status: 'active', areaId: input.id };
           result = { state: 'created', id: extraProject.id };
         }
       }
@@ -304,7 +311,7 @@ try {
           ++conversionRequests;
           assert.equal(input.name, 'Organize the workshop');
           removedAction = action;
-          extraProject = { id: 'Projects/Organize the workshop.md', title: input.name, status: 'active', areaId: input.id };
+          extraProject = { id: 'Projects/🧰 Organize the workshop.md', title: '🧰 Organize the workshop', status: 'active', areaId: input.id };
           areaActions = areaActions.filter(item => item.line !== input.line);
           result = { state: 'converted', id: extraProject.id, undoToken: conversionUndo };
         }
@@ -1086,10 +1093,10 @@ try {
       await projectName.fill('Organize the workshop');
       await page.screenshot({ path: join(artifacts, `confirm-project-from-action-${width}.png`) });
       await projectName.press('Enter');
-      const conversionToast = page.locator('[data-sonner-toast]').filter({ hasText: 'Created “Organize the workshop”' });
+      const conversionToast = page.locator('[data-sonner-toast]').filter({ hasText: 'Created “🧰 Organize the workshop”' });
       await conversionToast.waitFor();
       await conversionMenu.waitFor({ state: 'detached' });
-      await projects.getByRole('link', { name: 'Organize the workshop', exact: true }).waitFor();
+      await projects.getByRole('link', { name: '🧰 Organize the workshop', exact: true }).waitFor();
       assert.ok(await add.evaluate(el => el.matches(':focus')));
       await conversionToast.getByRole('button', { name: 'Undo', exact: true }).click();
       await conversionMenu.waitFor();
@@ -1439,7 +1446,7 @@ try {
       await page.screenshot({ path: join(artifacts, `create-project-dialog-${width}.png`) });
       await page.keyboard.press('Enter');
       await dialog.waitFor({ state: 'hidden' });
-      await link('Build a shelf').waitFor();
+      await link('🪚 Build a shelf').waitFor();
       assert.deepEqual(projectCreations.map(({ source, id, name }) => [source, id, name]),
         [['one', 'Areas/Folder/', 'Existing'], ['one', 'Areas/Folder/', 'Build a shelf']]);
       await add.click();
@@ -1450,6 +1457,17 @@ try {
       assert.equal(await create.count(), 0);
       await page.screenshot({ path: join(artifacts, `create-project-unconfirmed-${width}.png`) });
       await dialog.getByRole('button', { name: 'Close' }).click();
+      await add.click();
+      await name.fill('Check the meter');
+      await create.click();
+      await alert.getByText(/emoji rename needs verification/).waitFor();
+      assert.match(await alert.innerText(), /12345678-1234-4123-8123-123456789abc/);
+      const close = dialog.getByRole('button', { name: 'Close' });
+      assert.ok(await close.evaluate(element => element.getRootNode().activeElement === element));
+      await page.screenshot({ path: join(artifacts, `create-project-emoji-recovery-${width}.png`) });
+      await page.keyboard.press('Enter');
+      await dialog.waitFor({ state: 'hidden' });
+      await link('Check the meter').waitFor();
     } else if (mode === 'project-actions') {
       await openLearning();
       const project = link(title);

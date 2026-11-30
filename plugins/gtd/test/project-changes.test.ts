@@ -4,14 +4,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { projectChanges } from '../core/project-changes.ts';
+import { leadingEmoji, parseProjectEmoji } from '../core/project-emoji.ts';
 
 const source = 'one', owner = 'Projects/Example.md', done = 'Projects/Done/Example.md';
 const area = 'Areas/Work/Example.md';
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 type Receipt = { vaultId: string; path: string; destination: string; operationId: string; outcome: string; identity?: object; legacy?: unknown };
 
-async function setup(paired = false) {
+async function setup(paired = false, chooseEmoji?: (title: string) => Promise<string>) {
   const docs = new Map<string, Record<string, unknown>>([[owner, { title: 'Example', area: '../Areas/Work/Example.md' }], [area, {}]]);
+  const actionArea = 'Areas/Work.md';
+  docs.set(actionArea, {});
+  const originalAction = '- [ ] Renew parking permit\n';
+  let actionSection = originalAction;
+  let removalOutcome = 'saved_locally_pending_sync';
   const folders = new Set(['Projects', 'Projects/Active', 'Projects/Done', 'Projects/Deferred', 'Areas', 'Areas/Work']);
   if (paired) folders.add(owner.slice(0, -3));
   const meta = { project: { source, id: owner }, other: 'unchanged' };
@@ -40,6 +46,19 @@ async function setup(paired = false) {
           const note = docs.get(input.path);
           assert.ok(note, 'Note exists');
           return { hash: digest(note), properties: structuredClone(note), receipt: saves.get(input.operationId)?.outcome ?? null };
+        }
+        if (method === 'createNote') {
+          assert.ok(!docs.has(input.path));
+          const declaration = /^area: (.+)$/m.exec(input.text)?.[1];
+          docs.set(input.path, declaration ? { area: JSON.parse(declaration) } : {});
+          return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+        }
+        if (method === 'readNoteSection') return { text: actionSection, hash: digest(actionSection) };
+        if (method === 'writeNoteSection') {
+          assert.equal(input.path, actionArea);
+          assert.equal(input.expectedHash, digest(actionSection));
+          if (removalOutcome === 'saved_locally_pending_sync') actionSection = input.text;
+          return { operationId: input.operationId, outcome: removalOutcome };
         }
         if (method === 'writeProperties') {
           const note = docs.get(input.path);
@@ -111,9 +130,10 @@ async function setup(paired = false) {
     },
   });
   const handles = { host: fixture };
-  await plugin(fixture.bb);
+  await plugin(fixture.bb, { chooseEmoji });
   return {
     handles, docs, folders, meta, history, moves, writes: () => writes, archived: () => archived,
+    action: { id: actionArea, original: originalAction, read: () => actionSection, failRemoval: () => { removalOutcome = 'uncertain'; } },
     loseMove: (kind: string) => { lostMove = kind; },
     losePropertySave: (key: string) => { lostProperty = key; },
     hideReceipt: (value: boolean) => { hideReceipt = value; },
@@ -130,6 +150,117 @@ async function setup(paired = false) {
     },
   };
 }
+
+test('accepts one Unicode emoji, including variation selectors and composite emoji', () => {
+  for (const value of ['🅿️', '👩🏽‍🚀', '🇨🇦', '1️⃣']) {
+    assert.equal(parseProjectEmoji(` ${value}\n`), value);
+    assert.equal(leadingEmoji(`${value}Project`), value);
+  }
+  for (const value of ['🅿️🚗', 'Parking 🅿️', '`🅿️`', 'A', '1', '🅿️\u200b']) assert.equal(parseProjectEmoji(value), undefined);
+});
+
+test('emoji tool moves the note and support folder, updates threads, and skips on the returned ID', async t => {
+  const calls: string[] = [];
+  const f = await setup(true, async title => { calls.push(title); return '🅿️'; });
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  assert.equal((await f.tool('gtd_prefix_project_emoji', { source, id: 'Areas/Work.md' })).state, 'unavailable');
+  const renamed = 'Projects/🅿️ Example.md';
+  const cli = await f.handles.host.harness.behavior.runCli(['prefix-project-emoji', '--source', source, '--id', owner, '--json']);
+  assert.equal(cli.exitCode, 0);
+  assert.deepEqual(JSON.parse(cli.stdout!), { state: 'renamed', id: renamed });
+  assert.equal(f.meta.project.id, renamed);
+  assert.equal(f.folders.has(renamed.slice(0, -3)), true);
+  assert.equal(f.docs.get(renamed)?.area, '../Areas/Work/Example.md');
+  assert.equal(f.moves.size, 2);
+  assert.deepEqual(await f.tool('gtd_prefix_project_emoji', { source, id: renamed }), { state: 'skipped', id: renamed });
+  assert.deepEqual(calls, ['Example']);
+});
+
+test('GTD creation and conversion return the final ID and retain save and undo behavior', async t => {
+  const f = await setup(false, async () => '🅿️');
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  assert.deepEqual(await f.tool('gtd_create_project_note', { source, id: 'Projects/Deferred/Renew parking permit.md',
+    text: 'Preserve initial body.', operationId: randomUUID() }), { state: 'created', id: 'Projects/Deferred/🅿️ Renew parking permit.md' });
+  assert.equal(f.history.find(row => row.method === 'createNote')?.input.text, 'Preserve initial body.');
+  assert.equal((await f.tool('gtd_create_project_note', { source, id: 'Projects/Deferred/Supporting/Unrelated.md',
+    text: '', operationId: randomUUID() })).state, 'blocked');
+  const areaCreated = await f.handles.host.harness.behavior.callRpc('createProject', {
+    source, id: f.action.id, name: 'Check road signs', operationId: randomUUID(),
+  });
+  assert.deepEqual(areaCreated, { state: 'created', id: 'Projects/🅿️ Check road signs.md' });
+  const convert = { source, id: f.action.id, kind: 'area', line: 1, version: digest(f.action.original), name: 'Renew parking permit' };
+  const result = await f.tool('gtd_create_project_from_action', { ...convert, operationId: randomUUID() });
+  assert.equal(result.state, 'converted');
+  assert.equal(result.id, 'Projects/🅿️ Renew parking permit.md');
+  assert.equal(f.action.read().trim(), '');
+  assert.deepEqual(await f.tool('gtd_restore_converted_action', { undoToken: result.undoToken, operationId: randomUUID() }), { state: 'restored' });
+  assert.equal(f.action.read(), f.action.original);
+  assert.deepEqual(await f.tool('gtd_create_project_from_action', { ...convert, operationId: randomUUID() }), { state: 'exists' });
+});
+
+test('unconfirmed action removal keeps its receipt and the final project ID', async t => {
+  const f = await setup(false, async () => '🅿️');
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  f.action.failRemoval();
+  const input = { source, id: f.action.id, kind: 'area', line: 1, version: digest(f.action.original), name: 'Renew parking permit', operationId: randomUUID() };
+  const result = await f.tool('gtd_create_project_from_action', input);
+  assert.equal(result.state, 'removal_unconfirmed');
+  assert.equal(result.id, 'Projects/🅿️ Renew parking permit.md');
+  assert.equal(result.operationId, f.history.find(row => row.method === 'writeNoteSection')?.input.operationId);
+  assert.deepEqual(await f.tool('gtd_create_project_from_action', input), { state: 'exists' });
+  assert.equal(f.history.filter(row => row.method === 'writeNoteSection').length, 1);
+});
+
+test('a lost emoji move receipt yields recoverable paths and the plan can resume after reload', async t => {
+  const f = await setup(true, async () => '🅿️');
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  f.loseMove('note');
+  f.hideReceipt(true);
+  const result = await f.tool('gtd_prefix_project_emoji', { source, id: owner });
+  assert.equal(result.state, 'unconfirmed');
+  assert.equal(result.id, owner);
+  assert.equal(result.recovery.destination, 'Projects/🅿️ Example.md');
+  await f.reload();
+  f.hideReceipt(false);
+  const recovered = await f.tool('gtd_check_project_change', { planId: result.recovery.planId, finishLinks: true });
+  assert.equal(recovered.state, 'links_verified');
+  assert.equal(f.meta.project.id, result.recovery.destination);
+  assert.equal(f.moves.size, 2);
+});
+
+test('invalid or unavailable model output leaves a usable project and logs only the failure category', async t => {
+  const sentinel = 'PRIVATE_MODEL_RESPONSE';
+  const f = await setup(false, async title => {
+    if (title === 'Review meter') throw new Error(sentinel);
+    return `${sentinel} 🅿️`;
+  });
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  for (const title of ['Review meter', 'Renew meter']) {
+    const id = `Projects/${title}.md`;
+    const result = await f.tool('gtd_create_project_note', { source, id, text: '', operationId: randomUUID() });
+    assert.deepEqual(result, { state: 'created', id });
+    assert.ok(f.docs.has(id));
+  }
+  assert.equal(f.moves.size, 0);
+  const logs = JSON.stringify(f.handles.host.harness.inspection.logEntries);
+  assert.match(logs, /GTD project_emoji model unavailable/);
+  assert.match(logs, /GTD project_emoji model invalid_output/);
+  assert.doesNotMatch(logs, /PRIVATE_MODEL_RESPONSE|Renew meter|Review meter/);
+});
+
+test('the active prefix command bounds attempts, skips prefixed titles, and leaves deferred titles alone', async t => {
+  const f = await setup(false, async () => '🅿️');
+  t.after(() => f.handles.host.harness.lifecycle.dispose());
+  f.docs.set('Projects/🧰 Tune the toolbox.md', {});
+  f.docs.set('Projects/Second fixture.md', {});
+  f.docs.set('Projects/Deferred/First fixture.md', {});
+  const cli = await f.handles.host.harness.behavior.runCli(['prefix-active-projects', '--limit', '1', '--json']);
+  assert.equal(cli.exitCode, 0);
+  assert.deepEqual(JSON.parse(cli.stdout!), { results: [{ state: 'renamed', id: 'Projects/🅿️ Example.md' }] });
+  assert.equal(f.moves.size, 1);
+  assert.ok(f.docs.has('Projects/Second fixture.md'));
+  assert.ok(f.docs.has('Projects/Deferred/First fixture.md'));
+});
 
 test('a direct move preserves a relative Area, finishes a companion step, and updates the captured conversation', async t => {
   const f = await setup(true);

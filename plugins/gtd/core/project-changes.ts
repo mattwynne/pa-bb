@@ -5,9 +5,10 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { noteEvidence, ObsidianBackend, readVaultInventory, relativeFolder, vaultOptions, type ProjectEvidence } from '../adapters/obsidian.ts';
 import { readThreadReferences } from './thread-references.ts';
 import { areaIdsSchema, projectAreaIds, statuses } from './model.ts';
-import { projectActionInput, reference } from '../contract.ts';
+import { projectActionInput, projectName, reference } from '../contract.ts';
 import { noteSaveReceipt } from '../contract.ts';
 import { isDeepStrictEqual } from 'node:util';
+import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from './project-emoji.ts';
 
 export const changeNames = [
   'gtd_browse_area_targets',
@@ -138,7 +139,8 @@ export function safeChangeError(e: unknown) {
     ? e.message
     : 'Evidence unavailable or changed. Inspect the plan, note and receipts before any further write.';
 }
-export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>, reactivationClock = Date.now) {
+export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>,
+  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji) {
   const db = bb.storage.database();
   db.exec(
     `CREATE TABLE IF NOT EXISTS project_change_plans (id TEXT PRIMARY KEY, created INTEGER NOT NULL, plan TEXT NOT NULL, move_op TEXT, attempted TEXT NOT NULL DEFAULT '[]')`,
@@ -634,7 +636,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       throw new Error('Thread archive incomplete.');
   }
 
-  async function applyFromPanel(input: z.infer<typeof projectActionInput>, signal: AbortSignal) {
+  async function applyFromPanel(input: z.infer<typeof projectActionInput>, signal: AbortSignal,
+    selectedScope?: Awaited<ReturnType<typeof scope>>) {
     const key = JSON.stringify([input.source, input.id]);
     if (panelChanges.has(key)) return { state: 'blocked' as const, message: 'A change for this project is already running.' };
     const lock = Symbol();
@@ -643,8 +646,10 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     let moved = false;
     let movedToDone = false;
     let moveOperation: string | undefined;
+    let renameDestination: string | undefined;
     try {
-      const s = await scope();
+      const s = selectedScope ?? await scope();
+      if (selectedScope) await unchanged(s.config);
       if (s.source !== input.source) refuse('Wrong project source.');
       const observed = await inventory(s, signal);
       const item = observed.rows.find(p => p.id === input.id);
@@ -671,6 +676,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         if (panelChanges.has(destinationKey)) refuse('A change for the destination project is already running.');
         panelChanges.set(destinationKey, lock);
         moveOperation = plan.planId;
+        if (change.kind === 'rename') renameDestination = destination;
       }
       writing = true;
       const result = await apply({ planId: plan.planId! }, signal);
@@ -694,12 +700,51 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     } catch (error) {
       bb.log.warn(`GTD project_panel ${moved ? 'archive_incomplete' : writing ? 'write_unconfirmed' : 'prepare_blocked'}`);
       if (moved) return { state: 'partial' as const, movedToDone, message: 'Project is in Done. Some thread archives are unconfirmed. Open Done and choose Archive linked threads to check the remaining threads.' };
+      if (writing && renameDestination && moveOperation) {
+        const confirmed = await confirmMoveDestination(moveOperation, AbortSignal.timeout(3_000)).catch(() => false);
+        return { state: 'unconfirmed' as const, message: `Project rename is unconfirmed. Inspect GTD plan and Obsidian move receipt ${moveOperation} before trying again.`,
+          moveRecovery: { planId: moveOperation, destination: renameDestination, ...(confirmed ? { confirmedId: renameDestination } : {}) } };
+      }
       if (writing) return { state: 'unconfirmed' as const, message: moveOperation
         ? `Project ${input.change.kind === 'rename' ? 'rename' : 'completion'} is unconfirmed. Inspect GTD plan and Obsidian move receipt ${moveOperation} before trying again.`
         : 'Area assignment is unconfirmed. Inspect the project note and Obsidian receipts before trying again.' };
       return { state: 'blocked' as const, message: error instanceof ChangeError ? error.message : 'Could not prepare the project change. Refresh GTD and check Obsidian access.' };
     } finally {
       for (const [id, owner] of panelChanges) if (owner === lock) panelChanges.delete(id);
+    }
+  }
+
+  async function prefixEmoji(input: z.infer<typeof reference>, signal: AbortSignal) {
+    let stage = 'project_read';
+    try {
+      const s = await scope();
+      if (s.source !== input.source) refuse('Wrong project source.');
+      const { rows } = await inventory(s, signal);
+      if (!rows.some(project => project.id === input.id)) refuse('Exact project not found. List GTD projects for its current ID.');
+      const title = posix.basename(input.id, '.md');
+      if (leadingEmoji(title)) return { state: 'skipped' as const, id: input.id };
+      stage = 'model';
+      const emoji = parseProjectEmoji(await chooseEmoji(title, signal));
+      if (!emoji) {
+        bb.log.warn('GTD project_emoji model invalid_output');
+        return { state: 'unavailable' as const, id: input.id, message: 'The helper did not return a single emoji.' };
+      }
+      const name = `${emoji} ${title}`;
+      if (projectName.safeParse(name).data !== name) {
+        bb.log.warn('GTD project_emoji rename invalid_name');
+        return { state: 'blocked' as const, id: input.id, message: 'The prefixed title would be an invalid Obsidian filename.' };
+      }
+      signal.throwIfAborted();
+      stage = 'rename';
+      const change = await applyFromPanel({ ...input, change: { kind: 'rename', name } }, signal, s);
+      if (change.state === 'renamed') return { state: 'renamed' as const, id: change.id };
+      if (change.state === 'unconfirmed' && change.moveRecovery)
+        return { state: 'unconfirmed' as const, id: change.moveRecovery.confirmedId ?? input.id, recovery: change.moveRecovery, message: change.message };
+      return { state: 'blocked' as const, id: input.id, message: change.message };
+    } catch (error) {
+      bb.log.warn(`GTD project_emoji ${stage} ${signal.aborted ? 'cancelled' : 'unavailable'}`);
+      return { state: 'unavailable' as const, id: input.id, message: error instanceof ChangeError ? error.message :
+        stage === 'model' ? 'The Haiku helper is unavailable.' : 'Project evidence is unavailable. Refresh GTD and check Obsidian access.' };
     }
   }
   async function defer(input: z.infer<typeof deferInput>, signal: AbortSignal) {
@@ -984,5 +1029,5 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     for (const [stage, { count, operations }] of failures)
       bb.log.warn(`GTD reactivation ${stage} count=${count}${operations.length ? ` move_operations=${operations.join(',')}` : ''}`);
   }
-  return { browse, prepare, check, apply, change, defer, applyFromPanel, reactivate };
+  return { browse, prepare, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate };
 }

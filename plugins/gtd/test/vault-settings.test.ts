@@ -325,7 +325,7 @@ test('creating a project uses the exact selected Area and never retries an uncer
       notes.push({ path: args.input.path, properties: { area: args.input.path.endsWith('/Café.md') ? folder : area }, malformed: false });
       return { operationId: args.input.operationId, outcome: 'saved_locally_pending_sync' };
     } } } });
-  await plugin(host.bb);
+  await plugin(host.bb, { chooseEmoji: async () => '' });
   try {
     const rpc = host.harness.behavior.callRpc;
     const input = { source: 'one', id: folder, name: ' Café ', operationId: randomUUID() };
@@ -416,7 +416,7 @@ test('action conversion creates in the owning Areas before removing the versione
         }
         return { operationId, outcome: 'saved_locally_pending_sync' };
       } } } });
-    await plugin(host.bb);
+    await plugin(host.bb, { chooseEmoji: async () => '' });
     try {
       const rpc = host.harness.behavior.callRpc;
       const actionRef = { kind, source: 'one', id, line: 1, version };

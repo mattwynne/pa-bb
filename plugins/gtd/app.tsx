@@ -219,17 +219,20 @@ function CreateProjectDialog({ area, source, onClose }: {
   const descriptionId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const saving = useRef(false);
   const [pending, setPending] = useState(false);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
   const [unconfirmed, setUnconfirmed] = useState(false);
+  const [created, setCreated] = useState(false);
   const name = projectName.safeParse(draft);
   useLayoutEffect(() => { dialog.current?.showModal(); input.current?.focus(); }, []);
-  const close = (created = false) => {
+  useLayoutEffect(() => { if (unconfirmed) closeButton.current?.focus(); }, [unconfirmed]);
+  const close = (refresh = created) => {
     if (saving.current) return;
     dialog.current?.close();
-    onClose(created);
+    onClose(refresh);
   };
   const submit = async () => {
     if (!name.success || saving.current || unconfirmed) return;
@@ -242,7 +245,11 @@ function CreateProjectDialog({ area, source, onClose }: {
     saving.current = false;
     setPending(false);
     if (result.state === 'created') {
-      close(true);
+      if (result.emojiRecovery) {
+        setCreated(true);
+        setUnconfirmed(true);
+        setError(`Project saved. The emoji rename needs verification. Check GTD move plan ${result.emojiRecovery.planId} before retrying.`);
+      } else close(true);
     } else if (result.state === 'uncertain') {
       setUnconfirmed(true);
       setError(`Obsidian could not confirm the save. Check the project list and the Obsidian receipt before trying again. Operation ID ${operationId}.`);
@@ -271,7 +278,7 @@ function CreateProjectDialog({ area, source, onClose }: {
       {error && <p className="gtd-create-description" role="alert">{error}</p>}
       {pending && <p className="gtd-create-description" role="status">Saving in Obsidian…</p>}
       <div className="gtd-edit-actions">
-        <button type="button" disabled={pending} onClick={() => close()}>{unconfirmed ? 'Close' : 'Cancel'}</button>
+        <button ref={closeButton} type="button" disabled={pending} onClick={() => close()}>{unconfirmed ? 'Close' : 'Cancel'}</button>
         {!unconfirmed && <button type="submit" disabled={!name.success || pending}>Create project</button>}
       </div>
     </form>

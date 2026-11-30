@@ -40,8 +40,19 @@ export const correspondenceRefresh = z.object({
   receipt: correspondenceReceipt.optional(),
 }).strict();
 export const createProjectInput = reference.extend({ name: projectName, operationId: z.string().uuid() });
+export const createProjectNoteInput = reference.extend({
+  id: reference.shape.id.describe('Exact proposed vault-relative project note path in Projects or one of its existing status folders.'),
+  text: z.string().max(64000).describe('Initial Markdown for the project landing note.'),
+  operationId: z.uuid().describe('Fresh UUID for this save. Inspect the receipt by this ID after uncertainty.'),
+});
+const projectMoveRecovery = z.object({
+  planId: z.uuid(),
+  destination: reference.shape.id,
+  confirmedId: reference.shape.id.optional(),
+}).strict();
+const createdProject = { id: reference.shape.id, emojiRecovery: projectMoveRecovery.optional() };
 export const createProjectResult = z.discriminatedUnion('state', [
-  z.object({ state: z.literal('created'), id: reference.shape.id }).strict(),
+  z.object({ state: z.literal('created'), ...createdProject }).strict(),
   z.object({ state: z.enum(['exists', 'blocked', 'uncertain']) }).strict(),
 ]);
 export const standardTextLimit = 16000;
@@ -123,9 +134,9 @@ export const rpcContract = defineRpcContract({
   createProjectFromAction: {
     input: versionedAction.extend({ name: projectName, operationId: z.uuid() }),
     output: z.discriminatedUnion('state', [
-      z.object({ state: z.literal('converted'), id: reference.shape.id, undoToken: z.uuid() }).strict(),
-      z.object({ state: z.literal('action_kept'), id: reference.shape.id }).strict(),
-      z.object({ state: z.literal('removal_unconfirmed'), id: reference.shape.id, operationId: z.uuid() }).strict(),
+      z.object({ state: z.literal('converted'), ...createdProject, undoToken: z.uuid() }).strict(),
+      z.object({ state: z.literal('action_kept'), ...createdProject }).strict(),
+      z.object({ state: z.literal('removal_unconfirmed'), ...createdProject, operationId: z.uuid() }).strict(),
       z.object({ state: z.enum(['changed', 'has_details', 'no_area', 'exists', 'blocked', 'uncertain']) }).strict(),
     ]),
   },
@@ -145,6 +156,7 @@ export const rpcContract = defineRpcContract({
     state: z.enum(['done', 'assigned', 'partial', 'blocked', 'unconfirmed']),
     message: z.string(),
     movedToDone: z.boolean().optional(),
+    moveRecovery: projectMoveRecovery.optional(),
   }).strict().or(z.object({
     state: z.literal('renamed'), id: reference.shape.id, message: z.string(),
   }).strict()) },

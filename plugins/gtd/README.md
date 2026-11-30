@@ -54,6 +54,18 @@ The tool and UI share `newThread` and its durable request-ID receipts. Use a fre
 
 Follow every `nextCursor` with the same filter (or omit the filter on continuation). Only `coverage=complete` confirms totals. Project pages report `totalProjects`, `matchedProjects` and per-status `counts`; area pages report `totalAreas`. Partial pages have null totals and warnings; the CLI exits 2. Errors are not empty lists. An empty partial project list does not establish that there are no projects.
 
+## Project title emojis
+
+GTD prefixes new project names with one title-derived emoji after a confirmed
+Obsidian save. This applies to **Add project**, agent-guided
+`gtd_create_project_note`, and action conversion. The helper uses Claude Code
+with Haiku 4.5, tools disabled, and a 12-second timeout. It uses the existing
+Claude Code authentication on the BB server and receives only the project
+title. If the helper is unavailable, creation still succeeds. Obsidian's
+[vault creation event](https://docs.obsidian.md/plugins/guides/load-time#listening-to-vault-oncreate)
+is vault-wide and also fires during startup. GTD triggers the rename from its
+creation operations, so ordinary Obsidian note creation is independent.
+
 ## Sidebar and thread associations
 
 Open **GTD** from BB’s sidebar navigation to see the Areas index. Every top-level Area, including empty Areas, has its own page. Switch Areas with links in wide panes or the Area picker in narrow panes. The Projects filter starts on **Active** and carries across Areas. It also offers **Someday**, **Done**, and **All**, which includes deferred projects.

@@ -260,6 +260,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
       .catch(() => ({ state: 'uncertain' } as const));
     saving.current = false;
     setPending(false);
+    const recovery = 'emojiRecovery' in result ? result.emojiRecovery : undefined;
+    const renameNotice = recovery ? ` Check GTD emoji rename plan ${recovery.planId} before retrying the rename.` : '';
     switch (result.state) {
       case 'converted':
         closeProject();
@@ -267,8 +269,8 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
           ? { ...current, actions: current.actions.filter(action => action.line !== line) } : current);
         refresh();
         refreshProjects();
-        if (mounted.current) undoToast.current = toast.success(`Created “${name}”`, {
-          description: 'Action removed. Undo restores the action.',
+        if (mounted.current) undoToast.current = toast.success(`Created “${result.id.split('/').at(-1)!.slice(0, -3)}”`, {
+          description: `Action removed. Undo restores the action.${renameNotice}`,
           id: undoToast.current,
           duration: undoToastDuration,
           action: { label: 'Undo', onClick: event => runRestore.current?.(result.undoToken, event) },
@@ -276,13 +278,13 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
         break;
       case 'action_kept':
         closeProject(trigger);
-        setError('Project created. The action could not be removed. Review the refreshed actions.');
+        setError(`Project created. The action could not be removed. Review the refreshed actions.${renameNotice}`);
         refresh();
         refreshProjects();
         break;
       case 'removal_unconfirmed':
         closeProject(trigger);
-        setError('Project created. Check whether the action was removed.');
+        setError(`Project created. Check whether the action was removed.${renameNotice}`);
         setUncertainId(result.operationId);
         refreshProjects();
         break;

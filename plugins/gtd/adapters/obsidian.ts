@@ -7,6 +7,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { nextAction, noteSection, inventoryRevision, noteSaveReceipt, standardSaveResult, type areaStandardInput, type createProjectResult } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
+import { leadingEmoji } from '../core/project-emoji.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 
 export const relativeFolder = z.string().min(1).max(1024).refine(value =>
@@ -78,6 +79,21 @@ function projectStatusFolder(folder: string, path: string) {
   const directory = posix.dirname(path);
   const key = posix.basename(directory).toLowerCase();
   return immediate(directory, folder) && Object.hasOwn(statusFolders, key) ? statusFolders[key] : undefined;
+}
+
+function projectTitleInUse(notes: Set<string>, id: string) {
+  if (notes.has(id)) return true;
+  const folder = posix.dirname(id);
+  const name = posix.basename(id, '.md');
+  if (leadingEmoji(name)) return false;
+  // An earlier creation can now exist under its prefixed ID, including when
+  // action removal failed. Keep the original name's duplicate protection.
+  return [...notes].some(path => {
+    if (!immediate(path, folder)) return false;
+    const title = posix.basename(path, '.md');
+    const prefix = leadingEmoji(title);
+    return prefix !== undefined && title === `${prefix} ${name}`;
+  });
 }
 
 export function projectFromNote(folder: string, path: string): Project | 'invalid' | null {
@@ -169,16 +185,36 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
           (!areaId.endsWith('/') && !inventory.notes.some(note => note.path === areaId && !note.malformed)) ||
           resolve(areaId, id) !== areaId) throw new GtdError('invalid_source');
     }
-    if (notes.has(id) || folders.has(id)) return { state: 'exists' };
+    if (projectTitleInUse(notes, id) || folders.has(id)) return { state: 'exists' };
 
     await beforeSave();
     this.checkGeneration(generation, signal);
+    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n`, input.operationId, signal);
+  }
+
+  async createProjectNote(input: { source: string; id: string; text: string; operationId: string }, signal: AbortSignal,
+    beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
+    const { vaultId, root = '', folder } = this.config;
+    const { id } = input;
+    const project = projectFromNote(this.scope(folder), id);
+    if (input.source !== vaultId || !project || project === 'invalid') throw new GtdError('invalid_source');
+    const directory = posix.dirname(id);
+    const generation = this.generation;
+    const inventory = await readVaultInventory(this.sdk, { vaultId, root, folders: [directory], fields: [] }, signal);
+    if (inventory.incomplete || !inventory.folders.includes(directory)) throw new GtdError('invalid_source');
+    if (projectTitleInUse(new Set(inventory.notes.map(note => note.path)), id) || inventory.folders.includes(id))
+      return { state: 'exists' };
+    await beforeSave();
+    this.checkGeneration(generation, signal);
+    return this.saveProjectNote(id, input.text, input.operationId, signal);
+  }
+
+  private async saveProjectNote(id: string, text: string, operationId: string, signal: AbortSignal): Promise<z.infer<typeof createProjectResult>> {
     try {
       const result = noteSaveReceipt.extend({ reason: z.literal('conflict').optional() }).parse(await vaultRpc(this.sdk, 'createNote', {
-        vaultId, path: id, operationId: input.operationId,
-        text: `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n`,
+        vaultId: this.config.vaultId, path: id, operationId, text,
       }, signal));
-      if (result.operationId !== input.operationId || result.outcome === 'uncertain') return { state: 'uncertain' };
+      if (result.operationId !== operationId || result.outcome === 'uncertain') return { state: 'uncertain' };
       if (result.outcome === 'not_saved') return { state: result.reason === 'conflict' ? 'exists' : 'blocked' };
       return { state: 'created', id };
     } catch {
