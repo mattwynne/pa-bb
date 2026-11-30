@@ -8,7 +8,7 @@ import type { ProjectSnapshot } from '../core/model.ts';
 const ref = { source: 'one', id: 'Projects/Woodworking.md' };
 const snapshot = (): ProjectSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Synthetic', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null }, projects: [{ id: ref.id, title: 'Learn woodworking', status: 'active', areaId: 'Areas/Learning.md' }, { id: 'Projects/Workbench.md', title: 'Build workbench', status: 'deferred' }], complete: true, warnings: [] });
 async function setup(initial = snapshot(), actionSection?: { text: string; hash: string }) {
-  let data = initial; const metadata: Record<string, any> = { t1: { unrelated: 'keep' }, t2: { project: ref } }; let spawns = 0; let fail = false;
+  let data = initial; const metadata: Record<string, any> = { t1: { unrelated: 'keep' }, t2: { project: ref } }; let spawns = 0; let fail = false; let loseReply = false;
   const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships'],
     ...(actionSection ? { settings: { vaultId: 'one' } } : {}), sdk: {
     plugins: { callRpc: async args => {
@@ -19,7 +19,16 @@ async function setup(initial = snapshot(), actionSection?: { text: string; hash:
     projects: { list: async () => [{ id: 'personal', kind: 'personal' }] as any },
     threads: {
       updatePluginMetadata: async (input: any) => { metadata[input.threadId] ??= {}; Object.assign(metadata[input.threadId], input.set); for (const key of input.remove ?? []) delete metadata[input.threadId][key]; return metadata[input.threadId]; },
-      spawn: async (input: any) => { spawns++; if (fail) throw new Error('sentinel-private'); metadata.created = input.pluginMetadata; return makeThreadResponse({ id: 'created' }); },
+      spawn: async (input: any) => {
+        spawns++;
+        if (fail) throw new Error('sentinel-private');
+        metadata.created = input.pluginMetadata;
+        if (loseReply) throw new Error('sentinel-private-lost-reply');
+        return makeThreadResponse({ id: 'created' });
+      },
+      list: async ({ archived, offset } = {}) => !archived && !offset && metadata.created ? [makeThreadResponse({ id: 'created' })] : [],
+      experimental_listPluginMetadata: async ({ threadIds }) => ({ threads: threadIds.map(threadId => ({ threadId, metadata: metadata[threadId] })) }),
+      getPluginMetadata: async ({ threadId }) => metadata[threadId],
     },
   } });
   const dependencies = {
@@ -27,7 +36,8 @@ async function setup(initial = snapshot(), actionSection?: { text: string; hash:
     selectAreas: async () => ({ key: 'areas', backend: { checkAccess: async () => {}, readAreas: async () => ({ source: data.source, areas: [{ id: 'Areas/Learning.md', title: 'Learning' }], complete: true, warnings: [] }) } }),
   };
   await plugin(host.bb, dependencies);
-  return { ...host, dependencies, metadata, spawns: () => spawns, fail: () => { fail = true; }, remove: () => { data.projects = []; } };
+  return { ...host, dependencies, metadata, spawns: () => spawns, fail: () => { fail = true; },
+    loseReply: (enabled = true) => { loseReply = enabled; }, remove: () => { data.projects = []; } };
 }
 
 test('starting an action thread verifies the selected row and opens a linked thread with that goal', async () => {
@@ -161,4 +171,47 @@ test('an Area conversation has its own association and keeps the same creation r
     assert.deepEqual(f.metadata.created, { area, creationRequest: input.requestId });
     assert.equal(f.spawns(), 1);
   } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('Area relationship review shares a visible, exact and recoverable start across UI and agent', async () => {
+  const f = await setup();
+  let active = f.harness;
+  const area = { source: 'one', id: 'Areas/Learning.md' };
+  const input = { ...area, requestId: randomUUID() };
+  const rpc = (args: object) => active.behavior.callRpc('startAreaRelationshipReview', args);
+  const tool = (args: object) => active.behavior.callAgentTool('gtd_start_area_relationship_review', args);
+  try {
+    for (const invalid of [{ ...input, source: 'elsewhere' }, { ...input, id: 'Areas/Learning' }, { ...input, title: 'Override' }]) {
+      await assert.rejects(rpc(invalid));
+      if (!('title' in invalid)) assert.equal((await tool(invalid) as any).isError, true);
+    }
+    assert.equal(f.spawns(), 0);
+    f.loseReply();
+    await assert.rejects(rpc(input), /Inspect threads/);
+    await assert.rejects(rpc({ ...input, requestId: randomUUID() }));
+    assert.equal(f.spawns(), 1);
+    active = (await active.lifecycle.reload(bb => plugin(bb, f.dependencies))).harness;
+    const result = await tool(input) as any;
+    assert.deepEqual(JSON.parse(result.content[0].text), { threadId: 'created', threadLink: '@thread:created' });
+    assert.deepEqual(await rpc(input), { threadId: 'created' });
+    await assert.rejects(active.behavior.callRpc('newAreaThread', input));
+    assert.equal(f.spawns(), 1);
+    const spawn = f.harness.inspection.sdk.callsTo('threads.spawn')[0][0] as any;
+    assert.equal(spawn.visibility, 'visible');
+    assert.equal(spawn.title, 'Update relationships · Learning');
+    assert.equal(spawn.projectId, 'personal');
+    assert.deepEqual(spawn.pluginMetadata, { area, creationRequest: input.requestId });
+    assert.ok(spawn.prompt.includes(JSON.stringify(area)));
+    assert.match(spawn.prompt, /gtd-review-relationships skill.*reconnaissance subthread.*explicit approval/);
+    const config = await active.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ pluginMetadata: spawn.pluginMetadata }));
+    assert.match(config.instructions!, /Linked personal GTD Area reference/);
+    assert.doesNotMatch(JSON.stringify(active.inspection.logEntries), /sentinel-private|Areas\/Learning/);
+
+    f.loseReply(false);
+    const agentFirst = { ...area, requestId: randomUUID() };
+    assert.equal((await tool(agentFirst) as any).isError, undefined);
+    assert.deepEqual(await rpc(agentFirst), { threadId: 'created' });
+    assert.deepEqual(f.metadata.created, { area, creationRequest: agentFirst.requestId });
+    assert.equal(f.spawns(), 2);
+  } finally { await active.lifecycle.dispose(); }
 });

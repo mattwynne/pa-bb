@@ -142,7 +142,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -158,7 +158,7 @@ try {
     let extraProject = null;
     const publish = revision => { watchRevision = `12345678-1234-4123-8123-123456789abc:${revision}`; };
     const projectChanges = [], areaCreations = [];
-    const actionCreations = [];
+    const actionCreations = [], reviewCreations = [];
     const projectCreations = [];
     const gmail = 'https://mail.google.com/mail/?authuser=example%40example.com#all/beef';
     const fastmail = 'https://app.fastmail.com/mail/Archive/S_anchor?u=1234abcd';
@@ -245,7 +245,8 @@ try {
     associations.set('fixture4', ref);
     await page.route('**/api/v1/threads/plugin-metadata', route => route.fulfill({
       json: { threads: route.request().postDataJSON().threadIds.map(threadId => ({
-        threadId, metadata: ['area1', 'area2'].includes(threadId) ? { area: { source: 'one', id: 'Areas/Learning.md' } }
+        threadId, metadata: ['area1', 'area2'].includes(threadId) || (mode === 'area-relationship-review' && threadId === 'fixture1')
+          ? { area: { source: 'one', id: 'Areas/Learning.md' } }
           : associations.has(threadId) ? { project: associations.get(threadId) } : {},
       })) },
     }));
@@ -494,6 +495,11 @@ try {
       }
       if (method === 'newThread') { creations++; await new Promise(r => setTimeout(r, 250)); result = { threadId: 'fixture1' }; }
       if (method === 'newAreaThread') { areaCreations.push(input); result = { threadId: 'fixture1' }; }
+      if (method === 'startAreaRelationshipReview') {
+        reviewCreations.push(input);
+        if (reviewCreations.length === 1) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic lost reply' } } });
+        result = { threadId: 'fixture1' };
+      }
       if (method === 'startActionThread') {
         actionCreations.push(input);
         result = actionCreations.length === 1 ? { changed: true } : { threadId: 'fixture1' };
@@ -1868,6 +1874,31 @@ try {
       await nav.getByRole('button', { name: 'New thread for Area Learning' }).click();
       await page.waitForURL('**/threads/fixture1');
       assert.equal(areaCreations[0].id, 'Areas/Learning.md');
+    } else if (mode === 'area-relationship-review') {
+      await openLearning();
+      const menu = nav.getByLabel('Actions for Area Learning', { exact: true });
+      const update = nav.getByRole('button', { name: 'Update relationships', exact: true });
+      await menu.press('Enter');
+      await update.waitFor();
+      assert.equal(reviewCreations.length, 0);
+      await page.screenshot({ path: join(artifacts, `area-relationship-menu-${width}.png`) });
+      await update.press('Escape');
+      await update.waitFor({ state: 'hidden' });
+      assert.equal(await menu.evaluate(el => el.matches(':focus')), true);
+      await menu.press('Enter');
+      await update.press('Enter');
+      await nav.getByText(/Change not confirmed/).waitFor();
+      await page.reload();
+      await heading('Learning').waitFor();
+      await menu.click();
+      await update.click();
+      await page.waitForURL('**/threads/fixture1');
+      assert.equal(reviewCreations.length, 2);
+      assert.deepEqual(reviewCreations[1], reviewCreations[0]);
+      assert.equal(reviewCreations[0].source, 'one');
+      assert.equal(reviewCreations[0].id, 'Areas/Learning.md');
+      assert.match(reviewCreations[0].requestId, /^[0-9a-f-]{36}$/);
+      assert.deepEqual(areaCreations, []);
     } else if (mode === 'relationships') {
       await openLearning();
       await link('Learn woodworking').waitFor();

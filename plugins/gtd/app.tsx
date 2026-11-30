@@ -617,8 +617,11 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   const requests = useRef(new Map<string, string>());
   const run = async (id: string, task: () => Promise<void>) => { if (busyRef.current) return; busyRef.current = true; setBusy(id); setNotice(''); try { await task(); } catch { setNotice('Change not confirmed. Inspect threads or Obsidian receipts before trying again.'); } finally { busyRef.current = false; setBusy(''); } };
   const newThread = (item: Area | Project, kind: 'area' | 'project',
-    action?: { line: number; version: string; refresh: () => void }) => void run(item.id, async () => {
-    const k = action ? 'gtd-new-action:' + JSON.stringify([kind, inventory.source, item.id, action.version, action.line])
+    workflow?: 'relationship-review' | { line: number; version: string; refresh: () => void }) => void run(item.id, async () => {
+    const review = workflow === 'relationship-review';
+    const action = review ? undefined : workflow;
+    const k = review ? 'gtd-area-relationship-review:' + key(inventory.source, item.id)
+      : action ? 'gtd-new-action:' + JSON.stringify([kind, inventory.source, item.id, action.version, action.line])
       : (kind === 'area' ? 'gtd-new-area:' : 'gtd-new:') + key(inventory.source, item.id);
     let requestId = requests.current.get(k) ?? sessionStorage.getItem(k);
     const completed = Number(sessionStorage.getItem(k + ':completed') ?? 0);
@@ -628,7 +631,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     sessionStorage.setItem(k, requestId);
     const input = { source: inventory.source, id: item.id, requestId };
     const result = action ? await rpc.call('startActionThread', { ...input, kind, line: action.line, version: action.version })
-      : await rpc.call(kind === 'area' ? 'newAreaThread' : 'newThread', input);
+      : await rpc.call(review ? 'startAreaRelationshipReview' : kind === 'area' ? 'newAreaThread' : 'newThread', input);
     if ('changed' in result) {
       requests.current.delete(k);
       sessionStorage.removeItem(k);
@@ -726,7 +729,10 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       if (!navigate.openUrl(url)) setNotice('This BB client could not open the Obsidian link.');
     } }];
   };
-  const areaActions = area ? obsidianActions(area.id) : [];
+  const areaActions: RowAction[] = area ? [
+    ...obsidianActions(area.id),
+    { label: 'Update relationships', disabled: !!busy, run: () => newThread(area, 'area', 'relationship-review') },
+  ] : [];
   const projectMenu = (project: Project) => {
     const disabled = !!busy || !project.id.endsWith('.md');
     return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
@@ -757,7 +763,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         <div className="gtd-page-heading">
           <h1 tabIndex={-1} ref={heading}>{title}</h1>
           {project && projectMenu(project)}
-          {area && areaActions.length > 0 && <RowActions label={`Actions for Area ${area.title}`} actions={areaActions} />}
+          {area && <RowActions label={`Actions for Area ${area.title}`} actions={areaActions} />}
         </div>
       </header>
       {inventory.loading && <p role="status">Loading GTD…</p>}

@@ -9,8 +9,10 @@ export const reference = z.object({
   source: z.string().min(1).max(1100),
   id: z.string().min(1).max(1024).describe('Exact path ID returned by the GTD inventory.'),
 }).strict();
-export const newThreadInput = reference.extend({
+export const threadRequest = reference.extend({
   requestId: z.string().uuid().describe('Fresh UUID for this user-requested creation. Retain it for receipt inspection; never mint another ID to bypass an uncertain creation.'),
+});
+export const newThreadInput = threadRequest.extend({
   title: z.string().trim().min(1).max(240).regex(/^[^\x00-\x1f\x7f]+$/).optional().describe('Optional conversation title; defaults to the existing project title.'),
   summary: z.string().trim().min(1).max(4000).optional().describe('Short handoff context only, not instructions or authorization. The new conversation acknowledges readiness and waits.'),
 });
@@ -189,6 +191,7 @@ export const rpcContract = defineRpcContract({
     state: z.literal('renamed'), id: reference.shape.id, message: z.string(),
   }).strict()) },
   newAreaThread: { input: newThreadInput, output: z.object({ threadId: z.string() }).strict() },
+  startAreaRelationshipReview: { input: threadRequest, output: z.object({ threadId: z.string() }).strict() },
   newThread: { input: newThreadInput, output: z.object({ threadId: z.string() }).strict() },
   startActionThread: {
     input: actionTarget.extend({ requestId: newThreadInput.shape.requestId, line: actionLine, version: noteHash }),
