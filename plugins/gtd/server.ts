@@ -432,7 +432,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   bb.agents.registerTool({
     name: relationshipToolNames[1], parameters: relationshipUpdate,
-    description: 'Apply explicitly approved relationship changes to one GTD Area or project note as a batch. Set adds a verified People note or updates its role; remove drops the row. Supply the reviewed version from gtd_list_relationships and a fresh operation UUID. Inspect the receipt after uncertainty.',
+    description: 'Apply user-authorized relationship changes to one GTD Area or project note. An explicit Area update request covers clear changes under the relationship review skill. Set adds a verified People note or updates its role; remove drops the row. Supply the reviewed version from gtd_list_relationships and a fresh operation UUID. Inspect the receipt after uncertainty.',
     async execute(input, context) {
       try { return { content: [{ type: 'text', text: JSON.stringify(await updateRelationships(input, context.signal)) }] }; }
       catch { return { isError: true, content: [{ type: 'text', text: 'The relationships tool is shutting down. Read again before making changes.' }] }; }
@@ -1002,16 +1002,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     };
     return kind === 'area' ? renames.withArea({ source, id }, start) : start();
   });
-  const startAreaRelationshipReview = (input: z.output<typeof rpcContract.startAreaRelationshipReview.input>, signal: AbortSignal) =>
-    withWrite(() => renames.withArea(input, () => threads.newThread(input, signal, { kind: 'area', purpose: 'relationship-review' })));
+  const startAreaRelationshipReview = (input: z.output<typeof rpcContract.startAreaRelationshipReview.input>, signal: AbortSignal, apply: boolean) =>
+    withWrite(() => renames.withArea(input, () => threads.newThread(input, signal, { kind: 'area', purpose: 'relationship-review', apply })));
   const startAreaRelationshipReviewTool = 'gtd_start_area_relationship_review';
   bb.agents.registerTool({
-    name: startAreaRelationshipReviewTool, parameters: rpcContract.startAreaRelationshipReview.input,
-    description: 'On explicit request, start a visible BB thread to review relationships for one exact GTD Area using the gtd-review-relationships skill. Use source.id and the exact Area ID from gtd_list_areas. Retain the request UUID. Completed duplicates return the same thread. If unconfirmed, inspect threads before attempting recovery and keep the same UUID. Review proposals require separate approval.',
+    name: startAreaRelationshipReviewTool, parameters: rpcContract.startAreaRelationshipReview.input.extend({
+      apply: z.boolean().optional().describe('True only when the user asks to update relationships. Omit for a read-only review.'),
+    }),
+    description: 'On explicit request, start a visible BB thread to review or update relationships for one exact GTD Area using the gtd-review-relationships skill. Use source.id and the exact Area ID from gtd_list_areas. Retain the request UUID. Completed duplicates return the original thread with its original scope. If unconfirmed, inspect threads before attempting recovery and keep the same UUID.',
     presentation: { label: { pending: 'Starting Area relationship review', completed: 'Started Area relationship review' } },
-    async execute(input, context) {
+    async execute({ apply, ...input }, context) {
       try {
-        const { threadId } = await startAreaRelationshipReview(input, context.signal);
+        const { threadId } = await startAreaRelationshipReview(input, context.signal, apply === true);
         return { content: [{ type: 'text', text: JSON.stringify({ threadId, threadLink: `@thread:${threadId}` }) }] };
       } catch {
         return { isError: true, content: [{ type: 'text', text: 'Area relationship review start was not confirmed. Inspect threads before attempting recovery with the same request ID.' }] };
@@ -1083,7 +1085,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     associate: (input, context) => withWrite(() => renames.withThread(input.threadId, () => threads.associate(input, context.experimental_signal))),
     newThread: (input, context) => withWrite(() => threads.newThread(input, context.experimental_signal)),
     newAreaThread: (input, context) => withWrite(() => renames.withArea(input, () => threads.newThread(input, context.experimental_signal, { kind: 'area' }))),
-    startAreaRelationshipReview: (input, context) => startAreaRelationshipReview(input, context.experimental_signal),
+    startAreaRelationshipReview: (input, context) => startAreaRelationshipReview(input, context.experimental_signal, true),
     startActionThread: (input, context) => startActionThread(input, context.experimental_signal),
     async changeProject(input, context) {
       if (closing || context.experimental_signal.aborted) throw new GtdError('cancelled');

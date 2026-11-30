@@ -202,7 +202,7 @@ test('Area relationship review shares a visible, exact and recoverable start acr
     assert.equal(spawn.projectId, 'personal');
     assert.deepEqual(spawn.pluginMetadata, { area, creationRequest: input.requestId });
     assert.ok(spawn.prompt.includes(JSON.stringify(area)));
-    assert.match(spawn.prompt, /gtd-review-relationships skill.*reconnaissance subthread.*explicit approval/);
+    assert.match(spawn.prompt, /gtd-review-relationships skill.*Apply and verify clear, evidence-backed changes incrementally.*reconnaissance subthread/);
     const config = await active.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ pluginMetadata: spawn.pluginMetadata }));
     assert.match(config.instructions!, /Linked personal GTD Area reference/);
     assert.doesNotMatch(JSON.stringify(active.inspection.logEntries), /sentinel-private|Areas\/Learning/);
@@ -213,5 +213,17 @@ test('Area relationship review shares a visible, exact and recoverable start acr
     assert.deepEqual(await rpc(agentFirst), { threadId: 'created' });
     assert.deepEqual(f.metadata.created, { area, creationRequest: agentFirst.requestId });
     assert.equal(f.spawns(), 2);
+    const readOnly = active.inspection.sdk.callsTo('threads.spawn').at(-1)![0] as any;
+    assert.equal(readOnly.title, 'Review relationships · Learning');
+    assert.match(readOnly.prompt, /requested a read-only review.*without writing/);
+
+    const update = { ...area, requestId: randomUUID(), apply: true };
+    assert.equal((await tool(update) as any).isError, undefined);
+    const writeEnabled = active.inspection.sdk.callsTo('threads.spawn').at(-1)![0] as any;
+    assert.equal(writeEnabled.title, 'Update relationships · Learning');
+    assert.match(writeEnabled.prompt, /Apply and verify clear, evidence-backed changes incrementally/);
+    const { apply: _, ...sameRequest } = update;
+    assert.equal((await tool(sameRequest) as any).isError, undefined);
+    assert.equal(f.spawns(), 3);
   } finally { await active.lifecycle.dispose(); }
 });

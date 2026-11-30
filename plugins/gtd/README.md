@@ -38,9 +38,9 @@ Area and project details show the people and roles from the note's `## relations
 
 `gtd_list_relationships` reads the table and returns its note version and the source's People folder path. `gtd_update_relationships` applies explicit additions, role edits and removals in one note. It validates People note paths on additions and edits and creates the table on the first association if needed. The GTD detail pages are read-only.
 
-Choose **Update relationships** from an Area’s overflow menu to open a linked BB thread. From chat, ask to start a review or call `gtd_start_area_relationship_review` with the exact `source` and `id` from `gtd_list_areas` and a fresh `requestId` UUID. The tool returns the thread link. Keep that UUID if the start is unconfirmed and inspect the thread before attempting recovery.
+Choose **Update relationships** from an Area’s overflow menu to open a linked BB thread and apply clear changes as they are verified. From chat, ask for an update or a read-only review. Call `gtd_start_area_relationship_review` with the exact `source` and `id` from `gtd_list_areas` and a fresh `requestId` UUID. Pass `apply: true` for an explicitly requested update. The tool returns the thread link. Keep that UUID if the start is unconfirmed and inspect the thread before attempting recovery.
 
-The [GTD relationship review skill](skills/gtd-review-relationships/SKILL.md) starts with read-only reconnaissance and then researches each distinct candidate. The lead brings relationship and People note proposals back to you for approval.
+The [GTD relationship review skill](skills/gtd-review-relationships/SKILL.md) starts with read-only reconnaissance. The lead processes findings as they arrive and archives finished research threads. It asks one question at a time when a material ambiguity needs your judgment.
 
 ## Dated project reactivation
 
