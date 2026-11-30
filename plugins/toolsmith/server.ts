@@ -1,5 +1,20 @@
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { rpcContract } from "./contract.ts";
+import { deliveryContract } from "./delivery-contract.ts";
+import { commitId, destination } from "./delivery.ts";
+
+const deliveryAdvice = {
+  verified: "The scoped commits and their final tracked path contents are present at the observed remote tip.",
+  invalid_scope: "Supply the full hashes for the parent of the first scoped commit and the last scoped commit in a linear range of up to 100 commits.",
+  checkout_unavailable: "Confirm the checkout is available on its BB machine and contains full Git history. Use --checkout-environment for an explicit PA development checkout.",
+  remote_unavailable: "Check that origin/main exists and the checkout can read the remote noninteractively.",
+  missing_remote_tip: "The live tip is missing locally. Fetch origin/main in the intended checkout as a separate step and rerun the check.",
+  unmatched_commits: "Review the listed commits against origin/main. Confirm squash or conflict-resolved delivery manually, or finish publication if authorized.",
+  tip_differs: "Inspect the scoped paths at the live tip for later edits, a revert, or differences introduced during integration.",
+  git_unavailable: "Could not verify Git evidence within the check limits. Review the scoped changes against the live remote tip manually.",
+  thread_unavailable: "Confirm the affected thread ID and the configured PA development project.",
+  host_unavailable: "Check that the checkout's BB machine is reachable and the Toolsmith host entry loaded.",
+} as const;
 
 // A bounded preflight, not a lock. Starting work goes through BB's normal
 // thread command and permission policy, not a privileged plugin handler.
@@ -20,9 +35,22 @@ const idle = (thread: Thread) => thread.status === "idle" &&
   !Object.values(thread.activity).some((count) => count > 0) &&
   !thread.hasPendingInteraction && (!thread.queuedWork || thread.queuedWork === "none");
 
-export default function toolsmith(bb: BbPluginApi) {
+export default async function toolsmith(bb: BbPluginApi) {
   const settings = bb.settings.define({
     project: { type: "project", label: "PA development project" },
+  });
+  let selectedProject: string | undefined;
+  bb.agents.configure(({ project }) => {
+    if (!selectedProject) return { tools: [], skills: [] };
+    if (project?.id !== selectedProject) return {
+      tools: [], skills: [],
+      instructions: "If work in this thread changes the PA for BB repository, verify scoped delivery before handoff or agent-driven archive. Use bb toolsmith check-delivery with the affected thread ID and --checkout-environment for the PA development checkout where the commits were made.",
+    };
+    return {
+      tools: [],
+      skills: [],
+      instructions: "For scoped PA code changes targeting origin/main, record the parent of the first task commit and the last task commit. Verify publication before reporting a handoff complete, and again before agent-driven archive. Run bb toolsmith check-delivery --thread <affected-thread-id> --base <full-parent-hash> --head <full-last-hash> --json for each attributable linear range. Check affected children and lifecycle dependents before archiving a parent, including hidden forks. Use only commits attributable to that thread in a shared checkout. Pass --publication-hold when the user explicitly holds publication. Keep the group open while required delivery is pending or unverified. Check for scoped uncommitted changes and applicable runtime delivery separately. A missing range, squash, or later edit may require manual verification against the live destination.",
+    };
   });
 
   let chain: Promise<unknown> = Promise.resolve();
@@ -112,6 +140,66 @@ export default function toolsmith(bb: BbPluginApi) {
     name: "toolsmith",
     summary: "Check where to hand off a confirmed PA plugin improvement",
     commands: {
+      "check-delivery": cliCommand({
+        summary: "Verify a thread's scoped commits against live origin/main before handoff or archive",
+        options: {
+          thread: { type: "string", description: "Affected thread ID; defaults to the calling thread" },
+          "checkout-environment": { type: "string", description: "Exact PA development environment ID when work happened outside the thread's own checkout" },
+          base: { type: "string", description: "Full hash of the parent of the first scoped commit" },
+          head: { type: "string", description: "Full hash of the last scoped commit" },
+          "publication-hold": { type: "boolean", description: "Report an explicit publication hold on outstanding work" },
+          json: { type: "boolean", description: "Emit machine-readable result" },
+        },
+        async run(input, { signal, threadId: callerId }) {
+          const threadId = input.options.thread ?? callerId;
+          let checkout: string | null = null;
+          let stage: "thread_unavailable" | "checkout_unavailable" | "host_unavailable" = "thread_unavailable";
+          const report = (status: "published" | "pending" | "unavailable", reason: keyof typeof deliveryAdvice,
+            evidence: { remoteTip?: string; unmatched?: string[] } = {}) => {
+            const publicationHold = Boolean(input.options["publication-hold"]);
+            const message = publicationHold && status !== "published"
+              ? `Publication is on hold. ${deliveryAdvice[reason]}` : deliveryAdvice[reason];
+            const result = { status, reason, threadId: threadId ?? null, checkout, destination, publicationHold,
+              ...(evidence.remoteTip ? { remoteTip: evidence.remoteTip } : {}),
+              ...(evidence.unmatched ? { unmatched: evidence.unmatched } : {}), message };
+            return {
+              exitCode: status === "published" ? 0 : status === "pending" ? 1 : 2,
+              stdout: input.options.json ? JSON.stringify(result) : [
+                `${status}: thread ${threadId ?? "(unspecified)"} · checkout ${checkout ?? "(unavailable)"} → ${destination}`,
+                message, ...(evidence.unmatched ?? []),
+              ].join("\n"),
+            };
+          };
+          if (!threadId || !/^thr_[a-z0-9]+$/.test(threadId)) return report("unavailable", stage);
+          try {
+            const { project: projectId } = await settings.get();
+            const thread = await bb.sdk.threads.get({ threadId, signal });
+            if (!projectId) return report("unavailable", stage);
+            stage = "checkout_unavailable";
+            const override = input.options["checkout-environment"];
+            const environmentId = override ?? thread.environmentId;
+            if (!environmentId || (!override && thread.projectId !== projectId)) return report("unavailable", stage);
+            const environment = await bb.sdk.environments.get({ environmentId, signal });
+            if (environment.projectId !== projectId) return report("unavailable", stage);
+            checkout = environment.path;
+            if (!checkout || !environment.hostId) return report("unavailable", stage);
+            const { base, head } = input.options;
+            if (!base || !head || !commitId.test(base) || !commitId.test(head)) return report("unavailable", "invalid_scope");
+            stage = "host_unavailable";
+            const host = bb.hosts.experimental_client({ contract: deliveryContract });
+            const result = await host.call("checkDelivery", { checkout, base, head }, {
+              hostId: environment.hostId, signal, timeoutMs: 20_000,
+            });
+            if (result.status === "unavailable" && result.reason !== "invalid_scope") {
+              bb.log.warn(`check-delivery ${result.reason}`);
+            }
+            return report(result.status, result.reason, result);
+          } catch {
+            if (!signal?.aborted) bb.log.warn(`check-delivery ${stage}`);
+            return report("unavailable", stage);
+          }
+        },
+      }),
       claim: cliCommand({
         summary: "Claim ownership of one or more plugins (existing or new) before editing their source",
         positionals: [{ name: "plugins", description: "Plugin directory names under plugins/", required: true, variadic: true }],
@@ -231,4 +319,10 @@ export default function toolsmith(bb: BbPluginApi) {
       }),
     },
   }));
+  try {
+    selectedProject = (await settings.get()).project || undefined;
+  } catch {
+    bb.log.warn("delivery guidance settings unavailable");
+  }
+  settings.onChange(({ project }) => { selectedProject = project || undefined; });
 }

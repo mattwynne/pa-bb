@@ -13,6 +13,18 @@ The confirmation is conversational. This pilot does not expose a privileged spaw
 
 Open **Toolsmith** from the sidebar rail or its **More** menu to see current claim holders and queued requests. BB’s **Customize navigation** controls where the entry appears. Each row opens its BB thread. The queue shows blocked requests in the order they were recorded and marks one ready when all its plugins are available to that thread. Requests are informational. A successful claim clears the pending request, and `bb toolsmith release` also cancels a pending request for that thread. The **Completed** section shows unarchived handoffs for testing and review. Use `bb toolsmith release --completed` when handing off finished work. A plain release frees the claim without recording completion. Earlier idle handoffs in the configured project appear with **Completion unconfirmed**. Open a row to check its test results and deployment status.
 
+### Check publication before handoff or archive
+
+```sh
+bb toolsmith check-delivery --thread <thread-id> --base <parent-hash> --head <last-hash> --json
+```
+
+Omit `--thread` in the affected thread. If work happened outside the thread's own PA development checkout, use `--checkout-environment <id>` to select the actual checkout in the configured PA development project. Find it with `bb environment list --project <pa-project-id>`. Supply full commit hashes for an attributable linear range of up to 100 commits, using multiple calls for disjoint ranges. This matters especially on a shared checkout, where the branch tip and ahead count can include other work. Add `--publication-hold` to include an explicit hold in the result.
+
+Toolsmith queries the live `origin/main` tip on the checkout's machine. It checks for the scoped commits or equivalent patches and compares the final contents and modes of their tracked paths at that tip. If the tip's Git object is missing locally, fetch it separately and rerun. Squash merges, later changes to the same paths, and conflict-resolved rebases can require manual verification. The command leaves Git refs, the index, and working files untouched.
+
+Use the result before marking the handoff complete and as evidence for Done. Check each affected coding thread when archiving a group. A published result clears the scoped publication check. Check uncommitted work and runtime delivery separately. BB's native app, CLI, and API archive operations can still run without this preflight.
+
 ## Configure and verify
 
 Use the normal PA local-path plugin workflow. Select the PA development project under Toolsmith settings, or use `bb plugin config toolsmith set project <project-id>`. A new agent session discovers the [pa-toolsmith skill](skills/pa-toolsmith/SKILL.md).

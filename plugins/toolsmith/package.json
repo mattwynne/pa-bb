@@ -17,23 +17,24 @@
       }
     },
     "server": "./server.ts",
+    "host": "./host.ts",
     "app": "./app.tsx",
     "skills": [
       "skills"
     ]
   },
   "scripts": {
-    "test": "node --test server.test.ts",
+    "test": "node --test *.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "bb plugin build"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.7",
     "typescript": "^5.7.0"
   },
   "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
     "zod": "4.6.7"
   }
 }

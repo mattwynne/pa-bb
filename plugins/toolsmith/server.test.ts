@@ -5,14 +5,21 @@ import toolsmith from "./server.ts";
 
 function host({ projectId = "proj_test", callerId = undefined as string | undefined, project = { kind: "standard", sources: [{}] } as { kind: string; sources: object[] },
   list = (_: { offset: number }) => [] as { id: string; status: string; activity: object; title?: string; updatedAt?: number; queuedWork?: string }[],
-  alive = new Set<string>(["thr_a", "thr_b"]), store = new Map<string, unknown>() } = {}) {
+  alive = new Set<string>(["thr_a", "thr_b"]), store = new Map<string, unknown>(),
+  delivery = async () => ({ status: "published", reason: "verified" }) as object } = {}) {
   const logs: string[] = [];
   const reads: object[] = [];
   let listWork: (() => Promise<unknown>) | undefined;
   let command: Parameters<BbPluginApi["cli"]["register"]>[0] | undefined;
-  toolsmith({
-    settings: { define: () => ({ get: async () => ({ project: projectId }) }) },
+  let configure: Parameters<BbPluginApi["agents"]["configure"]>[0] | undefined;
+  const ready = toolsmith({
+    settings: { define: () => ({ get: async () => ({ project: projectId }), onChange: () => undefined }) },
     cli: { register: (registration: typeof command) => { command = registration; } },
+    agents: { configure: (handler: typeof configure) => { configure = handler; } },
+    hosts: { experimental_client: () => ({ call: async (_: string, input: object, options: { hostId: string }) => {
+      reads.push({ input, hostId: options.hostId });
+      return delivery();
+    } }) },
     rpc: { register: (_contract: unknown, handlers: { listWork: (input: object, context: { experimental_signal: AbortSignal }) => Promise<unknown> }) => {
       listWork = () => handlers.listWork({}, { experimental_signal: new AbortController().signal });
     } },
@@ -20,7 +27,14 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
     log: { warn: (message: string) => logs.push(message) },
     sdk: {
       projects: { get: async () => project },
-      threads: { list: async (input: { offset: number; threadIds?: string[] }) => {
+      environments: { get: async ({ environmentId }: { environmentId: string }) => ({
+        path: "/synthetic/checkout", hostId: "host_synthetic",
+        projectId: environmentId === "env_elsewhere" ? "proj_elsewhere" : projectId,
+      }) },
+      threads: { get: async ({ threadId }: { threadId: string }) => ({
+        projectId: threadId === "thr_external" ? "proj_elsewhere" : projectId,
+        environmentId: threadId === "thr_b" ? "env_b" : threadId === "thr_external" ? "env_elsewhere" : null,
+      }), list: async (input: { offset: number; threadIds?: string[] }) => {
         if (input.threadIds) return input.threadIds.filter((id) => alive.has(id)).map((id) => ({ id, title: `Thread ${id}`, status: "idle", activity: {} }));
         reads.push(input); return list(input);
       } },
@@ -28,9 +42,15 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
   } as unknown as BbPluginApi);
   assert.ok(command);
   assert.ok(listWork);
+  assert.ok(configure);
   const registered = command;
+  const configureAgent = configure;
   const as = (threadId: string | undefined, ...args: string[]) => registered.run(args, { threadId, signal: new AbortController().signal });
-  return { logs, reads, alive, store, as, listWork, run: () => as(callerId, "status", "--json") };
+  return { logs, reads, alive, store, as, listWork, run: () => as(callerId, "status", "--json"),
+    instructions: async (id: string) => {
+      await ready;
+      return configureAgent({ project: { id } } as Parameters<typeof configureAgent>[0]).instructions;
+    } };
 }
 
 const idle = { id: "thr_idle", status: "idle", activity: {} };
@@ -94,6 +114,48 @@ test("SDK failures are reported without leaking raw messages", async () => {
 });
 
 const parse = async (result: { stdout?: string } | Promise<{ stdout?: string }>) => JSON.parse((await result).stdout!);
+
+test("scopes delivery guidance to the configured project and checks the affected thread on its machine", async () => {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const { as, reads, instructions } = host({ delivery: async () => ({
+    status: "pending", reason: "unmatched_commits", unmatched: [head],
+  }) });
+  assert.match((await instructions("proj_elsewhere"))!, /^If .* changes the PA for BB repository/);
+  assert.match((await instructions("proj_test"))!, /before agent-driven archive/);
+  const result = await as("thr_a", "check-delivery", "--thread", "thr_b",
+    "--base", base, "--head", head, "--publication-hold", "--json");
+  assert.equal(result.exitCode, 1);
+  const { message, ...evidence } = await parse(result);
+  assert.deepEqual(evidence, {
+    status: "pending", reason: "unmatched_commits", threadId: "thr_b", checkout: "/synthetic/checkout",
+    destination: "origin/main", publicationHold: true, unmatched: [head],
+  });
+  assert.match(message, /Publication is on hold/);
+  assert.deepEqual(reads, [{ input: { checkout: "/synthetic/checkout", base, head }, hostId: "host_synthetic" }]);
+
+  const args = ["check-delivery", "--thread", "thr_external", "--base", base, "--head", head, "--json"];
+  assert.equal((await parse(as("thr_a", ...args))).reason, "checkout_unavailable");
+  assert.equal((await parse(as("thr_a", ...args, "--checkout-environment", "env_elsewhere"))).reason, "checkout_unavailable");
+  const crossProject = await parse(as("thr_a", ...args, "--checkout-environment", "env_b"));
+  assert.equal(crossProject.status, "pending");
+  assert.equal(crossProject.threadId, "thr_external");
+  assert.equal(crossProject.checkout, "/synthetic/checkout");
+});
+
+test("reports unavailable scope or host without disclosing exception details", async () => {
+  const { as, reads, logs } = host({ delivery: async () => { throw new Error("SECRET_TOKEN"); } });
+  const missingScope = await as("thr_b", "check-delivery", "--json");
+  assert.equal(missingScope.exitCode, 2);
+  assert.equal((await parse(missingScope)).reason, "invalid_scope");
+  assert.deepEqual(reads, []);
+  const unavailable = await as("thr_b", "check-delivery",
+    "--base", "a".repeat(40), "--head", "b".repeat(40), "--json");
+  assert.equal(unavailable.exitCode, 2);
+  assert.equal((await parse(unavailable)).reason, "host_unavailable");
+  assert.deepEqual(logs, ["check-delivery host_unavailable"]);
+  assert.doesNotMatch(JSON.stringify([unavailable, logs]), /SECRET_TOKEN/);
+});
 
 test("claims are exclusive per plugin, parallel across plugins, and idempotent for the owner", async () => {
   const { as } = host();
