@@ -712,8 +712,8 @@ try {
       await profile.getByText(editedBio, { exact: true }).waitFor();
       assert.equal(await profile.getByLabel('Public organization or context').inputValue(), 'North Shore Arts Council');
       const withBio = await readFile(path, 'utf8');
-      assert.ok(withBio.includes(editedBio));
-      assert.ok(withBio.endsWith('Verified synthetic edit.\n'));
+      assert.doesNotMatch(withBio, /^bio:/m);
+      assert.ok(withBio.endsWith('Verified synthetic edit.\n\n## Bio\n\n' + editedBio + '\n'));
       await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
       await profile.getByRole('link', { name: 'Areas', exact: true }).press('Enter');
       await openLearning();

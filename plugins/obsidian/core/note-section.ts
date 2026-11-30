@@ -18,8 +18,8 @@ function sectionRange(note: string, heading: string, { headings, warnings }: Met
   return { start, end };
 }
 
-export function noteSection(parser: NoteParser, note: string, heading: string) {
-  const range = sectionRange(note, heading, parser.parse(note, 'section'));
+export function noteSection(parser: NoteParser, note: string, heading: string, depth?: number) {
+  const range = sectionRange(note, heading, parser.parse(note, 'section'), depth);
   return { text: range ? withoutBlankEdges(note.slice(range.start, range.end)) : '', range };
 }
 
@@ -32,8 +32,8 @@ export function firstSectionTask(parser: NoteParser, note: string, heading: stri
   return task?.text.trim() ?? null;
 }
 
-export function replaceNoteSection(parser: NoteParser, note: string, heading: string, draft: string) {
-  const section = noteSection(parser, note, heading);
+export function replaceNoteSection(parser: NoteParser, note: string, heading: string, draft: string, depth?: 2) {
+  const section = noteSection(parser, note, heading, depth);
   const newline = note.match(/\r?\n/)?.[0] ?? '\n';
   const text = withoutBlankEdges(draft.replace(/\r\n?/g, '\n')).replace(/\n/g, newline);
   if (section.text === text) return note;
@@ -47,7 +47,7 @@ export function replaceNoteSection(parser: NoteParser, note: string, heading: st
     next = note + leadingBreak + (note ? newline : '') + '## ' + heading + newline + newline + text + newline;
   }
   // Reject drafts that escape the section or absorb the following section.
-  if (noteSection(parser, next, heading).text !== text)
+  if (noteSection(parser, next, heading, depth).text !== text)
     throw new VaultError('invalid_section', 'Use lower-level headings for content inside the section and close any code blocks.');
   return next;
 }

@@ -196,9 +196,9 @@ Run the same script with `BB_REVIEW_MODE=native-refresh`, `PA_OBSIDIAN_TEST_DESK
 
 ## People, bios and photos
 
-Open a name in an Area's or project's **Relationships** section to view the exact People note. GTD shows the optional top-level `bio` text property alongside the saved portrait or initials. Keep the bio to one or two sentences with verified public roles, affiliations and, when useful, professional location.
+Open a name in an Area's or project's **Relationships** section to view the exact People note. GTD shows the optional `## Bio` section alongside the saved portrait or initials. It also reads legacy `bio` properties when there is no body bio. Keep the bio to one or two sentences with verified public roles, affiliations and, when useful, professional location.
 
-**Draft bio** uses the existing BB agent to review public references and fill gaps with public research. Review the sources and edit the text before selecting **Save bio**. If the People note changes while you review, start a new draft. A confirmed save updates the bio property in the local vault.
+**Draft bio** uses the existing BB agent to review public references and fill gaps with public research. Review the sources and edit the text before selecting **Save bio**. If the People note changes while you review, start a new draft. A confirmed save writes the Bio section in the local vault and removes the legacy bio property.
 
 **Find photo** shows matching portraits from HTTPS profiles linked in the note before Gravatar and Brave candidates. Add a profile as a Markdown link or as a URL in a property such as `profile` or `website`. GTD checks Gravatar using a SHA-256 hash of the trimmed, lowercase email when enabled. Brave receives the name and editable public context, which GTD suggests from the bio's affiliation or the organization property. Clear the context to search by name alone. Brave requires an existing Image Search key in GTD settings. Choose a result after checking its source page, or select a PNG, JPEG, WebP or GIF image file up to 1 MiB.
 

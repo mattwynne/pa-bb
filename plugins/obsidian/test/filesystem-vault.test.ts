@@ -252,7 +252,7 @@ test('GTD avatar publication preserves existing notes and binaries, supports exa
   await mkdir(join(folder, 'Pictures'), { recursive: true });
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtgAAAAASUVORK5CYII=', 'base64');
   const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
-  const original = '---\r\norganization: Example Robotics\r\nprivate: synthetic sentinel\r\n---\r\n\r\n# Avery\r\n\r\n![Portrait](Pictures/previous.png)\r\n';
+  const original = '---\r\norganization: Example Robotics\r\nprivate: synthetic sentinel\r\n---\r\n\r\n# Avery\r\n\r\n![Portrait](Pictures/previous.png)\r\n\r\n## Bio\r\n\r\nAvery works in robotics.\r\n';
   const note = join(f.directory, person.path);
   await writeFile(note, original);
   await writeFile(join(folder, 'Pictures/previous.png'), png);
@@ -260,7 +260,7 @@ test('GTD avatar publication preserves existing notes and binaries, supports exa
   const before = await read();
   assert.equal(before.avatar.path, 'Synthetic/People/Pictures/previous.png');
   assert.equal(before.avatar.base64, png.toString('base64'));
-  assert.deepEqual(before.properties, { organization: 'Example Robotics' });
+  assert.deepEqual(before.properties, { organization: 'Example Robotics', bio: 'Avery works in robotics.' });
   await assert.rejects(call('readPerson', { ...person, path: 'Different/People/Avery Chen.md' }));
   await assert.rejects(f.harness.behavior.callRpc('readPerson', person, { experimental_caller: { kind: 'client' } }), /Only GTD/);
 
@@ -291,6 +291,8 @@ test('GTD avatar publication preserves existing notes and binaries, supports exa
   assert.equal(rendered.avatar.source, change.source);
   const text = await readFile(note, 'utf8');
   assert.ok(text.startsWith(original));
+  assert.equal(rendered.properties.bio, 'Avery works in robotics.');
+  assert.match(text, /## Photo\r\n\r\n<!-- GTD person avatar -->/);
   assert.match(text, /!\[Avatar\]\(<\.\/avatar-\w+\.gif>\)/);
   assert.match(text, /\[Photo source\]\(<https:\/\/example.org/);
   assert.deepEqual(await readFile(join(folder, 'Pictures/previous.png')), png);
@@ -356,6 +358,19 @@ test('GTD can read the People bio and public reference fields and update just th
   assert.equal(saved.outcome, 'saved_locally_pending_sync');
   assert.equal((await call('readPerson', person)).properties.bio, bio);
   assert.match(await readFile(note, 'utf8'), /private: synthetic sentinel # keep\r\nwebsite: https:\/\/example.org\/avery\r\n/);
-  assert.equal((await readFile(note, 'utf8')).endsWith(body), true);
+  const migrated = await readFile(note, 'utf8');
+  assert.doesNotMatch(migrated, /^bio:/m);
+  assert.ok(migrated.includes(body + '\r\n## Bio\r\n\r\n' + bio));
+
+  const managed = '<!-- GTD person avatar -->\r\n![Avatar](<./avatar-' + 'a'.repeat(64) + '.png>)\r\n';
+  await writeFile(note, migrated.replace('---\r\n', '---\r\nbio: Stale metadata.\r\n') + '\r\n' + managed);
+  const bodyFirst = await call('readPerson', person);
+  assert.equal(bodyFirst.properties.bio, bio);
+  const revised = 'Avery Chen directs the North Shore Arts Council.';
+  const updated = await call('savePersonBio', { ...change, expectedHash: bodyFirst.hash, operationId: randomUUID(), bio: revised });
+  assert.equal(updated.outcome, 'saved_locally_pending_sync');
+  const updatedNote = await readFile(note, 'utf8');
+  assert.doesNotMatch(updatedNote, /^bio:/m);
+  assert.ok(updatedNote.includes(body + '\r\n## Bio\r\n\r\n' + revised + '\r\n\r\n## Photo\r\n\r\n' + managed));
   assert.equal((await call('savePersonBio', { ...change, operationId: randomUUID() })).reason, 'changed');
 });

@@ -6,7 +6,7 @@ import { MAX_NOTE_BYTES, VaultError } from './ports.ts';
 import { taskStatus, type TaskStatus } from './task-status.ts';
 import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
-import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths } from './person-avatar.ts';
+import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths, personBio, personBioEdit } from './person-avatar.ts';
 import { sourcePage } from './person-contract.ts';
 import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
 export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 1024, scanMs: 3000, rows: 500, page: 50, cursors: 10, cursorMs: 60000, proofs: 256 } as const;
@@ -531,7 +531,8 @@ export class Obsidian {
     const source = sourcePage.safeParse(savedSource).data;
     const properties = Object.fromEntries(['name', 'organization', 'organisation', 'email'].flatMap(key =>
       typeof parsed[key] === 'string' && parsed[key].length <= 320 ? [[key, parsed[key]]] : []));
-    if (typeof parsed.bio === 'string' && parsed.bio.length <= 4096) properties.bio = parsed.bio;
+    const bio = personBio(this.parser, note.text, links, parsed.bio);
+    if (bio && bio.length <= 4096) properties.bio = bio;
     const referenceFields = ['profile', 'profiles', 'website', 'url', 'links', 'sources'];
     const references = input.references ? [...new Set([
       ...referenceFields.flatMap(key => Array.isArray(parsed[key]) ? parsed[key] : [parsed[key]]),
@@ -643,7 +644,7 @@ export class Obsidian {
 
   savePersonBio(input: PersonTarget & { expectedHash: string; operationId: string; bio: string }, signal?: AbortSignal) {
     personPath(input);
-    return this.writeCheckedNote(input, text => this.parser.properties(text, { set: { bio: input.bio }, remove: [] }), signal);
+    return this.writeCheckedNote(input, text => personBioEdit(this.parser, text, input.bio), signal);
   }
 
   async readSectionTask(input: { vaultId: string; path: string; heading: string }, signal?: AbortSignal) {

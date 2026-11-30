@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { noteSection, replaceNoteSection } from './note-section.ts';
 import { MAX_NOTE_BYTES, VaultError, type Metadata, type NoteParser } from './ports.ts';
 
 export const imageExtension = /\.(?:png|jpe?g|webp|gif)$/i;
@@ -23,6 +24,37 @@ function managedAvatar(links: Metadata['links'], text: string) {
   const embeds = new Set(links.filter(link => link.embed).map(link => link.start));
   return [...text.matchAll(managed)].filter(match => embeds.has(match.index + match[0].indexOf('\n') + 1)).at(-1);
 }
+const bioHeading = 'Bio';
+
+export function personBio(parser: NoteParser, text: string, links: Metadata['links'], legacy: unknown) {
+  let body: string | undefined;
+  try {
+    const section = noteSection(parser, text, bioHeading, 2);
+    const avatar = section.range && managedAvatar(links, text);
+    body = section.range && avatar && avatar.index >= section.range.start && avatar.index < section.range.end
+      ? text.slice(section.range.start, avatar.index).trim()
+      : section.text.trim();
+  } catch (error) {
+    if (!(error instanceof VaultError) || !['ambiguous_link', 'properties_unsupported'].includes(error.category)) throw error;
+  }
+  return body || (typeof legacy === 'string' ? legacy : undefined);
+}
+
+export function personBioEdit(parser: NoteParser, text: string, bio: string) {
+  const frontmatter = parser.frontmatter(text);
+  if (frontmatter.warnings.length) throw new VaultError('properties_unsupported');
+  const legacy = Object.hasOwn(frontmatter.properties, 'bio');
+  const withoutLegacy = legacy ? parser.properties(text, { set: {}, remove: ['bio'] }) : text;
+  const section = noteSection(parser, withoutLegacy, bioHeading, 2);
+  const avatar = section.range && managedAvatar(parser.parse(withoutLegacy, 'move').links, withoutLegacy);
+  if (section.range && avatar && avatar.index >= section.range.start && avatar.index < section.range.end) {
+    const newline = withoutLegacy.match(/\r?\n/)?.[0] ?? '\n';
+    const separated = withoutLegacy.slice(0, avatar.index) + '## Photo' + newline + newline + withoutLegacy.slice(avatar.index);
+    return replaceNoteSection(parser, separated, bioHeading, bio, 2);
+  }
+  return replaceNoteSection(parser, withoutLegacy, bioHeading, bio, 2);
+}
+
 export function avatarFields(parser: NoteParser, text: string) {
   const parsed = parser.frontmatter(text);
   const { links } = parser.parse(text, 'move');
@@ -44,7 +76,11 @@ export function avatarEdit(parser: NoteParser, text: string, filename: string, s
   const newline = text.match(/\r?\n/)?.[0] ?? '\n';
   const previous = managedAvatar(parser.parse(text, 'move').links, text);
   const sourceLink = source?.replaceAll('&', '&amp;') ?? (previous?.[1] === filename ? previous[2] : undefined);
-  const block = ['<!-- GTD person avatar -->', `![Avatar](<./${filename}>)`,
+  const headings = parser.parse(text, 'section').headings;
+  const afterBio = headings.filter(heading => heading.depth <= 2).at(-1);
+  const photoHeading = !previous && afterBio?.depth === 2 && afterBio.title.toLowerCase() === bioHeading.toLowerCase()
+    ? ['## Photo', ''] : [];
+  const block = [...photoHeading, '<!-- GTD person avatar -->', `![Avatar](<./${filename}>)`,
     ...(sourceLink ? [`[Photo source](<${sourceLink}>)`] : [])].join(newline);
   const next = previous ? text.slice(0, previous.index) + block + text.slice(previous.index + previous[0].length)
     : text + (text ? (text.endsWith('\n') ? newline : newline + newline) : '') + block + newline;
