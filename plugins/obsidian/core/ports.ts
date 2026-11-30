@@ -66,6 +66,7 @@ export interface VaultFiles {
   configure(configuration: Configuration): Promise<void>;
   children?(vaultId: string, revision: number, folder: string): Promise<{ entries: Array<{ name: string; kind: 'directory' | 'markdown' }>; incomplete: boolean }>;
   vaultRoots(vaultId: string, revision: number): Promise<{ roots: string[]; incomplete: boolean; warnings?: string[] }>;
+  backupVaultDirectory?(vaultId: string, revision: number, root: string, signal?: AbortSignal): Promise<{ directory: string; rootDev: string; rootIno: string }>;
   read(vaultId: string, revision: number, path: string): Promise<CompleteNote>;
   readIncoming(vaultId: string, revision: number, path: string, token: string): Promise<IncomingRead>;
   inspect(vaultId: string, revision: number, path: string): Promise<ConflictInspection | null>;

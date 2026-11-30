@@ -279,3 +279,38 @@ test('dated correspondence saves both sections atomically while preserving unrel
     assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /sentinel|Launch\.md|example%40/);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test('Git Backup can resolve only an exact connected filesystem vault', async () => {
+  const { harness, catalog, files } = await setup();
+  const backup = { experimental_caller: { kind: 'plugin' as const, pluginId: 'git-backup' } };
+  const other = { experimental_caller: { kind: 'plugin' as const, pluginId: 'other' } };
+  const selected = { vaultId: 'one', root: 'Current/Research' };
+  const grant = { directory: '/mirror/Current/Research', rootDev: '1', rootIno: '2' };
+  let reads = 0;
+  files.vaultRoots = async () => ({ roots: [selected.root], incomplete: false });
+  const vaultFiles: VaultFiles = files;
+  vaultFiles.backupVaultDirectory = async (vaultId, revision, root) => {
+    reads++;
+    assert.equal(vaultId, selected.vaultId);
+    assert.equal(root, selected.root);
+    assert.equal(revision, files.configuration.revision);
+    return grant;
+  };
+  catalog.value.filesystem = { one: 'ready', two: 'ready' };
+  try {
+    await harness.behavior.callRpc('connect', { vaultId: 'one' });
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', selected), /Only Git Backup/);
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', selected, other), /Only Git Backup/);
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', { ...selected, caller: 'git-backup' }, backup));
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', { ...selected, vaultId: 'two' }, backup), /Connect this vault/);
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', { ...selected, root: 'Archive/Research' }, backup), /unavailable/);
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', { ...selected, root: '../Research' }, backup));
+    assert.equal(reads, 0);
+    assert.deepEqual(await harness.behavior.callRpc('backupVaultDirectory', selected, backup), grant);
+    catalog.value.filesystem.one = 'unavailable';
+    await assert.rejects(harness.behavior.callRpc('backupVaultDirectory', selected, backup), /Check source status/);
+    assert.equal(reads, 1);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});

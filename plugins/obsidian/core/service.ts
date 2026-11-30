@@ -174,6 +174,19 @@ export class Obsidian {
       return { vaultId, name: (catalog.compatible ? source?.name : undefined) ?? this.state.names?.[vaultId] ?? null, source };
     });
   }
+  async backupVaultDirectory(vaultId: string, root: string, signal?: AbortSignal) {
+    const { revision, catalog } = await this.source(vaultId, { signal });
+    if (catalog.filesystem?.[vaultId] !== 'ready' || !this.files.backupVaultDirectory)
+      throw new VaultError('source_unavailable');
+    const { roots } = await this.files.vaultRoots(vaultId, revision);
+    this.check(vaultId, revision);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    if (!roots.includes(root)) throw new VaultError('source_unavailable', 'The selected Obsidian vault folder is unavailable.');
+    const grant = await this.files.backupVaultDirectory(vaultId, revision, root, signal);
+    this.check(vaultId, revision);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    return grant;
+  }
   async vaultLocations() {
     const vaults: Array<{ id: string; root: string; name: string }> = []; let incomplete = false;
     for (const id of this.state.vaultIds) {

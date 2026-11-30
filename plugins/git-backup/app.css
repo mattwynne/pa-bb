@@ -1,0 +1,30 @@
+.pa-git-backup, .pa-git-backup-form, .pa-git-backup label {
+  display: grid;
+  gap: .65rem;
+  min-width: 0;
+}
+.pa-git-backup-form, .pa-git-backup-jobs > li {
+  padding: .85rem;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+}
+.pa-git-backup p, .pa-git-backup li, .pa-git-backup-meta { overflow-wrap: anywhere; }
+.pa-git-backup [role=alert] { color: var(--destructive); }
+.pa-git-backup-meta { color: var(--muted-foreground); }
+.pa-git-backup-jobs { display: grid; gap: .65rem; }
+.pa-git-backup-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.pa-git-backup-jobs .pa-git-backup-actions { margin-top: .55rem; }
+.pa-git-backup button, .pa-git-backup input, .pa-git-backup select, .pa-git-backup textarea {
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: .35rem;
+  padding: .35rem .65rem;
+  max-width: 100%;
+}
+.pa-git-backup button { justify-self: start; cursor: pointer; }
+.pa-git-backup button.primary { background: var(--primary); color: var(--primary-foreground); }
+.pa-git-backup button:disabled { opacity: .55; cursor: default; }
+.pa-git-backup :focus-visible { outline: 2px solid var(--ring, var(--primary)); outline-offset: 2px; }
+.pa-git-backup-directory ul, .pa-git-backup details ul { max-height: 14rem; overflow: auto; }
+.pa-git-backup-directory li, .pa-git-backup details li { margin-block: .25rem; }

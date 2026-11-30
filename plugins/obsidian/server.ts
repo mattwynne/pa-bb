@@ -133,6 +133,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
     status() { return service.status(); },
     async retryDesktop(_, context) { clientOnly(context); icloud.retryDesktop(); return service.status(); },
     vaultLocations() { return service.vaultLocations(); },
+    backupVaultDirectory({ vaultId, root }, context) {
+      const caller = context.experimental_caller;
+      if (caller.kind !== 'plugin' || caller.pluginId !== 'git-backup')
+        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Git Backup can request a backup vault directory.' });
+      return evidence(() => service.backupVaultDirectory(vaultId, root, context.experimental_signal), context);
+    },
     async listChildren(input, context) {
       try { return await service.listChildren(input, context.experimental_signal); }
       catch { diagnose('rpc', 'unavailable'); throw new Error('Directory listing did not complete. Check source access and compatible plugin builds.'); }

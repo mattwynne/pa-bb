@@ -550,6 +550,19 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     if (!catalog.compatible) throw new VaultError(catalog.setup === 'incompatible' ? 'incompatible' : 'source_unavailable', catalog.nextAction ?? 'Check iCloud status.');
     return this.admitConfiguration(value);
   }
+  async backupVaultDirectory(vaultId: string, revision: number, root: string, signal?: AbortSignal) {
+    const request = AbortSignal.any([this.stopping.signal, ...(signal ? [signal] : [])]);
+    const check = () => {
+      if (request.aborted) throw new VaultError('cancelled');
+      if (this.configuration?.revision !== revision || !this.configuration.vaultIds.includes(vaultId)) throw new VaultError('not_connected');
+    };
+    check();
+    const filesystem = this.filesystem;
+    if (!filesystem) throw new VaultError('source_unavailable');
+    const selected = await filesystem.desktopRoot(vaultId, revision, root, request);
+    check();
+    return { directory: selected.directory, rootDev: String(selected.dev), rootIno: String(selected.ino) };
+  }
   vaultRoots(mirrorId: string, revision: number) {
     return this.route(mirrorId, files => files.vaultRoots(mirrorId, revision), async () => {
       const { directories, incomplete } = await this.request('mirrorFindDirectories', {

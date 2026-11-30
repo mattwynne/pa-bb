@@ -1,6 +1,7 @@
 import { recoveryInput } from './core/receipt-recovery.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { isAbsolute, normalize } from 'node:path';
 const searchCapabilitySchema = z.object({ version: z.literal(1), available: z.boolean(), reason: z.enum(['missing_executable', 'unsupported_version', 'unavailable']).nullable() }).strict();
 import { linkReturnDate } from './core/section-links.ts';
 const source = z.object({ id: z.string(), name: z.string(), initialized: z.boolean(), enabled: z.boolean(), cloudConnected: z.boolean(), phase: z.string(), lastSuccess: z.string().nullable(), failure: z.string().nullable(), local: z.object({ available: z.boolean(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict() }).strict();
@@ -105,6 +106,14 @@ export const rpcContract = defineRpcContract({
   listChildren: {
     input: vault.extend({ folder: consumerFolder }),
     output: z.object({ entries: z.array(z.object({ name: z.string().min(1).max(1024), kind: z.enum(['directory', 'markdown']) }).strict()).max(5000), incomplete: z.boolean() }).strict(),
+  },
+  backupVaultDirectory: {
+    input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
+    output: z.object({
+      directory: z.string().min(1).max(4096).refine(value => isAbsolute(value) && value !== '/' && normalize(value) === value && !/[\x00-\x1f\x7f]/.test(value)),
+      rootDev: z.string().regex(/^\d{1,20}$/),
+      rootIno: z.string().regex(/^\d{1,20}$/),
+    }).strict(),
   },
   vaultLocations: { input: z.null(), output: z.object({ vaults: z.array(z.object({ id: vault.shape.vaultId, root: z.string().max(1024), name: z.string().max(240) }).strict()).max(2000), incomplete: z.boolean() }).strict() },
   retryDesktop: { input: z.null(), output: settingsSchema },
