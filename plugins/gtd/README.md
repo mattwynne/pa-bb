@@ -38,7 +38,7 @@ Area and project details show the people and roles from the note's `## relations
 
 `gtd_list_relationships` reads the table and returns its note version and the source's People folder path. `gtd_update_relationships` applies explicit additions, role edits and removals in one note. It validates People note paths on additions and edits and creates the table on the first association if needed. The GTD detail pages are read-only.
 
-Use the [GTD relationship review skill](skills/gtd-review-relationships/SKILL.md) to investigate an Area and its projects across all statuses, review email and note evidence, and apply the changes you approve.
+Use the [GTD relationship review skill](skills/gtd-review-relationships/SKILL.md) to investigate an Area and its projects across all statuses. It delegates read-only research across Obsidian, email, Google Drive and relevant public sources when subagents are available. The lead agent checks the evidence and applies the changes you approve.
 
 ## Dated project reactivation
 

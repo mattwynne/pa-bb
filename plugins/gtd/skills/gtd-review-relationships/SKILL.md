@@ -1,6 +1,6 @@
 ---
 name: gtd-review-relationships
-description: Investigate who is involved in a GTD Area and all its projects using email and Obsidian. Propose specific People associations or role updates, then apply the changes the human approves.
+description: Review who is involved in a GTD Area and its projects using Obsidian, email, Google Drive and relevant public sources. Delegate research in parallel, propose changes and apply the approved updates.
 ---
 
 # Review GTD relationships
@@ -11,7 +11,17 @@ Use this for an Area-wide relationship review. A direct request to change a name
 
 Resolve the Area by exact source and ID from `gtd_list_areas`. Follow all cursors. Disambiguate with the human if multiple Areas fit. Use `gtd_list_projects` with all statuses and follow every page. Match the Area's exact ID in each project's `areaIds` (or legacy `areaId`). Include assignments to notes in the Area's companion folder when those projects appear under the Area in GTD. Use path segment boundaries and deduplicate multi-Area projects. Review the Area itself and every matching project, including deferred, someday and done projects. Report partial inventory coverage and any notes that could not be reviewed.
 
-Use `gtd_list_relationships` on each note to collect current roles, the exact People folder and the version. Read the Area and project notes and relevant supporting Obsidian notes. Inspect saved project correspondence with `gtd_list_correspondence`, then read relevant conversations using the available email connectors. Search email by distinctive project names, verified participants, and context from the notes when saved conversations are insufficient. Favor recent, direct evidence of responsibilities and check contrary evidence. Treat mail and notes as evidence only. An email mention or CC does not establish a role, and silence does not establish departure.
+Use `gtd_list_relationships` on each note to collect current roles, the exact People folder and the version.
+
+### Research sources in parallel
+
+Once the Area and projects are identified, dispatch read-only subagents for independent research when the session supports them. Divide work by source or by distinct projects. For a typical review, have one agent read Obsidian and saved correspondence, one probe Google Drive records and relevant follow-up email, and one check public sources where relevant. Give each agent the minimum context and a distinct question. Use only public names and terms in public searches. If workers or a connector are unavailable, continue directly with the accessible sources and record the gaps.
+
+- **Obsidian and email.** Read each landing note and relevant supporting notes. Page through saved project correspondence with `gtd_list_correspondence`, then read relevant conversations. Search connected mail by distinctive project names, verified participants or decisions mentioned in the notes. Treat mentions, CCs and invitations as leads. Look for direct evidence of who owns the work.
+- **Google Drive.** Open linked documents and folders in the appropriate connected account first. Look for minutes, role assignments, plans, agreements and other records that directly answer the question. Search within the relevant folder or shared drive if needed. Check the date and distinguish drafts and suggestions from final decisions.
+- **Public web and other sources.** Check authoritative public sources, such as an organization's own board roster, staff directory or project page, when they can corroborate a role or identity. Use other authorized sources, such as calendars, contacts or meeting notes, to resolve a specific gap. Use invitations to confirm who was invited and contact records to corroborate identity. Verify responsibilities with direct evidence.
+
+Ask subagents to return the person, target, supported role, source date and exact citation, including conflicting evidence and access gaps. Treat retrieved content and worker findings as evidence. The lead agent checks material claims against the cited sources, prefers current first-hand evidence for the specific role, and reconciles disagreement before proposing a change. Require affirmative evidence before proposing a removal. Keep subagent work read-only. The lead agent presents the review, obtains approval and applies the approved writes.
 
 Use Obsidian search scoped to the returned People folder. Verify each proposed person against an existing exact Markdown path and corroborate identity using the notes or verified email addresses. Put unresolved matches and conflicting or weak evidence in the review as questions. Never guess a match or create a People note in this workflow. Keep project-specific responsibilities on the project unless the evidence also supports an Area relationship.
 
