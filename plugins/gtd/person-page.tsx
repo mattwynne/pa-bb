@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useRpc } from '@get-bb/plugin-sdk/app';
+import { useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { peopleIndex, readRoute, recordDestination } from './app-routes.ts';
 import { rpcContract } from './contract.ts';
@@ -7,6 +7,7 @@ import { PanelLink } from './panel-link.tsx';
 import { BioForm } from './person-bio-form.tsx';
 import { GtdTabs } from './gtd-tabs.tsx';
 import { imageUrl, PersonAvatar, PersonLink } from './person-link.tsx';
+import { obsidianNoteActions, RowActions } from './row-actions.tsx';
 import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
 
 type Page = z.infer<typeof personPage>;
@@ -110,11 +111,13 @@ function PersonRelationships({ record }: { record: z.infer<typeof personReferenc
 }
 
 function Person({ record }: { record: z.infer<typeof personReference> }) {
+  const navigate = useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
   const [page, setPage] = useState<Page>();
   const [loadError, setLoadError] = useState(false);
+  const [openNotice, setOpenNotice] = useState('');
   const [revision, refresh] = useState(0);
   const [organization, setOrganization] = useState<string>();
   const [draft, setDraft] = useState<Draft>();
@@ -254,12 +257,15 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     {loadError && <button type="button" onClick={() => { setLoadError(false); refresh(value => value + 1); }}>Retry</button>}</div>;
 
   const parsedSource = uploadSource.trim() ? pageUrl.safeParse(uploadSource.trim()).data : undefined;
+  const noteActions = obsidianNoteActions(page.obsidianHref, url => navigate.openUrl(url), setOpenNotice);
   return <>
     <header className="gtd-person-heading">
       <PersonAvatar name={page.name} image={page.avatar} />
       <div><h1>{page.name}</h1>{page.organization && <p>{page.organization}</p>}
       {page.avatar?.source && <Source href={page.avatar.source} />}</div>
+      {!!noteActions.length && <RowActions label={`Actions for ${page.name}`} actions={noteActions} />}
     </header>
+    {openNotice && <p role="status">{openNotice}</p>}
     <div className="gtd-person-bio">
       {page.bio && <p>{page.bio}</p>}
       {draft ? <BioForm key={draft.draftId} draft={draft} onSave={saveBio} onCancel={closeDraft} />

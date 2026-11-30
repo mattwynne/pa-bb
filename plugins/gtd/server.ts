@@ -20,7 +20,7 @@ import { Areas, compareAreas, normalizeAreaSnapshot } from './core/areas.ts';
 import { areaRenames, renameAreaInput } from './core/area-renames.ts';
 import { applyInput, browseInput, changeInput, changeNames, checkInput, deferInput, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
 import { actionTarget, areaStandardInput, createProjectNoteInput, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, type createProjectInput } from './contract.ts';
-import { panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
+import { obsidianNoteHref, panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
 import { ActionChangedError, threadActions } from './core/threads.ts';
 import { areaListInput, areaPageSchema } from './core/model.ts';
 import type { AreaBackendSelection, AreaPage } from './core/model.ts';
@@ -169,8 +169,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       href: panelHref(recordDestination('people', ref.source, ref.id)) }, email, references: evidence.references ?? [] };
   };
   const readPerson = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
-    try { return (await readPersonData(ref, await settings.get(), signal)).page; }
-    catch {
+    try {
+      const config = await settings.get();
+      const { page } = await readPersonData(ref, config, signal);
+      const location = choices.vaults.find(vault => vault.selection === config.vaultId);
+      const obsidianHref = location && obsidianNoteHref(ref.id, { vault: location.name, root: location.root });
+      return { ...page, ...(obsidianHref ? { obsidianHref } : {}) };
+    } catch {
       if (!signal.aborted) bb.log.warn('GTD person_read unavailable');
       throw new Error('Could not open this People note. Check the vault and the relationship link.');
     }
@@ -304,7 +309,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     },
   });
   bb.agents.registerTool({
-    name: personToolNames[0], description: 'Open a People note by exact source and ID from the People directory or GTD relationships. Returns the page link, avatar if stored, and current version.',
+    name: personToolNames[0], description: 'Open a People note by exact source and ID from the People directory or GTD relationships. Returns the page link, its Obsidian link when available, the avatar if stored, and the current version.',
     parameters: personReference, async execute(input, context) {
       try {
         const { avatar, ...page } = await readPerson(input, context.signal);

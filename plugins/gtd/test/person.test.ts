@@ -113,6 +113,7 @@ test('UI and agent can review candidates or supply an image using the same exact
     assert.equal(details.avatar, null);
     assert.equal(details.bio, undefined);
     assert.match(details.href, /^\/plugins\/gtd\/people\//);
+    assert.equal(details.obsidianHref, 'obsidian://open?vault=Synthetic&file=People%2FAvery%20Chen.md');
     assert.equal(requestLog.length, 0);
     await assert.rejects(call('readPerson', { ...person, id: 'Fixture/Other/Avery Chen.md' }));
     assert.equal(changes.length, 0);
@@ -122,6 +123,7 @@ test('UI and agent can review candidates or supply an image using the same exact
       assert.ok(typeof result !== 'string' && !result.isError);
       return JSON.parse((result.content[0] as { text: string }).text);
     };
+    assert.equal((await tool('gtd_read_person', person)).obsidianHref, details.obsidianHref);
     const lookup = await tool('gtd_lookup_person_avatar', { ...person, organization: 'Example Robotics ' + email });
     assert.equal(lookup.candidates.length, 3);
     assert.equal(lookup.candidates[2].source, source('b'));

@@ -324,6 +324,7 @@
 .gtd-person-heading p {
   margin: 0;
 }
+.gtd-person-heading > .gtd-menu { flex: none; margin-inline-start: auto; }
 .gtd-person-avatar {
   display: inline-grid;
   width: 5rem;

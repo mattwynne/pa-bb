@@ -43,6 +43,7 @@ export const personPage = z.object({
   name: z.string(), organization: z.string().optional(), initials: z.string(), version,
   bio: z.string().max(4096).optional(), photoContext: z.string().max(160).optional(),
   avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(), href: z.string(),
+  obsidianHref: z.url({ protocol: /^obsidian$/, hostname: /^open$/ }).optional(),
 }).strict();
 export const avatarLookup = personReference.extend({
   organization: z.string().trim().max(160).optional().describe('Public context to override the suggested affiliation for Brave. Use an empty string for name only.'),

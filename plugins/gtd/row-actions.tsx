@@ -4,6 +4,13 @@ import { useDisclosure } from './filter-controls.tsx';
 
 export type RowAction = { label: string; icon: string; disabled?: boolean; run: (trigger: HTMLElement) => void };
 
+export function obsidianNoteActions(href: string | undefined, open: (url: string) => boolean, notice: (message: string) => void): RowAction[] {
+  if (!href) return [];
+  return [{ label: 'Open in Obsidian', icon: 'ExternalLink', run: () => {
+    if (!open(href)) notice('This BB client could not open the Obsidian link.');
+  } }];
+}
+
 export function RowActions({ label, projectKey, actions }: {
   label: string; projectKey?: string; actions: RowAction[];
 }) {

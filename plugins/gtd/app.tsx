@@ -5,7 +5,7 @@ import { rpcContract, reference, projectName, type projectActionInput } from './
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
-import { areasIndex, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
+import { areasIndex, obsidianNoteHref, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
 import { ContextLabels, ContextPill, useContexts } from './context-controls.tsx';
 import { matchesActionContexts, splitActionContexts } from './core/contexts.ts';
 import { ProjectCorrespondence } from './project-correspondence.tsx';
@@ -19,7 +19,7 @@ import { BioInteraction } from './person-bio-form.tsx';
 import { NoteRelationships } from './note-relationships.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
-import { RowActions, type RowAction } from './row-actions.tsx';
+import { obsidianNoteActions, RowActions, type RowAction } from './row-actions.tsx';
 import { celebrateProject, ProjectFireworks } from './project-fireworks.tsx';
 import './app.css';
 const key = (source: string, id: string) => JSON.stringify([source, id]);
@@ -728,16 +728,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   const newThreadAction = (item: Area | Project, kind: 'area' | 'project') =>
     <button className="gtd-row-action" aria-label={`New thread for ${kind === 'area' ? 'Area ' : ''}${item.title}`} title="New thread"
       disabled={!!busy} onClick={() => newThread(item, kind)}><Icon name="MessageSquarePlus" aria-hidden="true" /></button>;
-  const obsidianActions = (id: string): RowAction[] => {
-    if (!inventory.obsidian || !id.endsWith('.md')) return [];
-    const { vault, root } = inventory.obsidian;
-    const prefix = root ? `${root}/` : '';
-    if (!id.startsWith(prefix)) return [];
-    const url = `obsidian://open?vault=${encodeURIComponent(vault)}&file=${encodeURIComponent(id.slice(prefix.length))}`;
-    return [{ label: 'Open in Obsidian', icon: 'ExternalLink', run: () => {
-      if (!navigate.openUrl(url)) setNotice('This BB client could not open the Obsidian link.');
-    } }];
-  };
+  const obsidianActions = (id: string) => obsidianNoteActions(obsidianNoteHref(id, inventory.obsidian), url => navigate.openUrl(url), setNotice);
   const areaActions: RowAction[] = area ? [
     ...obsidianActions(area.id),
     { label: 'Update relationships', icon: 'UserRound', disabled: !!busy, run: () => newThread(area, 'area', 'relationship-review') },

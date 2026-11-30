@@ -21,6 +21,13 @@ export function panelHref({ panel, subPath }: Destination) {
   return `/plugins/gtd/${panel}${subPath ? `/${subPath}` : ''}`;
 }
 
+export function obsidianNoteHref(id: string, location?: { vault: string; root: string }) {
+  if (!location || !id.endsWith('.md')) return undefined;
+  const prefix = location.root ? `${location.root}/` : '';
+  if (!id.startsWith(prefix)) return undefined;
+  return `obsidian://open?vault=${encodeURIComponent(location.vault)}&file=${encodeURIComponent(id.slice(prefix.length))}`;
+}
+
 type Route = { kind: 'index' | 'unassigned' | 'invalid' } | { kind: 'area' | 'project' | 'person'; record: RecordRef };
 export function readRoute(panel: RecordPanel, subPath: string): Route {
   if (!subPath) return { kind: 'index' };

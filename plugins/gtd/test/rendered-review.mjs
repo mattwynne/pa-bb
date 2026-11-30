@@ -731,6 +731,27 @@ try {
       await learning.press('Enter');
       await heading('Learning').waitFor();
     };
+    const verifyObsidianLink = async (trigger, path, screenshot) => {
+      await trigger.focus();
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Tab');
+      const action = trigger.locator('..').getByRole('button', { name: 'Open in Obsidian' });
+      assert.ok(await action.evaluate(el => el.matches(':focus')));
+      if (screenshot) await page.screenshot({ path: join(artifacts, `${screenshot}-${width}.png`) });
+      await page.keyboard.press('Escape');
+      assert.ok(await trigger.evaluate(el => el.matches(':focus')));
+      assert.equal(await action.isVisible(), false);
+      await page.keyboard.press('Enter');
+      if (width === 390) await action.tap();
+      else {
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Enter');
+      }
+      const dialog = page.getByRole('dialog', { name: 'Open this obsidian link?' });
+      await dialog.getByText(`obsidian://open?vault=Synthetic%20vault&file=${path}`, { exact: true }).waitFor();
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await dialog.waitFor({ state: 'hidden' });
+    };
     if (mode === 'person-avatar') {
       await openLearning();
       const personLink = people().getByRole('link', { name: 'Avery Chen', exact: true });
@@ -741,6 +762,7 @@ try {
       const profile = page.locator('.gtd-person-page');
       await profile.getByRole('heading', { name: 'Avery Chen' }).waitFor();
       await profile.getByLabel('Initials').waitFor();
+      await verifyObsidianLink(profile.getByLabel('Actions for Avery Chen'), encodeURIComponent(avery.id), 'person-obsidian-menu');
       const find = profile.getByRole('button', { name: 'Find photo' });
       await find.press('Enter');
       const save = profile.getByRole('button', { name: 'Save selected photo' });
@@ -1897,27 +1919,6 @@ try {
       await openLearning();
       const project = link(title);
       const menu = nav.getByLabel(`Actions for project ${title}`);
-      const verifyObsidianLink = async (trigger, path, screenshot) => {
-        await trigger.focus();
-        await page.keyboard.press('Enter');
-        await page.keyboard.press('Tab');
-        const action = trigger.locator('..').getByRole('button', { name: 'Open in Obsidian' });
-        assert.ok(await action.evaluate(el => el.matches(':focus')));
-        if (screenshot) await page.screenshot({ path: join(artifacts, `${screenshot}-${width}.png`) });
-        await page.keyboard.press('Escape');
-        assert.ok(await trigger.evaluate(el => el.matches(':focus')));
-        assert.equal(await action.isVisible(), false);
-        await page.keyboard.press('Enter');
-        if (width === 390) await action.tap();
-        else {
-          await page.keyboard.press('Tab');
-          await page.keyboard.press('Enter');
-        }
-        const dialog = page.getByRole('dialog', { name: 'Open this obsidian link?' });
-        await dialog.getByText(`obsidian://open?vault=Synthetic%20vault&file=${path}`, { exact: true }).waitFor();
-        await dialog.getByRole('button', { name: 'Cancel' }).click();
-        await dialog.waitFor({ state: 'hidden' });
-      };
       await verifyObsidianLink(nav.getByLabel('Actions for Area Learning'), 'Areas%2FLearning.md', 'area-obsidian-menu');
       await verifyObsidianLink(menu, encodeURIComponent(projectId));
       await project.click();
