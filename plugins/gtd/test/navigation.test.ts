@@ -81,6 +81,29 @@ test('association changes preserve project records and unrelated thread metadata
 
   } finally { await active.lifecycle.dispose(); }
 });
+test('agent link tool matches the association action, defaults to the calling thread and never leaks diagnostics', async () => {
+  const f = await setup(); let active = f.harness;
+  try {
+    const link = async (input: object, ctx: object = { threadId: 't1' }) => await active.behavior.callAgentTool('gtd_link_thread', input, ctx) as any;
+    const linked = await link({ project: ref });
+    assert.equal(linked.isError, undefined); assert.deepEqual(JSON.parse(linked.content[0].text), { threadId: 't1', project: ref, threadLink: '@thread:t1' });
+    assert.deepEqual(f.metadata.t1, { unrelated: 'keep', project: ref });
+    f.metadata.t3 = { area: { source: 'one', id: 'Areas/Learning.md' } };
+    await link({ threadId: 't3', project: { source: 'one', id: 'Projects/Workbench.md' } });
+    assert.deepEqual(f.metadata.t3, { project: { source: 'one', id: 'Projects/Workbench.md' } });
+    for (const project of [{ ...ref, source: 'other' }, { source: 'one', id: 'Projects/Missing-sentinel-private.md' }]) {
+      const refused = await link({ project }); assert.equal(refused.isError, true); assert.match(refused.content[0].text, /not confirmed/); assert.doesNotMatch(refused.content[0].text, /sentinel/);
+    }
+    assert.deepEqual(f.metadata.t1.project, ref);
+    for (const invalid of [{ project: ref, extra: 1 }, { threadId: '', project: ref }, { project: { source: 'one' } }])
+      await assert.rejects(link(invalid), /arguments are invalid/);
+    const reloaded = await f.harness.lifecycle.reload(bb => plugin(bb, f.dependencies)); active = reloaded.harness;
+    await link({ threadId: 't1', project: null }, {}); assert.deepEqual(f.metadata.t1, { unrelated: 'keep' });
+    const paths = f.harness.inspection.sdk.calls.map(c => c.path); assert.ok(!paths.includes('threads.update')); assert.ok(!paths.some(p => p.startsWith('environments.')));
+    for (const h of [f.harness, active]) { const logs = JSON.stringify(h.inspection.logEntries); assert.doesNotMatch(logs, /sentinel/); }
+    assert.match(JSON.stringify(f.harness.inspection.logEntries), /GTD association unconfirmed/);
+  } finally { await active.lifecycle.dispose(); }
+});
 test('new thread has bounded untrusted context and stable reference, exactly once across duplicate calls and reload; absent projects cannot spawn', async () => {
   const f = await setup(); let active = f.harness;
   try {
