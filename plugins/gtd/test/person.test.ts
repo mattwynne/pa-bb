@@ -113,7 +113,7 @@ test('profile portraits precede other providers and only the public bio affiliat
       assert.equal(method, 'readPerson');
       const references = !sparse && input && typeof input === 'object' && 'references' in input && input.references
         ? [profile + '?token=synthetic', wrong, 'https://127.0.0.1/profile'] : undefined;
-      return { hash: version, properties: sparse ? {} : { bio: 'Avery Chen serves on the North Shore Arts Council. Private contact: avery@example.test.' },
+      return { hash: version, properties: sparse ? {} : { bio: 'Avery Chen serves on the North Shore & District Arts Council. Private contact: avery@example.test.' },
         avatar: null, ...(references ? { references } : {}) };
     } } } });
   t.after(() => host.harness.lifecycle.dispose());
@@ -136,12 +136,12 @@ test('profile portraits precede other providers and only the public bio affiliat
     },
   });
   const page = await host.harness.behavior.callRpc('readPerson', person) as any;
-  assert.match(page.bio, /North Shore Arts Council/);
-  assert.equal(page.photoContext, 'North Shore Arts Council');
+  assert.match(page.bio, /North Shore & District Arts Council/);
+  assert.equal(page.photoContext, 'North Shore & District Arts Council');
   const found = await host.harness.behavior.callRpc('lookupPersonAvatar', person) as any;
   assert.deepEqual(found.candidates.map(({ provider, source }: any) => [provider, source]), [['profile', profile]]);
   assert.equal(found.providers.brave, 'unavailable');
-  assert.deepEqual(queried, ['Avery Chen North Shore Arts Council']);
+  assert.deepEqual(queried, ['Avery Chen North Shore & District Arts Council']);
   assert.deepEqual(reads.sort(), [profile, wrong, 'https://example.org/avery.png'].sort());
   await host.harness.behavior.callRpc('lookupPersonAvatar', { ...person, organization: '' });
   assert.equal(queried.at(-1), 'Avery Chen');
