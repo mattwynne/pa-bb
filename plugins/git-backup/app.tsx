@@ -6,7 +6,7 @@ import './app.css';
 
 type State = z.infer<typeof rpcContract.status.output>;
 type Vaults = z.infer<typeof rpcContract.vaults.output>;
-type Draft = z.infer<typeof rpcContract.createKey.output>;
+type Draft = { id: string; publicKey?: string; login?: string };
 type Preview = z.infer<typeof rpcContract.preview.output>;
 type Directory = Awaited<ReturnType<ReturnType<typeof useSdk>['hosts']['directory']>>;
 
@@ -25,6 +25,7 @@ function Settings() {
   const [vaultIndex, setVaultIndex] = useState('');
   const [path, setPath] = useState('');
   const [directory, setDirectory] = useState<Directory | null>(null);
+  const [authentication, setAuthentication] = useState<'github' | 'ssh'>('github');
   const [remote, setRemote] = useState('');
   const [branch, setBranch] = useState('main');
   const [exclusions, setExclusions] = useState('');
@@ -113,26 +114,42 @@ function Settings() {
             </li>)}</ul>
           </div>}
         </>}
-        <label>Private Git remote<input value={remote} onChange={e => setRemote(e.target.value)} placeholder="git@github.com:owner/repository.git" /></label>
+        <label>Git authentication<select value={authentication} onChange={e => {
+          setAuthentication(e.target.value === 'ssh' ? 'ssh' : 'github'); setRemote('');
+        }}>
+          <option value="github">GitHub CLI login on the BB server</option>
+          <option value="ssh">SSH deploy key</option>
+        </select></label>
+        <label>{authentication === 'github' ? 'Private GitHub repository' : 'Private Git remote'}
+          <input value={remote} onChange={e => setRemote(e.target.value)} placeholder={authentication === 'github' ? 'owner/repository' : 'git@example.com:owner/repository.git'} />
+        </label>
         <label>Branch<input value={branch} onChange={e => setBranch(e.target.value)} /></label>
         <label>Exclude paths or globs, one per line<textarea rows={3} value={exclusions} onChange={e => setExclusions(e.target.value)} /></label>
         <button type="button" className="primary" disabled={busy || !(kind === 'vault' ? selected : path) || !remote || !branch} onClick={() => void act(async () => {
           if (kind === 'vault' && !selected) return;
-          setDraft(await rpc.call('createKey', {
-            source: kind === 'vault' ? { kind, vaultId: selected!.id, root: selected!.root } : { kind, path },
-            destination: { remote, branch }, exclusions: exclusions.split('\n').map(line => line.trim()).filter(Boolean),
-          }));
-        })}>Generate deploy key</button>
+          const source = kind === 'vault'
+            ? { kind, vaultId: selected!.id, root: selected!.root } as const
+            : { kind, path } as const;
+          const rules = exclusions.split('\n').map(line => line.trim()).filter(Boolean);
+          if (authentication === 'github') {
+            const { id, login, preview } = await rpc.call('prepareGitHub', { source, repository: remote, branch, exclusions: rules });
+            setDraft({ id, login });
+            setPreview(preview);
+          } else {
+            setDraft(await rpc.call('createKey', { source, destination: { remote, branch }, exclusions: rules }));
+          }
+        })}>{authentication === 'github' ? 'Preview first snapshot' : 'Generate deploy key'}</button>
       </>}
-      {draft && !preview && <>
+      {draft?.publicKey && !preview && <>
         <p>Add this public key to the private repository as a write-enabled deploy key. The BB host needs a trusted SSH host key for the remote.</p>
         <label>Public deploy key<textarea readOnly rows={3} value={draft.publicKey} /></label>
         <div className="pa-git-backup-actions">
-          <button type="button" disabled={busy} onClick={() => void act(() => navigator.clipboard.writeText(draft.publicKey))}>Copy public key</button>
+          <button type="button" disabled={busy} onClick={() => void act(() => navigator.clipboard.writeText(draft.publicKey!))}>Copy public key</button>
           <button type="button" className="primary" disabled={busy} onClick={() => void act(async () => setPreview(await rpc.call('preview', { id: draft.id })))}>Preview first snapshot</button>
         </div>
       </>}
       {draft && preview && <>
+        {draft.login && <p>GitHub account {draft.login}</p>}
         <p>{preview.destination.remote} · {preview.destination.branch}</p>
         <p>{preview.includedPaths.length} {preview.includedPaths.length === 1 ? 'file' : 'files'} will be copied to this Git branch.</p>
         {preview.exclusions.length > 0 && <p>Exclusions: {preview.exclusions.join(', ')}</p>}
@@ -143,7 +160,10 @@ function Settings() {
             reset();
             await refresh();
           })}>Enable backup</button>
-          <button type="button" disabled={busy} onClick={() => setPreview(null)}>Review again</button>
+          <button type="button" disabled={busy} onClick={() => {
+            if (draft.login) { setDraft(null); setPreview(null); }
+            else setPreview(null);
+          }}>Review again</button>
         </div>
       </>}
       <button type="button" disabled={busy} onClick={reset}>Cancel setup</button>

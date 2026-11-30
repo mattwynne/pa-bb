@@ -7,6 +7,7 @@ import { basename, dirname, join, posix } from 'node:path';
 import { z } from 'zod';
 import { BackupSources } from './adapters/backup-sources.js';
 import { GitCheckout, GitCheckoutError } from './adapters/git-checkout.js';
+import { GitHub, GitHubAccessError, type GitHubAccess } from './adapters/github.js';
 import { createIdentity } from './adapters/git-identity.js';
 import { LocalFolderError } from './adapters/local-folder.js';
 import { SourceManifestFile } from './adapters/source-manifest-file.js';
@@ -17,7 +18,7 @@ import { BackupSetup, BackupSetupError } from './core/setup.js';
 import { directoryGrant, rpcContract, summarySchema, vaultList } from './contract.js';
 
 type Summary = z.infer<typeof summarySchema>;
-type Job = { plan: BackupPlan; summary: Summary };
+type Job = { plan: BackupPlan; summary: Summary; github?: GitHubAccess };
 type Draft = { job: Job; setup: BackupSetup; expires: number };
 const keyPrefix = 'job:';
 const retryMs = 60_000;
@@ -37,7 +38,17 @@ function failure(error: unknown): { code: string; message: string } {
     };
     return { code: error.code, message: messages[error.code] };
   }
-  if (error instanceof GitCheckoutError) return { code: error.reason, message: 'Check the Git remote, branch, SSH host trust, and deploy key.' };
+  if (error instanceof GitHubAccessError) {
+    const messages = {
+      github_login: 'Sign in with GitHub CLI on the BB server.',
+      github_repository: 'GitHub could not find that repository with the BB server’s login. Check its name and access.',
+      github_private: 'Choose a private GitHub repository.',
+      github_write_access: 'The GitHub CLI login needs write access to an active repository.',
+      github_changed: 'This GitHub repository changed. Confirm the destination before setting up a replacement backup.',
+    };
+    return { code: error.code, message: messages[error.code] };
+  }
+  if (error instanceof GitCheckoutError) return { code: error.reason, message: 'Check the destination branch and Git authentication.' };
   return { code: 'unavailable', message: 'Git Backup could not complete the operation. Check the plugin status and try again.' };
 }
 
@@ -54,11 +65,12 @@ export default async function plugin(bb: BbPluginApi) {
   const nextDelivery = new Map<string, number>();
   let stopping = false;
 
-  const parts = (id: string) => {
+  const github = new GitHub();
+  const parts = (id: string, access?: GitHubAccess) => {
     const directory = join(root, id);
     return {
       directory, key: join(directory, 'ssh'),
-      checkout: new GitCheckout(join(directory, 'checkout'), join(directory, 'ssh')),
+      checkout: new GitCheckout(join(directory, 'checkout'), access ? { verify: remote => github.verify(access, remote) } : join(directory, 'ssh')),
       manifest: new SourceManifestFile(join(directory, 'source-manifest.json')),
     };
   };
@@ -119,7 +131,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (job.summary.paused || stopping) return;
     if (active.has(id)) return active.get(id);
     const task = (async () => {
-      const { checkout, manifest } = parts(id);
+      const { checkout, manifest } = parts(id, job.github);
       const backup = new BackupRun(job.plan, sources, checkout, manifest);
       let changed = false;
       try {
@@ -172,26 +184,46 @@ export default async function plugin(bb: BbPluginApi) {
       } finally { requests.delete(request); }
     };
 
+  const previewOutput = async (draft: Draft) => {
+    const preview = await draft.setup.review(draft.job.plan);
+    return { ...preview, includedPaths: [...preview.includedPaths], exclusions: [...preview.exclusions] };
+  };
+
+  const prepare = async (plan: BackupPlan, access?: GitHubAccess) => {
+    if (stopping || drafts.size >= 16) throw new Error('setup_capacity');
+    const id = randomUUID(), paths = parts(id, access);
+    const label = plan.source.kind === 'folder' ? basename(plan.source.path) : (await vaults()).vaults.find(v =>
+      plan.source.kind === 'vault' && v.id === plan.source.vaultId && v.root === plan.source.root)?.name;
+    if (!label) throw new LocalFolderError('source_unavailable');
+    await mkdir(paths.directory, { mode: 0o700 });
+    const summary: Summary = { id, label, destination: plan.destination, paused: false, state: 'starting', localCommit: null, lastPushed: null };
+    const draft: Draft = {
+      job: { plan, summary, ...(access ? { github: access } : {}) },
+      setup: new BackupSetup(sources, paths.checkout, paths.manifest),
+      expires: performance.now() + 30 * 60_000,
+    };
+    drafts.set(id, draft);
+    return { id, paths, draft };
+  };
+
   const handlers = {
     status: async () => Array.from(jobs.values(), job => job.summary),
     vaults,
     createKey: guarded('key_setup', async (plan: z.infer<typeof rpcContract.createKey.input>) => {
-      if (stopping || drafts.size >= 16) throw new Error('setup_capacity');
-      const id = randomUUID(), paths = parts(id);
-      const label = plan.source.kind === 'folder' ? basename(plan.source.path) : (await vaults()).vaults.find(v =>
-        plan.source.kind === 'vault' && v.id === plan.source.vaultId && v.root === plan.source.root)?.name;
-      if (!label) throw new LocalFolderError('source_unavailable');
-      await mkdir(paths.directory, { mode: 0o700 });
-      try {
-        const publicKey = await createIdentity(paths.key);
-        const summary: Summary = { id, label, destination: plan.destination, paused: false, state: 'starting', localCommit: null, lastPushed: null };
-        drafts.set(id, {
-          job: { plan, summary },
-          setup: new BackupSetup(sources, paths.checkout, paths.manifest),
-          expires: performance.now() + 30 * 60_000,
-        });
-        return { id, publicKey };
-      } catch (error) {
+      const { id, paths } = await prepare(plan);
+      try { return { id, publicKey: await createIdentity(paths.key) }; }
+      catch (error) {
+        drafts.delete(id);
+        await rm(paths.directory, { recursive: true, force: true });
+        throw error;
+      }
+    }),
+    prepareGitHub: guarded('github_setup', async ({ repository, branch, source, exclusions }: z.infer<typeof rpcContract.prepareGitHub.input>) => {
+      const { login, ...access } = await github.connect(repository);
+      const { id, paths, draft } = await prepare({ source, exclusions, destination: { branch, remote: github.remote(access) } }, access);
+      try { return { id, login, preview: await previewOutput(draft) }; }
+      catch (error) {
+        drafts.delete(id);
         await rm(paths.directory, { recursive: true, force: true });
         throw error;
       }
@@ -199,8 +231,7 @@ export default async function plugin(bb: BbPluginApi) {
     preview: guarded('preview', async ({ id }: { id: string }) => {
       const draft = drafts.get(id);
       if (!draft || draft.expires <= performance.now()) throw new BackupSetupError('review_required');
-      const preview = await draft.setup.review(draft.job.plan);
-      return { ...preview, includedPaths: [...preview.includedPaths], exclusions: [...preview.exclusions] };
+      return previewOutput(draft);
     }),
     enable: guarded('enable', async ({ id, previewId }: { id: string; previewId: string }) => {
       const draft = drafts.get(id);
@@ -212,7 +243,7 @@ export default async function plugin(bb: BbPluginApi) {
         const commit = await draft.setup.enable(previewId);
         Object.assign(job.summary, { localCommit: commit, state: 'delivered', lastPushed: new Date().toISOString() });
       } catch (error) {
-        const { checkout, manifest } = parts(id);
+        const { checkout, manifest } = parts(id, job.github);
         if (!await manifest.load()) {
           await kv.delete(keyPrefix + id);
           drafts.set(id, draft);
@@ -247,15 +278,16 @@ export default async function plugin(bb: BbPluginApi) {
     }),
   };
   bb.rpc.register(rpcContract, handlers);
-  for (const name of ['status', 'vaults', 'createKey', 'preview', 'enable', 'pause', 'run'] as const) {
+  for (const name of ['status', 'vaults', 'createKey', 'prepareGitHub', 'preview', 'enable', 'pause', 'run'] as const) {
     const action = handlers[name] as (input: unknown) => Promise<unknown>;
     const inputSchema = rpcContract[name].input;
     const parameters = inputSchema instanceof z.ZodObject ? inputSchema : z.object({}).strict();
     bb.agents.registerTool({
-      name: 'git_backup_' + name.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase()),
+      name: name === 'prepareGitHub' ? 'git_backup_prepare_github' : 'git_backup_' + name.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase()),
       description: {
         status: 'List the Git Backup jobs and their local and remote status.',
         vaults: 'List Obsidian vaults selectable as backup sources.',
+        prepareGitHub: 'Verify a private GitHub repository with the BB host login and preview the exact files before enabling backup.',
         createKey: 'Prepare a backup destination and create a repository-scoped SSH public key.',
         preview: 'Preview the exact files and Git destination before enabling a backup.',
         enable: 'Enable and push a reviewed backup after explicit user approval for that preview.',

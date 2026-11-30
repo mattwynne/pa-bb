@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { GitHubAccessError } from './github.js';
 import { fileFingerprint } from '../core/backup-run.js';
 import { conflictFilename, readConflict, writeConflict } from './conflict-evidence.js';
 import type { BackupConflict, BackupRepositoryPort, GitDestination, OngoingBackupRepositoryPort, Reconciliation, SourceDelta, SourceSnapshot } from '../core/ports.js';
 
 const execute = promisify(execFile);
+type Authentication = string | { verify(remote: string): Promise<void> };
 const fetchedRef = 'refs/git-backup/upstream';
 const conflictRefs = 'refs/git-backup/conflict';
 const maxCaptureBytes = 128 * 1024 * 1024;
@@ -111,18 +113,33 @@ function gitEnvironment(identity?: string): NodeJS.ProcessEnv {
 }
 
 export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositoryPort {
-  constructor(private readonly directory: string, private readonly sshIdentity?: string) {}
+  constructor(private readonly directory: string, private readonly authentication?: Authentication) {}
 
   private args(directory: string, ...args: string[]): string[] {
     return [
       '-C', directory, '-c', 'core.hooksPath=/dev/null', '-c', 'core.autocrlf=false',
       '-c', 'core.filemode=true', '-c', 'user.name=Git Backup', '-c', 'user.email=git-backup@localhost',
+      ...(typeof this.authentication === 'object' ? [
+        '-c', 'credential.helper=', '-c', 'credential.https://github.com.helper=!gh auth git-credential',
+        '-c', 'http.followRedirects=false',
+      ] : []),
       ...args,
     ];
   }
 
+  private environment(): NodeJS.ProcessEnv {
+    if (typeof this.authentication === 'object') {
+      return { ...gitEnvironment(), GIT_ALLOW_PROTOCOL: 'https', GH_PROMPT_DISABLED: '1', GH_DEBUG: '' };
+    }
+    return gitEnvironment(this.authentication);
+  }
+
+  private verifyRemote(remote: string): Promise<void> | undefined {
+    if (typeof this.authentication === 'object') return this.authentication.verify(remote);
+  }
+
   private run(directory: string, ...args: string[]): Promise<{ stdout: string }> {
-    return execute('git', this.args(directory, ...args), { env: gitEnvironment(this.sshIdentity), timeout: 30_000, maxBuffer: 1024 * 1024 });
+    return execute('git', this.args(directory, ...args), { env: this.environment(), timeout: 30_000, maxBuffer: 1024 * 1024 });
   }
 
   async conflictStatus(): Promise<BackupConflict | undefined> {
@@ -150,7 +167,7 @@ export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositor
     const { stdout: size } = await this.run(directory, 'cat-file', '-s', entry.oid);
     if (Number(size) > maxCaptureBytes) return 'oversized';
     const { stdout: bytes } = await execute('git', this.args(directory, 'cat-file', 'blob', entry.oid), {
-      env: gitEnvironment(this.sshIdentity), encoding: 'buffer', timeout: 30_000, maxBuffer: maxCaptureBytes,
+      env: this.environment(), encoding: 'buffer', timeout: 30_000, maxBuffer: maxCaptureBytes,
     });
     return fileFingerprint({ path: entry.path, bytes, executable: entry.mode === '100755' });
   }
@@ -189,6 +206,7 @@ export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositor
   }
 
   async remoteHead(destination: GitDestination): Promise<string | null> {
+    await this.verifyRemote(destination.remote);
     const base = dirname(this.directory);
     const ref = `refs/heads/${destination.branch}`;
     try {
@@ -218,7 +236,9 @@ export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositor
     try {
       remoteCommit = await this.remoteHead(destination);
     } catch (error) {
-      if (error instanceof GitCheckoutError && error.reason === 'git_failed') return { state: 'unavailable', commit };
+      if (error instanceof GitHubAccessError || (error instanceof GitCheckoutError && error.reason === 'git_failed')) {
+        return { state: 'unavailable', commit };
+      }
       throw error;
     }
     if (remoteCommit === null || remoteCommit === commit) return { state: 'ready', commit, remoteCommit };
@@ -354,6 +374,7 @@ export class GitCheckout implements BackupRepositoryPort, OngoingBackupRepositor
   }
 
   async push(destination: GitDestination, commit?: string): Promise<void> {
+    await this.verifyRemote(destination.remote);
     try {
       if (await this.conflictStatus()) throw new GitCheckoutError('push', 'checkout_changed');
       if (commit && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new GitCheckoutError('push', 'git_failed');
