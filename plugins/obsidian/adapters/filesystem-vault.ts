@@ -26,7 +26,7 @@ type EvidenceToken = { operationId: string; revision: number; owner: string; che
 type Observed = Awaited<ReturnType<LocalNotes['observe']>>;
 type Copy = Awaited<ReturnType<LocalNotes['conflictCopies']>>[number];
 type Conflict = { canonical: Observed; copies: Copy[]; logical: NonNullable<Observed>; incoming: NonNullable<Observed> };
-type Token = { target: Target; root: string; identity: FileIdentity; version: string; expires: number };
+type Token = { target: Target; root: string; identity: FileIdentity; version: string; expires: number; manual: boolean };
 
 const review = (reason: string): Proof => ({ status: 'review', reason });
 const outcome = (row: LocalReceipt) => row.outcome === 'uncertain' ? 'unresolved' :
@@ -205,19 +205,34 @@ export class FilesystemVault {
     }, signal);
   }
 
-  private async conflict(root: string, path: string): Promise<Conflict | null> {
+  private async conflict(root: string, { mirrorId, path }: Target, manual: boolean) {
     validateNotePath(path);
-    const copies = await this.files.conflictCopies(root, path);
+    const copies = await this.files.conflictCopies(root, path, manual);
     if (!copies.length) return null;
     const canonical = await this.files.observe(root, path);
     const local = copies.filter(c => c.side === 'bb');
     const remote = copies.filter(c => c.side === 'icloud');
     const logical = canonical ?? local[0]?.observation;
-    if (!logical || remote.length !== 1 || local.length > 1 ||
-      (canonical && local.length && canonical.hash !== local[0].observation.hash)) {
-      throw new VaultError('conflict', 'Multiple or ambiguous conflict copies need inspection in the vault directory.');
-    }
-    return { canonical, copies, logical, incoming: remote[0].observation };
+    if (!remote.length)
+      throw new VaultError(manual ? 'incoming_missing' : 'conflict', 'Only a BB conflict copy is visible. Check the mirror status and rerun exact-path status after the incoming copy is available.');
+    if (remote.length !== 1 || local.length > 1 || (local.length && local[0].number !== remote[0].number))
+      throw new VaultError('conflict', 'Check the numbered copies in the vault directory. A single incoming version could not be identified.');
+    if (!logical)
+      throw new VaultError(manual ? 'logical_missing' : 'conflict', 'Check the vault directory for the canonical note or its BB conflict copy.');
+    const receipts = manual ? this.ledger.recent({ mirrorId, path, limit: 100 }) : [];
+    const rootIdentity = manual ? await this.files.rootIdentity(root) : null;
+    const saves = receipts.filter(({ row }) => rootIdentity && row.kind === 'save' &&
+      row.outcome === 'saved_locally_pending_sync' && identity(row.root, rootIdentity));
+    const confirmed = saves.find(({ row }) => row.hash === logical.hash && matchesVersion(logical.info, { ...row.inode, birthtime: row.birthtime }));
+    // Native sync can preserve the predecessor while a newer save remains at
+    // the canonical path. Require a receipt for that exact canonical version
+    // before treating a differing BB copy as superseded.
+    const predecessor = confirmed?.row.kind === 'save' ? confirmed.row.previousHash : undefined;
+    if (canonical && local.length && canonical.hash !== local[0].observation.hash && predecessor !== local[0].observation.hash)
+      throw new VaultError('conflict', 'The canonical note and BB copy differ without a confirmed predecessor relationship. Inspect the preserved copies in the vault directory.');
+    const incoming = remote[0].observation;
+    const matchingSave = confirmed && saves.find(entry => entry.sequence < confirmed.sequence && entry.row.hash === incoming.hash);
+    return { canonical, copies, logical, incoming, logicalSaveAt: confirmed?.row.at, incomingSaveAt: matchingSave?.row.at };
   }
 
   private conflictVersion(conflict: Conflict) {
@@ -227,39 +242,49 @@ export class FilesystemVault {
 
   private async guardedConflict(root: string, target: Target, token: string) {
     const entry = this.tokens.get(token);
-    const conflict = await this.conflict(root, target.path);
     if (!entry || entry.expires < Date.now() || entry.root !== root || entry.target.mirrorId !== target.mirrorId ||
-      entry.target.revision !== target.revision || entry.target.path !== target.path || !conflict ||
-      !identity(entry.identity, await this.files.rootIdentity(root)) || this.conflictVersion(conflict) !== entry.version) {
+      entry.target.revision !== target.revision || entry.target.path !== target.path ||
+      !identity(entry.identity, await this.files.rootIdentity(root))) {
       throw new VaultError('conflict', 'Inspect the exact conflict again before proceeding.');
     }
+    const conflict = await this.conflict(root, target, entry.manual);
+    if (!conflict || this.conflictVersion(conflict) !== entry.version)
+      throw new VaultError('conflict', 'Inspect the exact conflict again before proceeding.');
     return conflict;
   }
 
-  private async issueToken(root: string, target: Target, conflict: Conflict) {
+  private async issueToken(root: string, target: Target, conflict: Conflict, manual: boolean) {
     const token = randomUUID();
     if (this.tokens.size >= 128) this.tokens.delete(this.tokens.keys().next().value!);
     this.tokens.set(token, { target, root, identity: await this.files.rootIdentity(root),
-      version: this.conflictVersion(conflict), expires: Date.now() + 5 * 60_000 });
+      version: this.conflictVersion(conflict), expires: Date.now() + 5 * 60_000, manual });
     return token;
   }
 
   inspect(mirrorId: string, revision: number, path: string) {
-    return this.access(mirrorId, revision, async root => {
-      const conflict = await this.conflict(root, path);
+    return this.ledger.run(() => this.access(mirrorId, revision, async root => {
+      const target = { mirrorId, revision, path };
+      const conflict = await this.conflict(root, target, true);
       if (!conflict) return null;
-      const token = await this.issueToken(root, { mirrorId, revision, path }, conflict);
-      return { token, logicalHash: conflict.logical.hash, incomingHash: conflict.incoming.hash, incomingAbsent: false };
-    });
+      const token = await this.issueToken(root, target, conflict, true);
+      await this.guardedConflict(root, target, token);
+      const { canonical, logical, incoming, logicalSaveAt, incomingSaveAt } = conflict;
+      return { token, logicalHash: logical.hash, incomingHash: incoming.hash, incomingAbsent: false,
+        logicalVersion: { source: canonical ? 'canonical' as const : 'bb_conflict_copy' as const, modifiedMs: logical.info.mtimeMs,
+          ...(logicalSaveAt ? { matchingSaveAt: logicalSaveAt } : {}) },
+        incomingVersion: { source: 'icloud_conflict_copy' as const, modifiedMs: incoming.info.mtimeMs,
+          ...(incomingSaveAt ? { matchingSaveAt: incomingSaveAt } : {}) } };
+    }));
   }
 
   // Both versions of a conflicted note, with a token for resolve().
   conflictVersions(mirrorId: string, revision: number, path: string) {
     return this.access(mirrorId, revision, async root => {
-      const conflict = await this.conflict(root, path);
+      const target = { mirrorId, revision, path };
+      const conflict = await this.conflict(root, target, false);
       if (!conflict) return null;
       const version = (o: NonNullable<Observed>) => ({ text: o.text, hash: o.hash, modifiedMs: o.info.mtimeMs });
-      return { token: await this.issueToken(root, { mirrorId, revision, path }, conflict),
+      return { token: await this.issueToken(root, target, conflict, false),
         local: version(conflict.logical), icloud: version(conflict.incoming) };
     });
   }
@@ -293,10 +318,19 @@ export class FilesystemVault {
     }));
   }
 
-  readIncoming(mirrorId: string, revision: number, path: string, token: string) {
+  async readIncoming(mirrorId: string, revision: number, path: string, token: string) {
+    return { ...await this.readConflictVersion({ mirrorId, revision, path }, token, 'incoming'), absent: false as const };
+  }
+
+  readConflictLogical(mirrorId: string, revision: number, path: string, token: string) {
+    return this.readConflictVersion({ mirrorId, revision, path }, token, 'logical');
+  }
+
+  private readConflictVersion(target: Target, token: string, side: 'incoming' | 'logical') {
+    const { mirrorId, revision, path } = target;
     return this.access(mirrorId, revision, async root => {
-      const { incoming } = await this.guardedConflict(root, { mirrorId, revision, path }, token);
-      return { absent: false as const, text: incoming.text, hash: incoming.hash, readAt: new Date().toISOString(), complete: true as const };
+      const version = (await this.guardedConflict(root, target, token))[side];
+      return { text: version.text, hash: version.hash, readAt: new Date().toISOString(), complete: true as const };
     });
   }
 
@@ -410,7 +444,7 @@ export class FilesystemVault {
         inode = fileIdentity(stage);
         birthtime = stage.birthtimeMs;
         await begin({ ...base, inode, birthtime, outcome: 'uncertain' });
-      }, async () => { await this.guardedConflict(root, input, token); await check(); }, dispatch, committed);
+      }, async () => { await check(); await this.guardedConflict(root, input, token); }, dispatch, committed);
       const canonical = await this.files.observe(root, path);
       if (!canonical || !identity(inode, canonical.info) || canonical.hash !== base.hash) throw new VaultError('uncertain');
       const copies = await this.files.conflictCopies(root, path);

@@ -12,7 +12,7 @@ import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, V
 export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 1024, scanMs: 3000, rows: 500, page: 50, cursors: 10, cursorMs: 60000, proofs: 256 } as const;
 export const READ_LIMITS = { sessions: 4, idleMs: 5 * 60000, lifetimeMs: 30 * 60000, bytes: MAX_NOTE_BYTES, serialized: 60000 } as const;
 type SourceContext = { source: Source; revision: number; catalog: Catalog };
-type ReadInput = { vaultId: string; path: string; heading?: string; blockId?: string; selector?: { version: 'incoming'; token: string }; cursor?: string };
+type ReadInput = { vaultId: string; path: string; heading?: string; blockId?: string; selector?: { version: 'incoming' | 'logical'; token: string }; cursor?: string };
 type ReadSession = { vaultId: string; path: string; selector?: ReadInput['selector']; reader: string; hash: string; revision: number; source: string; offset: number; warnings: string[]; started: number; touched: number };
 const validPath = (path: string, directory?: true) => { if (!path || (!directory && !path.endsWith('.md')) || path.length > 1024 || /[\\\x00-\x1f\x7f]/.test(path) || path.split('/').some(p => !p || p === '.' || p === '..')) throw new VaultError('invalid_path'); return path; };
 const overlaps = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
@@ -133,13 +133,19 @@ export class Obsidian {
     const vaults = this.inventoryVaults(catalog);
     let conflict: { vaultId: string; path: string; inspection: Awaited<ReturnType<VaultFiles['inspect']>> } | null = null;
     let conflictFailure: string | null = null;
+    let conflictNextAction: string | undefined;
+    const recordConflictFailure = (error: unknown) => {
+      conflictFailure = error instanceof VaultError ? error.category : 'unavailable';
+      conflictNextAction = error instanceof VaultError ? error.nextAction : 'Check Obsidian and iCloud status, then run exact-path status again.';
+      if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', conflictFailure);
+    };
     const receipts: Receipt[] = []; const receiptFailures: Array<{ vaultId?: string; category: string }> = [];
     if (catalog.compatible) {
       try {
         await this.confirm(this.state); this.checkRevision(revision);
         if (input.vaultId && input.path) {
           try { conflict = { vaultId: input.vaultId, path: input.path, inspection: await this.files.inspect(input.vaultId, revision, input.path) }; this.checkRevision(revision); }
-          catch (e) { this.checkRevision(revision); conflictFailure = e instanceof VaultError ? e.category : 'unavailable'; if (!(e instanceof VaultError && e.diagnosticReported)) this.diagnose('rpc', conflictFailure); }
+          catch (e) { this.checkRevision(revision); recordConflictFailure(e); }
         }
         for (const id of (input.vaultId ? [input.vaultId] : this.state.vaultIds)) {
           try {
@@ -151,8 +157,15 @@ export class Obsidian {
             }
           } catch (e) { receiptFailures.push({ vaultId: id, category: e instanceof VaultError ? e.category : 'unavailable' }); }
         }
-      } catch (e) { receiptFailures.push({ category: e instanceof VaultError ? e.category : 'unavailable' }); }
-    } else { const category = catalog.setup === 'incompatible' ? 'incompatible' : 'source_unavailable'; receiptFailures.push({ category }); if (input.path) conflictFailure = category; }
+      } catch (e) {
+        receiptFailures.push({ category: e instanceof VaultError ? e.category : 'unavailable' });
+        if (input.path && !conflict && !conflictFailure) recordConflictFailure(e);
+      }
+    } else {
+      const category = catalog.setup === 'incompatible' ? 'incompatible' : 'source_unavailable';
+      receiptFailures.push({ category });
+      if (input.path) { conflictFailure = category; conflictNextAction = catalog.nextAction ?? 'Check iCloud status.'; }
+    }
     this.checkRevision(revision);
     const resolved = new Set(receipts.filter(r => r.outcome !== 'uncertain').map(r => r.operationId));
     const limit = Math.min(input.limit ?? 20, 100);
@@ -174,7 +187,7 @@ export class Obsidian {
       ({ vaultId: mirrorId, operationId, path, at, kind })) ?? []), ...legacyPending];
     const uncertainOperationCount = (localPending?.count ?? 0) + legacyPending.length;
     const uncertainOperations = uncertain.slice(0, limit);
-    return { ...(this.files.desktopStatus ? { desktop: this.files.desktopStatus() } : {}), ...(this.files.children ? { childrenAccessVersion: 1 as const } : {}), search: catalog.search ?? { version: 1 as const, available: false, reason: 'unavailable' as const }, revision, conflict, conflictFailure, setup: catalog.setup, nextAction: catalog.nextAction, vaults, eligible: catalog.compatible ? catalog.sources.filter(s => s.local.available && !this.state.vaultIds.includes(s.id)) : [], receipts: receipts.sort((a, b) => b.at.localeCompare(a.at)).slice(0, input.limit ?? 20), receiptFailures, uncertainOperations, uncertainOperationCount, uncertainOperationsIncomplete: uncertainOperations.length < uncertainOperationCount, configurationUnconfirmed: this.state.unconfirmedRevision === revision, evidenceOnly: true as const };
+    return { ...(this.files.desktopStatus ? { desktop: this.files.desktopStatus() } : {}), ...(this.files.children ? { childrenAccessVersion: 1 as const } : {}), search: catalog.search ?? { version: 1 as const, available: false, reason: 'unavailable' as const }, revision, conflict, conflictFailure, ...(conflictNextAction ? { conflictNextAction } : {}), setup: catalog.setup, nextAction: catalog.nextAction, vaults, eligible: catalog.compatible ? catalog.sources.filter(s => s.local.available && !this.state.vaultIds.includes(s.id)) : [], receipts: receipts.sort((a, b) => b.at.localeCompare(a.at)).slice(0, input.limit ?? 20), receiptFailures, uncertainOperations, uncertainOperationCount, uncertainOperationsIncomplete: uncertainOperations.length < uncertainOperationCount, configurationUnconfirmed: this.state.unconfirmedRevision === revision, evidenceOnly: true as const };
   }
   private inventoryVaults(catalog: Catalog) {
     return this.state.vaultIds.map(vaultId => {
@@ -254,14 +267,14 @@ export class Obsidian {
   }
   private checkRevision(revision: number) { if (this.stopped || this.state.revision !== revision) throw new VaultError('not_connected'); }
   async read(input: ReadInput, signal?: AbortSignal, reader = '') {
-    if ((input.selector || input.cursor) && (input.heading || input.blockId)) throw new VaultError('invalid_query', 'Read a section separately from incoming versions or continuations.');
+    if ((input.selector || input.cursor) && (input.heading || input.blockId)) throw new VaultError('invalid_query', 'Read a section separately from conflict versions or continuations.');
     if (input.heading && input.blockId) throw new VaultError('invalid_query', 'Choose a heading or a block, not both.');
     validPath(input.path);
     const now = this.clock();
     for (const [cursor, session] of this.reads) if (now - session.touched > READ_LIMITS.idleMs || now - session.started > READ_LIMITS.lifetimeMs) this.reads.delete(cursor);
     let session = input.cursor ? this.reads.get(input.cursor) : undefined;
     if (input.cursor) {
-      if (!session || session.reader !== reader || session.vaultId !== input.vaultId || session.path !== input.path || session.selector?.token !== input.selector?.token || session.revision !== this.state.revision) throw new VaultError('cursor_expired', 'Start a fresh whole-note read; this continuation is unavailable or belongs to another read.');
+      if (!session || session.reader !== reader || session.vaultId !== input.vaultId || session.path !== input.path || session.selector?.token !== input.selector?.token || session.selector?.version !== input.selector?.version || session.revision !== this.state.revision) throw new VaultError('cursor_expired', 'Start a fresh whole-note read; this continuation is unavailable or belongs to another read.');
       // Claim before any await: overlapping/replayed calls cannot skip a page.
       this.reads.delete(input.cursor);
       this.readReservations++;
@@ -270,13 +283,18 @@ export class Obsidian {
     const cancelled = () => { if (signal?.aborted) throw new VaultError('cancelled'); };
     cancelled();
     const context = await this.source(input.vaultId, input.selector ? undefined : { signal });
-    const incoming = input.selector ? await this.files.readIncoming(input.vaultId, context.revision, input.path, input.selector.token) : null;
+    const selector = input.selector;
+    if (selector?.version === 'logical' && !this.files.readConflictLogical)
+      throw new VaultError('unsupported', 'Use a normal read and compare its hash with logicalHash from exact-path status.');
+    const selected = selector?.version === 'logical'
+      ? { ...await this.files.readConflictLogical!(input.vaultId, context.revision, input.path, selector.token), absent: false as const }
+      : selector ? await this.files.readIncoming(input.vaultId, context.revision, input.path, selector.token) : null;
     this.check(input.vaultId, context.revision); cancelled();
-    if (incoming?.absent) {
+    if (selected?.absent) {
       if (session) throw new VaultError('conflict', 'The incoming version changed. Inspect the conflict again.');
       return { ...this.provenance(context.source, new Date(this.clock()).toISOString()), path: input.path, selector: 'incoming', absent: true as const, complete: false as const, editReady: false, hash: null, text: undefined, nextCursor: null, warnings: [] as string[], evidenceOnly: true as const };
     }
-    const note = input.selector ? incoming as import('./ports.ts').CompleteNote : await this.desktopRead(input.vaultId, context.revision, input.path, signal);
+    const note = selected ?? await this.desktopRead(input.vaultId, context.revision, input.path, signal);
     const { source, revision } = context;
     this.check(input.vaultId, revision); cancelled();
     const totalBytes = Buffer.byteLength(note.text);
@@ -309,7 +327,7 @@ export class Obsidian {
     const resultAt = (at: number, nextCursor: string | null) => {
       // Paged reads require one final empty acknowledgement after all content.
       const complete = !section && (session ? start === note.text.length : at === note.text.length && nextCursor === null);
-      return { ...this.provenance(source, note.readAt), path: input.path, ...(input.selector ? { selector: 'incoming', absent: false } : {}), lineStart: note.text.slice(0, start).split('\n').length, lineEnd: Math.max(note.text.slice(0, start).split('\n').length, note.text.slice(0, at).replace(/\r?\n$/, '').split('\n').length), offset: start, nextOffset: at, totalChars: note.text.length, totalBytes, text: note.text.slice(start, at), hash: note.hash, complete, editReady: complete && !input.selector && !warnings.includes('parser_limit'), warnings: at < end ? [...warnings, 'output_limit'] : warnings, evidenceOnly: true, nextCursor };
+      return { ...this.provenance(source, note.readAt), path: input.path, ...(selector ? { selector: selector.version, absent: false } : {}), lineStart: note.text.slice(0, start).split('\n').length, lineEnd: Math.max(note.text.slice(0, start).split('\n').length, note.text.slice(0, at).replace(/\r?\n$/, '').split('\n').length), offset: start, nextOffset: at, totalChars: note.text.length, totalBytes, text: note.text.slice(start, at), hash: note.hash, complete, editReady: complete && !input.selector && !warnings.includes('parser_limit'), warnings: at < end ? [...warnings, 'output_limit'] : warnings, evidenceOnly: true, nextCursor };
     };
     // Budget the actual JSON escaping AND provenance before issuing a cursor/proof.
     // Reserve cursor space even when a candidate might fit in a single response.

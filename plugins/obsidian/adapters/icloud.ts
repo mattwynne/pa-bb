@@ -619,6 +619,19 @@ export class ICloud implements MirrorCatalog, VaultFiles {
         return { ...note, absent: false as const };
       });
   }
+  async readConflictLogical(mirrorId: string, revision: number, path: string, token: string) {
+    validateNotePath(path);
+    return this.route(mirrorId, files => files.readConflictLogical(mirrorId, revision, path, token), async () => {
+      const inspect = () => this.request('fileInspectConflict', { mirrorId, revision, path }, false);
+      const before = await inspect();
+      if (before?.token !== token) throw new VaultError('conflict', 'Run exact-path status again.');
+      const note = await this.readFile(mirrorId, revision, path);
+      if ('absent' in note && note.absent) throw new VaultError('conflict', 'Run exact-path status again.');
+      if (note.hash !== before.logicalHash || (await inspect())?.token !== token)
+        throw new VaultError('conflict', 'Run exact-path status again.');
+      return note;
+    });
+  }
   async inspect(mirrorId: string, revision: number, path: string) {
     validateNotePath(path);
     return this.route(mirrorId, files => files.inspect(mirrorId, revision, path), () => this.request('fileInspectConflict', { mirrorId, revision, path }, false));

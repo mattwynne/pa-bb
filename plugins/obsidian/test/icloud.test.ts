@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { readFile } from 'node:fs/promises';
 import { ICloud } from '../adapters/icloud.ts';
+import { hash } from './fakes.ts';
 const local = { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null };
 const mirror = { id: 'one', folder: { name: 'Generated' }, initialized: true, enabled: true, phase: 'ready', lastSuccess: '2026-01-01T00:00:00Z', failure: null, local };
 function fixture() {
@@ -37,6 +38,35 @@ test('move discovery checks the current access mode and propagates a legacy read
     (error: any) => error.category === 'busy' && error.diagnosticReported === true);
   assert.deepEqual(f.calls, [{ method: 'status', input: null }, { method: 'fileRead', input: { version: 1, mirrorId: 'one', revision: 3, path: 'Note.md' } }]);
   assert.deepEqual(f.logs, ['Obsidian rpc busy']);
+});
+test('legacy logical conflict reads check the exact token before and after reading', async () => {
+  const token = crypto.randomUUID();
+  const inspection = { token, logicalHash: hash('Local'), incomingHash: hash('Incoming'), incomingAbsent: false };
+  let current = inspection;
+  let afterRead = () => {};
+  const sdk = { plugins: {
+    async list() { return { plugins: [{ id: 'icloud', enabled: true, status: 'running' }] }; },
+    async callRpc(request: any) {
+      const method = request.method;
+      if (method === 'status') return request.outputSchema.parse({
+        mirrorFileAccessVersion: 1, available: true, connected: true, challenge: null, mirrors: [mirror],
+      });
+      if (method === 'fileInspectConflict') return request.outputSchema.parse({ ok: true, value: current });
+      assert.equal(method, 'fileRead');
+      assert.deepEqual(request.input, { version: 1, mirrorId: 'one', revision: 1, path: 'Note.md' });
+      afterRead();
+      return request.outputSchema.parse({ ok: true, value: {
+        base64: Buffer.from('Local').toString('base64'), hash: hash('Local'), readAt: '2026-01-01T00:00:00Z', complete: true,
+      } });
+    },
+  } } as unknown as BbPluginApi['sdk'];
+  const adapter = new ICloud(sdk, () => {});
+  const read = () => adapter.readConflictLogical('one', 1, 'Note.md', token);
+  assert.equal((await read()).text, 'Local');
+  afterRead = () => { current = { ...inspection, token: crypto.randomUUID() }; };
+  await assert.rejects(read(), { category: 'conflict' });
+  afterRead = () => assert.fail('Obsolete token reached the read');
+  await assert.rejects(read(), { category: 'conflict' });
 });
 test('transport failures at receipt, guarded read, inspect and mutation boundaries never disclose synthetic sentinels', async () => {
   for (const [method, run, category] of [

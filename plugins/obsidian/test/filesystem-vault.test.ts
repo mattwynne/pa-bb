@@ -106,6 +106,10 @@ test('conflict discovery observes exact copies on disk and rejects a stale token
   const first = await inspect();
   assert.equal(first.logicalHash, hash('Local'));
   assert.equal(first.incomingAbsent, false);
+  assert.equal(first.logicalVersion.source, 'bb_conflict_copy');
+  const logical = await f.tool('read_note', { ...note, selector: { version: 'logical', token: first.token } });
+  assert.equal(logical.text, 'Local');
+  assert.equal(logical.editReady, false);
   assert.equal((await f.tool('read_note', { ...note, selector: { version: 'incoming', token: first.token } })).text, 'Incoming');
   await writeFile(incoming, 'New incoming');
   await f.tool('read_note', { ...note, selector: { version: 'incoming', token: first.token } }, 'conflict');
@@ -123,6 +127,102 @@ test('conflict discovery observes exact copies on disk and rejects a stale token
   assert.equal(await readFile(join(f.directory, note.path), 'utf8'), 'New incoming');
   assert.deepEqual(await readdir(f.directory), [note.path]);
   assert.equal(await inspect(), null);
+});
+
+for (const choice of ['keep_local', 'replace'] as const) {
+  test(`exact inspection after two confirmed saves supports ${choice}`, async t => {
+    const f = await fixture(t);
+    const note = { vaultId: 'one', path: 'Synthetic.md' };
+    const canonical = join(f.directory, note.path);
+    const bbCopy = canonical + '.bb-conflict1';
+    const icloudCopy = canonical + '.icloud-conflict1';
+    const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+    const rpc = (method: string, input: object) => f.harness.behavior.callRpc(method, { ...note, ...input }, caller) as Promise<any>;
+    const first = '# Synthetic\n\n## Section\n\nFirst save.\n';
+    const second = first.replace('First save.\n', 'Second save.\n\n');
+    const remote = '# Synthetic\n\nIndependent incoming edit.\n' + 'Long line.\n'.repeat(6000);
+    assert.equal((await f.tool('create_note', { ...note, text: first })).receipt.outcome, 'saved_locally_pending_sync');
+    assert.equal((await rpc('writeNoteSection', {
+      heading: 'Section', expectedHash: hash(first), operationId: randomUUID(), text: 'Second save.',
+    })).outcome, 'saved_locally_pending_sync');
+    assert.equal((await rpc('noteEvidence', {})).hash, hash(second));
+    await writeFile(bbCopy, first);
+    const missing = await f.tool('status', note);
+    assert.equal(missing.conflict, null);
+    assert.equal(missing.conflictFailure, 'incoming_missing');
+    assert.match(missing.conflictNextAction, /run exact-path status/i);
+    await writeFile(icloudCopy, Buffer.from([0xff]));
+    const unreadable = await f.tool('status', note);
+    assert.equal(unreadable.conflict, null);
+    assert.equal(unreadable.conflictFailure, 'incoming_unreadable');
+    assert.deepEqual(await readFile(icloudCopy), Buffer.from([0xff]));
+
+    await writeFile(icloudCopy, first);
+    const inspect = async () => {
+      const result = await f.tool('status', note);
+      assert.equal(result.conflictFailure, null);
+      assert.ok(!JSON.stringify(result).includes('Second save.'));
+      return result.conflict.inspection;
+    };
+    const earlier = await inspect();
+    assert.equal(earlier.logicalHash, hash(second));
+    assert.equal(earlier.incomingHash, hash(first));
+    assert.equal(earlier.logicalVersion.source, 'canonical');
+    assert.ok(earlier.logicalVersion.matchingSaveAt);
+    assert.ok(earlier.incomingVersion.matchingSaveAt);
+    assert.equal(earlier.incomingVersion.modifiedMs, (await stat(icloudCopy)).mtimeMs);
+    const readVersion = (version: string, token: string, cursor?: string) =>
+      f.tool('read_note', { ...note, selector: { version, token }, ...(cursor ? { cursor } : {}) });
+    assert.equal((await readVersion('logical', earlier.token)).text, second);
+    assert.equal((await readVersion('incoming', earlier.token)).text, first);
+    await f.harness.behavior.runSchedule('conflict-sweep');
+    assert.equal(await readFile(canonical, 'utf8'), second);
+    assert.equal(await readFile(icloudCopy, 'utf8'), first);
+
+    const resolve = (inspection: { token: string; logicalHash: string; incomingHash: string }, error?: string) =>
+      f.tool('edit_note', { ...note, resolution: { token: inspection.token, expectedLogicalHash: inspection.logicalHash,
+        expectedIncomingHash: inspection.incomingHash, choice, ...(choice === 'replace' ? { text: 'Merged version.\n' } : {}) } }, error);
+    await writeFile(icloudCopy, remote);
+    await resolve(earlier, 'conflict');
+    const current = await inspect();
+    assert.equal(current.incomingVersion.matchingSaveAt, undefined);
+    assert.equal(current.incomingHash, hash(remote));
+    let cursor: string | undefined;
+    let incoming = '';
+    do {
+      const page = await readVersion('incoming', current.token, cursor);
+      assert.equal(page.hash, current.incomingHash);
+      assert.equal(page.editReady, false);
+      incoming += page.text;
+      cursor = page.nextCursor;
+    } while (cursor);
+    assert.equal(incoming, remote);
+    await resolve({ ...current, logicalHash: hash(first) }, 'conflict');
+    assert.equal(await readFile(canonical, 'utf8'), second);
+    assert.equal(await readFile(bbCopy, 'utf8'), first);
+    assert.equal(await readFile(icloudCopy, 'utf8'), remote);
+    assert.equal((await resolve(current)).receipt.outcome, 'saved_locally_pending_sync');
+    assert.equal(await readFile(canonical, 'utf8'), choice === 'replace' ? 'Merged version.\n' : second);
+    assert.deepEqual(await readdir(f.directory), [note.path]);
+    const logs = JSON.stringify(f.harness.inspection.logEntries);
+    assert.match(logs, /Obsidian filesystem incoming_missing/);
+    assert.match(logs, /Obsidian filesystem incoming_unreadable/);
+    assert.doesNotMatch(logs, /Synthetic\.md|First save|Second save|Incoming edit/i);
+  });
+}
+
+test('inspection refuses a differing BB copy with no confirmed predecessor relationship', async t => {
+  const f = await fixture(t);
+  const note = { vaultId: 'one', path: 'Unproven.md' };
+  const canonical = join(f.directory, note.path);
+  await writeFile(canonical, 'Canonical');
+  await writeFile(canonical + '.bb-conflict1', 'Other local');
+  await writeFile(canonical + '.icloud-conflict1', 'Incoming');
+  const status = await f.tool('status', note);
+  assert.equal(status.conflict, null);
+  assert.equal(status.conflictFailure, 'conflict');
+  assert.match(status.conflictNextAction, /confirmed predecessor/);
+  assert.equal(await readFile(canonical + '.bb-conflict1', 'utf8'), 'Other local');
 });
 
 test('no-follow paths, exclusive create and commit-time authorization protect surrounding files', async t => {

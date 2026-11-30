@@ -21,7 +21,8 @@ export type CompleteNote = { text: string; hash: string; readAt: string; complet
 export const MAX_NOTE_BYTES = 1024 * 1024;
 export type AttachmentWrite = { mirrorId: string; revision: number; operationId: string; path: string; bytes: Buffer };
 export type IncomingRead = { absent: true } | (CompleteNote & { absent: false });
-export type ConflictInspection = { token: string; logicalHash: string; incomingHash: string | null; incomingAbsent: boolean };
+export type ConflictVersion = { source: 'canonical' | 'bb_conflict_copy' | 'icloud_conflict_copy'; modifiedMs: number; matchingSaveAt?: string };
+export type ConflictInspection = { token: string; logicalHash: string; incomingHash: string | null; incomingAbsent: boolean; logicalVersion?: ConflictVersion; incomingVersion?: ConflictVersion };
 export type SaveReceipt = { kind: 'save'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; hash: string; previousHash: string | null };
 export type ResolutionReceipt = { kind: 'resolution'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'adopted_content' | 'adopted_absence'; hash: string | null };
 export type Receipt = SaveReceipt | ResolutionReceipt;
@@ -73,6 +74,7 @@ export interface VaultFiles {
   vaultRoots(vaultId: string, revision: number): Promise<{ roots: string[]; incomplete: boolean; warnings?: string[] }>;
   backupVaultDirectory?(vaultId: string, revision: number, root: string, signal?: AbortSignal): Promise<{ directory: string; rootDev: string; rootIno: string }>;
   read(vaultId: string, revision: number, path: string): Promise<CompleteNote>;
+  readConflictLogical?(vaultId: string, revision: number, path: string, token: string): Promise<CompleteNote>;
   readIncoming(vaultId: string, revision: number, path: string, token: string): Promise<IncomingRead>;
   inspect(vaultId: string, revision: number, path: string): Promise<ConflictInspection | null>;
   commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean; expectedHash: string | null; text: string }): Promise<Omit<SaveReceipt, 'kind'>>;

@@ -128,9 +128,9 @@ export class LocalNotes {
     if (!result) throw new VaultError('unavailable');
     return { text: result.text, hash: result.hash, readAt: new Date(Date.now()).toISOString(), complete: true as const };
   }
-  conflictCopies(root: string, path: string) { return this.scanConflictCopies(root, path, entry => this.readAt(entry)); }
+  conflictCopies(root: string, path: string, inspect = false) { return this.scanConflictCopies(root, path, entry => this.readAt(entry), inspect); }
   binaryConflictCopies(root: string, path: string) { return this.scanConflictCopies(root, path, entry => this.readBytesAt(entry)); }
-  private async scanConflictCopies<T extends Version>(root: string, path: string, read: (entry: string) => Promise<T>) {
+  private async scanConflictCopies<T extends Version>(root: string, path: string, read: (entry: string) => Promise<T>, inspect = false) {
     const parent = await this.parent(root, path);
     try {
       const name = path.split('/').at(-1)!;
@@ -142,11 +142,20 @@ export class LocalNotes {
       for await (const entry of folder) {
         if (++count > NOTE_LIMITS.entries) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
         const match = pattern.exec(entry.name); if (!match) continue;
-        if (!entry.isFile() || found.length >= 32) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
+        if (found.length >= 32) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
         const number = Number(match[2]); if (!Number.isSafeInteger(number)) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
         const copyPath = validateRelativePath(path.slice(0, path.length - name.length) + entry.name);
-        const observed = await read(join(fdPath(parent.folder.fd), entry.name));
-        found.push({ path: copyPath, side: match[1] === 'icloud-conflict' ? 'icloud' : 'bb', number, observation: observed });
+        const side = match[1] === 'icloud-conflict' ? 'icloud' : 'bb';
+        try {
+          if (!entry.isFile()) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.');
+          const observation = await read(join(fdPath(parent.folder.fd), entry.name));
+          found.push({ path: copyPath, side, number, observation });
+        } catch (error) {
+          if (!inspect || side !== 'icloud') throw error;
+          if (missing(error) || (entry.isFile() && error instanceof VaultError && error.category === 'conflict'))
+            throw new VaultError('conflict', 'The incoming copy changed during inspection. Run exact-path status again.');
+          throw new VaultError('incoming_unreadable', 'Check the preserved iCloud copy in the vault directory. Run exact-path status again when it is a readable Markdown file within the note size limit.');
+        }
       }
       const fresh = await this.parent(root, path);
       try { if (!identity(await parent.folder.stat(), await fresh.folder.stat())) throw new VaultError('conflict', 'Inspect the conflict copies in the vault directory.'); }

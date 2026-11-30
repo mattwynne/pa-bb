@@ -55,7 +55,7 @@ vault data for Projects and owns conversation associations.
 
 A short whole-note read returns `complete: true` in one bounded response. Longer
 notes return ordered chunks and `nextCursor`. Call `obsidian_read_note` again with
-the **same vault, path and incoming selector (if any)** plus that cursor. Continue
+the **same vault, path and conflict selector (if any)** plus that cursor. Continue
 until `nextCursor: null`, including the **final empty acknowledgement** after the
 last content chunk. Do not edit after the last nonempty page: it is still incomplete.
 
@@ -84,8 +84,8 @@ protocol guarantee, not proof that a provider retained all text in its context
 or that a human understood it.
 
 Heading/block reads remain bounded excerpts, with no continuation or ordinary edit
-proof. Incoming reads can continue, but **never** issue ordinary edit proof; their
-conflict token is revalidated each page. Incoming absence remains explicit and
+proof. Conflict reads support continuation and revalidate the conflict token on
+each page. They are read-only evidence. Incoming absence remains explicit and
 incomplete. Configuration changes, restart, local safety changes, note/hash changes
 and cancellation fail closed. Cloud progress alone does not revoke a read. Ordinary
 writes still reread the note and use iCloud's authoritative CAS; pending/uncertain
@@ -97,6 +97,24 @@ bound can be read completely with `parser_limit`, but `editReady` remains false.
 Paging does **not** widen parser/write limits, authorize an unsupported edit, truncate
 a note or restructure its checklist. Malformed properties and other write checks
 remain enforced by the existing parser before saving.
+
+## Inspect a sync conflict
+
+Call `obsidian_status` with the exact vault ID and path. When the versions can be
+identified, status returns their hashes and an inspection token. Filesystem status
+also reports each version's source and file modification time. `matchingSaveAt`
+records when BB saved matching bytes locally.
+
+Read each version with `obsidian_read_note`, using the inspection token and a
+selector version of `logical` or `incoming`. To resolve, pass the token and both
+expected hashes to the `resolution` input of `obsidian_edit_note`. Use
+`keep_local` to keep the logical version or `replace` with the merged text.
+If a version changes, run exact-path status again before choosing a resolution.
+
+A confirmed newer canonical save can be inspected alongside an incoming copy
+when the preserved BB copy matches its predecessor. This case requires an
+explicit resolution. When evidence is incomplete, use `conflictFailure` and
+`conflictNextAction` to identify the problem and the available follow-up.
 
 ## Source and save guarantees
 
