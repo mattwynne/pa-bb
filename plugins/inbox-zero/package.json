@@ -14,9 +14,15 @@
       "icon": "Inbox"
     },
     "server": "./server.ts",
-    "skills": ["skills"]
+    "skills": [
+      "skills"
+    ]
   },
   "scripts": {
-    "build": "bb plugin build"
+    "build": "bb plugin build",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }
