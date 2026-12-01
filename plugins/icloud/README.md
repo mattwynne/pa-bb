@@ -8,6 +8,29 @@ bb plugin install icloud@pa-for-bb
 
 Follow the [setup and recovery guide](docs/setup.md). No folder syncs until **Enable sync** is confirmed. Use a disposable folder for the first live test. Use the [Photos plugin](../photos/README.md) to browse or download iCloud Photos with this Apple session. iCloud Drive selection is per folder.
 
+## Per-folder sync controls
+
+In an authenticated BB session, run `bb icloud folder list --json` to find
+the configured mirror ID. Use `bb icloud folder status --folder-id <id> --json`
+to inspect that mirror. Replace `status` with `pause`, `resume`, or `retry` when
+explicitly authorized to take that action for the selected folder. Agents can
+use `icloud_folder_control` with the same action and exact `folderId`. Mirror
+IDs distinguish even folders with identical names, including Obsidian mirrors.
+
+Pause lets an active sync finish and stops future scheduling. Resume requires
+an initialized folder that is paused or waiting for explicit Resume after
+reconnection. Retry applies to an eligible initialized failed mirror. If an
+ordinary automatic retry is already scheduled, use Pause first to take manual
+control. Resolve capacity or configuration issues before requesting Retry.
+Initialization and rebuild blockers require their respective Settings actions.
+
+An accepted action reports the resulting phase, enablement, failure and blocker.
+A retry can finish with a failed phase, and a paused folder can still show a
+running phase while its current sync finishes. For an unconfirmed action,
+inspect status and Settings before repeating. The `folder_control/<action>`
+diagnostic records a bounded failure category. Sync failures continue to use
+the existing stage and run diagnostics.
+
 ## Local-path maintenance
 
 `bb icloud maintenance status --json` reports whether a maintenance hold

@@ -1,10 +1,14 @@
 import { cliCommand, defineCli, PluginCliError } from '@get-bb/plugin-sdk';
 import { maintenanceRunId } from '../core/maintenance.ts';
 import { category } from '../core/ports.ts';
+import { folderCommands } from './folder-controls.ts';
+import type { FolderControl } from './folder-controls.ts';
 
 export function maintenanceCli(
   status: () => object,
   mutate: (action: 'pause' | 'restore', runId: string, signal?: AbortSignal) => Promise<unknown>,
+  folderControl: FolderControl,
+  listFolders: () => object,
 ) {
   const render = () => ({ exitCode: 0, stdout: JSON.stringify(status()) });
   const json = { type: 'boolean', description: 'Emit machine-readable errors as JSON' } as const;
@@ -30,11 +34,12 @@ export function maintenanceCli(
   });
   return defineCli({
     name: 'icloud',
-    summary: 'Inspect or control iCloud maintenance through BB.',
+    summary: 'Inspect or control configured iCloud folders and maintenance through BB.',
     commands: {
       'maintenance status': cliCommand({ summary: 'Read iCloud admission, drain and maintenance receipt status.', options: { json }, run: render }),
       'maintenance pause': operation('pause', 'Hold iCloud scheduling and file admission for one maintenance run.'),
       'maintenance restore': operation('restore', 'Restore eligible prior scheduling after the matching hold has drained.'),
+      ...folderCommands(folderControl, listFolders),
     },
   });
 }

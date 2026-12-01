@@ -42,3 +42,11 @@ read the durable state. Keep the run ID and inspect status after recovery.
 Use the same run ID throughout a window. The hold survives a reload or
 restart and remains active until its matching restore. Keep the new
 maintenance-capable code loaded while the hold is active.
+
+## Per-folder controls
+
+For a subsequent user-requested per-folder action, use `icloud_folder_control`
+or `bb icloud folder <status|pause|resume|retry> --folder-id <id> --json`.
+Resolve the exact mirror ID using `icloud_list_local_folders` or
+`bb icloud folder list --json`. Report the returned phase and any failure or
+blocker. Inspect the resulting status to determine whether sync succeeded.

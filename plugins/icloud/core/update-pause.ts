@@ -67,14 +67,19 @@ export class UpdatePause {
       this.record = null; await this.save();
     });
   }
-  userPause(id: string) {
+  userPause(id: string, signal?: AbortSignal) {
     return this.serial(async () => {
+      if (signal?.aborted) throw new CloudError('busy');
       if (this.record?.ownedIds.includes(id)) { this.record.ownedIds = this.record.ownedIds.filter(owned => owned !== id); await this.save(); }
-      await this.sync.pause(id);
+      return this.sync.pause(id);
     });
   }
-  userEnable(id: string) {
-    return this.serial(async () => { this.assertUserCanStartSync(); await this.sync.enable(id); });
+  userEnable(id: string, resumeOnly = false, signal?: AbortSignal) {
+    return this.serial(() => {
+      if (signal?.aborted) throw new CloudError('busy');
+      this.assertUserCanStartSync();
+      return this.sync.enable(id, resumeOnly);
+    });
   }
   disconnect() {
     return this.serial(async () => {

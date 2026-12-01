@@ -212,9 +212,9 @@ export class ICloudSync {
     this.requireResume(failure);
   }
   private folder(id: string) {
-    const folder = this.state.mirrors.find(item => item.id === id);
-    if (!folder) throw new CloudError('invalid_selection');
-    return folder;
+    const matches = this.state.mirrors.filter(item => item.id === id);
+    if (matches.length !== 1) throw new CloudError('invalid_selection');
+    return matches[0];
   }
   private exclusive<T>(operation: () => Promise<T>, syncing = false): Promise<T> {
     if (this.busy || this.controlsPending || this.stopped) return Promise.reject(new CloudError('busy'));
@@ -288,21 +288,31 @@ export class ICloudSync {
       this.state.mirrors.push(mirror); await this.save(); return this.status();
     });
   }
-  enable(id: string) {
+  enable(id: string, resumeOnly = false) {
+    const target = () => {
+      if (!this.state.connected) throw new CloudError('authentication');
+      const mirror = this.folder(id);
+      if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
+      if (mirror.blocker !== null && mirror.blocker !== 'reconnect') throw new CloudError('recovery_required');
+      if (resumeOnly && (!mirror.initialized || !(
+        (mirror.phase === 'paused' && !mirror.enabled && mirror.failure === null && mirror.blocker === null) ||
+        (mirror.phase === 'failed' && mirror.blocker === 'reconnect')
+      ))) {
+        throw new CloudError(mirror.phase === 'running' ? 'busy' : 'invalid_selection');
+      }
+      return mirror;
+    };
     // Admit the user's intent now; the existing worker performs preparation or
     // retry on its next turn, never a second concurrent native command.
     if (this.busy && this.syncing) return this.control(async () => {
-      if (!this.state.connected) throw new CloudError('authentication');
-      const mirror = this.folder(id);
-      if (mirror.phase === 'retained' || this.progress.has(id) || (mirror.blocker !== null && mirror.blocker !== 'reconnect')) throw new CloudError('recovery_required');
+      const mirror = target();
+      if (this.progress.has(id)) throw new CloudError('recovery_required');
       mirror.enabled = true; mirror.blocker = null;
       if (mirror.failure === null) mirror.phase = 'ready';
       await this.save(); return this.status();
     });
     return this.exclusive(async () => {
-      if (!this.state.connected) throw new CloudError('authentication');
-      const mirror = this.folder(id);
-      if (mirror.phase === 'retained' || (mirror.blocker !== null && mirror.blocker !== 'reconnect')) throw new CloudError('recovery_required');
+      const mirror = target();
       if (!mirror.initialized) {
         mirror.enabled = true;
         mirror.phase = 'ready';
@@ -316,11 +326,18 @@ export class ICloudSync {
       return this.status();
     }, true);
   }
-  retry(id: string) {
-    return this.exclusive(async () => {
+  retry(id: string, beforeRetry?: () => Promise<void>, manualOnly = false) {
+    const target = () => {
       if (!this.state.connected) throw new CloudError('authentication');
       const mirror = this.folder(id);
+      if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
       if (!mirror.initialized || mirror.phase !== 'failed' || ![null, 'capacity', 'configuration'].includes(mirror.blocker)) throw new CloudError('recovery_required');
+      if (manualOnly && mirror.enabled && mirror.blocker === null) throw new CloudError('busy');
+      return mirror;
+    };
+    return this.exclusive(async () => {
+      if (beforeRetry) { target(); await beforeRetry(); }
+      const mirror = target();
       // Explicit retry is also the conservative upgrade path for a legacy
       // failed initialized mirror. It always takes the ordinary native
       // bisync path; it never resyncs or clears the old outcome in advance.
@@ -379,7 +396,9 @@ export class ICloudSync {
   pause(id: string) {
     return this.control(async () => {
       if (this.maintenanceUncertain) throw new CloudError('unavailable');
-      this.pauseMirror(this.folder(id));
+      const mirror = this.folder(id);
+      if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
+      this.pauseMirror(mirror);
       await this.save(); return this.status();
     });
   }
