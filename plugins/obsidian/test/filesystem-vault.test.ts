@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
@@ -13,12 +13,14 @@ import { LocalNotes } from '../adapters/local-notes.ts';
 import { DesktopLinks } from '../adapters/desktop-links.ts';
 import { hash } from './fakes.ts';
 
-async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: string) => Promise<void>, indexLookup?: (signal: AbortSignal) => Promise<void>, grantVersion: 1 | null = 1, reactivationClock?: () => number) {
+async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: string) => Promise<void>, indexLookup?: (signal: AbortSignal) => Promise<void>, grantVersion: 1 | null = 1, reactivationClock?: () => number, desktop = false) {
   const owner = await mkdtemp(join(tmpdir(), 'sentinel-private-mirror-'));
   const directory = join(owner, 'vault');
   await mkdir(directory);
   await prepare?.(directory);
-  const host = createFakePluginHost({ pluginId: 'obsidian' });
+  const host = createFakePluginHost({ pluginId: 'obsidian', settings: desktop ? {
+    desktopBinary: '/fixture/desktop', desktopCli: '/fixture/cli', desktopVaultId: 'one',
+  } : {} });
   const { bb, harness } = host;
   const state = {
     mirrorFileAccessVersion: 1, mirrorAccessVersion: 3, available: true, connected: false, challenge: null,
@@ -95,6 +97,99 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
   return { ...host, tool, calls, controls, state, owner, directory, legacyReceipts };
 }
 const target = { vaultId: 'one', path: 'Notes/Agenda: July.md' };
+
+for (const form of ['NFC', 'NFD'] as const) {
+  test(`versioned tools save an NFC Desktop path backed by a unique ${form} filename`, async t => {
+    const path = 'Café/Résumé.md';
+    const physical = path.normalize(form);
+    const [folder, filename] = physical.split('/') as [string, string];
+    const original = '---\r\nstatus: ready # retain\r\n---\r\n\r\nOld text\r\nKeep café 🌲\r\n';
+    const f = await fixture(t, 'ready', async root => {
+      await mkdir(join(root, '.obsidian'));
+      await mkdir(join(root, folder));
+      await writeFile(join(root, physical), original);
+    }, undefined, 1, undefined, true);
+    const file = join(f.directory, physical);
+    const note = { vaultId: 'one', path };
+    const app = { vault: {
+      getAbstractFileByPath: (lookup: string) => lookup === path ? { path, extension: 'md' } : null,
+      read: () => readFile(file, 'utf8'),
+      process: async (entry: { path: string }, edit: (text: string) => string) => {
+        // Desktop can read the decomposed file through its index. Its indexed
+        // spelling must never be passed to a writer targeting the physical path.
+        assert.equal(form, 'NFC');
+        await writeFile(join(f.directory, entry.path), edit(await readFile(file, 'utf8')));
+      },
+    } };
+    t.mock.method(DesktopLinks.prototype, 'run', async (...[_target, operation, check, signal, assertSelected]: Parameters<DesktopLinks['run']>) => {
+      if (operation.kind === 'start') return { kind: 'start' };
+      assert.ok(operation.kind === 'eval' || operation.kind === 'write');
+      await check('before_command', signal ?? new AbortController().signal);
+      assertSelected?.();
+      const value = await new Function('app', 'require', 'return ' + operation.code)(app, (id: string) => {
+        assert.equal(id, 'node:crypto');
+        return { createHash };
+      });
+      return { kind: operation.kind, value: operation.kind === 'eval' ? JSON.parse(value) : value };
+    });
+
+    const before = await f.tool('read_note', note);
+    assert.equal(before.editReady, true);
+    assert.equal(before.hash, hash(original));
+    const edit = await f.tool('edit_note', { ...note, expectedHash: before.hash, replacements: [{ oldText: 'Old text', newText: 'New text' }] });
+    const edited = original.replace('Old text', 'New text');
+    assert.equal(edit.receipt.outcome, 'saved_locally_pending_sync');
+    assert.deepEqual(await readFile(file), Buffer.from(edited));
+    const next = await f.tool('read_note', note);
+    assert.equal(next.text, edited);
+    const final = edited.replace('status: ready', 'status: "done"');
+    const properties = { ...note, expectedHash: next.hash, set: { status: 'done' } };
+    if (form === 'NFD') f.controls.failFinish = true;
+    const saved = await f.tool('update_properties', properties, form === 'NFD' ? 'uncertain' : undefined);
+    if (form === 'NFD') {
+      f.controls.failFinish = false;
+      const status = await f.tool('status', note);
+      const operationId = status.uncertainOperations[0].operationId;
+      const confirmed = await f.tool('status', { ...note, operationId });
+      assert.equal(confirmed.receipts[0].outcome, 'saved_locally_pending_sync');
+      assert.equal(confirmed.receipts[0].path, path);
+    } else assert.equal(saved.receipt.outcome, 'saved_locally_pending_sync');
+    assert.deepEqual(await readFile(file), Buffer.from(final));
+    const after = await f.tool('read_note', note);
+    assert.equal(after.text, final);
+    assert.equal(after.hash, hash(final));
+    assert.deepEqual((await readdir(f.directory)).sort(), ['.obsidian', folder].sort());
+    assert.deepEqual(await readdir(join(f.directory, folder)), [filename]);
+    assert.ok(f.calls.some(call => call.method === 'pushChange' &&
+      (call.input as { change: { path: string } }).change.path === physical));
+
+    // A second spelling introduced after a complete Desktop read must not be
+    // chosen even if it has exactly the same content and hash.
+    const alternate = filename.normalize(form === 'NFC' ? 'NFD' : 'NFC');
+    const duplicate = join(f.directory, folder, alternate);
+    const created = await writeFile(duplicate, final, { flag: 'wx' }).then(() => true, error => {
+      if (error.code === 'EEXIST') return false;
+      throw error;
+    });
+    if (!created) return;
+    await f.tool('edit_note', { ...note, expectedHash: after.hash, append: 'Blocked' }, 'conflict');
+    await f.tool('update_properties', { ...note, expectedHash: after.hash, set: { status: 'blocked' } }, 'conflict');
+    assert.deepEqual(await readFile(file), Buffer.from(final));
+    assert.deepEqual(await readFile(duplicate), Buffer.from(final));
+    assert.deepEqual((await readdir(join(f.directory, folder))).sort(), [filename, alternate].sort());
+    await unlink(duplicate);
+    const alternateFolder = join(f.directory, folder.normalize(form === 'NFC' ? 'NFD' : 'NFC'));
+    await mkdir(alternateFolder);
+    await f.tool('edit_note', { ...note, expectedHash: after.hash, append: 'Blocked' }, 'conflict');
+    await rm(alternateFolder, { recursive: true });
+    const outside = join(f.owner, 'Outside.md');
+    await rename(file, outside);
+    await symlink(outside, file);
+    await f.tool('edit_note', { ...note, expectedHash: after.hash, append: 'Blocked' }, 'unavailable');
+    assert.deepEqual(await readFile(outside), Buffer.from(final));
+    assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /Résumé|Keep café|sentinel-private/);
+  });
+}
 
 test('conflict discovery observes exact copies on disk and rejects a stale token', async t => {
   const f = await fixture(t);

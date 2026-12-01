@@ -63,6 +63,39 @@ export async function pinSearchFile(file: FileHandle, named: (info: Stats) => Pr
   }
 }
 export class LocalNotes {
+  async resolveNotePath(root: string, path: string): Promise<string> {
+    validateNotePath(path);
+    const parts = path.split('/');
+    const resolved: string[] = [];
+    let directory = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const deadline = Date.now() + NOTE_LIMITS.scanMs;
+      for (const [index, part] of parts.entries()) {
+        const normalized = part.normalize('NFC');
+        const entries = await opendir(fdPath(directory.fd));
+        let match: string | undefined;
+        let count = 0;
+        for await (const entry of entries) {
+          if (++count > NOTE_LIMITS.entries) throw new VaultError('entry_cap');
+          if (Date.now() > deadline) throw new VaultError('scan_timeout');
+          if (entry.name.normalize('NFC') !== normalized) continue;
+          if (match !== undefined) throw new VaultError('conflict', 'Resolve the canonically equivalent names in the vault, then reread the note.');
+          match = entry.name;
+        }
+        if (match === undefined) throw new VaultError('unavailable');
+        resolved.push(match);
+        validateRelativePath(resolved.join('/'));
+        if (index < parts.length - 1) {
+          const child = await open(join(fdPath(directory.fd), match), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+          const parent = directory;
+          directory = child;
+          await parent.close();
+        }
+      }
+      return resolved.join('/');
+    } finally { await directory.close(); }
+  }
+
   private async parent(root: string | FileHandle, path: string, validatedFolder = false, allowMissing = false) {
     if (!validatedFolder) validateRelativePath(path);
     const handles: FileHandle[] = [];

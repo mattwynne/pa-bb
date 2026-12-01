@@ -18,7 +18,8 @@ const base = {
 const versionIdentity = identity.extend({ birthtime: z.number().finite() });
 const previous = { previousHash: hash.nullable(), previousIdentity: versionIdentity.optional() };
 const record = z.discriminatedUnion('kind', [
-  z.object({ ...base, kind: z.literal('save'), ...previous, outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']) }).strict(),
+  z.object({ ...base, kind: z.literal('save'), ...previous, physicalPath: base.path.optional(),
+    outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']) }).strict(),
   z.object({ ...base, kind: z.literal('move'), destination: base.path,
     directory: z.literal(true).optional(),
     // Written by the retired managed-worker folder delivery; kept readable, never written.
@@ -65,7 +66,8 @@ type Stored = { sequence: number; payload: string; dispatched: number };
 type Entry = { sequence: number; row: LocalReceipt; dispatched: boolean };
 type Filter = { mirrorId: string; operationId?: string; path?: string; since?: string; limit: number };
 const receiptPaths = (row: LocalReceipt) =>
-  [row.path, ...(row.kind === 'move' ? [row.destination, ...(row.tree ? [row.tree.from, row.tree.to] : [])] : [])];
+  [row.path, ...(row.kind === 'move' ? [row.destination, ...(row.tree ? [row.tree.from, row.tree.to] : [])] :
+    row.kind === 'save' && row.physicalPath ? [row.physicalPath] : [])];
 const pathsOverlap = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 
 const queueKey = Symbol.for('pa-bb.obsidian.receipt-queues');
@@ -157,8 +159,9 @@ export class LocalReceipts {
   laterSaves(mirrorId: string, path: string, after: number) {
     const rows = this.db.prepare(`SELECT terminal.payload AS payload FROM obsidian_receipt_events terminal
       JOIN obsidian_receipt_events intent ON intent.operation_id = terminal.operation_id AND intent.event = 'intent'
-      WHERE terminal.event = 'terminal' AND terminal.mirror = ? AND terminal.path = ? AND terminal.kind = 'save'
-      AND intent.sequence > ? ORDER BY intent.sequence`).all(mirrorId, path, after) as Array<Pick<Stored, 'payload'>>;
+      WHERE terminal.event = 'terminal' AND terminal.mirror = ? AND terminal.kind = 'save'
+      AND (terminal.path = ? OR json_extract(terminal.payload, '$.physicalPath') = ?)
+      AND intent.sequence > ? ORDER BY intent.sequence`).all(mirrorId, path, path, after) as Array<Pick<Stored, 'payload'>>;
     return rows.map(row => record.parse(JSON.parse(row.payload)));
   }
 

@@ -59,7 +59,7 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   private push(row: LocalReceipt) {
     const change = row.kind === 'move'
       ? { kind: 'move' as const, path: row.path, destination: row.destination, ...(row.directory ? { directory: true as const } : {}) }
-      : { kind: 'write' as const, path: row.path };
+      : { kind: 'write' as const, path: row.kind === 'save' ? row.physicalPath ?? row.path : row.path };
     void this.sdk.plugins.callRpc({ pluginId: 'icloud', method: 'pushChange', input: { mirrorId: row.mirrorId, change },
       outputSchema: z.null(), signal: AbortSignal.timeout(5000) }).catch(() => {});
   }

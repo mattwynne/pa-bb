@@ -24,6 +24,7 @@ type Entry = NonNullable<ReturnType<LocalReceipts['get']>>;
 type Proof = { status: 'proven'; row: LocalReceipt; witness: string } | { status: 'review'; reason: string };
 type EvidenceToken = { operationId: string; revision: number; owner: string; check: RecoveryCheck; witness: string; expires: number };
 type Observed = Awaited<ReturnType<LocalNotes['observe']>>;
+type Save = Extract<LocalReceipt, { kind: 'save' }>;
 type Copy = Awaited<ReturnType<LocalNotes['conflictCopies']>>[number];
 type Conflict = { canonical: Observed; copies: Copy[]; logical: NonNullable<Observed>; incoming: NonNullable<Observed> };
 type Token = { target: Target; root: string; identity: FileIdentity; version: string; expires: number; manual: boolean };
@@ -72,7 +73,7 @@ export class FilesystemVault {
     const target = await this.files.entry(root, row.destination);
     let expected: FileIdentity & { birthtime?: number } = { ...row.inode, birthtime: row.birthtime };
     if (!row.directory && expected.birthtime !== undefined) for (const save of saves) {
-      if (save.kind !== 'save' || save.outcome !== 'saved_locally_pending_sync' || save.path !== row.destination ||
+      if (save.kind !== 'save' || save.outcome !== 'saved_locally_pending_sync' || (save.physicalPath ?? save.path) !== row.destination ||
           save.mirrorId !== row.mirrorId || !identity(row.root, save.root) || !save.previousIdentity ||
           !identity(expected, save.previousIdentity) || expected.birthtime !== save.previousIdentity.birthtime ||
           save.birthtime === undefined) continue;
@@ -192,7 +193,7 @@ export class FilesystemVault {
   }
 
   read(id: string, revision: number, path: string, signal?: AbortSignal) {
-    return this.access(id, revision, root => this.files.read(root, path), signal);
+    return this.access(id, revision, async root => this.files.read(root, await this.files.resolveNotePath(root, path)), signal);
   }
 
   readAttachment(id: string, revision: number, path: string, signal?: AbortSignal) {
@@ -382,52 +383,67 @@ export class FilesystemVault {
     return this.commitContent({ ...input, expectedHash: null, kind: 'create' }, bytes);
   }
 
-  private async commitContent(input: Target & { operationId: string; expectedHash: string | null; kind: 'create' | 'replace' }, content: string | Buffer) {
+  private async commitContent(input: Target & { operationId: string; expectedHash: string | null; kind: 'create' | 'replace' }, content: string | Buffer,
+    desktop?: (before: () => Promise<void>) => Promise<unknown>) {
     const { mirrorId, path, operationId, expectedHash } = input;
     const binary = typeof content !== 'string';
     const target = binary ? { ...input, attachment: true as const } : input;
-    const row = await this.mutate<Extract<LocalReceipt, { kind: 'save' }>>(target, async (root, { check, begin, dispatch, committed, rootIdentity }) => {
-      const current = await (binary ? this.files.observeBytes(root, path) : this.files.observe(root, path));
+    const row = await this.mutate<Save>(target, async (root, mutation) => {
+      const { check, begin, dispatch, committed, rootIdentity } = mutation;
+      const replacing = input.kind === 'replace';
+      const physical = replacing ? await this.files.resolveNotePath(root, path) : path;
+      const current = await (binary ? this.files.observeBytes(root, physical) : this.files.observe(root, physical));
       if (input.kind === 'create' ? current || expectedHash !== null : !current || current.hash !== expectedHash) throw new VaultError('conflict');
-      await this.clearPath(root, path, binary);
-      const base = { kind: 'save' as const, publication: 'atomic' as const, mirrorId, path, operationId, previousHash: expectedHash, hash: digest(content),
+      const verify = async () => {
+        await check();
+        if (replacing && await this.files.resolveNotePath(root, path) !== physical) throw new VaultError('conflict');
+        await this.clearPath(root, physical, binary);
+      };
+      await this.clearPath(root, physical, binary);
+      const base = { kind: 'save' as const, mirrorId, path, ...(physical !== path ? { physicalPath: physical } : {}),
+        operationId, previousHash: expectedHash, hash: digest(content),
         root: rootIdentity, at: new Date().toISOString(), ...(current ? { previousIdentity: versionIdentity(current.info) } : {}) };
+      // Desktop addresses notes by their indexed spelling. Publish through the
+      // pinned filesystem path when that spelling cannot name the on-disk file.
+      if (desktop && current && physical === path && physical === physical.normalize('NFC')) {
+        return this.publishDesktop(root, base, current, mutation, verify, desktop);
+      }
+      const atomic = { ...base, publication: 'atomic' as const };
       let inode!: FileIdentity;
       let birthtime!: number;
-      await this.files.publish(root, path, content, current, async stage => {
+      await this.files.publish(root, physical, content, current, async stage => {
         inode = fileIdentity(stage);
         birthtime = stage.birthtimeMs;
-        await begin({ ...base, inode, birthtime, outcome: 'uncertain' });
-      }, async () => { await this.clearPath(root, path, binary); await check(); }, dispatch, committed);
-      return { ...base, inode, birthtime, outcome: 'saved_locally_pending_sync' };
+        await begin({ ...atomic, inode, birthtime, outcome: 'uncertain' });
+      }, verify, dispatch, committed);
+      return { ...atomic, inode, birthtime, outcome: 'saved_locally_pending_sync' };
     });
     return this.saveReceipt(row);
   }
 
-  async desktopCommit(input: Parameters<VaultFiles['commit']>[0], run: (before: () => Promise<void>) => Promise<unknown>) {
-    const { mirrorId, path, operationId, expectedHash, text } = input;
-    const attempted = await this.mutate<Extract<LocalReceipt, { kind: 'save' }>>(input, async (root, { check, begin, dispatch, committed, rootIdentity }) => {
-      const current = await this.files.observe(root, path);
-      if (!current || current.hash !== expectedHash) throw new VaultError('conflict');
-      const base = { kind: 'save' as const, mirrorId, path, operationId, previousHash: expectedHash, hash: digest(text),
-        inode: fileIdentity(current.info), root: rootIdentity, at: new Date().toISOString(), publication: 'desktop' as const, previousIdentity: versionIdentity(current.info) };
-      const verify = async () => {
-        await this.clearPath(root, path);
-        await check();
-        if (!equivalent(current, await this.files.observe(root, path))) throw new VaultError('conflict');
-      };
+  desktopCommit(input: Parameters<VaultFiles['commit']>[0], run: (before: () => Promise<void>) => Promise<unknown>) {
+    return this.commitContent(input, input.text, run);
+  }
+
+  private async publishDesktop(root: string, base: Omit<Save, 'outcome' | 'inode'>, current: Pick<NonNullable<Observed>, 'hash' | 'info'>,
+    { check, begin, dispatch, committed }: Mutation<Save>, verify: () => Promise<void>,
+    run: (before: () => Promise<void>) => Promise<unknown>): Promise<Save> {
+    const { path } = base;
+    const intent = { ...base, inode: fileIdentity(current.info), publication: 'desktop' as const };
+    await begin({ ...intent, outcome: 'uncertain' });
+    const applied = await run(async () => {
       await verify();
-      await begin({ ...base, outcome: 'uncertain' });
-      const applied = await run(async () => { await verify(); dispatch(); committed(); });
-      if (applied === false) return { ...base, outcome: 'not_saved' };
-      const updated = await this.files.observe(root, path);
-      if (!updated || updated.hash !== base.hash) throw new VaultError('uncertain');
-      await this.files.syncParent(root, path);
-      await check();
-      if (!equivalent(updated, await this.files.observe(root, path))) throw new VaultError('uncertain');
-      return { ...base, inode: fileIdentity(updated.info), birthtime: updated.info.birthtimeMs, outcome: 'saved_locally_pending_sync' };
+      if (!equivalent(current, await this.files.observe(root, path))) throw new VaultError('conflict');
+      dispatch();
+      committed();
     });
-    return this.saveReceipt(attempted);
+    if (applied === false) return { ...intent, outcome: 'not_saved' };
+    const updated = await this.files.observe(root, path);
+    if (!updated || updated.hash !== base.hash) throw new VaultError('uncertain');
+    await this.files.syncParent(root, path);
+    await check();
+    if (!equivalent(updated, await this.files.observe(root, path))) throw new VaultError('uncertain');
+    return { ...intent, inode: fileIdentity(updated.info), birthtime: updated.info.birthtimeMs, outcome: 'saved_locally_pending_sync' };
   }
 
   async resolve(input: Resolution) {
@@ -486,6 +502,7 @@ export class FilesystemVault {
       const rootMatches = async () => identity(row.root, await this.files.rootIdentity(root)) &&
         root === await this.directory(row.mirrorId, revision);
       if (!await rootMatches()) return review('source_identity_changed');
+      const physical = row.kind === 'save' ? row.physicalPath ?? row.path : row.path;
       const observe = async (): Promise<Proof> => {
         if (row.kind === 'move') {
           if (!await this.moved(root, row)) return review('move_endpoints_do_not_prove_publication');
@@ -493,10 +510,10 @@ export class FilesystemVault {
           if (!target || !matchesVersion(target, { ...row.inode, birthtime: row.birthtime })) return review('move_endpoints_changed');
           return { status: 'proven', row: { ...row, outcome: 'moved_locally_pending_sync' }, witness: JSON.stringify(statWitness(target)) };
         }
-        const written = await this.files.observeBytes(root, row.path);
+        const written = await this.files.observeBytes(root, physical);
         if (!written || !identity(row.inode, written.info) || row.hash !== written.hash ||
             (row.birthtime !== undefined && row.birthtime !== written.info.birthtimeMs)) return review('note_identity_or_contents_differ');
-        if ((await this.files.binaryConflictCopies(root, row.path)).length)
+        if ((await this.files.binaryConflictCopies(root, physical)).length)
           return review(row.kind === 'resolution' ? 'conflict_cleanup_unconfirmed' : 'conflict_copies_present');
         const applied = row.kind === 'resolution' && row.choice === 'accept_incoming'
           ? { ...row, outcome: 'adopted_content' as const } : { ...row, outcome: 'saved_locally_pending_sync' as const };
@@ -504,7 +521,7 @@ export class FilesystemVault {
       };
       const proof = await observe();
       if (proof.status !== 'proven' || !flush) return proof;
-      await this.files.syncParent(root, row.path);
+      await this.files.syncParent(root, physical);
       if (row.kind === 'move') await this.files.syncParent(root, row.destination);
       if (!await rootMatches()) return review('source_identity_changed');
       const latest = await observe();

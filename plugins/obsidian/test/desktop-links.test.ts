@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
@@ -84,6 +84,10 @@ test('normal tools use native Desktop against a disposable vault', {
   await writeFile(join(root, '.obsidian/app.json'), '{"alwaysUpdateLinks":true}');
   const original = '\r\n# Target\r\n\r\n- [ ] item\r\n';
   await writeFile(join(root, 'Active/Target.md'), original);
+  const accentPath = 'Café.md';
+  const accentFilename = accentPath.normalize('NFD');
+  const accentOriginal = '---\r\nstatus: ready # keep\r\n---\r\n\r\nOriginal café\r\n';
+  await writeFile(join(root, accentFilename), accentOriginal);
   const longPath = 'Active/Long.md';
   const longFile = join(root, longPath);
   const longNote = '---\r\nstatus: ready # keep this\r\nlabel: \'café\'\r\n---\r\n\r\n' +
@@ -171,6 +175,21 @@ process.exitCode = result.status ?? 1;
   assert.equal(first.text, original);
   assert.equal(first.hash, createHash('sha256').update(original).digest('hex'));
   const admitted = await vaultInventory();
+  const accent = admitted.notes.find((row: { path: string }) => row.path === accentPath);
+  assert.ok(accent);
+  const accentBefore = await tool('read_note', { path: accent.path });
+  assert.equal(accentBefore.editReady, true);
+  assert.equal(accentBefore.text, accentOriginal);
+  const accentEdit = await tool('edit_note', { path: accent.path, expectedHash: accentBefore.hash,
+    replacements: [{ oldText: 'Original café', newText: 'Updated café' }] });
+  assert.equal(accentEdit.receipt.outcome, 'saved_locally_pending_sync');
+  const accentIntermediate = await tool('read_note', { path: accent.path });
+  const accentProperties = await tool('update_properties', { path: accent.path, expectedHash: accentIntermediate.hash, set: { status: 'done' } });
+  assert.equal(accentProperties.receipt.outcome, 'saved_locally_pending_sync');
+  const accentFinal = accentOriginal.replace('Original café', 'Updated café').replace('status: ready', 'status: "done"');
+  assert.equal((await tool('read_note', { path: accent.path })).text, accentFinal);
+  assert.deepEqual(await readFile(join(root, accentFilename)), Buffer.from(accentFinal));
+  assert.deepEqual((await readdir(root)).filter(name => name.normalize('NFC') === accentPath), [accentFilename]);
   assert.equal(admitted.notes.find((row: any) => row.path === 'Malformed.md').malformed, true);
   assert.deepEqual(admitted.source, { vaultId: id, name: 'Fixture', lastSuccess: null, cloudConnected: false, enabled: false, phase: 'paused', failure: null });
   const grantsBefore = grantCount;
