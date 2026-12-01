@@ -11,6 +11,7 @@ Review the open waits across the configured GTD Areas and active Projects. Keep 
 
 1. Call `gtd_browse_actions` with `mode: "all"` and `context: "Waiting For"`. Pass each `nextOffset` as `offset` with the same filters until it is null. The default Next Actions view can omit waits farther down a TODO list. Keep the exact source, kind and owner ID for each action. Report any incomplete page or unavailable source as a coverage gap. If the source or rows change during paging, refresh the inventory before claiming complete coverage.
 2. Read the exact owning Area or Project note with the connected Obsidian vault ID and path. Follow note continuations. Check the TODO wording, surrounding context and recorded source links. For projects, also consult relevant saved conversations via `gtd_list_correspondence` and `gtd_open_correspondence`, including archived or snoozed entries when relevant. Read an owner once for several waits when practical. Prefer a focused read of known records to a broad vault search.
+3. Carry the owner title and recorded Area titles from the action inventory into the report. If coverage leaves the assignment unclear, verify it against the GTD inventory using the exact source and owner ID. If it remains unclear, label the context unavailable and report the gap. Use **Unassigned** only when the inventory confirms the project has no Area assignment.
 
 ## Check what happened
 
@@ -20,15 +21,27 @@ Review the open waits across the configured GTD Areas and active Projects. Keep 
 
 ## Report the results
 
+Show the Area of Focus and project context for every wait, outcome, recommended next action, and decision wherever it appears, including the lead summary, prose, and inline UI. Put both labels on the item or in an immediate group header that clearly applies to it. Repeat the context when an item appears again outside that group.
+
+- For a project-owned action, show the owning project and every recorded Area of Focus. Use **Unassigned** for the Area of Focus when the project has no recorded Areas.
+- For an Area-owned action, show its owning Area of Focus and **No project assigned** for the project.
+
 Give each wait a primary outcome grounded in the evidence:
 
 - **Completed** — the exact deliverable arrived or the commitment was fulfilled, with no next action needed.
 - **Ready for a next action or decision** — the evidence gives the user something concrete to do or decide. State whether any part of the original wait remains open.
-- **Still waiting** — the promise is clear and the available evidence shows it remains outstanding or a successful relevant search turned up no fulfillment. State what remains due and whether a follow-up is warranted.
+- **Still waiting** — the promise is clear and the available evidence shows it remains outstanding or a successful relevant search turned up no fulfillment. State what remains due.
 - **Superseded** — a later decision or commitment canceled or replaced the original wait. Identify the change and any remaining obligation.
 - **Unverified** — missing access, incomplete or conflicting evidence, or unclear wording prevents a reliable judgment. State the specific gap.
 
-Lead with the few decisions or timely follow-ups that need attention. Give each a concrete recommended next step and the supporting verified link. Batch the obvious findings, keep every reviewed wait accounted for, and summarize coverage separately from individual evidence gaps. Ask about material ambiguities together when the answers would change what to do.
+Lead with the few decisions or timely follow-ups that need attention. State the actual choice for each decision. For routine waits, give the outstanding deliverable and concise evidence with its verified link. Omit instructions telling the user how to chase it. Batch the obvious findings, keep every reviewed wait accounted for, and summarize coverage separately from individual evidence gaps. Ask about material ambiguities together when the answers would change what to do.
+
+## Offer useful follow-up work
+
+- When there is a concrete, useful task the assistant can carry out, put a narrowly labeled action button beside the finding, such as **Draft warranty follow-up**. Routine rows can stand on their own. Keep the exact GTD context and verified evidence links beside the button.
+- Use the current chat surface's supported user-message button when available, such as GenUI `Button(label, Send(text))` or OpenUI `Button(label, @ToAssistant(message))`. The submitted message must explicitly request a visible BB thread for the named task, identify the wait and its exact GTD owner, and carry the verified evidence links and limits on the work. A review in a surface without message buttons can name the optional task briefly and let the user request it in chat.
+- After the user submits the request, use the supported `bb thread spawn` workflow to start a visible thread in the Personal BB project with the requested work, exact wait and evidence links in its prompt. For project-owned waits, have the new thread first call `gtd_link_thread` with the verified `{source,id}` for its project and confirm the association. For Area-owned waits, carry the exact owning Area and action into the prompt and leave project association unset. Return the confirmed thread link as `@thread:<id>`.
+- The request authorizes thread creation and the stated work only. Preserve the original Waiting For checkbox. `gtd_start_action_thread` marks the source action in progress, so use the visible thread workflow above for draft-only follow-ups. For an email draft, prepare it for review and leave sending for a separate explicit request.
 
 ## Apply requested changes
 
