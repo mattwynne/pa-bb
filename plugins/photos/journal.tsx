@@ -8,13 +8,14 @@ import { JournalError, unwrap } from './journal-images.ts';
 import type { Rpc } from './journal-images.ts';
 import type { PhotoAlbum, PhotoIndex, rpcContract } from './contract.ts';
 import { indexNotice, indexProgress, isGathering, observeIndex, toggleSelection } from './journal-model.ts';
-import { byteLength, clampBytes, shareGallery, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
+import { byteLength, clampBytes, shareGallery, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
 import { journalDialogGestures, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
 import './journal.css';
 
 type Status = z.infer<typeof rpcContract.status.output>;
 type Library = { id: string; name: string; kind: 'personal' | 'shared' };
 const spring = { type: 'spring', stiffness: 420, damping: 34, mass: 0.8 } as const;
+const grainSettings = '/plugins/photos?configure=photos';
 const settingsLink = '/plugins/icloud?configure=icloud';
 const groupName = (handle: string) => handle.split('.')[0].replace(/^./, letter => letter.toUpperCase());
 
@@ -45,15 +46,37 @@ function Preview({ photo, decorative = false }: { photo: Selection; decorative?:
       aria-label={decorative ? undefined : photoLabel(photo)} />;
 }
 
-function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
+function Compose({ rpc, photos, group, title, words, setTitle, setWords, onClose, onShared }: {
+  rpc: Rpc;
   photos: Selection[]; group: Status['group']; title: string; words: string;
-  setTitle(value: string): void; setWords(value: string): void; onClose(): void;
+  setTitle(value: string): void; setWords(value: string): void; onClose(): void; onShared(name: string, url: string | null): void;
 }) {
   const dialog = useJournalDialog();
-  const dismiss = useSwipeDismiss(onClose);
+
   const [sending, setSending] = useState(false);
   const reducedMotion = useReducedMotion();
   const [note, setNote] = useState('');
+  const [progress, setProgress] = useState('');
+  const [uncertain, setUncertain] = useState(false);
+  const [account, setAccount] = useState<Status['grainSignIn']>();
+  const request = useRef<AbortController | null>(null);
+  const close = () => { if (!request.current) onClose(); };
+  const dismiss = useSwipeDismiss(close);
+  useEffect(() => {
+    let alive = true;
+    function refresh() {
+      void rpc.call('grainSignIn', null).then(value => { if (alive) setAccount(value); }).catch(() => {});
+    }
+    refresh();
+    window.addEventListener('focus', refresh);
+    const timer = window.setInterval(refresh, 5000);
+    return () => {
+      alive = false;
+      window.removeEventListener('focus', refresh);
+      window.clearInterval(timer);
+      request.current?.abort();
+    };
+  }, [rpc]);
   const [cover, ...rest] = photos;
   const when = dateRange(photos);
   const titleLeft = TITLE_LIMIT - byteLength(title);
@@ -61,23 +84,44 @@ function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
   const name = group ? groupName(group.handle) : null;
 
   async function share() {
+    if (!group || !name || account?.state !== 'signed_in' || request.current) return;
     if (!title.trim()) { setNote('Add a title first.'); return; }
-    setSending(true); setNote('');
+    const controller = new AbortController();
+    request.current = controller;
+    setSending(true); setNote(''); setProgress(uncertain ? 'Checking the share…' : 'Checking the group…');
     try {
-      const result = await shareGallery({ title: title.trim(), words: words.trim(), photos });
-      setNote(result.ok ? 'Shared.' : result.message);
-    } catch (error) { setNote(error instanceof JournalError ? error.message : "The gallery couldn’t be shared."); }
-    finally { setSending(false); }
+      const result = await shareGallery(rpc, {
+        job: crypto.randomUUID(), library: cover.library, group, checkOnly: uncertain, title: title.trim(), words: words.trim(),
+        ids: photos.map(photo => photo.asset.id),
+      }, update => setProgress(update.state === 'preparing' ? `Preparing photo ${update.current} of ${update.total}…`
+        : update.state === 'uploading' ? `Uploading photo ${update.current} of ${update.total}…`
+          : update.state === 'posting' ? 'Posting the gallery…' : 'Checking the group…'), controller.signal);
+      if (result.state === 'shared') onShared(name, result.url);
+      else if (result.state === 'not_sent') {
+        setUncertain(false); setNote('BB found no posting attempt for this gallery. You can share it again.');
+      } else {
+        setNote(result.message);
+        setUncertain(value => value || result.state === 'uncertain');
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        setUncertain(true);
+        setNote('BB couldn’t check the share. Check its status before sharing again.');
+      }
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setSending(false);
+    }
   }
 
   return <dialog ref={dialog} {...journalDialogGestures} className="pa-journal__sheet" aria-labelledby="pa-journal-compose-title"
-    onCancel={event => { event.preventDefault(); onClose(); }}
+    onCancel={event => { event.preventDefault(); close(); }}
     onKeyDown={event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
     }}>
     <header className="pa-journal__sheet-bar" {...dismiss}>
       <span className="pa-journal__grabber" aria-hidden="true" />
-      <button className="pa-journal__quiet" type="button" onClick={onClose}>Cancel</button>
+      <button className="pa-journal__quiet" type="button" disabled={sending} onClick={close}>Cancel</button>
       <h2 id="pa-journal-compose-title" className="pa-journal__serif">New gallery</h2>
     </header>
     <motion.div className="pa-journal__sheet-body" initial={reducedMotion ? false : { opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={spring}>
@@ -87,28 +131,36 @@ function Compose({ photos, group, title, words, setTitle, setWords, onClose }: {
       </ul>}
       <label className="pa-journal__field">
         <span>Title</span>
-        <input className="pa-journal__title-input" value={title}
+        <input className="pa-journal__title-input" value={title} disabled={sending || uncertain}
           onChange={event => setTitle(clampBytes(event.target.value, TITLE_LIMIT))} aria-describedby="pa-journal-title-left" />
         <small id="pa-journal-title-left" className="pa-journal__left" aria-live="polite">{titleLeft <= 20 ? titleLeft === 0 ? 'Title is full' : `${titleLeft} left` : ''}</small>
       </label>
       <label className="pa-journal__field">
         <span>A few words <em>(optional)</em></span>
-        <textarea className="pa-journal__words" value={words} rows={3} placeholder="What was the story?"
+        <textarea className="pa-journal__words" value={words} disabled={sending || uncertain} rows={3} placeholder="What was the story?"
           onChange={event => setWords(clampBytes(event.target.value, WORDS_LIMIT))} aria-describedby="pa-journal-words-left" />
         <small id="pa-journal-words-left" className="pa-journal__left" aria-live="polite">{wordsLeft <= 60 ? wordsLeft === 0 ? 'Limit reached' : `${wordsLeft} left` : ''}</small>
       </label>
       <div className="pa-journal__chips">
         <span className="pa-journal__chip">{photos.length === 1 ? '1 photo' : `${photos.length} photos`}{when ? ` · ${when}` : ''}</span>
-        {group ? <span className="pa-journal__chip pa-journal__chip--to" title={group.handle}><LockIcon /> Sharing with {name} · private</span>
-          : <a className="pa-journal__chip pa-journal__chip--to" href="/plugins/photos?configure=photos">Choose a Grain group in Photos settings</a>}
-      </div>
-      {note && <p className="pa-journal__note" role="status">{note}</p>}
-      <div className="pa-journal__sheet-actions">
-        <button type="button" className="pa-journal__primary" disabled={sending || !group} onClick={() => void share()}>
-          {sending ? 'Sharing…' : `Share with ${name ?? 'your group'}`}
-        </button>
       </div>
     </motion.div>
+    <footer className="pa-journal__sheet-footer">
+      {note && <p className="pa-journal__note" role="alert">{note}</p>}
+      {sending && <p className="pa-journal__note" role="status">{progress}</p>}
+      {account && account.state !== 'signed_in' &&
+        <a className="pa-journal__sign-in" href={grainSettings} target="_blank" rel="noopener noreferrer">
+          {account.state === 'expired' ? 'Sign in to Grain again' : 'Sign in to Grain'}
+        </a>}
+      <div className="pa-journal__sheet-actions">
+        {group ? <span className="pa-journal__chip pa-journal__chip--to" title={group.handle}><LockIcon /> Sharing with {name} · private</span>
+          : <a className="pa-journal__sign-in" href={grainSettings} target="_blank" rel="noopener noreferrer">Choose a Grain group</a>}
+        <button type="button" className="pa-journal__primary" disabled={sending || !group || account?.state !== 'signed_in'}
+          onClick={() => void share()}>
+          {uncertain ? 'Check share status' : `Share with ${name ?? 'your group'}`}
+        </button>
+      </div>
+    </footer>
   </dialog>;
 }
 
@@ -165,6 +217,9 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   const [composing, setComposing] = useState(false);
   const [title, setTitle] = useState('');
   const [words, setWords] = useState('');
+  const [shared, setShared] = useState<{ name: string; url: string | null } | null>(null);
+  const receiptNotice = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (shared) receiptNotice.current?.focus({ preventScroll: true }); }, [shared]);
   const reducedMotion = useReducedMotion();
   const order = useMemo(() => new Map(selected.map((photo, index) => [photoIdentity(photo), index + 1])), [selected]);
 
@@ -179,7 +234,8 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   }
 
   function toggle(photo: Selection) {
-    setSelected(list => toggleSelection(list, photo, photoIdentity));
+    setSelected(list => list.length === GALLERY_LIMIT && !list.some(item => photoIdentity(item) === photoIdentity(photo))
+      ? list : toggleSelection(list, photo, photoIdentity));
   }
 
   function closeCompose() {
@@ -259,6 +315,11 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
       </div>}
     </header>
 
+    {shared && <div className="pa-journal__notice" role="status" tabIndex={-1} ref={receiptNotice}>
+      <span>Shared with {shared.name}.</span>
+      {shared.url && <a className="pa-journal__quiet" href={shared.url} target="_blank" rel="noopener noreferrer">View gallery</a>}
+      <button type="button" className="pa-journal__quiet" onClick={() => { setShared(null); selectButton.current?.focus(); }}>Dismiss</button>
+    </div>}
     {!index && <p className="pa-journal__quiet-text" role="status">Loading photos…</p>}
     {gathering && !notice && <div className="pa-journal__progress">
       <span id="pa-journal-index-label" role="status">{indexProgress(index)}</span>
@@ -297,14 +358,16 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
         <span className="pa-journal__tray-thumbs" aria-hidden="true">
           {selected.slice(0, 4).map(photo => <Preview key={photoIdentity(photo)} photo={photo} decorative />)}
         </span>
-        <span className="pa-journal__tray-count">{selected.length.toLocaleString()} {selected.length === 1 ? 'photo' : 'photos'}</span>
+        <span className="pa-journal__tray-count">{selected.length.toLocaleString()} {selected.length === 1 ? 'photo' : 'photos'}{selected.length === GALLERY_LIMIT ? ' · limit reached' : ''}</span>
         <button type="button" className="pa-journal__tray-clear" onClick={() => setSelected([])}>Clear</button>
         <button type="button" className="pa-journal__tray-make" ref={makeButton} onClick={() => setComposing(true)}>Make a gallery</button>
       </motion.div>}
     </AnimatePresence>
 
-    {composing && selected.length > 0 && <Compose photos={selected} group={group} title={title} words={words}
-      setTitle={setTitle} setWords={setWords} onClose={closeCompose} />}
+    {composing && selected.length > 0 && <Compose rpc={rpc} photos={selected} group={group} title={title} words={words}
+      setTitle={setTitle} setWords={setWords} onClose={closeCompose} onShared={(name, url) => {
+        setComposing(false); setSelecting(false); setSelected([]); setTitle(''); setWords(''); setShared({ name, url });
+      }} />}
   </div>;
 }
 

@@ -7,6 +7,9 @@ import { chromium } from 'playwright';
 
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
+const sharingOnly = process.env.BB_REVIEW_SHARING_ONLY === '1';
+const signedOut = { state: 'signed_out' };
+const signedIn = { state: 'signed_in', handle: 'person.example.test' };
 const gpuOnly = process.env.BB_REVIEW_GPU_ONLY === '1';
 const pinchOnly = gpuOnly || process.env.BB_REVIEW_PINCH_ONLY === '1';
 const baseline = process.env.BB_REVIEW_PINCH_BASELINE === '1';
@@ -37,9 +40,9 @@ try {
     await session.detach();
   }
   if (!pinchOnly) for (const width of [1280, 390]) {
-    const page = await browser.newPage({ viewport: { width, height: 1000 }, acceptDownloads: true });
+    const page = await browser.newPage({ viewport: { width, height: sharingOnly && width === 390 ? 844 : 1000 }, hasTouch: width === 390, acceptDownloads: true });
     page.setDefaultTimeout(60_000);
-    const status = { apple: 'disconnected', grain: null, group: null };
+    const status = { apple: 'disconnected', grain: sharingOnly ? fixtureUrl : null, group: sharingOnly ? { handle: 'pix.example.test', did: null } : null, grainSignIn: signedOut };
     const listings = new Map();
     const tickets = new Map();
     let grainError = false;
@@ -51,6 +54,7 @@ try {
       const input = request?.input ?? request;
       let result;
       if (method === 'status') result = status;
+      else if (method === 'grainSignIn') result = status.grainSignIn;
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
         const { parent } = input;
@@ -77,7 +81,12 @@ try {
         return route.fulfill({ body: png, headers: mode === 'preview' ? { 'content-type': 'image/png' }
           : { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="fixture.png"' } });
       }
-      if (method === 'grain-connect') status.grain = fixtureUrl;
+      if (method === 'grain-start') {
+        status.grainSignIn = { state: 'signing_in' };
+        return route.fulfill({ json: { ok: true, authorizationUrl: `${base}/grain-review-provider` } });
+      }
+      if (method === 'grain-sign-out') status.grainSignIn = signedOut;
+      else if (method === 'grain-connect') status.grain = fixtureUrl;
       else if (method === 'group-save') status.group = route.request().postDataJSON();
       else if (method === 'group-clear') status.group = null;
       else if (method === 'grain-disconnect') status.grain = null;
@@ -88,6 +97,36 @@ try {
     const main = page.locator('.pa-photos');
     const apple = main.getByRole('region', { name: 'iCloud Photos' });
     const grain = main.getByRole('region', { name: 'Grain' });
+    if (sharingOnly) {
+      await page.context().route('**/grain-review-provider', route => route.fulfill({ contentType: 'text/html',
+        body: '<h1>Review Grain sign-in</h1>' }));
+      const signIn = grain.getByRole('button', { name: 'Sign in to Grain', exact: true });
+      const shot = name => page.screenshot({ path: `${artifacts}/journal7-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      await signIn.waitFor();
+      await signIn.focus();
+      assert.equal(await signIn.evaluate(el => el === document.activeElement), true);
+      assert.equal(await main.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await shot('settings-signed-out');
+      const [popup] = await Promise.all([page.waitForEvent('popup'), signIn.press('Enter')]);
+      await popup.getByRole('heading', { name: 'Review Grain sign-in' }).waitFor();
+      await grain.getByText('Finish signing in in the Grain tab.').waitFor();
+      await shot('settings-signing-in');
+      status.grainSignIn = signedIn;
+      await popup.close();
+      await grain.getByText(signedIn.handle, { exact: true }).waitFor();
+      await shot('settings-signed-in');
+      status.grainSignIn = { state: 'expired' };
+      await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+      await grain.getByRole('button', { name: 'Sign in to Grain again' }).waitFor();
+      await shot('settings-expired');
+      status.grainSignIn = signedIn;
+      await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+      await grain.getByRole('button', { name: 'Sign out', exact: true }).click();
+      await signIn.waitFor();
+      await page.close();
+      console.log(`Grain settings states and keyboard sign-in at ${width}px passed`);
+      continue;
+    }
     const link = apple.getByRole('link', { name: 'Open iCloud settings' });
     await link.waitFor();
     assert.equal(await link.getAttribute('href'), '/plugins/icloud?configure=icloud');
@@ -119,17 +158,16 @@ try {
     await apple.getByRole('button', { name: `Download ${photo}` }).click();
     assert.ok((await download).suggestedFilename());
     await grain.getByLabel('MCP endpoint').fill(fixtureUrl);
-    await grain.getByLabel('Access token (optional)').fill('fixture-token');
-    await grain.getByRole('button', { name: 'Connect Grain' }).click();
-    await grain.getByText('MCP verified', { exact: true }).waitFor();
+    await grain.getByRole('button', { name: 'Save endpoint' }).click();
+    await grain.getByRole('button', { name: 'Sign in to Grain', exact: true }).waitFor();
     assert.equal(await main.evaluate(element => element.scrollWidth > element.clientWidth), false);
     await page.screenshot({ path: `${artifacts}/journal4-settings-connected-${width}.png` });
     grainError = true;
+    await grain.getByText('Manage Grain connection').click();
     await grain.getByRole('button', { name: 'Check connection' }).click();
     await grain.getByRole('alert').getByText('Grain rejected the credentials.').waitFor();
-    await grain.getByText('Manage Grain connection').click();
-    await grain.getByRole('button', { name: 'Disconnect', exact: true }).click();
-    await grain.getByRole('button', { name: 'Connect Grain' }).waitFor();
+    await grain.getByRole('button', { name: 'Remove endpoint', exact: true }).click();
+    await grain.getByRole('button', { name: 'Save endpoint' }).waitFor();
     const sharing = main.getByRole('region', { name: 'Journal sharing' });
     await sharing.getByLabel('Group handle').fill('family.example.test');
     await sharing.getByRole('button', { name: 'Save group' }).click();
@@ -217,11 +255,11 @@ try {
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',
       reducedMotion: mobile && !pinchOnly ? 'reduce' : 'no-preference',
     });
-    await context.addInitScript(({ pinchOnly, gpuOnly, forceWebGL1 }) => {
+    await context.addInitScript(({ pinchOnly, gpuOnly, sharingOnly, forceWebGL1 }) => {
       const getContext = HTMLCanvasElement.prototype.getContext;
       const instrumented = new WeakSet();
       HTMLCanvasElement.prototype.getContext = function (name, ...args) {
-        if (!pinchOnly && /^webgl/.test(name)) return null;
+        if (!pinchOnly && !sharingOnly && /^webgl/.test(name)) return null;
         if (forceWebGL1 && name === 'webgl2') return null;
         const context = getContext.call(this, name, ...args);
         if (context && /^webgl/.test(name) && this.classList.contains('pa-journal__gpu-canvas') && !instrumented.has(context)) {
@@ -252,18 +290,22 @@ try {
         return context;
       };
       if (pinchOnly) localStorage.setItem('pa-photos-journal-grid-level', '0');
-    }, { pinchOnly, gpuOnly, forceWebGL1: process.env.BB_REVIEW_WEBGL1 === '1' });
+    }, { pinchOnly, gpuOnly, sharingOnly, forceWebGL1: process.env.BB_REVIEW_WEBGL1 === '1' });
     const page = await context.newPage();
     const client = await context.newCDPSession(page);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(60_000);
-    const status = { apple: pinchOnly ? 'shared' : 'disconnected', grain: fixtureUrl, group: { handle: 'family.example.test', did: null } };
+    const status = { apple: (pinchOnly || sharingOnly) ? 'shared' : 'disconnected', grain: fixtureUrl,
+      group: { handle: sharingOnly ? 'pix.example.test' : 'family.example.test', did: null }, grainSignIn: signedOut };
+    let posting;
+    let submitted;
+    let submitCount = 0;
     const pageCalls = [];
     const imageCalls = [];
     const issuedTickets = new Map();
     let indexCalls = 0;
-    let ready = pinchOnly;
+    let ready = pinchOnly || sharingOnly;
     let indexOverride;
     let albumError = true;
     const lastVersions = new Set();
@@ -274,6 +316,12 @@ try {
       const input = body?.input ?? body;
       let result;
       if (method === 'status') result = status;
+      else if (method === 'grainSignIn') result = status.grainSignIn;
+      else if (method === 'shareGallery') { submitted = input; ++submitCount; result = { ok: true }; }
+      else if (method === 'galleryProgress') {
+        assert.equal(input.job, submitted.job);
+        result = posting;
+      }
       else if (method === 'photoLibraries') result = { ok: true, libraries: [{ id: library, name: 'Personal library', kind: 'personal' }] };
       else if (method === 'photoIndexStatus') {
         indexCalls++;
@@ -334,6 +382,79 @@ try {
     await page.route(/\/api\/v1\/plugins\/icloud\/http\/photo-download/, () => assert.fail('Journal requested an original'));
     await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
     const journal = page.locator('.pa-journal');
+    if (sharingOnly) {
+      const shot = name => page.screenshot({ path: `${artifacts}/journal7-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      const grid = journal.locator('.pa-journal__scroll');
+      await grid.waitFor();
+      await page.waitForFunction(() => document.querySelector('.pa-journal__scroll')?.dataset.gridRenderer.startsWith('webgl'));
+      await page.waitForFunction(() => window.journalUploads >= 3 && document.querySelector('button[data-photo-index="1"]'));
+      const select = journal.getByRole('button', { name: 'Select', exact: true });
+      if (mobile) await select.tap();
+      else await select.click();
+      for (const index of [1, 0]) {
+        const tile = journal.locator(`button[data-photo-index="${index}"]`);
+        if (mobile) {
+          const box = await tile.boundingBox();
+          assert.ok(box);
+          await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+        } else {
+          await tile.focus();
+          await page.keyboard.press('Space');
+        }
+        assert.equal(await tile.getAttribute('aria-pressed'), 'true');
+      }
+      await journal.getByRole('button', { name: 'Make a gallery' }).click();
+      const dialog = page.getByRole('dialog', { name: 'New gallery' });
+      const share = dialog.getByRole('button', { name: 'Share with Pix' });
+      await dialog.getByLabel('Title').fill('Late summer');
+      await dialog.getByPlaceholder('What was the story?').fill('A day outside');
+      await dialog.getByText('Sharing with Pix · private').waitFor();
+      await dialog.getByRole('link', { name: 'Sign in to Grain' }).scrollIntoViewIfNeeded();
+      assert.equal(await share.isDisabled(), true);
+      await shot('compose-signed-out');
+
+      status.grainSignIn = signedIn;
+      await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+      posting = { state: 'preparing', current: 1, total: 2 };
+      await share.click();
+      await dialog.getByText('Preparing photo 1 of 2…').scrollIntoViewIfNeeded();
+      assert.equal(await share.isDisabled(), true);
+      assert.equal(await dialog.getByRole('button', { name: 'Cancel' }).isDisabled(), true);
+      assert.deepEqual(submitted.ids, ['photo-1', 'photo-0']);
+      assert.deepEqual(submitted.group, status.group);
+      assert.equal(submitted.title, 'Late summer');
+      await shot('compose-preparing');
+      posting = { state: 'uploading', current: 2, total: 2 };
+      await dialog.getByText('Uploading photo 2 of 2…').scrollIntoViewIfNeeded();
+      await shot('compose-uploading');
+      posting = { state: 'posting' };
+      await dialog.getByText('Posting the gallery…').scrollIntoViewIfNeeded();
+      await shot('compose-posting');
+      posting = { state: 'failed', message: 'BB couldn’t upload one of these photos. Try sharing again.' };
+      await dialog.getByRole('alert').scrollIntoViewIfNeeded();
+      assert.equal(await dialog.getByLabel('Title').inputValue(), 'Late summer');
+      assert.equal(await share.isEnabled(), true);
+      await shot('compose-failed');
+
+      posting = { state: 'uncertain', message: 'Grain may have posted this gallery. Check its status or look in the group before sharing it again.' };
+      await share.click();
+      const check = dialog.getByRole('button', { name: 'Check share status' });
+      await check.scrollIntoViewIfNeeded();
+      assert.equal(await dialog.getByLabel('Title').isDisabled(), true);
+      await shot('compose-uncertain');
+      posting = { state: 'shared', url: null };
+      await check.click();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.equal(submitted.checkOnly, true);
+      await journal.getByText('Shared with Pix.', { exact: true }).waitFor();
+      await journal.getByRole('region', { name: 'Selected photos' }).waitFor({ state: 'hidden' });
+      assert.equal(submitCount, 3);
+      assert.deepEqual(errors, []);
+      await shot('compose-shared');
+      await context.close();
+      console.log(`Private gallery consent, progress, failure and success at ${width}px passed`);
+      continue;
+    }
     const tiles = journal.locator('.pa-journal__tile');
     const scroller = page.locator('.pa-journal__scroll');
     const capture = name => page.screenshot({ path: `${artifacts}/journal4-${name}-${width}.png`, animations: 'disabled', scale: 'css' });

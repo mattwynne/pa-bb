@@ -66,12 +66,12 @@ async function withHost(run) {
 
 test('Photos delegates library access to iCloud and offers recovery if the capability is unavailable', async () => {
   await withHost(async ({ host, rpc, connect }) => {
-    assert.deepEqual(await rpc('status', null), { apple: 'unavailable', grain: null, group: null });
+    assert.deepEqual(await rpc('status', null), { apple: 'unavailable', grain: null, group: null, grainSignIn: { state: 'signed_out' } });
     const failure = await rpc('browse', { parent: null });
     assert.equal(failure.ok, false);
     assert.doesNotMatch(JSON.stringify([failure, host.harness.inspection.logEntries]), new RegExp(privateText));
     connect();
-    assert.deepEqual(await rpc('status', null), { apple: 'shared', grain: null, group: null });
+    assert.deepEqual(await rpc('status', null), { apple: 'shared', grain: null, group: null, grainSignIn: { state: 'signed_out' } });
     assert.equal((await rpc('browse', { parent: null })).error, 'Open the album again.');
     assert.equal(host.harness.inspection.registrations.httpRoutes.some(route => route.path.includes('apple')), false);
   });
@@ -81,12 +81,12 @@ test('Grain verifies before saving and exposes paginated tools with safe failure
   await withHost(async ({ host, grain, grainStorage, post, rpc }) => {
     const behavior = host.harness.behavior;
     const resolve = () => behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext());
-    assert.equal((await resolve()).tools.length, 0);
+    assert.equal((await resolve()).tools.length, 3);
     assert.equal((await post('grain-connect', { endpoint: 'http://photos.example.test/mcp', token })).ok, false);
     assert.equal(grain.calls.length, 0);
     assert.equal((await post('grain-connect', { endpoint, token })).status.grain, endpoint);
     assert.deepEqual(await grainStorage.get(), { endpoint, token });
-    assert.equal((await resolve()).tools.length, 2);
+    assert.equal((await resolve()).tools.length, 5);
     assert.deepEqual(await rpc('checkGrain', null), { ok: true });
     const list = await behavior.callAgentTool('grain_list_tools', {});
     assert.deepEqual(JSON.parse(list.content[0].text).map(item => item.name), ['list_galleries', 'get_photo']);
@@ -109,7 +109,7 @@ test('Grain verifies before saving and exposes paginated tools with safe failure
     assert.match(logs, /Grain handshake grain_auth/);
     assert.doesNotMatch(logs + JSON.stringify([echo, toolError, denied]), new RegExp(`${token}|${privateText}`));
     assert.equal((await post('grain-disconnect', {})).status.grain, null);
-    assert.equal((await resolve()).tools.length, 0);
+    assert.equal((await resolve()).tools.length, 3);
   });
 });
 
@@ -134,12 +134,9 @@ test('Journal sharing group is validated, stored privately and cleared', async (
   });
 });
 
-test('Journal keeps gallery text within Grain limits and does not pretend to post', async () => {
-  const { clampBytes, byteLength, shareGallery, TITLE_LIMIT } = await import('../share.ts');
+test('Journal keeps gallery text within Grain limits', async () => {
+  const { clampBytes, byteLength, TITLE_LIMIT } = await import('../share.ts');
   assert.equal(byteLength(clampBytes('é'.repeat(80), TITLE_LIMIT)), 100);
   assert.equal(clampBytes('🌲'.repeat(30), TITLE_LIMIT), '🌲'.repeat(25));
   assert.equal(clampBytes('Short', TITLE_LIMIT), 'Short');
-  const result = await shareGallery({ title: 'A walk', words: '', photos: [] });
-  assert.equal(result.ok, false);
-  assert.match(result.message, /isn’t available yet/);
 });

@@ -1,10 +1,15 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { byteLength, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
 
 const appleState = z.enum(['disconnected', 'shared', 'unavailable']);
 const id = z.string().uuid();
 const entry = z.object({ name: z.string(), directory: z.boolean(), size: z.number().int().nonnegative().nullable() });
 const group = z.object({ handle: z.string(), did: z.string().nullable() });
+const signIn = z.discriminatedUnion('state', [
+  z.object({ state: z.enum(['signed_out', 'signing_in', 'expired', 'error']) }),
+  z.object({ state: z.literal('signed_in'), handle: z.string() }),
+]);
 const error = z.object({ ok: z.literal(false), error: z.string() });
 const success = <T extends z.ZodRawShape>(fields: T) => z.union([error, z.object({ ok: z.literal(true), ...fields })]);
 const count = z.number().int().nonnegative().safe();
@@ -36,7 +41,7 @@ export type PhotoIndex = z.infer<typeof indexStatus>;
 export type PhotoScope = z.infer<typeof scope>;
 
 export const rpcContract = defineRpcContract({
-  status: { input: z.null(), output: z.object({ apple: appleState, grain: z.string().nullable(), group: group.nullable() }) },
+  status: { input: z.null(), output: z.object({ apple: appleState, grain: z.string().nullable(), group: group.nullable(), grainSignIn: signIn }) },
   browse: {
     input: z.object({ parent: z.object({ listing: id, index: z.number().int().nonnegative().nullable() }).strict().nullable() }).strict(),
     output: z.union([error, z.object({ ok: z.literal(true), listing: id, total: z.number(), entries: z.array(entry) })]),
@@ -59,5 +64,26 @@ export const rpcContract = defineRpcContract({
   photoAlbums: { input: z.object({ library: recordId }).strict(), output: success({ albums: z.array(album) }) },
   photoVersionTickets: { input: z.object({ library: recordId, ids: z.array(recordId).min(1).max(200), version }).strict(),
     output: success({ tickets: z.record(recordId, id.nullable()) }) },
+  grainSignIn: { input: z.null(), output: signIn },
+  shareGallery: {
+    input: z.object({
+      job: id, library: recordId, group, checkOnly: z.boolean().optional(),
+      ids: z.array(recordId).min(1).max(GALLERY_LIMIT).refine(ids => new Set(ids).size === ids.length),
+      title: z.string().trim().min(1).refine(value => byteLength(value) <= TITLE_LIMIT),
+      words: z.string().trim().refine(value => byteLength(value) <= WORDS_LIMIT),
+    }).strict(),
+    output: success({}),
+  },
+  galleryProgress: {
+    input: z.object({ job: id }).strict(),
+    output: z.discriminatedUnion('state', [
+      z.object({ state: z.enum(['checking', 'posting', 'missing']) }),
+      z.object({ state: z.enum(['preparing', 'uploading']), current: count, total: count }),
+      z.object({ state: z.literal('not_sent') }),
+      z.object({ state: z.literal('shared'), url: z.string().nullable() }),
+      z.object({ state: z.literal('failed'), message: z.string() }),
+      z.object({ state: z.literal('uncertain'), message: z.string() }),
+    ]),
+  },
   checkGrain: { input: z.null(), output: z.union([error, z.object({ ok: z.literal(true) })]) },
 });

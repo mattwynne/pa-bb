@@ -37,26 +37,29 @@ function boundedBody(response: Response) {
   return new Response(body, { status: response.status, headers: response.headers });
 }
 
-export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fetch) {
+export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fetch, onUnauthorized?: (config: GrainConfiguration) => void) {
   let active = false;
   let generation = new AbortController();
 
   async function run<T>(config: GrainConfiguration, stage: 'check' | 'catalog' | 'call', signal: AbortSignal | undefined,
-    execute: (client: Client, catalog: Map<string, Tool>, signal: AbortSignal) => Promise<T>) {
+    execute: (client: Client, catalog: Map<string, Tool>, signal: AbortSignal) => Promise<T>, onDispatch?: () => void) {
     if (active) throw new PhotosError('busy');
     const operation = AbortSignal.any([generation.signal, AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
     operation.throwIfAborted();
     const endpoint = new URL(config.endpoint);
+    let boundary = 'handshake';
     const transport = new StreamableHTTPClientTransport(endpoint, {
       requestInit: { headers: config.token ? { Authorization: `Bearer ${config.token}` } : undefined, redirect: 'error' },
       fetch: async (input, init) => {
         if (new URL(String(input)).href !== endpoint.href) throw new PhotosError('grain_transport');
+        if (boundary === 'tool_call' && init?.method === 'POST') onDispatch?.();
         const response = await fetcher(input, { ...init, redirect: 'error', signal: init?.signal ? AbortSignal.any([operation, init.signal]) : operation });
         if (!response.ok) {
           const status = response.status;
           await response.body?.cancel().catch(() => {});
           // A stateless MCP server may refuse the optional GET/DELETE streams.
           if (status === 405 && (init?.method === 'GET' || init?.method === 'DELETE')) return new Response(null, { status });
+          if (status === 401) onUnauthorized?.(config);
           throw new PhotosError(status === 401 || status === 403 ? 'grain_auth' : 'grain_transport');
         }
         return boundedBody(response);
@@ -64,7 +67,6 @@ export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fe
     });
     const client = new Client({ name: 'bb-photos', version: '0.1.0' });
     active = true;
-    let boundary = 'handshake';
     try {
       await client.connect(transport, { signal: operation, timeout });
       boundary = 'catalog';
@@ -108,6 +110,18 @@ export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fe
     }
   }
 
+  function invoke<T>(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal,
+    project: (result: Awaited<ReturnType<Client['callTool']>>) => T, onDispatch?: () => void) {
+    return run(config, 'call', signal, async (client, catalog, operation) => {
+      if (!catalog.has(name)) throw new PhotosError('grain_missing');
+      checked(args, config.token);
+      const result = await client.callTool({ name, arguments: args }, { signal: operation, timeout });
+      if ('isError' in result && result.isError) throw new PhotosError('grain_tool');
+      checked(result, config.token);
+      return project(result);
+    }, onDispatch);
+  }
+
   return {
     invalidate() {
       generation.abort();
@@ -119,13 +133,14 @@ export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fe
     list(config: GrainConfiguration, signal: AbortSignal) {
       return run(config, 'catalog', signal, async (_, catalog) => [{ type: 'text' as const, text: checked([...catalog.values()], config.token) }]);
     },
+    structured(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal, onDispatch?: () => void) {
+      return invoke(config, name, args, signal, result => {
+        if ('structuredContent' in result && result.structuredContent !== undefined) return result.structuredContent;
+        throw new PhotosError('grain_protocol');
+      }, onDispatch);
+    },
     call(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal) {
-      return run(config, 'call', signal, async (client, catalog, operation) => {
-        if (!catalog.has(name)) throw new PhotosError('grain_missing');
-        checked(args, config.token);
-        const result = await client.callTool({ name, arguments: args }, { signal: operation, timeout });
-        if ('isError' in result && result.isError) throw new PhotosError('grain_tool');
-        checked(result, config.token);
+      return invoke(config, name, args, signal, result => {
         const parts: PluginAgentToolContentPart[] = [];
         if ('content' in result) {
           for (const item of result.content) {

@@ -222,11 +222,16 @@
 .pa-journal .pa-journal__title-input:focus-visible, .pa-journal .pa-journal__words:focus-visible { outline: none; border-bottom-color: var(--foreground); }
 .pa-journal__title-input::placeholder, .pa-journal__words::placeholder { color: var(--muted-foreground); opacity: .7; }
 .pa-journal__left { min-height: 1rem; color: var(--muted-foreground); font-size: .75rem; text-align: end; }
-.pa-journal__chips { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0 1rem; }
+.pa-journal__chips { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
 .pa-journal__chip { display: inline-flex; align-items: center; gap: .35rem; padding: .3rem .75rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted-foreground); font-size: .8125rem; text-decoration: none; }
 .pa-journal__chip--to { color: var(--foreground); }
-.pa-journal__note { margin: 0 0 1rem; padding: .7rem .9rem; border-radius: .7rem; color: var(--foreground); background: var(--muted); font-size: .875rem; line-height: 1.45; }
-.pa-journal__sheet-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: .75rem; }
+.pa-journal__sheet-footer {
+  flex: none; display: grid; gap: .6rem; border-top: 1px solid var(--border);
+  padding: .75rem clamp(1rem, 3vw, 1.5rem) max(.75rem, env(safe-area-inset-bottom));
+}
+.pa-journal__note { margin: 0; padding: .7rem .9rem; border-radius: .7rem; color: var(--foreground); background: var(--muted); font-size: .875rem; line-height: 1.45; }
+.pa-journal__sign-in { justify-self: start; color: var(--foreground); font-size: .875rem; text-decoration: underline; text-underline-offset: .2em; }
+.pa-journal__sheet-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
 
 .pa-journal__empty { display: grid; justify-items: center; gap: .75rem; max-width: 30rem; margin: clamp(3rem, 12vh, 8rem) auto 0; text-align: center; }
 .pa-journal__empty h1 { margin: 0; font-size: clamp(1.75rem, 4vw, 2.25rem); line-height: 1.15; }

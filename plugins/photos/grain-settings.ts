@@ -13,8 +13,7 @@ export interface StoredSetting<T> {
 }
 export type GrainSettings = StoredSetting<GrainConfiguration>;
 
-// The group that Journal galleries are shared with. The DID is optional until
-// posting can resolve it from the handle.
+// Sharing resolves an omitted DID from the signed-in account's group list.
 export const grainGroup = z.object({
   handle: z.string().trim().toLowerCase().max(253)
     .regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/),
@@ -52,9 +51,11 @@ export function secureSettingFile<T>(root: string, name: string, schema: z.ZodTy
       }
       await mkdir(root, { recursive: true, mode: 0o700 });
       await secureRoot();
+      const content = JSON.stringify(schema.parse(value));
+      if (Buffer.byteLength(content) > 8192) throw new PhotosError('storage');
       const staging = join(root, randomUUID());
       try {
-        await writeFile(staging, JSON.stringify(value), { flag: 'wx', mode: 0o600, flush: true });
+        await writeFile(staging, content, { flag: 'wx', mode: 0o600, flush: true });
         await rename(staging, path);
       } finally { await rm(staging, { force: true }); }
     },

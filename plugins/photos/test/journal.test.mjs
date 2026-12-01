@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
-import { denseThumbnail, fitJpeg, gridThumbnail, photoRendition, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
+import { denseThumbnail, gridThumbnail, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
 import { anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
   monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, pinchLevel, pinchSize, tileAction, toggleSelection, zoomTransform } from '../journal-model.ts';
 
@@ -419,42 +419,4 @@ test('An image decode failure retries with fresh bytes and caches only after loa
     queue.imageLoaded(photo.key, current.url);
     assert.deepEqual(writes, [good]);
   } finally { queue.dispose(); }
-});
-
-test('Gallery rendition reads Apple JPEG tickets and lowers resolution when quality alone cannot fit', async t => {
-  const calls = [];
-  let closed = false;
-  t.mock.method(globalThis, 'fetch', async (url, opts) => {
-    calls.push([url, opts.credentials]);
-    return new Response(new Blob(['apple-jpeg'], { type: 'image/jpeg' }));
-  });
-  const replace = (name, value) => {
-    const existing = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { value, configurable: true });
-    t.after(() => existing ? Object.defineProperty(globalThis, name, existing) : delete globalThis[name]);
-  };
-  replace('createImageBitmap', async blob => {
-    assert.equal(await blob.text(), 'apple-jpeg');
-    return { width: 4000, height: 3000, close() { closed = true; } };
-  });
-  replace('OffscreenCanvas', class {
-    getContext() { return { drawImage() {} }; }
-    async convertToBlob({ type }) { return new Blob([new Uint8Array(this.width > 1500 ? 1_000_001 : 350_000)], { type }); }
-  });
-  const photo = { library, asset: asset(123) };
-  const rpc = { async call(name, input) {
-    calls.push([name, input]);
-    return { ok: true, tickets: { [photo.asset.id]: input.version === 'large' ? null : 'fixture / ticket' } };
-  } };
-  const result = await photoRendition(rpc, photo);
-  assert.deepEqual(calls.map(([name, input]) => [name, input.version ?? input]), [
-    ['photoVersionTickets', 'large'], ['photoVersionTickets', 'medium'],
-    ['/api/v1/plugins/icloud/http/photo-version?ticket=fixture%20%2F%20ticket', 'same-origin'],
-  ]);
-  assert.equal(result.blob.type, 'image/jpeg');
-  assert.ok(result.blob.size <= 1_000_000);
-  assert.deepEqual([result.width, result.height], [1500, 1125]);
-  assert.equal(closed, true);
-  const unchanged = await fitJpeg(101, 60, async () => result.blob);
-  assert.deepEqual([unchanged.width, unchanged.height], [101, 60]);
 });

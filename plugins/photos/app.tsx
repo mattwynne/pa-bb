@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
+import type { z } from 'zod';
 import type { rpcContract } from './contract.ts';
 import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.tsx';
 import './connection-ui.css';
@@ -9,7 +10,7 @@ import { JournalPanel } from './journal.tsx';
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/photos/README.md';
 const HTTP = '/api/v1/plugins/photos/http';
 type Group = { handle: string; did: string | null };
-type Status = { apple: 'disconnected' | 'shared' | 'unavailable'; grain: string | null; group: Group | null };
+type Status = z.infer<typeof rpcContract.status.output>;
 type Entry = { name: string; directory: boolean; size: number | null };
 type BrowseView = { listing: string; entries: Entry[]; total: number; path: string[] };
 
@@ -120,14 +121,28 @@ function ApplePhotos({ state, refresh }: { state: Status['apple']; refresh(): Pr
   </section>;
 }
 
-function Grain({ endpoint, setStatus }: { endpoint: string | null; setStatus(value: Status): void }) {
+function Grain({ endpoint, account, setStatus }: {
+  endpoint: string | null; account: Status['grainSignIn']; setStatus(value: Status): void;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const [editing, setEditing] = useState(false);
   const [url, setUrl] = useState(endpoint ?? '');
-  const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [verified, setVerified] = useState(false);
+  const [signIn, setSignIn] = useState(account);
+  useEffect(() => { setSignIn(account); }, [account]);
+
+  useEffect(() => {
+    if (!endpoint) return;
+    let current = true;
+    function refresh() {
+      void rpc.call('grainSignIn', null).then(value => { if (current) setSignIn(value); }).catch(() => {});
+    }
+    const timer = window.setInterval(refresh, signIn.state === 'signing_in' ? 1200 : 20_000);
+    window.addEventListener('focus', refresh);
+    return () => { current = false; window.clearInterval(timer); window.removeEventListener('focus', refresh); };
+  }, [endpoint, rpc, signIn.state]);
 
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -137,35 +152,74 @@ function Grain({ endpoint, setStatus }: { endpoint: string | null; setStatus(val
     finally { setBusy(false); }
   }
 
+  function beginSignIn() {
+    if (busy) return;
+    const tab = window.open('', '_blank');
+    if (!tab) { setError('Allow pop-ups for BB, then choose Sign in to Grain again.'); return; }
+    tab.opener = null;
+    tab.document.title = 'Opening Grain sign-in';
+    tab.document.body.textContent = 'Opening Grain sign-in…';
+    void act(async () => {
+      try {
+        const response = await fetch(`${HTTP}/grain-start`, {
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        });
+        const result = await response.json();
+        if (!result.ok) throw new Error(result.error);
+        tab.location.replace(result.authorizationUrl);
+        setSignIn({ state: 'signing_in' });
+      } catch (cause) {
+        tab.close();
+        throw cause;
+      }
+    });
+  }
+
+  const pending = signIn.state === 'signing_in';
+  const signedIn = signIn.state === 'signed_in';
   return <section className="pa-photos__service" aria-label="Grain">
-    <ConnectionHeading title="Grain" />
-    {busy && <p role="status" className="pa-photos__status">Checking Grain…</p>}
+    <ConnectionHeading title="Grain" action={endpoint && !editing && !signedIn && !pending &&
+      <ConnectionButton tone="primary" disabled={busy} onClick={beginSignIn}>
+        {signIn.state === 'expired' ? 'Sign in to Grain again' : 'Sign in to Grain'}
+      </ConnectionButton>} />
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
     {editing || !endpoint ? <ConnectionSetup title="Connect a Grain MCP server">
-      <p>Enter the HTTPS MCP endpoint for your Grain instance. If the server requires a bearer token, get it from the instance operator.</p>
+      <p>Save the HTTPS MCP endpoint for your Grain instance, then sign in.</p>
       <form className="pa-photos__form" onSubmit={event => {
-        event.preventDefault(); setToken('');
-        void act(async () => { setStatus(await submit('grain-connect', { endpoint: url, token })); setEditing(false); setVerified(true); });
+        event.preventDefault();
+        void act(async () => { setStatus(await submit('grain-connect', { endpoint: url })); setEditing(false); setVerified(false); });
       }}>
         <label>MCP endpoint<input type="url" placeholder="https://photos.example.com/mcp" value={url} onChange={event => setUrl(event.target.value)} maxLength={2048} required /></label>
-        <label>Access token (optional)<input type="password" autoComplete="off" value={token} onChange={event => setToken(event.target.value)} maxLength={4096} /></label>
-        <div className="pa-photos__actions"><ConnectionButton type="submit" tone="primary" disabled={busy}>Connect Grain</ConnectionButton>
-          {endpoint && <ConnectionButton disabled={busy} onClick={() => { setToken(''); setEditing(false); setError(''); }}>Cancel</ConnectionButton>}</div>
+        <div className="pa-photos__actions"><ConnectionButton type="submit" tone="primary" disabled={busy}>Save endpoint</ConnectionButton>
+          {endpoint && <ConnectionButton disabled={busy} onClick={() => { setEditing(false); setError(''); }}>Cancel</ConnectionButton>}</div>
       </form>
     </ConnectionSetup> : <>
-      <ConnectionAccounts><ConnectionAccount initial="G" label={new URL(endpoint).host} status={verified ? 'MCP verified' : 'Connection saved'}
-        action={<ConnectionButton disabled={busy} onClick={() => void act(async () => {
-          setVerified(false);
-          const result = await rpc.call('checkGrain', null);
-          if (!result.ok) throw new Error(result.error);
-          setVerified(true);
-        })}>Check connection</ConnectionButton>} /></ConnectionAccounts>
-      <ConnectionDisclosure summary="Manage Grain connection"><div className="pa-photos__actions">
-        <ConnectionButton disabled={busy} onClick={() => { setUrl(endpoint); setError(''); setEditing(true); }}>Change endpoint</ConnectionButton>
-        <ConnectionButton disabled={busy} onClick={() => void act(async () => {
-          setStatus(await submit('grain-disconnect', {})); setUrl(''); setVerified(false);
-        })}>Disconnect</ConnectionButton>
-      </div></ConnectionDisclosure>
+      {signedIn ? <ConnectionAccounts><ConnectionAccount initial={signIn.handle[0].toUpperCase()} label={signIn.handle}
+        status="Signed in" action={<ConnectionButton disabled={busy} onClick={() => void act(async () => {
+          setStatus(await submit('grain-sign-out', {})); setVerified(false);
+        })}>Sign out</ConnectionButton>} /></ConnectionAccounts> : <>
+        {pending && <p role="status" className="pa-photos__status">Finish signing in in the Grain tab.</p>}
+        {signIn.state === 'error' && !error && <ConnectionAlert>Grain sign-in didn’t finish. Try again.</ConnectionAlert>}
+        {signIn.state === 'expired' && <p role="status" className="pa-photos__status">Your Grain session expired.</p>}
+        {signIn.state === 'signed_out' && <ConnectionEmpty>Sign in to share galleries privately from Journal.</ConnectionEmpty>}
+      </>}
+      <ConnectionDisclosure summary="Manage Grain connection">
+        <p className="pa-photos__status">{new URL(endpoint).host}</p>
+        <div className="pa-photos__actions">
+          {pending && <ConnectionButton disabled={busy} onClick={beginSignIn}>Restart sign-in</ConnectionButton>}
+          <ConnectionButton disabled={busy} onClick={() => void act(async () => {
+            setVerified(false);
+            const result = await rpc.call('checkGrain', null);
+            if (!result.ok) throw new Error(result.error);
+            setVerified(true);
+          })}>Check connection</ConnectionButton>
+          <ConnectionButton disabled={busy} onClick={() => { setUrl(endpoint); setError(''); setEditing(true); }}>Change endpoint</ConnectionButton>
+          <ConnectionButton disabled={busy} onClick={() => void act(async () => {
+            setStatus(await submit('grain-disconnect', {})); setUrl(''); setVerified(false);
+          })}>Remove endpoint</ConnectionButton>
+        </div>
+        {verified && <p role="status" className="pa-photos__status">MCP connection verified.</p>}
+      </ConnectionDisclosure>
     </>}
   </section>;
 }
@@ -221,7 +275,7 @@ function PhotosSettings() {
   return <div className="pa-photos">
     {error && <ConnectionAlert>Could not read your Photos settings. <ConnectionButton onClick={() => void refresh()}>Try again</ConnectionButton></ConnectionAlert>}
     {status ? <><ApplePhotos key={status.apple} state={status.apple} refresh={refresh} />
-      <Grain endpoint={status.grain} setStatus={next => setStatus(current => current && { ...current, grain: next.grain })} />
+      <Grain endpoint={status.grain} account={status.grainSignIn} setStatus={setStatus} />
       <SharingGroup group={status.group} setStatus={next => setStatus(current => current && { ...current, group: next.group })} /></>
       : !error && <ConnectionEmpty><span role="status">Loading settings…</span></ConnectionEmpty>}
     <ConnectionFooter><ConnectionGuide href={GUIDE} /></ConnectionFooter>

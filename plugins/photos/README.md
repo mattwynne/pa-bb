@@ -1,6 +1,6 @@
 # Photos for BB
 
-Browse iCloud Photos and download selected originals. Connect a Grain MCP server to use its photo tools in BB conversations.
+Browse iCloud Photos and download selected originals. Share Journal galleries privately to a Grain group and use Grain photo tools in BB conversations.
 
 ## Install
 
@@ -20,17 +20,25 @@ Open **Journal** from BB’s navigation to see the whole library, newest first. 
 
 Journal requires the iCloud plugin’s indexed Photos library and image versions. It loads Apple’s previews and keeps a bounded cache in this browser. The original download and preview controls are available in Photos settings.
 
-Select photos in order and choose **Make a gallery** to add a title and a few words. Choose the Grain group under **Journal sharing** in Photos settings. The compose sheet shows the intended audience. Posting is still pending integration.
+Select up to 20 photos in order and choose **Make a gallery**. Add a title and optional description. The compose sheet names the private group from **Photos → Journal sharing**. When the audience and photos are right, choose **Share with [group]**. Journal keeps the selection until Grain confirms the share.
+
+Photos checks membership and private posting support before uploading. It reads the large or medium Apple preview on the BB server and prepares a JPEG up to 2,000 pixels on its longest side and 1,000,000 bytes. Photos strips EXIF metadata when it re-encodes. All gallery and photo records go to the group's private pool in one write.
+
+If Grain may have received a share, choose **Check share status** or look for it in the group in Grain. BB looks for the original gallery in the private group and keeps the attempt on record if it cannot confirm the outcome.
 
 ### Grain MCP
 
-In Photos settings, enter the full HTTPS URL of your instance's Streamable HTTP MCP endpoint and its bearer token if required. **Connect Grain** verifies MCP tool discovery before saving. The URL can point to a private instance reachable by the BB server. BB connects to the exact configured URL, uses standard TLS certificate verification and refuses redirects. Endpoints accepting anonymous or bearer-token requests are supported.
+1. In Photos settings, save the full HTTPS URL of your HUD server's Streamable HTTP MCP endpoint.
+2. Open BB in your browser over HTTPS and choose **Sign in to Grain** in Photos settings. Complete the account sign-in in the Grain tab. Close that tab when BB confirms sign-in and check the account handle shown in Photos settings.
+3. Under **Journal sharing**, save the handle of a members-only Grain group you belong to. Add its DID if you have it.
 
-In a conversation, the assistant can use `grain_list_tools` to discover the connected server's tools and `grain_call_tool` to call a discovered tool. The endpoint determines which photo operations are available. Use **Check connection** to verify tool discovery again, or **Manage Grain connection** to change or disconnect the endpoint.
+**Sign out** removes the saved session and asks HUD to revoke it. **Manage Grain connection** offers a connection check and endpoint changes. BB requires standard TLS verification for the endpoint. The server discovers HUD's OAuth configuration and registers BB as a public client using the callback on the browser's BB origin. Only the BB server stores access and refresh credentials.
+
+In a conversation, use `photos_list_recent` to find libraries and photo IDs, and `photos_grain_settings` to check the account and destination. `photos_share_gallery` uses the same private pipeline as Journal. It requires the user's explicit request for the exact ordered assets, title, words and destination. Use `checkOnly: true` with the same gallery details to check an uncertain outcome. `grain_list_tools` discovers the server's MCP tools and `grain_call_tool` calls one with the current Grain session.
 
 ## Verification
 
-Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
+Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against disposable BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Set `BB_REVIEW_SHARING_ONLY=1` for the Grain settings and private share states at phone and desktop widths. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
 
 The Journal uses WebGL2, WebGL1 with instancing, or the HTML grid as browser capabilities permit. Its texture atlases default to a 64 MiB budget. The canvas uses a bounded backing resolution while the viewer can still load the full preview.
 
