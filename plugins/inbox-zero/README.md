@@ -6,7 +6,9 @@ Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout.
 
 ## Configure a run
 
-Save an agent automation prompt in BB with the following fields, or supply them for a manual run. Choose one or more exact Fastmail mailbox paths and one shared rules note. Use preview first to check matches in the run transcript. Set mode to apply when the scope and standing rules are ready for unattended mailbox changes.
+Under **BB Settings → Inbox Zero → Configuration**, enter the **Obsidian vault ID**, the **Shared rules note** path including `.md`, and the **Decision log folder**. Both paths are relative to the configured vault. You can ask BB to list your connected Obsidian vaults and find the ID. Agents can read and update these settings through `inbox_zero_settings`.
+
+Start Inbox Zero by asking an agent to run its skill or by saving an agent automation prompt. Choose one or more exact Fastmail mailbox paths. Use preview first to check matches in the BB transcript. Set mode to apply when the scope and standing rules are ready for unattended mailbox changes.
 
 ```text
 Run the Inbox Zero skill.
@@ -14,14 +16,11 @@ Mode: preview
 Fastmail mailboxes:
 - <exact mailbox path or Inbox system role>
 - <optional additional exact mailbox path>
-Obsidian vault: <exact connected vault ID>
-Shared rules note: <exact vault-relative Markdown path>
-Inbox Zero log folder: <existing vault-relative folder, or omit to use the saved setting>
 Lookback: 24 hours
 Message cap: 100
 ```
 
-To save the log folder for future runs, open **BB Settings → Inbox Zero → Configuration** and enter the vault-relative path in **Decision log folder**. The folder must already exist in the selected Obsidian vault. An explicit run setting overrides the saved path. Agents can read or change the setting through `inbox_zero_log_folder`. Preview runs only log to the BB transcript.
+You can provide explicit Obsidian settings for a single run. When overriding the saved vault, also supply the rules note path and, in apply mode, the existing log folder path within that vault. Preview only logs to the BB transcript.
 
 Set the lookback longer than the cadence to cover normal scheduling delays. For example, a six-hour cadence and a 24-hour lookback allow repeated scans while the dated log prevents replaying prior decisions. Runs report incomplete scans when the message cap is reached. A gap longer than the lookback requires an explicit catch-up run with a larger window.
 
