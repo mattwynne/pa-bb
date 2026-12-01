@@ -87,6 +87,18 @@ class DockerfileTests(unittest.TestCase):
                 self.assertIsNotNone(minimum, 'Handle the declared BB range explicitly: ' + required)
                 self.assertGreaterEqual(host, tuple(int(part or 0) for part in minimum.groups()))
 
+    def test_every_included_plugin_has_a_matching_npm_ci_lock(self):
+        for manifest in (ROOT / 'plugins').glob('*/package.json'):
+            with self.subTest(plugin=manifest.parent.name):
+                package = json.loads(manifest.read_text())
+                lock_path = manifest.with_name('package-lock.json')
+                self.assertTrue(lock_path.is_file(), 'Docker runs npm ci for every plugin')
+                lock = json.loads(lock_path.read_text())
+                self.assertGreaterEqual(lock['lockfileVersion'], 1)
+                root = lock['packages']['']
+                for field in ('name', 'version', 'dependencies', 'devDependencies'):
+                    self.assertEqual(root.get(field), package.get(field), field)
+
     def test_msgvault_release_integrity_license_and_supported_line(self):
         args = dict(re.findall(r'^ARG (\w+)=(\S+)$', DOCKERFILE, re.MULTILINE))
         self.assertRegex(args['MSGVAULT_VERSION'], r'^0\.26\.\d+$')
