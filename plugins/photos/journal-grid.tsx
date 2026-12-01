@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, startTransition } from 'react';
 import type { CSSProperties } from 'react';
 import type { Asset, PhotoIndex, PhotoMonth, PhotoScope } from './contract.ts';
-import { gridThumbnail, JournalError, thumbnailQueue, unwrap } from './journal-images.ts';
+import { denseThumbnail, gridThumbnail, JournalError, photoIdentity, thumbnailQueue, unwrap } from './journal-images.ts';
 import type { PhotoRef, Rpc, ThumbnailQueue, ThumbnailRequest } from './journal-images.ts';
 import { GRID_LEVELS, anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, isGathering, monthAt, monthJump,
   nextPhotoIndex, PAGE_SIZE, pageOffsets, pinchLevel, pinchSize, savedGridLevel, saveGridLevel, tileAction, zoomTransform } from './journal-model.ts';
@@ -9,9 +9,14 @@ import type { Point } from './journal-model.ts';
 import type { GridGestures } from './journal-grid-gestures.ts';
 import { useGridGestures } from './journal-grid-gestures.ts';
 import { JournalViewer } from './journal-viewer.tsx';
+import { gpuPhoto, JournalGpu, settledThumbnailEdge, textureRequest } from './journal-gpu.ts';
+import type { GpuDemand } from './journal-gpu.ts';
+import { gridScrollTrack } from './journal-gpu-model.ts';
+import type { GridZoomTarget } from './journal-gpu-model.ts';
+import type { GridContext } from './journal-webgl.ts';
 
 export type Selection = PhotoRef & { preview?: Blob };
-export const photoIdentity = (photo: PhotoRef) => JSON.stringify([photo.library, photo.asset.id]);
+export { photoIdentity } from './journal-images.ts';
 
 function focusTile(scroller: HTMLDivElement, index: number) {
   const button = scroller.querySelector<HTMLButtonElement>(`[data-photo-index="${index}"]`);
@@ -187,6 +192,15 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const scope = useMemo<PhotoScope>(() => ({ library, album, order: 'newest' }), [library, album]);
   const scroller = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
+  const gpuCanvas = useRef<HTMLCanvasElement>(null);
+  const gpuMarks = useRef<HTMLDivElement>(null);
+  const gpu = useRef<JournalGpu>(null);
+  const [renderer, setRenderer] = useState<GridContext['name'] | 'dom' | 'pending'>('pending');
+  const [gpuDemand, setGpuDemand] = useState<GpuDemand | null>(null);
+  const useGpu = renderer === 'webgl2' || renderer === 'webgl';
+  const [resolution, setResolution] = useState(() => window.devicePixelRatio || 1);
+  const lastScrollPublish = useRef(0);
+  const [accessibleRows, setAccessibleRows] = useState(3);
   const surface = useRef<HTMLDivElement>(null);
   const ghost = useRef<HTMLDivElement | null>(null);
   const pinch = useRef<Pinch | null>(null);
@@ -266,6 +280,8 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const available = album ? data?.pages.total ?? null : index.indexed;
   const total = album ? data?.pages.total ?? null : index.total ?? Math.max(data?.pages.total ?? 0, index.indexed);
   const showCount = Math.min(total ?? columns * 4, available ?? Infinity);
+  const count = total ?? showCount;
+  const track = gridScrollTrack(count, geometry, leading, measure.height);
   const rendered = gridWindow((total ?? columns * 4) + leading, columns, stride, position.top, measure.height,
     zoom.level >= 3 ? 1 : 2);
   const firstIndex = atRow(rendered.first);
@@ -295,7 +311,9 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const stagedEnd = stagedWindow ? Math.min(showCount, stagedWindow.end * stagedGeometry!.columns - stage!.leading) : 0;
   // The index count can be unknown for an album. Open its first page to size the grid.
   const offsets = [...new Set([
-    ...targetPage, ...adjacent, ...(total === null ? [0] : []), ...visiblePages, ...pageOffsets(stagedStart, stagedEnd, showCount),
+    ...targetPage, ...adjacent, ...(total === null ? [0] : []),
+    ...pageOffsets(gpuDemand?.first ?? 0, gpuDemand?.end ?? 0, showCount),
+    ...visiblePages, ...pageOffsets(stagedStart, stagedEnd, showCount),
     ...pageOffsets(atRow(rendered.start), atRow(rendered.stop), showCount, position.backwards),
     ...(focus === null ? [] : pageOffsets(focus, focus + 1, showCount)),
     ...(position.idle ? pageOffsets(atRow(position.backwards ? rendered.behind : rendered.end),
@@ -310,31 +328,44 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     return asset ? { library, asset } : null;
   };
   const pageVersion = data?.pages.version;
-  const sharpPixels = zoom.level === 0 ? Math.ceil(tile * (devicePixelRatio || 1)) : 0;
+  const sharpPixels = zoom.level === 0 ? Math.ceil(tile * resolution) : 0;
   const requests = useMemo(() => new WeakMap<Asset, ThumbnailRequest | null>(), [library, sharpPixels]);
+  const gpuPhotos = useMemo(() => new WeakMap<Asset, ReturnType<typeof gpuPhoto>>(), [library, sharpPixels]);
+  function gpuPhotoFor(asset: Asset) {
+    let photo = gpuPhotos.get(asset);
+    if (!photo) {
+      photo = gpuPhoto({ library, asset }, sharpPixels);
+      gpuPhotos.set(asset, photo);
+    }
+    return photo;
+  }
   function requestFor(photo: PhotoRef) {
     if (!requests.has(photo.asset)) requests.set(photo.asset, gridThumbnail(photo, sharpPixels));
     return requests.get(photo.asset);
   }
   function thumbnailBlob(photo: PhotoRef) {
     const request = gridThumbnail(photo, 0, true);
-    return request?.version === 'thumb' ? data?.images.get(request.key)?.blob : undefined;
+    if (!request) return;
+    return data?.images.get(request.key)?.blob ?? (useGpu ? data?.images.get(denseThumbnail(request).key)?.blob : undefined);
   }
 
+  const edge = settledThumbnailEdge(measure.width, measure.height, zoom.level);
   useEffect(() => {
     if (!data) return;
+    if (renderer === 'pending') return;
     const range = (start: number, end: number, reverse = false) => {
       const requests: ThumbnailRequest[] = [];
       for (let at = start; at < Math.min(end, showCount); at++) {
         const photo = photoAt(at);
-        const request = photo && requestFor(photo);
+        const request = photo && (useGpu ? textureRequest(gpuPhotoFor(photo.asset), gpuDemand?.edge ?? edge) : requestFor(photo));
         if (request) requests.push(request);
       }
       return reverse ? requests.reverse() : requests;
     };
-    const foreground = [...range(firstIndex, visibleEnd, position.backwards), ...range(stagedStart, stagedEnd)];
+    const foreground = gpuDemand ? range(gpuDemand.first, gpuDemand.end)
+      : [...range(firstIndex, visibleEnd, position.backwards), ...range(stagedStart, stagedEnd)];
     let background: ThumbnailRequest[] = [];
-    if (position.idle) {
+    if (position.idle && !gpuDemand) {
       // At high densities, prefetch at most one metadata page of thumbnails.
       const max = zoom.level >= 3 ? PAGE_SIZE : Infinity;
       background = position.backwards
@@ -343,7 +374,56 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     }
     data.images.setTargets(foreground, background);
   }, [data, pageVersion, requests, zoom.level, columns, leading, firstIndex, visibleEnd, stagedStart, stagedEnd, showCount, position.backwards, position.idle,
-    rendered.ahead, rendered.behind, rendered.start, rendered.stop]);
+    rendered.ahead, rendered.behind, rendered.start, rendered.stop, renderer, edge, gpuDemand, gpuPhotos]);
+
+  useLayoutEffect(() => {
+    const driver = new JournalGpu(gpuCanvas.current!, scroller.current!, gpuMarks.current!);
+    gpu.current = driver;
+    return () => { driver.dispose(); gpu.current = null; };
+  }, []);
+
+  function commitGpuZoom(target: GridZoomTarget) {
+    const element = scroller.current!;
+    const nextTrack = gridScrollTrack(count, target.geometry, target.leading, measure.height);
+    canvas.current!.style.height = `${nextTrack.height}px`;
+    element.style.setProperty('--grid-scroll-scale', String(nextTrack.scale));
+    element.scrollTop = target.top / nextTrack.scale;
+    const top = element.scrollTop * nextTrack.scale;
+    lastTop.current = top;
+    lastScrollPublish.current = 0;
+    clearTimeout(idleTimer.current);
+    setAccessibleRows(3);
+    setJump(null);
+    setPosition({ top, backwards: false, idle: true });
+    setZoom({ level: target.level, leading: target.leading, offset: 0, spacer: null });
+    if (zoom.level !== target.level) saveGridLevel(target.level);
+  }
+
+  useLayoutEffect(() => {
+    gpu.current?.configure({
+      ...measure, count, available: showCount, level: zoom.level, leading, trackScale: useGpu ? track.scale : 1,
+      selecting, selection, asset: at => data?.pages.at(at), images: data?.images, photo: gpuPhotoFor,
+      onCommit: commitGpuZoom,
+      onDemand: demand => startTransition(() => setGpuDemand(demand)),
+      onReady: name => {
+        const focused = tileIndex(document.activeElement);
+        if (Number.isInteger(focused)) focusRequest.current = focused;
+        setRenderer(name ?? 'dom');
+        // Context loss and restoration share the settled layout. Convert the
+        // native scroll offset if the GPU had compressed a very tall track.
+        const element = scroller.current!;
+        const previousScale = useGpu ? track.scale : 1;
+        const nextScale = name ? track.scale : 1;
+        if (previousScale !== nextScale) {
+          const top = element.scrollTop * previousScale;
+          canvas.current!.style.height = `${name ? track.height : canvasHeight}px`;
+          element.scrollTop = top / nextScale;
+        }
+      },
+      onResolution: setResolution,
+    });
+  });
+  useEffect(() => { gpu.current?.start(); }, []);
 
   useEffect(() => {
     if (!viewing || viewTarget === null) return;
@@ -399,7 +479,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     }
     if (focusRequest.current === null) return;
     if (scroller.current && focusTile(scroller.current, focusRequest.current)) focusRequest.current = null;
-  }, [revision, position.top, focus, columns, viewing]);
+  }, [revision, position.top, focus, columns, viewing, renderer]);
 
   const band = gridBand(rendered.start, rendered.rows, stride, measure.height);
   const base = band.start * stride;
@@ -408,7 +488,6 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const end = Math.min(atRow(rendered.stop), total ?? columns * 4);
   const zoomWindow = useRef({ start, end });
   zoomWindow.current = { start, end };
-  const count = total ?? showCount;
   const place = (level: number, session: Pinch) => ({
     level, ...anchorGrid(gridGeometry(measure.width, level), session.anchor, session.point, count, measure.height),
   });
@@ -619,13 +698,17 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     settle(session);
   }
 
-  const gestures: GridGestures = { begin: beginPinch, move: movePinch, end: endPinch };
+  const gestures: GridGestures = useGpu ? {
+    begin: point => gpu.current?.begin(point) ?? false,
+    move: (point, ratio) => gpu.current?.move(point, ratio),
+    end: cancelled => gpu.current?.end(cancelled),
+  } : { begin: beginPinch, move: movePinch, end: endPinch };
   useGridGestures(scroller, gestures);
 
   function changeZoom(steps: number) {
     const level = gridLevel(zoom.level + steps);
     const element = scroller.current;
-    if (!element || level === zoom.level || pinch.current) return;
+    if (!element || !useGpu && (level === zoom.level || pinch.current)) return;
     const point = { x: measure.width / 2, y: measure.height / 2 };
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && focused.dataset.photoIndex && element.contains(focused)) {
@@ -634,6 +717,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
       point.x = box.left + box.width / 2 - bounds.left;
       point.y = box.top + box.height / 2 - bounds.top;
     }
+    if (useGpu) { gpu.current?.step(steps, point); return; }
     if (!beginPinch(point)) return;
     const session = pinch.current!;
     session.ended = true;
@@ -659,6 +743,32 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   }, []);
 
   function onScroll() {
+    if (useGpu) {
+      const driver = gpu.current;
+      if (!driver || driver.zooming) return;
+      const top = driver.top;
+      if (Math.abs(top - lastTop.current) < 1) return;
+      driver.invalidate();
+      const backwards = top < lastTop.current;
+      lastTop.current = top;
+      // The canvas follows every native scroll frame. Page requests, dates
+      // and accessibility nodes can follow at a lower rate during momentum.
+      const publish = (top: number, idle: boolean) => {
+        startTransition(() => {
+          setJump(previous => previous?.row === Math.floor(top / stride) ? previous : null);
+          setPosition({ top, backwards, idle });
+          if (!idle) setAccessibleRows(3);
+        });
+      };
+      clearTimeout(idleTimer.current);
+      idleTimer.current = setTimeout(() => publish(driver.top, true), 130);
+      const now = performance.now();
+      if (now - lastScrollPublish.current >= 85) {
+        lastScrollPublish.current = now;
+        publish(top, false);
+      }
+      return;
+    }
     if (!scroller.current || frame.current || pinch.current || scrollSync.current) return;
     frame.current = requestAnimationFrame(() => {
       frame.current = 0;
@@ -684,14 +794,27 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
 
   function jumpToMonth(choice: number) {
     const month = months[choice];
-    if (!month || !scroller.current) return;
-    scrollSync.current?.();
+    const element = scroller.current;
+    if (!month || !element) return;
+    if (useGpu) {
+      gpu.current?.interrupt();
+      lastScrollPublish.current = 0;
+    } else scrollSync.current?.();
     surface.current?.getAnimations().forEach(animation => animation.cancel());
     forgetGhost();
     setZoomTiles(null);
     setStage(null);
-    scroller.current.scrollTop = monthJump({ ...month, offset: month.offset + leading }, columns, stride);
-    setJump({ offset: month.offset, row: Math.floor(scroller.current.scrollTop / stride) });
+    const scale = useGpu ? track.scale : 1;
+    element.scrollTop = monthJump({ ...month, offset: month.offset + leading }, columns, stride) / scale;
+    const top = element.scrollTop * scale;
+    if (useGpu) {
+      clearTimeout(idleTimer.current);
+      setAccessibleRows(3);
+      setPosition({ top, backwards: top < lastTop.current, idle: true });
+      lastTop.current = top;
+      gpu.current?.invalidate();
+    }
+    setJump({ offset: month.offset, row: Math.floor(top / stride) });
   }
 
   function activateTile(at: number) {
@@ -700,7 +823,8 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     const action = tileAction(selecting, photo.asset.kind === 'video');
     if (action === 'select') {
       const request = requestFor(photo);
-      onToggle({ ...photo, preview: request ? data?.images.get(request.key)?.blob : undefined });
+      const preview = (request && data?.images.get(request.key)?.blob) || thumbnailBlob(photo);
+      onToggle({ ...photo, preview });
     }
     if (action === 'view' && scroller.current) {
       // Give the native dialog an opener even on browsers that don't focus
@@ -718,10 +842,12 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     const element = scroller.current;
     if (destination === undefined || !element) return;
     event.preventDefault();
+    if (useGpu) gpu.current?.interrupt();
     const next = Math.min(showCount - 1, Math.max(0, destination));
     const top = rowOf(next) * stride;
-    if (top < element.scrollTop) element.scrollTop = top;
-    if (top + tile > element.scrollTop + measure.height) element.scrollTop = Math.max(0, top + tile - measure.height);
+    const scale = useGpu ? track.scale : 1;
+    if (top < element.scrollTop * scale) element.scrollTop = top / scale;
+    if (top + tile > element.scrollTop * scale + measure.height) element.scrollTop = Math.max(0, top + tile - measure.height) / scale;
     focusRequest.current = next;
     setFocus(next);
     if (focusTile(element, next)) focusRequest.current = null;
@@ -740,14 +866,37 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const issue = data?.pages.issue(total === null ? [0] : visiblePages);
   const held = pinch.current?.held;
   const indices = useMemo(() => {
+    if (renderer !== 'dom') return [];
     const items = new Set(zoomTiles ?? Array.from({ length: end - start }, (_, i) => start + i));
     for (const at of held ?? []) if (at < showCount) items.add(at);
     if (focus !== null && focus < showCount) items.add(focus);
     return [...items].sort((a, b) => a - b);
-  }, [start, end, zoomTiles, focus, showCount, held]);
+  }, [start, end, zoomTiles, focus, showCount, held, renderer]);
+  const visibleRows = Math.max(0, rendered.end - rendered.first);
+  const accessStep = Math.max(1, Math.floor(60 / columns));
+  useEffect(() => {
+    if (!useGpu || !position.idle || accessibleRows >= visibleRows) return;
+    const timer = setTimeout(() => startTransition(() => setAccessibleRows(rows => rows + accessStep)), 48);
+    return () => clearTimeout(timer);
+  }, [useGpu, position.idle, visibleRows, accessibleRows, accessStep]);
+  const accessibleEnd = Math.min(visibleEnd, atRow(rendered.first + accessibleRows));
+  const accessIndices = useMemo(() => {
+    if (!useGpu) return [];
+    const result = Array.from({ length: Math.max(0, accessibleEnd - firstIndex) }, (_, i) => firstIndex + i);
+    if (focus !== null && focus < showCount && (focus < firstIndex || focus >= accessibleEnd)) {
+      // Keep the focused row mounted while a keyboard or assistive
+      // technology user moves through the virtual window.
+      const first = Math.max(0, Math.floor((focus + leading) / columns) * columns - leading);
+      for (let at = first; at < Math.min(showCount, first + columns); at++) {
+        if (at < firstIndex || at >= accessibleEnd) result.push(at);
+      }
+      result.sort((a, b) => a - b);
+    }
+    return result;
+  }, [useGpu, accessibleEnd, firstIndex, focus, showCount, columns, leading]);
   const filling = zoomTiles && indices.filter(at => at >= firstIndex && at < visibleEnd).length < visibleEnd - firstIndex;
   const firstTab = focus !== null && photoAt(focus) ? focus
-    : indices.find(at => at >= firstIndex && at < visibleEnd && photoAt(at));
+    : (useGpu ? accessIndices : indices).find(at => at >= firstIndex && at < visibleEnd && photoAt(at));
 
   return <section className="pa-journal__browser" aria-label={album ? 'Album photos' : 'Library photos'}>
     <div className="pa-journal__date-bar">
@@ -776,10 +925,16 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     </div>}
     {total === 0 && !gathering && !issue && <p className="pa-journal__quiet-text">{album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}</p>}
     <div className="pa-journal__grid-area">
-      <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll}
+      <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll} data-grid-renderer={renderer}
+        style={{ '--grid-scroll-scale': useGpu ? track.scale : 1 } as CSSProperties}
         onClick={event => {
           const at = tileIndex(event.target);
           if (Number.isInteger(at)) activateTile(at);
+          else if (useGpu && event.target === gpuCanvas.current) {
+            const bounds = gpuCanvas.current.getBoundingClientRect();
+            const hit = gpu.current?.hit({ x: event.clientX - bounds.left, y: event.clientY - bounds.top });
+            if (hit !== null && hit !== undefined) activateTile(hit);
+          }
         }}
         onKeyDown={event => {
           const at = tileIndex(event.target);
@@ -793,9 +948,27 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
           if (!event.currentTarget.contains(event.relatedTarget)) setFocus(null);
         }}>
         <div className={`pa-journal__canvas${tile <= 26 ? ' is-compact' : ''}`} ref={canvas} style={{
-          height: zoom.spacer ?? canvasHeight,
+          height: useGpu ? track.height : zoom.spacer ?? canvasHeight,
         }}>
-          <div className={`pa-journal__grid-layer${zoom.level >= 3 ? ' is-dense' : ''}${pinch.current && !pinch.current.reduced ? ' is-zooming' : ''}${filling ? ' is-filling' : ''}`} ref={surface} style={{
+          <div className="pa-journal__gpu-stage" aria-hidden="true" hidden={!useGpu}>
+            <canvas ref={gpuCanvas} className="pa-journal__gpu-canvas" data-no-sidebar-swipe data-no-secondary-panel-swipe
+              style={{ height: measure.height }} />
+            <div ref={gpuMarks} className="pa-journal__gpu-marks" />
+          </div>
+          {useGpu && <div className="pa-journal__gpu-access" style={{
+            top: base + position.top / track.scale - position.top, height: Math.max(0, (band.end - band.start) * stride),
+          }}>
+            {accessIndices.map(at => {
+              const photo = photoAt(at);
+              if (!photo) return null;
+              const order = selecting ? selection.get(photoIdentity(photo)) ?? 0 : 0;
+              const slot = at + leading;
+              return <CanvasTileButton key={photo.asset.id} at={at} photo={photo.asset} label={photoLabel(photo)}
+                x={slot % columns * stride} y={(Math.floor(slot / columns) - band.start) * stride} size={tile}
+                order={order} selecting={selecting} tab={at === firstTab} />;
+            })}
+          </div>}
+          {renderer === 'dom' && <div className={`pa-journal__grid-layer${zoom.level >= 3 ? ' is-dense' : ''}${pinch.current && !pinch.current.reduced ? ' is-zooming' : ''}${filling ? ' is-filling' : ''}`} ref={surface} style={{
             top: base + zoom.offset, height: Math.max(0, (band.end - band.start) * stride),
             '--tile': `${tile}px`, '--tile-box': `${tileBox}px`, '--tile-scale': tile / tileBox, '--stride': `${stride}px`,
           } as CSSProperties}>
@@ -811,7 +984,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
                 images={data?.images} keyVersion={request?.key}
                 order={order} selecting={selecting} tab={at === firstTab} />;
             })}
-          </div>
+          </div>}
         </div>
       </div>
       <Timeline months={months} active={activeMonth} onJump={jumpToMonth} />
@@ -823,6 +996,15 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
       onToggle={preview => onToggle({ ...viewing.photo, preview })} />}
   </section>;
 }
+
+const CanvasTileButton = memo(function CanvasTileButton({ at, photo, label, x, y, size, order, selecting, tab }: {
+  at: number; photo: Asset; label: string; x: number; y: number; size: number; order: number; selecting: boolean; tab: boolean;
+}) {
+  const video = photo.kind === 'video';
+  return <button type="button" className="pa-journal__gpu-tile" aria-label={label} data-photo-index={at}
+    aria-pressed={selecting && !video ? order > 0 : undefined} aria-disabled={selecting && video || undefined}
+    tabIndex={tab ? 0 : -1} style={{ width: size, height: size, transform: `translate(${x}px,${y}px)` }} />;
+});
 
 function useTileImage(images?: ThumbnailQueue, key?: string) {
   const ref = useRef<HTMLImageElement>(null);

@@ -7,9 +7,10 @@ import { chromium } from 'playwright';
 
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
-const pinchOnly = process.env.BB_REVIEW_PINCH_ONLY === '1';
+const gpuOnly = process.env.BB_REVIEW_GPU_ONLY === '1';
+const pinchOnly = gpuOnly || process.env.BB_REVIEW_PINCH_ONLY === '1';
 const baseline = process.env.BB_REVIEW_PINCH_BASELINE === '1';
-const pinchDiagnostics = process.env.BB_REVIEW_PINCH_DIAGNOSTICS === '1';
+const diagnose = process.env.BB_REVIEW_PINCH_DIAGNOSTICS === '1';
 const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? '/tmp/photos-rendered-review';
 const touchPoint = (x, y, id = 0) => ({ x, y, id });
 async function touchGesture(client, start, end) {
@@ -26,8 +27,15 @@ const photo = 'Café #1.png';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGKMAAAAASUVORK5CYII=', 'base64');
 await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch({ headless: true,
+  args: ['--enable-gpu', '--enable-unsafe-swiftshader', `--use-angle=${process.env.BB_REVIEW_ANGLE ?? 'swiftshader'}`],
   ...(process.env.BB_REVIEW_CHROME ? { executablePath: process.env.BB_REVIEW_CHROME } : {}) });
 try {
+  if (pinchOnly) {
+    const session = await browser.newBrowserCDPSession();
+    const { gpu } = await session.send('SystemInfo.getInfo');
+    console.log(JSON.stringify({ glRenderer: gpu.auxAttributes?.glRenderer, glVersion: gpu.auxAttributes?.glVersion }));
+    await session.detach();
+  }
   if (!pinchOnly) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1000 }, acceptDownloads: true });
     page.setDefaultTimeout(60_000);
@@ -209,6 +217,42 @@ try {
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',
       reducedMotion: mobile && !pinchOnly ? 'reduce' : 'no-preference',
     });
+    await context.addInitScript(({ pinchOnly, gpuOnly, forceWebGL1 }) => {
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      const instrumented = new WeakSet();
+      HTMLCanvasElement.prototype.getContext = function (name, ...args) {
+        if (!pinchOnly && /^webgl/.test(name)) return null;
+        if (forceWebGL1 && name === 'webgl2') return null;
+        const context = getContext.call(this, name, ...args);
+        if (context && /^webgl/.test(name) && this.classList.contains('pa-journal__gpu-canvas') && !instrumented.has(context)) {
+          instrumented.add(context);
+          window.journalContext = context;
+          window.journalUploads = 0;
+          const upload = context.texSubImage2D.bind(context);
+          context.texSubImage2D = (...args) => { upload(...args); window.journalUploads++; };
+          if (gpuOnly) {
+            const clear = context.clear.bind(context);
+            const bind = context.bindTexture.bind(context);
+            const allocate = context.texImage2D.bind(context);
+            const sizes = new WeakMap();
+            let bound;
+            context.clear = mask => { clear(mask); window.journalPaint = { total: 0, textured: 0 }; };
+            context.bindTexture = (target, texture) => { bind(target, texture); bound = texture; };
+            context.texImage2D = (...args) => { allocate(...args); sizes.set(bound, args[3]); };
+            const target = name === 'webgl2' ? context : context.getExtension('ANGLE_instanced_arrays');
+            const method = name === 'webgl2' ? 'drawArraysInstanced' : 'drawArraysInstancedANGLE';
+            const draw = target[method].bind(target);
+            target[method] = (mode, first, vertices, instances) => {
+              draw(mode, first, vertices, instances);
+              window.journalPaint.total += instances;
+              if (sizes.get(bound) > 1) window.journalPaint.textured += instances;
+            };
+          }
+        }
+        return context;
+      };
+      if (pinchOnly) localStorage.setItem('pa-photos-journal-grid-level', '0');
+    }, { pinchOnly, gpuOnly, forceWebGL1: process.env.BB_REVIEW_WEBGL1 === '1' });
     const page = await context.newPage();
     const client = await context.newCDPSession(page);
     const errors = [];
@@ -275,7 +319,7 @@ try {
       assert.ok(Number.isInteger(id) && id >= 0 && id < total);
       imageCalls.push(id);
       const seed = (id * 13 + Math.floor(id / 31)) % pictures.length;
-      if (pinchOnly) {
+      if (pinchOnly && !gpuOnly) {
         // Simulate the observed ~20 uncached previews/s with identical image
         // decode work for each version on both builds.
         const now = performance.now();
@@ -308,8 +352,15 @@ try {
       // Start away from the ends of the library, where native scroll limits
       // would otherwise prevent an exact vertical anchor.
       await scroller.evaluate(element => { element.scrollTop = Math.floor(element.scrollHeight * .34); });
-      await fillVisible();
-      await benchmarkPinch(page, client, scroller, mobile);
+      if (baseline) await page.waitForFunction(() => document.querySelector('.pa-journal__tile img.is-decoded'));
+      else {
+        await page.waitForFunction(() => ['webgl2', 'webgl'].includes(document.querySelector('.pa-journal__scroll')?.dataset.gridRenderer)
+          || document.querySelector('.pa-journal__scroll')?.dataset.gridRenderer === 'dom');
+        assert.equal(await scroller.getAttribute('data-grid-renderer'), process.env.BB_REVIEW_WEBGL1 === '1' ? 'webgl' : 'webgl2');
+        await page.waitForFunction(() => window.journalUploads >= 1);
+      }
+      if (gpuOnly) await reviewGpu(page, client, journal, scroller, width);
+      else await benchmarkPinch(page, client, scroller, mobile);
       assert.deepEqual(errors, []);
       await context.close();
       continue;
@@ -648,118 +699,297 @@ try {
   }
 } finally { await browser.close(); }
 
-async function benchmarkPinch(page, client, scroller, mobile) {
-  const counts = mobile ? [3, 5, 9, 15] : [6, 10, 18, 30];
-  const box = await scroller.boundingBox();
-  const x = Math.round(box.x + box.width * .46);
-  const y = Math.round(box.y + box.height * .42);
-  const waitForColumns = columns => page.waitForFunction(expected =>
-    parseInt(document.querySelector('.pa-journal__zoom [role=status]')?.textContent, 10) === expected, columns);
-  const begin = () => page.evaluate(async ({ x, y, diagnose }) => {
-    const frames = [], tasks = [], longFrames = [];
-    let frame;
-    function sample(time) { frames.push(time); frame = requestAnimationFrame(sample); }
-    const observer = new PerformanceObserver(list => tasks.push(...list.getEntries()));
-    observer.observe({ type: 'longtask' });
-    const frameObserver = new PerformanceObserver(list => longFrames.push(...list.getEntries()));
-    if (diagnose) frameObserver.observe({ type: 'long-animation-frame' });
-    const anchor = document.elementFromPoint(x, y)?.closest('[data-photo-index]');
-    const anchorImage = anchor?.querySelector('img');
-    const anchorSource = anchorImage?.getAttribute('src');
-    const release = { time: Infinity };
-    const onRelease = () => { release.time = performance.now(); };
-    const onWheel = event => { if (event.ctrlKey) onRelease(); };
-    const scroller = document.querySelector('.pa-journal__scroll');
-    scroller.addEventListener('touchend', onRelease, { capture: true });
-    scroller.addEventListener('wheel', onWheel, { capture: true });
-    window.pinchReview = () => {
-      cancelAnimationFrame(frame);
-      tasks.push(...observer.takeRecords());
-      observer.disconnect();
-      longFrames.push(...frameObserver.takeRecords());
-      frameObserver.disconnect();
-      scroller.removeEventListener('touchend', onRelease, true);
-      scroller.removeEventListener('wheel', onWheel, true);
-      const intervals = frames.slice(1).map((end, i) => ({ end, delta: end - frames[i] }));
-      const rounded = values => Math.round(Math.max(0, ...values) * 10) / 10;
-      return {
-        samples: intervals.length,
-        dropped: intervals.reduce((sum, { delta }) => sum + Math.max(0, Math.round(delta / (1000 / 60)) - 1), 0),
-        longestFrameMs: rounded(intervals.map(({ delta }) => delta)),
-        longestTaskMs: rounded(tasks.map(task => task.duration)),
-        releaseFrameMs: rounded(intervals.filter(({ end, delta }) =>
-          end >= release.time && end - delta <= release.time + 420).map(({ delta }) => delta)),
-        longFrames: longFrames.map(frame => ({ duration: Math.round(frame.duration),
-          scripts: frame.scripts.map(script => ({ name: script.invoker, duration: Math.round(script.duration),
-            layout: Math.round(script.forcedStyleAndLayoutDuration) })) })),
-        anchorKept: Boolean(anchor?.isConnected && anchor === document.querySelector(
-          `[data-photo-index="${anchor.dataset.photoIndex}"]`)),
-        imageKept: anchorSource ? anchorImage === anchor?.querySelector('img')
-          && anchorImage?.getAttribute('src') === anchorSource && anchorImage.isConnected : null,
-      };
-    };
-    await new Promise(resolve => requestAnimationFrame(time => { sample(time); resolve(); }));
-  }, { x, y, diagnose: pinchDiagnostics });
-
-  async function gesture(ratio, { steps = 22, name, throttle = 1, expected } = {}) {
-    await begin();
-    const radius = 145 / Math.max(1, ratio);
-    const points = t => {
-      const half = radius * ratio ** t;
-      return [touchPoint(x - half, y, 0), touchPoint(x + half, y, 1)];
-    };
-    if (mobile) await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(0) });
-    const move = step => mobile
+function zoomInput(client, mobile, { x, y }, ratio, steps) {
+  // Stay clear of the mobile host's edge-swipe navigation region.
+  const radius = 115 / Math.max(1, ratio);
+  const points = fraction => {
+    const half = radius * ratio ** fraction;
+    return [touchPoint(x - half, y, 0), touchPoint(x + half, y, 1)];
+  };
+  return {
+    start: () => mobile && client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(0) }),
+    move: step => mobile
       ? client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(step / steps) })
       : client.send('Input.dispatchMouseEvent', {
         type: 'mouseWheel', x, y, modifiers: 2, deltaX: 0, deltaY: -Math.log(ratio) / (.006 * steps),
-      });
-    if (name) {
-      for (let step = 1; step <= steps; step++) {
-        await move(step);
-        // Capture on a separate pass so screenshot encoding can't skew the benchmark.
-        if (step === Math.floor(steps * .72)) {
-          assert.equal(await scroller.locator('.pa-journal__grid-layer:not(.pa-journal__grid-ghost)')
-            .evaluate(el => el.classList.contains('is-zooming') && !!el.style.transform), true);
-          await page.screenshot({ path: `${artifacts}/journal5-${name}-mid-${mobile ? 390 : 1280}.png`, scale: 'css' });
-        }
-      }
-    } else {
-      // Keep input arriving at a trackpad-like cadence during renderer stalls.
-      // Waiting for each renderer acknowledgement can split a wheel gesture.
-      await Promise.all(Array.from({ length: steps }, (_, i) => delay(i * 26).then(() => move(i + 1))));
-    }
-    if (mobile) await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-    await page.waitForTimeout(500);
-    if (name) await page.screenshot({ path: `${artifacts}/journal5-${name}-settled-${mobile ? 390 : 1280}.png`, scale: 'css' });
-    const { longFrames, ...metrics } = await page.evaluate(() => window.pinchReview());
-    if (pinchDiagnostics && longFrames.length) console.log(JSON.stringify({ longFrames }));
-    if (!name) console.log(JSON.stringify({ pinch: baseline ? 'before' : 'after',
-      width: mobile ? 390 : 1280, throttle, direction: ratio < 1 ? 'out' : 'in', span: steps,
-      columns: parseInt(await page.locator('.pa-journal__zoom [role=status]').textContent(), 10), ...metrics }));
-    if (expected !== undefined) await waitForColumns(expected);
-    if (!baseline) {
-      assert.equal(metrics.anchorKept, true, 'Anchor button survives the zoom');
-      if (metrics.imageKept !== null) assert.equal(metrics.imageKept, true, 'A painted anchor keeps its decoded source');
-    }
+      }),
+    end: () => mobile && client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
+  };
+}
+
+async function columnsShown(page) {
+  return parseInt(await page.locator('.pa-journal__zoom [role=status]').textContent(), 10);
+}
+function waitForColumns(page, columns) {
+  return page.waitForFunction(expected =>
+    parseInt(document.querySelector('.pa-journal__zoom [role=status]')?.textContent, 10) === expected, columns);
+}
+function reviewPoint(box) {
+  return { x: Math.round(box.x + box.width * .48), y: Math.round(box.y + box.height * .42) };
+}
+
+async function benchmarkPinch(page, client, scroller, mobile) {
+  const before = baseline ? 'before' : 'after';
+  const width = mobile ? 390 : 1280;
+  const box = await scroller.boundingBox();
+  const point = reviewPoint(box);
+  const count = await columnsShown(page);
+  const dense = mobile ? 15 : 30;
+  const results = [];
+  const trace = [];
+  client.on('Tracing.dataCollected', event => trace.push(...event.value));
+  await client.send('Tracing.start', {
+    categories: `toplevel,blink.user_timing${diagnose ? ',devtools.timeline,v8' : ''}`, transferMode: 'ReportEvents',
+  });
+
+  async function measure(kind, throttle, crossings, run) {
+    const tag = `journal6-${kind}-${throttle}`;
+    await page.evaluate(async tag => {
+      const frames = [], longTasks = [];
+      let raf;
+      const sample = time => { frames.push(time); raf = requestAnimationFrame(sample); };
+      const observer = new PerformanceObserver(list => longTasks.push(...list.getEntries()));
+      observer.observe({ type: 'longtask' });
+      await new Promise(resolve => requestAnimationFrame(time => {
+        performance.mark(tag + '-start');
+        sample(time);
+        resolve();
+      }));
+      window.journalMeasure = () => {
+        performance.mark(tag + '-end');
+        cancelAnimationFrame(raf);
+        longTasks.push(...observer.takeRecords());
+        observer.disconnect();
+        const deltas = frames.slice(1).map((time, index) => time - frames[index]);
+        const round = duration => Math.round(duration * 10) / 10;
+        return {
+          samples: deltas.length,
+          dropped: deltas.reduce((sum, delta) => sum + Math.max(0, Math.round(delta / (1000 / 60)) - 1), 0),
+          worstFrameMs: round(Math.max(0, ...deltas)),
+          p95FrameMs: round(deltas.sort((a, b) => a - b)[Math.floor(deltas.length * .95)] ?? 0),
+          longTasks: longTasks.length,
+          longestLongTaskMs: round(Math.max(0, ...longTasks.map(task => task.duration))),
+        };
+      };
+    }, tag);
+    const extra = await run();
+    const metrics = await page.evaluate(() => window.journalMeasure());
+    results.push({ build: before, width, kind, throttle, crossings, ...extra, ...metrics, tag });
   }
 
+  const distance = mobile ? .052 : .055;
   for (const throttle of [1, 4]) {
     await client.send('Emulation.setCPUThrottlingRate', { rate: throttle });
-    // Compare adjacent levels with the same input on both builds. The old
-    // touch recognizer can advance at most two levels in a single pinch.
-    for (const [from, to] of [[0, 1], [1, 2], [2, 3], [3, 2], [2, 1], [1, 0]]) {
-      await gesture(to > from ? .64 : 1 / .64, { throttle, expected: counts[to] });
+    for (const [direction, ratio, target] of [['out', distance, dense], ['in', 1 / distance, count]]) {
+      await measure(`pinch-${direction}`, throttle, 4, async () => {
+        const steps = 52;
+        const input = zoomInput(client, mobile, point, ratio, steps);
+        await input.start();
+        // Feed input independently of the renderer's acknowledgements.
+        await Promise.all(Array.from({ length: steps }, (_, i) => delay(i * 22).then(() => input.move(i + 1))));
+        await input.end();
+        await delay(450);
+        await waitForColumns(page, target);
+      });
+      if (direction === 'out') {
+        await delay(500);
+        await measure('dense-fling', throttle, 0, async () => {
+          const from = await scroller.evaluate(el => el.scrollTop);
+          if (mobile) {
+            const fromY = Math.round(box.y + box.height * .83);
+            const toY = Math.round(box.y + box.height * .20);
+            await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [touchPoint(point.x, fromY)] });
+            for (let step = 1; step <= 9; step++) {
+              await delay(14);
+              await client.send('Input.dispatchTouchEvent', {
+                type: 'touchMove', touchPoints: [touchPoint(point.x, fromY + (toY - fromY) * (step / 9) ** 1.25)],
+              });
+            }
+            await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          } else await client.send('Input.synthesizeScrollGesture', {
+            x: point.x, y: point.y, yDistance: -1050, speed: 3300, preventFling: false, gestureSourceType: 'mouse',
+          });
+          await delay(950);
+          const to = await scroller.evaluate(el => el.scrollTop);
+          assert.ok(to - from >= (mobile ? 200 : 800), `Native scroll moved only ${Math.round(to - from)}px`);
+          return { movedPx: Math.round(to - from) };
+        });
+        await scroller.evaluate((el, top) => { el.scrollTop = top; },
+          await scroller.evaluate(el => Math.floor(el.scrollHeight * .34)));
+        await delay(500);
+      }
     }
-    if (!baseline) {
-      await gesture(.2, { steps: 48, throttle, expected: counts[3] });
-      await gesture(5, { steps: 48, throttle, expected: counts[0] });
-    }
+    await delay(650);
   }
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-  if (!baseline && process.env.BB_REVIEW_PINCH_SCREENSHOTS !== '0') {
-    await page.waitForFunction(() => document.querySelector('.pa-journal__grid-layer:not(.pa-journal__grid-ghost) button:not([hidden]) img.is-decoded'));
-    await gesture(.2, { steps: 48, name: 'zoom-out', expected: counts[3] });
-    await gesture(5, { steps: 48, name: 'zoom-in', expected: counts[0] });
+  const done = new Promise(resolve => client.once('Tracing.tracingComplete', resolve));
+  await client.send('Tracing.end');
+  await done;
+  const marks = new Map(trace.filter(event => event.cat === 'blink.user_timing' && event.name.startsWith('journal6-'))
+    .map(event => [event.name, event]));
+  const renderer = marks.get(results[0].tag + '-start');
+  assert.ok(renderer, 'Missing renderer trace markers');
+  const tasks = trace.filter(event => event.pid === renderer.pid && event.tid === renderer.tid && event.ph === 'X'
+    && (event.name === 'RunTask' || event.name === 'ThreadControllerImpl::RunTask'));
+  assert.ok(tasks.length, 'Missing renderer main-thread tasks');
+  for (const { tag, ...metrics } of results) {
+    const start = marks.get(tag + '-start').ts;
+    const end = marks.get(tag + '-end').ts;
+    const longest = tasks.filter(task => task.ts < end && task.ts + task.dur > start)
+      .reduce((max, task) => (max?.dur ?? 0) < task.dur ? task : max, null);
+    const longestTaskMs = Math.round((longest?.dur ?? 0) / 100) / 10;
+    console.log(JSON.stringify({ ...metrics, longestTaskMs,
+      droppedPerLevel: metrics.crossings ? metrics.dropped / metrics.crossings : undefined }));
+    if (diagnose && longest) {
+      const work = trace.filter(event => event.pid === renderer.pid && event.tid === renderer.tid &&
+        event.ph === 'X' && event.ts >= longest.ts && event.ts + event.dur <= longest.ts + longest.dur && event !== longest)
+        .sort((a, b) => b.dur - a.dur).slice(0, 15)
+        .map(event => ({ name: event.name, fn: event.args?.data?.functionName, type: event.args?.data?.type,
+          ms: Math.round(event.dur / 100) / 10 }));
+      console.log(JSON.stringify({ diagnosticFor: tag, task: longest.name, work }));
+    }
   }
+}
+
+async function reviewGpu(page, client, journal, scroller, width) {
+  const mobile = width === 390;
+  const shot = name => page.screenshot({ path: `${artifacts}/journal6-${name}-${width}.png`, scale: 'css' });
+  const canvas = scroller.locator('.pa-journal__gpu-canvas');
+  const point = reviewPoint(await canvas.boundingBox());
+  const start = await columnsShown(page);
+  const dense = mobile ? 15 : 30;
+  const ratio = mobile ? .052 : .055;
+  const coordinate = async tile => {
+    const box = await tile.boundingBox();
+    const view = await canvas.boundingBox();
+    assert.ok(box);
+    return { x: box.x + box.width / 2, y: (Math.max(box.y, view.y) + Math.min(box.y + box.height, view.y + view.height)) / 2 };
+  };
+  const clickPoint = async ({ x, y }) => {
+    await page.evaluate(({ x, y }) => {
+      if (!document.elementFromPoint(x, y)?.matches('canvas.pa-journal__gpu-canvas')) throw new Error('Point did not hit the canvas');
+    }, { x, y });
+    if (mobile) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+  };
+  async function captureZoom(size, expected, direction) {
+    const steps = 26;
+    const before = await canvas.boundingBox();
+    const input = zoomInput(client, mobile, point, size, steps);
+    await input.start();
+    for (let step = 1; step <= 12; step++) await input.move(step);
+    assert.equal(await scroller.getAttribute('data-grid-zooming'), '');
+    assert.ok(Math.abs((await canvas.boundingBox()).x - before.x) < 1, 'BB stays in place during the grid gesture');
+    const screenshot = shot(`zoom-${direction}-mid`);
+    for (let step = 13; step <= steps; step++) {
+      await delay(28);
+      await input.move(step);
+    }
+    await screenshot;
+    await input.end();
+    await waitForColumns(page, expected);
+    await page.waitForFunction(() => !document.querySelector('.pa-journal__scroll').hasAttribute('data-grid-zooming'));
+    await shot(`zoom-${direction}-settled`);
+  }
+  async function filled(fraction) {
+    try {
+      await page.waitForFunction(fraction =>
+        window.journalPaint?.total > 0 && window.journalPaint.textured / window.journalPaint.total >= fraction,
+      fraction, { timeout: 75_000 });
+    } catch (error) {
+      const paint = await page.evaluate(() => ({
+        ...window.journalPaint, uploads: window.journalUploads,
+        accessibleTiles: document.querySelectorAll('.pa-journal__gpu-tile').length,
+      }));
+      throw new Error(`GPU preview did not reach ${fraction} textured coverage at ${width}px (${JSON.stringify(paint)})`, { cause: error });
+    }
+  }
+  await captureZoom(ratio, dense, 'out');
+  await filled(.92);
+  assert.equal(await page.evaluate(() => window.journalContext.getError()), 0);
+  await shot('densest');
+  assert.equal(await canvas.count(), 1);
+  assert.equal(await journal.locator('.pa-journal__grid-layer').count(), 0);
+  await captureZoom(1 / ratio, start, 'in');
+  await filled(.99);
+
+  const midpoint = await page.waitForFunction(({ x, y }) => [...document.querySelectorAll('button[data-photo-index]')].find(element => {
+    const rect = element.getBoundingClientRect();
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+  })?.dataset.photoIndex, point).then(handle => handle.jsonValue());
+  const tile = journal.locator(`[data-photo-index="${midpoint}"]`);
+  const location = await coordinate(tile);
+  await page.waitForTimeout(370);
+  await clickPoint(location);
+  const viewer = page.getByRole('dialog', { name: 'Photo viewer' });
+  const full = viewer.locator('.pa-journal__viewer-full');
+  await full.waitFor();
+  await full.evaluate(async img => { await Promise.allSettled(img.getAnimations().map(animation => animation.finished)); });
+  await shot('viewer');
+  await page.keyboard.press('Escape');
+  await viewer.waitFor({ state: 'hidden' });
+  await page.waitForFunction(at => document.activeElement?.dataset.photoIndex === at, midpoint);
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(expected => document.activeElement?.dataset.photoIndex === expected, String(Number(midpoint) + start));
+  await page.keyboard.press('ArrowUp');
+  await page.waitForFunction(at => document.activeElement?.dataset.photoIndex === at, midpoint);
+  await shot('keyboard-focus');
+
+  await journal.getByRole('button', { name: 'Select', exact: true }).click();
+  await clickPoint(await coordinate(tile));
+  assert.equal(await tile.getAttribute('aria-pressed'), 'true');
+  await journal.locator('.pa-journal__gpu-mark:not([hidden]) .pa-journal__badge:not([hidden])').waitFor();
+  await shot('select');
+  await clickPoint(await coordinate(tile));
+  assert.equal(await tile.getAttribute('aria-pressed'), 'false');
+  await journal.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.waitForTimeout(280);
+
+  const previous = await scroller.evaluate(el => el.scrollTop);
+  const lost = await page.evaluate(() => {
+    window.journalLoseContext = window.journalContext.getExtension('WEBGL_lose_context');
+    window.journalLoseContext?.loseContext();
+    return !!window.journalLoseContext;
+  });
+  if (lost) {
+    await page.waitForFunction(() => document.querySelector('.pa-journal__scroll').dataset.gridRenderer === 'dom');
+    await journal.locator('.pa-journal__tile img.is-decoded').first().waitFor();
+    await shot('dom-fallback');
+    await page.evaluate(() => window.journalLoseContext.restoreContext());
+    await page.waitForFunction(() => document.querySelector('.pa-journal__scroll').dataset.gridRenderer.startsWith('webgl'));
+    assert.equal(await scroller.evaluate(el => el.scrollTop), previous);
+  }
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await journal.getByRole('button', { name: 'Zoom out', exact: true }).click();
+  await waitForColumns(page, mobile ? 3 : 6);
+  assert.equal(await scroller.getAttribute('data-grid-zooming'), null);
+  const oldWidth = (await canvas.boundingBox()).width;
+  await page.setViewportSize({ width: mobile ? 680 : 1000, height: mobile ? 390 : 750 });
+  await page.waitForFunction(width => {
+    const canvas = document.querySelector('.pa-journal__gpu-canvas');
+    if (!canvas || !canvas.clientHeight || canvas.clientWidth === width) return false;
+    const ratio = Math.min(devicePixelRatio, 1.5, Math.sqrt(1_300_000 / (canvas.clientWidth * canvas.clientHeight)));
+    return canvas.width === Math.round(canvas.clientWidth * ratio) && canvas.height === Math.round(canvas.clientHeight * ratio);
+  }, oldWidth);
+  const layout = await canvas.evaluate(el => ({ width: el.clientWidth, height: el.clientHeight, framebuffer: el.width }));
+  assert.ok(layout.width > 0 && layout.height > 0 && layout.framebuffer >= layout.width);
+  async function waitForJump(index) {
+    await journal.locator(`[data-photo-index="${index}"]`).waitFor({ timeout: 10_000 }).catch(async error => {
+      const state = await scroller.evaluate(el => ({
+        top: el.scrollTop, width: el.clientWidth,
+        indices: Array.from(el.querySelectorAll('[data-photo-index]')).map(tile => Number(tile.dataset.photoIndex)).slice(0, 8),
+        date: el.closest('.pa-journal__browser')?.querySelector('.pa-journal__date-bar')?.textContent,
+      }));
+      throw new Error(`Jump to ${index} at ${width}px did not reach its row (${JSON.stringify(state)})`, { cause: error });
+    });
+  }
+  await journal.getByLabel('Jump to month').selectOption('87', { force: true });
+  await waitForJump(8700);
+  await journal.getByRole('slider', { name: 'Scrub by month' }).press('ArrowDown');
+  await waitForJump(8800);
+  await journal.getByRole('button', { name: 'Albums' }).click();
+  await journal.getByRole('button', { name: 'Empty' }).click();
+  await journal.getByText('There are no photos in this album yet.').waitFor();
+  console.log(JSON.stringify({ width, renderer: await scroller.getAttribute('data-grid-renderer'), restoredContext: lost, resize: layout }));
 }

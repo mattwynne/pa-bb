@@ -32,4 +32,8 @@ In a conversation, the assistant can use `grain_list_tools` to discover the conn
 
 Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
 
+The Journal uses WebGL2, WebGL1 with instancing, or the HTML grid as browser capabilities permit. Its texture atlases default to a 64 MiB budget. The canvas uses a bounded backing resolution while the viewer can still load the full preview.
+
+Set `BB_REVIEW_GPU_ONLY=1` for the canvas interaction and screenshot checks, or `BB_REVIEW_PINCH_ONLY=1` for the 10,000-item performance fixture at both viewport widths and CPU rates. Set `BB_REVIEW_PINCH_BASELINE=1` when running those measurements with an earlier HTML-grid build. The report includes the ANGLE backend, frame intervals, and traced main-thread tasks. Use `BB_REVIEW_ANGLE` to test another Chromium backend and `BB_REVIEW_WEBGL1=1` to exercise the WebGL1 path.
+
 Set `BB_REVIEW_PINCH_ONLY=1` to benchmark two-touch pinch at 390×844 and Ctrl+wheel at 1280×900. The benchmark samples animation frames and long tasks at normal speed and 4× CPU throttling. Use `BB_REVIEW_PINCH_BASELINE=1` against the original build for the comparable adjacent-level sweeps. Set `BB_REVIEW_ARTIFACTS` to choose where the new build saves the mid-gesture and settled screenshots.

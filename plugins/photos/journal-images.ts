@@ -3,8 +3,9 @@ import type { Asset, PhotoVersion, rpcContract } from './contract.ts';
 
 export type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 export type PhotoRef = { library: string; asset: Asset };
+export const photoIdentity = (photo: PhotoRef) => JSON.stringify([photo.library, photo.asset.id]);
 export type ThumbnailVersion = 'thumb' | 'medium' | 'large';
-export type ThumbnailRequest = PhotoRef & { key: string; version: ThumbnailVersion };
+export type ThumbnailRequest = PhotoRef & { key: string; version: ThumbnailVersion; cacheSource?: string };
 
 export class JournalError extends Error {}
 export function unwrap<T>(reply: ({ ok: true } & T) | { ok: false; error: string }): T {
@@ -30,6 +31,10 @@ function thumbnailRequest(photo: PhotoRef, version: ThumbnailVersion): Thumbnail
   const { width, height, bytes, type } = photo.asset.versions[version]!;
   const key = JSON.stringify([photo.library, photo.asset.id, version, width, height, bytes, type]);
   return { ...photo, key, version };
+}
+
+export function denseThumbnail(source: ThumbnailRequest): ThumbnailRequest {
+  return { ...source, key: `${source.key}:grid-64`, cacheSource: source.key };
 }
 
 export function ticketBatches(requests: ThumbnailRequest[]) {
@@ -165,6 +170,7 @@ export class ThumbnailQueue {
   private results = new Map<string, Thumbnail>();
   private failures = new Map<string, number>();
   private listeners = new Map<string, Set<() => void>>();
+  private readyListeners = new Set<() => void>();
   private paintTasks = new Set<() => void>();
   private paintFrame = 0;
   private active = new Map<string, AbortController>();
@@ -187,6 +193,11 @@ export class ThumbnailQueue {
       listeners.delete(listener);
       if (!listeners.size) this.listeners.delete(key);
     };
+  }
+
+  subscribeReady(listener: () => void) {
+    this.readyListeners.add(listener);
+    return () => { this.readyListeners.delete(listener); };
   }
 
   /** Spread a burst of completed decodes over paints at dense levels. */
@@ -223,7 +234,7 @@ export class ThumbnailQueue {
     this.start();
   }
 
-  imageLoaded(key: string, url: string) {
+  imageLoaded(key: string, url: string, cacheBlob?: Blob) {
     const image = this.results.get(key);
     if (image?.url !== url) return;
     this.failures.delete(key);
@@ -231,7 +242,7 @@ export class ThumbnailQueue {
     this.results.set(key, image);
     if (!image.cached) {
       image.cached = true;
-      void this.images.write(key, image.blob);
+      void this.images.write(key, cacheBlob ?? image.blob);
     }
   }
 
@@ -249,6 +260,7 @@ export class ThumbnailQueue {
     for (const key of this.results.keys()) this.drop(key);
     this.failures.clear();
     this.listeners.clear();
+    this.readyListeners.clear();
     this.paintTasks.clear();
     if (this.paintFrame) cancelAnimationFrame(this.paintFrame);
   }
@@ -265,6 +277,7 @@ export class ThumbnailQueue {
     if (!this.wanted(key)) return;
     this.results.set(key, { blob, url: URL.createObjectURL(blob), cached });
     for (const listener of this.listeners.get(key) ?? []) listener();
+    for (const listener of this.readyListeners) listener();
   }
 
   private markFailed(key: string, retryable = true) {
@@ -294,11 +307,15 @@ export class ThumbnailQueue {
         }
         // A failed decode may have come from disk. Retries request fresh bytes.
         const firstAttempts = requests.filter(({ key }) => !this.failures.has(key));
-        const cached = firstAttempts.length ? await this.images.read(firstAttempts.map(item => item.key)) : [];
-        firstAttempts.forEach(({ key }, index) => {
-          const blob = cached[index];
-          if (blob) this.finish(key, blob, true);
-        });
+        const keys = [...new Set(firstAttempts.flatMap(({ key, cacheSource }) => cacheSource ? [key, cacheSource] : [key]))];
+        const cached = keys.length ? await this.images.read(keys) : [];
+        const stored = new Map(keys.map((key, index) => [key, cached[index]]));
+        for (const { key, cacheSource } of firstAttempts) {
+          const exact = stored.get(key);
+          const source = cacheSource && (this.results.get(cacheSource)?.blob ?? stored.get(cacheSource));
+          if (exact) this.finish(key, exact, true);
+          else if (source) this.finish(key, source, false);
+        }
         const missing = requests.filter(({ key }) => !this.results.has(key) && this.wanted(key));
         for (const batch of ticketBatches(missing)) {
           const wanted = batch.filter(item => this.wanted(item.key));

@@ -62,8 +62,27 @@
   flex: 1; min-width: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain;
   overflow-anchor: none; scrollbar-width: thin; touch-action: pan-y; contain: strict;
 }
-.pa-journal__scroll::after { content: ""; display: block; height: 4.5rem; }
+.pa-journal__scroll::after { content: ""; display: block; height: calc(4.5rem / var(--grid-scroll-scale, 1)); }
 .pa-journal__canvas { position: relative; contain: layout style; }
+.pa-journal__gpu-stage {
+  position: sticky; top: 0; height: 0; z-index: 1;
+}
+.pa-journal__gpu-canvas {
+  position: absolute; inset: 0 0 auto; width: 100%; display: block; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.pa-journal__gpu-marks { position: absolute; inset: 0; pointer-events: none; }
+.pa-journal__gpu-mark { position: absolute; top: 0; left: 0; width: 100px; height: 100px; transform-origin: 0 0; overflow: hidden; }
+.pa-journal__gpu-mark [hidden] { display: none; }
+.pa-journal__gpu-mark.is-compact .pa-journal__duration { font-size: 0; gap: 0; }
+.pa-journal__gpu-access {
+  position: absolute; inset-inline: 0; z-index: 2; pointer-events: none; contain: strict; overflow: clip;
+}
+.pa-journal__gpu-tile {
+  position: absolute; inset: 0 auto auto 0; padding: 0; border: 0; background: transparent;
+}
+.pa-journal .pa-journal__gpu-tile:focus-visible { outline: 3px solid var(--ring); outline-offset: -3px; }
+.pa-journal__scroll[data-grid-zooming] .pa-journal__gpu-tile:focus-visible { outline-color: transparent; }
 .pa-journal__grid-layer {
   position: absolute; inset-inline: 0; top: 0; transform-origin: 0 0;
   overflow: clip; contain: strict;

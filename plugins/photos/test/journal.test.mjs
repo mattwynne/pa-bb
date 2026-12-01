@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
-import { fitJpeg, gridThumbnail, photoRendition, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
+import { denseThumbnail, fitJpeg, gridThumbnail, photoRendition, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
 import { anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
   monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, pinchLevel, pinchSize, tileAction, toggleSelection, zoomTransform } from '../journal-model.ts';
 
@@ -319,6 +319,38 @@ test('Thumbnail pool serves cache hits first, prioritizes visible tiles, and abo
     assert.equal(queue.get(preview(10).key), undefined);
     assert.ok(queue.get(preview(99).key));
   } finally { queue.dispose(); }
+});
+
+test('dense previews reuse old cache entries and persist resized bytes under the variant key', async () => {
+  const original = new Blob(['full-size original preview'], { type: 'image/jpeg' });
+  const small = new Blob(['small'], { type: 'image/jpeg' });
+  const request = denseThumbnail(preview(0));
+  const disk = new Map([[preview(0).key, original]]);
+  const finished = [];
+  const makeQueue = () => new ThumbnailQueue({
+    read: async keys => keys.map(key => disk.get(key)),
+    write: async (key, blob) => { disk.set(key, blob); },
+    tickets: () => assert.fail('A stored thumbnail suffices'),
+  });
+  const queue = makeQueue();
+  const done = queue.subscribeReady(() => finished.push(queue.get(request.key)?.blob));
+  try {
+    queue.setTargets([request], []);
+    await nextRound();
+    assert.deepEqual(finished, [original]);
+    const source = queue.get(request.key);
+    assert.equal(source.cached, false);
+    queue.imageLoaded(request.key, source.url, small);
+    assert.equal(disk.get(preview(0).key), original);
+    assert.equal(disk.get(request.key), small);
+  } finally { done(); queue.dispose(); }
+  const revisit = makeQueue();
+  try {
+    revisit.setTargets([request], []);
+    await nextRound();
+    assert.equal(revisit.get(request.key).blob, small);
+    assert.equal(revisit.get(request.key).cached, true);
+  } finally { revisit.dispose(); }
 });
 
 test('Failed previews retry once after a delay and only while visible', async t => {
