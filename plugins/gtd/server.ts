@@ -1051,17 +1051,33 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const startActionThread = ({ kind, source, id, requestId, version, line }: z.output<typeof rpcContract.startActionThread.input>,
     signal: AbortSignal) => withWrite(() => {
+    const target = { kind, source, id };
     const start = async () => {
+      let actionStatusWarning: string | undefined;
       try {
-        return await threads.newThread({ source, id, requestId }, signal, {
+        const result = await threads.newThread({ source, id, requestId }, signal, {
           kind, purpose: 'action',
           line, version, readText: async () => {
-            const snapshot = await readNoteActions({ kind, source, id }, signal);
+            const snapshot = await readNoteActions(target, signal);
             const action = snapshot.actions.find(action => action.line === line);
             if (snapshot.version !== version || !action) throw new ActionChangedError();
             return splitActionContexts(action.text).body;
           },
+          async onCreated() {
+            try {
+              const saved = await actionPorts.change({ ...target, operation: 'edit', line, version, status: 'in_progress' }, signal);
+              if (saved.outcome === 'saved_locally_pending_sync' || saved.outcome === 'unchanged') return;
+              if (saved.outcome === 'uncertain') {
+                actionStatusWarning = `Thread started. Check Obsidian receipt ${saved.operationId} to confirm the action status.`;
+                return;
+              }
+            } catch {
+              // The action write path logs its own failure. Keep the confirmed thread available.
+            }
+            actionStatusWarning = 'Thread started. Refresh the action to check its status.';
+          },
         });
+        return actionStatusWarning ? { ...result, actionStatusWarning } : result;
       } catch (error) {
         if (error instanceof ActionChangedError) return { changed: true } as const;
         throw error;
@@ -1098,7 +1114,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   }
   const versionedTarget = 'Use the exact source, note ID, kind, line, and version from a fresh gtd_list_actions result.';
   registerActionWorkflow(actionWorkflowNames[0], rpcContract.startActionThread.input,
-    `Start a personal BB thread working on the selected action only when explicitly requested. ${versionedTarget} Use a fresh request UUID and retain it for verification.`, startActionThread);
+    `Start a personal BB thread working on the selected action only when explicitly requested and mark the action in progress. ${versionedTarget} Use a fresh request UUID and retain it for verification. Report any actionStatusWarning alongside the confirmed thread.`, startActionThread);
   registerActionWorkflow(actionWorkflowNames[1], rpcContract.suggestActionProjectName.input,
     `Suggest a project name from a selected action. ${versionedTarget} No note is changed.`, suggestActionProjectName);
   registerActionWorkflow(actionWorkflowNames[2], rpcContract.createProjectFromAction.input,

@@ -6,7 +6,8 @@ import { areaSnapshotSchema, snapshotSchema, type AreaBackendSelection, type Bac
 export type ProjectReference = z.infer<typeof reference>;
 type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
   | { kind: 'area'; purpose: 'relationship-review'; apply: boolean }
-  | { kind: 'project' | 'area'; purpose: 'action'; line: number; version: string; readText: () => Promise<string> };
+  | { kind: 'project' | 'area'; purpose: 'action'; line: number; version: string;
+      readText: () => Promise<string>; onCreated: () => Promise<void> };
 
 export class ActionChangedError extends Error {}
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>) {
@@ -62,7 +63,8 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
             if (metadata.creationRequest === input.requestId) matches.push(candidate.threadId);
           }
           if (matches.length !== 1) throw new Error('Creation is pending or unconfirmed. Inspect threads; do not create again.');
-          db.prepare('UPDATE thread_requests SET thread_id = ? WHERE id = ? AND thread_id IS NULL').run(matches[0], input.requestId);
+          const confirmed = db.prepare('UPDATE thread_requests SET thread_id = ? WHERE id = ? AND thread_id IS NULL').run(matches[0], input.requestId);
+          if (confirmed.changes) await action?.onCreated();
           return { threadId: matches[0] };
         }
         const item = await (kind === 'project' ? resolve(ref, signal) : resolveArea(ref, signal));
@@ -90,7 +92,8 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
           pluginMetadata: { [kind]: ref, creationRequest: input.requestId },
           prompt,
         });
-        db.prepare('UPDATE thread_requests SET thread_id = ? WHERE id = ?').run(thread.id, input.requestId);
+        const confirmed = db.prepare('UPDATE thread_requests SET thread_id = ? WHERE id = ? AND thread_id IS NULL').run(thread.id, input.requestId);
+        if (confirmed.changes) await action?.onCreated();
         return { threadId: thread.id };
       } catch (error) {
         if (error instanceof ActionChangedError) throw error;

@@ -649,7 +649,9 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       return;
     }
     sessionStorage.setItem(k + ':completed', String(Date.now()));
+    action?.refresh();
     navigate.toThread(result.threadId); linksChanged();
+    if ('actionStatusWarning' in result && typeof result.actionStatusWarning === 'string') toast(result.actionStatusWarning);
   });
   const eligibleAreas = inventory.areas;
   const changeProject = (project: Project, change: ProjectChange, trigger: HTMLElement) => {

@@ -563,7 +563,10 @@ try {
       }
       if (method === 'startActionThread') {
         actionCreations.push(input);
-        result = actionCreations.length === 1 ? { changed: true } : { threadId: 'fixture1' };
+        result = actionCreations.length === 1 ? { changed: true } : {
+          threadId: 'fixture1',
+          ...(width === 390 ? { actionStatusWarning: 'Thread started. Refresh the action to check its status.' } : {}),
+        };
       }
       if (method === 'changeProject') {
         projectChanges.push(input.change);
@@ -1711,6 +1714,7 @@ try {
       await menu.press('Enter');
       await start.press('Enter');
       await page.waitForURL('**/threads/fixture1');
+      if (width === 390) await page.getByText('Thread started. Refresh the action to check its status.', { exact: true }).waitFor();
       assert.equal(actionCreations.length, 2);
       assert.deepEqual(actionCreations.map(({ requestId, ...input }) => input),
         Array(2).fill({ ...ref, kind: 'project', version: actionVersion, line: 1 }));

@@ -1,18 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { newThreadInput } from '../contract.ts';
 import type { ProjectSnapshot } from '../core/model.ts';
 const ref = { source: 'one', id: 'Projects/Woodworking.md' };
 const snapshot = (): ProjectSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Synthetic', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null }, projects: [{ id: ref.id, title: 'Learn woodworking', status: 'active', areaId: 'Areas/Learning.md' }, { id: 'Projects/Workbench.md', title: 'Build workbench', status: 'deferred' }], complete: true, warnings: [] });
-async function setup(initial = snapshot(), actionSection?: { text: string; hash: string }) {
+async function setup(initial = snapshot(), actionSection?: { text: string; hash: string; onSpawn?: () => void }) {
   let data = initial; const metadata: Record<string, any> = { t1: { unrelated: 'keep' }, t2: { project: ref } }; let spawns = 0; let fail = false; let loseReply = false;
   const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships'],
     ...(actionSection ? { settings: { vaultId: 'one' } } : {}), sdk: {
     plugins: { callRpc: async args => {
-      if (actionSection && args.method === 'readNoteSection') return actionSection;
+      if (actionSection && args.method === 'readNoteSection') return { text: actionSection.text, hash: actionSection.hash };
+      if (actionSection && args.method === 'writeNoteSection') {
+        const input = args.input as { text: string; expectedHash: string; operationId: string };
+        assert.equal(input.expectedHash, actionSection.hash);
+        actionSection.text = input.text;
+        actionSection.hash = createHash('sha256').update(input.text).digest('hex');
+        return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+      }
       assert.equal(args.method, 'vaultLocations');
       return { vaults: actionSection ? [{ id: 'one', root: '', name: 'Synthetic' }] : [], incomplete: false };
     } },
@@ -22,6 +29,7 @@ async function setup(initial = snapshot(), actionSection?: { text: string; hash:
       spawn: async (input: any) => {
         spawns++;
         if (fail) throw new Error('sentinel-private');
+        actionSection?.onSpawn?.();
         metadata.created = input.pluginMetadata;
         if (loseReply) throw new Error('sentinel-private-lost-reply');
         return makeThreadResponse({ id: 'created' });
@@ -40,17 +48,21 @@ async function setup(initial = snapshot(), actionSection?: { text: string; hash:
     loseReply: (enabled = true) => { loseReply = enabled; }, remove: () => { data.projects = []; } };
 }
 
-test('starting an action thread verifies the selected row and opens a linked thread with that goal', async () => {
+test('starting an action thread marks the selected row in progress and opens a linked thread with that goal', async () => {
   const action = 'Measure **oak** boards';
-  const section = { text: `- [ ] Unrelated action\n- [x] ${action}`, hash: 'a'.repeat(64) };
+  const unrelated = '- [ ] Unrelated action';
+  const contexts = ' [[Contexts/Errands]]';
+  const section = { text: '', hash: 'a'.repeat(64) };
   const f = await setup(snapshot(), section);
   try {
     const start = (input: object) => f.harness.behavior.callRpc('startActionThread', input);
     for (const [kind, id] of [['project', ref.id], ['area', 'Areas/Learning.md']] as const) {
+      section.text = `${unrelated}\n- [${kind === 'area' ? 'x' : ' '}] ${action}${contexts}`;
       const input = { kind, source: 'one', id, requestId: randomUUID(), line: 2, version: section.hash };
       assert.deepEqual(await start({ ...input, line: 3 }), { changed: true });
       assert.deepEqual(await start({ ...input, version: 'b'.repeat(64) }), { changed: true });
       assert.deepEqual(await start(input), { threadId: 'created' });
+      assert.equal(section.text, `${unrelated}\n- [/] ${action}${contexts}`);
       const call = f.harness.inspection.sdk.callsTo('threads.spawn').at(-1)![0] as any;
       assert.deepEqual(call.pluginMetadata[kind], { source: 'one', id });
       assert.equal(call.title, action);
@@ -63,6 +75,38 @@ test('starting an action thread verifies the selected row and opens a linked thr
       assert.equal(f.spawns(), count);
     }
     assert.equal(f.spawns(), 2);
+    const writes = () => f.harness.inspection.sdk.callsTo('plugins.callRpc')
+      .filter(([args]) => (args as { method: string }).method === 'writeNoteSection').length;
+    assert.equal(writes(), 2);
+    assert.deepEqual(await start({ ...ref, kind: 'project', requestId: randomUUID(), line: 2, version: section.hash }), { threadId: 'created' });
+    assert.equal(writes(), 2);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('an action thread with a lost spawn reply marks the action when the agent confirms the thread', async () => {
+  const section = { text: '- [ ] Measure the boards', hash: 'a'.repeat(64) };
+  const f = await setup(snapshot(), section);
+  const input = { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash };
+  try {
+    f.loseReply();
+    await assert.rejects(f.harness.behavior.callRpc('startActionThread', input), /Inspect threads/);
+    assert.equal(section.text, '- [ ] Measure the boards');
+    const outcome = await f.harness.behavior.callAgentTool('gtd_start_action_thread', input) as any;
+    assert.deepEqual(JSON.parse(outcome.content[0].text), { threadId: 'created' });
+    assert.equal(section.text, '- [/] Measure the boards');
+    assert.equal(f.spawns(), 1);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a confirmed thread remains available when the note changes during spawn', async () => {
+  const section = { text: '- [ ] Measure the boards', hash: 'a'.repeat(64),
+    onSpawn() { this.text = '- [ ] Measure the shelves'; this.hash = 'b'.repeat(64); } };
+  const f = await setup(snapshot(), section);
+  try {
+    const result = await f.harness.behavior.callRpc('startActionThread',
+      { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash });
+    assert.deepEqual(result, { threadId: 'created', actionStatusWarning: 'Thread started. Refresh the action to check its status.' });
+    assert.equal(section.text, '- [ ] Measure the shelves');
   } finally { await f.harness.lifecycle.dispose(); }
 });
 test('association changes preserve project records and unrelated thread metadata', async () => {
