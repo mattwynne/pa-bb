@@ -1,0 +1,22 @@
+{
+  "name": "bb-plugin-inbox-zero",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50.1",
+    "bbPluginSdk": ">=0.6.157 <1"
+  },
+  "bb": {
+    "name": "Inbox Zero",
+    "description": "Run scheduled Fastmail cleanup against standing rules and record every decision.",
+    "branding": {
+      "icon": "Inbox"
+    },
+    "server": "./server.ts",
+    "skills": ["skills"]
+  },
+  "scripts": {
+    "build": "bb plugin build"
+  }
+}
