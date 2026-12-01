@@ -1,0 +1,104 @@
+[
+  {
+    "as": "photo",
+    "each": "photos",
+    "collection": "social.grain.photo",
+    "record": {
+      "photo": {
+        "$item": "blob"
+      },
+      "aspectRatio": {
+        "$item": "aspectRatio"
+      },
+      "alt": {
+        "$item": "alt"
+      },
+      "createdAt": {
+        "$now": true
+      }
+    }
+  },
+  {
+    "each": "photos",
+    "whenItem": "exif",
+    "collection": "social.grain.photo.exif",
+    "record": {
+      "$merge": [
+        {
+          "$item": "exif"
+        },
+        {
+          "photo": {
+            "$uri": "photo"
+          },
+          "createdAt": {
+            "$now": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "as": "gallery",
+    "collection": "social.grain.gallery",
+    "record": {
+      "title": {
+        "$value": "title"
+      },
+      "description": {
+        "$value": "description"
+      },
+      "facets": {
+        "$facets": "description"
+      },
+      "location": {
+        "$when": [
+          "place"
+        ],
+        "value": {
+          "name": {
+            "$value": "place.name"
+          },
+          "value": {
+            "$value": "place.value"
+          }
+        }
+      },
+      "address": {
+        "$value": "place.address"
+      },
+      "labels": {
+        "$when": [
+          "labels"
+        ],
+        "value": {
+          "$type": "com.atproto.label.defs#selfLabels",
+          "values": {
+            "$value": "labels"
+          }
+        }
+      },
+      "createdAt": {
+        "$now": true
+      }
+    }
+  },
+  {
+    "each": "photos",
+    "collection": "social.grain.gallery.item",
+    "record": {
+      "gallery": {
+        "$uri": "gallery"
+      },
+      "item": {
+        "$uri": "photo"
+      },
+      "position": {
+        "$index": true
+      },
+      "createdAt": {
+        "$now": true
+      }
+    }
+  }
+]

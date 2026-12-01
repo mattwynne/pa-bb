@@ -3,8 +3,8 @@
 .pa-photos__service + .pa-photos__service { border-top: 1px solid var(--border); padding-top: 1.25rem; }
 .pa-photos__form { display: grid; gap: .65rem; margin-top: .75rem; max-width: 32rem; }
 .pa-photos__form label { display: grid; gap: .25rem; font-size: .875rem; font-weight: 500; }
-.pa-photos__form input { min-width: 0; padding: .45rem .65rem; border: 1px solid var(--border); border-radius: .375rem; color: var(--foreground); background: var(--background); }
-.pa-photos__form input:focus-visible, .pa-photos__path:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.pa-photos__form :is(input, select) { min-width: 0; padding: .45rem .65rem; border: 1px solid var(--border); border-radius: .375rem; color: var(--foreground); background: var(--background); }
+.pa-photos__form :is(input, select):focus-visible, .pa-photos__path:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .pa-photos__actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .65rem; min-width: 0; }
 @media (pointer: coarse) {
   .pa-photos__sign-in-actions a, .pa-photos__sign-in-actions button { display: inline-flex; align-items: center; min-height: 2.75rem; }

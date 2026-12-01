@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { discoverAuthorizationServerMetadata, exchangeAuthorization, refreshAuthorization, registerClient, startAuthorization } from '@modelcontextprotocol/client';
 import type { AuthorizationServerMetadata, FetchLike, OAuthTokens } from '@modelcontextprotocol/client';
 import { z } from 'zod';
+import { accountDid } from './destination.ts';
 import { PhotosError } from './errors.ts';
 import { endpointSchema } from './grain.ts';
 import { secureSettingFile } from './grain-settings.ts';
@@ -13,7 +14,7 @@ const flowLifetime = 10 * 60_000;
 const opaque = z.string().min(1).max(2048).regex(/^[!-~]+$/);
 const accountSchema = z.object({
   handle: z.string().max(253).regex(/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/),
-  did: z.string().max(512).regex(/^did:[a-z]+:[a-zA-Z0-9.:%_-]+$/),
+  did: accountDid,
 });
 export type GrainAccount = z.infer<typeof accountSchema>;
 const providerSchema = z.object({

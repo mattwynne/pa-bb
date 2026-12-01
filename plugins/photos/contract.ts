@@ -1,6 +1,7 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { byteLength, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
+import { accountDid, destinationId, destinationList, visibility } from './destination.ts';
 import { shareSummary } from './share-diagnostics.ts';
 
 const appleState = z.enum(['disconnected', 'shared', 'unavailable']);
@@ -67,9 +68,11 @@ export const rpcContract = defineRpcContract({
     output: success({ tickets: z.record(recordId, id.nullable()) }) },
   grainSignIn: { input: z.null(), output: signIn },
   recentShares: { input: z.null(), output: z.array(shareSummary).max(20) },
+  destinations: { input: z.null(), output: success(destinationList.shape) },
+  rememberDestination: { input: z.object({ destination: destinationId, expectedAccount: accountDid.optional() }).strict(), output: success({}) },
   shareGallery: {
     input: z.object({
-      job: id, library: recordId, group, checkOnly: z.boolean().optional(),
+      job: id, library: recordId, destination: destinationId, expectedAccount: accountDid.optional(), expectedVisibility: visibility.optional(), checkOnly: z.boolean().optional(),
       ids: z.array(recordId).min(1).max(GALLERY_LIMIT).refine(ids => new Set(ids).size === ids.length),
       title: z.string().trim().min(1).refine(value => byteLength(value) <= TITLE_LIMIT),
       words: z.string().trim().refine(value => byteLength(value) <= WORDS_LIMIT),

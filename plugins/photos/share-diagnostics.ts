@@ -4,14 +4,16 @@ import { z } from 'zod';
 import { errorCategories, failure, PhotosError } from './errors.ts';
 import type { Category } from './errors.ts';
 import { GrainWriteValidationError, isValidationField, validationCodes } from './grain-write-error.ts';
+import { destinationSummary } from './destination.ts';
+import type { DestinationSummary } from './destination.ts';
 import { GALLERY_LIMIT } from './share.ts';
 
 const historyLimit = 20;
 // Two renditions per photo can add a second fetch, encode, and ticket lookup.
-const stageLimit = 6 * GALLERY_LIMIT + 5;
+const stageLimit = 6 * GALLERY_LIMIT + 6;
 const elapsedMs = (start: number) => Math.max(0, Math.round(performance.now() - start));
 const stageName = z.enum(['preflight', 'membership_check', 'rendition_tickets', 'photo_fetch',
-  'photo_encode', 'photo_upload', 'apply_writes', 'verification_read']);
+  'photo_encode', 'photo_upload', 'destination_recheck', 'apply_writes', 'verification_read']);
 const shareOutcome = z.enum(['started', 'shared', 'failed', 'uncertain', 'not_sent']);
 const stageFacts = z.object({
   status: z.number().int().min(100).max(599).optional(),
@@ -35,6 +37,7 @@ export const shareSummary = z.object({
   startedAt: z.iso.datetime(),
   photoCount: z.number().int().min(1).max(GALLERY_LIMIT),
   checkOnly: z.boolean(),
+  destination: destinationSummary.optional(),
   outcome: shareOutcome,
   durationMs: z.number().int().nonnegative().nullable(),
 });
@@ -44,7 +47,11 @@ type StageFacts = z.infer<typeof stageFacts>;
 type Stage = z.infer<typeof stageName>;
 type Diagnostic = z.infer<typeof shareDiagnostic>;
 export type ShareStep = <T>(stage: Stage, fallback: Category, run: (facts: StageFacts) => Promise<T>, photo?: number) => Promise<T>;
-export type ShareTrace = { operationId: string; step: ShareStep; finish(outcome: Exclude<ShareOutcome, 'started'>): void };
+export type ShareTrace = {
+  operationId: string; step: ShareStep;
+  setDestination(destination: DestinationSummary): void;
+  finish(outcome: Exclude<ShareOutcome, 'started'>): void;
+};
 
 export const unobservedStep: ShareStep = (_stage, _fallback, run) => run({});
 
@@ -133,6 +140,7 @@ export function shareDiagnostics(db: ReturnType<BbPluginApi['storage']['database
       };
       return {
         operationId, step,
+        setDestination(destination) { receipt.destination = destinationSummary.parse(destination); persist(); },
         finish(outcome) {
           receipt.outcome = outcome;
           receipt.durationMs = elapsedMs(started);

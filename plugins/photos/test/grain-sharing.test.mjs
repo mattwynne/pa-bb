@@ -7,12 +7,16 @@ import sharp from 'sharp';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { grainOAuth, grainRedirect, grainSessionFile, callbackPath } from '../grain-oauth.ts';
 import { appleRenditions, galleryPipeline, galleryWrites, grainJpeg, shareReceipts } from '../gallery-pipeline.ts';
+import { grainDestinations, destinationPreferences } from '../grain-destinations.ts';
+import { destinationDetail, preferredDestination, publicProfile } from '../destination.ts';
 import { grainMcp } from '../grain.ts';
 import { rpcContract } from '../contract.ts';
 import { shareGallery } from '../share.ts';
 import { shareDiagnostics } from '../share-diagnostics.ts';
 import { registerPhotos } from '../dist/server.js';
 import hudGalleryWrites from './fixtures/hud-new-gallery-writes.json' with { type: 'json' };
+
+import hudPublicGalleryWrites from './fixtures/hud-new-public-gallery-writes.json' with { type: 'json' };
 
 const origin = 'https://grain.example.test';
 const endpoint = origin + '/mcp';
@@ -21,9 +25,11 @@ const redirect = bbOrigin + callbackPath;
 const fixedNow = Date.parse('2026-12-01T00:00:00Z');
 const account = { did: 'did:plc:abcdefghijklmnopqrstuvwx', handle: 'person.example.test' };
 const group = { did: 'did:plc:bcdefghijklmnopqrstuvwxy', handle: 'pix.example.test' };
+const displayName = 'The picnic club';
 const service = 'did:web:appview.example.test#grain_appview';
 const recent = 'at://did:web:appview.example.test/social.grain.feed.generator/recent';
 const groupFeed = recent.replace(/\/recent$/, '/groups');
+const publicUri = `at://${account.did}/social.grain.gallery/3mb2ss55bck2i`;
 const privateUri = `at:space/${group.did}/social.grain.group.pool/self/${account.did}/social.grain.gallery/3mb2ss55bck2i`;
 const secret = 'FAKE_OAUTH_ONLY_SECRET';
 const fakeCode = 'fake-authorization-code';
@@ -242,16 +248,16 @@ test('Apple large/medium tickets are streamed from BB loopback and JPEG output i
   ]);
 });
 
-const input = { job: randomUUID(), library: 'fixture-library', ids: ['b', 'a'], group,
+const input = { job: randomUUID(), library: 'fixture-library', ids: ['b', 'a'], destination: group.did, expectedVisibility: 'members',
   title: 'Late summer', words: 'A day outside' };
 
 function pipelineFixture(mode = 'success', initial = new Map()) {
   const events = [];
   const logs = [];
   let write;
+  let membershipReads = 0;
   const pipeline = galleryPipeline({
     lookup: async () => session,
-    groupSetting: async () => group,
     log: line => logs.push(line),
     receipts: {
       get: key => initial.get(key),
@@ -278,30 +284,37 @@ function pipelineFixture(mode = 'success', initial = new Map()) {
       if (args.method === 'social.grain.group.listGroups') {
         assert.equal(args.params.member, account.did);
         assert.equal(args.service, service);
+        membershipReads++;
+        const visibility = mode === 'public' || mode === 'audience-changed' && membershipReads > 1 ? 'public' : 'members';
         return { response: { groups: mode === 'missing-group' ? [] :
-          [{ ...group, galleries: mode === 'public' ? 'public' : 'members',
-            viewer: { member: true, canPost: true, spacesUnsupported: mode === 'spaces' } }] } };
+          [{ ...group, displayName, galleries: visibility,
+            viewer: { member: true, canPost: mode !== 'denied', spacesUnsupported: mode === 'spaces' } }] } };
       }
       if (name === 'apply_writes') {
         if (mode === 'before-dispatch') throw new Error(secret);
         dispatch();
         write = args;
-        if (mode === 'success') return { results: [0, 1, 2, 3, 4].map(i => ({ uri: i === 2 ? privateUri : 'at:fixture', cid: 'b'.repeat(32) })) };
+        if (['success', 'public'].includes(mode)) return { results: [0, 1, 2, 3, 4].map(i => ({
+          uri: i === 2 ? args.values.to === null ? publicUri : privateUri : 'at:fixture', cid: 'b'.repeat(32),
+        })) };
         throw new Error(secret);
       }
-      assert.deepEqual(args.params, { feed: groupFeed, group: group.did, limit: 15 });
-      const committed = initial.values().next().value;
-      const fullsize = letter => `${origin}/group-picture/${group.did}/pool/${account.did}/${letter.repeat(32)}/fixture`;
-      const entry = { uri: privateUri,
+      const onProfile = args.params.actor === account.did;
+      assert.deepEqual(args.params, onProfile ? { feed: recent.replace(/\/recent$/, '/actor'), actor: account.did, limit: 15 }
+        : { feed: groupFeed, group: group.did, limit: 15 });
+      const committed = [...initial.values()].find(item => item.destination === (onProfile ? 'profile' : group.did));
+      const fullsize = letter => onProfile ? `${origin}/img/feed_fullsize/plain/${account.did}/${letter.repeat(32)}@jpeg`
+        : `${origin}/group-picture/${group.did}/pool/${account.did}/${letter.repeat(32)}/fixture`;
+      const entry = { uri: onProfile ? publicUri : privateUri,
         record: { createdAt: committed?.createdAt, title: input.title, description: input.words },
         items: ['b', 'a'].map(letter => ({ fullsize: fullsize(letter) })) };
-      if (mode === 'legacy-alias') {
+      if (mode === 'legacy-alias' || mode === 'group-in-actor-feed') {
         entry.uri = `at://${account.did}/social.grain.gallery/3mb2ss55bck2i`;
         entry.inGroup = { did: group.did };
       }
       if (mode === 'reordered') entry.items.reverse();
       if (mode === 'older') entry.record.createdAt = '2026-01-01T00:00:00.000Z';
-      return { response: { items: ['recovered', 'legacy-alias', 'reordered', 'older'].includes(mode) && committed ? [entry] : [] } };
+      return { response: { items: ['recovered', 'legacy-alias', 'reordered', 'older', 'group-in-actor-feed'].includes(mode) && committed ? [entry] : [] } };
     },
   });
   return { pipeline, events, logs, initial, write: () => write };
@@ -311,7 +324,7 @@ test('Share uploads photos in order and posts with the private pool template onc
   const { pipeline, write, events } = pipelineFixture();
   const progress = [];
   assert.deepEqual(await pipeline(input, p => progress.push(p), signal), { state: 'shared', url: null });
-  assert.deepEqual(events, ['describe_method', 'social.grain.group.listGroups', 'b', 'upload-b', 'a', 'upload-a', 'apply_writes']);
+  assert.deepEqual(events, ['describe_method', 'social.grain.group.listGroups', 'b', 'upload-b', 'a', 'upload-a', 'social.grain.group.listGroups', 'apply_writes']);
   assert.deepEqual(progress.map(p => [p.state, p.current ?? null]), [
     ['preparing', 1], ['preparing', 1], ['uploading', 1], ['preparing', 2], ['uploading', 2], ['posting', null],
   ]);
@@ -336,10 +349,13 @@ test('Empty alt text and omitted optional fields match HUD New gallery values', 
   assert.deepEqual(galleryWrites(group.did, 'Picnic', '', photos), {
     writes: hudGalleryWrites, values: { to: group.did, title: 'Picnic', photos },
   });
+  assert.deepEqual(galleryWrites('profile', 'Picnic', '', photos), {
+    writes: hudPublicGalleryWrites, values: { to: null, title: 'Picnic', photos },
+  });
 });
 
 test('Share refuses missing/unsupported groups and stops before apply_writes on upload failure', async () => {
-  for (const mode of ['missing-group', 'public', 'spaces', 'upload-failure', 'before-dispatch']) {
+  for (const mode of ['missing-group', 'denied', 'public', 'spaces', 'upload-failure', 'before-dispatch', 'audience-changed']) {
     const fixture = pipelineFixture(mode);
     const result = await fixture.pipeline(input, () => {}, signal);
     assert.equal(result.state, 'failed', mode);
@@ -348,6 +364,10 @@ test('Share refuses missing/unsupported groups and stops before apply_writes on 
     assert.doesNotMatch(JSON.stringify([fixture.logs, result]), /FAKE_OAUTH_ONLY_SECRET/);
     if (mode === 'spaces') assert.match(result.message, /private group/);
     if (mode === 'upload-failure') assert.match(result.message, /upload/);
+    if (mode === 'audience-changed') {
+      assert.match(result.message, /visibility changed/);
+      assert.deepEqual(fixture.events.slice(-2), ['upload-a', 'social.grain.group.listGroups']);
+    }
   }
 });
 
@@ -374,6 +394,101 @@ test('An ambiguous write survives restart, checks the private feed and never dis
   const absent = pipelineFixture('success');
   assert.deepEqual(await absent.pipeline({ ...input, checkOnly: true }, () => {}, signal), { state: 'not_sent' });
   assert.deepEqual(absent.events, []);
+});
+
+test('Grain destination discovery pages by signed-in DID and maps group names and restrictions', async () => {
+  const blocked = 'did:web:blocked.example.test';
+  const denied = 'did:web:denied.example.test';
+  const publicGroup = 'did:web:public.example.test';
+  const none = 'did:web:none.example.test';
+  const unknown = 'did:web:unknown.example.test';
+  const queryCalls = [];
+  const catalog = grainDestinations(async (_config, tool, args) => {
+    if (tool === 'describe_method') return { view: { view: { service, launch: [] } } };
+    assert.equal(tool, 'query');
+    assert.equal(args.service, service);
+    assert.deepEqual(args.params, { member: account.did, limit: 50 });
+    queryCalls.push(args.cursor);
+    return { response: args.cursor ? { groups: [
+      { ...group, displayName, galleries: 'members' },
+      { did: publicGroup, handle: 'public.example.test', galleries: 'public', viewer: { canPost: true } },
+      { did: none, handle: 'none.example.test', galleries: 'none' },
+      { did: unknown, handle: 'unknown.example.test' },
+    ] } : { cursor: 'next', groups: [
+      { ...group, displayName, galleries: 'members', viewer: { member: true, canPost: true } },
+      { did: account.did, handle: 'nonmember.example.test', galleries: 'members', viewer: { member: false } },
+      { did: blocked, handle: 'blocked.example.test', displayName: 'Spaces group', galleries: 'members', viewer: { spacesUnsupported: true } },
+      { did: denied, handle: 'denied.example.test', displayName: 'No permission', galleries: 'members', viewer: { canPost: false } },
+    ] } };
+  }, async () => session, session, signal);
+  const listed = await catalog.list({ did: group.did, handle: 'old-handle.example.test' }, blocked);
+  assert.deepEqual(queryCalls, [undefined, 'next']);
+  assert.equal(listed.accountDid, account.did);
+  assert.equal(listed.defaultId, group.did);
+  assert.equal(preferredDestination(listed).id, group.did);
+  assert.equal(preferredDestination({ ...listed, defaultId: null, lastId: null }), undefined);
+  assert.equal(preferredDestination({ ...listed, lastId: 'profile' }).id, 'profile');
+  assert.deepEqual(listed.destinations.map(item => [item.id, item.name, item.visibility, item.unavailable]), [
+    ['profile', 'My public profile', 'public', null],
+    [group.did, displayName, 'members', null],
+    [blocked, 'Spaces group', 'members', 'spaces'],
+    [denied, 'No permission', 'members', 'permissions'],
+    [publicGroup, 'public.example.test', 'public', null],
+    [none, 'none.example.test', null, 'galleries'],
+    [unknown, 'unknown.example.test', null, 'unknown'],
+  ]);
+  assert.equal(destinationDetail(listed.destinations[0]), 'Public — anyone can see');
+  assert.equal((await catalog.list({ did: null, handle: group.handle }, null)).defaultId, group.did);
+  assert.equal((await catalog.list({ did: unknown, handle: group.handle }, null)).defaultId, unknown);
+});
+
+test('Destination discovery refuses incomplete loops and cross-account reads', async () => {
+  const repeating = grainDestinations(async () => ({ response: { cursor: secret, groups: [] } }),
+    async () => session, session, signal);
+  await assert.rejects(repeating.groups(service), { category: 'destination_result' });
+  const switched = grainDestinations(assert.fail, async () => ({ ...session, account: { ...account, did: group.did } }), session, signal);
+  await assert.rejects(switched.profile(), { category: 'grain_sign_in' });
+});
+
+test('Public profile shares write to the actor repository and verify only matching profile entries', async () => {
+  const gallery = { ...input, destination: 'profile', expectedVisibility: 'public', expectedAccount: account.did };
+  const send = pipelineFixture();
+  assert.equal((await send.pipeline({ ...gallery, expectedAccount: group.did }, () => {}, signal)).state, 'failed');
+  assert.match((await send.pipeline({ ...gallery, expectedVisibility: 'members' }, () => {}, signal)).message, /profile is public/);
+  assert.deepEqual(send.events, []);
+  assert.equal((await send.pipeline(gallery, () => {}, signal)).state, 'shared');
+  assert.deepEqual(send.events, ['b', 'upload-b', 'a', 'upload-a', 'apply_writes']);
+  assert.equal(send.write().values.to, null);
+  assert.deepEqual(send.write().writes, hudPublicGalleryWrites);
+  assert.equal((await send.pipeline(input, () => {}, signal)).state, 'shared');
+  assert.equal(send.initial.size, 2, 'identical galleries may be shared to distinct destinations');
+
+  const lost = pipelineFixture('uncertain');
+  assert.equal((await lost.pipeline(gallery, () => {}, signal)).state, 'uncertain');
+  const check = { ...gallery, checkOnly: true };
+  const groupAlias = pipelineFixture('group-in-actor-feed', lost.initial);
+  assert.equal((await groupAlias.pipeline(check, () => {}, signal)).state, 'uncertain');
+  const recovered = pipelineFixture('recovered', lost.initial);
+  assert.equal((await recovered.pipeline(check, () => {}, signal)).state, 'shared');
+  assert.deepEqual(recovered.events, ['describe_method', 'social.grain.feed.getFeed']);
+});
+
+test('Sharing to a public-gallery group requires its reviewed visibility', async () => {
+  const fixture = pipelineFixture('public');
+  assert.equal((await fixture.pipeline({ ...input, expectedVisibility: undefined }, () => {}, signal)).state, 'failed');
+  assert.deepEqual(fixture.events, ['describe_method', 'social.grain.group.listGroups']);
+  assert.equal((await fixture.pipeline({ ...input, expectedVisibility: 'public' }, () => {}, signal)).state, 'shared');
+  assert.equal(fixture.write().values.to, group.did);
+  assert.deepEqual(fixture.write().writes, hudGalleryWrites);
+});
+
+test('A legacy group receipt prevents a duplicate to the same destination', async () => {
+  const key = createHash('sha256').update(JSON.stringify([input.library, input.ids, input.title, input.words])).digest('hex');
+  const initial = new Map([[key, { key, endpoint, actor: account.did, destination: group.did, destinationName: null,
+    photosHash: null, uri: privateUri, rejected: 0 }]]);
+  const fixture = pipelineFixture('success', initial);
+  assert.equal((await fixture.pipeline(input, () => {}, signal)).state, 'shared');
+  assert.deepEqual(fixture.events, []);
 });
 
 test('HUD write refusals log only known validation codes and paths', async () => {
@@ -428,8 +543,16 @@ test('Share storage keeps old posting receipts and bounds the diagnostic history
       .run('legacy', endpoint, account.did, group.did, createdAt);
     const receipts = shareReceipts(host.bb);
     assert.deepEqual(receipts.get('legacy'), {
-      key: 'legacy', endpoint, actor: account.did, group: group.did, createdAt, photosHash: null, uri: null, rejected: 0,
+      key: 'legacy', endpoint, actor: account.did, destination: group.did, destinationName: null, createdAt, photosHash: null, uri: null, rejected: 0,
     });
+    const prefs = destinationPreferences(db);
+    const otherAccount = { ...session, account: { ...account, did: group.did } };
+    assert.equal(prefs.get(session), null);
+    prefs.set(session, 'profile');
+    prefs.set(otherAccount, group.did);
+    assert.equal(prefs.get(session), 'profile');
+    assert.equal(prefs.get(otherAccount), group.did);
+    assert.equal(prefs.get({ ...session, endpoint: bbOrigin }), null);
     const diagnostics = shareDiagnostics(db, assert.fail);
     const oldest = diagnostics.start(1, false);
     for (let i = 0; i < 20; i++) diagnostics.start(1, false).finish('failed');
@@ -465,6 +588,7 @@ test('OAuth callback and agent use the same verified account and the host parity
   const calls = [];
   const stored = freshStore();
   let galleryResponse = 'validation';
+  let malformedDestinations = false;
   await registerPhotos(host.bb, {
     grainStorage: freshStore({ endpoint, token: '' }), groupStorage: freshStore(group), sessionStorage: stored,
     photoFetch: async (url, req) => {
@@ -494,7 +618,8 @@ test('OAuth callback and agent use the same verified account and the host parity
           assert.deepEqual(msg.params.arguments, { actor: 'me' }); structuredContent = account;
         } else if (msg.params.name === 'describe_method') structuredContent = { view: { view: { service, launch: [{ params: { feed: recent } }] } } };
         else if (msg.params.name === 'query') structuredContent = msg.params.arguments.method === 'social.grain.feed.getFeed'
-          ? { response: { items: [] } } : { response: { groups: [{ ...group, galleries: 'members' }] } };
+          ? { response: { items: [] } } : { response: { groups: malformedDestinations
+            ? [{ did: 'PRIVATE_PROVIDER_VALUE', handle: group.handle }] : [{ ...group, displayName, galleries: 'members' }] } };
         else {
           if (galleryResponse === 'validation') return { isError: true, content: [{ type: 'text',
             text: `The record does not match social.grain.gallery: record.createdAt must be a valid datetime ${secret}` }] };
@@ -552,7 +677,29 @@ test('OAuth callback and agent use the same verified account and the host parity
     assert.ok(rpcContract.shareGallery.input.safeParse(input).success);
     assert.ok(!rpcContract.shareGallery.input.safeParse({ ...input, ids: ['a', 'a'] }).success);
     assert.ok(!rpcContract.shareGallery.input.safeParse({ ...input, title: 'é'.repeat(51) }).success);
-    const rejected = { state: 'failed', message: 'Grain rejected the gallery. Nothing was posted.', group: group.handle };
+    assert.ok(!rpcContract.shareGallery.input.safeParse({ ...input, destination: undefined }).success);
+    malformedDestinations = true;
+    const readFailure = await rpc('destinations', null);
+    assert.deepEqual(readFailure, { ok: false, error: 'Grain didn’t return usable destinations. Try again or check the Grain connection.' });
+    const readLogs = JSON.stringify(inspection.logEntries);
+    assert.match(readLogs, /Photos destination_list destination_result/);
+    assert.doesNotMatch(readLogs + JSON.stringify(readFailure), /PRIVATE_PROVIDER_VALUE/);
+    malformedDestinations = false;
+    const listed = await rpc('destinations', null);
+    assert.deepEqual(listed, {
+      ok: true, accountDid: account.did, defaultId: group.did, lastId: null,
+      destinations: [publicProfile, { kind: 'group', id: group.did, handle: group.handle,
+        name: displayName, visibility: 'members', unavailable: null }],
+    });
+    assert.deepEqual(JSON.parse((await behavior.callAgentTool('photos_list_destinations', {})).content[0].text), listed);
+    assert.equal(calls.includes('apply_writes'), false);
+    await behavior.callAgentTool('photos_grain_settings', { action: 'remember_destination', destination: 'profile' });
+    assert.equal((await rpc('destinations', null)).lastId, 'profile');
+    const superseded = await rpc('rememberDestination', { destination: group.did, expectedAccount: group.did });
+    assert.equal(superseded.ok, false);
+    assert.equal((await rpc('destinations', null)).lastId, 'profile');
+
+    const rejected = { state: 'failed', message: 'Grain rejected the gallery. Nothing was posted.' };
     const failed = await behavior.callAgentTool('photos_share_gallery', gallery);
     assert.equal(failed.isError, true);
     const { operationId, ...failedResult } = JSON.parse(failed.content[0].text);
@@ -562,11 +709,12 @@ test('OAuth callback and agent use the same verified account and the host parity
     assert.equal(receipt.operationId, operationId);
     assert.equal(receipt.outcome, 'failed');
     assert.equal(receipt.photoCount, 2);
+    assert.deepEqual(receipt.destination, { kind: 'group', name: displayName });
     assert.equal(typeof receipt.durationMs, 'number');
     assert.deepEqual(receipt.timeline.map(s => [s.stage, s.photo]), [
       ['preflight', undefined], ['membership_check', undefined], ['rendition_tickets', undefined],
       ['photo_fetch', 1], ['photo_encode', 1], ['photo_upload', 1],
-      ['photo_fetch', 2], ['photo_encode', 2], ['photo_upload', 2], ['apply_writes', undefined],
+      ['photo_fetch', 2], ['photo_encode', 2], ['photo_upload', 2], ['destination_recheck', undefined], ['apply_writes', undefined],
     ]);
     for (const step of receipt.timeline) {
       assert.ok(step.offsetMs >= 0 && step.durationMs >= 0);
@@ -580,7 +728,7 @@ test('OAuth callback and agent use the same verified account and the host parity
     assert.deepEqual(await rpc('recentShares', null), receipts);
     assert.deepEqual(receipts.map(row => row.operationId), [operationId]);
     assert.doesNotMatch(JSON.stringify([receipt, receipts]), /FAKE_OAUTH_ONLY_SECRET|fixture-library|example.test|did:plc:/);
-    assert.deepEqual(calls.slice(-3), ['describe_method', 'query', 'apply_writes']);
+    assert.deepEqual(calls.slice(-4), ['describe_method', 'query', 'query', 'apply_writes']);
     const checked = await behavior.callAgentTool('photos_share_gallery', { ...gallery, checkOnly: true });
     const { operationId: checkId, ...checkedResult } = JSON.parse(checked.content[0].text);
     assert.deepEqual(checkedResult, rejected);
@@ -592,8 +740,9 @@ test('OAuth callback and agent use the same verified account and the host parity
     galleryResponse = 'success';
     const shared = await behavior.callAgentTool('photos_share_gallery', gallery);
     const { operationId: sharedId, ...sharedResult } = JSON.parse(shared.content[0].text);
-    assert.deepEqual(sharedResult, { state: 'shared', url: null, group: group.handle });
+    assert.deepEqual(sharedResult, { state: 'shared', url: null });
     assert.equal((await readReceipt(sharedId)).timeline.at(-1).mcpResult, 'success');
+    assert.equal((await rpc('destinations', null)).lastId, group.did);
     assert.equal(calls.filter(name => name === 'apply_writes').length, 2);
     await rpc('shareGallery', input);
     await new Promise(resolve => setImmediate(resolve));

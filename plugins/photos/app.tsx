@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { definePluginApp, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { rpcContract } from './contract.ts';
@@ -6,10 +6,11 @@ import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButto
 import './connection-ui.css';
 import './app.css';
 import { JournalPanel } from './journal.tsx';
+import { destinationDetail } from './destination.ts';
+import { useDestinations } from './use-destinations.ts';
 
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/photos/README.md';
 const HTTP = '/api/v1/plugins/photos/http';
-type Group = { handle: string; did: string | null };
 type Status = z.infer<typeof rpcContract.status.output>;
 type Entry = { name: string; directory: boolean; size: number | null };
 type BrowseView = { listing: string; entries: Entry[]; total: number; path: string[] };
@@ -121,8 +122,8 @@ function ApplePhotos({ state, refresh }: { state: Status['apple']; refresh(): Pr
   </section>;
 }
 
-function Grain({ endpoint, account, setStatus }: {
-  endpoint: string | null; account: Status['grainSignIn']; setStatus(value: Status): void;
+function Grain({ endpoint, account: signIn, setSignIn, setStatus }: {
+  endpoint: string | null; account: Status['grainSignIn']; setSignIn(value: Status['grainSignIn']): void; setStatus(value: Status): void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -131,13 +132,11 @@ function Grain({ endpoint, account, setStatus }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [verified, setVerified] = useState(false);
-  const [signIn, setSignIn] = useState(account);
   const [handoff, setHandoff] = useState<{ url: string; handled: boolean } | null>(null);
   const [timedOut, setTimedOut] = useState(false);
   const handoffLink = useRef<HTMLAnchorElement>(null);
   const pending = signIn.state === 'signing_in';
   const signedIn = signIn.state === 'signed_in';
-  useEffect(() => { setSignIn(account); }, [account]);
   useEffect(() => {
     if (handoff && !handoff.handled) handoffLink.current?.focus();
   }, [handoff]);
@@ -174,7 +173,7 @@ function Grain({ endpoint, account, setStatus }: {
     schedule();
     window.addEventListener('focus', refresh);
     return () => { current = false; window.clearTimeout(timer); window.removeEventListener('focus', refresh); };
-  }, [endpoint, rpc, pending, timedOut, busy]);
+  }, [endpoint, rpc, pending, timedOut, busy, setSignIn]);
 
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -237,7 +236,7 @@ function Grain({ endpoint, account, setStatus }: {
         </>}
         {signIn.state === 'error' && !error && <ConnectionAlert>Grain sign-in didn’t finish. Try again.</ConnectionAlert>}
         {signIn.state === 'expired' && <p role="status" className="pa-photos__status">Your Grain session expired.</p>}
-        {signIn.state === 'signed_out' && <ConnectionEmpty>Sign in to share galleries privately from Journal.</ConnectionEmpty>}
+        {signIn.state === 'signed_out' && <ConnectionEmpty>Sign in to share galleries from Journal.</ConnectionEmpty>}
       </>}
       <ConnectionDisclosure summary="Manage Grain connection">
         <p className="pa-photos__status">{new URL(endpoint).host}</p>
@@ -259,42 +258,55 @@ function Grain({ endpoint, account, setStatus }: {
   </section>;
 }
 
-function SharingGroup({ group, setStatus }: { group: Group | null; setStatus(value: Status): void }) {
-  const [editing, setEditing] = useState(false);
-  const [handle, setHandle] = useState(group?.handle ?? '');
-  const [did, setDid] = useState(group?.did ?? '');
+function SharingGroup({ group, account, setStatus }: {
+  group: Status['group']; account: Status['grainSignIn']; setStatus(value: Status): void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const { list, error: loadError, refresh } = useDestinations(rpc, account.state === 'signed_in' ? account.handle : null);
+  const [choice, setChoice] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const options = list?.destinations.filter(item => item.kind === 'group') ?? [];
+  const selected = choice ?? list?.defaultId ?? '';
 
-  async function act(action: () => Promise<void>) {
+  async function save() {
     if (busy) return;
-    setBusy(true); setError('');
-    try { await action(); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : 'Try the request again.'); }
+    const next = options.find(item => item.id === selected && !item.unavailable);
+    if (selected && !next) return;
+    setBusy(true); setError(''); setSaved(false);
+    try {
+      setStatus(next ? await submit('group-save', { did: next.id, handle: next.handle }) : await submit('group-clear', {}));
+      setChoice(undefined);
+      setSaved(true);
+      refresh();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not save the default group.'); }
     finally { setBusy(false); }
   }
 
   return <section className="pa-photos__service" aria-label="Journal sharing">
     <ConnectionHeading title="Journal sharing" />
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
-    {editing || !group ? <ConnectionSetup title="Choose a Grain group">
-      <p>Journal galleries are shared privately with one Grain group. Enter the group’s handle, and its DID if you know it.</p>
-      <form className="pa-photos__form" onSubmit={event => {
-        event.preventDefault();
-        void act(async () => { setStatus(await submit('group-save', { handle, did: did.trim() || null })); setEditing(false); });
-      }}>
-        <label>Group handle<input placeholder="family.example.com" value={handle} onChange={event => setHandle(event.target.value)} maxLength={253} autoCapitalize="none" spellCheck={false} required /></label>
-        <label>Group DID (optional)<input placeholder="did:plc:…" value={did} onChange={event => setDid(event.target.value)} maxLength={2048} autoCapitalize="none" spellCheck={false} /></label>
-        <div className="pa-photos__actions"><ConnectionButton type="submit" tone="primary" disabled={busy}>Save group</ConnectionButton>
-          {group && <ConnectionButton disabled={busy} onClick={() => { setEditing(false); setError(''); }}>Cancel</ConnectionButton>}</div>
-      </form>
-    </ConnectionSetup> : <>
-      <ConnectionAccounts><ConnectionAccount initial={group.handle[0].toUpperCase()} label={group.handle} caption={group.did ?? undefined} status="Private group" /></ConnectionAccounts>
-      <ConnectionDisclosure summary="Manage group"><div className="pa-photos__actions">
-        <ConnectionButton disabled={busy} onClick={() => { setHandle(group.handle); setDid(group.did ?? ''); setError(''); setEditing(true); }}>Change group</ConnectionButton>
-        <ConnectionButton disabled={busy} onClick={() => void act(async () => { setStatus(await submit('group-clear', {})); setHandle(''); setDid(''); })}>Remove group</ConnectionButton>
-      </div></ConnectionDisclosure>
-    </>}
+    {loadError && <ConnectionAlert>{loadError} <ConnectionButton onClick={refresh}>Try again</ConnectionButton></ConnectionAlert>}
+    {account.state !== 'signed_in' ? <p className="pa-photos__status">Sign in to Grain to choose a default group.</p>
+      : !list ? !loadError && <p role="status">Loading Grain groups…</p>
+      : <form className="pa-photos__form" onSubmit={event => { event.preventDefault(); void save(); }}>
+        <label>Default group<select value={selected} disabled={busy || !options.length && !group}
+          onChange={event => { setChoice(event.target.value); setSaved(false); }}>
+          <option value="">No default group</option>
+          {options.map(item => <option key={item.id} value={item.id} disabled={Boolean(item.unavailable)}>
+            {item.name}{item.unavailable ? ` · ${destinationDetail(item)}` : ''}
+          </option>)}
+        </select></label>
+        {group && !list.defaultId && <p className="pa-photos__status">The saved group is unavailable on this account.</p>}
+        <p className="pa-photos__status">Journal uses your last destination when it’s available.</p>
+        <div className="pa-photos__actions">
+          <ConnectionButton type="submit" disabled={busy || (choice === undefined ? !group || Boolean(list.defaultId) : choice === (list.defaultId ?? ''))}>
+            Save default group
+          </ConnectionButton>
+          {saved && <span role="status" className="pa-photos__status">Default group saved.</span>}
+        </div>
+      </form>}
     <RecentShares />
   </section>;
 }
@@ -323,6 +335,7 @@ function RecentShares() {
           })}</time>
           <span>{share.photoCount} {share.photoCount === 1 ? 'photo' : 'photos'} · {shareOutcomeLabels[share.outcome]}
             {share.checkOnly ? ' · Status check' : ''}</span>
+          {share.destination && <span>{share.destination.name}</span>}
           <span className="pa-photos__operation-id">Operation ID <code>{share.operationId}</code></span>
         </li>)}
       </ul>}
@@ -333,6 +346,9 @@ function PhotosSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState(false);
+  const setGrainSignIn = useCallback((grainSignIn: Status['grainSignIn']) => {
+    setStatus(current => current && { ...current, grainSignIn });
+  }, []);
   async function refresh() {
     try { setStatus(await rpc.call('status', null)); setError(false); }
     catch { setError(true); }
@@ -341,8 +357,9 @@ function PhotosSettings() {
   return <div className="pa-photos">
     {error && <ConnectionAlert>Could not read your Photos settings. <ConnectionButton onClick={() => void refresh()}>Try again</ConnectionButton></ConnectionAlert>}
     {status ? <><ApplePhotos key={status.apple} state={status.apple} refresh={refresh} />
-      <Grain endpoint={status.grain} account={status.grainSignIn} setStatus={setStatus} />
-      <SharingGroup group={status.group} setStatus={next => setStatus(current => current && { ...current, group: next.group })} /></>
+      <Grain endpoint={status.grain} account={status.grainSignIn} setSignIn={setGrainSignIn} setStatus={setStatus} />
+      <SharingGroup key={status.grainSignIn.state === 'signed_in' ? status.grainSignIn.handle : ''}
+        group={status.group} account={status.grainSignIn} setStatus={next => setStatus(current => current && { ...current, group: next.group })} /></>
       : !error && <ConnectionEmpty><span role="status">Loading settings…</span></ConnectionEmpty>}
     <ConnectionFooter><ConnectionGuide href={GUIDE} /></ConnectionFooter>
   </div>;

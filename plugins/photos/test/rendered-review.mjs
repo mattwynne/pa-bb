@@ -12,6 +12,22 @@ const receiptsOnly = process.env.BB_REVIEW_RECEIPTS_ONLY === '1';
 const sharingOnly = signInOnly || process.env.BB_REVIEW_SHARING_ONLY === '1';
 const signedOut = { state: 'signed_out' };
 const signedIn = { state: 'signed_in', handle: 'person.example.test' };
+const fixtures = {
+  accountDid: 'did:plc:abcdefghijklmnopqrstuvwx',
+  destinations: [
+    { kind: 'profile', id: 'profile', name: 'My public profile', visibility: 'public', unavailable: null },
+    { kind: 'group', id: 'did:web:picnic.example.test', handle: 'picnic.example.test', name: 'The picnic club',
+      visibility: 'members', unavailable: null },
+    { kind: 'group', id: 'did:web:field.example.test', handle: 'field.example.test', name: 'Field notes',
+      visibility: 'members', unavailable: null },
+    { kind: 'group', id: 'did:web:film.example.test', handle: 'film.example.test', name: 'Film collective',
+      visibility: 'members', unavailable: 'spaces' },
+    { kind: 'group', id: 'did:web:archive.example.test', handle: 'archive.example.test', name: 'Community archive',
+      visibility: 'members', unavailable: 'permissions' },
+  ],
+};
+const [, picnic, field] = fixtures.destinations;
+const listed = (defaultId = null, lastId = null) => ({ ok: true, ...fixtures, defaultId, lastId });
 const gpuOnly = process.env.BB_REVIEW_GPU_ONLY === '1';
 const pinchOnly = gpuOnly || process.env.BB_REVIEW_PINCH_ONLY === '1';
 const baseline = process.env.BB_REVIEW_PINCH_BASELINE === '1';
@@ -72,7 +88,7 @@ try {
       });
     }
     const status = { apple: 'disconnected', grain: sharingOnly || receiptsOnly ? fixtureUrl : null,
-      group: sharingOnly || receiptsOnly ? { handle: 'pix.example.test', did: null } : null,
+      group: sharingOnly || receiptsOnly ? { handle: picnic.handle, did: picnic.id } : null,
       grainSignIn: receiptsOnly ? signedIn : signedOut };
     const listings = new Map();
     const tickets = new Map();
@@ -95,6 +111,7 @@ try {
         result = receipts;
       }
       else if (method === 'grainSignIn') { polls++; result = status.grainSignIn; }
+      else if (method === 'destinations') result = listed(status.group?.did);
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
         const { parent } = input;
@@ -170,11 +187,12 @@ try {
         { operationId: 'acdb5c36-2e93-4b48-be16-9a5d58a54933', startedAt: '2026-12-01T15:40:00.000Z', photoCount: 3,
           outcome: 'failed', durationMs: 1650, checkOnly: false },
         { operationId: 'f20557f1-8f49-457f-8c6e-3bf63f0e2911', startedAt: '2026-12-01T15:00:00.000Z', photoCount: 1,
-          outcome: 'shared', durationMs: 970, checkOnly: false },
+          outcome: 'shared', durationMs: 970, checkOnly: false, destination: { kind: 'profile', name: 'My public profile' } },
       ];
       await disclosure.getByRole('button', { name: 'Try again' }).press('Enter');
       await disclosure.getByText('3 photos · Failed').waitFor();
       await disclosure.getByText('1 photo · Shared').waitFor();
+      await disclosure.getByText('My public profile').waitFor();
       await disclosure.getByText(receipts[0].operationId).waitFor();
       assert.equal(await main.evaluate(el => el.scrollWidth > el.clientWidth), false);
       await shot('history');
@@ -211,6 +229,19 @@ try {
       assert.ok(polls > beforeCompletion, 'the verified handle appears through polling');
       assert.equal(await link.count(), 0);
       await shot('settings-signed-in');
+      if (!signInOnly) {
+        const sharing = main.getByRole('region', { name: 'Journal sharing' });
+        const select = sharing.getByLabel('Default group');
+        await select.waitFor();
+        await page.waitForFunction(id => document.querySelector('.pa-photos__form select')?.value === id, picnic.id);
+        assert.equal(await select.locator('option:checked').textContent(), picnic.name);
+        assert.equal(await sharing.getByRole('button', { name: 'Create my private group' }).count(), 0);
+        await select.selectOption(field.id);
+        await sharing.getByRole('button', { name: 'Save default group' }).click();
+        await sharing.getByText('Default group saved.').waitFor();
+        assert.deepEqual(status.group, { did: field.id, handle: field.handle });
+        await page.screenshot({ path: `${artifacts}/journal9-default-group-${width}.png`, animations: 'disabled', scale: 'css' });
+      }
       status.grainSignIn = { state: 'expired' };
       await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
       await grain.getByRole('button', { name: 'Sign in to Grain again' }).waitFor();
@@ -301,10 +332,8 @@ try {
     await grain.getByRole('button', { name: 'Remove endpoint', exact: true }).click();
     await grain.getByRole('button', { name: 'Save endpoint' }).waitFor();
     const sharing = main.getByRole('region', { name: 'Journal sharing' });
-    await sharing.getByLabel('Group handle').fill('family.example.test');
-    await sharing.getByRole('button', { name: 'Save group' }).click();
-    await sharing.getByText('family.example.test').waitFor();
-    assert.deepEqual(status.group, { handle: 'family.example.test', did: null });
+    await sharing.getByText('Sign in to Grain to choose a default group.').waitFor();
+    assert.equal(await sharing.getByLabel('Default group').count(), 0);
     assert.equal(await main.evaluate(element => element.scrollWidth > element.clientWidth), false);
     await page.screenshot({ path: `${artifacts}/journal4-settings-sharing-${width}.png`, fullPage: true });
     await page.close();
@@ -429,10 +458,12 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(60_000);
     const status = { apple: (pinchOnly || sharingOnly) ? 'shared' : 'disconnected', grain: fixtureUrl,
-      group: { handle: sharingOnly ? 'pix.example.test' : 'family.example.test', did: null }, grainSignIn: signedOut };
+      group: { handle: picnic.handle, did: picnic.id }, grainSignIn: sharingOnly ? signedOut : signedIn };
     let posting;
     let submitted;
     let submitCount = 0;
+    let lastDestination = null;
+    let destinationFailure = sharingOnly;
     const pageCalls = [];
     const imageCalls = [];
     const issuedTickets = new Map();
@@ -449,6 +480,13 @@ try {
       let result;
       if (method === 'status') result = status;
       else if (method === 'grainSignIn') result = status.grainSignIn;
+      else if (method === 'destinations') result = destinationFailure
+        ? { ok: false, error: 'The Grain destinations couldn’t be loaded.' } : listed(status.group.did, lastDestination);
+      else if (method === 'rememberDestination') {
+        assert.equal(input.expectedAccount, fixtures.accountDid);
+        lastDestination = input.destination;
+        result = { ok: true };
+      }
       else if (method === 'shareGallery') { submitted = input; ++submitCount; result = { ok: true }; }
       else if (method === 'galleryProgress') {
         assert.equal(input.job, submitted.job);
@@ -515,14 +553,15 @@ try {
     await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
     const journal = page.locator('.pa-journal');
     if (sharingOnly) {
-      const shot = name => page.screenshot({ path: `${artifacts}/journal7-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      const shot = name => page.screenshot({ path: `${artifacts}/journal9-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
       const grid = journal.locator('.pa-journal__scroll');
       await grid.waitFor();
       await page.waitForFunction(() => document.querySelector('.pa-journal__scroll')?.dataset.gridRenderer.startsWith('webgl'));
       await page.waitForFunction(() => window.journalUploads >= 3 && document.querySelector('button[data-photo-index="1"]'));
-      for (const index of [1, 0]) {
+      async function selectTile(index) {
         const tile = journal.locator(`button[data-photo-index="${index}"]`);
         if (mobile) {
+          await tile.waitFor();
           const box = await tile.boundingBox();
           assert.ok(box);
           await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
@@ -532,25 +571,72 @@ try {
         }
         assert.equal(await tile.getAttribute('aria-pressed'), 'true');
       }
+      for (const index of [1, 0]) await selectTile(index);
       await journal.getByRole('button', { name: 'Make a gallery' }).click();
       const dialog = page.getByRole('dialog', { name: 'New gallery' });
-      const share = dialog.getByRole('button', { name: 'Share with Pix' });
+      const share = dialog.getByRole('button', { name: 'Share with The picnic club', exact: true });
+      const chooser = dialog.getByRole('button', { name: /^Post to/ });
+      const activate = locator => mobile ? locator.tap() : locator.press('Enter');
       await dialog.getByLabel('Title').fill('Late summer');
       await dialog.getByPlaceholder('What was the story?').fill('A day outside');
-      await dialog.getByText('Sharing with Pix · private').waitFor();
       await dialog.getByRole('link', { name: 'Sign in to Grain' }).scrollIntoViewIfNeeded();
-      assert.equal(await share.isDisabled(), true);
+      assert.equal(await dialog.getByRole('button', { name: 'Share', exact: true }).isDisabled(), true);
       await shot('compose-signed-out');
 
       status.grainSignIn = signedIn;
       await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+      await dialog.getByRole('alert').getByText('The Grain destinations couldn’t be loaded.').waitFor();
+      assert.equal(submitCount, 0);
+      await shot('destinations-error');
+      destinationFailure = false;
+      await activate(dialog.getByRole('button', { name: 'Try again', exact: true }));
+      await chooser.waitFor();
+      assert.match(await chooser.textContent(), /The picnic club/);
+      await activate(chooser);
+      const choices = dialog.getByRole('list', { name: 'Grain destinations' });
+      await choices.waitFor();
+      const groupChoices = choices.getByRole('button');
+      assert.equal(await groupChoices.count(), 5);
+      assert.equal(await choices.getByRole('button', { name: 'Create my private group' }).count(), 0);
+      assert.equal(await choices.getByRole('button', { name: /Film collective/ }).isDisabled(), true);
+      assert.equal(await choices.getByRole('button', { name: /Community archive/ }).isDisabled(), true);
+      assert.equal(await choices.getByRole('button', { name: /The picnic club/ }).locator('svg').count(), 1);
+      assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await shot('post-to');
+      if (!mobile) {
+        await page.keyboard.press('Tab');
+        assert.equal(await choices.getByRole('button', { name: /My public profile/ }).evaluate(el => el === document.activeElement), true);
+        await page.keyboard.press('Escape');
+        assert.equal(await chooser.evaluate(el => el === document.activeElement), true);
+        await activate(chooser);
+      }
+      await activate(choices.getByRole('button', { name: /My public profile/ }));
+      const publicShare = dialog.getByRole('button', { name: 'Share publicly', exact: true });
+      const readyPublicShare = publicShare.and(dialog.locator('button:enabled'));
+      await readyPublicShare.waitFor();
+      await dialog.getByRole('status').getByText('Public — anyone can see').waitFor();
+      await shot('public-profile');
+      assert.equal(submitCount, 0, 'choosing the public profile does not submit a gallery');
+      assert.equal(lastDestination, 'profile');
+      await activate(dialog.getByRole('button', { name: 'Cancel', exact: true }));
+      await activate(journal.getByRole('button', { name: 'Make a gallery' }));
+      await publicShare.waitFor();
+      assert.equal(submitCount, 0, 'a remembered public choice still requires the Share button');
+      await activate(chooser);
+      await activate(choices.getByRole('button', { name: /The picnic club/ }));
+      await share.waitFor();
+      assert.equal(lastDestination, picnic.id);
+      assert.equal(submitCount, 0, 'choosing a private destination also leaves the draft unposted');
+
       posting = { state: 'preparing', current: 1, total: 2 };
       await share.click();
       await dialog.getByText('Preparing photo 1 of 2…').scrollIntoViewIfNeeded();
       assert.equal(await share.isDisabled(), true);
       assert.equal(await dialog.getByRole('button', { name: 'Cancel' }).isDisabled(), true);
       assert.deepEqual(submitted.ids, ['photo-1', 'photo-0']);
-      assert.deepEqual(submitted.group, status.group);
+      assert.equal(submitted.destination, picnic.id);
+      assert.equal(submitted.expectedAccount, fixtures.accountDid);
+      assert.equal(submitted.expectedVisibility, 'members');
       assert.equal(submitted.title, 'Late summer');
       await shot('compose-preparing');
       posting = { state: 'uploading', current: 2, total: 2 };
@@ -575,13 +661,28 @@ try {
       await check.click();
       await dialog.waitFor({ state: 'hidden' });
       assert.equal(submitted.checkOnly, true);
-      await journal.getByText('Shared with Pix.', { exact: true }).waitFor();
+      await journal.getByText('Shared with The picnic club.', { exact: true }).waitFor();
       await journal.getByRole('region', { name: 'Selected photos' }).waitFor({ state: 'hidden' });
       assert.equal(submitCount, 3);
       assert.deepEqual(errors, []);
       await shot('compose-shared');
+
+      await selectTile(0);
+      await activate(journal.getByRole('button', { name: 'Make a gallery' }));
+      await dialog.getByLabel('Title').fill('A public gallery');
+      await activate(chooser);
+      await activate(choices.getByRole('button', { name: /My public profile/ }));
+      assert.equal(submitCount, 3);
+      posting = { state: 'shared', url: null };
+      await readyPublicShare.waitFor();
+      await activate(readyPublicShare);
+      await journal.getByText('Shared publicly.', { exact: true }).waitFor();
+      assert.equal(submitted.destination, 'profile');
+      assert.equal(submitted.expectedVisibility, 'public');
+      assert.equal(submitCount, 4);
+      assert.deepEqual(errors, []);
       await context.close();
-      console.log(`Private gallery consent, progress, failure and success at ${width}px passed`);
+      console.log(`Gallery destinations, consent, remembered choice and share recovery at ${width}px passed`);
       continue;
     }
     const tiles = journal.locator('.pa-journal__tile');
@@ -855,7 +956,7 @@ try {
     assert.equal(Buffer.byteLength(await words.inputValue()), 1000);
     await words.fill('');
     await cancel.focus();
-    await sheet.getByText('Sharing with Family · private').waitFor();
+    await sheet.getByRole('button', { name: /^Post to The picnic club/ }).waitFor();
     await capture('compose');
     const cancelTop = (await cancel.boundingBox()).y;
     await sheet.locator('.pa-journal__sheet-body').evaluate(element => {

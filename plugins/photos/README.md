@@ -1,6 +1,6 @@
 # Photos for BB
 
-Browse iCloud Photos and download selected originals. Share Journal galleries privately to a Grain group and use Grain photo tools in BB conversations.
+Browse iCloud Photos and download selected originals. Share Journal galleries to a Grain group or your public profile and use Grain photo tools in BB conversations.
 
 ## Install
 
@@ -20,27 +20,29 @@ Open **Journal** from BB’s navigation to see the whole library, newest first. 
 
 Journal requires the iCloud plugin’s indexed Photos library and image versions. It loads Apple’s previews and keeps a bounded cache in this browser. The original download and preview controls are available in Photos settings.
 
-Select up to 20 photos in order and choose **Make a gallery**. Add a title and optional description. The compose sheet names the private group from **Photos → Journal sharing**. When the audience and photos are right, choose **Share with [group]**. Journal keeps the selection until Grain confirms the share.
+Select up to 20 photos in order and choose **Make a gallery**. Add a title and optional description. Open **Post to** to see the groups you belong to and **My public profile**. A lock marks members-only galleries. Unavailable destinations explain why you can’t post there. After reviewing the photos and audience, choose **Share with [group]** or **Share publicly**. Anyone can see a public profile post. Journal keeps the selection until Grain confirms the share.
 
-Photos checks membership and private posting support before uploading. It reads the large or medium Apple preview on the BB server and prepares a JPEG up to 2,000 pixels on its longest side and 1,000,000 bytes. Photos strips EXIF metadata when it re-encodes. All gallery and photo records go to the group's private pool in one write.
+Photos checks membership, posting permission and gallery visibility before uploading to a group. It reads the large or medium Apple preview on the BB server and prepares a JPEG up to 2,000 pixels on its longest side and 1,000,000 bytes. Photos strips EXIF metadata when it re-encodes. Photos writes the gallery and its photo records together. For a group it uses the group’s pool. For your public profile it uses your own atproto repository.
 
-If BB cannot confirm a share, choose **Check share status** or look for it in the group in Grain. BB checks the private group feed and keeps the attempt pending until it can confirm a match. A clear validation refusal reports that nothing was posted.
+If BB cannot confirm a share, choose **Check share status** or look for it at the destination in Grain. BB checks the corresponding group or profile feed and keeps the attempt pending until it can confirm a match. A clear validation refusal reports that nothing was posted.
 
-**Recent shares** in Photos settings shows the date, photo count, outcome, and operation ID for up to 20 recent operations. Use `photos_share_receipts` with an operation ID to read the matching stage timings, HTTP statuses, byte bands, and safe error details. The history is stored locally and includes status checks.
+**Recent shares** in Photos settings shows the date, destination, photo count, outcome, and operation ID for up to 20 recent operations. Use `photos_share_receipts` with an operation ID to read the matching stage timings, HTTP statuses, byte bands, and safe error details. The history is stored locally and includes status checks.
 
 ### Grain MCP
 
 1. In Photos settings, save the full HTTPS URL of your HUD server's Streamable HTTP MCP endpoint.
 2. Choose **Sign in to Grain** in Photos settings. If the browser doesn’t open, select **Open Grain sign-in**. Complete sign-in in the Grain tab, then return to BB and check your account handle in Photos settings. Select **Cancel** in Photos settings to end a pending attempt. If BB asks for HTTPS, reopen Photos settings using your BB server’s HTTPS address.
-3. Under **Journal sharing**, save the handle of a members-only Grain group you belong to. Add its DID if you have it.
+3. Optionally choose a **Default group** under **Journal sharing**. Journal prefers the last destination you chose when it’s still available. An existing saved group is matched by DID, with handle lookup for older settings that have only a handle.
+
+Manage group membership and privacy on the group host. For a group just for you, use Grain’s group creation where available and verify that joining requires an invitation and that galleries are members-only. On Grain versions with `getGroupHost` and `createGroup`, operators configure `GROUP_HOST_URL` with an OpenSocial host that authorizes Grain to provision groups and advertises a handle domain.
 
 **Sign out** removes the saved session and asks HUD to revoke it. **Manage Grain connection** offers a connection check and endpoint changes. BB requires standard TLS verification for the endpoint. The server discovers HUD's OAuth configuration and registers BB as a public client using the callback on the browser's BB origin. Only the BB server stores access and refresh credentials.
 
-In a conversation, use `photos_list_recent` to find libraries and photo IDs, and `photos_grain_settings` to check the account and destination. `photos_share_gallery` uses the same private pipeline as Journal. It requires the user's explicit request for the exact ordered assets, title, words and destination. Use `checkOnly: true` with the same gallery details to check an uncertain outcome. `grain_list_tools` discovers the server's MCP tools and `grain_call_tool` calls one with the current Grain session.
+In a conversation, use `photos_list_recent` to find libraries and photo IDs, `photos_grain_settings` to check sign-in, and `photos_list_destinations` for the live audience and posting permissions. `photos_share_gallery` requires the user's explicit request for the ordered assets, title, words and audience. Pass the group DID or `profile` as `destination`, the returned account DID as `expectedAccount`, and the reviewed `expectedVisibility` for group shares. `profile` publishes publicly. Use `checkOnly: true` with the same gallery details to check an uncertain outcome. `grain_list_tools` discovers the server's MCP tools and `grain_call_tool` calls one with the current Grain session.
 
 ## Verification
 
-Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against disposable BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Use `BB_REVIEW_SIGN_IN_ONLY=1` for Grain sign-in, `BB_REVIEW_SHARING_ONLY=1` for private gallery sharing, or `BB_REVIEW_RECEIPTS_ONLY=1` for Recent shares. Each mode runs at phone and desktop widths. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
+Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against disposable BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Use `BB_REVIEW_SIGN_IN_ONLY=1` for Grain sign-in, `BB_REVIEW_SHARING_ONLY=1` for destination selection, consent and sharing, or `BB_REVIEW_RECEIPTS_ONLY=1` for Recent shares. Each mode runs at phone and desktop widths. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
 
 The Journal uses WebGL2, WebGL1 with instancing, or the HTML grid as browser capabilities permit. Its texture atlases default to a 64 MiB budget. The canvas uses a bounded backing resolution while the viewer can still load the full preview.
 

@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { groupDid, groupHandle } from './destination.ts';
 import { PhotosError } from './errors.ts';
 import { grainConfiguration } from './grain.ts';
 import type { GrainConfiguration } from './grain.ts';
@@ -13,12 +14,8 @@ export interface StoredSetting<T> {
 }
 export type GrainSettings = StoredSetting<GrainConfiguration>;
 
-// Sharing resolves an omitted DID from the signed-in account's group list.
-export const grainGroup = z.object({
-  handle: z.string().trim().toLowerCase().max(253)
-    .regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/),
-  did: z.string().trim().max(2048).regex(/^did:(?:plc:[a-z2-7]{24}|web:[a-zA-Z0-9.%:-]+)$/).nullable(),
-}).strict();
+// A DID takes precedence over the handle. Older settings may only have a handle.
+export const grainGroup = z.object({ handle: groupHandle, did: groupDid.nullable() }).strict();
 export type GrainGroup = z.infer<typeof grainGroup>;
 
 /** A small owner-only JSON file in a private directory, replaced atomically. */
