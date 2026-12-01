@@ -520,9 +520,6 @@ try {
       await grid.waitFor();
       await page.waitForFunction(() => document.querySelector('.pa-journal__scroll')?.dataset.gridRenderer.startsWith('webgl'));
       await page.waitForFunction(() => window.journalUploads >= 3 && document.querySelector('button[data-photo-index="1"]'));
-      const select = journal.getByRole('button', { name: 'Select', exact: true });
-      if (mobile) await select.tap();
-      else await select.click();
       for (const index of [1, 0]) {
         const tile = journal.locator(`button[data-photo-index="${index}"]`);
         if (mobile) {
@@ -710,6 +707,7 @@ try {
       await page.keyboard.up('Control');
     }
     await columns(gridCounts[1]);
+    assert.equal(await journal.getByRole('region', { name: 'Selected photos' }).count(), 0);
     await fillVisible();
     await canvas.evaluate(async element => { await Promise.allSettled(element.getAnimations().map(animation => animation.finished)); });
     const anchored = await journal.locator(`[data-photo-index="${zoomAnchor}"]`).boundingBox();
@@ -770,6 +768,9 @@ try {
     const top = await scroller.evaluate(el => el.scrollTop);
     if (mobile) await first.tap();
     else { await first.focus(); await page.keyboard.press('Enter'); }
+    await tray.getByText('1 photo', { exact: true }).waitFor();
+    assert.equal(await first.getAttribute('aria-pressed'), 'true');
+    await push(journal.getByRole('button', { name: 'View photo' }));
     const viewer = page.getByRole('dialog', { name: 'Photo viewer' });
     const full = viewer.locator('.pa-journal__viewer-full');
     const stage = viewer.locator('.pa-journal__viewer-stage');
@@ -785,7 +786,6 @@ try {
     await page.keyboard.press('ArrowRight');
     await viewer.getByText('August 27, 2019').waitFor();
     await full.waitFor();
-    await viewer.getByRole('button', { name: 'Add to selection' }).click();
     await viewer.getByRole('button', { name: 'Remove from selection' }).click();
     await viewer.getByRole('button', { name: 'Add to selection' }).click();
     const box = await stage.boundingBox();
@@ -831,7 +831,6 @@ try {
       });
     assert.equal(await scroller.evaluate(el => el.scrollTop), top);
 
-    await journal.getByRole('button', { name: 'Select', exact: true }).click();
     assert.equal(await first.textContent(), '1');
     await first.focus();
     await page.keyboard.press('ArrowRight');
@@ -840,10 +839,7 @@ try {
     assert.equal(await second.textContent(), '2');
     await tray.getByText('2 photos').waitFor();
     await capture('selected');
-    await journal.getByRole('button', { name: 'Cancel', exact: true }).click();
-    assert.equal(await first.getAttribute('aria-pressed'), null);
-    await tray.getByText('2 photos').waitFor();
-    await journal.getByRole('button', { name: 'Select', exact: true }).click();
+    assert.equal(await journal.getByRole('button', { name: 'Select', exact: true }).count(), 0);
 
     const make = tray.getByRole('button', { name: 'Make a gallery' });
     await make.click();
@@ -921,7 +917,7 @@ try {
     assert.equal(await journal.getByRole('alert').count(), 0);
     assert.equal(await journal.getByRole('link', { name: 'Open iCloud settings' }).count(), 0);
     await captureRecovery('refresh');
-    await journal.getByRole('button', { name: 'Select', exact: true }).focus();
+    await journal.getByRole('button', { name: 'Albums', exact: true }).focus();
     await page.keyboard.press('Tab');
     const retry = journal.getByRole('button', { name: 'Try again' });
     assert.equal(await retry.evaluate(element => element === document.activeElement && element.matches(':focus-visible')), true);
@@ -1174,6 +1170,8 @@ async function reviewGpu(page, client, journal, scroller, width) {
   const location = await coordinate(tile);
   await page.waitForTimeout(370);
   await clickPoint(location);
+  assert.equal(await tile.getAttribute('aria-pressed'), 'true');
+  await journal.getByRole('button', { name: 'View photo' }).click();
   const viewer = page.getByRole('dialog', { name: 'Photo viewer' });
   const full = viewer.locator('.pa-journal__viewer-full');
   await full.waitFor();
@@ -1188,15 +1186,12 @@ async function reviewGpu(page, client, journal, scroller, width) {
   await page.waitForFunction(at => document.activeElement?.dataset.photoIndex === at, midpoint);
   await shot('keyboard-focus');
 
-  await journal.getByRole('button', { name: 'Select', exact: true }).click();
-  await clickPoint(await coordinate(tile));
   assert.equal(await tile.getAttribute('aria-pressed'), 'true');
   await journal.locator('.pa-journal__gpu-mark:not([hidden]) .pa-journal__badge:not([hidden])').waitFor();
   await shot('select');
   await clickPoint(await coordinate(tile));
   assert.equal(await tile.getAttribute('aria-pressed'), 'false');
-  await journal.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await page.waitForTimeout(280);
+  await journal.getByRole('region', { name: 'Selected photos' }).waitFor({ state: 'hidden' });
 
   const previous = await scroller.evaluate(el => el.scrollTop);
   const lost = await page.evaluate(() => {

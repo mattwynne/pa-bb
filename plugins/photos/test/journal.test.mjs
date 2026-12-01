@@ -5,7 +5,7 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
 import { denseThumbnail, gridThumbnail, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
 import { anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
-  monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, pinchLevel, pinchSize, tileAction, toggleSelection, zoomTransform } from '../journal-model.ts';
+  monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, pinchLevel, pinchSize, toggleSelection, zoomTransform } from '../journal-model.ts';
 
 const library = 'fixture-library';
 const scope = { library, album: null, order: 'newest' };
@@ -171,15 +171,11 @@ test('Viewer navigates in the current order and never wraps at the ends', () => 
   assert.equal(nextPhotoIndex(0, 1, 1), null);
 });
 
-test('Select mode changes tile action and ordered selection survives leaving it', () => {
+test('Selection keeps its order when photos are added and removed', () => {
   const identity = photo => photo.id;
   const first = { id: 'one' }, second = { id: 'two' };
   let selected = toggleSelection([], first, identity);
   selected = toggleSelection(selected, second, identity);
-  assert.equal(tileAction(true, false), 'select');
-  assert.equal(tileAction(true, true), 'none');
-  assert.equal(tileAction(false, false), 'view');
-  assert.equal(tileAction(false, true), 'view');
   assert.deepEqual(selected, [first, second]);
   assert.deepEqual(toggleSelection(selected, { ...first }, identity), [second]);
 });

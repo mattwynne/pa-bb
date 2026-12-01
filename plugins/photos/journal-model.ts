@@ -79,10 +79,6 @@ export function toggleSelection<T>(items: T[], item: T, identity: (item: T) => s
     ? items.filter(existing => identity(existing) !== id) : [...items, item];
 }
 
-export function tileAction(selecting: boolean, video: boolean) {
-  return selecting ? video ? 'none' : 'select' : 'view';
-}
-
 export function isDismissSwipe({ x, y }: Point) {
   return y >= 76 && y > Math.abs(x) * 1.35;
 }

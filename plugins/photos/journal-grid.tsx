@@ -4,7 +4,7 @@ import type { Asset, PhotoIndex, PhotoMonth, PhotoScope } from './contract.ts';
 import { denseThumbnail, gridThumbnail, JournalError, photoIdentity, thumbnailQueue, unwrap } from './journal-images.ts';
 import type { PhotoRef, Rpc, ThumbnailQueue, ThumbnailRequest } from './journal-images.ts';
 import { GRID_LEVELS, anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, isGathering, monthAt, monthJump,
-  nextPhotoIndex, PAGE_SIZE, pageOffsets, pinchLevel, pinchSize, savedGridLevel, saveGridLevel, tileAction, zoomTransform } from './journal-model.ts';
+  nextPhotoIndex, PAGE_SIZE, pageOffsets, pinchLevel, pinchSize, savedGridLevel, saveGridLevel, zoomTransform } from './journal-model.ts';
 import type { Point } from './journal-model.ts';
 import type { GridGestures } from './journal-grid-gestures.ts';
 import { useGridGestures } from './journal-grid-gestures.ts';
@@ -153,7 +153,7 @@ function MonthPicker({ months, active, onJump }: { months: PhotoMonth[]; active:
   }, [months]);
   if (months.length < 2) return null;
   return <label className="pa-journal__month-picker">
-    <span aria-hidden="true">Jump to month</span>
+    <span aria-hidden="true"><span className="pa-journal__month-prefix">Jump to </span>month</span>
     <select aria-label="Jump to month" value={active} onChange={event => onJump(Number(event.currentTarget.value))}>
       {options}
     </select>
@@ -185,9 +185,9 @@ const settleEasing = typeof CSS !== 'undefined' && CSS.supports('animation-timin
   ? spring : 'cubic-bezier(.15,.7,.25,1.04)';
 const softColors = ['#74848b', '#8d8175', '#737f75', '#82808a', '#818b8d', '#938680', '#7e8070'];
 
-export function JournalGrid({ rpc, library, album, index, selecting, selection, onToggle }: {
+export function JournalGrid({ rpc, library, album, index, selection, onToggle }: {
   rpc: Rpc; library: string; album: string | null; index: PhotoIndex;
-  selecting: boolean; selection: Map<string, number>; onToggle(photo: Selection): void;
+  selection: Map<string, number>; onToggle(photo: Selection): void;
 }) {
   const scope = useMemo<PhotoScope>(() => ({ library, album, order: 'newest' }), [library, album]);
   const scroller = useRef<HTMLDivElement>(null);
@@ -211,6 +211,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const [zoomTiles, setZoomTiles] = useState<number[] | null>(null);
   const finishTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [zoom, setZoom] = useState<ZoomLayout>(() => ({ level: savedGridLevel(), leading: 0, offset: 0, spacer: null }));
+  const [previewTarget, setPreviewTarget] = useState<{ index: number; identity: string } | null>(null);
   const [viewing, setViewing] = useState<{ index: number; opener: number; top: number; photo: PhotoRef; thumb?: Blob } | null>(null);
   const [viewTarget, setViewTarget] = useState<number | null>(null);
   const [navigationFailed, setNavigationFailed] = useState(false);
@@ -402,7 +403,7 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   useLayoutEffect(() => {
     gpu.current?.configure({
       ...measure, count, available: showCount, level: zoom.level, leading, trackScale: useGpu ? track.scale : 1,
-      selecting, selection, asset: at => data?.pages.at(at), images: data?.images, photo: gpuPhotoFor,
+      selection, asset: at => data?.pages.at(at), images: data?.images, photo: gpuPhotoFor,
       onCommit: commitGpuZoom,
       onDemand: demand => startTransition(() => setGpuDemand(demand)),
       onReady: name => {
@@ -817,21 +818,25 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
     setJump({ offset: month.offset, row: Math.floor(top / stride) });
   }
 
+  function openViewer(at: number, photo: PhotoRef) {
+    const element = scroller.current;
+    if (!element) return;
+    // Give the dialog a tile to restore focus to when it closes.
+    focusTile(element, at);
+    setViewing({ index: at, opener: at, top: element.scrollTop, photo, thumb: thumbnailBlob(photo) });
+  }
+
   function activateTile(at: number) {
     const photo = photoAt(at);
     if (!photo) return;
-    const action = tileAction(selecting, photo.asset.kind === 'video');
-    if (action === 'select') {
-      const request = requestFor(photo);
-      const preview = (request && data?.images.get(request.key)?.blob) || thumbnailBlob(photo);
-      onToggle({ ...photo, preview });
+    if (photo.asset.kind === 'video') {
+      openViewer(at, photo);
+      return;
     }
-    if (action === 'view' && scroller.current) {
-      // Give the native dialog an opener even on browsers that don't focus
-      // buttons when they are tapped.
-      focusTile(scroller.current, at);
-      setViewing({ index: at, opener: at, top: scroller.current.scrollTop, photo, thumb: thumbnailBlob(photo) });
-    }
+    setPreviewTarget({ index: at, identity: photoIdentity(photo) });
+    const request = requestFor(photo);
+    const preview = (request && data?.images.get(request.key)?.blob) || thumbnailBlob(photo);
+    onToggle({ ...photo, preview });
   }
 
   function onTileKey(event: React.KeyboardEvent<HTMLDivElement>, at: number) {
@@ -856,6 +861,10 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   const displayedIndex = jump?.row === rendered.first ? jump.offset : firstIndex;
   const activeMonth = monthAt(months, displayedIndex);
   const activePhoto = photoAt(displayedIndex);
+  const targetIndex = previewTarget?.index ?? -1;
+  const targetPhoto = targetIndex >= firstIndex && targetIndex < visibleEnd ? photoAt(targetIndex) : undefined;
+  const previewIndex = targetPhoto && photoIdentity(targetPhoto) === previewTarget?.identity ? targetIndex : displayedIndex;
+  const previewPhoto = previewIndex === targetIndex ? targetPhoto : activePhoto;
   const date = activePhoto?.asset.created;
   const capture = date ? Date.parse(date) : NaN;
   const dateKnown = Number.isFinite(capture);
@@ -907,6 +916,9 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
         {!month && !day && total === null && !issue && <span className="pa-journal__date-day" role="status">Loading album…</span>}
       </div>
       <div className="pa-journal__grid-tools">
+        <button type="button" className="pa-journal__quiet pa-journal__grid-preview" disabled={!previewPhoto}
+          aria-label="View photo" title={previewPhoto ? photoLabel(previewPhoto) : undefined}
+          onClick={() => { if (previewPhoto) openViewer(previewIndex, previewPhoto); }}>View</button>
         <MonthPicker months={months} active={activeMonth} onJump={jumpToMonth} />
         <div className="pa-journal__zoom" role="group" aria-label="Grid zoom">
           <button type="button" aria-label="Zoom out" title="Zoom out" aria-disabled={zoom.level === gridLevel(zoom.level + 1) || undefined}
@@ -942,7 +954,10 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
         }}
         onFocus={event => {
           const at = tileIndex(event.target);
-          if (Number.isInteger(at)) setFocus(at);
+          if (!Number.isInteger(at)) return;
+          setFocus(at);
+          const photo = photoAt(at);
+          if (photo) setPreviewTarget({ index: at, identity: photoIdentity(photo) });
         }}
         onBlur={event => {
           if (!event.currentTarget.contains(event.relatedTarget)) setFocus(null);
@@ -961,11 +976,11 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
             {accessIndices.map(at => {
               const photo = photoAt(at);
               if (!photo) return null;
-              const order = selecting ? selection.get(photoIdentity(photo)) ?? 0 : 0;
+              const order = selection.get(photoIdentity(photo)) ?? 0;
               const slot = at + leading;
               return <CanvasTileButton key={photo.asset.id} at={at} photo={photo.asset} label={photoLabel(photo)}
                 x={slot % columns * stride} y={(Math.floor(slot / columns) - band.start) * stride} size={tile}
-                order={order} selecting={selecting} tab={at === firstTab} />;
+                order={order} tab={at === firstTab} />;
             })}
           </div>}
           {renderer === 'dom' && <div className={`pa-journal__grid-layer${zoom.level >= 3 ? ' is-dense' : ''}${pinch.current && !pinch.current.reduced ? ' is-zooming' : ''}${filling ? ' is-filling' : ''}`} ref={surface} style={{
@@ -975,14 +990,14 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
             {measure.width > 0 && indices.map(at => {
               const photo = photoAt(at);
               const request = photo && requestFor(photo);
-              const order = selecting && photo ? selection.get(photoIdentity(photo)) ?? 0 : 0;
+              const order = photo ? selection.get(photoIdentity(photo)) ?? 0 : 0;
               const slot = at + leading;
               const hidden = (at < start || at >= end) && at !== focus;
               return <GridTile key={photo?.asset.id ?? `skeleton:${at}`} at={at} photo={photo?.asset}
                 label={photo ? photoLabel(photo) : undefined} hidden={hidden}
                 x={hidden ? 0 : slot % columns * stride} y={hidden ? 0 : (Math.floor(slot / columns) - band.start) * stride}
                 images={data?.images} keyVersion={request?.key}
-                order={order} selecting={selecting} tab={at === firstTab} />;
+                order={order} tab={at === firstTab} />;
             })}
           </div>}
         </div>
@@ -997,12 +1012,12 @@ export function JournalGrid({ rpc, library, album, index, selecting, selection, 
   </section>;
 }
 
-const CanvasTileButton = memo(function CanvasTileButton({ at, photo, label, x, y, size, order, selecting, tab }: {
-  at: number; photo: Asset; label: string; x: number; y: number; size: number; order: number; selecting: boolean; tab: boolean;
+const CanvasTileButton = memo(function CanvasTileButton({ at, photo, label, x, y, size, order, tab }: {
+  at: number; photo: Asset; label: string; x: number; y: number; size: number; order: number; tab: boolean;
 }) {
   const video = photo.kind === 'video';
   return <button type="button" className="pa-journal__gpu-tile" aria-label={label} data-photo-index={at}
-    aria-pressed={selecting && !video ? order > 0 : undefined} aria-disabled={selecting && video || undefined}
+    aria-pressed={video ? undefined : order > 0}
     tabIndex={tab ? 0 : -1} style={{ width: size, height: size, transform: `translate(${x}px,${y}px)` }} />;
 });
 
@@ -1044,9 +1059,9 @@ function useTileImage(images?: ThumbnailQueue, key?: string) {
   return ref;
 }
 
-const GridTile = memo(function GridTile({ at, photo, label, images, keyVersion, x, y, hidden, order, selecting, tab }: {
+const GridTile = memo(function GridTile({ at, photo, label, images, keyVersion, x, y, hidden, order, tab }: {
   at: number; photo?: Asset; label?: string; images?: ThumbnailQueue; keyVersion?: string; x: number; y: number; hidden: boolean;
-  order: number; selecting: boolean; tab: boolean;
+  order: number; tab: boolean;
 }) {
   const image = useTileImage(images, keyVersion);
   const style = { transform: `translate(${x}px,${y}px) scale(var(--tile-scale))`, '--photo-placeholder': softColors[at % softColors.length] } as CSSProperties;
@@ -1055,8 +1070,8 @@ const GridTile = memo(function GridTile({ at, photo, label, images, keyVersion, 
   const video = photo.kind === 'video';
   const seconds = Math.floor(photo.duration ?? 0);
   return <button type="button" className={`pa-journal__tile${order ? ' is-picked' : ''}`}
-    aria-pressed={selecting && !video ? order > 0 : undefined}
-    aria-label={label} aria-disabled={selecting && video || undefined}
+    aria-pressed={video ? undefined : order > 0}
+    aria-label={label}
     data-grid-slot={at} data-photo-index={at} hidden={hidden} tabIndex={tab ? 0 : -1} style={style}>
     {keyVersion && <img ref={image} alt="" decoding="async" draggable={false} />}
     {video && <span className="pa-journal__duration" aria-hidden="true">

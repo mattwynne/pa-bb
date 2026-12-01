@@ -206,11 +206,9 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   const [album, setAlbum] = useState<PhotoAlbum | null>(null);
   const [albumsOpen, setAlbumsOpen] = useState(false);
   const [folders, setFolders] = useState<PhotoAlbum[]>([]);
-  const [selecting, setSelecting] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const albumsButton = useRef<HTMLButtonElement>(null);
-  const selectButton = useRef<HTMLButtonElement>(null);
   const makeButton = useRef<HTMLButtonElement>(null);
   const headerFocus = useRef<'back' | 'albums' | null>(null);
   const [selected, setSelected] = useState<Selection[]>([]);
@@ -269,22 +267,18 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
   }, [albumsOpen, album]);
 
   useEffect(() => {
-    if (!albumsOpen && !album && !selecting) return;
+    if (!albumsOpen && !album) return;
     function onEscape(event: KeyboardEvent) {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.closest('dialog') || root.current?.querySelector('dialog[open]')
         || target !== document.body && !root.current?.contains(target)) return;
       event.preventDefault();
-      if (albumsOpen || album) back();
-      else {
-        setSelecting(false);
-        selectButton.current?.focus({ preventScroll: true });
-      }
+      back();
     }
     document.addEventListener('keydown', onEscape, true);
     return () => document.removeEventListener('keydown', onEscape, true);
-  }, [albumsOpen, album, folders.length, selecting]);
+  }, [albumsOpen, album, folders.length]);
 
   const gathering = index && isGathering(index) && !index.updatedAt;
   const notice = indexNotice(index);
@@ -301,24 +295,21 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
         <h1 className="pa-journal__serif">{heading}</h1>
         {count != null && !gathering && <p className="pa-journal__meta">{count.toLocaleString()} {count === 1 ? 'item' : 'items'}</p>}
       </div>
-      {!albumsOpen && <div className="pa-journal__actions">
-        {!album && libraries.length > 1 && <label className="pa-journal__library-picker">
+      {!albumsOpen && !album && <div className="pa-journal__actions">
+        {libraries.length > 1 && <label className="pa-journal__library-picker">
           <span className="pa-journal__sr">Photo library</span>
           <select value={library.id} onChange={event => onLibrary(event.currentTarget.value)}>
             {libraries.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </label>}
-        {!album && <button className="pa-journal__pill" type="button" ref={albumsButton} onClick={browseAlbums}>Albums</button>}
-        <button className="pa-journal__pill" type="button" ref={selectButton} onClick={() => setSelecting(value => !value)}>
-          {selecting ? 'Cancel' : 'Select'}
-        </button>
+        <button className="pa-journal__pill" type="button" ref={albumsButton} onClick={browseAlbums}>Albums</button>
       </div>}
     </header>
 
     {shared && <div className="pa-journal__notice" role="status" tabIndex={-1} ref={receiptNotice}>
       <span>Shared with {shared.name}.</span>
       {shared.url && <a className="pa-journal__quiet" href={shared.url} target="_blank" rel="noopener noreferrer">View gallery</a>}
-      <button type="button" className="pa-journal__quiet" onClick={() => { setShared(null); selectButton.current?.focus(); }}>Dismiss</button>
+      <button type="button" className="pa-journal__quiet" onClick={() => { setShared(null); (backButton.current ?? albumsButton.current)?.focus(); }}>Dismiss</button>
     </div>}
     {!index && <p className="pa-journal__quiet-text" role="status">Loading photos…</p>}
     {gathering && !notice && <div className="pa-journal__progress">
@@ -349,7 +340,7 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
       }
     }} />
       : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={album ? `album:${album.id}` : 'all'}
-        rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selecting={selecting} selection={order} onToggle={toggle} />}
+        rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selection={order} onToggle={toggle} />}
 
     <AnimatePresence>
       {!albumsOpen && selected.length > 0 && <motion.div className="pa-journal__tray" role="region" aria-label="Selected photos"
@@ -366,7 +357,7 @@ function LibraryView({ rpc, library, libraries, onLibrary, group }: {
 
     {composing && selected.length > 0 && <Compose rpc={rpc} photos={selected} group={group} title={title} words={words}
       setTitle={setTitle} setWords={setWords} onClose={closeCompose} onShared={(name, url) => {
-        setComposing(false); setSelecting(false); setSelected([]); setTitle(''); setWords(''); setShared({ name, url });
+        setComposing(false); setSelected([]); setTitle(''); setWords(''); setShared({ name, url });
       }} />}
   </div>;
 }

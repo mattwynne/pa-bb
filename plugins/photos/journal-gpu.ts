@@ -29,7 +29,7 @@ export type GpuDemand = { first: number; end: number; edge: ThumbnailEdge };
 export type GpuView = {
   width: number; height: number; count: number; available: number;
   level: number; leading: number; trackScale: number;
-  selecting: boolean; selection: Map<string, number>; images?: ThumbnailQueue;
+  selection: Map<string, number>; images?: ThumbnailQueue;
   asset(at: number): Asset | undefined;
   photo(asset: Asset): GpuPhoto;
   onCommit(target: GridZoomTarget): void;
@@ -411,7 +411,7 @@ export class JournalGpu {
       : zoomLayers(gesture.zoom, gesture.point, gesture.size);
     layers.sort((a, b) => b.opacity - a.opacity);
     const primary = layers[0];
-    const { width, height, count, available, selecting, selection, images } = config;
+    const { width, height, count, available, selection, images } = config;
     const ratio = rasterRatio(width, height);
     const edge = thumbnailEdge(primary.tile, ratio, (!gesture || gesture.reduced) && config.level === 0);
     this.paintedTop = this.top;
@@ -435,10 +435,9 @@ export class JournalGpu {
             const left = col * stride + x;
             const asset = at < available ? config.asset(at) : undefined;
             const photo = asset && config.photo(asset);
-            const order = selecting && photo ? selection.get(photo.identity) ?? 0 : 0;
+            const order = photo ? selection.get(photo.identity) ?? 0 : 0;
             const inset = order ? tile * .025 : 0;
             const video = asset?.kind === 'video';
-            const shade = video && selecting ? .57 : 1;
             const request = photo && textureRequest(photo, edge);
             let texture = request ? renderer.tile(request.key, edge) : undefined;
             if (photo && !texture) {
@@ -448,7 +447,7 @@ export class JournalGpu {
                 || (edge !== 512 && photo.sharp && renderer.tile(photo.sharp.key, 512)) || undefined;
             }
             const color = texture ? 0xffffff : (photo && this.colors.get(photo.identity)) ?? placeholders[at % placeholders.length];
-            renderer.quad(left + inset, top + inset, tile - 2 * inset, opacity, color, shade, texture);
+            renderer.quad(left + inset, top + inset, tile - 2 * inset, opacity, color, 1, texture);
             if (layer === primary && (video || order)) this.marks.add(left, top, tile, video, Math.floor(asset?.duration ?? 0), order);
           }
         }
