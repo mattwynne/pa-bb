@@ -8,14 +8,13 @@ import type { Category } from './errors.ts';
 import { endpointSchema, grainConfiguration, grainMcp } from './grain.ts';
 import { grainGroup, grainSettingsFile, groupSettingsFile } from './grain-settings.ts';
 import type { GrainGroup, GrainSettings, StoredSetting } from './grain-settings.ts';
-import { grainOAuth, grainRedirect, grainSessionFile, callbackPath } from './grain-oauth.ts';
+import { grainOAuth, grainRedirect, grainSessionFile } from './grain-oauth.ts';
 import type { GrainSession } from './grain-oauth.ts';
 import { appleRenditions, galleryPipeline, shareReceipts } from './gallery-pipeline.ts';
 import type { ShareProgress, ShareResult } from './gallery-pipeline.ts';
 import type { FetchLike } from '@modelcontextprotocol/client';
 
 const settingsPath = '/plugins/photos?configure=photos';
-const callbackCookie = 'bb_photos_grain_oauth';
 const httpBase = '/api/v1/plugins/photos/http';
 const empty = z.object({}).strict();
 const reconnect = 'Reconnect Apple in iCloud settings';
@@ -235,29 +234,26 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
   form('/grain-connect', connectInput, connectGrain, 'storage', true);
   form('/grain-disconnect', empty, disconnectGrain, 'storage', true);
   form('/grain-sign-out', empty, signOutGrain, 'storage');
+  const cancelGrainSignIn = () => changeGrain(oauth.cancel);
+  form('/grain-cancel', empty, cancelGrainSignIn, 'storage');
 
   const saveGroup = (value: GrainGroup | null) => changeGrain(() => groups.set(value));
   form('/group-save', grainGroup, saveGroup, 'storage');
   form('/group-clear', empty, () => saveGroup(null), 'storage');
 
-  const cookie = (nonce: string, secure: boolean, maxAge: number) =>
-    `${callbackCookie}=${nonce}; Path=${callbackPath}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
   const privateHeaders = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
   bb.http.route('POST', '/grain-start', async ctx => {
     if (!empty.safeParse(await readForm(ctx.req.raw)).success)
       return ctx.json({ ok: false, error: 'Start sign-in from Photos settings.' }, 400, privateHeaders);
     try {
-      const redirect = grainRedirect(ctx.req.raw);
+      const redirect = grainRedirect(ctx.req.raw, bb.server.experimental_appUrl);
       let started;
       await changeGrain(async () => {
         const config = await settings.get();
         if (!config) throw new PhotosError('unconfigured');
         started = await oauth.start(config.endpoint, redirect);
       });
-      const { authorizationUrl, nonce } = started!;
-      return ctx.json({ ok: true, authorizationUrl }, 200, {
-        ...privateHeaders, 'Set-Cookie': cookie(nonce, redirect.startsWith('https:'), 600),
-      });
+      return ctx.json({ ok: true, ...started! }, 200, privateHeaders);
     } catch (error) {
       const safe = failure(error, 'storage');
       if (safe.category === 'grain_origin' || safe.category === 'storage') log(`Grain oauth_start ${safe.category}`);
@@ -265,11 +261,10 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     }
   }, { auth: 'local' });
   bb.http.route('GET', '/grain-callback', async ctx => {
-    const nonce = ctx.req.header('cookie')?.match(new RegExp(`(?:^|; *)${callbackCookie}=([A-Za-z0-9_-]{43})(?:;|$)`))?.[1];
     let outcome = 'failed';
     try {
       await changeGrain(async () => {
-        await oauth.complete((await settings.get())?.endpoint ?? null, new URL(ctx.req.url).searchParams, nonce);
+        await oauth.complete((await settings.get())?.endpoint ?? null, new URL(ctx.req.url).searchParams);
         grain.invalidate();
       });
       outcome = 'signed-in';
@@ -278,7 +273,6 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     }
     return new Response(null, { status: 303, headers: {
       ...privateHeaders, Location: `${httpBase}/grain-result?outcome=${outcome}`,
-      'Set-Cookie': cookie('', new URL(ctx.req.url).protocol === 'https:' || ctx.req.header('x-forwarded-proto') === 'https', 0),
     } });
   }, { auth: 'local' });
   bb.http.route('GET', '/grain-result', async ctx => {
@@ -323,9 +317,9 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
         return { content: asText({ state: 'failed', message: failure(error, 'storage').message }), isError: true };
       }
     } });
-  bb.agents.registerTool({ name: 'photos_grain_settings', description: 'Read the Photos connection and private group, prepare the browser handoff for Grain sign-in, or make an explicitly requested endpoint, group or sign-out change. The user completes OAuth in their browser.',
+  bb.agents.registerTool({ name: 'photos_grain_settings', description: 'Read the Photos connection and private group, prepare or cancel a Grain sign-in, or make an explicitly requested endpoint, group or sign-out change. The user completes OAuth in their browser.',
     parameters: z.object({
-      action: z.enum(['status', 'sign_in', 'sign_out', 'clear_endpoint', 'clear_group', 'check_connection', 'save_endpoint', 'save_group']),
+      action: z.enum(['status', 'sign_in', 'cancel_sign_in', 'sign_out', 'clear_endpoint', 'clear_group', 'check_connection', 'save_endpoint', 'save_group']),
       endpoint: endpointSchema.optional(), group: grainGroup.optional(),
     }).strict().refine(({ action, endpoint, group }) =>
       Boolean(endpoint) === (action === 'save_endpoint') && Boolean(group) === (action === 'save_group'),
@@ -334,6 +328,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
       ctx.signal.throwIfAborted();
       switch (input.action) {
         case 'sign_in': return asText({ settingsPath, instruction: 'Open Photos settings and choose Sign in to Grain.' });
+        case 'cancel_sign_in': await cancelGrainSignIn(); break;
         case 'sign_out': await signOutGrain(); break;
         case 'clear_endpoint': await disconnectGrain(); break;
         case 'save_endpoint': await connectGrain({ endpoint: input.endpoint! }); break;

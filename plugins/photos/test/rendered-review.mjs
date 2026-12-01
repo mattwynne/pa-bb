@@ -7,7 +7,8 @@ import { chromium } from 'playwright';
 
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
-const sharingOnly = process.env.BB_REVIEW_SHARING_ONLY === '1';
+const signInOnly = process.env.BB_REVIEW_SIGN_IN_ONLY === '1';
+const sharingOnly = signInOnly || process.env.BB_REVIEW_SHARING_ONLY === '1';
 const signedOut = { state: 'signed_out' };
 const signedIn = { state: 'signed_in', handle: 'person.example.test' };
 const gpuOnly = process.env.BB_REVIEW_GPU_ONLY === '1';
@@ -40,12 +41,42 @@ try {
     await session.detach();
   }
   if (!pinchOnly) for (const width of [1280, 390]) {
-    const page = await browser.newPage({ viewport: { width, height: sharingOnly && width === 390 ? 844 : 1000 }, hasTouch: width === 390, acceptDownloads: true });
+    const mobile = width === 390;
+    const mobileBase = mobile && sharingOnly && process.env.BB_REVIEW_MOBILE_BASE;
+    const settingsBase = mobileBase || base;
+    const authorizationUrl = `${settingsBase}/grain-review-provider`;
+    const page = await browser.newPage({ viewport: { width, height: sharingOnly && mobile ? 844 : 1000 },
+      hasTouch: mobile, isMobile: mobile && sharingOnly, ignoreHTTPSErrors: Boolean(mobileBase), acceptDownloads: true });
     page.setDefaultTimeout(60_000);
+    if (sharingOnly) {
+      await page.clock.install();
+      await page.addInitScript(() => {
+        window.reviewNavigation = { accept: true, urls: [] };
+        // Stub the host's navigation method in real BB before Photos loads.
+        let runtime;
+        Object.defineProperty(window, '__bbPluginRuntime', {
+          get: () => runtime,
+          set(value) {
+            const useBbNavigate = value.pluginSdkApp.useBbNavigate;
+            value.pluginSdkApp.useBbNavigate = () => ({
+              ...useBbNavigate(),
+              openUrl(url) {
+                window.reviewNavigation.urls.push(url);
+                return window.reviewNavigation.accept;
+              },
+            });
+            runtime = value;
+          },
+        });
+      });
+    }
     const status = { apple: 'disconnected', grain: sharingOnly ? fixtureUrl : null, group: sharingOnly ? { handle: 'pix.example.test', did: null } : null, grainSignIn: signedOut };
     const listings = new Map();
     const tickets = new Map();
     let grainError = false;
+    let starts = 0;
+    let polls = 0;
+    let httpsRequired = false;
     const dir = name => ({ name, directory: true, size: null });
     const file = name => ({ name, directory: false, size: png.length });
     await page.route('**/api/v1/plugins/photos/rpc/**', route => {
@@ -54,7 +85,7 @@ try {
       const input = request?.input ?? request;
       let result;
       if (method === 'status') result = status;
-      else if (method === 'grainSignIn') result = status.grainSignIn;
+      else if (method === 'grainSignIn') { polls++; result = status.grainSignIn; }
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
         const { parent } = input;
@@ -72,7 +103,7 @@ try {
       } else throw new Error(`Unexpected RPC ${method}`);
       return route.fulfill({ json: { ok: true, result } });
     });
-    await page.route(/\/api\/v1\/plugins\/(?:photos\/http\/(?:grain|group)-[^/]+|icloud\/http\/photo-download)/, route => {
+    await page.route(/\/api\/v1\/plugins\/(?:photos\/http\/(?:grain|group)-[^/]+|icloud\/http\/photo-download)/, async route => {
       const url = new URL(route.request().url());
       const method = url.pathname.split('/').at(-1);
       if (method === 'photo-download') {
@@ -82,10 +113,16 @@ try {
           : { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="fixture.png"' } });
       }
       if (method === 'grain-start') {
+        const headers = await route.request().allHeaders();
+        assert.equal(headers.origin, new URL(settingsBase).origin);
+        starts++;
+        if (httpsRequired) return route.fulfill({ status: 400, json: {
+          ok: false, error: 'Open Photos settings in BB over HTTPS to sign in to Grain.',
+        } });
         status.grainSignIn = { state: 'signing_in' };
-        return route.fulfill({ json: { ok: true, authorizationUrl: `${base}/grain-review-provider` } });
+        return route.fulfill({ json: { ok: true, authorizationUrl } });
       }
-      if (method === 'grain-sign-out') status.grainSignIn = signedOut;
+      if (method === 'grain-sign-out' || method === 'grain-cancel') status.grainSignIn = signedOut;
       else if (method === 'grain-connect') status.grain = fixtureUrl;
       else if (method === 'group-save') status.group = route.request().postDataJSON();
       else if (method === 'group-clear') status.group = null;
@@ -93,7 +130,7 @@ try {
       else throw new Error(`Unexpected route ${method}`);
       return route.fulfill({ json: { ok: true, status } });
     });
-    await page.goto(`${base}/plugins/photos?configure=photos`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${settingsBase}/plugins/photos?configure=photos`, { waitUntil: 'domcontentloaded' });
     const main = page.locator('.pa-photos');
     const apple = main.getByRole('region', { name: 'iCloud Photos' });
     const grain = main.getByRole('region', { name: 'Grain' });
@@ -101,19 +138,28 @@ try {
       await page.context().route('**/grain-review-provider', route => route.fulfill({ contentType: 'text/html',
         body: '<h1>Review Grain sign-in</h1>' }));
       const signIn = grain.getByRole('button', { name: 'Sign in to Grain', exact: true });
-      const shot = name => page.screenshot({ path: `${artifacts}/journal7-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      const cancel = grain.getByRole('button', { name: 'Cancel', exact: true });
+      const link = grain.getByRole('link', { name: 'Open Grain sign-in' });
+      const shot = name => page.screenshot({ path: `${artifacts}/journal8-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      const activate = control => mobile ? control.tap() : control.press('Enter');
+      const navigation = () => page.evaluate(() => window.reviewNavigation.urls);
       await signIn.waitFor();
       await signIn.focus();
       assert.equal(await signIn.evaluate(el => el === document.activeElement), true);
       assert.equal(await main.evaluate(el => el.scrollWidth > el.clientWidth), false);
       await shot('settings-signed-out');
-      const [popup] = await Promise.all([page.waitForEvent('popup'), signIn.press('Enter')]);
-      await popup.getByRole('heading', { name: 'Review Grain sign-in' }).waitFor();
-      await grain.getByText('Finish signing in in the Grain tab.').waitFor();
+      await activate(signIn);
+      await grain.getByText('Complete Grain sign-in in your browser.').waitFor();
+      assert.equal(starts, 1);
+      assert.deepEqual(await navigation(), [authorizationUrl]);
+      assert.equal(await link.getAttribute('href'), authorizationUrl);
       await shot('settings-signing-in');
+      const beforeCompletion = polls;
       status.grainSignIn = signedIn;
-      await popup.close();
+      await page.clock.fastForward(2100);
       await grain.getByText(signedIn.handle, { exact: true }).waitFor();
+      assert.ok(polls > beforeCompletion, 'the verified handle appears through polling');
+      assert.equal(await link.count(), 0);
       await shot('settings-signed-in');
       status.grainSignIn = { state: 'expired' };
       await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
@@ -123,8 +169,44 @@ try {
       await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
       await grain.getByRole('button', { name: 'Sign out', exact: true }).click();
       await signIn.waitFor();
+
+      await page.evaluate(() => { window.reviewNavigation.accept = false; });
+      await activate(signIn);
+      await grain.getByText('BB couldn’t open Grain. Use the link to sign in.').waitFor();
+      assert.deepEqual(await navigation(), [authorizationUrl, authorizationUrl]);
+      assert.equal(await link.getAttribute('href'), authorizationUrl);
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Open Grain sign-in');
+      if (mobile) assert.ok((await link.boundingBox()).height >= 44);
+      await shot('settings-open-link');
+      await page.keyboard.press('Tab');
+      assert.equal(await cancel.evaluate(el => el === document.activeElement), true);
+      const [popup] = await Promise.all([page.waitForEvent('popup'), activate(link)]);
+      await popup.getByRole('heading', { name: 'Review Grain sign-in' }).waitFor();
+      await popup.close();
+      await activate(cancel);
+      await signIn.waitFor();
+      assert.equal(await link.count(), 0);
+
+      await activate(signIn);
+      await link.waitFor();
+      await page.clock.fastForward('10:06');
+      await grain.getByText('BB stopped checking for sign-in. Cancel to start again.').waitFor();
+      assert.equal(await link.count(), 0);
+      const afterTimeout = polls;
+      await page.clock.fastForward('00:10');
+      assert.equal(polls, afterTimeout, 'automatic polling ends after the timeout');
+      await shot('settings-timeout');
+      await activate(cancel);
+      await signIn.waitFor();
+
+      httpsRequired = true;
+      await activate(signIn);
+      await grain.getByRole('alert').getByText('Open Photos settings in BB over HTTPS to sign in to Grain.').waitFor();
+      assert.equal((await navigation()).length, 3);
+      assert.equal(await main.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await shot('settings-https-required');
       await page.close();
-      console.log(`Grain settings states and keyboard sign-in at ${width}px passed`);
+      console.log(`Grain settings at ${width}px passed (POST Origin scheme ${new URL(settingsBase).protocol})`);
       continue;
     }
     const link = apple.getByRole('link', { name: 'Open iCloud settings' });
@@ -249,7 +331,7 @@ try {
         : { [i % 11 === 0 ? 'large' : 'medium']: { width: 720, height: 480, bytes: 68_000, type: 'image/png' } }) },
   });
 
-  for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
+  if (!signInOnly) for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
     const mobile = width === 390;
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',

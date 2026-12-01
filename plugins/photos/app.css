@@ -6,6 +6,9 @@
 .pa-photos__form input { min-width: 0; padding: .45rem .65rem; border: 1px solid var(--border); border-radius: .375rem; color: var(--foreground); background: var(--background); }
 .pa-photos__form input:focus-visible, .pa-photos__path:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .pa-photos__actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .65rem; min-width: 0; }
+@media (pointer: coarse) {
+  .pa-photos__sign-in-actions a, .pa-photos__sign-in-actions button { display: inline-flex; align-items: center; min-height: 2.75rem; }
+}
 .pa-photos__status { margin: 0; color: var(--muted-foreground); font-size: .875rem; }
 .pa-photos__path { margin: .3rem 0; font-size: .875rem; font-weight: 600; overflow-wrap: anywhere; }
 .pa-photos__items { padding: 0; margin: .45rem 0; list-style: none; border-block-start: 1px solid var(--border); }

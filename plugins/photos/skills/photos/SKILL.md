@@ -3,7 +3,7 @@ name: photos
 description: Browse iCloud Photos, privately share an explicitly requested Journal gallery with the configured Grain group, or use Grain MCP tools.
 ---
 
-Use `photos_list_recent` without a library for the accessible iCloud libraries, then with an exact library ID to find recent photo asset IDs and capture dates. Use `photos_grain_settings` with `action: status` for the verified Grain sign-in state and exact configured group. For sign-in, the user opens Photos settings in their browser and chooses **Sign in to Grain**. Apple sign-in is in iCloud settings.
+Use `photos_list_recent` without a library for the accessible iCloud libraries, then with an exact library ID to find recent photo asset IDs and capture dates. Use `photos_grain_settings` with `action: status` for the verified Grain sign-in state and exact configured group. For sign-in, the user opens Photos settings and chooses **Sign in to Grain**. Use `action: cancel_sign_in` only when the user asks to cancel a pending Grain sign-in. Apple sign-in is in iCloud settings.
 
 Call `photos_share_gallery` only when the user explicitly requests sharing the exact gallery. Confirm the ordered photos, title, optional words and private destination from the request before calling. Pass the group returned by `photos_grain_settings`, 1–20 ordered photo IDs from one library, a title of up to 100 UTF-8 bytes and words of up to 1,000 UTF-8 bytes. If the outcome is uncertain, preserve the exact inputs and repeat the call with `checkOnly: true` to check the receipt. If BB still cannot confirm the outcome, tell the user it may have posted and ask them to look in the group in Grain.
 

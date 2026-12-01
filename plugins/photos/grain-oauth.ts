@@ -31,24 +31,28 @@ export type GrainSignIn = { state: 'signed_out' | 'signing_in' | 'expired' | 'er
   | { state: 'signed_in'; handle: string };
 type Attempt = {
   endpoint: string; provider: Provider; clientId: string; redirectUri: string;
-  verifier: string; nonce: string; state: string; expires: number;
+  verifier: string; state: string; expires: number;
 };
 
 export function grainSessionFile(root: string) {
   return secureSettingFile(root, 'oauth-session.json', sessionSchema);
 }
 
-/** The local BB route checks trusted app origins. Require the browser's Origin,
- * since the request URL may be the HTTP address on the far side of a proxy. */
-export function grainRedirect(request: Request) {
+/** BB's local route validates trusted HTTP(S) app origins. Use the browser's
+ * Origin or the configured public URL, never the request's address behind a proxy. */
+export function grainRedirect(request: Request, appUrl: string | null) {
   const origin = request.headers.get('origin');
   if (!origin || request.headers.get('sec-fetch-site') === 'cross-site') throw new PhotosError('grain_origin');
   let url: URL;
   try { url = new URL(origin); } catch { throw new PhotosError('grain_origin'); }
-  const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
-  if (origin !== url.origin || (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')))
+  if (origin !== url.origin || (url.protocol !== 'https:' && url.protocol !== 'http:'))
     throw new PhotosError('grain_origin');
-  return new URL(callbackPath, url).href;
+  if (url.protocol === 'https:') return new URL(callbackPath, url).href;
+  const publicUrl = appUrl && URL.parse(appUrl);
+  if (publicUrl && publicUrl.protocol === 'https:' && !publicUrl.username && !publicUrl.password)
+    return new URL(callbackPath, publicUrl).href;
+  if (['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) return new URL(callbackPath, url).href;
+  throw new PhotosError('grain_origin');
 }
 
 const clientInformation = (clientId: string) => ({ client_id: clientId });
@@ -198,13 +202,12 @@ export function grainOAuth({ storage, fetcher = fetch, log, identify, now = Date
             client.redirect_uris && !client.redirect_uris.includes(redirectUri)) throw new PhotosError('grain_oauth');
           stage = 'oauth_authorization';
           const challenge = randomBytes(32).toString('base64url');
-          const nonce = randomBytes(32).toString('base64url');
           const { authorizationUrl, codeVerifier } = await startAuthorization(origin, {
             metadata: metadata(provider), clientInformation: clientInformation(clientId),
             redirectUrl: redirectUri, scope, state: challenge, resource: endpoint,
           });
-          attempt = { endpoint, provider, clientId, redirectUri, verifier: codeVerifier, nonce, state: challenge, expires: now() + flowLifetime };
-          return { authorizationUrl: authorizationUrl.href, nonce };
+          attempt = { endpoint, provider, clientId, redirectUri, verifier: codeVerifier, state: challenge, expires: now() + flowLifetime };
+          return { authorizationUrl: authorizationUrl.href };
         } catch {
           state = 'error';
           log(`Grain ${stage} provider_failure`);
@@ -212,24 +215,31 @@ export function grainOAuth({ storage, fetcher = fetch, log, identify, now = Date
         } finally { signing = false; }
       });
     },
-    complete(endpoint: string | null, params: URLSearchParams, nonce: string | undefined) {
+    complete(endpoint: string | null, params: URLSearchParams) {
       return serialize(async () => {
         const pending = attempt;
         const returned = params.get('state');
-        if (!pending || !returned || !nonce || params.getAll('state').length !== 1 ||
-          !/^[A-Za-z0-9_-]{43}$/.test(returned) || !/^[A-Za-z0-9_-]{43}$/.test(nonce) ||
-          !same(returned, pending.state) || !same(nonce, pending.nonce)) {
+        // BB may open Grain in a browser that has no cookies from the initiating
+        // app. The origin-checked start, secret single-use state and server-held
+        // PKCE verifier protect against login CSRF across that browser handoff.
+        if (!pending || !returned || params.getAll('state').length !== 1 ||
+          !/^[A-Za-z0-9_-]{43}$/.test(returned) || !same(returned, pending.state)) {
           log('Grain oauth_callback invalid_state');
           throw new PhotosError('grain_oauth');
         }
         attempt = undefined;
+        if (pending.expires <= now()) {
+          state = 'error';
+          log('Grain oauth_callback expired_state');
+          throw new PhotosError('grain_oauth');
+        }
         signing = true;
         let stage = 'oauth_callback';
         let received: ReturnType<typeof tokenFields> | undefined;
         try {
           const code = opaque.safeParse(params.get('code'));
           const iss = params.get('iss') ?? undefined;
-          if (pending.expires <= now() || endpoint !== pending.endpoint || params.has('error') ||
+          if (endpoint !== pending.endpoint || params.has('error') ||
             !code.success || params.getAll('code').length !== 1 || params.getAll('iss').length > 1)
             throw new PhotosError('grain_oauth');
           const tokens = await exchangeAuthorization(pending.provider.issuer, {
@@ -249,6 +259,13 @@ export function grainOAuth({ storage, fetcher = fetch, log, identify, now = Date
           if (received) await revoke({ ...pending, refresh: received.refresh });
           throw new PhotosError('grain_oauth');
         } finally { signing = false; }
+      });
+    },
+    cancel() {
+      return serialize(async () => {
+        if (!attempt) return;
+        attempt = undefined;
+        state = 'signed_out';
       });
     },
     signOut() {

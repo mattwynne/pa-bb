@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { rpcContract } from './contract.ts';
 import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.tsx';
@@ -125,24 +125,56 @@ function Grain({ endpoint, account, setStatus }: {
   endpoint: string | null; account: Status['grainSignIn']; setStatus(value: Status): void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const [editing, setEditing] = useState(false);
   const [url, setUrl] = useState(endpoint ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [verified, setVerified] = useState(false);
   const [signIn, setSignIn] = useState(account);
+  const [handoff, setHandoff] = useState<{ url: string; handled: boolean } | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+  const handoffLink = useRef<HTMLAnchorElement>(null);
+  const pending = signIn.state === 'signing_in';
+  const signedIn = signIn.state === 'signed_in';
   useEffect(() => { setSignIn(account); }, [account]);
+  useEffect(() => {
+    if (handoff && !handoff.handled) handoffLink.current?.focus();
+  }, [handoff]);
 
   useEffect(() => {
-    if (!endpoint) return;
+    setTimedOut(false);
+    if (!endpoint || !pending) { setHandoff(null); return; }
+    const timeout = window.setTimeout(() => setTimedOut(true), 10 * 60_000 + 5_000);
+    return () => window.clearTimeout(timeout);
+  }, [endpoint, pending]);
+
+  useEffect(() => {
+    if (!endpoint || busy) return;
     let current = true;
-    function refresh() {
-      void rpc.call('grainSignIn', null).then(value => { if (current) setSignIn(value); }).catch(() => {});
+    let inFlight = false;
+    let timer: number | undefined;
+    function schedule() {
+      if (!timedOut) timer = window.setTimeout(refresh, pending ? 2000 : 20_000);
     }
-    const timer = window.setInterval(refresh, signIn.state === 'signing_in' ? 1200 : 20_000);
+    async function refresh() {
+      if (inFlight) return;
+      window.clearTimeout(timer);
+      inFlight = true;
+      try {
+        const value = await rpc.call('grainSignIn', null);
+        if (current) setSignIn(value);
+      } catch {
+        // Retry transient background failures within the sign-in polling window.
+      } finally {
+        inFlight = false;
+        if (current) schedule();
+      }
+    }
+    schedule();
     window.addEventListener('focus', refresh);
-    return () => { current = false; window.clearInterval(timer); window.removeEventListener('focus', refresh); };
-  }, [endpoint, rpc, signIn.state]);
+    return () => { current = false; window.clearTimeout(timer); window.removeEventListener('focus', refresh); };
+  }, [endpoint, rpc, pending, timedOut, busy]);
 
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -153,30 +185,22 @@ function Grain({ endpoint, account, setStatus }: {
   }
 
   function beginSignIn() {
-    if (busy) return;
-    const tab = window.open('', '_blank');
-    if (!tab) { setError('Allow pop-ups for BB, then choose Sign in to Grain again.'); return; }
-    tab.opener = null;
-    tab.document.title = 'Opening Grain sign-in';
-    tab.document.body.textContent = 'Opening Grain sign-in…';
     void act(async () => {
-      try {
-        const response = await fetch(`${HTTP}/grain-start`, {
-          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}',
-        });
-        const result = await response.json();
-        if (!result.ok) throw new Error(result.error);
-        tab.location.replace(result.authorizationUrl);
-        setSignIn({ state: 'signing_in' });
-      } catch (cause) {
-        tab.close();
-        throw cause;
-      }
+      const response = await fetch(`${HTTP}/grain-start`, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.error);
+      let handled = false;
+      try { handled = navigate.openUrl(result.authorizationUrl); }
+      catch { /* The user can still open the link directly. */ }
+      // openUrl can report the request was handled even if the web browser
+      // blocks the new tab. Keep a direct link for a user-initiated click.
+      setHandoff({ url: result.authorizationUrl, handled });
+      setSignIn({ state: 'signing_in' });
     });
   }
 
-  const pending = signIn.state === 'signing_in';
-  const signedIn = signIn.state === 'signed_in';
   return <section className="pa-photos__service" aria-label="Grain">
     <ConnectionHeading title="Grain" action={endpoint && !editing && !signedIn && !pending &&
       <ConnectionButton tone="primary" disabled={busy} onClick={beginSignIn}>
@@ -198,7 +222,19 @@ function Grain({ endpoint, account, setStatus }: {
         status="Signed in" action={<ConnectionButton disabled={busy} onClick={() => void act(async () => {
           setStatus(await submit('grain-sign-out', {})); setVerified(false);
         })}>Sign out</ConnectionButton>} /></ConnectionAccounts> : <>
-        {pending && <p role="status" className="pa-photos__status">Finish signing in in the Grain tab.</p>}
+        {pending && <>
+          <p role="status" className="pa-photos__status">{timedOut ? 'BB stopped checking for sign-in. Cancel to start again.'
+            : handoff && !handoff.handled ? 'BB couldn’t open Grain. Use the link to sign in.'
+            : 'Complete Grain sign-in in your browser.'}</p>
+          <div className="pa-photos__actions pa-photos__sign-in-actions">
+            {handoff && !timedOut && <a ref={handoffLink} className="pa-connection__guide" href={handoff.url}
+              target="_blank" rel="noopener noreferrer">Open Grain sign-in</a>}
+            <ConnectionButton disabled={busy} onClick={() => void act(async () => {
+              setStatus(await submit('grain-cancel', {}));
+              setHandoff(null);
+            })}>Cancel</ConnectionButton>
+          </div>
+        </>}
         {signIn.state === 'error' && !error && <ConnectionAlert>Grain sign-in didn’t finish. Try again.</ConnectionAlert>}
         {signIn.state === 'expired' && <p role="status" className="pa-photos__status">Your Grain session expired.</p>}
         {signIn.state === 'signed_out' && <ConnectionEmpty>Sign in to share galleries privately from Journal.</ConnectionEmpty>}
@@ -206,7 +242,6 @@ function Grain({ endpoint, account, setStatus }: {
       <ConnectionDisclosure summary="Manage Grain connection">
         <p className="pa-photos__status">{new URL(endpoint).host}</p>
         <div className="pa-photos__actions">
-          {pending && <ConnectionButton disabled={busy} onClick={beginSignIn}>Restart sign-in</ConnectionButton>}
           <ConnectionButton disabled={busy} onClick={() => void act(async () => {
             setVerified(false);
             const result = await rpc.call('checkGrain', null);

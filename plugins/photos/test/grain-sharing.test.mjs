@@ -70,7 +70,23 @@ function mockOAuth() {
   return { calls, fetcher, expire: () => { failRefresh = true; }, setMetadata: value => { metadata = value; } };
 }
 
-test('OAuth binds the exact browser origin, authorization resource, PKCE and state to one callback', async () => {
+test('Redirects use the HTTPS browser origin or the configured public BB URL', () => {
+  const request = (origin, site = 'same-origin') => new Request('http://127.0.0.1/internal', {
+    headers: { ...(origin && { origin }), 'sec-fetch-site': site },
+  });
+  const publicUrl = 'https://public-bb.example.test';
+  assert.equal(grainRedirect(request(bbOrigin), publicUrl), redirect);
+  for (const origin of ['http://192.0.2.1:38886', 'http://localhost:1234'])
+    assert.equal(grainRedirect(request(origin), publicUrl), publicUrl + callbackPath);
+  assert.equal(grainRedirect(request('http://localhost:1234'), null), 'http://localhost:1234' + callbackPath);
+  for (const origin of [undefined, 'null', 'bb://desktop', 'https://other.example.test/path', 'https://user@bb.example.test'])
+    assert.throws(() => grainRedirect(request(origin), publicUrl), /HTTPS/);
+  for (const url of [null, 'http://public-bb.example.test', 'https://user@public-bb.example.test', 'invalid'])
+    assert.throws(() => grainRedirect(request('http://192.0.2.1:38886'), url), /HTTPS/);
+  assert.throws(() => grainRedirect(request(bbOrigin, 'cross-site'), publicUrl), /HTTPS/);
+});
+
+test('OAuth exchanges PKCE and state for one callback without a browser cookie', async () => {
   const directory = await mkdtemp('/tmp/photos-oauth-');
   try {
     const root = join(directory, 'grain');
@@ -82,12 +98,6 @@ test('OAuth binds the exact browser origin, authorization resource, PKCE and sta
       now: () => now, identify: async (resource, token) => {
         assert.equal(resource, endpoint); assert.equal(token, oauthReply(0).access_token); return account;
       } });
-    assert.equal(grainRedirect(new Request('http://127.0.0.1/internal', { headers: { origin: bbOrigin } })), redirect);
-    assert.equal(grainRedirect(new Request('http://127.0.0.1/internal', { headers: { origin: 'http://localhost:1234' } })),
-      'http://localhost:1234' + callbackPath);
-    for (const value of ['null', 'http://bb.example.test', 'https://evil.example.test/path', 'https://user@bb.example.test'])
-      assert.throws(() => grainRedirect(new Request('https://bb.example.test', { headers: { origin: value } })), /HTTPS/);
-    assert.throws(() => grainRedirect(new Request('https://bb.example.test')), /HTTPS/);
     assert.deepEqual(await flow.status(endpoint), { state: 'signed_out' });
     const started = await flow.start(endpoint, redirect);
     assert.deepEqual(await flow.status(endpoint), { state: 'signing_in' });
@@ -100,16 +110,18 @@ test('OAuth binds the exact browser origin, authorization resource, PKCE and sta
     assert.equal(registration.token_endpoint_auth_method, 'none');
     assert.deepEqual(registration.redirect_uris, [redirect]);
     const callback = new URLSearchParams({ state: params.get('state'), code: fakeCode, iss: origin });
-    await assert.rejects(flow.complete(endpoint, callback, undefined), /sign-in/);
-    await assert.rejects(flow.complete(endpoint, new URLSearchParams({ state: 'a'.repeat(43) }), started.nonce), /sign-in/);
+    await assert.rejects(flow.complete(endpoint, new URLSearchParams({ state: 'a'.repeat(43), code: fakeCode })), /sign-in/);
+    const duplicate = new URLSearchParams(callback);
+    duplicate.append('state', callback.get('state'));
+    await assert.rejects(flow.complete(endpoint, duplicate), /sign-in/);
     assert.equal(mock.calls.length, 2);
-    await flow.complete(endpoint, callback, started.nonce);
+    await flow.complete(endpoint, callback);
     const exchange = mock.calls[2][1];
     assert.equal(exchange.get('redirect_uri'), redirect);
     assert.equal(exchange.get('code'), fakeCode);
     assert.equal(createHash('sha256').update(exchange.get('code_verifier')).digest('base64url'), params.get('code_challenge'));
     assert.deepEqual(await flow.status(endpoint), { state: 'signed_in', handle: account.handle });
-    await assert.rejects(flow.complete(endpoint, callback, started.nonce), /sign-in/);
+    await assert.rejects(flow.complete(endpoint, callback), /sign-in/);
     assert.equal((await stat(root)).mode & 0o777, 0o700);
     assert.equal((await stat(join(root, 'oauth-session.json'))).mode & 0o777, 0o600);
 
@@ -139,6 +151,32 @@ test('OAuth binds the exact browser origin, authorization resource, PKCE and sta
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('A newer attempt, expiry or cancellation invalidates pending OAuth state', async () => {
+  const mock = mockOAuth();
+  const storage = freshStore(session);
+  const logs = [];
+  let now = fixedNow;
+  const flow = grainOAuth({ storage, fetcher: mock.fetcher, log: message => logs.push(message),
+    now: () => now, identify: async () => assert.fail('No code should be exchanged') });
+  const start = async () => new URLSearchParams({
+    state: new URL((await flow.start(endpoint, redirect)).authorizationUrl).searchParams.get('state'), code: fakeCode,
+  });
+  const superseded = await start();
+  const expired = await start();
+  await assert.rejects(flow.complete(endpoint, superseded), /sign-in/);
+  assert.deepEqual(await flow.status(endpoint), { state: 'signing_in' });
+  now += 10 * 60_000;
+  await assert.rejects(flow.complete(endpoint, expired), /sign-in/);
+  assert.ok(logs.includes('Grain oauth_callback expired_state'));
+  const cancelled = await start();
+  await flow.cancel();
+  await assert.rejects(flow.complete(endpoint, cancelled), /sign-in/);
+  assert.deepEqual(await storage.get(), session);
+  assert.ok(mock.calls.every(([path]) => path !== '/oauth/token' && path !== '/oauth/revoke'));
+  assert.doesNotMatch(logs.join(), /fake-authorization-code|https/);
+  flow.dispose();
+});
+
 test('OAuth refuses mismatched endpoints, provider errors, invalid issuer and unverifiable identity', async () => {
   const mock = mockOAuth();
   const store = freshStore();
@@ -153,7 +191,7 @@ test('OAuth refuses mismatched endpoints, provider errors, invalid issuer and un
     { iss: 'https://unrelated.example.test', code: fakeCode }, { iss: origin, code: fakeCode }]) {
     const started = await flow.start(endpoint, redirect);
     const state = new URL(started.authorizationUrl).searchParams.get('state');
-    await assert.rejects(flow.complete(endpoint, new URLSearchParams({ ...form, state }), started.nonce), /sign-in/);
+    await assert.rejects(flow.complete(endpoint, new URLSearchParams({ ...form, state })), /sign-in/);
     assert.equal(await store.get(), null);
   }
   assert.equal(mock.calls.filter(([path]) => path === '/oauth/token').length, 1);
@@ -334,7 +372,7 @@ test('OAuth callback and agent use the same verified account and the host parity
   const mock = mockOAuth();
   const photo = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'purple' } }).jpeg().toBuffer();
   const andAbort = { experimental_caller: { kind: 'client' } };
-  const host = createFakePluginHost({ pluginId: 'photos', agentSkillIds: ['photos'],
+  const host = createFakePluginHost({ pluginId: 'photos', appUrl: bbOrigin, agentSkillIds: ['photos'],
     sdk: { plugins: { async callRpc({ pluginId, method, input }) {
       assert.equal(pluginId, 'icloud');
       if (method === 'photosStatus') return 'shared';
@@ -382,20 +420,37 @@ test('OAuth callback and agent use the same verified account and the host parity
   try {
     const { behavior, inspection } = host.harness;
     const rpc = (method, data) => behavior.callRpc(method, data, andAbort);
-    const start = await behavior.fetchHttp('POST', '/grain-start', {
+    const start = (origin, site = 'same-origin') => behavior.fetchHttp('POST', '/grain-start', {
+      headers: { origin, 'sec-fetch-site': site, 'content-type': 'application/json' }, body: '{}',
+    });
+    assert.equal((await start(bbOrigin, 'cross-site')).status, 400);
+    assert.equal(mock.calls.length, 0);
+    async function signIn(origin) {
+      const started = await start(origin);
+      assert.equal(started.status, 200, await started.clone().text());
+      assert.equal(started.headers.get('set-cookie'), null);
+      const auth = new URL((await started.json()).authorizationUrl);
+      assert.equal(auth.searchParams.get('redirect_uri'), redirect);
+      assert.deepEqual(await rpc('grainSignIn', null), { state: 'signing_in' });
+      const query = new URLSearchParams({ state: auth.searchParams.get('state'), code: fakeCode, iss: oauthMetadata.issuer });
+      return () => behavior.fetchHttp('GET', '/grain-callback?' + query);
+    }
+    const cancelledInSettings = await signIn('http://127.0.0.1:38886');
+    const cancel = await behavior.fetchHttp('POST', '/grain-cancel', {
       headers: { origin: bbOrigin, 'content-type': 'application/json' }, body: '{}',
     });
-    assert.equal(start.status, 200, await start.clone().text());
-    const cookie = start.headers.get('set-cookie');
-    assert.match(cookie, /HttpOnly; SameSite=Lax; Secure/);
-    const started = await start.json();
-    assert.equal(typeof started.nonce, 'undefined');
-    assert.deepEqual(await rpc('grainSignIn', null), { state: 'signing_in' });
-    const state = new URL(started.authorizationUrl).searchParams.get('state');
-    const query = new URLSearchParams({ state, code: fakeCode, iss: origin });
-    const callback = await behavior.fetchHttp('GET', '/grain-callback?' + query, { headers: { cookie: cookie.split(';')[0] } });
+    assert.deepEqual((await cancel.json()).status.grainSignIn, { state: 'signed_out' });
+    assert.match((await cancelledInSettings()).headers.get('location'), /outcome=failed$/);
+    const cancelledByAgent = await signIn(bbOrigin);
+    const cancelled = await behavior.callAgentTool('photos_grain_settings', { action: 'cancel_sign_in' });
+    assert.deepEqual(JSON.parse(cancelled.content[0].text).grainSignIn, { state: 'signed_out' });
+    assert.match((await cancelledByAgent()).headers.get('location'), /outcome=failed$/);
+    const finish = await signIn(bbOrigin);
+    const callback = await finish();
     assert.equal(callback.status, 303);
+    assert.equal(callback.headers.get('set-cookie'), null);
     assert.match(callback.headers.get('location'), /outcome=signed-in$/);
+    assert.match((await finish()).headers.get('location'), /outcome=failed$/);
     const status = await rpc('status', null);
     assert.deepEqual(status.grainSignIn, { state: 'signed_in', handle: account.handle });
     assert.doesNotMatch(JSON.stringify(status), /FAKE_OAUTH_ONLY_SECRET/);
@@ -416,6 +471,7 @@ test('OAuth callback and agent use the same verified account and the host parity
     const signedOut = await behavior.callAgentTool('photos_grain_settings', { action: 'sign_out' });
     assert.equal(JSON.parse(signedOut.content[0].text).grainSignIn.state, 'signed_out');
     assert.equal(await stored.get(), null);
+    assert.match(JSON.stringify(inspection.logEntries), /Grain oauth_start grain_origin/);
     assert.doesNotMatch(JSON.stringify(inspection.logEntries), /FAKE_OAUTH_ONLY_SECRET|fake-authorization-code/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
