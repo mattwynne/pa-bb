@@ -84,6 +84,33 @@ test('the Actions view reads active projects and Areas and preserves context suf
     assert.equal(inProgress.mode, 'all');
     assert.deepEqual(inProgress.actions.map((action: { text: string }) => action.text), ['Nested task', 'Measure the boards', 'Replace the filter']);
     assert.deepEqual((await agentRead('gtd_browse_actions', { status: 'in_progress', context: 'Errands' })).actions, []);
+    const waitingFor = '[[Contexts/Waiting For]]';
+    sections.set(project.id, [
+      '- [ ] Inspect the bench',
+      `- [/] Get the finish sample ${waitingFor}`,
+      `- [ ] Receive the delivery date ${waitingFor}`,
+      `- [x] Receive the quote ${waitingFor}`,
+    ].join('\n'));
+    sections.set(area, `- [ ] Receive the warranty ${waitingFor}`);
+    const waitFilter = { context: 'Waiting For', limit: 2 };
+    const nextWaits = await agentRead('gtd_browse_actions', waitFilter);
+    assert.deepEqual(nextWaits.actions.map(({ text }: { text: string }) => text), ['Receive the warranty']);
+    assert.equal(nextWaits.nextOffset, null);
+    const allWaits = { ...waitFilter, mode: 'all' };
+    const firstWaitPage = await agentRead('gtd_browse_actions', allWaits);
+    assert.equal(firstWaitPage.complete, true);
+    assert.equal(firstWaitPage.nextOffset, 2);
+    const lastWaitPage = await agentRead('gtd_browse_actions', { ...allWaits, offset: firstWaitPage.nextOffset });
+    assert.equal(lastWaitPage.complete, true);
+    assert.equal(lastWaitPage.nextOffset, null);
+    assert.deepEqual([...firstWaitPage.actions, ...lastWaitPage.actions]
+      .map(({ id, text, status }) => [id, text, status]), [
+      [project.id, 'Get the finish sample', 'in_progress'],
+      [project.id, 'Receive the delivery date', 'todo'],
+      [area, 'Receive the warranty', 'todo'],
+    ]);
+    sections.set(project.id, section);
+    sections.set(area, '- [/] Replace the filter');
     const cliInProgress = await harness.behavior.runCli(['actions', 'browse', '--status', 'in_progress', '--json']);
     assert.equal(cliInProgress.exitCode, 0);
     assert.deepEqual(JSON.parse(cliInProgress.stdout!).actions, inProgress.actions);

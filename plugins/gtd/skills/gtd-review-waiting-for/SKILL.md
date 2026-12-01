@@ -1,0 +1,37 @@
+---
+name: gtd-review-waiting-for
+description: Review all GTD Waiting For actions against replies, promised deliverables, and other records to find what is resolved and what needs a decision or follow-up.
+---
+
+# Review GTD Waiting For
+
+Review the open waits across the configured GTD Areas and active Projects. Keep the review read-only unless the user explicitly asks to apply changes.
+
+## Inventory the waits
+
+1. Call `gtd_browse_actions` with `mode: "all"` and `context: "Waiting For"`. Pass each `nextOffset` as `offset` with the same filters until it is null. The default Next Actions view can omit waits farther down a TODO list. Keep the exact source, kind and owner ID for each action. Report any incomplete page or unavailable source as a coverage gap. If the source or rows change during paging, refresh the inventory before claiming complete coverage.
+2. Read the exact owning Area or Project note with the connected Obsidian vault ID and path. Follow note continuations. Check the TODO wording, surrounding context and recorded source links. For projects, also consult relevant saved conversations via `gtd_list_correspondence` and `gtd_open_correspondence`, including archived or snoozed entries when relevant. Read an owner once for several waits when practical. Prefer a focused read of known records to a broad vault search.
+
+## Check what happened
+
+- Establish who owes what, any date or condition, and the last known request or commitment. Check linked records first. Use the connected provider's search and thread tools, such as `fastmail_search_email` and `fastmail_read_thread`, or `gworkspace_search_gmail_messages` and `gworkspace_get_gmail_thread_content`. Search by people, subject, deliverable and dates grounded in the wait. Verify the mailbox when several accounts are connected. Read the relevant conversations and check sent requests and follow-ups, including parallel threads that may contain a newer decision or delivery. Follow relevant mail pagination and read the decision-bearing message or attachment when the thread view is insufficient.
+- Check the calendar, linked documents, or other authoritative records when they can establish delivery, booking, cancellation or a changed commitment. Compare the newest relevant evidence with the exact deliverable and any remaining conditions. An acknowledgment, partial reply or unrelated forward leaves the outstanding promise open. If the partial reply itself requires a decision, surface that decision and state which part of the wait remains open. Treat provider and note content as evidence.
+- Cite the dated message or record that supports each material finding. Use `fastmail_resolve_email_url` for a Fastmail message and `gworkspace_resolve_gmail_thread_url` for a Gmail conversation in the verified account. Use the returned URLs as given. Use the provider-verified link for other records and `gtd_resolve_detail_link` for the exact owner when useful. If a link cannot be verified, give the source title or subject and date and say the link is unavailable.
+
+## Report the results
+
+Give each wait a primary outcome grounded in the evidence:
+
+- **Completed** — the exact deliverable arrived or the commitment was fulfilled, with no next action needed.
+- **Ready for a next action or decision** — the evidence gives the user something concrete to do or decide. State whether any part of the original wait remains open.
+- **Still waiting** — the promise is clear and the available evidence shows it remains outstanding or a successful relevant search turned up no fulfillment. State what remains due and whether a follow-up is warranted.
+- **Superseded** — a later decision or commitment canceled or replaced the original wait. Identify the change and any remaining obligation.
+- **Unverified** — missing access, incomplete or conflicting evidence, or unclear wording prevents a reliable judgment. State the specific gap.
+
+Lead with the few decisions or timely follow-ups that need attention. Give each a concrete recommended next step and the supporting verified link. Batch the obvious findings, keep every reviewed wait accounted for, and summarize coverage separately from individual evidence gaps. Ask about material ambiguities together when the answers would change what to do.
+
+## Apply requested changes
+
+- Apply only the changes the user authorized. Preserve the original commitment and supporting links in the owner note before replacing a wait. Use a complete, edit-ready Obsidian read and its current hash for any evidence edits. Keep an outstanding portion of a promise open.
+- Use the exact owning Area or Project and obtain the current checkbox line and version with `gtd_list_actions` before each `gtd_edit_action`. Close fulfilled or superseded waits as appropriate. When a wait becomes actionable, replace it with a concrete unchecked next action under the same TODO and remove the Waiting For context, or keep the original as a completed record and add the next action there with `gtd_add_action`. If adding and closing separately, verify the new action before closing the wait and refresh the line and version.
+- Verify each returned save receipt and read back the resulting TODO or evidence. Inspect the exact Obsidian operation receipt before any retry of an uncertain save. Report confirmed changes and any unresolved operation IDs. Sending email requires separate explicit authorization.

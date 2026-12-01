@@ -9,7 +9,7 @@ const ref = { source: 'one', id: 'Projects/Woodworking.md' };
 const snapshot = (): ProjectSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Synthetic', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null }, projects: [{ id: ref.id, title: 'Learn woodworking', status: 'active', areaId: 'Areas/Learning.md' }, { id: 'Projects/Workbench.md', title: 'Build workbench', status: 'deferred' }], complete: true, warnings: [] });
 async function setup(initial = snapshot(), actionSection?: { text: string; hash: string; onSpawn?: () => void }) {
   let data = initial; const metadata: Record<string, any> = { t1: { unrelated: 'keep' }, t2: { project: ref } }; let spawns = 0; let fail = false; let loseReply = false;
-  const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships'],
+  const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for'],
     ...(actionSection ? { settings: { vaultId: 'one' } } : {}), sdk: {
     plugins: { callRpc: async args => {
       if (actionSection && args.method === 'readNoteSection') return { text: actionSection.text, hash: actionSection.hash };
