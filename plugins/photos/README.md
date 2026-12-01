@@ -22,7 +22,7 @@ To switch between accessible Personal and Shared libraries, open **Photos Settin
 
 Journal requires the iCloud plugin’s indexed Photos library and image versions. It loads Apple’s previews and keeps a bounded cache in this browser. The original download and preview controls are available in Photos settings.
 
-Select up to 20 photos in order and choose **Make a gallery**. Add a title and optional description. Open **Post to** to see the groups you belong to and **My public profile**. A lock marks members-only galleries. Unavailable destinations explain why you can’t post there. After reviewing the photos and audience, choose **Share with [group]** or **Share publicly**. Anyone can see a public profile post. Journal keeps the selection until Grain confirms the share.
+Select up to 20 photos in order and choose **Make a gallery**. Add a title and optional description. **Post to** shows the current destination and who can see the gallery. Open it to choose a Grain group or **My public profile**. The picker marks the current choice and explains why any unavailable destinations are disabled. When you’re ready, choose **Share** or **Share publicly** at the top of the draft. Journal keeps the selection until Grain confirms the share.
 
 Photos checks membership, posting permission and gallery visibility before uploading to a group. It reads the large or medium Apple preview on the BB server and prepares a JPEG up to 2,000 pixels on its longest side and 1,000,000 bytes. Photos strips EXIF metadata when it re-encodes. Photos writes the gallery and its photo records together. For a group it uses the group’s pool. For your public profile it uses your own atproto repository.
 

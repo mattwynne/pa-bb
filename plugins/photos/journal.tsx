@@ -12,7 +12,7 @@ import { byteLength, clampBytes, shareGallery, GALLERY_LIMIT, TITLE_LIMIT, WORDS
 import { destinationDetail, preferredDestination } from './destination.ts';
 import type { Destination } from './destination.ts';
 import { useDestinations } from './use-destinations.ts';
-import { journalDialogGestures, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
+import { journalDialogGestures, useComposerViewport, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
 import './journal.css';
 
 type Status = z.infer<typeof rpcContract.status.output>;
@@ -54,9 +54,9 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   setTitle(value: string): void; setWords(value: string): void; onClose(): void; onShared(destination: Destination, url: string | null): void;
 }) {
   const dialog = useJournalDialog();
-
+  const body = useRef<HTMLDivElement>(null);
+  useComposerViewport(dialog, body);
   const [sending, setSending] = useState(false);
-  const reducedMotion = useReducedMotion();
   const [note, setNote] = useState('');
   const [progress, setProgress] = useState('');
   const [uncertain, setUncertain] = useState(false);
@@ -67,12 +67,23 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   const [choosing, setChoosing] = useState(false);
   const [saving, setSaving] = useState(false);
   const chooser = useRef<HTMLButtonElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const restoreChooser = useRef(false);
   const destination = uncertain ? choice?.destination : choice && choice.did === list?.accountDid
     ? choice.destination : preferredDestination(list);
   const expectedAccount = uncertain ? choice?.did : list?.accountDid;
   const request = useRef<AbortController | null>(null);
   const close = () => { if (!request.current) onClose(); };
-  const dismiss = useSwipeDismiss(close);
+  const dismiss = useSwipeDismiss(choosing ? closeChooser : close);
+  useLayoutEffect(() => {
+    if (choosing) {
+      back.current?.focus();
+      restoreChooser.current = true;
+    } else if (restoreChooser.current) {
+      (chooser.current ?? back.current)?.focus({ preventScroll: true });
+      restoreChooser.current = false;
+    }
+  }, [choosing]);
   useEffect(() => {
     let alive = true;
     function refresh() {
@@ -94,7 +105,13 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   const wordsLeft = WORDS_LIMIT - byteLength(words);
   function closeChooser() {
     setChoosing(false);
-    chooser.current?.focus();
+  }
+
+  function openChooser() {
+    if (saving) return;
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && body.current?.contains(focused)) focused.blur();
+    setChoosing(true);
   }
 
   async function choose(item: Destination) {
@@ -143,7 +160,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   }
 
   return <dialog ref={dialog} {...journalDialogGestures} className="pa-journal__sheet" aria-labelledby="pa-journal-compose-title"
-    onCancel={event => { event.preventDefault(); close(); }}
+    onCancel={event => { event.preventDefault(); if (choosing) closeChooser(); else close(); }}
     onKeyDown={event => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -154,10 +171,19 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
     }}>
     <header className="pa-journal__sheet-bar" {...dismiss}>
       <span className="pa-journal__grabber" aria-hidden="true" />
-      <button className="pa-journal__quiet" type="button" disabled={sending} onClick={close}>Cancel</button>
-      <h2 id="pa-journal-compose-title" className="pa-journal__serif">New gallery</h2>
+      <button ref={back} className="pa-journal__quiet" type="button" disabled={sending} onClick={choosing ? closeChooser : close}>
+        {choosing ? 'Back' : 'Cancel'}
+      </button>
+      <h2 id="pa-journal-compose-title" className="pa-journal__serif">{choosing ? 'Post to' : 'New gallery'}</h2>
+      {!choosing && <button type="button" className="pa-journal__primary pa-journal__sheet-share"
+        disabled={sending || saving || !destination || !accountHandle}
+        aria-label={uncertain ? 'Check share status' : destination?.visibility === 'public' ? 'Share publicly'
+          : destination ? `Share with ${destination.name}` : undefined}
+        onClick={() => void share()}>
+        {uncertain ? 'Check status' : destination?.visibility === 'public' ? 'Share publicly' : 'Share'}
+      </button>}
     </header>
-    <motion.div className="pa-journal__sheet-body" initial={reducedMotion ? false : { opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={spring}>
+    <div ref={body} className="pa-journal__sheet-body" hidden={choosing}>
       <figure className="pa-journal__cover"><Preview photo={cover} /></figure>
       {rest.length > 0 && <ul className="pa-journal__strip" aria-label="Other photos in this gallery">
         {rest.map(photo => <li key={photoIdentity(photo)}><Preview photo={photo} /></li>)}
@@ -177,8 +203,8 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       <div className="pa-journal__chips">
         <span className="pa-journal__chip">{photos.length === 1 ? '1 photo' : `${photos.length} photos`}{when ? ` · ${when}` : ''}</span>
       </div>
-    </motion.div>
-    <footer className="pa-journal__sheet-footer">
+    </div>
+    <footer className="pa-journal__sheet-footer" hidden={choosing}>
       {note && <p className="pa-journal__note" role="alert">{note}</p>}
       {sending && <p className="pa-journal__note" role="status">{progress}</p>}
       {account && account.state !== 'signed_in' &&
@@ -189,37 +215,35 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
         {destinationError} <button className="pa-journal__quiet" type="button" onClick={refresh}>Try again</button>
       </p>}
       {accountHandle && !list && !destinationError && <p className="pa-journal__destination-detail" role="status">Loading Grain destinations…</p>}
-      <div className="pa-journal__sheet-actions">
-        {accountHandle && list && <button ref={chooser} type="button" className="pa-journal__destination-picker"
-          aria-label={destination?.visibility === 'members' ? `Post to ${destination.name}, members only` : undefined}
-          aria-expanded={choosing} aria-controls="pa-journal-destinations" disabled={sending || uncertain}
-          onClick={() => setChoosing(open => !open)}>
-          <span className="pa-journal__destination-label">Post to</span>
+      {accountHandle && list && <button ref={chooser} type="button" className="pa-journal__destination-picker"
+        disabled={sending || uncertain} aria-disabled={saving || undefined} onClick={openChooser}>
+        <span className="pa-journal__destination-label">Post to</span>
+        <span className="pa-journal__destination-summary">
           <span className="pa-journal__destination-name">{destination?.visibility === 'members' && <LockIcon />}
             {destination?.name ?? 'Choose a destination'}</span>
-          <span className="pa-journal__destination-chevron" aria-hidden="true" />
-        </button>}
-        {destination?.visibility === 'public' && <p className="pa-journal__destination-warning" role="status">
-          {destinationDetail(destination)}
-        </p>}
-        <button type="button" className="pa-journal__primary" disabled={sending || saving || choosing || !destination || !accountHandle}
-          onClick={() => void share()}>
-          {uncertain ? 'Check share status' : destination?.kind === 'profile' ? 'Share publicly'
-            : destination ? `Share with ${destination.name}` : 'Share'}
-        </button>
-      </div>
-      <div id="pa-journal-destinations" hidden={!choosing || !accountHandle || !list}>
-        {list && <ul className="pa-journal__destinations" aria-label="Grain destinations">
-          {list.destinations.map(item => <li key={item.id}>
-            <button type="button" className="pa-journal__destination-option" disabled={Boolean(item.unavailable) || saving}
-              aria-pressed={destination?.id === item.id} onClick={() => void choose(item)}>
-              <span className="pa-journal__destination-name">{item.visibility === 'members' && <LockIcon />}{item.name}</span>
-              <span className="pa-journal__destination-detail">{destinationDetail(item)}</span>
-            </button>
-          </li>)}
-        </ul>}
-      </div>
+          {destination && <span className="pa-journal__destination-detail">{destinationDetail(destination)}</span>}
+        </span>
+        <span className="pa-journal__destination-chevron" aria-hidden="true" />
+      </button>}
     </footer>
+    {choosing && <div className="pa-journal__sheet-body">
+      {list ? <ul className="pa-journal__destinations" aria-label="Grain destinations">
+        {list.destinations.map(item => <li key={item.id}>
+          <button type="button" className="pa-journal__destination-option" disabled={Boolean(item.unavailable)}
+            data-selected={destination?.id === item.id || undefined} onClick={() => void choose(item)}>
+            <span className="pa-journal__destination-name">{item.visibility === 'members' && <LockIcon />}{item.name}</span>
+            <span className="pa-journal__destination-detail">{destinationDetail(item)}</span>
+            {destination?.id === item.id && <>
+              <span className="pa-journal__sr">Selected</span>
+              <svg className="pa-journal__destination-check" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+                <path d="m4 9 3 3 7-7" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </>}
+          </button>
+        </li>)}
+      </ul> : <p className="pa-journal__note" role="status">{destinationError || (accountHandle
+        ? 'Loading Grain destinations…' : 'Sign in to Grain to choose where to post.')}</p>}
+    </div>}
   </dialog>;
 }
 

@@ -640,16 +640,51 @@ try {
       await activate(dialog.getByRole('button', { name: 'Try again', exact: true }));
       await chooser.waitFor();
       assert.match(await chooser.textContent(), /The picnic club/);
-      await activate(chooser);
-      const choices = dialog.getByRole('list', { name: 'Grain destinations' });
+      if (mobile) {
+        const words = dialog.getByPlaceholder('What was the story?');
+        await words.tap();
+        // iOS can shrink and pan the visual viewport while leaving 100dvh unchanged.
+        const visible = await page.evaluate(() => {
+          const height = 460;
+          const offsetTop = 60;
+          Object.defineProperties(window.visualViewport, {
+            height: { configurable: true, value: height },
+            offsetTop: { configurable: true, value: offsetTop },
+          });
+          window.visualViewport.dispatchEvent(new Event('resize'));
+          return { top: offsetTop, bottom: offsetTop + height };
+        });
+        for (const control of [share, chooser]) {
+          const rect = await control.boundingBox();
+          assert.ok(rect && rect.y >= visible.top && rect.y + rect.height <= visible.bottom,
+            'Share and Post to fit in the visible viewport while typing');
+        }
+        const scroller = dialog.locator('.pa-journal__sheet-body');
+        await scroller.evaluate(element => { element.scrollTop = 0; });
+        const box = await scroller.boundingBox();
+        const client = await page.context().newCDPSession(page);
+        await touchGesture(client, [touchPoint(12, box.y + box.height - 20)], [touchPoint(12, box.y + 40)]);
+        await page.waitForFunction(() => document.querySelector('.pa-journal__sheet-body').scrollTop > 0);
+        await client.detach();
+        assert.equal(await words.evaluate(el => el === document.activeElement), true);
+        await activate(chooser);
+        assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'BUTTON');
+        await page.evaluate(() => {
+          delete window.visualViewport.height;
+          delete window.visualViewport.offsetTop;
+          window.visualViewport.dispatchEvent(new Event('resize'));
+        });
+      } else await activate(chooser);
+      const destinationPage = page.getByRole('dialog', { name: 'Post to', exact: true });
+      const choices = destinationPage.getByRole('list', { name: 'Grain destinations' });
       await choices.waitFor();
       const groupChoices = choices.getByRole('button');
       assert.equal(await groupChoices.count(), 5);
       assert.equal(await choices.getByRole('button', { name: 'Create my private group' }).count(), 0);
       assert.equal(await choices.getByRole('button', { name: /Film collective/ }).isDisabled(), true);
       assert.equal(await choices.getByRole('button', { name: /Community archive/ }).isDisabled(), true);
-      assert.equal(await choices.getByRole('button', { name: /The picnic club/ }).locator('svg').count(), 1);
-      assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      assert.equal(await choices.getByRole('button', { name: /The picnic club Members only Selected/ }).count(), 1);
+      assert.equal(await destinationPage.evaluate(el => el.scrollWidth > el.clientWidth), false);
       await shot('post-to');
       if (!mobile) {
         await page.keyboard.press('Tab');
@@ -657,12 +692,18 @@ try {
         await page.keyboard.press('Escape');
         assert.equal(await chooser.evaluate(el => el === document.activeElement), true);
         await activate(chooser);
+      } else {
+        await activate(destinationPage.getByRole('button', { name: 'Back', exact: true }));
+        assert.equal(await chooser.evaluate(el => el === document.activeElement), true);
+        await activate(chooser);
       }
       await activate(choices.getByRole('button', { name: /My public profile/ }));
       const publicShare = dialog.getByRole('button', { name: 'Share publicly', exact: true });
       const readyPublicShare = publicShare.and(dialog.locator('button:enabled'));
       await readyPublicShare.waitFor();
-      await dialog.getByRole('status').getByText('Public — anyone can see').waitFor();
+      assert.equal(await chooser.evaluate(el => el === document.activeElement), true);
+      await chooser.getByText('Public — anyone can see', { exact: true }).waitFor();
+      assert.equal(await dialog.getByPlaceholder('What was the story?').inputValue(), 'A day outside');
       await shot('public-profile');
       assert.equal(submitCount, 0, 'choosing the public profile does not submit a gallery');
       assert.equal(lastDestination, 'profile');

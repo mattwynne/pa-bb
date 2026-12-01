@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from 'react';
-import type { PointerEvent, SyntheticEvent } from 'react';
+import type { PointerEvent, RefObject, SyntheticEvent } from 'react';
 import { isDismissSwipe } from './journal-model.ts';
 import type { Point } from './journal-model.ts';
 
@@ -11,6 +11,41 @@ export function useJournalDialog() {
     return () => element.close();
   }, []);
   return dialog;
+}
+
+export function useComposerViewport(dialog: RefObject<HTMLDialogElement | null>, body: RefObject<HTMLDivElement | null>) {
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    const sheet = dialog.current;
+    if (!viewport || !sheet) return;
+
+    function fit() {
+      if (!sheet || !viewport || viewport.scale !== 1 || viewport.height <= 0) return;
+      sheet.style.setProperty('--composer-height', `${viewport.height}px`);
+      sheet.style.setProperty('--composer-top', `${viewport.offsetTop}px`);
+
+      const focused = document.activeElement;
+      const scroller = body.current;
+      if (!scroller || !(focused instanceof HTMLElement) ||
+        !focused.matches('input, textarea') || !scroller.contains(focused)) return;
+      const field = focused.getBoundingClientRect();
+      const visible = scroller.getBoundingClientRect();
+      if (field.bottom > visible.bottom && field.height < visible.height) {
+        scroller.scrollTop += field.bottom - visible.bottom + 8;
+      } else if (field.top < visible.top && field.bottom <= visible.bottom) {
+        scroller.scrollTop -= visible.top - field.top + 8;
+      }
+    }
+
+    fit();
+    viewport.addEventListener('resize', fit);
+    // iOS can pan the visual viewport independently of resizing it.
+    viewport.addEventListener('scroll', fit);
+    return () => {
+      viewport.removeEventListener('resize', fit);
+      viewport.removeEventListener('scroll', fit);
+    };
+  }, [dialog, body]);
 }
 
 // BB's mobile pane also listens for swipes. A gesture inside a Journal
