@@ -488,6 +488,36 @@ test('index auth errors are visible through the RPC and server logs exclude prov
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
+test('album failures identify the provider boundary without leaking album or response data', async () => {
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const repository = new MemoryState();
+  repository.value.connected = true;
+  const album = 'PRIVATE_ALBUM';
+  let failCount = true;
+  const api = new CloudKitPhotos(async () => session, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (body.query?.recordType === 'CPLAlbumByPositionLive') {
+      return Response.json({ records: [{ recordName: album, fields: fields({
+        albumNameEnc: Buffer.from('PRIVATE_ALBUM_NAME').toString('base64'),
+      }) }] });
+    }
+    if (path.endsWith('/batch') && !failCount) return count(1);
+    return Response.json({ serverErrorCode: 'BAD_REQUEST', reason: 'Index has invalid data', detail: 'PRIVATE_BODY' }, { status: 400 });
+  }), 0);
+  await plugin(host.bb, { provider: new FakeCloudProvider(), repository, photoCloud: api });
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'photos' } };
+  try {
+    for (const stage of ['count', 'page']) {
+      const result = photosContract.photoAssets.output.parse(await host.harness.behavior.callRpc('photoAssets', { ...input, album }, caller));
+      assert.equal(result.ok, false);
+      const output = JSON.stringify([result, host.harness.inspection.logEntries]);
+      assert.match(output, new RegExp(`iCloud photo_assets provider_rejected album_stage=${stage} cloudkit_reason=album_index`));
+      assert.doesNotMatch(output, /PRIVATE_|Index has invalid data/);
+      failCount = false;
+    }
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
 test('contract schemas bound the page and ticket batch and accept partial versions', () => {
   const { photoAssets, photoVersionTickets, photoMonths, photoLibraries, photoAlbums, photoIndexStatus } = photosContract;
   assert.ok(photoLibraries.input.safeParse(null).success);

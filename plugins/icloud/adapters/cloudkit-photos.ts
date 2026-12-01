@@ -69,6 +69,7 @@ class CloudKitFailure extends CloudError {
     super(reason === 'auth' ? 'authentication' : reason === 'limited' ? 'unavailable' : 'provider_rejected');
   }
 }
+export const cloudKitFailureReason = (error: unknown) => error instanceof CloudKitFailure ? error.reason : undefined;
 export const tokenExpired = (error: unknown) => error instanceof CloudKitFailure && error.reason === 'sync_token';
 export const photoFailureCategory = (error: unknown) =>
   error instanceof CloudKitFailure && error.reason === 'limited' ? 'rate_limited' : category(error);

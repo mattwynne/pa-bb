@@ -20,9 +20,9 @@ import { MirrorRuntime } from './adapters/mirror-runtime.ts';
 import { maintenanceCli } from './adapters/maintenance-cli.ts';
 import { photoLibrary, previewLimit } from './adapters/photo-library.ts';
 import type { PhotoRemote } from './adapters/photo-library.ts';
-import { CloudKitPhotos, photoFailureCategory, readPhotoSession } from './adapters/cloudkit-photos.ts';
+import { CloudKitPhotos, cloudKitFailureReason, photoFailureCategory, readPhotoSession } from './adapters/cloudkit-photos.ts';
 import { PhotoIndex } from './adapters/photo-index.ts';
-import { PhotoPrimitives } from './adapters/photo-primitives.ts';
+import { PhotoAlbumReadFailure, PhotoPrimitives } from './adapters/photo-primitives.ts';
 import { PhotoVersions, photoVersionFailureCategory } from './adapters/photo-versions.ts';
 import { DirectPush } from './adapters/direct-push.ts';
 import type Database from 'better-sqlite3';
@@ -135,8 +135,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only the host-verified Photos plugin can access the photo library.' });
     }
   };
-  const photoFailure = (stage: string, error: unknown, kind = photoFailureCategory(error)) => {
-    if (!['busy', 'invalid_selection'].includes(kind)) diagnose(stage, kind);
+  const photoFailure = (stage: string, error: unknown, override?: ReturnType<typeof photoFailureCategory>) => {
+    const album = error instanceof PhotoAlbumReadFailure ? error : null;
+    const cause = album ? album.cause : error;
+    const kind = override ?? photoFailureCategory(cause);
+    if (!['busy', 'invalid_selection'].includes(kind)) diagnose(stage, kind, album
+      ? { evidence: null, photoAlbum: { stage: album.stage, reason: cloudKitFailureReason(cause) } }
+      : undefined);
     return kind === 'busy' ? 'iCloud is busy. Wait for the current operation and try again.'
       : kind === 'invalid_selection' ? 'This selection expired or changed. Open the album again.'
       : kind === 'authentication' ? 'Open iCloud settings to connect or reconnect Apple.'

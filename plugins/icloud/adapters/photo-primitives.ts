@@ -27,6 +27,12 @@ const libraryKind = (id: string) => id === 'PrimarySync' ? 'personal' as const :
 const binding = (account: string, library: string) => JSON.stringify([account, library]);
 const albumKey = (scope: string, id: string) => JSON.stringify([scope, id]);
 
+export class PhotoAlbumReadFailure extends Error {
+  constructor(readonly stage: 'catalog' | 'count' | 'page' | 'records', cause: unknown) {
+    super('Could not read photo album', { cause });
+  }
+}
+
 export class PhotoPrimitives {
   private lifetime = new AbortController();
   private catalog: Catalog<Map<string, PhotoZone>> | null = null;
@@ -273,27 +279,36 @@ export class PhotoPrimitives {
       const { scope } = await this.indexScope(input.library, request);
       return this.index.page(scope, input.order, input.offset, input.limit);
     }
-    const { scope, signal, zone } = await this.zoned(input.library, request);
-    const album = (await this.getAlbums({ scope, signal, zone })).find(row => row.id === input.album);
-    if (!album?.collection) throw new CloudError('invalid_selection');
-    const key = albumKey(scope, album.id);
-    const cached = this.albumCounts.get(key);
-    const total = cached && cached.expires > this.now() ? cached.total : await this.cloud.count(zone, signal, album.collection);
-    if (!cached || cached.expires <= this.now()) this.albumCounts.set(key, { total, expires: this.now() + refreshInterval });
-    if (this.albumCounts.size > 2_000) this.albumCounts.delete(this.albumCounts.keys().next().value!);
-    const remaining = Math.min(input.limit, Math.max(0, total - input.offset));
-    const assets = [];
-    for (let step = 0; step < remaining; step += pageSize) {
-      const offset = input.offset + step;
-      const rank = input.order === 'newest' ? total - 1 - offset : offset;
-      const page = await this.cloud.page(zone, rank, input.order, Math.min(pageSize, remaining - step), signal, album.collection);
-      signal.throwIfAborted();
-      const projection = this.project(scope, page.records);
-      assets.push(...this.cacheAssets(scope, projection.assets, projection.masters).map(entry => entry.value.value));
+    let stage: PhotoAlbumReadFailure['stage'] = 'catalog';
+    try {
+      const { scope, signal, zone } = await this.zoned(input.library, request);
+      const album = (await this.getAlbums({ scope, signal, zone })).find(row => row.id === input.album);
+      if (!album?.collection) throw new CloudError('invalid_selection');
+      stage = 'count';
+      const key = albumKey(scope, album.id);
+      const cached = this.albumCounts.get(key);
+      const total = cached && cached.expires > this.now() ? cached.total : await this.cloud.count(zone, signal, album.collection);
+      if (!cached || cached.expires <= this.now()) this.albumCounts.set(key, { total, expires: this.now() + refreshInterval });
+      if (this.albumCounts.size > 2_000) this.albumCounts.delete(this.albumCounts.keys().next().value!);
+      const remaining = Math.min(input.limit, Math.max(0, total - input.offset));
+      const assets = [];
+      for (let step = 0; step < remaining; step += pageSize) {
+        const offset = input.offset + step;
+        const rank = input.order === 'newest' ? total - 1 - offset : offset;
+        stage = 'page';
+        const page = await this.cloud.page(zone, rank, input.order, Math.min(pageSize, remaining - step), signal, album.collection);
+        signal.throwIfAborted();
+        stage = 'records';
+        const projection = this.project(scope, page.records);
+        assets.push(...this.cacheAssets(scope, projection.assets, projection.masters).map(entry => entry.value.value));
+      }
+      const direction = input.order === 'oldest' ? 1 : -1;
+      assets.sort((a, b) => direction * ((a.created ?? '').localeCompare(b.created ?? '') || a.id.localeCompare(b.id)));
+      return { total, assets };
+    } catch (error) {
+      if (request?.aborted) throw error;
+      throw new PhotoAlbumReadFailure(stage, error);
     }
-    const direction = input.order === 'oldest' ? 1 : -1;
-    assets.sort((a, b) => direction * ((a.created ?? '').localeCompare(b.created ?? '') || a.id.localeCompare(b.id)));
-    return { total, assets };
   }
 
   async months(input: Pick<Page, 'library' | 'album' | 'order'>, request?: AbortSignal) {

@@ -9,7 +9,12 @@ export function diagnosticMessage(stage: string, failure: string, details?: Diag
   const proof = evidence ? ` evidence=${evidence.kind === 'post_run_reconcile' ? `post_run_reconcile reason=${evidence.reason}${evidence.command ? ` command=${commandProof(evidence.command)}` : ''}` : commandProof(evidence)}` : '';
   const application = details?.application;
   const boundary = application ? ` application_stage=${['native_lock', 'reconcile', 'observe', 'conflict_capture', 'stage_write', 'journal_write', 'publish', 'checkpoint', 'checkpoint_complete'].includes(application.stage) ? application.stage : 'unknown'} outcome=${['unapplied', 'applied', 'conflict', 'uncertain'].includes(application.outcome) ? application.outcome : 'uncertain'}` : '';
-  return `iCloud ${safeStage} ${safeFailure}${run}${proof}${boundary}`;
+  const photoAlbum = details?.photoAlbum;
+  const albumStage = photoAlbum && ['catalog', 'count', 'page', 'records'].includes(photoAlbum.stage) ? photoAlbum.stage : 'unknown';
+  const albumReason = photoAlbum?.reason && ['auth', 'zone_missing', 'album_index', 'bad_request', 'sync_token', 'limited', 'http'].includes(photoAlbum.reason)
+    ? photoAlbum.reason : 'unknown';
+  const album = safeStage === 'photo_assets' && photoAlbum ? ` album_stage=${albumStage} cloudkit_reason=${albumReason}` : '';
+  return `iCloud ${safeStage} ${safeFailure}${run}${proof}${boundary}${album}`;
 }
 export function diagnosticLogger(warn: (message: string) => void): Diagnose {
   return (stage, failure, details) => warn(diagnosticMessage(stage, failure, details));
