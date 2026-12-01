@@ -287,6 +287,15 @@ function LibraryView({ rpc, library }: {
   const [index, setIndex] = useState<PhotoIndex | null>(null);
   const [retryIndex] = useState(() => new EventTarget());
   const [album, setAlbum] = useState<PhotoAlbum | null>(null);
+  const [origin, setOrigin] = useState<{ id: string; name: string } | null>(null);
+  const [picker, setPicker] = useState(false);
+  const [apps, setApps] = useState<{ id: string; name: string; count: number }[]>([]);
+  const [moreApps, setMoreApps] = useState(false);
+  const [originRevision, setOriginRevision] = useState(0);
+  const [appPages, setAppPages] = useState(1);
+  const [coverage, setCoverage] = useState<'loading' | 'partial' | 'complete' | 'error'>('loading');
+  const [retryApps, setRetryApps] = useState(0);
+  const pickerButton = useRef<HTMLButtonElement>(null);
   const [albumsOpen, setAlbumsOpen] = useState(false);
   const [folders, setFolders] = useState<PhotoAlbum[]>([]);
   const root = useRef<HTMLDivElement>(null);
@@ -310,6 +319,40 @@ function LibraryView({ rpc, library }: {
     return () => controller.abort();
   }, [rpc, library.id, retryIndex]);
 
+  const canFilter = library.kind === 'personal' && index?.savedFromSupported && !albumsOpen && (!album || album.id === 'smart:all');
+  const filter = canFilter ? origin : null;
+  useEffect(() => {
+    if (!canFilter || (!picker && !origin)) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function read() {
+      const found = [];
+      try {
+        for (let page = 0; page < appPages; page++) {
+          const result = unwrap(await rpc.call('photoSavedFrom', { library: library.id, offset: page * 100, limit: 100 }));
+          if (!active) return;
+          found.push(...result.apps);
+          if (!result.more || page + 1 === appPages) {
+            setApps(found);
+            setOriginRevision(result.revision);
+            setMoreApps(result.more);
+            setCoverage(result.failed ? 'error' : result.complete ? 'complete' : 'partial');
+            if (!result.complete) timer = setTimeout(read, result.failed ? 60_000 : 4000);
+            break;
+          }
+        }
+      } catch { if (active) setCoverage('error'); }
+    }
+    void read();
+    return () => { active = false; clearTimeout(timer); };
+  }, [rpc, library.id, canFilter, picker, origin, appPages, retryApps, index?.updatedAt]);
+
+  function chooseApp(app: typeof origin) {
+    setOrigin(app);
+    setPicker(false);
+    pickerButton.current?.focus();
+  }
+
   function retry() {
     retryIndex.dispatchEvent(new Event('retry'));
   }
@@ -326,6 +369,7 @@ function LibraryView({ rpc, library }: {
   }
 
   function browseAlbums() {
+    setPicker(false);
     setAlbumsOpen(true);
     headerFocus.current = 'back';
   }
@@ -367,7 +411,8 @@ function LibraryView({ rpc, library }: {
   const notice = indexNotice(index);
   const folder = folders.at(-1);
   const heading = albumsOpen ? folder?.name ?? 'Albums' : album?.name ?? 'All Photos';
-  const count = albumsOpen ? null : album ? album.count : index?.total;
+  const appCount = filter ? apps.find(app => app.id === filter.id)?.count ?? 0 : null;
+  const count = albumsOpen ? null : appCount ?? (album ? album.count : index?.total);
 
   return <div className="pa-journal__library" ref={root}>
     <header className="pa-journal__header">
@@ -383,6 +428,25 @@ function LibraryView({ rpc, library }: {
       </div>}
     </header>
 
+    {canFilter && <div className="pa-journal__origin" onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setPicker(false);
+    }} onKeyDown={event => {
+      if (event.key === 'Escape' && picker) { setPicker(false); pickerButton.current?.focus(); }
+    }}>
+      <button type="button" className="pa-journal__pill" aria-expanded={picker} ref={pickerButton}
+        onClick={() => setPicker(!picker)}>{filter ? `Saved from ${filter.name}` : 'Saved from'} <span className="pa-journal__chevron" aria-hidden="true" /></button>
+      {filter && <button className="pa-journal__quiet" type="button" aria-label="Clear Saved from filter" onClick={() => chooseApp(null)}>×</button>}
+      {picker && <div className="pa-journal__origin-menu" role="group" aria-label="Saved from apps">
+        <button type="button" aria-pressed={!filter} onClick={() => chooseApp(null)}>All apps</button>
+        {apps.map(app => <button type="button" key={app.id} aria-pressed={filter?.id === app.id}
+          onClick={() => chooseApp(app)}><span aria-hidden="true" className="pa-journal__app-icon" /> {app.name}{apps.some(other => other.name === app.name && other.id !== app.id) ? ` (${app.id})` : ''}</button>)}
+        {moreApps && <button type="button" onClick={() => setAppPages(n => n + 1)}>More apps</button>}
+        {coverage === 'complete' && !apps.length && <small>No saved apps found.</small>}
+      </div>}
+      {(picker || filter) && coverage !== 'complete' && <small role="status">{coverage === 'error' ? <>
+        Couldn’t finish checking apps. <button type="button" onClick={() => setRetryApps(n => n + 1)}>Try again</button>
+      </> : 'Finding saved apps…'}</small>}
+    </div>}
     {shared && <div className="pa-journal__notice" role="status" tabIndex={-1} ref={receiptNotice}>
       <span>{shared.destination.kind === 'profile' ? 'Shared publicly.' : `Shared with ${shared.destination.name}.`}</span>
       {shared.url && <a className="pa-journal__quiet" href={shared.url} target="_blank" rel="noopener noreferrer">View gallery</a>}
@@ -416,7 +480,7 @@ function LibraryView({ rpc, library }: {
         headerFocus.current = 'back';
       }
     }} />
-      : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={album ? `album:${album.id}` : 'all'}
+      : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={JSON.stringify([album?.id, filter?.id])} savedFrom={filter?.id} originRevision={originRevision} appCount={appCount} partial={!!filter && coverage !== 'complete'}
         rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selection={order} onToggle={toggle} />}
 
     <AnimatePresence>

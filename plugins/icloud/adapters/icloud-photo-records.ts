@@ -32,7 +32,7 @@ export type VersionSet = Partial<Record<PhotoVersion, Resource>>;
 
 export const photoKeys = [
   'masterRef', 'assetDate', 'addedDate', 'duration', 'orientation', 'originalOrientation', 'isFavorite', 'isHidden',
-  'isDeleted', 'isExpunged', 'assetSubtype', 'assetSubtypeV2', 'filenameEnc', 'itemType',
+  'isDeleted', 'isExpunged', 'assetSubtype', 'assetSubtypeV2', 'filenameEnc', 'itemType', 'importedByBundleIdentifierEnc', 'importedByDisplayNameEnc',
   ...resourcePrefixes.flatMap(prefix => [`${prefix}Res`, `${prefix}Width`, `${prefix}Height`, `${prefix}FileType`, `${prefix}FileSize`]),
 ];
 
@@ -41,7 +41,15 @@ export type AssetRecord = {
   id: string; master: string; created: string | null; added: string | null; duration: number | null;
   orientation: number | null; favorite: boolean; live: boolean; resources: Resources;
 };
-export type MasterRecord = { id: string; filename: string | null; video: boolean; orientation: number | null; resources: Resources };
+export type AppOrigin = { id: string; name: string | null };
+export function appOrigin(row: ObjectValue): AppOrigin | null | undefined {
+  const id = recordId(decodedName(field(row, 'importedByBundleIdentifierEnc')));
+  const name = recordId(decodedName(field(row, 'importedByDisplayNameEnc')));
+  if (id && /^[a-zA-Z0-9.-]+$/.test(id)) return { id, name };
+  // Only an exact lookup can settle absence. Malformed text stays unresolved.
+  return field(row, 'importedByBundleIdentifierEnc') == null ? null : undefined;
+}
+export type MasterRecord = { origin?: AppOrigin | null; recheckOrigin?: boolean; id: string; filename: string | null; video: boolean; orientation: number | null; resources: Resources };
 export type Projection = { assets: AssetRecord[]; masters: MasterRecord[]; deletedAssets: string[]; deletedMasters: string[]; deletedUnknown: string[] };
 export type RememberUrl = (record: string, key: string, url: unknown) => void;
 
@@ -80,7 +88,7 @@ function projectResources(row: ObjectValue, id: string, remember?: RememberUrl, 
   return result;
 }
 
-export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, previousAsset?: (id: string) => AssetRecord | null): Projection {
+export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, previousAsset?: (id: string) => AssetRecord | null, previousMaster?: (id: string) => MasterRecord | null): Projection {
   const result: Projection = { assets: [], masters: [], deletedAssets: [], deletedMasters: [], deletedUnknown: [] };
   for (const row of rows) {
     const id = recordId(row.recordName);
@@ -95,12 +103,25 @@ export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, prev
       continue;
     }
     if (type === 'CPLMaster') {
-      const resources = projectResources(row, id, remember);
+      const prior = previousMaster?.(id);
+      const has = (key: string) => Object.hasOwn(object(row.fields), key);
+      const resources = projectResources(row, id, remember, prior?.resources);
+      let origin: AppOrigin | null | undefined = appOrigin(row) ?? undefined;
+      if (prior && !has('importedByBundleIdentifierEnc')) {
+        origin = prior.origin;
+        if (origin && has('importedByDisplayNameEnc')) origin = { ...origin, name: recordId(decodedName(field(row, 'importedByDisplayNameEnc'))) };
+      } else if (origin && origin.id === prior?.origin?.id && !has('importedByDisplayNameEnc')) {
+        origin.name = prior.origin.name;
+      }
       const itemType = field(row, 'itemType');
       const originalType = resources.resOriginal?.metadata.type;
       const video = /^(video\/|public\.movie$)/i.test(originalType ?? '') || /^(video\/|public\.movie$)/i.test(mediaMime(itemType) ?? String(itemType ?? ''));
-      result.masters.push({ id, filename: decodedName(field(row, 'filenameEnc')), video: video || !!resources.resVidFull,
-        orientation: whole(field(row, 'originalOrientation')), resources });
+      // A sparse change can omit the identifier. Keep the last known group
+      // visible until an exact read distinguishes omission from removal.
+      const recheckOrigin = prior?.origin && !has('importedByBundleIdentifierEnc') ? true : undefined;
+      result.masters.push({ id, origin, recheckOrigin, filename: has('filenameEnc') ? decodedName(field(row, 'filenameEnc')) : prior?.filename ?? null,
+        video: video || !!resources.resVidFull || (!has('itemType') && Boolean(prior?.video)),
+        orientation: has('originalOrientation') ? whole(field(row, 'originalOrientation')) : prior?.orientation ?? null, resources });
     }
     if (type !== 'CPLAsset') continue;
     if (['isHidden', 'isDeleted', 'isExpunged'].some(key => flag(field(row, key)))) {
@@ -108,7 +129,7 @@ export function projectRecords(rows: ObjectValue[], remember?: RememberUrl, prev
       continue;
     }
     const reference = recordId(object(field(row, 'masterRef')).recordName);
-    const prior = reference ? null : previousAsset?.(id);
+    const prior = previousAsset?.(id);
     const master = reference ?? prior?.master;
     if (!master) {
       // Zone changes can contain an unlinked CPLAsset outside the visible library.

@@ -4,12 +4,12 @@ import type { Diagnose } from '../core/ports.ts';
 import type { PhotoVersion } from '../core/photos-contract.ts';
 import { allPhotos, isPhotoLibrary, pageSize, photoFailureCategory, tokenExpired } from './cloudkit-photos.ts';
 import type { Album, CloudKitPhotos, PhotoOrder, PhotoZone } from './cloudkit-photos.ts';
-import { materialize, projectRecords } from './icloud-photo-records.ts';
+import { appOrigin, materialize, projectRecords } from './icloud-photo-records.ts';
 import type { AssetRecord, MasterRecord, ObjectValue } from './icloud-photo-records.ts';
 import type { PhotoIndex } from './photo-index.ts';
 import type { PhotoVersions } from './photo-versions.ts';
 
-type Page = { library: string; album: string | null; order: PhotoOrder; offset: number; limit: number };
+type Page = { library: string; album: string | null; order: PhotoOrder; savedFrom?: string; offset: number; limit: number };
 type BoundLibrary = { scope: string; zone: PhotoZone; signal: AbortSignal };
 type IndexedAsset = ReturnType<typeof materialize>;
 type CachedAsset = { value: IndexedAsset; asset: AssetRecord; expires: number };
@@ -39,6 +39,7 @@ export class PhotoPrimitives {
   private albumLists = new Map<string, Catalog<Album[]>>();
   private albumCounts = new Map<string, { total: number; expires: number }>();
   private albumAssets = new Map<string, Map<string, CachedAsset>>();
+  private originRequested = false;
   private jobs = new Map<string, Promise<void>>();
   private running = new Set<Promise<void>>();
   private failures = new Map<string, { reason: string; retry: number; delay: number }>();
@@ -50,6 +51,7 @@ export class PhotoPrimitives {
   get active() { return this.running.size > 0; }
 
   async cancel(accountChanged = false) {
+    this.originRequested = false;
     this.lifetime.abort();
     this.lifetime = new AbortController();
     this.versions.invalidate();
@@ -110,7 +112,7 @@ export class PhotoPrimitives {
     return { scope, zone, signal };
   }
 
-  async status(id: string) {
+  async status(id: string, force = false) {
     this.libraryId(id);
     const signal = this.permission();
     let scope: string;
@@ -130,7 +132,7 @@ export class PhotoPrimitives {
     const needsAuth = this.cloud.authFailed || fail?.reason === 'authentication';
     const interval = current?.token ? refreshInterval : catalogTtl;
     const due = !current?.updated || this.now() - Date.parse(current.updated) >= interval;
-    if (!needsAuth && due && (!fail || fail.retry <= this.now()) && !this.jobs.has(scope) && this.jobs.size < 4) {
+    if (!needsAuth && (due || force) && (!fail || fail.retry <= this.now()) && !this.jobs.has(scope) && this.jobs.size < 4) {
       const task = this.refresh(id, scope, signal).then(() => { this.failures.delete(scope); }).catch(error => {
         if (signal.aborted || !this.allowed()) return;
         const reason = photoFailureCategory(error);
@@ -146,7 +148,7 @@ export class PhotoPrimitives {
       this.running.add(task);
     }
     const state = current?.updated ? 'ready' : needsAuth ? 'error' : this.jobs.has(scope) ? 'indexing' : fail ? 'error' : 'empty';
-    return { state: state as 'empty' | 'indexing' | 'ready' | 'error', indexed, total, updatedAt: current?.updated ?? null,
+    return { savedFromSupported: id === 'PrimarySync', state: state as 'empty' | 'indexing' | 'ready' | 'error', indexed, total, updatedAt: current?.updated ?? null,
       error: needsAuth ? reconnect : state === 'error' ? indexError : null,
     };
   }
@@ -162,7 +164,7 @@ export class PhotoPrimitives {
     for (let attempt = 0; ; attempt++) {
       try {
         // Checkpoints from the old rank walker must restart with the new fixed query.
-        if (!state || (state.rank === null ? !state.token : state.rank !== newestRank)) {
+        if (!state || (library === 'PrimarySync' && this.originRequested && !state.projection) || (state.rank === null ? !state.token : state.rank !== newestRank)) {
           if (published?.updated) target = replacement;
           const total = await this.cloud.count(zone, signal);
           signal.throwIfAborted();
@@ -222,6 +224,28 @@ export class PhotoPrimitives {
             if (!delta.more) break;
           }
         }
+        if (library === 'PrimarySync' && this.originRequested) {
+          // Use the same scoped job and checkpoint fence as the scanner. Successful
+          // exact reads persist even if the job stops before the next batch.
+          let after = '';
+          for (;;) {
+            const batch = this.index.unchecked(target, state.generation, after);
+            if (!batch.length) break;
+            after = batch[batch.length - 1].id;
+            const records = await this.cloud.lookup(zone, batch.map(row => row.id), signal);
+            signal.throwIfAborted();
+            const masters = records.filter(row => !row.deleted);
+            if (masters.some(row => row.recordType !== 'CPLMaster')) throw new CloudError('provider_rejected');
+            const projection = this.project(scope, masters, target);
+            const byId = new Map(records.map(row => [row.recordName, row]));
+            for (const master of projection.masters) {
+              master.origin = appOrigin(byId.get(master.id)!);
+              delete master.recheckOrigin;
+            }
+            state = this.index.apply(target, state, projection, state);
+            await turn();
+          }
+        }
         const updated = new Date(this.now()).toISOString();
         if (target === replacement && published?.updated) {
           this.index.publishReplacement(scope, replacement, published, state, updated);
@@ -248,7 +272,8 @@ export class PhotoPrimitives {
 
   private project(scope: string, records: ObjectValue[], deltaScope?: string) {
     return projectRecords(records, (record, key, url) => this.versions.remember(scope, record, key, url),
-      deltaScope ? id => this.index.assetRecord(deltaScope, id) : undefined);
+      deltaScope ? id => this.index.assetRecord(deltaScope, id) : undefined,
+      deltaScope ? id => this.index.masterRecord(deltaScope, id) : undefined);
   }
 
   private async getAlbums({ scope, zone, signal }: BoundLibrary) {
@@ -274,10 +299,31 @@ export class PhotoPrimitives {
       : this.albumCounts.get(albumKey(bound.scope, row.id))?.total ?? null })) };
   }
 
+  async savedFrom(library: string, offset: number, limit: number, request?: AbortSignal) {
+    if (library !== 'PrimarySync') throw new CloudError('invalid_selection');
+    const first = !this.originRequested;
+    this.originRequested = true;
+    const status = await this.status(library, first);
+    if (status.error && !status.updatedAt) throw new CloudError('unavailable');
+    const { scope } = await this.indexScope(library, request);
+    const result = this.index.origins(scope, offset, limit);
+    // An exact lookup may omit an inaccessible master. Keep these items
+    // unresolved and let the next refresh retry after the normal interval.
+    const stalled = result.pending > 0 && !!status.updatedAt && !this.jobs.has(scope);
+    return { ...result, failed: stalled || this.failures.has(scope) };
+  }
+
+  private checkFilter(input: Pick<Page, 'library' | 'album' | 'savedFrom'>) {
+    if (input.savedFrom && (input.library !== 'PrimarySync' || (input.album !== null && input.album !== 'smart:all'))) {
+      throw new CloudError('invalid_selection');
+    }
+  }
+
   async assets(input: Page, request?: AbortSignal) {
+    this.checkFilter(input);
     if (input.album === null || input.album === 'smart:all') {
       const { scope } = await this.indexScope(input.library, request);
-      return this.index.page(scope, input.order, input.offset, input.limit);
+      return this.index.page(scope, input.order, input.offset, input.limit, input.savedFrom);
     }
     let stage: PhotoAlbumReadFailure['stage'] = 'catalog';
     try {
@@ -311,9 +357,10 @@ export class PhotoPrimitives {
     }
   }
 
-  async months(input: Pick<Page, 'library' | 'album' | 'order'>, request?: AbortSignal) {
+  async months(input: Pick<Page, 'library' | 'album' | 'order' | 'savedFrom'>, request?: AbortSignal) {
+    this.checkFilter(input);
     const { scope } = await this.indexScope(input.library, request);
-    return { months: input.album === null || input.album === 'smart:all' ? this.index.months(scope, input.order) : [] };
+    return { months: input.album === null || input.album === 'smart:all' ? this.index.months(scope, input.order, input.savedFrom) : [] };
   }
 
   private indexScope(library: string, request?: AbortSignal) {

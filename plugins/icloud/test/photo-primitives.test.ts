@@ -664,3 +664,71 @@ test('thumbnail request and stream cancellation stay quiet, while real failures 
     assert.doesNotMatch(JSON.stringify(inspection.logEntries), /PRIVATE_|SIGNED/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
+
+test('Saved from reconciles omitted importers and filters assets before paging and month offsets', async () => {
+  const db = new Database(':memory:');
+  const encoded = (text: string) => Buffer.from(text).toString('base64');
+  const origin = { importedByBundleIdentifierEnc: encoded('com.example.social'), importedByDisplayNameEnc: encoded('Social') };
+  const rows = [asset(1), master(1), asset(2), master(2), asset(40), master(40, origin),
+    asset(3, { assetDate: null, masterRef: { recordName: 'master-1' } })];
+  let now = Date.now(), delta: unknown[] = [];
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(4);
+    if (path.endsWith('records/query')) return Response.json({ records: rows, syncToken: 'scan' });
+    if (path.endsWith('records/lookup')) return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) =>
+      recordName === 'master-1' ? master(1, origin) : master(2)) });
+    if (path.endsWith('changes/zone')) return Response.json({ zones: [{ records: delta, syncToken: 'delta', moreComing: false }] });
+    assert.fail(path);
+  }), () => now);
+  const savedFrom = 'com.example.social';
+  const page = { ...input, savedFrom, limit: 1, offset: 1 };
+  try {
+    await eventually(() => f.primitives.savedFrom(library, 0, 10), value => value.complete);
+    assert.deepEqual((await f.primitives.savedFrom(library, 0, 10)).apps, [{ id: savedFrom, name: 'Social', count: 3 }]);
+    assert.deepEqual((await f.primitives.assets(page)).assets.map(row => row.id), ['asset-1']);
+    assert.equal((await f.primitives.assets(page)).total, 3);
+    assert.deepEqual((await f.primitives.months({ ...page, order: 'oldest' })).months.map(row => row.offset), [1, 2]);
+    assert.deepEqual((await f.primitives.months(page)).months.map(row => row.offset), [0, 1]);
+    await assert.rejects(f.primitives.assets({ ...page, album: 'family' }));
+    delta = [{ recordType: 'CPLMaster', recordName: 'master-1', fields: fields({ importedByBundleIdentifierEnc: encoded('com.example.other') }) }];
+    now += 65_000;
+    await eventually(() => f.primitives.status(library), changed(now));
+    assert.equal((await f.primitives.assets(page)).total, 1);
+    assert.equal((await f.primitives.assets(input)).total, 4);
+  } finally { await f.primitives.cancel(); db.close(); }
+});
+
+test('legacy photo indexes remain browsable during Saved from backfill and incomplete lookups stay pending', async () => {
+  const db = new Database(':memory:');
+  const scope = JSON.stringify([session.account, library]);
+  db.exec('CREATE TABLE photo_library_index (scope TEXT PRIMARY KEY, generation INTEGER NOT NULL, rank INTEGER, token TEXT, total INTEGER, updated TEXT, anchor TEXT) WITHOUT ROWID');
+  let scans = 0;
+  const now = Date.now();
+  const rows = [asset(1), master(1)];
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) {
+      scans++;
+      assert.ok(body.desiredKeys.includes('importedByBundleIdentifierEnc'));
+      return Response.json({ records: rows, syncToken: 'start' });
+    }
+    assert.ok(path.endsWith('records/lookup'));
+    return Response.json({ records: [{ recordName: 'master-1', serverErrorCode: 'NOT_FOUND' }] });
+  }), () => now);
+  try {
+    await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+    db.prepare('UPDATE photo_library_index SET projection=0 WHERE scope=?').run(scope);
+    const initial = await f.primitives.savedFrom(library, 0, 10);
+    assert.equal(initial.complete, false);
+    assert.equal((await f.primitives.assets(input)).assets[0].id, 'asset-1');
+    const result = await eventually(() => f.primitives.savedFrom(library, 0, 10), value => value.failed);
+    assert.equal(scans, 2);
+    assert.equal(result.pending, 1);
+    assert.equal(result.complete, false);
+    // Older writers can still insert masters using their original three-column layout.
+    db.prepare('INSERT INTO photo_library_masters VALUES (?, ?, ?)').run(scope, 'legacy-row', '{}');
+  } finally { await f.primitives.cancel(); db.close(); }
+});

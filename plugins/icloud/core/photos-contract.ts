@@ -8,7 +8,7 @@ const error = z.object({ ok: z.literal(false), error: z.string() });
 const success = <T extends z.ZodRawShape>(shape: T) => z.union([error, z.object({ ok: z.literal(true), ...shape })]);
 const recordId = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/);
 const library = { library: recordId };
-const page = { ...library, album: recordId.nullable(), order: z.enum(['newest', 'oldest']) };
+const page = { ...library, album: recordId.nullable(), savedFrom: recordId.optional(), order: z.enum(['newest', 'oldest']) };
 const count = z.number().int().nonnegative();
 const size = count.nullable();
 const date = z.iso.datetime().nullable();
@@ -43,7 +43,12 @@ export const photosContract = {
   },
   photoIndexStatus: {
     input: z.object(library).strict(),
-    output: success({ state: z.enum(['empty', 'indexing', 'ready', 'error']), indexed: count, total: size, updatedAt: date, error: z.string().nullable() }),
+    output: success({ state: z.enum(['empty', 'indexing', 'ready', 'error']), indexed: count, total: size, savedFromSupported: z.boolean().optional(), updatedAt: date, error: z.string().nullable() }),
+  },
+  photoSavedFrom: {
+    input: z.object({ library: recordId, offset: count, limit: count.min(1).max(100) }).strict(),
+    output: success({ apps: z.array(z.object({ id: recordId, name: recordId, count })).max(100),
+      more: z.boolean(), revision: count, pending: count, complete: z.boolean(), failed: z.boolean() }),
   },
   photoAssets: {
     input: z.object({ ...page, offset: count, limit: z.number().int().min(1).max(200) }).strict(),

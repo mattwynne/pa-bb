@@ -17,7 +17,7 @@ const success = <T extends z.ZodRawShape>(fields: T) => z.union([error, z.object
 const count = z.number().int().nonnegative().safe();
 const recordId = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/);
 const date = z.iso.datetime().nullable();
-const scope = z.object({ library: recordId, album: recordId.nullable(), order: z.enum(['newest', 'oldest']) }).strict();
+const scope = z.object({ library: recordId, album: recordId.nullable(), savedFrom: recordId.optional(), order: z.enum(['newest', 'oldest']) }).strict();
 const version = z.enum(['thumb', 'medium', 'large', 'original']);
 const resource = z.object({ width: count.nullable(), height: count.nullable(), bytes: count.nullable(), type: z.string().nullable() });
 const asset = z.object({
@@ -32,7 +32,7 @@ const album = z.object({
 });
 const indexStatus = z.object({
   state: z.enum(['empty', 'indexing', 'ready', 'error']), indexed: count, total: count.nullable(),
-  updatedAt: date, error: z.string().nullable(),
+  savedFromSupported: z.boolean().optional(), updatedAt: date, error: z.string().nullable(),
 });
 const libraries = z.array(z.object({ id: recordId, name: z.string(), kind: z.enum(['personal', 'shared']) }));
 
@@ -61,6 +61,11 @@ export const rpcContract = defineRpcContract({
   photoLibraries: { input: z.null(), output: success({ libraries, selected: recordId.nullable() }) },
   saveJournalLibrary: { input: z.object({ library: recordId }).strict(), output: success({}) },
   photoIndexStatus: { input: z.object({ library: recordId }).strict(), output: success(indexStatus.shape) },
+  photoSavedFrom: {
+    input: z.object({ library: recordId, offset: count, limit: count.min(1).max(100) }).strict(),
+    output: success({ apps: z.array(z.object({ id: recordId, name: recordId, count })).max(100),
+      more: z.boolean(), revision: count, pending: count, complete: z.boolean(), failed: z.boolean() }),
+  },
   photoAssets: { input: scope.extend({ offset: count, limit: count.min(1).max(200) }).strict(),
     output: success({ total: count, assets: z.array(asset).max(200) }) },
   photoMonths: { input: scope, output: success({ months: z.array(month) }) },

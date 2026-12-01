@@ -6,9 +6,13 @@ import type { PhotoOrder } from './cloudkit-photos.ts';
 
 type Row = { asset: string; master: string | null };
 type IndexState = {
-  generation: number; rank: number | null; token: string | null;
+  projection: number; revision: number; generation: number; rank: number | null; token: string | null;
   total: number | null; updated: string | null; continuation: string | null;
 };
+
+const masterJoin = 'FROM photo_library_assets a JOIN photo_library_masters m ON m.scope=a.scope AND m.id=a.master';
+const originId = "json_extract(m.payload, '$.origin.id')";
+const matches = `${masterJoin} WHERE a.scope=? AND a.generation=? AND ${originId}=?`;
 
 export class PhotoIndex {
   constructor(private readonly db: Database.Database) {
@@ -21,6 +25,7 @@ export class PhotoIndex {
         scope TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
         PRIMARY KEY (scope, id)
       ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS photo_master_origin ON photo_library_masters(scope, json_extract(payload, '$.origin.id'));
       CREATE TABLE IF NOT EXISTS photo_library_assets (
         scope TEXT NOT NULL, id TEXT NOT NULL, generation INTEGER NOT NULL, master TEXT NOT NULL,
         created TEXT, payload TEXT NOT NULL, PRIMARY KEY (scope, id)
@@ -51,17 +56,23 @@ export class PhotoIndex {
         ON CONFLICT(scope, generation, month) DO UPDATE SET n = n + 1;
       END;
     `);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('photo_library_index') WHERE name='revision'").get()) {
+      db.exec('ALTER TABLE photo_library_index ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('photo_library_index') WHERE name='projection'").get()) {
+      db.exec('ALTER TABLE photo_library_index ADD COLUMN projection INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   state(scope: string): IndexState | undefined {
-    return this.db.prepare('SELECT generation, rank, token, total, updated, anchor AS continuation FROM photo_library_index WHERE scope = ?')
+    return this.db.prepare('SELECT revision, projection, generation, rank, token, total, updated, anchor AS continuation FROM photo_library_index WHERE scope = ?')
       .get(scope) as IndexState | undefined;
   }
 
   begin(scope: string, total: number, rank: number) {
     this.db.prepare(`
-      INSERT INTO photo_library_index (scope, generation, rank, total) VALUES (?, 1, ?, ?)
-      ON CONFLICT(scope) DO UPDATE SET generation = generation + 1, rank = excluded.rank, total = excluded.total,
+      INSERT INTO photo_library_index (scope, generation, rank, total, projection) VALUES (?, 1, ?, ?, 1)
+      ON CONFLICT(scope) DO UPDATE SET projection = 1, generation = generation + 1, rank = excluded.rank, total = excluded.total,
         token = NULL, updated = NULL, anchor = NULL
     `).run(scope, rank, total);
     return this.state(scope)!;
@@ -78,6 +89,32 @@ export class PhotoIndex {
     return row ? JSON.parse(row.payload) as AssetRecord : null;
   }
 
+  masterRecord(scope: string, id: string): MasterRecord | null {
+    const row = this.db.prepare('SELECT payload FROM photo_library_masters WHERE scope=? AND id=?').get(scope, id) as { payload: string } | undefined;
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  unchecked(scope: string, generation: number, after: string) {
+    return this.db.prepare(`SELECT DISTINCT a.master AS id FROM photo_library_assets a
+      LEFT JOIN photo_library_masters m ON m.scope=a.scope AND m.id=a.master
+      WHERE a.scope=? AND a.generation=? AND a.master>? AND (json_type(m.payload,'$.origin') IS NULL OR json_extract(m.payload,'$.recheckOrigin') = 1)
+      ORDER BY a.master LIMIT 100`).all(scope, generation, after) as { id: string }[];
+  }
+
+  origins(scope: string, offset: number, limit: number) {
+    const state = this.state(scope);
+    const generation = state?.generation ?? 0;
+    const rows = this.db.prepare(`SELECT ${originId} AS id,
+      coalesce(min(json_extract(m.payload,'$.origin.name')), ${originId}) AS name, count(*) AS count
+      ${masterJoin} WHERE a.scope=? AND a.generation=? AND ${originId} IS NOT NULL
+      GROUP BY ${originId} ORDER BY name COLLATE NOCASE, id LIMIT ? OFFSET ?`)
+      .all(scope, generation, limit + 1, offset) as { id: string; name: string; count: number }[];
+    const pending = this.db.prepare(`SELECT count(*) FROM photo_library_assets a
+      LEFT JOIN photo_library_masters m ON m.scope=a.scope AND m.id=a.master
+      WHERE a.scope=? AND a.generation=? AND (json_type(m.payload,'$.origin') IS NULL OR json_extract(m.payload,'$.recheckOrigin') = 1)`).pluck().get(scope, generation) as number;
+    return { revision: state?.revision ?? 0, apps: rows.slice(0, limit), more: rows.length > limit, pending, complete: !!state?.updated && !pending };
+  }
+
   hasMaster(scope: string, id: string) {
     return !!this.db.prepare('SELECT 1 FROM photo_library_masters WHERE scope = ? AND id = ?').get(scope, id);
   }
@@ -87,9 +124,9 @@ export class PhotoIndex {
       // A checkpoint belongs to the exact scan/delta page that was read.
       // Matching the old cursor also fences a stale job or plugin generation.
       const saved = this.db.prepare(`
-        UPDATE photo_library_index SET rank = ?, token = ?, anchor = ?
+        UPDATE photo_library_index SET rank = ?, token = ?, anchor = ?, revision = revision + ?
         WHERE scope = ? AND generation = ? AND rank IS ? AND token IS ? AND updated IS ? AND anchor IS ?
-      `).run(next.rank, next.token, next.continuation,
+      `).run(next.rank, next.token, next.continuation, Object.values(records).some(rows => rows.length) ? 1 : 0,
         scope, previous.generation, previous.rank, previous.token, previous.updated, previous.continuation);
       if (!saved.changes) throw new CloudError('interrupted');
       const master = this.db.prepare(`INSERT INTO photo_library_masters VALUES (?, ?, ?)
@@ -160,10 +197,17 @@ export class PhotoIndex {
     return page.length === 500 ? page.at(-1)!.id : null;
   }
 
-  page(scope: string, order: PhotoOrder, offset: number, limit: number) {
+  page(scope: string, order: PhotoOrder, offset: number, limit: number, savedFrom?: string) {
     const state = this.state(scope);
     if (!state) return { total: 0, assets: [] };
     const direction = order === 'oldest' ? 'ASC' : 'DESC';
+    if (savedFrom) {
+      const args = [scope, state.generation, savedFrom];
+      const total = this.db.prepare(`SELECT count(*) ${matches}`).pluck().get(...args) as number;
+      const rows = this.db.prepare(`SELECT a.payload AS asset, m.payload AS master ${matches}
+        ORDER BY a.created ${direction}, a.id ${direction} LIMIT ? OFFSET ?`).all(...args, limit, offset) as Row[];
+      return { total, assets: rows.map(row => this.materialize(row).value) };
+    }
     const rows = this.db.prepare(`
       WITH selected AS MATERIALIZED (
         SELECT id, created FROM photo_library_assets
@@ -179,14 +223,15 @@ export class PhotoIndex {
     return { total: state.updated ? indexed : Math.max(state.total ?? 0, indexed), assets: rows.map(row => this.materialize(row).value) };
   }
 
-  months(scope: string, order: PhotoOrder) {
+  months(scope: string, order: PhotoOrder, savedFrom?: string) {
     const state = this.state(scope);
     if (!state) return [];
     const direction = order === 'oldest' ? 'ASC' : 'DESC';
-    const rows = this.db.prepare(`
+    const rows = (savedFrom ? this.db.prepare(`SELECT coalesce(substr(a.created,1,7),'') AS month, count(*) AS count
+      ${matches} GROUP BY month ORDER BY month ${direction}`).all(scope, state.generation, savedFrom) : this.db.prepare(`
       SELECT month, n AS count FROM photo_library_month_counts
       WHERE scope = ? AND generation = ? ORDER BY month ${direction}
-    `).all(scope, state.generation) as { month: string; count: number }[];
+    `).all(scope, state.generation)) as { month: string; count: number }[];
     let offset = 0;
     const months: { month: string; offset: number; count: number }[] = [];
     for (const row of rows) {

@@ -125,7 +125,17 @@ try {
         if (result.ok) selectedLibrary = input.library;
       } else if (method === 'photoIndexStatus') {
         assert.equal(input.library, selectedLibrary);
-        result = { ok: true, state: 'ready', indexed: 0, total: 0, updatedAt: null, error: null };
+        const count = selectedLibrary === libraries[0].id ? 4 : 0;
+        result = { ok: true, state: 'ready', savedFromSupported: selectedLibrary === libraries[0].id, indexed: count, total: count, updatedAt: null, error: null };
+      } else if (method === 'photoSavedFrom') {
+        result = { ok: true, apps: [{ id: 'example.social', name: 'Instagram', count: 2 }], more: false, revision: 1, pending: 0, complete: true, failed: false };
+      } else if (method === 'photoAssets') {
+        if (input.savedFrom) assert.equal(input.savedFrom, 'example.social');
+        const ids = input.savedFrom ? [1, 3] : [1, 2, 3, 4];
+        result = { ok: true, total: ids.length, assets: ids.map(n => ({ id: String(n), created: '2026-01-01T12:00:00Z', added: null,
+          width: 100, height: 100, kind: 'photo', favorite: false, filename: null, duration: null, versions: {} })) };
+      } else if (method === 'photoVersionTickets') {
+        result = { ok: true, tickets: Object.fromEntries(input.ids.map(id => [id, null])) };
       } else if (method === 'photoMonths') result = { ok: true, months: [] };
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
@@ -349,6 +359,23 @@ try {
       await page.goto(`${settingsBase}/plugins/photos?configure=photos`, { waitUntil: 'domcontentloaded' });
       await picker.waitFor();
       assert.equal(await picker.inputValue(), libraries[1].id);
+      await picker.selectOption(libraries[0].id);
+      await save.click();
+      await apple.getByText('Journal library saved.').waitFor();
+      await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
+      const origin = journal.getByRole('button', { name: /^Saved from/ });
+      await origin.focus();
+      await page.keyboard.press('Enter');
+      const instagram = journal.getByRole('button', { name: /Instagram/ });
+      await instagram.waitFor();
+      await page.screenshot({ path: `${artifacts}/saved-from-picker-${width}.png` });
+      await instagram.focus();
+      await page.keyboard.press('Enter');
+      await journal.getByText('2 items', { exact: true }).waitFor();
+      assert.equal(await journal.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await page.screenshot({ path: `${artifacts}/saved-from-results-${width}.png` });
+      await journal.getByRole('button', { name: 'Clear Saved from filter' }).click();
+      await journal.getByText('4 items', { exact: true }).waitFor();
       await page.close();
       console.log(`Journal library settings at ${width}px passed`);
       continue;

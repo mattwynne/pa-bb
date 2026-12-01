@@ -37,6 +37,7 @@ test('Journal RPCs pass typed bounded reads to iCloud under a client-only gate a
       if (fault === 'reconnect') return { ok: true, ...readIndex(3200, count, 'error'), error: 'Reconnect Apple in iCloud settings' };
       if (method === 'photoLibraries') return { ok: true, libraries: [{ id: library, name: 'Fixture', kind: 'personal' }] };
       if (method === 'photoIndexStatus') return { ok: true, ...readIndex(3200, count) };
+      if (method === 'photoSavedFrom') return { ok: true, apps: [{ id: 'test.app', name: 'Test', count }], revision: 1, pending: 0, complete: true, more: false, failed: false };
       if (method === 'photoAssets') return { ok: true, total: count, assets: Array.from(
         { length: Math.min(input.limit, count - input.offset) }, (_, i) => asset(input.offset + i)),
       };
@@ -65,6 +66,13 @@ test('Journal RPCs pass typed bounded reads to iCloud under a client-only gate a
       assert.equal(result.assets[0].id, asset(offset).id);
       assert.deepEqual(forwarded.at(-1), { method: 'photoAssets', input: { ...scope, offset, limit: 100 } });
     }
+    const apps = { library, offset: 0, limit: 10 };
+    const agent = async (name, input) => JSON.parse((await host.harness.behavior.callAgentTool(name, input)).content[0].text);
+    assert.deepEqual(await agent('photos_saved_from_apps', apps), await call('photoSavedFrom', apps));
+    const filter = { ...scope, savedFrom: 'test.app' };
+    assert.deepEqual(await agent('photos_saved_from_months', { library, order: 'newest', savedFrom: filter.savedFrom }), await call('photoMonths', filter));
+    await agent('photos_list_recent', { ...apps, savedFrom: filter.savedFrom, order: 'oldest' });
+    assert.deepEqual(forwarded.at(-1).input, { ...filter, ...apps, order: 'oldest' });
     const deniedAt = forwarded.length;
     await assert.rejects(() => call('photoAssets', { ...scope, offset: 0, limit: 201 }));
     await assert.rejects(() => call('photoVersionTickets', { library, ids: Array(201).fill(id), version: 'thumb' }));

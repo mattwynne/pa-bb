@@ -282,6 +282,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       assertPhotosCaller(context);
       return readPhotos('photo_assets', library => library.assets(input, context.experimental_signal));
     },
+    photoSavedFrom({ library, offset, limit }, context) {
+      assertPhotosCaller(context);
+      return readPhotos('photo_saved_from', photos => photos.savedFrom(library, offset, limit, context.experimental_signal));
+    },
     photoMonths(input, context) {
       assertPhotosCaller(context);
       return readPhotos('photo_months', library => library.months(input, context.experimental_signal));

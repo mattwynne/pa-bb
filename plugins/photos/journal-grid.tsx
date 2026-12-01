@@ -185,11 +185,11 @@ const settleEasing = typeof CSS !== 'undefined' && CSS.supports('animation-timin
   ? spring : 'cubic-bezier(.15,.7,.25,1.04)';
 const softColors = ['#74848b', '#8d8175', '#737f75', '#82808a', '#818b8d', '#938680', '#7e8070'];
 
-export function JournalGrid({ rpc, library, album, index, selection, onToggle }: {
-  rpc: Rpc; library: string; album: string | null; index: PhotoIndex;
+export function JournalGrid({ rpc, library, album, index, selection, onToggle, savedFrom, appCount, partial, originRevision }: {
+  rpc: Rpc; library: string; album: string | null; index: PhotoIndex; savedFrom?: string; appCount?: number | null; partial?: boolean; originRevision?: number;
   selection: Map<string, number>; onToggle(photo: Selection): void;
 }) {
-  const scope = useMemo<PhotoScope>(() => ({ library, album, order: 'newest' }), [library, album]);
+  const scope = useMemo<PhotoScope>(() => ({ library, album, order: 'newest', ...(savedFrom && { savedFrom }) }), [library, album, savedFrom]);
   const scroller = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const gpuCanvas = useRef<HTMLCanvasElement>(null);
@@ -278,8 +278,8 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   }, []);
 
   const gathering = isGathering(index);
-  const available = album ? data?.pages.total ?? null : index.indexed;
-  const total = album ? data?.pages.total ?? null : index.total ?? Math.max(data?.pages.total ?? 0, index.indexed);
+  const available = savedFrom ? appCount ?? null : album ? data?.pages.total ?? null : index.indexed;
+  const total = savedFrom ? appCount ?? null : album ? data?.pages.total ?? null : index.total ?? Math.max(data?.pages.total ?? 0, index.indexed);
   const showCount = Math.min(total ?? columns * 4, available ?? Infinity);
   const count = total ?? showCount;
   const track = gridScrollTrack(count, geometry, leading, measure.height);
@@ -289,7 +289,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
   const visibleEnd = Math.min(atRow(rendered.end), showCount);
   const adjacent = viewing ? pageOffsets(viewing.index - 1, viewing.index + 2, showCount) : [];
   const targetPage = viewTarget === null ? [] : pageOffsets(viewTarget, viewTarget + 1, showCount);
-  const snapshot = album ? 'album' : index.updatedAt ?? (index.state === 'ready' ? 'ready' : 'gathering');
+  const snapshot = savedFrom ? JSON.stringify([index.updatedAt, originRevision, appCount]) : album ? 'album' : index.updatedAt ?? (index.state === 'ready' ? 'ready' : 'gathering');
   const monthGeneration = gathering ? Math.ceil(index.indexed / 500) : -1;
 
   useEffect(() => {
@@ -302,7 +302,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
       setMonthFailed(false);
     }).catch(() => { if (active) setMonthFailed(true); });
     return () => { active = false; };
-  }, [rpc, scope, monthGeneration, monthRetry, index.updatedAt]);
+  }, [rpc, scope, monthGeneration, monthRetry, index.updatedAt, appCount, originRevision]);
 
   const visiblePages = pageOffsets(firstIndex, visibleEnd, showCount, position.backwards);
   const stagedGeometry = stage && gridGeometry(measure.width, stage.level);
@@ -935,7 +935,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle }:
     {monthFailed && <div className="pa-journal__notice" role="status">Dates couldn’t be loaded.
       <button className="pa-journal__quiet" type="button" onClick={() => setMonthRetry(value => value + 1)}>Reload dates</button>
     </div>}
-    {total === 0 && !gathering && !issue && <p className="pa-journal__quiet-text">{album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}</p>}
+    {total === 0 && !partial && !gathering && !issue && <p className="pa-journal__quiet-text">{savedFrom ? 'No items saved from this app.' : album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}</p>}
     <div className="pa-journal__grid-area">
       <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll} data-grid-renderer={renderer}
         style={{ '--grid-scroll-scale': useGpu ? track.scale : 1 } as CSSProperties}
