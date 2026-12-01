@@ -16,12 +16,14 @@ const messages = {
   grain_transport: 'BB could not complete a request to Grain. Check the endpoint and server. Verify any changes before retrying.',
   grain_protocol: 'Grain did not return a usable MCP tool catalog or result. Check the server configuration.',
   grain_tool: 'The Grain tool reported an error. Verify any changes before retrying.',
+  grain_validation: 'Grain rejected the gallery. Nothing was posted.',
   grain_missing: 'This tool is unavailable on the configured Grain server. List the tools again.',
   grain_secrets: 'Grain returned a response that BB could not display safely.',
   storage: 'BB could not update the connection. Check the plugin logs and refresh the settings.',
 } as const;
 
 export type Category = keyof typeof messages;
+export const errorCategories = Object.keys(messages) as Category[];
 export class PhotosError extends Error {
   readonly category: Category;
 

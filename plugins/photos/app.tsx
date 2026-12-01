@@ -295,7 +295,38 @@ function SharingGroup({ group, setStatus }: { group: Group | null; setStatus(val
         <ConnectionButton disabled={busy} onClick={() => void act(async () => { setStatus(await submit('group-clear', {})); setHandle(''); setDid(''); })}>Remove group</ConnectionButton>
       </div></ConnectionDisclosure>
     </>}
+    <RecentShares />
   </section>;
+}
+
+const shareOutcomeLabels = {
+  started: 'Started', shared: 'Shared', failed: 'Failed', uncertain: 'Needs verification', not_sent: 'No attempt found',
+};
+
+function RecentShares() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [shares, setShares] = useState<z.infer<typeof rpcContract.recentShares.output> | null>(null);
+  const [error, setError] = useState(false);
+  async function refresh() {
+    try { setShares(await rpc.call('recentShares', null)); setError(false); }
+    catch { setError(true); }
+  }
+  useEffect(() => { void refresh(); }, []);
+  return <ConnectionDisclosure summary="Recent shares">
+    {error ? <ConnectionAlert>Could not load recent shares. <ConnectionButton onClick={() => void refresh()}>Try again</ConnectionButton></ConnectionAlert>
+      : shares === null ? <p role="status">Loading recent shares…</p>
+      : shares.length === 0 ? <p>No recent shares.</p>
+      : <ul className="pa-photos__share-history">
+        {shares.map(share => <li key={share.operationId}>
+          <time dateTime={share.startedAt}>{new Date(share.startedAt).toLocaleString(undefined, {
+            dateStyle: 'medium', timeStyle: 'short',
+          })}</time>
+          <span>{share.photoCount} {share.photoCount === 1 ? 'photo' : 'photos'} · {shareOutcomeLabels[share.outcome]}
+            {share.checkOnly ? ' · Status check' : ''}</span>
+          <span className="pa-photos__operation-id">Operation ID <code>{share.operationId}</code></span>
+        </li>)}
+      </ul>}
+  </ConnectionDisclosure>;
 }
 
 function PhotosSettings() {

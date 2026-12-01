@@ -24,7 +24,9 @@ Select up to 20 photos in order and choose **Make a gallery**. Add a title and o
 
 Photos checks membership and private posting support before uploading. It reads the large or medium Apple preview on the BB server and prepares a JPEG up to 2,000 pixels on its longest side and 1,000,000 bytes. Photos strips EXIF metadata when it re-encodes. All gallery and photo records go to the group's private pool in one write.
 
-If Grain may have received a share, choose **Check share status** or look for it in the group in Grain. BB looks for the original gallery in the private group and keeps the attempt on record if it cannot confirm the outcome.
+If BB cannot confirm a share, choose **Check share status** or look for it in the group in Grain. BB checks the private group feed and keeps the attempt pending until it can confirm a match. A clear validation refusal reports that nothing was posted.
+
+**Recent shares** in Photos settings shows the date, photo count, outcome, and operation ID for up to 20 recent operations. Use `photos_share_receipts` with an operation ID to read the matching stage timings, HTTP statuses, byte bands, and safe error details. The history is stored locally and includes status checks.
 
 ### Grain MCP
 
@@ -38,7 +40,7 @@ In a conversation, use `photos_list_recent` to find libraries and photo IDs, and
 
 ## Verification
 
-Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against disposable BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Set `BB_REVIEW_SIGN_IN_ONLY=1` for the Grain sign-in states or `BB_REVIEW_SHARING_ONLY=1` to include the private gallery share states. Both run at phone and desktop widths. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
+Run `npm run typecheck`, `npm run build` and `npm test`. The test suite uses generated files and synthetic Apple and MCP responses. The iCloud tests cover the shared session and stream generated files through its private rclone socket. Run the rendered review against disposable BB with `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-review.mjs`. Use `BB_REVIEW_SIGN_IN_ONLY=1` for Grain sign-in, `BB_REVIEW_SHARING_ONLY=1` for private gallery sharing, or `BB_REVIEW_RECEIPTS_ONLY=1` for Recent shares. Each mode runs at phone and desktop widths. Live Apple sign-in and private Grain authentication must be verified with the respective account owner.
 
 The Journal uses WebGL2, WebGL1 with instancing, or the HTML grid as browser capabilities permit. Its texture atlases default to a 64 MiB budget. The canvas uses a bounded backing resolution while the viewer can still load the full preview.
 

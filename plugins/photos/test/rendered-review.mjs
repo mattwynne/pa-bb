@@ -8,6 +8,7 @@ import { chromium } from 'playwright';
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
 const signInOnly = process.env.BB_REVIEW_SIGN_IN_ONLY === '1';
+const receiptsOnly = process.env.BB_REVIEW_RECEIPTS_ONLY === '1';
 const sharingOnly = signInOnly || process.env.BB_REVIEW_SHARING_ONLY === '1';
 const signedOut = { state: 'signed_out' };
 const signedIn = { state: 'signed_in', handle: 'person.example.test' };
@@ -45,8 +46,8 @@ try {
     const mobileBase = mobile && sharingOnly && process.env.BB_REVIEW_MOBILE_BASE;
     const settingsBase = mobileBase || base;
     const authorizationUrl = `${settingsBase}/grain-review-provider`;
-    const page = await browser.newPage({ viewport: { width, height: sharingOnly && mobile ? 844 : 1000 },
-      hasTouch: mobile, isMobile: mobile && sharingOnly, ignoreHTTPSErrors: Boolean(mobileBase), acceptDownloads: true });
+    const page = await browser.newPage({ viewport: { width, height: (sharingOnly || receiptsOnly) && mobile ? 844 : 1000 },
+      hasTouch: mobile, isMobile: mobile && (sharingOnly || receiptsOnly), ignoreHTTPSErrors: Boolean(mobileBase), acceptDownloads: true });
     page.setDefaultTimeout(60_000);
     if (sharingOnly) {
       await page.clock.install();
@@ -70,13 +71,17 @@ try {
         });
       });
     }
-    const status = { apple: 'disconnected', grain: sharingOnly ? fixtureUrl : null, group: sharingOnly ? { handle: 'pix.example.test', did: null } : null, grainSignIn: signedOut };
+    const status = { apple: 'disconnected', grain: sharingOnly || receiptsOnly ? fixtureUrl : null,
+      group: sharingOnly || receiptsOnly ? { handle: 'pix.example.test', did: null } : null,
+      grainSignIn: receiptsOnly ? signedIn : signedOut };
     const listings = new Map();
     const tickets = new Map();
     let grainError = false;
     let starts = 0;
     let polls = 0;
     let httpsRequired = false;
+    let receipts = [];
+    let receiptsError = false;
     const dir = name => ({ name, directory: true, size: null });
     const file = name => ({ name, directory: false, size: png.length });
     await page.route('**/api/v1/plugins/photos/rpc/**', route => {
@@ -85,6 +90,10 @@ try {
       const input = request?.input ?? request;
       let result;
       if (method === 'status') result = status;
+      else if (method === 'recentShares') {
+        if (receiptsError) return route.fulfill({ status: 500, json: { ok: false, error: 'Fixture history unavailable' } });
+        result = receipts;
+      }
       else if (method === 'grainSignIn') { polls++; result = status.grainSignIn; }
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
@@ -134,6 +143,47 @@ try {
     const main = page.locator('.pa-photos');
     const apple = main.getByRole('region', { name: 'iCloud Photos' });
     const grain = main.getByRole('region', { name: 'Grain' });
+    if (receiptsOnly) {
+      const summary = main.getByText('Recent shares', { exact: true });
+      const disclosure = summary.locator('..');
+      const open = async () => {
+        assert.equal(await disclosure.evaluate(el => el.open), false);
+        await summary.focus();
+        await page.keyboard.press('Enter');
+        assert.equal(await disclosure.evaluate(el => el.open), true);
+        assert.equal(await summary.evaluate(el => el === document.activeElement), true);
+      };
+      const shot = async name => {
+        await disclosure.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: `${artifacts}/recent-shares-${name}-${width}.png`, animations: 'disabled' });
+      };
+      await open();
+      await disclosure.getByText('No recent shares.').waitFor();
+      await shot('empty');
+      receiptsError = true;
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await open();
+      await disclosure.getByRole('alert').getByText('Could not load recent shares.').waitFor();
+      await shot('error');
+      receiptsError = false;
+      receipts = [
+        { operationId: 'acdb5c36-2e93-4b48-be16-9a5d58a54933', startedAt: '2026-12-01T15:40:00.000Z', photoCount: 3,
+          outcome: 'failed', durationMs: 1650, checkOnly: false },
+        { operationId: 'f20557f1-8f49-457f-8c6e-3bf63f0e2911', startedAt: '2026-12-01T15:00:00.000Z', photoCount: 1,
+          outcome: 'shared', durationMs: 970, checkOnly: false },
+      ];
+      await disclosure.getByRole('button', { name: 'Try again' }).press('Enter');
+      await disclosure.getByText('3 photos · Failed').waitFor();
+      await disclosure.getByText('1 photo · Shared').waitFor();
+      await disclosure.getByText(receipts[0].operationId).waitFor();
+      assert.equal(await main.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await shot('history');
+      await summary.press('Space');
+      assert.equal(await disclosure.evaluate(el => el.open), false);
+      await page.close();
+      console.log(`Recent shares at ${width}px passed (keyboard, empty, populated, error and recovery)`);
+      continue;
+    }
     if (sharingOnly) {
       await page.context().route('**/grain-review-provider', route => route.fulfill({ contentType: 'text/html',
         body: '<h1>Review Grain sign-in</h1>' }));
@@ -331,7 +381,7 @@ try {
         : { [i % 11 === 0 ? 'large' : 'medium']: { width: 720, height: 480, bytes: 68_000, type: 'image/png' } }) },
   });
 
-  if (!signInOnly) for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
+  if (!signInOnly && !receiptsOnly) for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
     const mobile = width === 390;
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',

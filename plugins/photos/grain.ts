@@ -3,6 +3,7 @@ import type { FetchLike } from '@modelcontextprotocol/client';
 import type { PluginAgentToolContentPart } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { failure, PhotosError } from './errors.ts';
+import { GrainWriteValidationError, grainWriteValidation } from './grain-write-error.ts';
 
 export const endpointSchema = z.string().trim().max(2048).refine(value => {
   try {
@@ -42,7 +43,8 @@ export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fe
   let generation = new AbortController();
 
   async function run<T>(config: GrainConfiguration, stage: 'check' | 'catalog' | 'call', signal: AbortSignal | undefined,
-    execute: (client: Client, catalog: Map<string, Tool>, signal: AbortSignal) => Promise<T>, onDispatch?: () => void) {
+    execute: (client: Client, catalog: Map<string, Tool>, signal: AbortSignal) => Promise<T>, onDispatch?: () => void,
+    operationId?: string) {
     if (active) throw new PhotosError('busy');
     const operation = AbortSignal.any([generation.signal, AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
     operation.throwIfAborted();
@@ -94,32 +96,41 @@ export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fe
       operation.throwIfAborted();
       return value;
     } catch (error) {
-      const reason = operation.aborted ? operation.reason : error;
+      const reason = operation.aborted && !(error instanceof GrainWriteValidationError) ? operation.reason : error;
       const fallback = reason instanceof ProtocolError ? 'grain_protocol'
         : reason instanceof UnauthorizedError || (reason instanceof SdkHttpError && [401, 403].includes(reason.status)) ? 'grain_auth' : 'grain_transport';
       const reported = failure(reason, fallback);
-      log(`Grain ${boundary} ${reported.category}`);
+      const details = reported instanceof GrainWriteValidationError
+        ? ` ${reported.code}${reported.field ? ` ${reported.field}` : ''}` : '';
+      if (!operationId) log(`Grain ${boundary} ${reported.category}${details}`);
       throw reported;
     } finally {
       try {
         if (transport.sessionId && !operation.aborted) await transport.terminateSession();
-      } catch { log('Grain session_cleanup grain_transport'); }
+      } catch { log(`Grain session_cleanup grain_transport${operationId ? ` operation=${operationId}` : ''}`); }
       try { await client.close(); }
-      catch { log('Grain connection_cleanup grain_transport'); }
+      catch { log(`Grain connection_cleanup grain_transport${operationId ? ` operation=${operationId}` : ''}`); }
       finally { active = false; }
     }
   }
 
   function invoke<T>(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal,
-    project: (result: Awaited<ReturnType<Client['callTool']>>) => T, onDispatch?: () => void) {
+    project: (result: Awaited<ReturnType<Client['callTool']>>) => T, onDispatch?: () => void, operationId?: string) {
     return run(config, 'call', signal, async (client, catalog, operation) => {
       if (!catalog.has(name)) throw new PhotosError('grain_missing');
       checked(args, config.token);
       const result = await client.callTool({ name, arguments: args }, { signal: operation, timeout });
-      if ('isError' in result && result.isError) throw new PhotosError('grain_tool');
+      if ('isError' in result && result.isError) {
+        if (name === 'apply_writes' && 'content' in result && result.content.length === 1) {
+          const part = result.content[0];
+          const validation = grainWriteValidation(part.type === 'text' ? part.text : undefined);
+          if (validation) throw validation;
+        }
+        throw new PhotosError('grain_tool');
+      }
       checked(result, config.token);
       return project(result);
-    }, onDispatch);
+    }, onDispatch, operationId);
   }
 
   return {
@@ -133,11 +144,12 @@ export function grainMcp(log: (message: string) => void, fetcher: FetchLike = fe
     list(config: GrainConfiguration, signal: AbortSignal) {
       return run(config, 'catalog', signal, async (_, catalog) => [{ type: 'text' as const, text: checked([...catalog.values()], config.token) }]);
     },
-    structured(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal, onDispatch?: () => void) {
+    structured(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal,
+      onDispatch?: () => void, operationId?: string) {
       return invoke(config, name, args, signal, result => {
         if ('structuredContent' in result && result.structuredContent !== undefined) return result.structuredContent;
         throw new PhotosError('grain_protocol');
-      }, onDispatch);
+      }, onDispatch, operationId);
     },
     call(config: GrainConfiguration, name: string, args: Record<string, unknown>, signal: AbortSignal) {
       return invoke(config, name, args, signal, result => {

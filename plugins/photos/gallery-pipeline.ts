@@ -1,4 +1,4 @@
-import { createHash, randomInt } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { failure, PhotosError } from './errors.ts';
@@ -6,9 +6,12 @@ import { grainGroup } from './grain-settings.ts';
 import type { GrainGroup } from './grain-settings.ts';
 import type { GrainSession } from './grain-oauth.ts';
 import type { GrainConfiguration } from './grain.ts';
+import { GrainWriteValidationError } from './grain-write-error.ts';
 import type { rpcContract } from './contract.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { FetchLike } from '@modelcontextprotocol/client';
+import { applyResult, byteBand, shareDiagnosticsMigration, unobservedStep } from './share-diagnostics.ts';
+import type { ShareStep, ShareTrace } from './share-diagnostics.ts';
 
 // Load the package in place so its native binaries resolve from its install.
 const sharp: typeof import('sharp').default = createRequire(import.meta.url)('sharp');
@@ -24,19 +27,25 @@ const blobShape = z.object({
   mimeType: z.literal('image/jpeg'), size: z.number().int().min(1).max(maxBytes),
 });
 type BlobRef = z.infer<typeof blobShape>;
-type Photo = { blob: BlobRef; aspectRatio: { width: number; height: number } };
+type Photo = { blob: BlobRef; aspectRatio: { width: number; height: number }; alt: string };
 
 type Input = z.infer<typeof rpcContract.shareGallery.input>;
 export type ShareProgress = z.infer<typeof rpcContract.galleryProgress.output>;
 export type ShareResult = Extract<ShareProgress, { state: 'shared' | 'failed' | 'uncertain' | 'not_sent' }>;
-type GrainCall = (config: GrainConfiguration, tool: string, args: Record<string, unknown>, signal: AbortSignal, onDispatch?: () => void) => Promise<unknown>;
+type GrainCall = (config: GrainConfiguration, tool: string, args: Record<string, unknown>, signal: AbortSignal,
+  onDispatch?: () => void, operationId?: string) => Promise<unknown>;
 type Tickets = z.infer<typeof rpcContract.photoVersionTickets.output>;
 type Rendition = Awaited<ReturnType<typeof grainJpeg>>;
-type Receipt = { key: string; endpoint: string; actor: string; group: string; createdAt: string; uri: string | null };
+type Receipt = {
+  // Legacy receipts store the record timestamp. New ones store dispatch time.
+  key: string; endpoint: string; actor: string; group: string; createdAt: string;
+  photosHash: string | null; uri: string | null; rejected: number;
+};
 type Receipts = {
   get(key: string): Receipt | undefined;
   begin(receipt: Receipt): void;
   confirm(key: string, uri: string): void;
+  reject(key: string): void;
 };
 
 export function shareReceipts(bb: BbPluginApi): Receipts {
@@ -44,15 +53,26 @@ export function shareReceipts(bb: BbPluginApi): Receipts {
   bb.storage.migrate(db, [`CREATE TABLE grain_gallery_attempts (
     key TEXT PRIMARY KEY, endpoint TEXT NOT NULL, actor TEXT NOT NULL, group_did TEXT NOT NULL,
     created_at TEXT NOT NULL, uri TEXT, confirmed_at INTEGER
-  )`]);
-  const get = db.prepare('SELECT key, endpoint, actor, group_did AS "group", created_at AS createdAt, uri FROM grain_gallery_attempts WHERE key = ?');
-  const insert = db.prepare('INSERT INTO grain_gallery_attempts (key, endpoint, actor, group_did, created_at) VALUES (?, ?, ?, ?, ?)');
+  )`, `ALTER TABLE grain_gallery_attempts ADD COLUMN photos_hash TEXT;
+        ALTER TABLE grain_gallery_attempts ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0;`, shareDiagnosticsMigration]);
+  const get = db.prepare(`SELECT key, endpoint, actor, group_did AS "group", created_at AS createdAt,
+    photos_hash AS photosHash, uri, rejected FROM grain_gallery_attempts WHERE key = ?`);
+  const insert = db.prepare(`INSERT INTO grain_gallery_attempts (key, endpoint, actor, group_did, created_at, photos_hash)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET endpoint = excluded.endpoint, actor = excluded.actor, group_did = excluded.group_did,
+      created_at = excluded.created_at, photos_hash = excluded.photos_hash, rejected = 0, confirmed_at = NULL
+    WHERE grain_gallery_attempts.rejected = 1`);
   const confirm = db.prepare('UPDATE grain_gallery_attempts SET uri = ?, confirmed_at = ? WHERE key = ?');
+  const reject = db.prepare('UPDATE grain_gallery_attempts SET rejected = 1, confirmed_at = ? WHERE key = ? AND uri IS NULL');
   const prune = db.prepare('DELETE FROM grain_gallery_attempts WHERE confirmed_at < ?');
   return {
     get(key) { return get.get(key) as Receipt | undefined; },
-    begin(value) { insert.run(value.key, value.endpoint, value.actor, value.group, value.createdAt); },
+    begin(value) {
+      const { changes } = insert.run(value.key, value.endpoint, value.actor, value.group, value.createdAt, value.photosHash);
+      if (changes !== 1) throw new PhotosError('storage');
+    },
     confirm(key, uri) { confirm.run(uri, Date.now(), key); prune.run(Date.now() - 86_400_000); },
+    reject(key) { reject.run(Date.now(), key); },
   };
 }
 
@@ -106,33 +126,49 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
   tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' }, signal: AbortSignal): Promise<Tickets>;
   base(): string; fetcher?: FetchLike;
 }) {
-  return async (library: string, ids: string[], signal: AbortSignal) => {
-    const large = await tickets({ library, ids, version: 'large' }, signal);
-    if (!large.ok) throw new PhotosError('photo_prepare');
-    return async (id: string) => {
+  return async (library: string, ids: string[], signal: AbortSignal, step: ShareStep = unobservedStep) => {
+    const large = await step('rendition_tickets', 'photo_prepare', async () => {
+      const result = await tickets({ library, ids, version: 'large' }, signal);
+      if (!result.ok) throw new PhotosError('photo_prepare');
+      return result.tickets;
+    });
+    return async (id: string, photo?: number) => {
       const rendition = async (ticket: string) => {
-        const url = new URL('/api/v1/plugins/icloud/http/photo-version', base());
-        url.searchParams.set('ticket', ticket);
-        const reply = await fetcher(url, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
-        return grainJpeg(await readBytes(reply, sourceLimit), signal);
+        const bytes = await step('photo_fetch', 'photo_prepare', async facts => {
+          const url = new URL('/api/v1/plugins/icloud/http/photo-version', base());
+          url.searchParams.set('ticket', ticket);
+          const reply = await fetcher(url, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
+          if (reply.status) facts.status = reply.status;
+          const bytes = await readBytes(reply, sourceLimit);
+          facts.sizeBand = byteBand(bytes.length);
+          return bytes;
+        }, photo);
+        return step('photo_encode', 'photo_prepare', async facts => {
+          const result = await grainJpeg(bytes, signal);
+          facts.sizeBand = byteBand(result.bytes.length);
+          return result;
+        }, photo);
       };
-      const preferred = Object.hasOwn(large.tickets, id) && large.tickets[id];
+      const preferred = Object.hasOwn(large, id) && large[id];
       if (preferred) {
         try { return await rendition(preferred); }
         catch { signal.throwIfAborted(); }
       }
-      const medium = await tickets({ library, ids: [id], version: 'medium' }, signal);
-      const alternate = medium.ok && Object.hasOwn(medium.tickets, id) && medium.tickets[id];
-      if (!alternate) throw new PhotosError('photo_prepare');
+      const alternate = await step('rendition_tickets', 'photo_prepare', async () => {
+        const medium = await tickets({ library, ids: [id], version: 'medium' }, signal);
+        const ticket = medium.ok && Object.hasOwn(medium.tickets, id) && medium.tickets[id];
+        if (!ticket) throw new PhotosError('photo_prepare');
+        return ticket;
+      }, photo);
       return rendition(alternate);
     };
   };
 }
 
-export function galleryWrites(group: string, title: string, words: string, photos: Photo[], createdAt: string) {
+export function galleryWrites(group: string, title: string, words: string, photos: Photo[]) {
   const space = { type: pool, at: { $value: 'to' } };
   return {
-    values: { to: group, title, ...(words ? { description: words } : {}), photos, createdAt },
+    values: { to: group, title, ...(words ? { description: words } : {}), photos },
     writes: [
       { as: 'photo', each: 'photos', collection: 'social.grain.photo', space,
         record: { photo: { $item: 'blob' }, aspectRatio: { $item: 'aspectRatio' }, alt: { $item: 'alt' }, createdAt: { $now: true } } },
@@ -143,7 +179,7 @@ export function galleryWrites(group: string, title: string, words: string, photo
           location: { $when: ['place'], value: { name: { $value: 'place.name' }, value: { $value: 'place.value' } } },
           address: { $value: 'place.address' },
           labels: { $when: ['labels'], value: { $type: 'com.atproto.label.defs#selfLabels', values: { $value: 'labels' } } },
-          createdAt: { $value: 'createdAt' } } },
+          createdAt: { $now: true } } },
       { each: 'photos', collection: 'social.grain.gallery.item', space,
         record: { gallery: { $uri: 'gallery' }, item: { $uri: 'photo' }, position: { $index: true }, createdAt: { $now: true } } },
     ],
@@ -164,8 +200,29 @@ const groupsResponse = z.object({ response: z.object({
 const written = z.object({ results: z.array(z.object({ uri: z.string().max(2048), cid })).max(41) });
 const feedPage = z.object({ response: z.object({ items: z.array(z.object({
   uri: z.string().max(2048),
+  inGroup: z.object({ did: z.string() }).nullish(),
+  items: z.array(z.object({ fullsize: z.string().max(4096).nullish() })).max(20).nullish(),
   record: z.object({ createdAt: z.string(), title: z.string(), description: z.string().nullish() }),
 })).max(30) }) });
+type FeedGallery = z.infer<typeof feedPage>['response']['items'][number];
+
+const hash = (values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+
+function matchesPhotos(entry: FeedGallery, receipt: Receipt) {
+  // Receipts created before HUD supplied the timestamp can still match it exactly.
+  if (!receipt.photosHash) return entry.record.createdAt === receipt.createdAt;
+  const age = Date.parse(entry.record.createdAt) - Date.parse(receipt.createdAt);
+  if (!(age >= -5_000 && age <= 120_000) || !entry.items?.length) return false;
+  // Grain's signed group-media paths carry the original blob CID. Compare
+  // them in order and leave the outcome open if the feed omits this evidence.
+  const prefix = `/group-picture/${receipt.group}/pool/${receipt.actor}/`;
+  const blobs = entry.items.map(item => {
+    const url = item.fullsize && URL.parse(item.fullsize);
+    if (!url || url.protocol !== 'https:' || !url.pathname.startsWith(prefix)) return null;
+    return cid.safeParse(url.pathname.slice(prefix.length).split('/')[0]).data ?? null;
+  });
+  return blobs.every(blob => blob !== null) && hash(blobs) === receipt.photosHash;
+}
 
 function galleryUri(value: string, group: string, actor: string) {
   const prefix = `at:space/${group}/${pool}/self/${actor}/${gallery}/`;
@@ -174,8 +231,9 @@ function galleryUri(value: string, group: string, actor: string) {
 
 const uncertain: ShareResult = {
   state: 'uncertain',
-  message: 'Grain may have posted this gallery. Check its status or look in the group before sharing it again.',
+  message: 'BB couldn’t confirm the share. Check its status or look in the Grain group before sharing again.',
 };
+const rejected: ShareResult = { state: 'failed', message: new PhotosError('grain_validation').message };
 
 export function galleryPipeline({ lookup, groupSetting, prepare, call, fetcher = fetch, receipts, log }: {
   lookup(): Promise<GrainSession>;
@@ -186,17 +244,17 @@ export function galleryPipeline({ lookup, groupSetting, prepare, call, fetcher =
   receipts: Receipts;
   log(message: string): void;
 }) {
-  async function profile(config: GrainConfiguration, signal: AbortSignal) {
-    return feedProfile.parse(await call(config, 'describe_method', { method: feedMethod }, signal)).view.view;
+  async function profile(config: GrainConfiguration, signal: AbortSignal, operationId?: string) {
+    return feedProfile.parse(await call(config, 'describe_method', { method: feedMethod }, signal, undefined, operationId)).view.view;
   }
 
-  async function target(config: GrainConfiguration, group: GrainGroup, actor: string, service: string, signal: AbortSignal) {
+  async function target(config: GrainConfiguration, group: GrainGroup, actor: string, service: string, signal: AbortSignal, operationId?: string) {
     let cursor: string | undefined;
     for (let page = 0; page < 5; page++) {
       const result = groupsResponse.parse(await call(config, 'query', {
         method: 'social.grain.group.listGroups', service,
         params: { member: actor, limit: 50 }, ...(cursor ? { cursor } : {}),
-      }, signal)).response;
+      }, signal, undefined, operationId)).response;
       const found = result.groups.find(item => item.handle.toLowerCase() === group.handle && (!group.did || item.did === group.did));
       if (found) {
         if (found.viewer?.spacesUnsupported) throw new PhotosError('grain_spaces');
@@ -209,50 +267,68 @@ export function galleryPipeline({ lookup, groupSetting, prepare, call, fetcher =
     throw new PhotosError('grain_group');
   }
 
-  async function upload(config: GrainConfiguration, photo: Rendition, signal: AbortSignal): Promise<Photo> {
+  async function upload(config: GrainConfiguration, photo: Rendition, signal: AbortSignal, received: (status: number) => void): Promise<Photo> {
     const url = new URL('/xrpc/place.hud.uploadBlob', config.endpoint);
     const response = await fetcher(url, {
       method: 'POST', redirect: 'error',
       headers: { authorization: `Bearer ${config.token}`, 'content-type': 'image/jpeg' },
       body: new Uint8Array(photo.bytes), signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
     });
+    received(response.status);
     const { blob } = z.object({ blob: blobShape }).parse(JSON.parse((await readBytes(response, 8192)).toString()));
     if (blob.size !== photo.bytes.length) throw new PhotosError('photo_upload');
-    return { blob, aspectRatio: { width: photo.width, height: photo.height } };
+    return { blob, aspectRatio: { width: photo.width, height: photo.height }, alt: '' };
   }
 
-  function confirm(receipt: Receipt, uri: string): ShareResult {
-    try { receipts.confirm(receipt.key, uri); }
-    catch { log('Photos gallery_receipt storage'); }
-    // HUD's profile URL accepts repository at:// URIs, not private-space URIs.
-    return { state: 'shared', url: null };
-  }
+  return async (input: Input, progress: (value: ShareProgress) => void, signal: AbortSignal, trace?: ShareTrace): Promise<ShareResult> => {
+    const step = trace?.step ?? unobservedStep;
+    const operationId = trace?.operationId;
+    const storageError = () => log(`Photos gallery_receipt storage${operationId ? ` operation=${operationId}` : ''}`);
+    function confirm(receipt: Receipt, uri: string): ShareResult {
+      try { receipts.confirm(receipt.key, uri); }
+      catch { storageError(); }
+      return { state: 'shared', url: null };
+    }
+    async function reconcile(fresh: () => Promise<GrainConfiguration>, receipt: Receipt,
+      view?: Awaited<ReturnType<typeof profile>>) {
+      try {
+        const uri = await step('verification_read', 'grain_transport', async facts => {
+          const config = await fresh();
+          const source = view ?? await profile(config, signal, operationId);
+          const recent = source.launch.map(launch => launch.params.feed)
+            .find(uri => /^at:\/\/did:[a-z]+:[a-zA-Z0-9.:%_-]+\/social\.grain\.feed\.generator\/recent$/.test(uri));
+          if (!recent) throw new PhotosError('grain_protocol');
+          const feed = recent.replace(/\/recent$/, '/groups');
+          const result = feedPage.parse(await call(config, 'query', {
+            method: feedMethod, service: source.service,
+            params: { feed, group: receipt.group, limit: 15 },
+          }, signal, undefined, operationId));
+          const alias = `at://${receipt.actor}/${gallery}/`;
+          const matches = result.response.items.filter(entry => {
+            const { uri, record, inGroup } = entry;
+            // Grain also serves group entries under a repository at:// alias.
+            const inPool = galleryUri(uri, receipt.group, receipt.actor) ||
+              (inGroup?.did === receipt.group && uri.startsWith(alias) && /^[a-z2-7]{13}$/.test(uri.slice(alias.length)));
+            return inPool && record.title === input.title && (record.description ?? '') === input.words &&
+              matchesPhotos(entry, receipt);
+          });
+          facts.verification = matches.length === 1 ? 'matched' : matches.length ? 'multiple_matches' : 'no_match';
+          return matches.length === 1 ? matches[0].uri : null;
+        });
+        if (uri) return confirm(receipt, uri);
+      } catch { /* A failed verification read leaves the original receipt pending. */ }
+      return uncertain;
+    }
 
-  async function reconcile(config: GrainConfiguration, receipt: Receipt, input: Input, signal: AbortSignal, view?: Awaited<ReturnType<typeof profile>>) {
-    try {
-      const source = view ?? await profile(config, signal);
-      const feed = source.launch.map(launch => launch.params.feed)
-        .find(uri => /^at:\/\/did:[a-z]+:[a-zA-Z0-9.:%_-]+\/social\.grain\.feed\.generator\/recent$/.test(uri));
-      if (!feed) return uncertain;
-      const result = feedPage.parse(await call(config, 'query', {
-        method: feedMethod, service: source.service,
-        params: { feed, group: receipt.group, limit: 15 },
-      }, signal));
-      const matches = result.response.items.filter(({ uri, record }) =>
-        galleryUri(uri, receipt.group, receipt.actor) && record.createdAt === receipt.createdAt &&
-        record.title === input.title && (record.description ?? '') === input.words);
-      if (matches.length === 1) return confirm(receipt, matches[0].uri);
-    } catch { log('Photos gallery_verify unavailable'); }
-    return uncertain;
-  }
-
-  return async (input: Input, progress: (value: ShareProgress) => void, signal: AbortSignal): Promise<ShareResult> => {
-    let stage = 'gallery_preflight';
     let fallback: 'grain_group' | 'photo_prepare' | 'photo_upload' | 'grain_transport' = 'grain_group';
     try {
-      const session = await lookup();
-      const group = await groupSetting();
-      if (!group || group.did !== input.group.did || group.handle !== input.group.handle) throw new PhotosError('group_changed');
+      const { session, group, key, prior } = await step('preflight', 'grain_group', async () => {
+        const session = await lookup();
+        const group = await groupSetting();
+        if (!group || group.did !== input.group.did || group.handle !== input.group.handle) throw new PhotosError('group_changed');
+        const key = hash([input.library, input.ids, input.title, input.words]);
+        return { session, group, key, prior: receipts.get(key) };
+      });
       const config = { endpoint: session.endpoint, token: session.access };
       const fresh = async () => {
         const current = await lookup();
@@ -260,62 +336,77 @@ export function galleryPipeline({ lookup, groupSetting, prepare, call, fetcher =
           throw new PhotosError('grain_sign_in');
         return { endpoint: current.endpoint, token: current.access };
       };
-      const key = createHash('sha256').update(JSON.stringify([input.library, input.ids, input.title, input.words])).digest('hex');
-      const prior = receipts.get(key);
       if (prior?.endpoint === config.endpoint && prior.actor === session.account.did && (!group.did || prior.group === group.did)) {
         if (prior.uri) return { state: 'shared', url: null };
-        return reconcile(await fresh(), prior, input, signal);
-      }
-      if (prior) return uncertain;
+        if (!prior.rejected) return reconcile(fresh, prior);
+        if (input.checkOnly) return rejected;
+      } else if (prior) return uncertain;
       if (input.checkOnly) return { state: 'not_sent' };
-      const source = await profile(config, signal);
-      const to = await target(await fresh(), group, session.account.did, source.service, signal);
+      const { source, to } = await step('membership_check', 'grain_group', async () => {
+        const source = await profile(config, signal, operationId);
+        return { source, to: await target(await fresh(), group, session.account.did, source.service, signal, operationId) };
+      });
       const total = input.ids.length;
-      stage = 'gallery_prepare';
       fallback = 'photo_prepare';
       progress({ state: 'preparing', current: 1, total });
-      const rendition = await prepare(input.library, input.ids, signal);
+      const rendition = await prepare(input.library, input.ids, signal, step);
       const photos: Photo[] = [];
       for (const [i, id] of input.ids.entries()) {
-        stage = 'gallery_prepare';
         fallback = 'photo_prepare';
         progress({ state: 'preparing', current: i + 1, total });
-        const photo = await rendition(id);
-        stage = 'gallery_upload';
+        const photo = await rendition(id, i + 1);
         fallback = 'photo_upload';
         progress({ state: 'uploading', current: i + 1, total });
-        photos.push(await upload(await fresh(), photo, signal));
+        photos.push(await step('photo_upload', 'photo_upload', async facts => {
+          facts.sizeBand = byteBand(photo.bytes.length);
+          return upload(await fresh(), photo, signal, status => { if (status) facts.status = status; });
+        }, i + 1));
       }
-      // HUD chooses record keys in apply_writes. Keep our own high precision
-      // creation time so a later read can recognize exactly this gallery.
-      const createdAt = new Date().toISOString().replace('Z', `${String(randomInt(1_000_000)).padStart(6, '0')}Z`);
-      const receipt = { key, endpoint: config.endpoint, actor: session.account.did, group: to, createdAt, uri: null };
-      signal.throwIfAborted();
+      const receipt = {
+        key, endpoint: config.endpoint, actor: session.account.did, group: to,
+        createdAt: '', photosHash: hash(photos.map(photo => photo.blob.ref.$link)), uri: null, rejected: 0,
+      };
       let dispatched = false;
       const onDispatch = () => {
         // The MCP session handshake and tool lookup happen before this hook.
         // Refuse a second dispatch within the same SDK operation.
         if (dispatched) throw new PhotosError('grain_protocol');
+        receipt.createdAt = new Date().toISOString();
         try { receipts.begin(receipt); }
         catch { throw new PhotosError('storage'); }
         dispatched = true;
         progress({ state: 'posting' });
       };
       fallback = 'grain_transport';
-      stage = 'gallery_post';
       try {
-        const result = written.parse(await call(await fresh(), 'apply_writes',
-          galleryWrites(to, input.title, input.words, photos, createdAt), signal, onDispatch));
-        const uri = result.results[total]?.uri;
-        if (result.results.length === 2 * total + 1 && uri && galleryUri(uri, to, session.account.did))
-          return confirm(receipt, uri);
-      } catch (error) { if (!dispatched) throw error; }
-      log('Photos gallery_post uncertain');
-      try { return await reconcile(await fresh(), receipt, input, signal, source); }
-      catch { return uncertain; }
+        const uri = await step('apply_writes', 'grain_transport', async facts => {
+          let result: unknown;
+          try {
+            signal.throwIfAborted();
+            result = await call(await fresh(), 'apply_writes',
+              galleryWrites(to, input.title, input.words, photos), signal, onDispatch, operationId);
+          } catch (error) { facts.mcpResult = applyResult(error, dispatched); throw error; }
+          const parsed = written.safeParse(result);
+          const uri = parsed.data?.results[total]?.uri;
+          if (parsed.data?.results.length !== 2 * total + 1 || !uri || !galleryUri(uri, to, session.account.did)) {
+            facts.mcpResult = 'invalid_result';
+            throw new PhotosError('grain_protocol');
+          }
+          facts.mcpResult = 'success';
+          return uri;
+        });
+        return confirm(receipt, uri);
+      } catch (error) {
+        if (!dispatched) throw error;
+        if (error instanceof GrainWriteValidationError) {
+          try { receipts.reject(receipt.key); }
+          catch { storageError(); }
+          return rejected;
+        }
+      }
+      return reconcile(fresh, receipt, source);
     } catch (error) {
       const safe = failure(error, fallback);
-      log(`Photos ${stage} ${safe.category}`);
       return { state: 'failed', message: safe.message };
     }
   };

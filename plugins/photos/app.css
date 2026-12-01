@@ -16,3 +16,24 @@
 .pa-photos__items li button { max-width: 100%; white-space: normal; text-align: start; }
 .pa-photos__preview { margin: .75rem 0; background: var(--muted); border-radius: .375rem; padding: .5rem; overflow-wrap: anywhere; }
 .pa-photos__preview img { display: block; margin-inline: auto; max-width: 100%; max-height: 26rem; object-fit: contain; }
+.pa-photos__share-history {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.pa-photos__share-history li {
+  display: grid;
+  gap: 0.25rem;
+  padding-block: 0.65rem;
+}
+
+.pa-photos__share-history li + li {
+  border-top: 1px solid var(--border);
+}
+
+.pa-photos__operation-id {
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}

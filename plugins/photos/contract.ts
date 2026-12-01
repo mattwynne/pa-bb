@@ -1,6 +1,7 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { byteLength, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
+import { shareSummary } from './share-diagnostics.ts';
 
 const appleState = z.enum(['disconnected', 'shared', 'unavailable']);
 const id = z.string().uuid();
@@ -65,6 +66,7 @@ export const rpcContract = defineRpcContract({
   photoVersionTickets: { input: z.object({ library: recordId, ids: z.array(recordId).min(1).max(200), version }).strict(),
     output: success({ tickets: z.record(recordId, id.nullable()) }) },
   grainSignIn: { input: z.null(), output: signIn },
+  recentShares: { input: z.null(), output: z.array(shareSummary).max(20) },
   shareGallery: {
     input: z.object({
       job: id, library: recordId, group, checkOnly: z.boolean().optional(),
