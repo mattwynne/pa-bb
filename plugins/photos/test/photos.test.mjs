@@ -82,13 +82,13 @@ test('Grain verifies before saving and exposes paginated tools with safe failure
     const behavior = host.harness.behavior;
     const resolve = () => behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext());
     assert.deepEqual((await resolve()).tools.map(tool => tool.name).sort(), [
-      'photos_grain_settings', 'photos_list_destinations', 'photos_list_recent', 'photos_share_gallery', 'photos_share_receipts',
+      'photos_grain_settings', 'photos_journal_library', 'photos_list_destinations', 'photos_list_recent', 'photos_share_gallery', 'photos_share_receipts',
     ]);
     assert.equal((await post('grain-connect', { endpoint: 'http://photos.example.test/mcp', token })).ok, false);
     assert.equal(grain.calls.length, 0);
     assert.equal((await post('grain-connect', { endpoint, token })).status.grain, endpoint);
     assert.deepEqual(await grainStorage.get(), { endpoint, token });
-    assert.equal((await resolve()).tools.length, 7);
+    assert.equal((await resolve()).tools.length, 8);
     assert.deepEqual(await rpc('checkGrain', null), { ok: true });
     const list = await behavior.callAgentTool('grain_list_tools', {});
     assert.deepEqual(JSON.parse(list.content[0].text).map(item => item.name), ['list_galleries', 'get_photo']);
@@ -112,7 +112,7 @@ test('Grain verifies before saving and exposes paginated tools with safe failure
     assert.doesNotMatch(logs + JSON.stringify([echo, toolError, denied]), new RegExp(`${token}|${privateText}`));
     assert.equal((await post('grain-disconnect', {})).status.grain, null);
     assert.deepEqual((await resolve()).tools.map(tool => tool.name).sort(), [
-      'photos_grain_settings', 'photos_list_destinations', 'photos_list_recent', 'photos_share_gallery', 'photos_share_receipts',
+      'photos_grain_settings', 'photos_journal_library', 'photos_list_destinations', 'photos_list_recent', 'photos_share_gallery', 'photos_share_receipts',
     ]);
   });
 });

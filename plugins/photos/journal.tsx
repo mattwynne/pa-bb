@@ -257,8 +257,8 @@ function Albums({ rpc, library, parent, onOpen }: {
   </section>;
 }
 
-function LibraryView({ rpc, library, libraries, onLibrary }: {
-  rpc: Rpc; library: Library; libraries: Library[]; onLibrary(id: string): void;
+function LibraryView({ rpc, library }: {
+  rpc: Rpc; library: Library;
 }) {
   const [index, setIndex] = useState<PhotoIndex | null>(null);
   const [retryIndex] = useState(() => new EventTarget());
@@ -355,12 +355,6 @@ function LibraryView({ rpc, library, libraries, onLibrary }: {
         {count != null && !gathering && <p className="pa-journal__meta">{count.toLocaleString()} {count === 1 ? 'item' : 'items'}</p>}
       </div>
       {!albumsOpen && !album && <div className="pa-journal__actions">
-        {libraries.length > 1 && <label className="pa-journal__library-picker">
-          <span className="pa-journal__sr">Photo library</span>
-          <select value={library.id} onChange={event => onLibrary(event.currentTarget.value)}>
-            {libraries.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>}
         <button className="pa-journal__pill" type="button" ref={albumsButton} onClick={browseAlbums}>Albums</button>
       </div>}
     </header>
@@ -424,8 +418,7 @@ function LibraryView({ rpc, library, libraries, onLibrary }: {
 export function JournalPanel() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<Status | null>(null);
-  const [libraries, setLibraries] = useState<Library[] | null>(null);
-  const [libraryId, setLibraryId] = useState('');
+  const [library, setLibrary] = useState<Library | null | undefined>(undefined);
   const [failure, setFailure] = useState('');
   const [retry, setRetry] = useState(0);
 
@@ -440,8 +433,7 @@ export function JournalPanel() {
         if (next.apple !== 'shared') return;
         const result = unwrap(await rpc.call('photoLibraries', null));
         if (!active) return;
-        setLibraries(result.libraries);
-        setLibraryId((result.libraries.find(library => library.kind === 'personal') ?? result.libraries[0])?.id ?? '');
+        setLibrary(result.libraries.find(item => item.id === result.selected) ?? null);
       } catch (error) {
         if (active) setFailure(error instanceof JournalError ? error.message : 'Your photo libraries couldn’t be opened.');
       }
@@ -449,20 +441,18 @@ export function JournalPanel() {
     return () => { active = false; };
   }, [rpc, retry]);
 
-  const library = libraries?.find(item => item.id === libraryId);
   if (library) return <MotionConfig reducedMotion="user">
-    <div className="pa-journal"><LibraryView key={library.id} rpc={rpc} library={library} libraries={libraries!}
-      onLibrary={setLibraryId} /></div>
+    <div className="pa-journal"><LibraryView key={library.id} rpc={rpc} library={library} /></div>
   </MotionConfig>;
 
   const configured = status?.apple === 'shared';
-  const showRecovery = !!failure || !!status && !configured || libraries?.length === 0;
+  const showRecovery = !!failure || !!status && !configured || library === null;
   return <div className="pa-journal"><div className="pa-journal__empty">
     <h1 className="pa-journal__serif">{showRecovery ? 'Your photos will appear here' : 'All Photos'}</h1>
     <p role={failure ? 'alert' : 'status'}>{failure || (status?.apple === 'disconnected'
       ? 'Connect your Apple account in iCloud settings.'
       : status?.apple === 'unavailable' ? 'Enable or update the iCloud plugin in Settings.'
-        : libraries?.length === 0 ? 'No photo library was found in iCloud.' : 'Loading photos…')}</p>
+        : library === null ? 'No photo library was found in iCloud.' : 'Loading photos…')}</p>
     {showRecovery && <div className="pa-journal__row">
       <a className="pa-journal__primary" href={settingsLink}>Open iCloud settings</a>
       <button type="button" className="pa-journal__quiet" onClick={() => setRetry(value => value + 1)}>Try again</button>

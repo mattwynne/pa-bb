@@ -84,6 +84,39 @@ test('Journal RPCs pass typed bounded reads to iCloud under a client-only gate a
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
+test('Journal library settings persist across reloads and fall back only to available libraries', async () => {
+  const personal = { id: library, name: 'Personal', kind: 'personal' };
+  const shared = { id: 'shared-library', name: 'Shared', kind: 'shared' };
+  let libraries = [shared, personal];
+  let host = createFakePluginHost({ pluginId: 'photos', agentSkillIds: ['photos'], sdk: { plugins: {
+    callRpc({ method }) {
+      assert.equal(method, 'photoLibraries');
+      return { ok: true, libraries };
+    },
+  } } });
+  const storage = { get: async () => null };
+  const install = bb => registerPhotos(bb, { grainStorage: storage, groupStorage: storage });
+  await install(host.bb);
+  try {
+    const read = async () => (await host.harness.behavior.callRpc('photoLibraries', null, caller)).selected;
+    const tool = async args => JSON.parse((await host.harness.behavior.callAgentTool('photos_journal_library', args)).content[0].text);
+    assert.equal(await read(), personal.id);
+    assert.deepEqual(await host.harness.behavior.callRpc('saveJournalLibrary', { library: shared.id }, caller), { ok: true });
+    host = await host.harness.lifecycle.reload(install);
+    assert.deepEqual(await tool({}), { ok: true, libraries, selected: shared.id });
+    assert.equal((await tool({ library: 'unavailable-library' })).ok, false);
+    assert.equal(await read(), shared.id);
+    libraries = [personal];
+    assert.equal(await read(), personal.id);
+    libraries = [];
+    assert.equal(await read(), null);
+    libraries = [shared, personal];
+    assert.equal(await read(), shared.id);
+    assert.deepEqual(await tool({ library: personal.id }), { ok: true });
+    assert.equal(await read(), personal.id);
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
 test('Pinch follows physical size within the grid range and only resists at the endpoints', () => {
   assert.equal(pinchSize(61, 25, 385), 61);
   assert.ok(pinchSize(10, 25, 385) > 10 && pinchSize(10, 25, 385) < 25);

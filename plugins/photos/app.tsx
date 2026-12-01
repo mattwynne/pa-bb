@@ -14,6 +14,7 @@ const HTTP = '/api/v1/plugins/photos/http';
 type Status = z.infer<typeof rpcContract.status.output>;
 type Entry = { name: string; directory: boolean; size: number | null };
 type BrowseView = { listing: string; entries: Entry[]; total: number; path: string[] };
+type LibraryChoices = Extract<z.infer<typeof rpcContract.photoLibraries.output>, { ok: true }>;
 
 async function submit(path: string, value: object): Promise<Status> {
   const response = await fetch(`${HTTP}/${path}`, {
@@ -22,6 +23,71 @@ async function submit(path: string, value: object): Promise<Status> {
   const reply = await response.json();
   if (!reply.ok) throw new Error(reply.error);
   return reply.status;
+}
+
+function JournalLibrary() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [choices, setChoices] = useState<LibraryChoices | null>(null);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void rpc.call('photoLibraries', null).then(result => {
+      if (!active) return;
+      if (!result.ok) { setError(result.error); return; }
+      setChoices(result);
+      setDraft(result.selected ?? '');
+    }).catch(() => {
+      if (active) setError('Could not load your Journal library choices.');
+    });
+    return () => { active = false; };
+  }, [rpc, retry]);
+
+  async function save() {
+    setSaving(true);
+    setSaved(false);
+    try {
+      const result = await rpc.call('saveJournalLibrary', { library: draft });
+      if (!result.ok) { setError(result.error); return; }
+      setChoices(current => current && { ...current, selected: draft });
+      setSaved(true);
+    } catch {
+      setError('Could not confirm the Journal library change.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (error) return <ConnectionAlert>{error} <ConnectionButton onClick={() => {
+    setChoices(null);
+    setError('');
+    setSaved(false);
+    setRetry(value => value + 1);
+  }}>Reload library choices</ConnectionButton></ConnectionAlert>;
+  if (!choices) return <p role="status" className="pa-photos__status">Loading Journal library choices…</p>;
+  if (choices.libraries.length === 0) return <p className="pa-photos__status">No photo library is available for Journal.</p>;
+  return <form className="pa-photos__form" onSubmit={event => {
+    event.preventDefault();
+    if (!saving && draft !== choices.selected) void save();
+  }}>
+    <label>
+      Journal library
+      <select value={draft} disabled={saving || choices.libraries.length === 1} onChange={event => {
+        setDraft(event.currentTarget.value);
+        setSaved(false);
+      }}>
+        {choices.libraries.map(library => <option key={library.id} value={library.id}>{library.name}</option>)}
+      </select>
+    </label>
+    {choices.libraries.length > 1 && <div className="pa-photos__actions">
+      <ConnectionButton type="submit" aria-disabled={saving || draft === choices.selected}>Save library</ConnectionButton>
+      <span role="status" className="pa-photos__status">{saving ? 'Saving…' : saved ? 'Journal library saved.' : ''}</span>
+    </div>}
+  </form>;
 }
 
 function ApplePhotos({ state, refresh }: { state: Status['apple']; refresh(): Promise<void> }) {
@@ -97,6 +163,7 @@ function ApplePhotos({ state, refresh }: { state: Status['apple']; refresh(): Pr
       </div>
     </ConnectionSetup> : <>
       {!view && <ConnectionAccounts><ConnectionAccount initial="A" label="iCloud connection" status="Sign-in available" /></ConnectionAccounts>}
+      <JournalLibrary />
       {view && <div className="pa-photos__browser" aria-label="Photo library browser">
         <div className="pa-photos__actions">
           {view.path.length > 0 && <ConnectionButton disabled={busy} onClick={() => void open(null)}>Up one level</ConnectionButton>}

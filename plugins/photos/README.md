@@ -18,6 +18,8 @@ Photos uses the Apple session managed by iCloud. The iCloud plugin provides read
 
 Open **Journal** from BB’s navigation to see the whole library, newest first. On your first visit, iCloud gathers the library in the background and Journal shows photos as they arrive. Scroll to browse, jump to a month using the date picker or timeline, or open **Albums**.
 
+To switch between accessible Personal and Shared libraries, open **Photos Settings**, choose a **Journal library** under **iCloud Photos**, and select **Save library**.
+
 Journal requires the iCloud plugin’s indexed Photos library and image versions. It loads Apple’s previews and keeps a bounded cache in this browser. The original download and preview controls are available in Photos settings.
 
 Select up to 20 photos in order and choose **Make a gallery**. Add a title and optional description. Open **Post to** to see the groups you belong to and **My public profile**. A lock marks members-only galleries. Unavailable destinations explain why you can’t post there. After reviewing the photos and audience, choose **Share with [group]** or **Share publicly**. Anyone can see a public profile post. Journal keeps the selection until Grain confirms the share.

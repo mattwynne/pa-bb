@@ -34,6 +34,7 @@ const indexStatus = z.object({
   state: z.enum(['empty', 'indexing', 'ready', 'error']), indexed: count, total: count.nullable(),
   updatedAt: date, error: z.string().nullable(),
 });
+const libraries = z.array(z.object({ id: recordId, name: z.string(), kind: z.enum(['personal', 'shared']) }));
 
 export type Asset = z.infer<typeof asset>;
 export type PhotoVersion = z.infer<typeof version>;
@@ -41,6 +42,7 @@ export type PhotoMonth = z.infer<typeof month>;
 export type PhotoAlbum = z.infer<typeof album>;
 export type PhotoIndex = z.infer<typeof indexStatus>;
 export type PhotoScope = z.infer<typeof scope>;
+export const photoLibrariesResult = success({ libraries });
 
 export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: z.object({ apple: appleState, grain: z.string().nullable(), group: group.nullable(), grainSignIn: signIn }) },
@@ -56,9 +58,8 @@ export const rpcContract = defineRpcContract({
     input: z.object({ listing: id, index: z.number().int().nonnegative(), mode: z.enum(['download', 'preview']) }).strict(),
     output: z.union([error, z.object({ ok: z.literal(true), ticket: id })]),
   },
-  photoLibraries: { input: z.null(), output: success({
-    libraries: z.array(z.object({ id: recordId, name: z.string(), kind: z.enum(['personal', 'shared']) })),
-  }) },
+  photoLibraries: { input: z.null(), output: success({ libraries, selected: recordId.nullable() }) },
+  saveJournalLibrary: { input: z.object({ library: recordId }).strict(), output: success({}) },
   photoIndexStatus: { input: z.object({ library: recordId }).strict(), output: success(indexStatus.shape) },
   photoAssets: { input: scope.extend({ offset: count, limit: count.min(1).max(200) }).strict(),
     output: success({ total: count, assets: z.array(asset).max(200) }) },

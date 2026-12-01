@@ -5,6 +5,8 @@ description: Browse iCloud Photos, share an explicitly requested Journal gallery
 
 Use `photos_list_recent` without a library for the accessible iCloud libraries, then with an exact library ID to find recent photo asset IDs and capture dates. Use `photos_grain_settings` with `action: status` for the verified Grain sign-in state and saved default group. For sign-in, the user opens Photos settings and chooses **Sign in to Grain**. Use `action: cancel_sign_in` only when the user asks to cancel a pending Grain sign-in. Apple sign-in is in iCloud settings.
 
+Use `photos_journal_library` without arguments to read the library Journal opens and its available choices. Pass an exact library ID only when the user asks to change that setting.
+
 Use `photos_list_destinations` to read the signed-in Grain account’s live group destinations, display names and posting permissions. `profile` means **My public profile**, visible to anyone. Call `photos_share_gallery` only if the user explicitly requests the exact ordered photos, title, optional words, destination and its audience. Use the listed group DID or `profile` as `destination` and the listed `accountDid` as `expectedAccount`. For a group, also pass its reviewed visibility as `expectedVisibility`. Pass 1–20 ordered photo IDs from one library, a title up to 100 UTF-8 bytes and words up to 1,000 UTF-8 bytes. If the outcome is uncertain, preserve the exact inputs and repeat the call with `checkOnly: true`. If BB still cannot confirm it, report that and ask the user to check the destination in Grain.
 
 Use `photos_share_receipts` for recent local share outcomes. Pass an `operationId` from the share response or recent history to inspect its timing and safe error details.

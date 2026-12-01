@@ -9,6 +9,7 @@ const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos installed.');
 const signInOnly = process.env.BB_REVIEW_SIGN_IN_ONLY === '1';
 const receiptsOnly = process.env.BB_REVIEW_RECEIPTS_ONLY === '1';
+const libraryOnly = process.env.BB_REVIEW_LIBRARY_ONLY === '1';
 const sharingOnly = signInOnly || process.env.BB_REVIEW_SHARING_ONLY === '1';
 const signedOut = { state: 'signed_out' };
 const signedIn = { state: 'signed_in', handle: 'person.example.test' };
@@ -98,6 +99,12 @@ try {
     let httpsRequired = false;
     let receipts = [];
     let receiptsError = false;
+    const libraries = [
+      { id: 'personal-library', name: 'Personal library', kind: 'personal' },
+      { id: 'shared-library', name: 'Shared library', kind: 'shared' },
+    ];
+    let selectedLibrary = libraries[0].id;
+    let libraryError = false;
     const dir = name => ({ name, directory: true, size: null });
     const file = name => ({ name, directory: false, size: png.length });
     await page.route('**/api/v1/plugins/photos/rpc/**', route => {
@@ -112,6 +119,14 @@ try {
       }
       else if (method === 'grainSignIn') { polls++; result = status.grainSignIn; }
       else if (method === 'destinations') result = listed(status.group?.did);
+      else if (method === 'photoLibraries') result = { ok: true, libraries, selected: selectedLibrary };
+      else if (method === 'saveJournalLibrary') {
+        result = libraryError ? { ok: false, error: 'Could not confirm the Journal library change.' } : { ok: true };
+        if (result.ok) selectedLibrary = input.library;
+      } else if (method === 'photoIndexStatus') {
+        assert.equal(input.library, selectedLibrary);
+        result = { ok: true, state: 'ready', indexed: 0, total: 0, updatedAt: null, error: null };
+      } else if (method === 'photoMonths') result = { ok: true, months: [] };
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
         const { parent } = input;
@@ -305,6 +320,39 @@ try {
     await apple.getByText('iCloud plugin required').waitFor();
     status.apple = 'shared';
     await refresh.click();
+    if (libraryOnly) {
+      const picker = apple.getByRole('combobox', { name: 'Journal library' });
+      await picker.waitFor();
+      assert.equal(await picker.inputValue(), libraries[0].id);
+      await picker.focus();
+      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('Tab');
+      const save = apple.getByRole('button', { name: 'Save library' });
+      assert.equal(await save.evaluate(el => el === document.activeElement), true);
+      libraryError = true;
+      await page.keyboard.press('Enter');
+      await apple.getByRole('alert').getByText('Could not confirm the Journal library change.').waitFor();
+      await apple.getByRole('button', { name: 'Reload library choices' }).click();
+      await picker.waitFor();
+      assert.equal(await picker.inputValue(), libraries[0].id);
+      libraryError = false;
+      await picker.selectOption(libraries[1].id);
+      await save.click();
+      await apple.getByRole('status').getByText('Journal library saved.').waitFor();
+      assert.equal(await main.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await page.screenshot({ path: `${artifacts}/library-settings-${width}.png` });
+      await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
+      const journal = page.locator('.pa-journal');
+      await journal.getByText('0 items', { exact: true }).waitFor();
+      assert.equal(await journal.getByRole('combobox', { name: /library/i }).count(), 0);
+      await journal.getByRole('button', { name: 'Albums' }).waitFor();
+      await page.goto(`${settingsBase}/plugins/photos?configure=photos`, { waitUntil: 'domcontentloaded' });
+      await picker.waitFor();
+      assert.equal(await picker.inputValue(), libraries[1].id);
+      await page.close();
+      console.log(`Journal library settings at ${width}px passed`);
+      continue;
+    }
     await apple.getByRole('button', { name: 'Browse library' }).click();
     await apple.getByRole('button', { name: 'Open Personal library' }).click();
     await apple.getByRole('button', { name: 'Open Empty album' }).click();
@@ -410,7 +458,7 @@ try {
         : { [i % 11 === 0 ? 'large' : 'medium']: { width: 720, height: 480, bytes: 68_000, type: 'image/png' } }) },
   });
 
-  if (!signInOnly && !receiptsOnly) for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
+  if (!signInOnly && !receiptsOnly && !libraryOnly) for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
     const mobile = width === 390;
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
       colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',
@@ -492,7 +540,7 @@ try {
         assert.equal(input.job, submitted.job);
         result = posting;
       }
-      else if (method === 'photoLibraries') result = { ok: true, libraries: [{ id: library, name: 'Personal library', kind: 'personal' }] };
+      else if (method === 'photoLibraries') result = { ok: true, selected: library, libraries: [{ id: library, name: 'Personal library', kind: 'personal' }] };
       else if (method === 'photoIndexStatus') {
         indexCalls++;
         result = { ok: true, state: ready ? 'ready' : 'indexing', total, indexed: ready ? total : 3200,

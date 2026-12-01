@@ -21,7 +21,7 @@
 .pa-journal__header h1 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); line-height: 1.04; overflow-wrap: anywhere; }
 .pa-journal__meta { margin: .35rem 0 0; color: var(--muted-foreground); font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .pa-journal__actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
-.pa-journal__pill, .pa-journal__library-picker select {
+.pa-journal__pill {
   max-width: min(100%, 14rem); min-height: 2.75rem; padding: .25rem .7rem;
   border: 1px solid var(--border); border-radius: 999px;
   background: var(--background); color: var(--foreground); font: inherit; font-size: .8125rem; cursor: pointer;
