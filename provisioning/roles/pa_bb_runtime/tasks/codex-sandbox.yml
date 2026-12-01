@@ -1,0 +1,20 @@
+---
+- name: Install the distribution's Codex sandbox prerequisite without service restarts
+  become: true
+  ansible.builtin.apt:
+    name: bubblewrap
+    state: present
+    policy_rc_d: 101
+  environment:
+    NEEDRESTART_MODE: l
+
+- name: Verify bubblewrap is discoverable on the application user's PATH
+  become: true
+  become_user: '{{ pa_bb_user }}'
+  environment:
+    HOME: '{{ pa_bb_home }}'
+    PATH: '{{ pa_bb_user_path }}'
+  ansible.builtin.command:
+    argv: [bwrap, --version]
+  changed_when: false
+  when: not ansible_check_mode

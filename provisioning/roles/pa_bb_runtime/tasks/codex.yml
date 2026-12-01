@@ -1,4 +1,7 @@
 ---
+- name: Provision Codex's OS sandbox prerequisite
+  ansible.builtin.import_tasks: codex-sandbox.yml
+
 - name: Inspect the existing Codex state directory without following links
   ansible.builtin.stat:
     path: '{{ pa_bb_home }}/.codex'

@@ -42,6 +42,24 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertNotIn('/home/', source)
         self.assertNotIn('fork', source)
 
+    def test_codex_installs_the_os_sandbox_without_restarts_or_policy_changes(self):
+        codex = yaml.safe_load((RUNTIME / 'tasks/codex.yml').read_text())
+        self.assertEqual(codex[0]['ansible.builtin.import_tasks'], 'codex-sandbox.yml')
+        tasks = yaml.safe_load((RUNTIME / 'tasks/codex-sandbox.yml').read_text())
+        install = tasks[0]
+        self.assertEqual(install['ansible.builtin.apt'], {
+            'name': 'bubblewrap', 'state': 'present', 'policy_rc_d': 101,
+        })
+        self.assertEqual(install['environment'], {'NEEDRESTART_MODE': 'l'})
+        verify = tasks[1]
+        self.assertEqual(verify['become_user'], '{{ pa_bb_user }}')
+        self.assertEqual(verify['environment']['PATH'], '{{ pa_bb_user_path }}')
+        self.assertEqual(verify['ansible.builtin.command']['argv'], ['bwrap', '--version'])
+        self.assertFalse(verify['changed_when'])
+        self.assertEqual(verify['when'], 'not ansible_check_mode')
+        for unwanted in ['notify:', 'systemctl', 'sysctl', 'apparmor', 'state: restarted', 'auth.json']:
+            self.assertNotIn(unwanted, str(tasks))
+
     def test_codex_only_inspects_login_and_never_exposes_its_output(self):
         tasks = yaml.safe_load((RUNTIME / 'tasks/codex.yml').read_text())
         check = next(t for t in tasks if t['name'] == 'Check Codex login without exposing account details')

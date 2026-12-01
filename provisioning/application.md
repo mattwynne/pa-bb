@@ -53,6 +53,14 @@ updates, account grants and runtime configuration remain under their existing
 controls. The checksum-pinned Workspace launcher is also installed only when
 absent. No account sign-in is performed. Existing Pi settings are preserved.
 
+Codex provisioning installs the distribution's `bubblewrap` package and checks
+that `bwrap` is available on the application user's PATH. For an existing
+installation, import `pa_bb_runtime` with `tasks_from: codex-sandbox` to apply
+only this prerequisite. Package-triggered service restarts are suppressed; no
+kernel/AppArmor policy, credentials, Codex version or BB service is changed.
+The host must already permit the user namespaces required by the
+[Codex sandbox](https://developers.openai.com/codex/concepts/sandboxing#prerequisites).
+
 ## Additional coding agents
 
 Claude Code uses its native installer with a pinned bootstrap version. Hermes uses the reviewed source install script from a pinned release tag, checked against `pa_bb_hermes_installer_sha256`; review and update that digest whenever changing `pa_bb_hermes_seed`. Both run as the application user with the persistent home as `HOME`. Claude's binaries live in `~/.local/share/claude`; Hermes keeps its checkout, managed tools and data under `~/.hermes`, with bootstrap Python and caches elsewhere in the same home. Their launchers are in `~/.local/bin` on the application PATH.
