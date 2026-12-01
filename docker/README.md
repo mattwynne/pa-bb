@@ -90,7 +90,10 @@ Follow the state-preserving update steps below before replacing a container.
 
 The image starts from `node:24-bookworm-slim` and installs dependencies directly
 in the Dockerfile—no Ansible or sudo. It includes stock BB, Pi, Codex, native
-Claude Code, uv/uvx, rclone, ripgrep, MsgVault, Chrome and the native build toolchain.
+Claude Code, uv/uvx, rclone, ripgrep, MsgVault, Chrome, bubblewrap for Codex's
+Linux sandbox, and the native build toolchain. The build checks `bwrap --version`
+as the unprivileged BB user; actual sandbox use also depends on the Docker host's
+user-namespace and security policy.
 BB is pinned to 0.50.1 and MsgVault to 0.26.0, satisfying the plugin's host requirements.
 MsgVault's upstream archive, executable and license are checksum-verified.
 Hermes is not bundled. The base image's npm is pinned to a patched release, and
@@ -99,8 +102,9 @@ checksums. The upstream static ripgrep binary satisfies note search's 14+ requir
 Bookworm's ripgrep 13 package does not.
 Each PA plugin gets `npm ci` from its lockfile.
 
-Application versions and shared download checksums match the Ansible provisioning;
-`test_dockerfile.py` flags drift. Ripgrep's version matches the host manifest but
+Shared runtime prerequisites, application versions and download checksums must
+stay aligned with Ansible provisioning; `test_dockerfile.py` flags drift,
+including a missing Codex bubblewrap package. Ripgrep's version matches the host manifest but
 comes from the upstream Linux archive. Other Debian packages follow Bookworm's
 repositories rather than Ubuntu's package-version pins. Chrome follows
 Google's stable APT channel. Node follows the image's Node 24 updates.

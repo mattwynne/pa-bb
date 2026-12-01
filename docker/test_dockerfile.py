@@ -43,6 +43,38 @@ class DockerfileTests(unittest.TestCase):
             with self.subTest(argument=name):
                 self.assertRegex(DOCKERFILE, r'\$(?:' + name + r'\b|\{' + name + r'\})')
 
+    def test_shared_runtime_apt_packages_are_present_in_docker(self):
+        unfolded = DOCKERFILE.replace('\\\n', '')
+        installs = re.findall(r'apt-get install -y --no-install-recommends\s+([^;]+);', unfolded)
+        docker_packages = {name for command in installs for name in command.split()}
+        for path in sorted((ROLES / 'pa_bb_runtime/tasks').glob('*.yml')):
+            source = path.read_text()
+            declarations = re.findall(r'^([ ]*)ansible\.builtin\.apt:\n\1  name: ([^\n]+)$', source, re.MULTILINE)
+            self.assertEqual(len(declarations), source.count('ansible.builtin.apt:'),
+                             f'Handle the APT declaration explicitly: {path.name}')
+            for _, value in declarations:
+                for package in value.strip('[]').split(','):
+                    package = package.strip()
+                    self.assertRegex(package, r'^[a-z0-9][a-z0-9.+:-]*$')
+                    if package == 'nodejs':
+                        # Docker provides Node through its base image, not APT.
+                        self.assertIn('FROM node:24-bookworm-slim\n', DOCKERFILE)
+                    else:
+                        self.assertIn(package, docker_packages, f'Ansible prerequisite in {path.name}')
+
+    def test_codex_sandbox_prerequisite_matches_ansible_and_runs_as_bb(self):
+        sandbox = (ROLES / 'pa_bb_runtime/tasks/codex-sandbox.yml').read_text()
+        # This task deliberately uses a simple scalar package name, not a YAML
+        # expression. Keep this check dependency-free like the other pin checks.
+        package = re.search(r'ansible\.builtin\.apt:\n    name: (\S+)\n', sandbox)
+        self.assertIsNotNone(package, 'Handle the Ansible package declaration explicitly')
+        self.assertEqual(package[1], 'bubblewrap')
+        unfolded = DOCKERFILE.replace('\\\n', '')
+        installs = re.findall(r'apt-get install -y --no-install-recommends\s+([^;]+);', unfolded)
+        self.assertIn(package[1], {name for command in installs for name in command.split()})
+        user_build = DOCKERFILE.split('USER bb\n', 1)[1]
+        self.assertIn('bwrap --version;', user_build)
+
     def test_host_pin_meets_every_included_plugins_declared_minimum(self):
         host = tuple(map(int, re.search(r'^ARG BB_VERSION=(\S+)$', DOCKERFILE, re.MULTILINE)[1].split('.')))
         for manifest in (ROOT / 'plugins').glob('*/package.json'):

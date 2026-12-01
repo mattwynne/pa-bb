@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 FROM node:24-bookworm-slim
 
-# Keep application pins aligned with Ansible (checked by docker/test_dockerfile.py).
+# Keep shared runtime prerequisites and pins aligned with Ansible
+# (checked by docker/test_dockerfile.py).
 ARG BB_VERSION=0.50.1
 ARG PI_VERSION=1.5.0
 ARG CODEX_VERSION=0.163.0
@@ -26,7 +27,7 @@ RUN set -eu; \
     test "$(dpkg --print-architecture)" = amd64; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl git libatomic1 python3 tini unzip util-linux; \
+      bubblewrap build-essential ca-certificates curl git libatomic1 python3 tini unzip util-linux; \
     mkdir -p /etc/apt/keyrings; \
     curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o /etc/apt/keyrings/google-chrome.asc; \
     echo "$CHROME_KEY_SHA256  /etc/apt/keyrings/google-chrome.asc" | sha256sum -c -; \
@@ -91,7 +92,7 @@ RUN set -eu; \
     bash /tmp/install-claude.sh "$CLAUDE_VERSION"; \
     rm /tmp/install-claude.sh; \
     npm cache clean --force; \
-    pi --version; codex --version; claude --version
+    bwrap --version; pi --version; codex --version; claude --version
 
 WORKDIR /opt/pa-bb
 COPY --chown=bb:bb . .
