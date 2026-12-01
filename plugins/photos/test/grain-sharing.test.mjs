@@ -589,6 +589,9 @@ test('OAuth callback and agent use the same verified account and the host parity
   const stored = freshStore();
   let galleryResponse = 'validation';
   let malformedDestinations = false;
+  let malformedAudience = false;
+  let audienceReads = 0;
+  const admin = { ...account, displayName: 'Fixture Admin', avatar: 'https://cdn.bsky.app/PRIVATE_AVATAR' };
   await registerPhotos(host.bb, {
     grainStorage: freshStore({ endpoint, token: '' }), groupStorage: freshStore(group), sessionStorage: stored,
     photoFetch: async (url, req) => {
@@ -617,9 +620,17 @@ test('OAuth callback and agent use the same verified account and the host parity
         if (msg.params.name === 'describe_repo') {
           assert.deepEqual(msg.params.arguments, { actor: 'me' }); structuredContent = account;
         } else if (msg.params.name === 'describe_method') structuredContent = { view: { view: { service, launch: [{ params: { feed: recent } }] } } };
-        else if (msg.params.name === 'query') structuredContent = msg.params.arguments.method === 'social.grain.feed.getFeed'
-          ? { response: { items: [] } } : { response: { groups: malformedDestinations
+        else if (msg.params.name === 'query') {
+          const { method } = msg.params.arguments;
+          if (method === 'social.grain.feed.getFeed') structuredContent = { response: { items: [] } };
+          else if (method === 'social.grain.actor.getProfile') structuredContent = { response: admin };
+          else if (method === 'social.grain.group.getMembers') {
+            audienceReads++;
+            structuredContent = { response: malformedAudience ? { admins: ['PRIVATE_PROVIDER_VALUE'] }
+              : { group, viewer: { member: true }, admins: [admin], members: [] } };
+          } else structuredContent = { response: { groups: malformedDestinations
             ? [{ did: 'PRIVATE_PROVIDER_VALUE', handle: group.handle }] : [{ ...group, displayName, galleries: 'members' }] } };
+        }
         else {
           if (galleryResponse === 'validation') return { isError: true, content: [{ type: 'text',
             text: `The record does not match social.grain.gallery: record.createdAt must be a valid datetime ${secret}` }] };
@@ -691,7 +702,24 @@ test('OAuth callback and agent use the same verified account and the host parity
       destinations: [publicProfile, { kind: 'group', id: group.did, handle: group.handle,
         name: displayName, visibility: 'members', unavailable: null }],
     });
-    assert.deepEqual(JSON.parse((await behavior.callAgentTool('photos_list_destinations', {})).content[0].text), listed);
+    assert.equal(audienceReads, 0, 'listing destinations does not fetch audiences for the composer');
+    const audienceInput = { destination: group.did, expectedAccount: account.did };
+    assert.equal((await rpc('destinationAudience', { ...audienceInput, expectedAccount: group.did })).ok, false);
+    malformedAudience = true;
+    const unavailable = await behavior.callAgentTool('photos_list_destinations', {});
+    assert.deepEqual(JSON.parse(unavailable.content[0].text).destinations[1], {
+      ...listed.destinations[1], audienceError: 'Grain didn’t return a usable member list or profile.',
+    });
+    malformedAudience = false;
+    assert.deepEqual(await rpc('destinationAudience', audienceInput), { ok: true, people: [admin] });
+    const roster = [{ displayName: admin.displayName, handle: admin.handle }];
+    assert.deepEqual(JSON.parse((await behavior.callAgentTool('photos_list_destinations', {})).content[0].text), {
+      ...listed, destinations: [{ ...listed.destinations[0], profile: roster[0] }, { ...listed.destinations[1], members: roster }],
+    });
+    assert.equal(audienceReads, 2, 'agent tool and composer share successful audience reads');
+    const audienceLogs = JSON.stringify(inspection.logEntries);
+    assert.match(audienceLogs, /Photos destination_audience audience_result/);
+    assert.doesNotMatch(audienceLogs + JSON.stringify(unavailable), /PRIVATE_PROVIDER_VALUE|PRIVATE_AVATAR/);
     assert.equal(calls.includes('apply_writes'), false);
     await behavior.callAgentTool('photos_grain_settings', { action: 'remember_destination', destination: 'profile' });
     assert.equal((await rpc('destinations', null)).lastId, 'profile');

@@ -21,13 +21,16 @@ const fixtures = {
       visibility: 'members', unavailable: null },
     { kind: 'group', id: 'did:web:field.example.test', handle: 'field.example.test', name: 'Field notes',
       visibility: 'members', unavailable: null },
+    { kind: 'group', id: 'did:web:long.example.test', handle: 'long.example.test',
+      name: 'The Very Long Name for the Neighborhood Photography and Weekend Walks Group',
+      visibility: 'members', unavailable: null },
     { kind: 'group', id: 'did:web:film.example.test', handle: 'film.example.test', name: 'Film collective',
       visibility: 'members', unavailable: 'spaces' },
     { kind: 'group', id: 'did:web:archive.example.test', handle: 'archive.example.test', name: 'Community archive',
       visibility: 'members', unavailable: 'permissions' },
   ],
 };
-const [, picnic, field] = fixtures.destinations;
+const [, picnic, field, longGroup] = fixtures.destinations;
 const listed = (defaultId = null, lastId = null) => ({ ok: true, ...fixtures, defaultId, lastId });
 const gpuOnly = process.env.BB_REVIEW_GPU_ONLY === '1';
 const pinchOnly = gpuOnly || process.env.BB_REVIEW_PINCH_ONLY === '1';
@@ -499,7 +502,7 @@ try {
   if (!signInOnly && !receiptsOnly && !libraryOnly) for (const width of process.env.BB_REVIEW_PINCH_WIDTH ? [Number(process.env.BB_REVIEW_PINCH_WIDTH)] : [1280, 390]) {
     const mobile = width === 390;
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
-      colorScheme: width === 390 ? 'dark' : 'light', deviceScaleFactor: width === 390 ? 3 : 1, locale: 'en-US',
+      colorScheme: sharingOnly || mobile ? 'dark' : 'light', deviceScaleFactor: mobile ? 3 : 1, locale: 'en-US',
       reducedMotion: mobile && !pinchOnly ? 'reduce' : 'no-preference',
     });
     await context.addInitScript(({ pinchOnly, gpuOnly, sharingOnly, forceWebGL1 }) => {
@@ -550,6 +553,20 @@ try {
     let submitCount = 0;
     let lastDestination = null;
     let destinationFailure = sharingOnly;
+    const audienceCalls = [];
+    const picnicAudience = Promise.withResolvers();
+    const people = ['Avery Nguyen', 'Casey Li', 'Taylor Reed', 'Jules Park', 'Morgan Bell',
+      'River Hall', 'Jordan Ives', 'Quinn Rowe', 'Sasha Green'].map((displayName, i) => ({
+      did: `did:web:person${i}.example.test`, handle: `person${i}.example.test`, displayName,
+      avatar: i === 1 ? null : `https://cdn.bsky.app/photos-fixture-avatar/${i}.png`,
+    }));
+    const counts = new Map([['profile', 1], [picnic.id, 1], [field.id, 3], [longGroup.id, 9]]);
+    await page.route('https://cdn.bsky.app/photos-fixture-avatar/*.png', async route => {
+      assert.equal((await route.request().allHeaders()).referer, undefined);
+      const i = Number(new URL(route.request().url()).pathname.split('/').at(-1).split('.')[0]);
+      if (i === 2) return route.fulfill({ status: 404 });
+      return route.fulfill({ body: pictures[i], contentType: 'image/png' });
+    });
     const pageCalls = [];
     const imageCalls = [];
     const issuedTickets = new Map();
@@ -568,6 +585,13 @@ try {
       else if (method === 'grainSignIn') result = status.grainSignIn;
       else if (method === 'destinations') result = destinationFailure
         ? { ok: false, error: 'The Grain destinations couldn’t be loaded.' } : listed(status.group.did, lastDestination);
+      else if (method === 'destinationAudience') {
+        assert.equal(input.expectedAccount, fixtures.accountDid);
+        audienceCalls.push(input.destination);
+        if (sharingOnly && input.destination === picnic.id) await picnicAudience.promise;
+        result = counts.has(input.destination) ? { ok: true, people: people.slice(0, counts.get(input.destination)) }
+          : { ok: false, error: 'Grain didn’t return a usable member list or profile.' };
+      }
       else if (method === 'rememberDestination') {
         assert.equal(input.expectedAccount, fixtures.accountDid);
         lastDestination = input.destination;
@@ -640,6 +664,32 @@ try {
     const journal = page.locator('.pa-journal');
     if (sharingOnly) {
       const shot = name => page.screenshot({ path: `${artifacts}/journal9-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      const avatarShot = name => page.screenshot({ path: `${artifacts}/journal10-${name}-${width}.png`, animations: 'disabled', scale: 'css' });
+      const avatarCount = row => row.locator('.pa-journal__avatar').count();
+      const audienceLabel = (count, kind = 'Members') => `${kind}: ${people.slice(0, count).map(person => person.displayName).join(', ')}`;
+      async function accessibleDescription(row) {
+        const selector = `button[aria-describedby=${JSON.stringify(await row.getAttribute('aria-describedby'))}]`;
+        const { root } = await client.send('DOM.getDocument');
+        const { nodeId } = await client.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+        const { nodes } = await client.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+        return nodes[0].description?.value;
+      }
+      const decodeAvatars = row => row.locator('.pa-journal__avatar img').evaluateAll(images =>
+        Promise.allSettled(images.map(image => image.decode())));
+      async function checkTitle(row, truncate = false) {
+        const name = row.locator('.pa-journal__destination-name > span');
+        const lock = row.locator('.pa-journal__destination-name > svg');
+        const [nameBox, lockBox] = await Promise.all([name.boundingBox(), lock.boundingBox()]);
+        assert.ok(Math.abs(nameBox.y + nameBox.height / 2 - lockBox.y - lockBox.height / 2) < 1);
+        assert.ok(lockBox.x + lockBox.width < nameBox.x);
+        assert.equal(await name.evaluate(el => getComputedStyle(el).whiteSpace), 'nowrap');
+        if (truncate) assert.equal(await name.evaluate(el => el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis'), true);
+        assert.equal(await row.locator('.pa-journal__destination-detail').evaluate(el => {
+          const text = document.createRange();
+          text.selectNodeContents(el);
+          return text.getClientRects().length;
+        }), 1);
+      }
       const grid = journal.locator('.pa-journal__scroll');
       await grid.waitFor();
       await page.waitForFunction(() => document.querySelector('.pa-journal__scroll')?.dataset.gridRenderer.startsWith('webgl'));
@@ -678,6 +728,18 @@ try {
       await activate(dialog.getByRole('button', { name: 'Try again', exact: true }));
       await chooser.waitFor();
       assert.match(await chooser.textContent(), /The picnic club/);
+      await chooser.scrollIntoViewIfNeeded();
+      assert.equal(await avatarCount(chooser), 0);
+      const loadingBox = await chooser.boundingBox();
+      picnicAudience.resolve();
+      await chooser.filter({ has: page.locator('.pa-journal__avatar img') }).waitFor();
+      assert.equal(await accessibleDescription(chooser), audienceLabel(1));
+      assert.equal(await avatarCount(chooser), 1);
+      assert.deepEqual(await chooser.boundingBox(), loadingBox, 'loading avatars preserve the closed row layout');
+      assert.deepEqual(audienceCalls, [picnic.id], 'only the selected group is read before opening the list');
+      await checkTitle(chooser);
+      await decodeAvatars(chooser);
+      await avatarShot('closed-one-member');
       if (mobile) {
         const words = dialog.getByPlaceholder('What was the story?');
         await words.tap();
@@ -704,9 +766,20 @@ try {
         await touchGesture(client, [touchPoint(12, box.y + box.height - 20)], [touchPoint(12, box.y + 40)]);
         await page.waitForFunction(() => document.querySelector('.pa-journal__sheet-body').scrollTop > 0);
         await client.detach();
+        await scroller.evaluate(el => new Promise(resolve => {
+          let last = el.scrollTop;
+          let stableFrames = 0;
+          function settle() {
+            stableFrames = el.scrollTop === last ? stableFrames + 1 : 0;
+            last = el.scrollTop;
+            if (stableFrames >= 8) resolve();
+            else requestAnimationFrame(settle);
+          }
+          requestAnimationFrame(settle);
+        }));
         assert.equal(await words.evaluate(el => el === document.activeElement), true);
         await activate(chooser);
-        assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'BUTTON');
+        await page.waitForFunction(() => document.activeElement?.textContent === 'Back');
         await page.evaluate(() => {
           delete window.visualViewport.height;
           delete window.visualViewport.offsetTop;
@@ -717,12 +790,32 @@ try {
       const choices = destinationPage.getByRole('list', { name: 'Grain destinations' });
       await choices.waitFor();
       const groupChoices = choices.getByRole('button');
-      assert.equal(await groupChoices.count(), 5);
+      assert.equal(await groupChoices.count(), fixtures.destinations.length);
       assert.equal(await choices.getByRole('button', { name: 'Create my private group' }).count(), 0);
       assert.equal(await choices.getByRole('button', { name: /Film collective/ }).isDisabled(), true);
       assert.equal(await choices.getByRole('button', { name: /Community archive/ }).isDisabled(), true);
       assert.equal(await choices.getByRole('button', { name: /The picnic club Members only Selected/ }).count(), 1);
       assert.equal(await destinationPage.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      const one = choices.getByRole('button', { name: /The picnic club/ });
+      const three = choices.getByRole('button', { name: /Field notes/ });
+      const nine = choices.getByRole('button', { name: /The Very Long Name/ });
+      await nine.locator('.pa-journal__avatar-more').waitFor();
+      await three.getByText('TR', { exact: true }).waitFor();
+      await three.getByText('CL', { exact: true }).waitFor();
+      await checkTitle(one);
+      await checkTitle(three);
+      await checkTitle(nine, true);
+      const ownProfile = choices.getByRole('button', { name: /My public profile/ });
+      await ownProfile.locator('img[referrerpolicy="no-referrer"]').waitFor();
+      for (const [row, label, count] of [[one, audienceLabel(1), 1], [three, audienceLabel(3), 3],
+        [nine, audienceLabel(9), 6], [ownProfile, audienceLabel(1, 'Profile'), 1]]) {
+        assert.equal(await accessibleDescription(row), label);
+        assert.equal(await avatarCount(row), count);
+      }
+      assert.equal(await nine.locator('.pa-journal__avatar-more').textContent(), '+4');
+      assert.equal(await accessibleDescription(choices.getByRole('button', { name: /Film collective/ })), 'Member list unavailable');
+      await decodeAvatars(choices);
+      await avatarShot('open-list');
       await shot('post-to');
       if (!mobile) {
         await page.keyboard.press('Tab');
@@ -735,12 +828,29 @@ try {
         assert.equal(await chooser.evaluate(el => el === document.activeElement), true);
         await activate(chooser);
       }
+      await activate(three);
+      await chooser.getByText('Field notes', { exact: true }).waitFor();
+      await chooser.getByText('TR', { exact: true }).waitFor();
+      await checkTitle(chooser);
+      await decodeAvatars(chooser);
+      await avatarShot('closed-three-members');
+      await activate(chooser);
+      await activate(nine);
+      await chooser.locator('.pa-journal__avatar-more').waitFor();
+      await checkTitle(chooser, true);
+      await decodeAvatars(chooser);
+      await avatarShot('closed-nine-members');
+      await activate(chooser);
       await activate(choices.getByRole('button', { name: /My public profile/ }));
       const publicShare = dialog.getByRole('button', { name: 'Share publicly', exact: true });
       const readyPublicShare = publicShare.and(dialog.locator('button:enabled'));
       await readyPublicShare.waitFor();
       assert.equal(await chooser.evaluate(el => el === document.activeElement), true);
       await chooser.getByText('Public — anyone can see', { exact: true }).waitFor();
+      await chooser.locator('img[referrerpolicy="no-referrer"]').waitFor();
+      await decodeAvatars(chooser);
+      assert.equal(await accessibleDescription(chooser), audienceLabel(1, 'Profile'));
+      await avatarShot('closed-public-profile');
       assert.equal(await dialog.getByPlaceholder('What was the story?').inputValue(), 'A day outside');
       await shot('public-profile');
       assert.equal(submitCount, 0, 'choosing the public profile does not submit a gallery');

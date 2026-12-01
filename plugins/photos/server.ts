@@ -7,6 +7,7 @@ import { failure, PhotosError } from './errors.ts';
 import type { Category } from './errors.ts';
 import { endpointSchema, grainConfiguration, grainMcp } from './grain.ts';
 import { destinationId } from './destination.ts';
+import { grainAudiences } from './grain-audiences.ts';
 import { destinationPreferences, grainDestinations } from './grain-destinations.ts';
 import { grainGroup, grainSettingsFile, groupSettingsFile } from './grain-settings.ts';
 import type { GrainGroup, GrainSettings, StoredSetting } from './grain-settings.ts';
@@ -61,6 +62,13 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
   const groups = dependencies.groupStorage ?? groupSettingsFile(dataRoot('grain'));
   const log = (message: string) => bb.log.warn(message);
   const grain = grainMcp(log, dependencies.grainFetch, ({ endpoint, token }) => oauth.rejectAccess(endpoint, token));
+  const audienceGrain = grainMcp(log, dependencies.grainFetch, ({ endpoint, token }) => oauth.rejectAccess(endpoint, token));
+  const audiences = grainAudiences(audienceGrain.structured, requireSession, log);
+  function invalidateGrain() {
+    grain.invalidate();
+    audiences.invalidate();
+    audienceGrain.invalidate();
+  }
   const lifetime = new AbortController();
   const oauth = grainOAuth({
     storage: dependencies.sessionStorage ?? grainSessionFile(dataRoot('grain')), fetcher: dependencies.grainFetch, log,
@@ -177,6 +185,15 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     }
   }
 
+  async function readAudience(destination: string, expectedAccount: string, signal: AbortSignal) {
+    try { return { ok: true as const, people: await audiences.get(destination, expectedAccount, signal) }; }
+    catch (error) {
+      const safe = failure(error, 'storage');
+      if (safe.category === 'storage') log('Photos destination_audience storage');
+      return { ok: false as const, error: safe.message };
+    }
+  }
+
   const pipeline = galleryPipeline({
     lookup: requireSession, call: grain.structured, receipts, log, remember: preferences.set,
     prepare: appleRenditions({
@@ -214,7 +231,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
   bb.onDispose(async () => {
     lifetime.abort();
     oauth.dispose();
-    grain.invalidate();
+    invalidateGrain();
     await activeShare;
   });
   bb.rpc.register(rpcContract, {
@@ -222,6 +239,10 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     grainSignIn(_, ctx) { clientOnly(ctx); return grainSignIn(); },
     recentShares(_, ctx) { clientOnly(ctx); return diagnostics.list(); },
     destinations(_, ctx) { clientOnly(ctx); return listDestinations(ctx.experimental_signal); },
+    destinationAudience({ destination, expectedAccount }, ctx) {
+      clientOnly(ctx);
+      return readAudience(destination, expectedAccount, ctx.experimental_signal);
+    },
     async rememberDestination({ destination, expectedAccount }, ctx) {
       clientOnly(ctx);
       try { await rememberDestination(destination, expectedAccount); return { ok: true as const }; }
@@ -283,7 +304,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
       if (prior && prior.endpoint !== endpoint) await oauth.signOut();
       await settings.set(config);
       grainConfigured = true;
-      grain.invalidate();
+      invalidateGrain();
     });
   }
   async function disconnectGrain() {
@@ -291,7 +312,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
       await oauth.signOut();
       await settings.set(null);
       grainConfigured = false;
-      grain.invalidate();
+      invalidateGrain();
     });
   }
   async function signOutGrain() {
@@ -299,7 +320,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
       await oauth.signOut();
       const prior = await settings.get();
       if (prior?.token) await settings.set({ ...prior, token: '' });
-      grain.invalidate();
+      invalidateGrain();
     });
   }
   form('/grain-connect', connectInput, connectGrain, 'storage', true);
@@ -336,7 +357,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     try {
       await changeGrain(async () => {
         await oauth.complete((await settings.get())?.endpoint ?? null, new URL(ctx.req.url).searchParams);
-        grain.invalidate();
+        invalidateGrain();
       });
       outcome = 'signed-in';
     } catch (error) {
@@ -402,11 +423,25 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     },
   });
   bb.agents.registerTool({ name: 'photos_list_destinations',
-    description: 'Read the signed-in Grain account’s public profile and live group destinations, including display names, visibility, posting restrictions, default group and last choice.',
+    description: 'Read the signed-in Grain account’s public profile and live group destinations, including member display names and handles, visibility, posting restrictions, default group and last choice.',
     parameters: empty,
     execute: async (_, ctx) => {
       const result = await listDestinations(ctx.signal);
-      return { content: asText(result), ...(!result.ok ? { isError: true } : {}) };
+      if (!result.ok) return { content: asText(result), isError: true };
+      return respond(async () => {
+        const destinations = [];
+        for (const item of result.destinations) {
+          ctx.signal.throwIfAborted();
+          const audience = await readAudience(item.id, result.accountDid, ctx.signal);
+          ctx.signal.throwIfAborted();
+          if (!audience.ok) destinations.push({ ...item, audienceError: audience.error });
+          else {
+            const people = audience.people.map(({ displayName, handle }) => ({ displayName, handle }));
+            destinations.push(item.kind === 'profile' ? { ...item, profile: people[0] } : { ...item, members: people });
+          }
+        }
+        return asText({ ...result, destinations });
+      });
     },
   });
   bb.agents.registerTool({ name: 'photos_share_gallery', description: 'Share one exact gallery to a Grain group DID or to "profile" (public, anyone can see). Requires the user’s explicit request for these photos in order, title, words, exact destination and its audience. Read photos_list_destinations first. Pass the returned accountDid as expectedAccount and the reviewed expectedVisibility for groups. A public group requires expectedVisibility="public". After an uncertain outcome, repeat only the exact input with checkOnly=true to check the receipt and read Grain without posting.',

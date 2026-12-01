@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -12,6 +12,7 @@ import { byteLength, clampBytes, shareGallery, GALLERY_LIMIT, TITLE_LIMIT, WORDS
 import { destinationDetail, preferredDestination } from './destination.ts';
 import type { Destination } from './destination.ts';
 import { useDestinations } from './use-destinations.ts';
+import { DestinationAvatars, DestinationName, DestinationOption } from './journal-destination.tsx';
 import { journalDialogGestures, useComposerViewport, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
 import './journal.css';
 
@@ -29,10 +30,6 @@ function dateRange(photos: Selection[]) {
   const last = new Date(days.at(-1)!);
   const format = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
   return format.formatRange(first, last);
-}
-
-function LockIcon() {
-  return <svg aria-hidden="true" viewBox="0 0 16 16" width="13" height="13"><rect x="3" y="7" width="10" height="7" rx="2" fill="currentColor" /><path d="M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2" fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>;
 }
 
 function Preview({ photo, decorative = false }: { photo: Selection; decorative?: boolean }) {
@@ -66,6 +63,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   const [choice, setChoice] = useState<{ did: string; destination: Destination }>();
   const [choosing, setChoosing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const audienceId = useId();
   const chooser = useRef<HTMLButtonElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const restoreChooser = useRef(false);
@@ -216,30 +214,23 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       </p>}
       {accountHandle && !list && !destinationError && <p className="pa-journal__destination-detail" role="status">Loading Grain destinations…</p>}
       {accountHandle && list && <button ref={chooser} type="button" className="pa-journal__destination-picker"
-        disabled={sending || uncertain} aria-disabled={saving || undefined} onClick={openChooser}>
+        disabled={sending || uncertain} aria-disabled={saving || undefined} aria-describedby={destination ? audienceId : undefined}
+        data-destination={destination?.kind} onClick={openChooser}>
         <span className="pa-journal__destination-label">Post to</span>
         <span className="pa-journal__destination-summary">
-          <span className="pa-journal__destination-name">{destination?.visibility === 'members' && <LockIcon />}
-            {destination?.name ?? 'Choose a destination'}</span>
+          <DestinationName destination={destination} />
           {destination && <span className="pa-journal__destination-detail">{destinationDetail(destination)}</span>}
         </span>
+        {destination && <DestinationAvatars key={`${list.accountDid}/${destination.id}`} rpc={rpc}
+          account={list.accountDid} destination={destination} descriptionId={audienceId} />}
         <span className="pa-journal__destination-chevron" aria-hidden="true" />
       </button>}
     </footer>
     {choosing && <div className="pa-journal__sheet-body">
       {list ? <ul className="pa-journal__destinations" aria-label="Grain destinations">
         {list.destinations.map(item => <li key={item.id}>
-          <button type="button" className="pa-journal__destination-option" disabled={Boolean(item.unavailable)}
-            data-selected={destination?.id === item.id || undefined} onClick={() => void choose(item)}>
-            <span className="pa-journal__destination-name">{item.visibility === 'members' && <LockIcon />}{item.name}</span>
-            <span className="pa-journal__destination-detail">{destinationDetail(item)}</span>
-            {destination?.id === item.id && <>
-              <span className="pa-journal__sr">Selected</span>
-              <svg className="pa-journal__destination-check" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-                <path d="m4 9 3 3 7-7" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </>}
-          </button>
+          <DestinationOption key={list.accountDid} rpc={rpc} account={list.accountDid} item={item}
+            selected={destination?.id === item.id} onChoose={item => void choose(item)} />
         </li>)}
       </ul> : <p className="pa-journal__note" role="status">{destinationError || (accountHandle
         ? 'Loading Grain destinations…' : 'Sign in to Grain to choose where to post.')}</p>}

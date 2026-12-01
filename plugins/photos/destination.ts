@@ -8,6 +8,24 @@ export const destinationId = z.union([z.literal('profile'), groupDid]);
 export const visibility = z.enum(['members', 'public']);
 const name = z.string().trim().min(1).max(640).regex(/^[^\x00-\x1f\x7f]+$/);
 export const destinationSummary = z.object({ kind: z.enum(['group', 'profile']), name });
+export const destinationPerson = z.object({ did: accountDid, handle: groupHandle, displayName: name.nullable(),
+  avatar: z.string().max(2048).nullable() });
+export const destinationAudienceLimit = 1200;
+export const destinationAudience = z.object({ people: z.array(destinationPerson).max(destinationAudienceLimit) });
+export type DestinationPerson = z.infer<typeof destinationPerson>;
+
+export function destinationInitials({ displayName, handle }: Pick<DestinationPerson, 'displayName' | 'handle'>) {
+  const words = displayName?.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
+  const first = (word: string) => /^.[\p{M}]*/u.exec(word)?.[0] ?? '';
+  return (words.length > 1 ? first(words[0]!) + first(words.at(-1)!) : first(words[0] ?? handle)).toUpperCase();
+}
+
+export function destinationAudienceLabel(kind: Destination['kind'], people: DestinationPerson[] | null) {
+  if (!people) return kind === 'group' ? 'Member list unavailable' : 'Profile avatar unavailable';
+  if (!people.length) return 'No members';
+  const names = people.map(({ displayName, handle }) => displayName ?? `@${handle}`).join(', ');
+  return kind === 'group' ? `Members: ${names}` : `Profile: ${names}`;
+}
 const profile = z.object({ kind: z.literal('profile'), id: z.literal('profile'), name, visibility: z.literal('public'), unavailable: z.null() });
 const group = z.object({
   kind: z.literal('group'), id: groupDid, handle: groupHandle, name, visibility: visibility.nullable(),
@@ -34,7 +52,7 @@ export function destinationDetail(destination: Destination) {
     case 'unknown': return 'Grain didn’t confirm gallery visibility.';
   }
   if (destination.visibility === 'members') return 'Members only';
-  return destination.kind === 'profile' ? 'Public — anyone can see' : 'Public group — anyone can see';
+  return 'Public — anyone can see';
 }
 
 export function preferredDestination(list: DestinationList | null) {

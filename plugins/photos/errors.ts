@@ -18,6 +18,8 @@ const messages = {
   grain_transport: 'BB could not complete a request to Grain. Check the endpoint and server. Verify any changes before retrying.',
   destination_result: 'Grain didn’t return usable destinations. Try again or check the Grain connection.',
   destination_incomplete: 'Grain returned more groups than BB can verify in one request.',
+  audience_result: 'Grain didn’t return a usable member list or profile.',
+  audience_incomplete: 'Grain returned more members than BB could verify in one request.',
   grain_protocol: 'Grain did not return a usable MCP tool catalog or result. Check the server configuration.',
   grain_tool: 'The Grain tool reported an error. Verify any changes before retrying.',
   grain_validation: 'Grain rejected the gallery. Nothing was posted.',
