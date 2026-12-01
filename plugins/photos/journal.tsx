@@ -294,6 +294,7 @@ function LibraryView({ rpc, library }: {
   const [originRevision, setOriginRevision] = useState(0);
   const [appPages, setAppPages] = useState(1);
   const [coverage, setCoverage] = useState<'loading' | 'partial' | 'complete' | 'error'>('loading');
+  const [pendingApps, setPendingApps] = useState(0);
   const [retryApps, setRetryApps] = useState(0);
   const pickerButton = useRef<HTMLButtonElement>(null);
   const [albumsOpen, setAlbumsOpen] = useState(false);
@@ -336,6 +337,7 @@ function LibraryView({ rpc, library }: {
             setApps(found);
             setOriginRevision(result.revision);
             setMoreApps(result.more);
+            setPendingApps(result.pending);
             setCoverage(result.failed ? 'error' : result.complete ? 'complete' : 'partial');
             if (!result.complete) timer = setTimeout(read, result.failed ? 60_000 : 4000);
             break;
@@ -444,8 +446,17 @@ function LibraryView({ rpc, library }: {
         {coverage === 'complete' && !apps.length && <small>No saved apps found.</small>}
       </div>}
       {(picker || filter) && coverage !== 'complete' && <small role="status">{coverage === 'error' ? <>
-        Couldn’t finish checking apps. <button type="button" onClick={() => setRetryApps(n => n + 1)}>Try again</button>
-      </> : 'Finding saved apps…'}</small>}
+        Couldn’t finish checking apps. <button type="button" onClick={() => {
+          pickerButton.current?.focus();
+          setCoverage('loading');
+          setRetryApps(n => n + 1);
+        }}>Try again</button>
+      </> : coverage === 'loading' ? 'Loading saved apps…' : <>
+        {pendingApps > 0
+          ? `Checking app history for ${pendingApps.toLocaleString()} ${pendingApps === 1 ? 'item' : 'items'}.`
+          : 'Checking which apps saved your photos.'}
+        {' The first check takes longer for large libraries.'}
+      </>}</small>}
     </div>}
     {shared && <div className="pa-journal__notice" role="status" tabIndex={-1} ref={receiptNotice}>
       <span>{shared.destination.kind === 'profile' ? 'Shared publicly.' : `Shared with ${shared.destination.name}.`}</span>

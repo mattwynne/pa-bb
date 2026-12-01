@@ -105,6 +105,7 @@ try {
     ];
     let selectedLibrary = libraries[0].id;
     let libraryError = false;
+    let appReads = 0;
     const dir = name => ({ name, directory: true, size: null });
     const file = name => ({ name, directory: false, size: png.length });
     await page.route('**/api/v1/plugins/photos/rpc/**', route => {
@@ -128,7 +129,10 @@ try {
         const count = selectedLibrary === libraries[0].id ? 4 : 0;
         result = { ok: true, state: 'ready', savedFromSupported: selectedLibrary === libraries[0].id, indexed: count, total: count, updatedAt: null, error: null };
       } else if (method === 'photoSavedFrom') {
-        result = { ok: true, apps: [{ id: 'example.social', name: 'Instagram', count: 2 }], more: false, revision: 1, pending: 0, complete: true, failed: false };
+        appReads++;
+        result = libraryOnly && appReads <= 2
+          ? { ok: true, apps: [], more: false, revision: 0, pending: 4, complete: false, failed: appReads === 1 }
+          : { ok: true, apps: [{ id: 'example.social', name: 'Instagram', count: 2 }], more: false, revision: 1, pending: 0, complete: true, failed: false };
       } else if (method === 'photoAssets') {
         if (input.savedFrom) assert.equal(input.savedFrom, 'example.social');
         const ids = input.savedFrom ? [1, 3] : [1, 2, 3, 4];
@@ -366,8 +370,15 @@ try {
       const origin = journal.getByRole('button', { name: /^Saved from/ });
       await origin.focus();
       await page.keyboard.press('Enter');
+      await journal.getByText('Couldn’t finish checking apps.').waitFor();
+      await journal.getByRole('button', { name: 'Try again' }).press('Enter');
+      assert.equal(await origin.evaluate(el => el === document.activeElement), true);
+      const checking = journal.getByText('Checking app history for 4 items. The first check takes longer for large libraries.');
+      await checking.waitFor();
+      await page.screenshot({ path: `${artifacts}/saved-from-checking-${width}.png` });
       const instagram = journal.getByRole('button', { name: /Instagram/ });
       await instagram.waitFor();
+      assert.equal(await checking.isVisible(), false);
       await page.screenshot({ path: `${artifacts}/saved-from-picker-${width}.png` });
       await instagram.focus();
       await page.keyboard.press('Enter');
