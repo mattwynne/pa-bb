@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
-import { useRpc } from '@get-bb/plugin-sdk/app';
+import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { JournalGrid, photoIdentity, photoLabel } from './journal-grid.tsx';
 import type { Selection } from './journal-grid.tsx';
@@ -354,6 +354,8 @@ function LibraryView({ rpc, choices, initialView }: {
   const [pendingApps, setPendingApps] = useState(0);
   const [retryApps, setRetryApps] = useState(0);
   const pickerButton = useRef<HTMLButtonElement>(null);
+  const pickerRoot = useRef<HTMLDivElement>(null);
+  const pickerId = useId();
   const [albumsOpen, setAlbumsOpen] = useState(false);
   const [folders, setFolders] = useState<PhotoAlbum[]>([]);
   const root = useRef<HTMLDivElement>(null);
@@ -380,6 +382,15 @@ function LibraryView({ rpc, choices, initialView }: {
 
   const canFilter = !combined && index?.savedFromSupported && !albumsOpen && (!album || album.id === 'smart:all');
   const filter = canFilter ? origin : null;
+  useEffect(() => {
+    if (!picker) return;
+    function dismiss(event: PointerEvent) {
+      if (pickerRoot.current && !event.composedPath().includes(pickerRoot.current)) setPicker(false);
+    }
+    document.addEventListener('pointerdown', dismiss, true);
+    return () => document.removeEventListener('pointerdown', dismiss, true);
+  }, [picker]);
+
   useEffect(() => {
     if (!canFilter || (!picker && !origin)) return;
     let active = true;
@@ -412,7 +423,6 @@ function LibraryView({ rpc, choices, initialView }: {
     setViewError('');
     try {
       unwrap(await rpc.call('saveJournalLibrary', { library: next }));
-      setPicker(false);
       setOrigin(null);
       setApps([]);
       setAppPages(1);
@@ -425,10 +435,14 @@ function LibraryView({ rpc, choices, initialView }: {
     }
   }
 
+  function closeFilters() {
+    setPicker(false);
+    pickerButton.current?.focus({ preventScroll: true });
+  }
+
   function chooseApp(app: typeof origin) {
     setOrigin(app);
-    setPicker(false);
-    pickerButton.current?.focus();
+    closeFilters();
   }
 
   function retry() {
@@ -477,7 +491,7 @@ function LibraryView({ rpc, choices, initialView }: {
   useEffect(() => {
     if (!albumsOpen && !album) return;
     function onEscape(event: KeyboardEvent) {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || picker) return;
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.closest('dialog') || root.current?.querySelector('dialog[open]')
         || target !== document.body && !root.current?.contains(target)) return;
@@ -486,7 +500,7 @@ function LibraryView({ rpc, choices, initialView }: {
     }
     document.addEventListener('keydown', onEscape, true);
     return () => document.removeEventListener('keydown', onEscape, true);
-  }, [albumsOpen, album, albumLibrary, folders.length]);
+  }, [albumsOpen, album, albumLibrary, folders.length, picker]);
 
   const gathering = index && isGathering(index) && !index.updatedAt;
   const notice = indexNotice(index);
@@ -495,6 +509,21 @@ function LibraryView({ rpc, choices, initialView }: {
   const appCount = filter ? apps.find(app => app.id === filter.id)?.count ?? 0 : null;
   const count = albumsOpen ? null : appCount ?? (album ? album.count : index?.total);
   const mixedSelection = selected.some(photo => photo.library !== selected[0].library);
+  const libraryChoices = !album && choices.libraries.length > 1;
+  const viewName = libraryChoices ? combined ? 'Both Libraries' : choices.libraries.find(item => item.id === view)?.name : null;
+  const appStatus = coverage === 'error' ? 'Couldn’t finish checking apps.'
+    : coverage === 'loading' ? 'Loading saved apps…'
+      : pendingApps > 0
+        ? `Checking app history for ${pendingApps.toLocaleString()} ${pendingApps === 1 ? 'item' : 'items'}. The first check takes longer for large libraries.`
+        : 'Checking which apps saved your photos. The first check takes longer for large libraries.';
+  const meta = [count != null && !gathering ? `${count.toLocaleString()} ${count === 1 ? 'item' : 'items'}` : null,
+    !albumsOpen && viewName, filter && `Saved from ${filter.name}`].filter(Boolean).join(' · ');
+
+  function retrySavedApps() {
+    pickerButton.current?.focus({ preventScroll: true });
+    setCoverage('loading');
+    setRetryApps(n => n + 1);
+  }
 
   return <div className="pa-journal__library" ref={root}>
     <header className="pa-journal__header">
@@ -503,48 +532,53 @@ function LibraryView({ rpc, choices, initialView }: {
           {albumsOpen && !folder && !albumLibrary ? 'Close' : '‹ Back'}
         </button>}
         <h1 className="pa-journal__serif">{heading}</h1>
-        {count != null && !gathering && <p className="pa-journal__meta">{count.toLocaleString()} {count === 1 ? 'item' : 'items'}</p>}
+        {meta && <p className="pa-journal__meta">{meta}</p>}
       </div>
-      {!albumsOpen && !album && <div className="pa-journal__actions">
-        {choices.libraries.length > 1 && <select className="pa-journal__pill pa-journal__library-filter"
-          aria-label="Journal library" aria-disabled={savingView} value={view}
-          onChange={event => { if (!savingView) void changeView(event.currentTarget.value); }}>
-          {bothAvailable && <option value={bothLibraries}>Both Libraries</option>}
-          {choices.libraries.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>}
-        <button className="pa-journal__pill" type="button" ref={albumsButton} disabled={savingView} onClick={browseAlbums}>Albums</button>
+      {!albumsOpen && (!album || canFilter) && <div className="pa-journal__actions">
+        {!album && <button className="pa-journal__pill" type="button" ref={albumsButton} disabled={savingView} onClick={browseAlbums}>Albums</button>}
+        {(libraryChoices || canFilter) && <div ref={pickerRoot} onBlur={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setPicker(false);
+        }} onKeyDown={event => {
+          if (event.key !== 'Escape' || !picker) return;
+          event.preventDefault();
+          event.stopPropagation();
+          closeFilters();
+        }}>
+          <button type="button" className="pa-journal__pill pa-journal__filters-trigger" aria-label="Filters" title="Filters"
+            aria-expanded={picker} aria-controls={pickerId} aria-disabled={savingView}
+            ref={pickerButton} onClick={() => { if (!savingView) setPicker(!picker); }}>
+            <Icon name="MoreHorizontal" aria-hidden="true" />
+          </button>
+          <div id={pickerId} className="pa-journal__filters" role="group" aria-label="Journal filters" hidden={!picker}>
+            {picker && <>
+              {libraryChoices && <div className="pa-journal__filter-group" role="group" aria-label="Library">
+                <p>Library</p>
+                {[...(bothAvailable ? [{ id: bothLibraries, name: 'Both Libraries', kind: 'both' }] : []), ...choices.libraries].map(item =>
+                  <FilterChoice key={item.id} icon="BookImage"
+                    label={item.name} active={view === item.id} disabled={savingView} onClick={() => {
+                      closeFilters();
+                      if (view !== item.id) void changeView(item.id);
+                    }} />)}
+              </div>}
+              {canFilter && <div className="pa-journal__filter-group" role="group" aria-label="Saved from">
+                <p>Saved from</p>
+                <FilterChoice icon="AppWindow" label="All apps" active={!filter} onClick={() => chooseApp(null)} />
+                {apps.map(app => <FilterChoice key={app.id} icon="AppWindow" active={filter?.id === app.id}
+                  label={apps.some(other => other.name === app.name && other.id !== app.id) ? `${app.name} (${app.id})` : app.name}
+                  onClick={() => chooseApp(app)} />)}
+                {moreApps && <FilterChoice icon="MoreHorizontal" label="More apps" onClick={() => setAppPages(n => n + 1)} />}
+                {coverage === 'complete' && !apps.length && <small>No saved apps found.</small>}
+                {coverage !== 'complete' && <small role="status">{appStatus}</small>}
+                {coverage === 'error' && <FilterChoice icon="RotateCw" label="Try again" onClick={retrySavedApps} />}
+              </div>}
+            </>}
+          </div>
+        </div>}
       </div>}
     </header>
     {viewError && <p className="pa-journal__quiet-text" role="alert">{viewError}</p>}
 
-    {canFilter && <div className="pa-journal__origin" onBlur={event => {
-      if (!event.currentTarget.contains(event.relatedTarget)) setPicker(false);
-    }} onKeyDown={event => {
-      if (event.key === 'Escape' && picker) { setPicker(false); pickerButton.current?.focus(); }
-    }}>
-      <button type="button" className="pa-journal__pill" aria-expanded={picker} ref={pickerButton}
-        onClick={() => setPicker(!picker)}>{filter ? `Saved from ${filter.name}` : 'Saved from'} <span className="pa-journal__chevron" aria-hidden="true" /></button>
-      {filter && <button className="pa-journal__quiet" type="button" aria-label="Clear Saved from filter" onClick={() => chooseApp(null)}>×</button>}
-      {picker && <div className="pa-journal__origin-menu" role="group" aria-label="Saved from apps">
-        <button type="button" aria-pressed={!filter} onClick={() => chooseApp(null)}>All apps</button>
-        {apps.map(app => <button type="button" key={app.id} aria-pressed={filter?.id === app.id}
-          onClick={() => chooseApp(app)}><span aria-hidden="true" className="pa-journal__app-icon" /> {app.name}{apps.some(other => other.name === app.name && other.id !== app.id) ? ` (${app.id})` : ''}</button>)}
-        {moreApps && <button type="button" onClick={() => setAppPages(n => n + 1)}>More apps</button>}
-        {coverage === 'complete' && !apps.length && <small>No saved apps found.</small>}
-      </div>}
-      {(picker || filter) && coverage !== 'complete' && <small role="status">{coverage === 'error' ? <>
-        Couldn’t finish checking apps. <button type="button" onClick={() => {
-          pickerButton.current?.focus();
-          setCoverage('loading');
-          setRetryApps(n => n + 1);
-        }}>Try again</button>
-      </> : coverage === 'loading' ? 'Loading saved apps…' : <>
-        {pendingApps > 0
-          ? `Checking app history for ${pendingApps.toLocaleString()} ${pendingApps === 1 ? 'item' : 'items'}.`
-          : 'Checking which apps saved your photos.'}
-        {' The first check takes longer for large libraries.'}
-      </>}</small>}
-    </div>}
+    {filter && !picker && coverage !== 'complete' && <p className="pa-journal__quiet-text" role="status">{appStatus}</p>}
     {shared && <div className="pa-journal__notice" role="status" tabIndex={-1} ref={receiptNotice}>
       <span>{shared.destination.kind === 'profile' ? 'Shared publicly.' : `Shared with ${shared.destination.name}.`}</span>
       {shared.url && <a className="pa-journal__quiet" href={shared.url} target="_blank" rel="noopener noreferrer">View gallery</a>}
@@ -606,6 +640,16 @@ function LibraryView({ rpc, choices, initialView }: {
         setComposing(false); setSelected([]); setTitle(''); setWords(''); setShared({ destination, url });
       }} />}
   </div>;
+}
+
+function FilterChoice({ icon, label, active, disabled, onClick }: {
+  icon: string; label: string; active?: boolean; disabled?: boolean; onClick(): void;
+}) {
+  return <button type="button" className="pa-journal__filter-choice" aria-pressed={active} disabled={disabled} onClick={onClick}>
+    <Icon name={icon} fallback="AppWindow" aria-hidden="true" />
+    <span>{label}</span>
+    {active && <Icon name="Check" aria-hidden="true" />}
+  </button>;
 }
 
 export function JournalPanel() {

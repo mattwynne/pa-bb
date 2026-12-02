@@ -15,11 +15,11 @@
 .pa-journal__sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .pa-journal__header {
-  display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  position: relative; display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: .5rem 1rem; padding: clamp(.9rem, 2.8vw, 2rem) clamp(.8rem, 3vw, 2.25rem) .85rem;
 }
 .pa-journal__header h1 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); line-height: 1.04; overflow-wrap: anywhere; }
-.pa-journal__meta { margin: .35rem 0 0; color: var(--muted-foreground); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.pa-journal__meta { margin: .35rem 0 0; color: var(--muted-foreground); font-size: .8125rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .pa-journal__actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .pa-journal__pill {
   max-width: min(100%, 14rem); min-height: 2.75rem; padding: .25rem .7rem;
@@ -27,7 +27,25 @@
   background: var(--background); color: var(--foreground); font: inherit; font-size: .8125rem; cursor: pointer;
 }
 .pa-journal__pill:hover { background: var(--muted); }
-.pa-journal__library-filter { padding-inline-end: .5rem; }
+.pa-journal__filters-trigger { display: grid; place-items: center; width: 2.75rem; padding: 0; }
+.pa-journal__filters-trigger[aria-expanded=true] { background: var(--muted); }
+.pa-journal__filters {
+  position: absolute; z-index: 15; inset-block-start: calc(100% - .35rem); inset-inline-end: clamp(.8rem, 3vw, 2.25rem);
+  box-sizing: border-box; width: 16rem; max-width: calc(100% - 1.6rem); max-height: min(50vh, 24rem);
+  overflow: auto; overscroll-behavior: contain; padding: .35rem; border: 1px solid var(--border); border-radius: .75rem;
+  background: var(--popover, var(--card)); color: var(--popover-foreground, var(--foreground)); box-shadow: 0 6px 18px rgb(0 0 0 / .16);
+}
+.pa-journal__filter-group + .pa-journal__filter-group { border-block-start: 1px solid var(--border); margin-block-start: .25rem; }
+.pa-journal__filter-group > :is(p, small) { display: block; padding: .4rem .55rem; margin: 0; color: var(--muted-foreground); font-size: .75rem; }
+.pa-journal__filter-choice {
+  display: grid; grid-template-columns: 1rem minmax(0, 1fr) 1rem; align-items: center; gap: .55rem; width: 100%; min-height: 2.25rem;
+  padding: .4rem .55rem; border: 0; border-radius: .4rem; background: none; color: inherit; font: inherit; font-size: .8125rem;
+  text-align: start; overflow-wrap: anywhere; cursor: pointer;
+}
+.pa-journal__filter-choice:is(:hover, [aria-pressed=true]) { background: var(--muted); }
+.pa-journal__filter-choice:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.pa-journal__filter-choice:disabled { opacity: .55; cursor: default; }
+.pa-journal__filters-trigger svg, .pa-journal__filter-choice svg { width: 1rem; height: 1rem; }
 .pa-journal__album-libraries { padding-inline: clamp(.8rem, 3vw, 2.25rem); }
 .pa-journal__progress { padding: 0 clamp(.8rem, 3vw, 2.25rem) .8rem; color: var(--muted-foreground); font-size: .8125rem; }
 .pa-journal__progress progress {
@@ -437,12 +455,3 @@
 }
 .pa-journal__destination-option { width: 100%; grid-template-columns: minmax(0, 1fr) auto 1.125rem; align-items: center; column-gap: .6rem; }
 .pa-journal__destination-check { grid-column: 3; }
-
-.pa-journal__origin { position: relative; display: flex; align-items: center; gap: .5rem; padding: .25rem 1rem; flex-wrap: wrap; }
-.pa-journal__origin-menu { position: absolute; top: 100%; left: 1rem; z-index: 12; min-width: 11rem; max-width: 90%; max-height: 50vh; overflow: auto; padding: .35rem; border: 1px solid var(--border); border-radius: .65rem; background: var(--card); color: var(--foreground); }
-.pa-journal__origin-menu button { display: block; width: 100%; text-align: start; padding: .45rem .65rem; border-radius: .35rem; overflow-wrap: anywhere; }
-.pa-journal__origin-menu button:hover, .pa-journal__origin-menu button[aria-pressed=true] { background: var(--muted); }
-
-.pa-journal__chevron { display: inline-block; width: .45rem; height: .45rem; margin: 0 .15rem .15rem; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
-.pa-journal__app-icon { display: inline-grid; place-items: center; width: 1.05rem; height: 1.05rem; margin-inline-end: .2rem; vertical-align: -.15rem; border: 1.5px solid currentColor; border-radius: .28rem; }
-.pa-journal__app-icon::after { content: ''; width: .45rem; height: .45rem; border: 1px solid currentColor; border-radius: 50%; }

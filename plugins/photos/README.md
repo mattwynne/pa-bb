@@ -18,7 +18,7 @@ Photos uses the Apple session managed by iCloud. The iCloud plugin provides read
 
 Open **Journal** from BB’s navigation to see the whole library, newest first. On your first visit, iCloud gathers the library in the background and Journal shows photos as they arrive. Scroll to browse, jump to a month using the date picker or timeline, or open **Albums**.
 
-Use the **Journal library** filter to switch between **Personal Library**, **Shared Library**, and **Both Libraries**. Both Libraries shows one timeline in capture-date order. In this view, choose a library when browsing albums. A Grain gallery uses photos from one library.
+Open **…** next to **Albums** and choose **Personal Library**, **Shared Library**, or **Both Libraries**. Both Libraries shows one timeline in capture-date order. In this view, choose a library when browsing albums. A Grain gallery uses photos from one library.
 
 To switch between accessible Personal and Shared libraries, open **Photos Settings**, choose a **Journal library** under **iCloud Photos**, and select **Save library**.
 
@@ -58,4 +58,4 @@ Set `BB_REVIEW_GPU_ONLY=1` for the canvas interaction and screenshot checks, or 
 
 Set `BB_REVIEW_PINCH_ONLY=1` to benchmark two-touch pinch at 390×844 and Ctrl+wheel at 1280×900. The benchmark samples animation frames and long tasks at normal speed and 4× CPU throttling. Use `BB_REVIEW_PINCH_BASELINE=1` against the original build for the comparable adjacent-level sweeps. Set `BB_REVIEW_ARTIFACTS` to choose where the new build saves the mid-gesture and settled screenshots.
 
-In Journal’s personal library, open **Saved from** and choose an importing app to browse its items, including older saves. The count, viewer and month navigation follow the filter. Clear it to return to All Photos. While BB is finding apps, counts can grow. Items without a usable app identifier remain in All Photos.
+With **Personal Library** selected, the **…** menu also offers **Saved from**. Choose an app to browse its items, including older saves, or choose **All apps** to clear the app filter. The count, viewer and month navigation follow the filter. While BB is finding apps, counts can grow. Items without a usable app identifier remain in All Photos.
