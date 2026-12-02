@@ -1,6 +1,6 @@
 # Inbox Zero
 
-Inbox Zero scans newly received mail in selected Fastmail mailboxes, applies standing archive and Trash rules, and logs each decision in a private Obsidian folder.
+Inbox Zero scans newly received mail in selected Fastmail mailboxes, applies standing archive rules, and logs each decision in a private Obsidian folder.
 
 Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout. The plugin uses the existing Fastmail and Obsidian integrations. Email Unsubscribe handles separately authorized requests for exact messages. Recurring runs use BB Automations.
 
@@ -24,7 +24,7 @@ You can provide explicit Obsidian settings for a single run. When overriding the
 
 Set the lookback longer than the cadence to cover normal scheduling delays. For example, a six-hour cadence and a 24-hour lookback allow repeated scans while the dated log prevents replaying prior decisions. Runs report incomplete scans when the message cap is reached. A gap longer than the lookback requires an explicit catch-up run with a larger window.
 
-Preview and apply decisions go into `YYYY-MM-DD Inbox Zero.md` in the configured log folder, using the message's UTC receipt date. Entries record the rule, match evidence, proposed action or verified outcome, and any blocker. Apply currently supports archive and Trash. Other actions are logged as proposals.
+Preview and apply decisions go into `YYYY-MM-DD Inbox Zero.md` in the configured log folder, using the message's UTC receipt date. Entries record the rule, match evidence, proposed action or verified outcome, and any blocker. Apply currently supports archive. Inbox Zero never trashes or deletes messages. Other actions are logged as proposals.
 
 ## Rule notes
 
