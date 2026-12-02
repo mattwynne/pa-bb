@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { diagnostic } from '../diagnostic.mjs';
 import { createGoogleOAuth } from '../adapters/google-oauth.mjs';
 
 test('OAuth adapter uses existing Web client, PKCE, offline consent and supplied callback', () => {
@@ -26,9 +27,18 @@ test('OAuth HTTP translations keep credentials out of URLs and preserve token pa
   assert.ok(requests.every(r => !r.url.includes('secret') && !r.url.includes('refresh') && !r.url.includes('access')));
 });
 test('provider failures are classified without exposing their bodies, tokens or exceptions', async () => {
-  for (const failure of [() => Response.json({ error: 'invalid_grant', private: 'PRIVATE_CONTENT' }, { status: 400 }), () => { throw new Error('SECRET_TOKEN PRIVATE_CONTENT'); }]) {
+  const scenarios = [
+    [() => Response.json({ error: 'invalid_grant', error_description: 'PRIVATE_CONTENT' }, { status: 400 }),
+      'authorization boundary=oauth_refresh http_status=400 oauth_error=invalid_grant'],
+    [() => Response.json({ error: 'PRIVATE_CONTENT' }, { status: 403 }),
+      'authorization boundary=oauth_refresh http_status=403'],
+    [() => { throw new Error('SECRET_TOKEN PRIVATE_CONTENT'); },
+      'authorization_transport boundary=oauth_refresh'],
+  ];
+  for (const [failure, expected] of scenarios) {
     const oauth = createGoogleOAuth({ fetchImpl: async () => failure() });
     await assert.rejects(oauth.refresh({ clientId: 'client', clientSecret: 'SECRET_TOKEN', refreshToken: 'refresh' }), error => {
+      assert.equal(diagnostic(error), expected);
       assert.doesNotMatch(JSON.stringify(error) + error.message, /PRIVATE_CONTENT|SECRET_TOKEN/);
       return true;
     });

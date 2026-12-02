@@ -7,6 +7,29 @@ export function category(error) {
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return 'cancelled_or_timeout';
   return 'unavailable';
 }
+const boundaries = new Set(['oauth_exchange', 'oauth_refresh', 'oauth_identity', 'workspace_runtime', 'mcp_connect', 'mcp_tool']);
+const oauthErrors = new Set(['access_denied', 'invalid_client', 'invalid_grant', 'invalid_request',
+  'invalid_scope', 'server_error', 'temporarily_unavailable', 'unauthorized_client', 'unsupported_grant_type']);
+const validHttpStatus = status => Number.isInteger(status) && status >= 400 && status <= 599;
+
+export function failureAt(boundary, error, { status = error?.status, oauthError } = {}) {
+  return Object.assign(new Error('Workspace operation failed'), {
+    workspaceCategory: category(error),
+    workspaceBoundary: boundaries.has(boundary) ? boundary : undefined,
+    status: validHttpStatus(status) ? status : undefined,
+    oauthError: oauthErrors.has(oauthError) ? oauthError : undefined,
+  });
+}
+
+export function diagnostic(error) {
+  return [
+    category(error),
+    boundaries.has(error?.workspaceBoundary) && `boundary=${error.workspaceBoundary}`,
+    validHttpStatus(error?.status) && `http_status=${error.status}`,
+    oauthErrors.has(error?.oauthError) && `oauth_error=${error.oauthError}`,
+  ].filter(Boolean).join(' ');
+}
+
 /** @returns {never} */
 export function fail(workspaceCategory) { throw Object.assign(new Error('Google Workspace unavailable'), { workspaceCategory }); }
 export function message(error) {

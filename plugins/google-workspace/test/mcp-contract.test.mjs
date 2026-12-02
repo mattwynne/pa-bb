@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { diagnostic } from '../diagnostic.mjs';
 import { createMcpAdapter } from '../adapters/mcp.mjs';
 import { MemoryMcp } from '../testing/memory-mcp.mjs';
 import { tools, richResult, googleRpc } from './support/mcp-fixture.mjs';
@@ -59,3 +60,26 @@ test('real adapter uses selected bearer token only on the fixed MCP endpoint', a
     assert.equal(http.requests.filter(r => r.body.method === 'tools/list').length, 2, 'catalogue paging exercised through the SDK');
   } finally { await port.close(); }
 });
+
+for (const [method, boundary] of [['initialize', 'mcp_connect'], ['tools/call', 'mcp_tool']]) {
+  test(`real adapter reports an HTTP auth failure during ${method} without provider content`, async () => {
+    const http = googleRpc();
+    const port = createMcpAdapter({
+      endpoint: async () => new URL('http://127.0.0.1:8765/mcp'),
+      fetchImpl: async (url, init) => {
+        if (init?.body && JSON.parse(init.body).method === method) {
+          return new Response('PRIVATE_PROVIDER_SENTINEL', { status: 401 });
+        }
+        return http.fetch(url, init);
+      },
+    });
+    try {
+      const call = { name: 'get_events', arguments: { query: 'PRIVATE_QUERY' } };
+      await assert.rejects(port.callTool('PRIVATE_TOKEN', call), error => {
+        assert.equal(diagnostic(error), `authorization boundary=${boundary} http_status=401`);
+        assert.doesNotMatch(JSON.stringify(error) + error.message, /PRIVATE_/);
+        return true;
+      });
+    } finally { await port.close(); }
+  });
+}

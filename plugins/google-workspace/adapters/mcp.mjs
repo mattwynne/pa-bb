@@ -1,4 +1,5 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { category, failureAt } from '../diagnostic.mjs';
 
 // Implements the core's MCP port. SDK/HTTP details stay outside the application.
 export function createMcpAdapter({ endpoint, fetchImpl = fetch, closeRuntime = async () => {} }) {
@@ -7,17 +8,30 @@ export function createMcpAdapter({ endpoint, fetchImpl = fetch, closeRuntime = a
   async function using(token, options, action) {
     options.signal?.throwIfAborted();
     if (closed) throw new Error('MCP connection closed');
-    const url = await endpoint();
+    let url;
+    try { url = await endpoint(); }
+    catch (error) { throw failureAt('workspace_runtime', error); }
     options.signal?.throwIfAborted();
+    let boundary = 'mcp_connect', authStatus;
     const transport = new StreamableHTTPClientTransport(url, {
       requestInit: { headers: { authorization: `Bearer ${token}` } }, onInsufficientScope: 'throw',
-      fetch: (input, init) => fetchImpl(input, { ...init, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(60_000), ...[init?.signal, options.signal].filter(Boolean)]) }),
+      async fetch(input, init) {
+        const response = await fetchImpl(input, { ...init, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(60_000), ...[init?.signal, options.signal].filter(Boolean)]) });
+        if (response.status === 401 || response.status === 403) authStatus = response.status;
+        return response;
+      },
     });
     const client = new Client({ name: 'bb-google-workspace', version: '0.1.0' });
     clients.add(client);
     try {
       await client.connect(transport, { timeout: 15_000, signal: options.signal });
+      boundary = 'mcp_tool';
+      authStatus = undefined;
       return await action(client);
+    } catch (error) {
+      const status = error?.status ?? authStatus;
+      const failure = category(error) === 'unavailable' && authStatus && status === authStatus ? { status } : error;
+      throw failureAt(boundary, failure, { status });
     } finally { clients.delete(client); await client.close().catch(() => {}); }
   }
   return {

@@ -153,14 +153,23 @@ test('tool and discovery failures produce bounded diagnostics without provider o
   try {
     await w.connect();
     w.mcp.handler = () => { throw new Error('PRIVATE_CONTENT SECRET_ACCESS SECRET_CODE'); };
-    const result = await w.host.harness.behavior.callAgentTool('gworkspace_call_tool', { name: 'modify_doc_text', arguments: { account: 'alice@example.test' } });
+    const call = (name) => w.host.harness.behavior.callAgentTool('gworkspace_call_tool', {
+      name, arguments: { account: 'alice@example.test' },
+    });
+    const result = await call('modify_doc_text');
     assert.equal(result.isError, true);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CONTENT|SECRET/);
+    w.mcp.handler = () => { throw Object.assign(new Error('PRIVATE_CONTENT'), { workspaceBoundary: 'mcp_connect', status: 401 }); };
+    const authFailure = await call('modify_doc_text');
+    assert.equal(authFailure.isError, true);
+    assert.match(authFailure.content[0].text, /authorization is unavailable/);
+    await call('PRIVATE_CONTENT');
     w.mcp.listTools = async () => { throw new Error('PRIVATE_CONTENT SECRET_REFRESH'); };
     assert.deepEqual(await w.rpc('refresh'), { ready: false });
     assert.equal((await w.selected()).tools.length, 5, 'only built-in tools remain after failed discovery');
     const logs = JSON.stringify(w.host.harness.inspection.logEntries);
-    assert.match(logs, /tool_call/); assert.match(logs, /catalogue_discovery/);
+    assert.match(logs, /tool_call authorization boundary=mcp_connect http_status=401 tool=modify_doc_text/);
+    assert.match(logs, /catalogue_discovery/);
     assert.doesNotMatch(logs, /PRIVATE_CONTENT|SECRET|alice@example|recipient@example/);
   } finally { await w.close(); }
 });

@@ -12,7 +12,7 @@ import { createBbStore } from './adapters/bb-store.mjs';
 import { createGoogleOAuth } from './adapters/google-oauth.mjs';
 import { createMcpAdapter } from './adapters/mcp.mjs';
 import { createRuntime } from './adapters/runtime.mjs';
-import { category, message } from './diagnostic.mjs';
+import { category, diagnostic, message } from './diagnostic.mjs';
 import { resultFor } from './adapters/bb-result.mjs';
 
 // Composition root. Tests substitute external ports, not application behaviour.
@@ -24,7 +24,8 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
   const store = createBbStore(bb.storage.database(), (...args: any[]) => (bb.storage.migrate as any)(...args));
   const lifetime = new AbortController(), registered = new Set<string>();
   let lastError: string | null = null;
-  const diagnose = (stage: string, error: unknown) => bb.log.warn(`Google Workspace ${stage} ${category(error)}`);
+  const diagnose = (stage: string, error: unknown, tool?: string) =>
+    bb.log.warn(`Google Workspace ${stage} ${diagnostic(error)}${tool ? ` tool=${tool}` : ''}`);
   const callbackUrl = () => {
     const origin = bb.server.experimental_appUrl;
     if (!origin?.startsWith('https://')) throw Object.assign(new Error('Configure an HTTPS BB address'), { workspaceCategory: 'configuration' });
@@ -35,12 +36,16 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
   const mcp = ports.mcp || createMcpAdapter({ endpoint: () => runtime.start(), closeRuntime: () => runtime.close() });
   const workspace = createWorkspace({ accounts: auth, mcp });
   async function call(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
+    const diagnoseCall = (error: unknown) => {
+      const knownTool = workspace.tools().find(tool => tool.name === name || tool.upstream === name)?.upstream;
+      diagnose('tool_call', error, knownTool && /^[a-zA-Z0-9_-]{1,80}$/.test(knownTool) ? knownTool : undefined);
+    };
     try {
       const result = await workspace.call(name, args, { signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal });
-      if (result.isError) diagnose('tool_call', { workspaceCategory: 'provider_error' });
+      if (result.isError) diagnoseCall({ workspaceCategory: 'provider_error', workspaceBoundary: 'mcp_tool' });
       return resultFor(result);
     } catch (error) {
-      diagnose('tool_call', error);
+      diagnoseCall(error);
       return { content: [{ type: 'text' as const, text: message(error) }], isError: true };
     }
   }
