@@ -233,7 +233,7 @@ test('invalid callback is rejected and secrets are never logged', async () => {
   } finally { await w.close(); }
 });
 
-test('Email reuses the exact Gmail connection with read-only calls and safe failures', async () => {
+async function checkArchiveReads(pluginId) {
   const requests = [];
   let rejected = false;
   let raw = Buffer.from('PRIVATE_GMAIL_BODY').toString('base64url');
@@ -247,11 +247,14 @@ test('Email reuses the exact Gmail connection with read-only calls and safe fail
     }
     return Response.json({ id: 'm1', raw });
   } });
-  const caller = { experimental_caller: { kind: 'plugin', pluginId: 'email' } };
+  const caller = { experimental_caller: { kind: 'plugin', pluginId } };
   const call = (method, input) => w.host.harness.behavior.callRpc(method, input, caller);
   try {
     await w.connect();
     await assert.rejects(w.rpc('emailArchiveAccounts'), { code: 'forbidden' });
+    await assert.rejects(w.host.harness.behavior.callRpc('emailArchiveAccounts', null, {
+      experimental_caller: { kind: 'plugin', pluginId: 'email-unsubscribe' },
+    }), { code: 'forbidden' });
     let accounts = await call('emailArchiveAccounts', null);
     assert.deepEqual(accounts, [{ id: 'alice-id', email: 'alice@example.test' }]);
     assert.deepEqual(await call('emailArchivePage', { accountId: 'alice-id', cursor: null }), { ids: ['m1'], next: 'next' });
@@ -283,7 +286,11 @@ test('Email reuses the exact Gmail connection with read-only calls and safe fail
     await assert.rejects(call('emailArchivePage', { accountId: 'alice-id', cursor: null }), /Gmail archive read failed/);
     assert.equal(requests.length, 6);
   } finally { await w.close(); }
-});
+}
+
+for (const pluginId of ['email', 'msgvault']) {
+  test(`${pluginId} reuses the exact Gmail connection with read-only calls and safe failures`, () => checkArchiveReads(pluginId));
+}
 
 const correspondenceUrl = 'https://mail.google.com/mail/?authuser=alice%40example.test#all/beef';
 const threadMessage = (id, labelIds) => ({
