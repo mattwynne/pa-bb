@@ -39,19 +39,48 @@ async function fingerprint(directory) {
   return hash.digest('hex');
 }
 
-// Caller must have disabled the installations, drained MsgVault and stopped BB.
-// This moves only plugin-owned state. BB's host database is never opened.
-export async function transferArchiveState(dataDir, direction) {
-  if (direction !== 'forward' && direction !== 'rollback') throw new Error('invalidDirection');
+async function verifyLegacyOrigin(candidate, legacy) {
+  const origin = join(candidate, '.email-migration');
+  if (!(await stat(origin))?.isFile() || !(await stat(join(legacy, 'data.db')))?.isFile() ||
+      await readFile(origin, 'utf8') !== await fingerprint(legacy)) {
+    throw new Error('rollbackOriginChanged');
+  }
+}
+
+async function withArchiveLock(dataDir, operation) {
   const root = join(await realpath(dataDir), 'plugins');
   if (!(await lstat(root)).isDirectory()) throw new Error('unsafeStorageRoot');
-  const forward = direction === 'forward';
-  const source = join(root, forward ? 'email' : 'msgvault');
-  const target = join(root, forward ? 'msgvault' : 'email');
-  const receipt = '.email-migration';
   const lock = join(root, '.msgvault-migration-lock');
   await mkdir(lock, { mode: 0o700 });
-  try {
+  try { return await operation(root); }
+  finally { await rmdir(lock); }
+}
+
+// Call after verifying the active candidate and while the legacy plugin remains disabled.
+export async function retainOriginal(dataDir) {
+  return withArchiveLock(dataDir, async root => {
+    const legacy = join(root, 'email');
+    const candidate = join(root, 'msgvault');
+    if (!(await stat(legacy))?.isDirectory() || !(await stat(candidate))?.isDirectory()) {
+      throw new Error('sourceMissing');
+    }
+    await verifyLegacyOrigin(candidate, legacy);
+    const backup = await mkdtemp(join(root, '..', 'msgvault-recovery-'));
+    const retained = join(backup, 'email');
+    await rename(legacy, retained);
+    await verifyLegacyOrigin(candidate, retained);
+    return backup;
+  });
+}
+
+// Caller must have disabled the installations, drained MsgVault and stopped BB.
+// This transfers only plugin-owned state. BB's host database is never opened.
+export async function transferArchiveState(dataDir, direction) {
+  if (!['forward', 'rollback', 'rollback-move'].includes(direction)) throw new Error('invalidDirection');
+  return withArchiveLock(dataDir, async root => {
+    const forward = direction === 'forward';
+    const source = join(root, forward ? 'email' : 'msgvault');
+    const target = join(root, forward ? 'msgvault' : 'email');
     if (!(await stat(source))?.isDirectory() || !(await stat(join(source, 'data.db')))?.isFile()) {
       throw new Error('sourceMissing');
     }
@@ -65,28 +94,22 @@ export async function transferArchiveState(dataDir, direction) {
       if (wal && (!wal.isFile() || wal.size !== 0)) throw new Error('databaseStillOpen');
       if (await stat(join(path, 'data.db-shm'))) throw new Error('databaseStillOpen');
     }
-    if (!forward) {
-      const origin = join(source, receipt);
-      const oldDb = join(target, 'data.db');
-      if (!(await stat(origin))?.isFile() || !(await stat(oldDb))?.isFile() ||
-          await readFile(origin, 'utf8') !== await fingerprint(target)) {
-        throw new Error('rollbackOriginChanged');
-      }
-    }
-    const before = await fingerprint(source);
+    if (!forward) await verifyLegacyOrigin(source, target);
     const work = await mkdtemp(join(root, '.msgvault-migration-'));
-    const staged = join(work, 'verified-copy');
-    await mkdir(staged, { mode: 0o700 });
-    for (const name of stateEntries) {
-      const path = join(source, name);
-      if (!await stat(path)) continue;
-      // MsgVault's analytics manifest compares file mtimes at nanosecond
-      // precision. Node's timestamp-preserving copy loses that precision.
-      await execute('cp', ['-pPR', path, join(staged, name)], { maxBuffer: 16 * 1024 });
-    }
-    if (before !== await fingerprint(staged)) throw new Error('verificationFailed');
-    if (forward) {
-      await writeFile(join(staged, receipt), before, { mode: 0o600, flag: 'wx' });
+    const staged = direction === 'rollback-move' ? source : join(work, 'verified-copy');
+    if (staged !== source) {
+      const before = await fingerprint(source);
+      await mkdir(staged, { mode: 0o700 });
+      for (const name of stateEntries) {
+        const path = join(source, name);
+        if (!await stat(path)) continue;
+        // MsgVault verifies the analytics file mtimes at nanosecond precision.
+        await execute('cp', ['-pPR', path, join(staged, name)], { maxBuffer: 16 * 1024 });
+      }
+      if (before !== await fingerprint(staged)) throw new Error('verificationFailed');
+      if (forward) {
+        await writeFile(join(staged, '.email-migration'), before, { mode: 0o600, flag: 'wx' });
+      }
     }
     // Preserve the original installation's directory when rolling back newer
     // changes. Keep it beside the staged copy for interrupted recovery.
@@ -98,20 +121,25 @@ export async function transferArchiveState(dataDir, direction) {
       throw error;
     }
     if (forward) await rmdir(work);
-  } finally {
-    await rmdir(lock);
-  }
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [offline, direction, dataDir, ...extra] = process.argv.slice(2);
-  if (offline !== '--offline' || !dataDir || extra.length || !['forward', 'rollback'].includes(direction)) {
-    console.error('Usage: node archive-state.mjs --offline forward|rollback <BB data directory>');
+  if (!dataDir || extra.length ||
+      !(offline === '--offline' && ['forward', 'rollback', 'rollback-move'].includes(direction) ||
+        offline === '--legacy-disabled' && direction === 'retain-original')) {
+    console.error('Usage: node archive-state.mjs --offline forward|rollback|rollback-move <BB data directory>');
+    console.error('       node archive-state.mjs --legacy-disabled retain-original <BB data directory>');
     process.exitCode = 2;
   } else {
     try {
-      await transferArchiveState(dataDir, direction);
-      console.log('Verified MsgVault archive copy published.');
+      if (direction === 'retain-original') {
+        console.log(await retainOriginal(dataDir));
+      } else {
+        await transferArchiveState(dataDir, direction);
+        console.log('Verified MsgVault archive transfer completed.');
+      }
     } catch (error) {
       const known = ['unsafeStorageRoot', 'sourceMissing', 'destinationExists', 'rollbackOriginalMissing', 'rollbackOriginChanged',
         'databaseStillOpen', 'verificationFailed', 'unsupportedEntry'];

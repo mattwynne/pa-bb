@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
-import { transferArchiveState } from '../migration/archive-state.mjs';
+import { retainOriginal, transferArchiveState } from '../migration/archive-state.mjs';
 import { MsgVault } from '../msgvault.ts';
 
 const app = process.env.BB_REVIEW_APP_ROOT;
@@ -88,6 +88,18 @@ async function capabilities(id) {
   const row = (result.plugins ?? result).find(plugin => plugin.id === id);
   assert.equal(row.status, 'running', row.statusDetail ?? id);
   return row.capabilities.filter(capability => capability.kind === 'agent-tool').map(capability => capability.id).sort();
+}
+async function enable(id) {
+  const receipt = await cli('plugin', 'enable', id);
+  assert.equal(receipt.plugin.enabled, true);
+  // BB can still be finishing startup after the listener opens.
+  const result = await cli('plugin', 'list');
+  const current = (result.plugins ?? result).find(plugin => plugin.id === id);
+  if (current.status !== 'running') await cli('plugin', 'reload', id);
+  await eventually(async () => {
+    const result = await cli('plugin', 'list');
+    return (result.plugins ?? result).find(plugin => plugin.id === id)?.status;
+  }, status => status === 'running');
 }
 async function bookkeeping(id) {
   // Opening a WAL database, even read-only, can create new sidecar files.
@@ -287,30 +299,27 @@ try {
   assert.equal(updated.messages.length, original.messages.length + 1);
   const afterResume = await inspectArchive('msgvault', identifiers);
   assert.ok(afterResume.resumed);
-  await transferArchiveState(data, 'rollback');
+  await transferArchiveState(data, 'rollback-move');
   assert.deepEqual(await bookkeeping('email'), updated);
-  assert.deepEqual(await bookkeeping('msgvault'), updated);
+  await assert.rejects(lstat(stateDir('msgvault')), { code: 'ENOENT' });
   assert.deepEqual(await inspectArchive('email', identifiers), afterResume);
   const recovery = (await readdir(join(data, 'plugins'))).filter(name => name.startsWith('.msgvault-migration-'));
   assert.equal(recovery.length, 1);
   assert.ok((await lstat(join(data, 'plugins', recovery[0], 'original-email', 'data.db'))).isFile());
   await start();
-  const enabled = await cli('plugin', 'enable', 'email');
-  assert.equal(enabled.plugin.enabled, true, JSON.stringify({
-    status: enabled.plugin.status, detail: enabled.plugin.statusDetail, enabled: enabled.plugin.enabled,
-  }));
-  if (enabled.plugin.status === 'disabled') await cli('plugin', 'reload', 'email');
+  await enable('email');
   assert.deepEqual(await capabilities('email'), tools);
   const final = await rpc('email', 'status');
   assert.equal(final.accounts.find(account => account.key === key('primary')).indexed, 2);
   assert.equal(final.accounts.find(account => account.key === key('paused')).phase, 'paused');
 
   await disable('email');
-  const backup = join(data, 'archive-recovery');
-  await rename(stateDir('email'), backup);
+  await stop();
+  await transferArchiveState(data, 'forward');
+  await start();
+  const backup = join(await retainOriginal(data), 'email');
   const backupDatabase = await readFile(join(backup, 'data.db'));
-  const restarted = await cli('plugin', 'enable', 'msgvault');
-  if (restarted.plugin.status === 'disabled') await cli('plugin', 'reload', 'msgvault');
+  await enable('msgvault');
   assert.deepEqual(await capabilities('msgvault'), tools);
   await cli('plugin', 'remove', 'email');
   const inventory = await cli('plugin', 'list');
