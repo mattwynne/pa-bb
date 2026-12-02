@@ -32,4 +32,17 @@ test('MsgVault imports, deduplicates, searches isolated archives, and returns re
   const email = await vault.read(first, found[0].id, signal);
   assert.match(email.body, /orangepenguin/);
   assert.equal(email.to[0].email, 'receiver@example.test');
+
+  const tools = await vault.nativeTools(first, signal);
+  assert.ok(tools.some(tool => tool.name === 'search_people' && !tool.write));
+  assert.ok(tools.some(tool => tool.name === 'promote_person' && tool.write));
+  assert.equal(new Set(tools.map(tool => tool.name)).size, tools.length);
+
+  const stats = await vault.nativeCall(first, signal, 'get_stats', {}, false);
+  assert.ok(stats?.content.length);
+  const people = await vault.nativeCall(first, signal, 'search_people', { query: 'sender@example.test' }, false);
+  assert.equal(people?.isError, undefined);
+  assert.match(JSON.stringify(people), /display_name.*Sender/);
+  assert.equal(await vault.nativeCall(first, signal, 'promote_person', {}, false), null);
+  assert.equal(await vault.nativeCall(first, signal, 'get_stats', {}, true), null);
 });

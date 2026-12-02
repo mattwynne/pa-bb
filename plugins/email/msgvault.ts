@@ -1,13 +1,14 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
 const execute = promisify(execFile);
-const settings = `[server]
+const previousSettings = `[server]
 bind_addr = "127.0.0.1"
 daemon_auto_start = false
 daemon_auto_restart = "never"
@@ -17,9 +18,17 @@ api_key_file = "api-key"
 engine = "sql"
 auto_build_cache = false
 `;
+const settings = previousSettings.replace('engine = "sql"', 'engine = "auto"')
+  .replace('auto_build_cache = false', 'auto_build_cache = true');
 const globals = (home: string) => ['--home', home, '--config', join(home, 'bb.toml'), '--no-log-file', '--log-level', 'error'];
 const outputLimit = 2 * 1024 * 1024;
 const cmd = 'msgvault';
+const nativeWriteOptions = [
+  '--mcp-allow-writes', '--mcp-allow-profile-writes', '--mcp-allow-curated-writes',
+  '--mcp-allow-person-merges', '--mcp-allow-identity-decisions', '--mcp-allow-identity-scoring',
+  '--mcp-allow-carddav-writes', '--mcp-allow-calendar-writes', '--mcp-allow-source-writes',
+  '--mcp-allow-import-writes', '--mcp-allow-kata-writes', '--mcp-allow-loop-writes',
+];
 const positiveId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const previews = z.array(z.object({
   id: positiveId,
@@ -46,7 +55,7 @@ export class VaultError extends Error {
   }
 }
 
-type Daemon = { child: ChildProcess; ready: Promise<void>; users: number; idle?: NodeJS.Timeout; exited: Promise<void> };
+type Daemon = { child: ChildProcess; ready: Promise<string>; users: number; idle?: NodeJS.Timeout; exited: Promise<void> };
 
 export class MsgVault {
   private daemons = new Map<string, Daemon>();
@@ -82,12 +91,22 @@ export class MsgVault {
       try { await writeFile(join(home, name), content, { mode: 0o600, flag: 'wx' }); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     }
+    const config = join(home, 'bb.toml');
+    if (await readFile(config, 'utf8') === previousSettings) {
+      const temporary = join(home, `.bb.toml.${randomBytes(8).toString('hex')}`);
+      try {
+        await writeFile(temporary, settings, { mode: 0o600, flag: 'wx' });
+        await rename(temporary, config);
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    }
   }
 
   private async start(home: string) {
     await this.initialize(home);
     this.lifetime.signal.throwIfAborted();
-    const child = spawn(cmd, [...globals(home), 'serve'], {
+    const child = spawn(cmd, [...globals(home), 'serve', ...nativeWriteOptions], {
       cwd: home, env: this.env(home), stdio: 'ignore',
     });
     let finished = false;
@@ -106,8 +125,8 @@ export class MsgVault {
       while (!finished) {
         signal.throwIfAborted();
         const status = await this.local(home, ['daemon', 'status'], signal, 2000).catch(() => '');
-        if (status.startsWith('msgvault running at http://127.0.0.1:') &&
-          status.split('\n').includes('  pid:     ' + child.pid)) return;
+        const endpoint = /^msgvault running at (http:\/\/127\.0\.0\.1:[0-9]+)\r?\n/.exec(status)?.[1];
+        if (endpoint && status.split('\n').includes('  pid:     ' + child.pid)) return endpoint;
         await delay(100, undefined, { signal });
       }
       throw new VaultError('startup');
@@ -141,7 +160,7 @@ export class MsgVault {
     try { await daemon.exited; } finally { clearTimeout(timer); }
   }
 
-  private async run(home: string, args: string[], requested: AbortSignal, timeout: number, maxBuffer?: number) {
+  private async withDaemon<T>(home: string, requested: AbortSignal, operation: (endpoint: string, signal: AbortSignal) => Promise<T>) {
     const signal = AbortSignal.any([requested, this.lifetime.signal]);
     signal.throwIfAborted();
     let daemon: Daemon;
@@ -150,16 +169,75 @@ export class MsgVault {
     clearTimeout(daemon.idle);
     daemon.users++;
     try {
-      await daemon.ready;
+      const endpoint = await daemon.ready;
       signal.throwIfAborted();
-      try { return await this.local(home, ['--local', ...args], signal, timeout, maxBuffer); }
-      catch { throw new VaultError('command'); }
+      return await operation(endpoint, signal);
     } finally {
       if (--daemon.users === 0 && !this.lifetime.signal.aborted) {
         daemon.idle = setTimeout(() => { void this.stop(daemon).catch(() => this.diagnose('shutdown')); }, 90_000);
         daemon.idle.unref();
       }
     }
+  }
+
+  private run(home: string, args: string[], requested: AbortSignal, timeout: number, maxBuffer?: number) {
+    return this.withDaemon(home, requested, async (_endpoint, signal) => {
+      try { return await this.local(home, ['--local', ...args], signal, timeout, maxBuffer); }
+      catch { throw new VaultError('command'); }
+    });
+  }
+
+  private mcp<T>(home: string, requested: AbortSignal, path: '/mcp' | '/mcp/writes', operation: (client: Client, signal: AbortSignal) => Promise<T>) {
+    return this.withDaemon(home, requested, async (endpoint, signal) => {
+      const token = (await readFile(join(home, 'api-key'), 'utf8')).trim();
+      if (!/^[a-f0-9]{64}$/.test(token)) throw new VaultError('response');
+      const client = new Client({ name: 'BB MsgVault', version: '1' });
+      const transport = new StreamableHTTPClientTransport(new URL(path, endpoint), {
+        requestInit: { headers: { authorization: `Bearer ${token}` }, redirect: 'error' },
+      });
+      try {
+        await client.connect(transport, { timeout: 5000 });
+        signal.throwIfAborted();
+        return await operation(client, signal);
+      } finally {
+        await client.close().catch(() => {});
+      }
+    });
+  }
+
+  async nativeTools(home: string, signal: AbortSignal) {
+    const [reads, available] = await Promise.all([
+      this.mcp(home, signal, '/mcp', async (client, signal) => (await client.listTools(undefined, { signal })).tools),
+      this.mcp(home, signal, '/mcp/writes', async (client, signal) => (await client.listTools(undefined, { signal })).tools),
+    ]);
+    const readNames = new Set(reads.map(tool => tool.name));
+    return [
+      ...reads.map(tool => ({ ...tool, write: false })),
+      ...available.filter(tool => !readNames.has(tool.name)).map(tool => ({
+        ...tool,
+        description: tool.name === 'export_attachment'
+          ? `${tool.description ?? ''} Pass a filename as destination. BB saves it in a private export directory for the selected archive.`
+          : tool.description,
+        write: true,
+      })),
+    ];
+  }
+
+  async nativeCall(home: string, signal: AbortSignal, name: string, args: Record<string, unknown>, write: boolean) {
+    const catalog = await this.nativeTools(home, signal);
+    if (!catalog.some(tool => tool.name === name && tool.write === write)) return null;
+    return this.mcp(home, signal, write ? '/mcp/writes' : '/mcp', async (client, signal) => {
+      if (name === 'export_attachment') {
+        const { destination } = args;
+        if (typeof destination !== 'string' || !destination || destination === '.' || destination === '..' ||
+          destination.length > 255 || /[\\/\x00-\x1f\x7f]/.test(destination)) {
+          return { content: [{ type: 'text' as const, text: 'Pass a filename as the attachment export destination.' }], isError: true };
+        }
+        const directory = await mkdtemp(join(home, 'export-'));
+        args = { ...args, destination: join(directory, destination) };
+      }
+      return client.callTool({ name, arguments: args }, { signal });
+    });
   }
 
   async import(home: string, source: string, folder: string, count: number, signal: AbortSignal) {

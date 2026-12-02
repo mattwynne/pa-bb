@@ -1,6 +1,6 @@
 # MsgVault
 
-Search mail from selected Google Workspace Gmail accounts and the authenticated primary Fastmail account in a local [MsgVault](https://www.msgvault.io/) archive.
+Archive mail from selected Google Workspace Gmail accounts and the authenticated primary Fastmail account in a local [MsgVault](https://www.msgvault.io/) archive.
 
 ## Setup
 
@@ -13,6 +13,14 @@ The provider plugins keep the credentials and make read-only Gmail and JMAP call
 Scans run again six hours after completing. Search is available during the initial scan as soon as mail has been imported. The archive captures raw messages up to 32 MiB, including their original MIME. It provides text search and bounded plain-text reads, and does not mirror provider folders, label changes, or deletions. Messages larger than the cap are counted separately in settings. Provider messages that disappear during the scan may be omitted. Attachments are kept inside their original messages. Search and message reads return text.
 
 ## Agent tools
+
+- `msgvault_list_archives` identifies selected BB archives and their scan status.
+- `msgvault_list_tools` discovers MsgVault’s native MCP tools and input schemas for an exact archive. The catalog includes the upstream documentation tool, `msgvault.skills`.
+- `msgvault_call_tool` calls a listed tool using its exact name and arguments. Use the catalog’s `write` value and the same archive key. IDs for messages, participants, and people are local to that archive. Get the user’s authorization for the specific operation before making a write.
+
+BB connects to each selected archive’s local MsgVault daemon. Its credentials stay on the BB server and agents use the existing account selection. The catalog reflects the installed MsgVault version, daemon capabilities and feature configuration. MsgVault builds the analytics cache for BB-generated configurations. Features such as visual similarity search and profile enrichment still depend on their own provider and index setup.
+
+Existing mail tools remain available:
 
 - `email_indexed_accounts` lists the selected accounts and scan coverage.
 - `email_search` accepts terms, phrases and [MsgVault search operators](https://www.msgvault.io/docs/cli-reference/#search), such as `subject:invoice after:2026-01-01`. It can search across selected accounts or use an exact account key from the inventory. Output includes a bounded preview and an indication of incomplete coverage.
