@@ -28,7 +28,7 @@ Photos checks membership, posting permission and gallery visibility before uploa
 
 Journal shares automatically include GPS when available. The raw `social.grain.photo` record has a `location` extension of type `community.lexicon.location.geo`, with WGS84 latitude and longitude as decimal strings. The gallery’s `location.value` is the resolution-9 H3 cell of the first geotagged photo in share order. Exact coordinates are visible to the audience that can read the photo record, including anyone for public shares. BB checks the Apple preview first and attempts a bounded original read when the preview has no usable GPS.
 
-The **Gallery location** row in the composer previews the first geotagged photo’s coordinates. Open **Per-photo locations** to see the result for each photo in share order.
+The **Gallery location** row in the composer shows a rounded preview of the first geotagged photo’s coordinates. Expand the row to see individual results in share order.
 
 If BB cannot confirm a share, choose **Check share status** or look for it at the destination in Grain. BB checks the corresponding group or profile feed and keeps the attempt pending until it can confirm a match. A clear validation refusal reports that nothing was posted.
 

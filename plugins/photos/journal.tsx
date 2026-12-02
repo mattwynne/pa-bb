@@ -47,6 +47,13 @@ function Preview({ photo, decorative = false }: { photo: Selection; decorative?:
 
 type LocationReply = z.infer<typeof rpcContract.galleryLocations.output>;
 
+function formatCoordinates({ latitude, longitude }: { latitude: string; longitude: string }, digits: number) {
+  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: digits });
+  const lat = Number(latitude);
+  const lon = Number(longitude);
+  return `${format.format(Math.abs(lat))}° ${lat < 0 ? 'S' : 'N'}, ${format.format(Math.abs(lon))}° ${lon < 0 ? 'W' : 'E'}`;
+}
+
 function GalleryLocations({ rpc, photos }: { rpc: Rpc; photos: Selection[] }) {
   const selection = useMemo(() => ({ library: photos[0].library, ids: photos.map(photo => photo.asset.id) }), [photos]);
   const [reply, setReply] = useState<LocationReply>();
@@ -63,20 +70,33 @@ function GalleryLocations({ rpc, photos }: { rpc: Rpc; photos: Selection[] }) {
   const tagged = locations.filter(location => location !== null && location !== 'unavailable');
   const first = tagged[0];
   const incomplete = locations.includes('unavailable');
-  const summary = !reply ? 'Checking photo locations…'
-    : !reply.ok ? reply.error
-    : first ? `${first.latitude}, ${first.longitude}`
-    : incomplete ? 'Couldn’t confirm a photo location.' : 'No GPS found in the selected photos.';
+  const summary = !reply ? 'Checking…'
+    : !reply.ok || (!first && incomplete) ? 'Couldn’t check GPS'
+    : first ? formatCoordinates(first, 2) : 'No GPS found';
+  const expandable = locations.length > 1 && (Boolean(first) || incomplete);
+  const row = <>
+    <span className="pa-journal__location-icon" aria-hidden="true"><span /></span>
+    <span className="pa-journal__location-label">
+      <strong>Gallery location</strong>
+      {first && <small>Exact GPS{photos.length > 1 && ` · ${tagged.length} of ${photos.length}`}</small>}
+    </span>
+    <span className="pa-journal__location-value" role="status">{summary}</span>
+  </>;
   return <section className="pa-journal__location" aria-label="Gallery location">
-    <div className="pa-journal__location-heading"><strong>Gallery location</strong><span role="status">{summary}</span></div>
-    {first && <p>{tagged.length === 1 ? '1 photo has GPS. Sharing includes exact coordinates.' : `${tagged.length} photos have GPS. Sharing includes exact coordinates.`}
-      {incomplete && ' Some photo locations couldn’t be checked.'}</p>}
-    {first && locations.length > 1 && <details>
-      <summary>Per-photo locations</summary>
-      <ol>{locations.map((location, index) => <li key={selection.ids[index]}>
-        {location === 'unavailable' ? 'Couldn’t check' : location ? `${location.latitude}, ${location.longitude}` : 'No GPS found'}
-      </li>)}</ol>
-    </details>}
+    {expandable ? <details>
+      <summary className="pa-journal__location-row" aria-label="Gallery location, per-photo locations">
+        {row}<span className="pa-journal__location-chevron" aria-hidden="true" />
+      </summary>
+      <ol className="pa-journal__location-photos" aria-label="Per-photo locations">
+        {locations.map((location, index) => <li key={selection.ids[index]}>
+          <Preview photo={photos[index]} decorative />
+          <span>Photo {index + 1}</span>
+          <span className="pa-journal__location-value">
+            {location === 'unavailable' ? 'Couldn’t check GPS' : location ? formatCoordinates(location, 5) : 'No GPS found'}
+          </span>
+        </li>)}
+      </ol>
+    </details> : <div className="pa-journal__location-row">{row}</div>}
   </section>;
 }
 
