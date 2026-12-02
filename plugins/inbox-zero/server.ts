@@ -13,9 +13,9 @@ const isRelativePath = (path: string) => path === path.trim()
   && !/[:\\\\\x00-\x1f\x7f]/.test(path)
   && path.split('/').every(part => part && part !== '.' && part !== '..');
 
-const rulesNote = z.string().max(1024).refine(
-  path => path === '' || (isRelativePath(path) && path.endsWith('.md')),
-  'Enter the rules note path relative to the vault, including .md.',
+const rulesFolder = z.string().max(1024).refine(
+  path => path === '' || isRelativePath(path),
+  'Enter the rules folder path relative to the vault.',
 );
 const logFolder = z.string().max(1024).refine(
   path => path === '' || isRelativePath(path),
@@ -56,7 +56,7 @@ export default async function inboxZero(bb: BbPluginApi) {
     id => id === '' || Object.hasOwn(labels, id),
     'Choose a vault connected in Obsidian settings.',
   );
-  const config = z.object({ vaultId, rulesNote, logFolder }).strict();
+  const config = z.object({ vaultId, rulesFolder, logFolder }).strict();
   const settings = bb.settings.define({
     vaultId: {
       type: 'select',
@@ -67,12 +67,12 @@ export default async function inboxZero(bb: BbPluginApi) {
       default: noVault,
       experimental_schema: z.union([z.literal(noVault), vaultId]),
     },
-    rulesNote: {
+    rulesFolder: {
       type: 'string',
-      label: 'Shared rules note',
-      description: 'Path to a Markdown note inside that vault. Inbox Zero uses its rules for every mailbox it scans.',
+      label: 'Rules folder',
+      description: 'Path inside the vault containing the individual Inbox Zero rule notes.',
       default: '',
-      experimental_schema: rulesNote,
+      experimental_schema: rulesFolder,
     },
     logFolder: {
       type: 'string',
@@ -91,7 +91,7 @@ export default async function inboxZero(bb: BbPluginApi) {
       const folder = { logFolder: current.logFolder || null };
       return JSON.stringify(folderOnly ? folder : {
         vaultId: current.vaultId && current.vaultId !== noVault ? current.vaultId : null,
-        rulesNote: current.rulesNote || null,
+        rulesFolder: current.rulesFolder || null,
         ...folder,
       });
     } catch {
@@ -115,7 +115,7 @@ export default async function inboxZero(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name: 'inbox_zero_settings',
-    description: 'Read the Inbox Zero vault ID, shared rules note and decision log folder from BB Settings. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',
+    description: 'Read the Inbox Zero vault ID, rules folder and decision log folder from BB Settings. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',
     parameters: config.partial(),
     execute: changes => readOrSave(changes),
   });

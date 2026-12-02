@@ -76,18 +76,18 @@ test('setting failures report the operation without logging arguments or errors'
 test('vault and rules updates preserve the saved log folder and validate each field', async () => {
   const { tools, descriptors } = await settingsHarness();
   const tool = tools.inbox_zero_settings;
-  assert.deepEqual(JSON.parse(await tool.execute({})), { vaultId: null, rulesNote: null, logFolder: null });
+  assert.deepEqual(JSON.parse(await tool.execute({})), { vaultId: null, rulesFolder: null, logFolder: null });
 
-  for (const [key, invalid] of [['vaultId', 'invalid vault/path'], ['rulesNote', '../Rules.md'], ['rulesNote', 'Rules.txt']]) {
+  for (const [key, invalid] of [['vaultId', 'invalid vault/path'], ['rulesFolder', '../Rules'], ['rulesFolder', '/Rules']]) {
     assert.equal(descriptors[key].experimental_schema.safeParse(invalid).success, false);
     assert.equal(tool.parameters.safeParse({ [key]: invalid }).success, false);
   }
 
   await tools.inbox_zero_log_folder.execute({ logFolder: 'Agent Logs' });
-  const saved = { vaultId: 'vault-a', rulesNote: 'Reference/Shared Rules.md', logFolder: 'Agent Logs' };
-  assert.deepEqual(JSON.parse(await tool.execute({ vaultId: saved.vaultId, rulesNote: saved.rulesNote })), saved);
+  const saved = { vaultId: 'vault-a', rulesFolder: 'Reference/Mail Rules', logFolder: 'Agent Logs' };
+  assert.deepEqual(JSON.parse(await tool.execute({ vaultId: saved.vaultId, rulesFolder: saved.rulesFolder })), saved);
   assert.deepEqual(JSON.parse(await tool.execute({})), saved);
-  assert.deepEqual(JSON.parse(await tool.execute({ rulesNote: '' })), { ...saved, rulesNote: null });
+  assert.deepEqual(JSON.parse(await tool.execute({ rulesFolder: '' })), { ...saved, rulesFolder: null });
 });
 
 test('vault options use connected Obsidian names and allow clearing a selection', async () => {
