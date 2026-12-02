@@ -37,6 +37,20 @@
 }
 .pa-journal__filter-group + .pa-journal__filter-group { border-block-start: 1px solid var(--border); margin-block-start: .25rem; }
 .pa-journal__filter-group > :is(p, small) { display: block; padding: .4rem .55rem; margin: 0; color: var(--muted-foreground); font-size: .75rem; }
+.pa-journal__app-status {
+  display: flex; align-items: center; justify-content: space-between; gap: .4rem;
+  padding: .35rem .55rem; margin-block-end: .25rem; color: var(--muted-foreground);
+}
+.pa-journal__app-status small { font-size: .75rem; }
+.pa-journal__app-status[data-failed] { background: var(--muted); border-radius: .4rem; }
+.pa-journal__app-retry {
+  display: inline-flex; flex: none; align-items: center; gap: .3rem; min-height: 2.25rem; padding: 0 .45rem;
+  border: 1px solid var(--border); border-radius: .4rem; background: var(--background); color: var(--foreground);
+  font: inherit; font-size: .75rem; cursor: pointer;
+}
+.pa-journal__app-retry:hover { background: var(--accent); }
+.pa-journal__app-retry:focus-visible { outline: 2px solid var(--ring); }
+.pa-journal__app-retry svg { width: .875rem; height: .875rem; }
 .pa-journal__filter-choice {
   display: grid; grid-template-columns: 1rem minmax(0, 1fr) 1rem; align-items: center; gap: .55rem; width: 100%; min-height: 2.25rem;
   padding: .4rem .55rem; border: 0; border-radius: .4rem; background: none; color: inherit; font: inherit; font-size: .8125rem;

@@ -68,6 +68,7 @@ try {
     const settingsBase = mobileBase || base;
     const authorizationUrl = `${settingsBase}/grain-review-provider`;
     const page = await browser.newPage({ viewport: { width, height: (sharingOnly || receiptsOnly) && mobile ? 844 : 1000 },
+      colorScheme: libraryOnly && mobile ? 'dark' : undefined,
       hasTouch: mobile, isMobile: mobile && (sharingOnly || receiptsOnly), ignoreHTTPSErrors: Boolean(mobileBase), acceptDownloads: true });
     page.setDefaultTimeout(60_000);
     if (sharingOnly) {
@@ -136,7 +137,9 @@ try {
       } else if (method === 'photoSavedFrom') {
         appReads++;
         result = libraryOnly && appReads <= 2
-          ? { ok: true, apps: [], more: false, revision: 0, pending: 4, complete: false, failed: appReads === 1 }
+          ? { ok: true, apps: appReads === 1 ? Array.from({ length: 15 }, (_, i) => ({
+            id: `example.app-${i}`, name: `Saved Photos ${i + 1}`, count: 1,
+          })) : [], more: false, revision: 0, pending: 4, complete: false, failed: appReads === 1 }
           : { ok: true, apps: [{ id: 'example.social', name: 'Instagram', count: 2 }], more: false, revision: 1, pending: 0, complete: true, failed: false };
       } else if (method === 'photoAssets') {
         if (input.savedFrom) assert.equal(input.savedFrom, 'example.social');
@@ -424,8 +427,16 @@ try {
       await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
       await journal.getByText('4 items · Personal library', { exact: true }).waitFor();
       await filter.press('Enter');
-      await savedFrom.getByText('Couldn’t finish checking apps.').waitFor();
-      await savedFrom.getByRole('button', { name: 'Try again' }).press('Enter');
+      await savedFrom.getByRole('status').getByText('App results may be incomplete.').waitFor();
+      assert.equal(await savedFrom.getByRole('button', { name: /^Saved Photos / }).count(), 15);
+      const retryApps = savedFrom.getByRole('button', { name: 'Retry', exact: true });
+      assert.equal(await retryApps.evaluate(el => {
+        const button = el.getBoundingClientRect();
+        const menu = el.closest('.pa-journal__filters').getBoundingClientRect();
+        return button.top >= menu.top && button.bottom <= menu.bottom;
+      }), true);
+      await page.screenshot({ path: `${artifacts}/saved-from-error-${width}.png` });
+      await retryApps.press('Enter');
       assert.equal(await filter.evaluate(el => el === document.activeElement), true);
       const checking = savedFrom.getByText('Checking app history for 4 items. The first check takes longer for large libraries.');
       await checking.waitFor();

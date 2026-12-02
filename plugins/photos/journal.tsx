@@ -511,7 +511,8 @@ function LibraryView({ rpc, choices, initialView }: {
   const mixedSelection = selected.some(photo => photo.library !== selected[0].library);
   const libraryChoices = !album && choices.libraries.length > 1;
   const viewName = libraryChoices ? combined ? 'Both Libraries' : choices.libraries.find(item => item.id === view)?.name : null;
-  const appStatus = coverage === 'error' ? 'Couldn’t finish checking apps.'
+  const appStatus = coverage === 'error'
+    ? apps.length ? 'App results may be incomplete.' : 'Couldn’t load saved apps.'
     : coverage === 'loading' ? 'Loading saved apps…'
       : pendingApps > 0
         ? `Checking app history for ${pendingApps.toLocaleString()} ${pendingApps === 1 ? 'item' : 'items'}. The first check takes longer for large libraries.`
@@ -562,14 +563,19 @@ function LibraryView({ rpc, choices, initialView }: {
               </div>}
               {canFilter && <div className="pa-journal__filter-group" role="group" aria-label="Saved from">
                 <p>Saved from</p>
+                {coverage !== 'complete' && <div className="pa-journal__app-status" data-failed={coverage === 'error' || undefined}>
+                  <small role="status">{appStatus}</small>
+                  {coverage === 'error' && <button type="button" className="pa-journal__app-retry" onClick={retrySavedApps}>
+                    <Icon name="RotateCcw" aria-hidden="true" />
+                    Retry
+                  </button>}
+                </div>}
                 <FilterChoice icon="AppWindow" label="All apps" active={!filter} onClick={() => chooseApp(null)} />
                 {apps.map(app => <FilterChoice key={app.id} icon="AppWindow" active={filter?.id === app.id}
                   label={apps.some(other => other.name === app.name && other.id !== app.id) ? `${app.name} (${app.id})` : app.name}
                   onClick={() => chooseApp(app)} />)}
                 {moreApps && <FilterChoice icon="MoreHorizontal" label="More apps" onClick={() => setAppPages(n => n + 1)} />}
                 {coverage === 'complete' && !apps.length && <small>No saved apps found.</small>}
-                {coverage !== 'complete' && <small role="status">{appStatus}</small>}
-                {coverage === 'error' && <FilterChoice icon="RotateCw" label="Try again" onClick={retrySavedApps} />}
               </div>}
             </>}
           </div>
