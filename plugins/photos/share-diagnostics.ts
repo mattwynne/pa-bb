@@ -9,8 +9,8 @@ import type { DestinationSummary } from './destination.ts';
 import { GALLERY_LIMIT } from './share.ts';
 
 const historyLimit = 20;
-// Two renditions per photo can add a second fetch, encode, and ticket lookup.
-const stageLimit = 6 * GALLERY_LIMIT + 6;
+// A photo can use two preview attempts, an original metadata read, and an upload.
+const stageLimit = 8 * GALLERY_LIMIT + 6;
 const elapsedMs = (start: number) => Math.max(0, Math.round(performance.now() - start));
 const stageName = z.enum(['preflight', 'membership_check', 'rendition_tickets', 'photo_fetch',
   'photo_encode', 'photo_upload', 'destination_recheck', 'apply_writes', 'verification_read']);

@@ -26,6 +26,8 @@ Select up to 20 photos in order and choose **Make a gallery**. Add a title and o
 
 Photos checks membership, posting permission and gallery visibility before uploading to a group. It reads the large or medium Apple preview on the BB server and prepares a JPEG up to 2,000 pixels on its longest side and 1,000,000 bytes. Photos strips EXIF metadata when it re-encodes. Photos writes the gallery and its photo records together. For a group it uses the group’s pool. For your public profile it uses your own atproto repository.
 
+Journal shares automatically include GPS when available. The raw `social.grain.photo` record has a `location` extension of type `community.lexicon.location.geo`, with WGS84 latitude and longitude as decimal strings. The gallery’s `location.value` is the resolution-9 H3 cell of the first geotagged photo in share order. Exact coordinates are visible to the audience that can read the photo record, including anyone for public shares. BB checks the Apple preview first and attempts a bounded original read when the preview has no usable GPS.
+
 If BB cannot confirm a share, choose **Check share status** or look for it at the destination in Grain. BB checks the corresponding group or profile feed and keeps the attempt pending until it can confirm a match. A clear validation refusal reports that nothing was posted.
 
 **Recent shares** in Photos settings shows the date, destination, photo count, outcome, and operation ID for up to 20 recent operations. Use `photos_share_receipts` with an operation ID to read the matching stage timings, HTTP statuses, byte bands, and safe error details. The history is stored locally and includes status checks.

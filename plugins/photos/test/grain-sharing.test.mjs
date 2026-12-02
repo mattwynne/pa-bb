@@ -244,14 +244,43 @@ test('Apple large/medium tickets are streamed from BB loopback and JPEG output i
   const rendition = await prepare('library-fixture', ['b'], signal);
   assert.deepEqual((await rendition('b')).bytes, jpeg);
   assert.deepEqual(calls.map(call => [call.library, call.version, call.ids]), [
-    ['library-fixture', 'large', ['b']], ['library-fixture', 'medium', ['b']],
+    ['library-fixture', 'large', ['b']], ['library-fixture', 'medium', ['b']], ['library-fixture', 'original', ['b']],
   ]);
+});
+
+const vancouverLocation = { $type: 'community.lexicon.location.geo', latitude: '49.25', longitude: '-123.1' };
+
+test('GPS comes from the preview or a bounded original read, and upload JPEGs carry no EXIF', async () => {
+  const image = sharp({ create: { width: 32, height: 16, channels: 3, background: 'blue' } });
+  const preview = await image.clone().jpeg().toBuffer();
+  const tagged = await image.withExif({ IFD3: { GPSLatitudeRef: 'N', GPSLatitude: '49/1 15/1 0/1',
+    GPSLongitudeRef: 'W', GPSLongitude: '123/1 6/1 0/1', GPSMapDatum: 'WGS-84' } }).jpeg().toBuffer();
+
+  for (const source of ['preview', 'original', 'unavailable']) {
+    const fetched = [];
+    const prepare = appleRenditions({
+      base: () => 'http://127.0.0.1:4321',
+      tickets: async ({ version }) => ({ ok: true, tickets: { a: version } }),
+      fetcher: async url => {
+        const version = url.searchParams.get('ticket');
+        fetched.push(version);
+        if (version === 'original' && source === 'unavailable')
+          return new Response(null, { status: 503 });
+        return new Response(version === 'original' || source === 'preview' ? tagged : preview);
+      },
+    });
+    const load = await prepare('library-fixture', ['a'], signal);
+    const photo = await load('a');
+    assert.deepEqual(photo.location, source === 'unavailable' ? undefined : vancouverLocation);
+    assert.equal((await sharp(photo.bytes).metadata()).exif, undefined);
+    assert.deepEqual(fetched, source === 'preview' ? ['large'] : ['large', 'original']);
+  }
 });
 
 const input = { job: randomUUID(), library: 'fixture-library', ids: ['b', 'a'], destination: group.did, expectedVisibility: 'members',
   title: 'Late summer', words: 'A day outside' };
 
-function pipelineFixture(mode = 'success', initial = new Map()) {
+function pipelineFixture(mode = 'success', initial = new Map(), locations = {}) {
   const events = [];
   const logs = [];
   let write;
@@ -266,7 +295,10 @@ function pipelineFixture(mode = 'success', initial = new Map()) {
     },
     prepare: async (library, ids) => {
       assert.equal(library, input.library); assert.deepEqual(ids, input.ids);
-      return async id => { events.push(id); return { bytes: Buffer.from(id), width: id === 'a' ? 120 : 300, height: 200 }; };
+      return async id => {
+        events.push(id);
+        return { bytes: Buffer.from(id), width: id === 'a' ? 120 : 300, height: 200, location: locations[id] };
+      };
     },
     fetcher: async (url, request) => {
       assert.equal(url.href, origin + '/xrpc/place.hud.uploadBlob');
@@ -352,6 +384,23 @@ test('Empty alt text and omitted optional fields match HUD New gallery values', 
   assert.deepEqual(galleryWrites('profile', 'Picnic', '', photos), {
     writes: hudPublicGalleryWrites, values: { to: null, title: 'Picnic', photos },
   });
+});
+
+test('Group and profile writes carry the geotag on its photo and use the first geotag for the gallery', async () => {
+  for (const destination of [group.did, 'profile']) {
+    const fixture = pipelineFixture('success', new Map(), { a: vancouverLocation });
+    const share = destination === 'profile' ? { ...input, destination, expectedVisibility: undefined } : input;
+    assert.equal((await fixture.pipeline(share, () => {}, signal)).state, 'shared');
+    const { values, writes } = fixture.write();
+    assert.deepEqual(values.photos.map(p => p.location), [undefined, vancouverLocation]);
+    assert.deepEqual(values.place, { value: '8928de8d193ffff' });
+    assert.deepEqual(writes[0].record.location, { $item: 'location' });
+    assert.deepEqual(writes[2].record.location.value.value, { $value: 'place.value' });
+    const later = { ...vancouverLocation, latitude: '0', longitude: '0' };
+    assert.deepEqual(galleryWrites(destination, input.title, '', [
+      ...values.photos, { ...values.photos[1], location: later },
+    ]).values.place, values.place);
+  }
 });
 
 test('Share refuses missing/unsupported groups and stops before apply_writes on upload failure', async () => {
@@ -741,13 +790,14 @@ test('OAuth callback and agent use the same verified account and the host parity
     assert.equal(typeof receipt.durationMs, 'number');
     assert.deepEqual(receipt.timeline.map(s => [s.stage, s.photo]), [
       ['preflight', undefined], ['membership_check', undefined], ['rendition_tickets', undefined],
-      ['photo_fetch', 1], ['photo_encode', 1], ['photo_upload', 1],
-      ['photo_fetch', 2], ['photo_encode', 2], ['photo_upload', 2], ['destination_recheck', undefined], ['apply_writes', undefined],
+      ['photo_fetch', 1], ['photo_encode', 1], ['rendition_tickets', 1], ['photo_upload', 1],
+      ['photo_fetch', 2], ['photo_encode', 2], ['rendition_tickets', 2], ['photo_upload', 2],
+      ['destination_recheck', undefined], ['apply_writes', undefined],
     ]);
     for (const step of receipt.timeline) {
       assert.ok(step.offsetMs >= 0 && step.durationMs >= 0);
       if (['photo_fetch', 'photo_upload'].includes(step.stage)) assert.equal(step.status, 200);
-      if (step.photo) assert.equal(step.sizeBand, 'under_100_kb');
+      if (step.photo && step.stage !== 'rendition_tickets') assert.equal(step.sizeBand, 'under_100_kb');
     }
     assert.deepEqual(receipt.timeline.slice(-1).map(({ outcome, category, mcpResult, hudCode, field }) =>
       ({ outcome, category, mcpResult, hudCode, field })),

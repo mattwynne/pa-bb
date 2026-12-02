@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import ExifReader from 'exifreader';
+import { latLngToCell } from 'h3-js';
 import { z } from 'zod';
 import { failure, PhotosError } from './errors.ts';
 import { publicProfile } from './destination.ts';
@@ -28,13 +30,14 @@ const blobShape = z.object({
   mimeType: z.literal('image/jpeg'), size: z.number().int().min(1).max(maxBytes),
 });
 type BlobRef = z.infer<typeof blobShape>;
-type Photo = { blob: BlobRef; aspectRatio: { width: number; height: number }; alt: string };
+type PhotoLocation = { $type: 'community.lexicon.location.geo'; latitude: string; longitude: string };
+type Photo = { blob: BlobRef; aspectRatio: { width: number; height: number }; alt: string; location?: PhotoLocation };
 
 type Input = z.infer<typeof rpcContract.shareGallery.input>;
 export type ShareProgress = z.infer<typeof rpcContract.galleryProgress.output>;
 export type ShareResult = Extract<ShareProgress, { state: 'shared' | 'failed' | 'uncertain' | 'not_sent' }>;
 type Tickets = z.infer<typeof rpcContract.photoVersionTickets.output>;
-type Rendition = Awaited<ReturnType<typeof grainJpeg>>;
+type Rendition = Awaited<ReturnType<typeof grainJpeg>> & { location?: PhotoLocation };
 type Receipt = {
   // Legacy receipts store the record timestamp. New ones store dispatch time.
   key: string; endpoint: string; actor: string; destination: string; destinationName: string | null; createdAt: string;
@@ -121,8 +124,30 @@ export async function grainJpeg(source: Buffer, signal: AbortSignal) {
   throw new PhotosError('photo_prepare');
 }
 
+function photoLocation(source: Buffer): PhotoLocation | undefined {
+  try {
+    const { gps, exif } = ExifReader.load(source, {
+      expanded: true,
+      includeTags: { gps: ['Latitude', 'Longitude'], exif: ['GPSLatitudeRef', 'GPSLongitudeRef', 'GPSMapDatum'] },
+    });
+    const latitude = gps?.Latitude;
+    const longitude = gps?.Longitude;
+    const northSouth = exif?.GPSLatitudeRef?.value.join('');
+    const eastWest = exif?.GPSLongitudeRef?.value.join('');
+    const datum = exif?.GPSMapDatum?.value.join('').replace(/[\s-]/g, '').toUpperCase();
+    if (latitude === undefined || longitude === undefined || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+      Math.abs(latitude) > 90 || Math.abs(longitude) > 180 ||
+      (northSouth !== 'N' && northSouth !== 'S') || (eastWest !== 'E' && eastWest !== 'W') ||
+      (datum && datum !== 'WGS84')) return;
+    return { $type: 'community.lexicon.location.geo', latitude: String(latitude), longitude: String(longitude) };
+  } catch {
+    // Unsupported or unreadable metadata is treated like a missing geotag.
+    return;
+  }
+}
+
 export function appleRenditions({ tickets, base, fetcher = fetch }: {
-  tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' }, signal: AbortSignal): Promise<Tickets>;
+  tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' | 'original' }, signal: AbortSignal): Promise<Tickets>;
   base(): string; fetcher?: FetchLike;
 }) {
   return async (library: string, ids: string[], signal: AbortSignal, step: ShareStep = unobservedStep) => {
@@ -132,21 +157,37 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
       return result.tickets;
     });
     return async (id: string, photo?: number) => {
-      const rendition = async (ticket: string) => {
-        const bytes = await step('photo_fetch', 'photo_prepare', async facts => {
+      const fetchPhoto = (ticket: string, fetchSignal: AbortSignal) =>
+        step('photo_fetch', 'photo_prepare', async facts => {
           const url = new URL('/api/v1/plugins/icloud/http/photo-version', base());
           url.searchParams.set('ticket', ticket);
-          const reply = await fetcher(url, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
+          const reply = await fetcher(url, { redirect: 'error', signal: fetchSignal });
           if (reply.status) facts.status = reply.status;
           const bytes = await readBytes(reply, sourceLimit);
           facts.sizeBand = byteBand(bytes.length);
           return bytes;
         }, photo);
-        return step('photo_encode', 'photo_prepare', async facts => {
+      const rendition = async (ticket: string): Promise<Rendition> => {
+        const bytes = await fetchPhoto(ticket, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
+        const encoded = await step('photo_encode', 'photo_prepare', async facts => {
           const result = await grainJpeg(bytes, signal);
           facts.sizeBand = byteBand(result.bytes.length);
           return result;
         }, photo);
+        let location = photoLocation(bytes);
+        if (!location) {
+          // Apple previews can omit GPS. Use the original only as a metadata source.
+          try {
+            const originalSignal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+            const original = await step('rendition_tickets', 'photo_prepare', async () => {
+              const result = await tickets({ library, ids: [id], version: 'original' }, originalSignal);
+              if (!result.ok) throw new PhotosError('photo_prepare');
+              return Object.hasOwn(result.tickets, id) && result.tickets[id];
+            }, photo);
+            if (original && original !== ticket) location = photoLocation(await fetchPhoto(original, originalSignal));
+          } catch { signal.throwIfAborted(); }
+        }
+        return location ? { ...encoded, location } : encoded;
       };
       const preferred = Object.hasOwn(large, id) && large[id];
       if (preferred) {
@@ -167,11 +208,15 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
 export function galleryWrites(destination: string, title: string, words: string, photos: Photo[]) {
   // HUD resolves the form's null "to" to the user's own repository.
   const target = destination === 'profile' ? {} : { space: { type: pool, at: { $value: 'to' } } };
+  const location = photos.find(photo => photo.location)?.location;
+  const place = location && { value: latLngToCell(Number(location.latitude), Number(location.longitude), 9) };
   return {
-    values: { to: destination === 'profile' ? null : destination, title, ...(words ? { description: words } : {}), photos },
+    values: { to: destination === 'profile' ? null : destination, title, ...(words ? { description: words } : {}), photos,
+      ...(place ? { place } : {}) },
     writes: [
       { as: 'photo', each: 'photos', collection: 'social.grain.photo', ...target,
-        record: { photo: { $item: 'blob' }, aspectRatio: { $item: 'aspectRatio' }, alt: { $item: 'alt' }, createdAt: { $now: true } } },
+        record: { photo: { $item: 'blob' }, aspectRatio: { $item: 'aspectRatio' }, alt: { $item: 'alt' },
+          ...(place ? { location: { $item: 'location' } } : {}), createdAt: { $now: true } } },
       { each: 'photos', whenItem: 'exif', collection: 'social.grain.photo.exif', ...target,
         record: { $merge: [{ $item: 'exif' }, { photo: { $uri: 'photo' }, createdAt: { $now: true } }] } },
       { as: 'gallery', collection: gallery, ...target,
@@ -244,7 +289,8 @@ export function galleryPipeline({ lookup, prepare, call, fetcher = fetch, receip
     received(response.status);
     const { blob } = z.object({ blob: blobShape }).parse(JSON.parse((await readBytes(response, 8192)).toString()));
     if (blob.size !== photo.bytes.length) throw new PhotosError('photo_upload');
-    return { blob, aspectRatio: { width: photo.width, height: photo.height }, alt: '' };
+    return { blob, aspectRatio: { width: photo.width, height: photo.height }, alt: '',
+      ...(photo.location ? { location: photo.location } : {}) };
   }
 
   return async (input: Input, progress: (value: ShareProgress) => void, signal: AbortSignal, trace?: ShareTrace): Promise<ShareResult> => {
