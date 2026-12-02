@@ -246,8 +246,9 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   async function archiveRead<T>(context: ArchiveContext, stage: string, read: (token: string | undefined, options: {
     fetch?: typeof fetch; signal: AbortSignal; ensureCurrent: () => void;
   }) => Promise<T>) {
-    if (context?.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'email') {
-      const refusal = 'Only the Email plugin can request archive reads.';
+    if (context?.experimental_caller?.kind !== 'plugin' ||
+        !['email', 'msgvault'].includes(context.experimental_caller.pluginId ?? '')) {
+      const refusal = 'Only MsgVault can request archive reads.';
       // Older BB builds can still load the provider’s existing tools.
       if (sdk.experimental_PluginRpcRefusal) throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: refusal });
       throw new Error(refusal);

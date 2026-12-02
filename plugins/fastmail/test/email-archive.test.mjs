@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../dist/server.js';
 
-test('Email reads exact primary Fastmail mail via JMAP with no MCP login', async () => {
+async function checkArchiveReads(pluginId) {
   const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
-  const caller = { experimental_caller: { kind: 'plugin', pluginId: 'email' } };
+  const caller = { experimental_caller: { kind: 'plugin', pluginId } };
   const invoke = (method, input) => host.harness.behavior.callRpc(method, input, caller);
   const mime = Buffer.from('Subject: PRIVATE_FASTMAIL_BODY\r\n\r\nA sample message.');
   const mail = 'urn:ietf:params:jmap:mail';
@@ -41,6 +41,9 @@ test('Email reads exact primary Fastmail mail via JMAP with no MCP login', async
   });
   try {
     await assert.rejects(host.harness.behavior.callRpc('emailArchiveAccounts', null), { code: 'forbidden' });
+    await assert.rejects(host.harness.behavior.callRpc('emailArchiveAccounts', null, {
+      experimental_caller: { kind: 'plugin', pluginId: 'email-unsubscribe' },
+    }), { code: 'forbidden' });
     assert.equal(calls, 0);
     assert.deepEqual(await invoke('emailArchiveAccounts', null), [{ id: 'A1', email: 'primary@example.test' }]);
     assert.deepEqual(await invoke('emailArchivePage', { accountId: 'A1', cursor: null }), { ids: ['M1'], next: 'M1' });
@@ -53,7 +56,11 @@ test('Email reads exact primary Fastmail mail via JMAP with no MCP login', async
     assert.match(logs, /archive_message account_mismatch/);
     assert.doesNotMatch(logs, /SECRET_JMAP|PRIVATE_FASTMAIL_BODY|primary@example/);
   } finally { await host.harness.lifecycle.dispose(); }
-});
+}
+
+for (const pluginId of ['email', 'msgvault']) {
+  test(`${pluginId} reads exact primary Fastmail mail via JMAP with no MCP login`, () => checkArchiveReads(pluginId));
+}
 
 test('Email Unsubscribe binds the exact Fastmail message and submits mail with a matching JMAP identity', async () => {
   const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
