@@ -18,6 +18,13 @@ accepted request separately from a confirmation. A receipt prevents automatic
 repeat submissions for the same account and message after an uncertain result.
 An interrupted receipt requires manual follow-up.
 
+An unexpected one-click POST response leaves the receipt `unverified`. Its
+`diagnostics` include a validated `httpStatus` when available, a fixed
+`responseClass`, and `nextStep: manual_confirmation`. The response class
+describes the HTTP response and cannot establish whether the subscription
+changed. Check the subscription manually. The tool returns the saved receipt
+on later calls for the same message instead of submitting again.
+
 If the one-click signature cannot be verified, the tool can open the unsubscribe
 link explicitly labelled in the message body as a web page. It prefers the HTML
 footer when both HTML and plain text are available. It follows bounded HTTPS redirects

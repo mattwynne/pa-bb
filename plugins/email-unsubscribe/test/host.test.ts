@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
+import type { WebRequest } from '../web.ts';
 
 test('agent tool routes by provider and keeps a durable receipt for an uncertain send', async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'] });
@@ -39,6 +40,56 @@ const hostId = 'host_example';
 const recipient = 'reader@example.com';
 const url = 'https://mail.example.com/leave?token=PRIVATE_LINK_TOKEN';
 const child = makeThreadResponse({ id: childId, parentThreadId: parentId, projectId, status: 'active' });
+
+test('unexpected one-click responses keep bounded public evidence and prevent replay', async t => {
+  const cases = [
+    { status: 302, diagnostics: { httpStatus: 302, responseClass: 'redirect' } },
+    { status: 403, diagnostics: { httpStatus: 403, responseClass: 'client_error' } },
+    { status: 502, diagnostics: { httpStatus: 502, responseClass: 'server_error' } },
+    { status: 600, diagnostics: { responseClass: 'unknown' } },
+  ];
+  for (const { status, diagnostics } of cases) {
+    await t.test(`response ${status}`, async () => {
+      const mime = Buffer.from(
+        `To: ${recipient}\r\nList-Unsubscribe: <${url}>, <mailto:remove@example.com>\r\n` +
+        'List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nSYNTHETIC_MAIL_BODY\r\n',
+      ).toString('base64');
+      const readMessage = ({ method }: { method: string }) => {
+        assert.equal(method, 'unsubscribeMessage');
+        return { status: 'ok', mailbox: recipient, mime };
+      };
+      let { bb, harness } = createFakePluginHost({
+        pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'],
+        sdk: { plugins: { callRpc: readMessage } },
+      });
+      const response = {
+        status, html: 'SYNTHETIC_RESPONSE_BODY', location: 'https://redirect.example.com/?token=SYNTHETIC_REDIRECT',
+        headers: { 'set-cookie': 'SYNTHETIC_COOKIE', 'retry-after': 'SYNTHETIC_HEADER' },
+      };
+      const requests: string[] = [];
+      const web: WebRequest = async (_url, _signal, body) => {
+        requests.push(String(body));
+        return response;
+      };
+      const ports = { web, verify: async () => true };
+      const use = () => harness.behavior.callAgentTool('email_unsubscribe', { provider: 'gmail', account: recipient, emailId: 'synthetic' });
+      plugin(bb, ports);
+      try {
+        const expected = { status: 'unverified', method: 'one_click', reason: 'unexpected_post_response',
+          diagnostics: { ...diagnostics, nextStep: 'manual_confirmation' } };
+        const first = await use();
+        assert.deepEqual(first, { content: [{ type: 'text', text: JSON.stringify(expected) }] });
+        const evidence = 'one_click unexpected_post_response ' + diagnostics.responseClass +
+          ('httpStatus' in diagnostics ? ` ${status}` : '');
+        assert.deepEqual(harness.inspection.logEntries, [{ level: 'warn', message: `Email Unsubscribe ${evidence}` }]);
+        ({ harness } = await harness.lifecycle.reload(next => plugin(next, ports)));
+        assert.deepEqual(await use(), first);
+        assert.deepEqual(requests, ['List-Unsubscribe=One-Click']);
+        assert.equal(harness.inspection.sdk.callsTo('threads.spawn').length, 0);
+      } finally { await harness.lifecycle.dispose(); }
+    });
+  }
+});
 
 function browserFixture({ spawnError = false, deliveredTo = recipient } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'] });

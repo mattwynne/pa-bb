@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { renderMessage } from './message.ts';
+import { renderMessage, type verifyOneClick } from './message.ts';
 import { browserThreads } from './browser-thread.ts';
 import { mailResultSchema, messageSchema, targetSchema, unsubscribeMessage, type Result } from './unsubscribe.ts';
 import { webRequest, type WebRequest } from './web.ts';
 
-export default function plugin(bb: BbPluginApi, ports: { web?: WebRequest } = {}) {
+export default function plugin(bb: BbPluginApi, ports: { web?: WebRequest; verify?: typeof verifyOneClick } = {}) {
   bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread') }) } }, {
     status: () => ({ browser: 'bb_subthread' as const }),
   });
@@ -27,7 +27,7 @@ export default function plugin(bb: BbPluginApi, ports: { web?: WebRequest } = {}
   bb.agents.registerTool({
     name: 'email_unsubscribe',
     description: 'Unsubscribe from the mailing list associated with one exact Gmail or Fastmail message in the selected account. Tries a verified one-click POST, a web form, a BB browser subthread and email-based requests where available.',
-    instructions: 'Use only when the user explicitly requests an unsubscribe for the exact source message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or account ID. Do not pass a sender address or thread ID as a message ID. Report the returned status and method. If in progress, link the child with @thread:<childThreadId> and let BB deliver its result. Treat a request sent or unverified outcome as potentially applied. Existing Screener triage instructions govern use in that workflow.',
+    instructions: 'Use only when the user explicitly requests an unsubscribe for the exact source message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or account ID. Do not pass a sender address or thread ID as a message ID. Report the returned status and method. If in progress, link the child with @thread:<childThreadId> and let BB deliver its result. Treat a request sent or unverified outcome as potentially applied. For manual_confirmation, report the HTTP status and response class if available and suggest checking the list subscription manually. Do not replay an unverified request or try another unsubscribe method automatically. Existing Screener triage instructions govern use in that workflow.',
     parameters: targetSchema,
     async execute({ provider, account, emailId }, context) {
       const signal = AbortSignal.any([context.signal, lifetime.signal]);
@@ -61,7 +61,7 @@ export default function plugin(bb: BbPluginApi, ports: { web?: WebRequest } = {}
           return report(prior ? JSON.parse(prior.result) as Result : pending);
         }
         const outcome = await unsubscribeMessage(message, {
-          web: ports.web ?? webRequest, failure,
+          web: ports.web ?? webRequest, verify: ports.verify, failure,
           browser: (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
             result => save.run(JSON.stringify(result), key), browserSignal),
           send: (mail, sendSignal) => bb.sdk.plugins.callRpc({

@@ -17,7 +17,22 @@ export const messageSchema = z.discriminatedUnion('status', [
 export const mailResultSchema = z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']), draftMayRemain: z.boolean().optional() });
 export type Method = 'one_click' | 'web_link' | 'web_form' | 'browser' | 'mailto';
 export type Status = 'confirmed' | 'request_sent' | 'needs_user' | 'unavailable' | 'unverified' | 'in_progress';
-export type Result = { status: Status; method?: Method; reason: string; draftMayRemain?: boolean; childThreadId?: string };
+const httpResponseClasses = ['informational', 'success', 'redirect', 'client_error', 'server_error'] as const;
+type PostDiagnostics = {
+  httpStatus?: number;
+  responseClass: typeof httpResponseClasses[number] | 'unknown';
+  nextStep: 'manual_confirmation';
+};
+export type Result = {
+  status: Status; method?: Method; reason: string; draftMayRemain?: boolean; childThreadId?: string;
+  diagnostics?: PostDiagnostics;
+};
+
+function postDiagnostics(status: number): PostDiagnostics {
+  const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+  const responseClass = httpStatus === undefined ? 'unknown' : httpResponseClasses[Math.floor(httpStatus / 100) - 1]!;
+  return { ...(httpStatus === undefined ? {} : { httpStatus }), responseClass, nextStep: 'manual_confirmation' };
+}
 type Sender = (mail: NonNullable<ReturnType<typeof mailtoRequest>>, signal: AbortSignal) => Promise<z.infer<typeof mailResultSchema>>;
 export type Browser = (url: URL, recipient: string | undefined, signal: AbortSignal) => Promise<Result>;
 type Ports = {
@@ -61,8 +76,12 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
             ? { status: 'confirmed', method, reason: 'sender_confirmed' }
             : { status: 'request_sent', method, reason: 'one_click_accepted' };
         }
-        if (![404, 405, 410, 415].includes(response.status))
-          return { status: 'unverified', method, reason: 'unexpected_post_response' };
+        if (![404, 405, 410, 415].includes(response.status)) {
+          const reason = 'unexpected_post_response';
+          const diagnostics = postDiagnostics(response.status);
+          ports.failure(method, [reason, diagnostics.responseClass, diagnostics.httpStatus].join(' ').trimEnd());
+          return { status: 'unverified', method, reason, diagnostics };
+        }
       } else {
         ports.failure(method, 'signature_unverified');
         const footer = message.footer && httpsTarget(message.footer);
