@@ -2,7 +2,8 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { category, failureAt } from '../diagnostic.mjs';
 
 // Implements the core's MCP port. SDK/HTTP details stay outside the application.
-export function createMcpAdapter({ endpoint, fetchImpl = fetch, closeRuntime = async () => {} }) {
+export function createMcpAdapter({ endpoint, fetchImpl = fetch, closeRuntime = async () => {},
+  diagnose = /** @type {(stage: string, error: unknown) => void} */ (() => {}) }) {
   const clients = new Set();
   let closed = false;
   async function using(token, options, action) {
@@ -12,12 +13,18 @@ export function createMcpAdapter({ endpoint, fetchImpl = fetch, closeRuntime = a
     try { url = await endpoint(); }
     catch (error) { throw failureAt('workspace_runtime', error); }
     options.signal?.throwIfAborted();
-    let boundary = 'mcp_connect', authStatus;
+    let boundary = 'mcp_connect', postStatus;
     const transport = new StreamableHTTPClientTransport(url, {
       requestInit: { headers: { authorization: `Bearer ${token}` } }, onInsufficientScope: 'throw',
       async fetch(input, init) {
+        const requestBoundary = boundary;
+        const method = init?.method;
+        if (method === 'POST') postStatus = undefined;
         const response = await fetchImpl(input, { ...init, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(60_000), ...[init?.signal, options.signal].filter(Boolean)]) });
-        if (response.status === 401 || response.status === 403) authStatus = response.status;
+        if (method === 'POST' && requestBoundary === boundary && response.status >= 400)
+          postStatus = response.status;
+        if (method === 'GET' && [401, 403, 503].includes(response.status))
+          diagnose('mcp_background', failureAt('mcp_background', { status: response.status }));
         return response;
       },
     });
@@ -26,11 +33,11 @@ export function createMcpAdapter({ endpoint, fetchImpl = fetch, closeRuntime = a
     try {
       await client.connect(transport, { timeout: 15_000, signal: options.signal });
       boundary = 'mcp_tool';
-      authStatus = undefined;
+      postStatus = undefined;
       return await action(client);
     } catch (error) {
-      const status = error?.status ?? authStatus;
-      const failure = category(error) === 'unavailable' && authStatus && status === authStatus ? { status } : error;
+      const status = postStatus ?? error?.status;
+      const failure = category(error) === 'unavailable' && postStatus ? { status } : error;
       throw failureAt(boundary, failure, { status });
     } finally { clients.delete(client); await client.close().catch(() => {}); }
   }

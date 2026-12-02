@@ -33,7 +33,7 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
   };
   const auth = createGoogleAuth({ store, oauth: ports.oauth || createGoogleOAuth(), getClient: () => settings.get(), callbackUrl });
   const runtime = createRuntime({ diagnose });
-  const mcp = ports.mcp || createMcpAdapter({ endpoint: () => runtime.start(), closeRuntime: () => runtime.close() });
+  const mcp = ports.mcp || createMcpAdapter({ endpoint: () => runtime.start(), closeRuntime: () => runtime.close(), diagnose });
   const workspace = createWorkspace({ accounts: auth, mcp });
   async function call(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
     const diagnoseCall = (error: unknown) => {

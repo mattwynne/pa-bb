@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { diagnostic } from '../diagnostic.mjs';
+import { diagnostic, message } from '../diagnostic.mjs';
 import { createMcpAdapter } from '../adapters/mcp.mjs';
 import { MemoryMcp } from '../testing/memory-mcp.mjs';
 import { tools, richResult, googleRpc } from './support/mcp-fixture.mjs';
@@ -83,3 +83,61 @@ for (const [method, boundary] of [['initialize', 'mcp_connect'], ['tools/call', 
     } finally { await port.close(); }
   });
 }
+
+
+test('a background GET authorization failure cannot classify a foreground write failure', async () => {
+  const logs = [];
+  const background = Promise.withResolvers();
+  let toolCalls = 0;
+  const http = googleRpc({ handler: async () => {
+    toolCalls++;
+    await background.promise;
+    throw new Error('PRIVATE_WRITE_RESPONSE_FAILURE');
+  } });
+  const port = createMcpAdapter({
+    endpoint: async () => new URL('http://127.0.0.1:8765/mcp'),
+    diagnose(stage, error) { logs.push([stage, diagnostic(error)]); background.resolve(); },
+    fetchImpl: async (url, init) => {
+      if (init.method === 'GET') return new Response('PRIVATE_BACKGROUND', { status: 401 });
+      return http.fetch(url, init);
+    },
+  });
+  try {
+    await assert.rejects(
+      port.callTool('synthetic-token', { name: 'modify_doc_text', arguments: {} }),
+      error => {
+        assert.equal(diagnostic(error), 'unavailable boundary=mcp_tool');
+        assert.match(message(error), /Check .* state before retrying a write/);
+        return true;
+      },
+    );
+    assert.equal(toolCalls, 1);
+    assert.deepEqual(logs, [['mcp_background', 'authorization boundary=mcp_background http_status=401']]);
+  } finally { await port.close(); }
+});
+
+test('foreground HTTP 503 reports temporary unavailability without replaying the call', async () => {
+  let toolPosts = 0;
+  const http = googleRpc();
+  const port = createMcpAdapter({
+    endpoint: async () => new URL('http://127.0.0.1:8765/mcp'),
+    fetchImpl: async (url, init) => {
+      if (init.body && JSON.parse(init.body).method === 'tools/call') {
+        toolPosts++;
+        return Response.json({ error: 'token_validation_overloaded' }, { status: 503 });
+      }
+      return http.fetch(url, init);
+    },
+  });
+  try {
+    await assert.rejects(
+      port.callTool('synthetic-token', { name: 'get_events', arguments: {} }),
+      error => {
+        assert.equal(diagnostic(error), 'mcp_unavailable boundary=mcp_tool http_status=503');
+        assert.match(message(error), /temporarily unavailable/);
+        return true;
+      },
+    );
+    assert.equal(toolPosts, 1);
+  } finally { await port.close(); }
+});
