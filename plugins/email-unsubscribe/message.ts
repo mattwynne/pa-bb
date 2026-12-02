@@ -90,16 +90,24 @@ export async function verifyOneClick(raw: Buffer, signal: AbortSignal, lookupTxt
   let queries = 0;
   try {
     signal.throwIfAborted();
-    const results = await dkimVerify(raw, { strict: true, resolver: (name, rrtype) => {
+    const results = await dkimVerify(raw, { strict: true, resolver: async (name, rrtype) => {
       signal.throwIfAborted();
       if (rrtype !== 'TXT' || ++queries > 12) throw new Error('DKIM query limit');
-      return lookupTxt ? lookupTxt(name) : resolver.resolveTxt(name);
+      const records = await (lookupTxt ? lookupTxt(name) : resolver.resolveTxt(name));
+      // One record may contain several strings. With several records, accepting
+      // the first would make authorization depend on DNS answer order.
+      if (records.length > 1) throw new Error('Ambiguous DKIM key records');
+      return records;
     } });
-    return results.results.some(signature => {
+    signal.throwIfAborted();
+    const verified = results.results.some(signature => {
       const keys = signature.signingHeaders?.keys.toLowerCase().split(':').map(key => key.trim()) ?? [];
       return signature.status.result === 'pass' && Boolean(signature.status.aligned) && !signature.status.testing &&
         !signature.status.underSized && managedKeys.every(key => keys.includes(key));
     });
+    if (!verified && results.results.some(signature => signature.status.result === 'temperror'))
+      throw new Error('DKIM verification unavailable');
+    return verified;
   } finally { signal.removeEventListener('abort', abort); }
 }
 

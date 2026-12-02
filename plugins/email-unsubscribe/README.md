@@ -25,11 +25,21 @@ describes the HTTP response and cannot establish whether the subscription
 changed. Check the subscription manually. The tool returns the saved receipt
 on later calls for the same message instead of submitting again.
 
-If the one-click signature cannot be verified, the tool can open the unsubscribe
-link explicitly labelled in the message body as a web page. It prefers the HTML
-footer when both HTML and plain text are available. It follows bounded HTTPS redirects
-and rechecks each destination before connecting. It handles simple GET and
-POST forms when the controls and recipient are clear. A loaded page alone is
+For one-click requests, the tool checks the original MIME with strict DKIM
+verification. A passing signature must align with the sender and cover both
+unsubscribe headers. The tool treats multiple TXT records for a selector as
+ambiguous. A single TXT record may contain multiple strings.
+
+If verification fails or cannot finish, the tool stops before contacting an
+unsubscribe destination. It returns `needs_user` / `one_click` /
+`one_click_signature_unverified` with guidance to review the original message
+and use trusted subscription settings for the specific list. Logs distinguish
+an unverified signature from an unavailable verification using fixed categories.
+
+For ordinary unsubscribe pages, the tool prefers the HTML footer when both
+HTML and plain text are available. It follows bounded HTTPS redirects and
+rechecks each destination before connecting. It handles simple GET and POST
+forms when the controls and recipient are clear. A loaded page alone is
 insufficient evidence of confirmation.
 
 ## Browser fallback

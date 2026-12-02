@@ -4,6 +4,39 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import plugin from '../server.ts';
 import type { WebRequest } from '../web.ts';
 
+test('agent tool reports the signature blocker with safe guidance and no fallback', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'] });
+  const mailbox = 'reader@example.com';
+  const mime = Buffer.from([
+    'From: lists@example.com', `To: ${mailbox}`,
+    'List-Unsubscribe: <https://example.com/remove?token=PRIVATE_LINK_TOKEN>, <mailto:leave@example.com>',
+    'List-Unsubscribe-Post: List-Unsubscribe=One-Click', 'Content-Type: text/html', '',
+    '<a href="https://example.com/footer">Unsubscribe</a> PRIVATE_MAIL_BODY',
+  ].join('\r\n')).toString('base64');
+  const calls: string[] = [];
+  harness.sdk.stub('plugins.callRpc', ({ method }: { method: string }) => {
+    calls.push(method);
+    return { status: 'ok', mailbox, mime };
+  });
+  plugin(bb, {
+    verify: async () => { throw new Error('PRIVATE_LOOKUP_DETAIL'); },
+    web: async () => assert.fail('Unexpected web request'),
+  });
+  try {
+    const result = JSON.stringify(await harness.behavior.callAgentTool(
+      'email_unsubscribe', { provider: 'gmail', account: mailbox, emailId: 'fixture' },
+    ));
+    assert.match(result, /needs_user.*one_click.*one_click_signature_unverified/);
+    assert.match(result, /trusted subscription settings page/);
+    assert.deepEqual(calls, ['unsubscribeMessage']);
+    assert.deepEqual(harness.inspection.sdk.callsTo('threads.spawn'), []);
+    const logs = JSON.stringify(harness.inspection.logEntries);
+    assert.match(logs, /one_click signature_verification_unavailable/);
+    for (const output of [result, logs])
+      assert.doesNotMatch(output, /PRIVATE_LOOKUP_DETAIL|PRIVATE_MAIL_BODY|PRIVATE_LINK_TOKEN|example\.com/);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test('agent tool routes by provider and keeps a durable receipt for an uncertain send', async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'] });
   const inbox = 'reader@example.com';

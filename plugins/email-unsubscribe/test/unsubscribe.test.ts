@@ -105,70 +105,88 @@ test('refuses internal addresses and keeps broader forms out of the static submi
   assert.equal(inspectPage(form.replace('/submit', 'https://another.example.com/submit'), new URL(link), mailbox).kind, 'browser');
 });
 
-test('verifies both one-click headers against an actual DKIM signature', async () => {
+test('verifies original MIME with folded headers and a single chunked DKIM key record', async () => {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const raw = Buffer.from(
-    `From: News <lists@example.com>\r\nTo: ${mailbox}\r\nList-Unsubscribe: <${link}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nNews\r\n`,
-  );
+  const raw = Buffer.from([
+    'From: News <lists@example.com>', `To: ${mailbox}`, 'lIsT-Unsubscribe:', `\t<${link}>`,
+    'List-Unsubscribe-Post: List-Unsubscribe=One-Click', '', 'News', '',
+  ].join('\r\n'));
+  const key = publicKey.export({ type: 'pkcs1', format: 'der' }).toString('base64');
+  const record = `v=DKIM1; k=rsa; p=${key}`;
   const lookup = async (name: string) => {
     assert.equal(name, 'selector._domainkey.example.com');
-    const key = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
-    return [[`v=DKIM1; k=rsa; p=${key}`]];
+    return [[record.slice(0, 255), record.slice(255)]];
   };
-  const signed = await dkimSign(raw, {
-    headerList: 'From:List-Unsubscribe:List-Unsubscribe-Post',
-    signatureData: [{ signingDomain: 'example.com', selector: 'selector', privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }) }],
-  });
-  assert.equal(await verifyOneClick(Buffer.concat([Buffer.from(signed.signatures), raw]), signal, lookup), true);
-  const altered = raw.toString().replace('token=a,b', 'token=changed');
-  assert.equal(await verifyOneClick(Buffer.from(signed.signatures + altered), signal, lookup), false);
+  async function sign(headerList: string, signingDomain = 'example.com', canonicalization = 'relaxed/relaxed') {
+    const signed = await dkimSign(raw, {
+      strict: true, headerList,
+      signatureData: [{ signingDomain, selector: 'selector', canonicalization,
+        privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }) }],
+    });
+    assert.ok(signed.signatures);
+    return Buffer.concat([Buffer.from(signed.signatures), raw]);
+  }
+  const headers = 'From:List-Unsubscribe:List-Unsubscribe-Post';
+  for (const canonicalization of ['relaxed/relaxed', 'simple/simple']) {
+    const signed = await sign(headers, 'example.com', canonicalization);
+    for (const mime of [signed, Buffer.from(signed.toString().replaceAll('\r\n', '\n'))]) {
+      const rendered = await renderMessage(mime.toString('base64'), mailbox);
+      assert.ok(rendered?.oneClick);
+      assert.deepEqual(rendered.raw, mime);
+      assert.equal(rendered.web, link);
+      assert.equal(await verifyOneClick(rendered.raw, signal, lookup), true);
+    }
+  }
+
+  const signed = await sign(headers);
+  for (const [before, after] of [
+    ['token=a,b', 'token=changed'],
+    ['List-Unsubscribe=One-Click', 'List-Unsubscribe=Other'],
+    ['News\r\n', 'Changed\r\n'],
+  ]) {
+    const modified = Buffer.from(signed.toString().replace(before!, after!));
+    assert.equal(await verifyOneClick(modified, signal, lookup), false);
+  }
+  assert.equal(await verifyOneClick(await sign('From:List-Unsubscribe'), signal, lookup), false);
+  assert.equal(await verifyOneClick(await sign('From:List-Unsubscribe-Post'), signal, lookup), false);
+  assert.equal(await verifyOneClick(await sign(headers, 'example.org'), signal, async () => [[record]]), false);
+  assert.equal(await verifyOneClick(signed, signal, async () => [[record + '; t=y']]), false);
+  assert.equal(await verifyOneClick(signed, signal, async () => []), false);
+  await assert.rejects(verifyOneClick(signed, signal, async () => {
+    throw Object.assign(new Error('PRIVATE_LOOKUP_DETAIL'), { code: 'ETIMEOUT' });
+  }), { message: 'DKIM verification unavailable' });
+  // A usable first record must not make an ambiguous answer verifiable.
+  for (const records of [[[record], ['v=DKIM1; p=']], [['v=DKIM1; p='], [record]]])
+    await assert.rejects(verifyOneClick(signed, signal, async () => records), { message: 'DKIM verification unavailable' });
 });
 
-test('an unverified one-click signature falls back to a distinct footer link and browser subthread', async () => {
-  const footer = 'https://links.example.com/leave?token=footer';
-  const source = await message(
-    `List-Unsubscribe: <${link}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n`,
-    `<p><a href="${footer}">Unsubscribe</a></p>`,
-  );
-  const page = 'https://lists.example.com/preferences';
-  const visited: string[] = [];
-  const result = await unsubscribeMessage(source, {
-    failure, verify: async () => false,
-    async web(url, _, body) {
-      assert.equal(body, undefined);
-      visited.push(url.href);
-      if (url.href === footer) return { status: 302, html: '', location: page };
-      assert.equal(url.href, page);
-      return { status: 200, html: '<form><select><option>This list</option></select></form>' };
-    },
-    async browser(url, address) {
-      assert.equal(url.href, page);
-      assert.equal(address, mailbox);
-      return { status: 'in_progress', method: 'browser', reason: 'browser_subthread_started', childThreadId: 'thr_example' };
-    },
-  }, signal);
-  assert.deepEqual(visited, [footer, page]);
-  assert.equal(result.status, 'in_progress');
-  assert.equal(result.childThreadId, 'thr_example');
-});
-
-test('an explicitly labelled footer may share the header URL and only opens it as a web page', async () => {
-  const raw = Buffer.from(
-    `From: lists@example.com\r\nTo: ${mailbox}\r\nList-Unsubscribe: <${link}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nNewsletter\r\nunsubscribe ( ${link} )\r\n`,
-  );
-  const source = await renderMessage(raw.toString('base64'), mailbox);
-  assert.ok(source);
-  assert.equal(source.footer, link);
-  const result = await unsubscribeMessage(source, {
-    ...noBrowser, failure, verify: async () => false,
-    async web(url, _, body) {
-      assert.equal(url.href, link);
-      assert.equal(body, undefined);
-      return { status: 200, html: success };
-    },
-  }, signal);
-  assert.equal(result.method, 'web_link');
-  assert.equal(result.status, 'confirmed');
+test('unverified or interrupted one-click verification stops before every destination', async () => {
+  for (const footer of [undefined, link, 'https://links.example.com/leave?token=fixture']) {
+    const source = await message(
+      `Authentication-Results: mx.example.com; dkim=pass\r\nList-Unsubscribe: <${link}>, <mailto:remove@example.com>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n`,
+      footer ? `<a href="${footer}">Unsubscribe</a>` : '',
+    );
+    assert.equal(source.footer, footer);
+    const controller = new AbortController();
+    for (const [verify, category] of [
+      [undefined, 'signature_unverified'],
+      [async () => { throw new Error('PRIVATE_LOOKUP_DETAIL'); }, 'signature_verification_unavailable'],
+      [async () => { controller.abort(); return true; }, 'signature_verification_unavailable'],
+    ] as const) {
+      const failures: string[][] = [];
+      const result = await unsubscribeMessage(source, {
+        ...noBrowser, verify,
+        failure: (...args) => failures.push(args),
+        web: async () => assert.fail('Unexpected web request'),
+        send: async () => assert.fail('Unexpected unsubscribe email'),
+      }, controller.signal);
+      assert.equal(result.status, 'needs_user');
+      assert.equal(result.method, 'one_click');
+      assert.equal(result.reason, 'one_click_signature_unverified');
+      assert.match(result.guidance ?? '', /trusted subscription settings page/);
+      assert.deepEqual(failures, [['one_click', category]]);
+    }
+  }
 });
 
 test('parses mixed legacy URLs while preserving commas in the token', async () => {
@@ -185,15 +203,12 @@ test('accepts public IPv6 over HTTPS and rejects nonpublic or mapped addresses',
   }
 });
 
-test('never contacts an unsafe redirect or the skipped one-click endpoint', async () => {
+test('never contacts an unsafe redirect or follows a redirect loop', async () => {
   const footer = 'https://links.example.com/leave';
-  const source = await message(
-    `List-Unsubscribe: <${link}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n`,
-    `<a href="${footer}">Unsubscribe</a>`,
-  );
-  for (const location of [link, 'https://127.0.0.1/leave', footer, 'http://example.com/leave']) {
+  const source = await message('', `<a href="${footer}">Unsubscribe</a>`);
+  for (const location of ['https://127.0.0.1/leave', footer, 'http://example.com/leave']) {
     const out = await unsubscribeMessage(source, {
-      ...noBrowser, failure, verify: async () => false,
+      ...noBrowser, failure,
       async web(url) {
         assert.equal(url.href, footer);
         return { status: 302, html: '', location };
@@ -201,6 +216,30 @@ test('never contacts an unsafe redirect or the skipped one-click endpoint', asyn
     }, signal);
     assert.equal(out.reason, 'unsubscribe_redirect_unavailable');
   }
+});
+
+test('a plain-text footer follows a safe HTTPS redirect to a browser page', async () => {
+  const raw = Buffer.from(`From: lists@example.com\r\nTo: ${mailbox}\r\n\r\nNewsletter\r\nunsubscribe ( ${link} )\r\n`);
+  const source = await renderMessage(raw.toString('base64'), mailbox);
+  assert.ok(source);
+  const page = 'https://lists.example.com/preferences';
+  const visited: string[] = [];
+  const result = await unsubscribeMessage(source, {
+    failure,
+    async web(url, _, body) {
+      assert.equal(body, undefined);
+      visited.push(url.href);
+      if (url.href === link) return { status: 302, html: '', location: page };
+      return { status: 200, html: '<form><select><option>This list</option></select></form>' };
+    },
+    async browser(url, address) {
+      assert.equal(url.href, page);
+      assert.equal(address, mailbox);
+      return { status: 'in_progress', method: 'browser', reason: 'browser_subthread_started', childThreadId: 'thr_example' };
+    },
+  }, signal);
+  assert.deepEqual(visited, [link, page]);
+  assert.equal(result.childThreadId, 'thr_example');
 });
 
 test('a definitive one-click rejection can reach a clear GET acknowledgment', async () => {
@@ -245,8 +284,7 @@ test('suppresses hidden confirmation text and defers ambiguous controls and chal
 
 test('uses the HTML rendition of a tracked footer and opens tokenized pages without an address', async () => {
   const raw = Buffer.from([
-    'From: lists@example.com', 'To: alias@example.com', `List-Unsubscribe: <${link}>`,
-    'List-Unsubscribe-Post: List-Unsubscribe=One-Click', 'MIME-Version: 1.0',
+    'From: lists@example.com', 'To: alias@example.com', 'MIME-Version: 1.0',
     'Content-Type: multipart/alternative; boundary=alt', '', '--alt',
     'Content-Type: text/plain', '', 'unsubscribe ( https://track.example.com/leave )',
     '--alt', 'Content-Type: text/html', '', `<a class="untracked" href="${link}">unsubscribe</a>`,
@@ -257,7 +295,7 @@ test('uses the HTML rendition of a tracked footer and opens tokenized pages with
   assert.equal(source.footer, link);
   assert.equal(source.recipient, undefined);
   const result = await unsubscribeMessage(source, {
-    failure, verify: async () => false,
+    failure,
     async web(url, _, body) {
       assert.equal(url.href, link);
       assert.equal(body, undefined);
