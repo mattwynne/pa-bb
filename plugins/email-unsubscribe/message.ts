@@ -8,7 +8,7 @@ import { httpsTarget } from './web.ts';
 export const mailboxAddress = z.email().max(320);
 const managedKeys = ['list-unsubscribe', 'list-unsubscribe-post'] as const;
 const unsubscribeLabel = /^(?:unsubscribe|opt[ -]?out)(?: from (?:this|the) (?:list|newsletter|mailing list))?[.!]?$/i;
-const success = /^(?:you (?:have (?:successfully )?been|are now|are already|were successfully) unsubscribed(?: from (?:this|the) (?:list|mailing list|newsletter))?|(?:successfully |already )?unsubscribed|unsubscribe successful|your subscription has been removed)[.!]?$/i;
+const success = /^(?:you (?:have (?:successfully been|been(?: successfully)?)|are now|are already|were successfully) unsubscribed(?: from (?:this|the) (?:list|mailing list|newsletter))?|(?:successfully |already )?unsubscribed|unsubscribe successful|your subscription has been removed)[.!]?$/i;
 
 type Node = Tree.Node;
 type Element = Tree.Element;

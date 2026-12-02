@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
-import { request } from 'node:https';
+import type { IncomingMessage } from 'node:http';
+import { request, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
 
@@ -38,15 +39,27 @@ export function isPublicAddress(address: string) {
 export type WebResponse = { status: number; html: string; location?: string };
 export type WebRequest = (url: URL, signal: AbortSignal, body?: URLSearchParams) => Promise<WebResponse>;
 
-export const webRequest: WebRequest = async (url, signal, body) => {
+type HttpsRequest = (url: URL, options: RequestOptions, respond: (response: IncomingMessage) => void) => {
+  on(event: 'error', listener: () => void): void;
+  end(body?: string): void;
+};
+
+export function createWebRequest(send: HttpsRequest = request, resolveAddress = resolvePublic): WebRequest {
+  return (url, signal, body) => requestPage(url, signal, body, send, resolveAddress);
+}
+
+export const webRequest = createWebRequest();
+
+async function requestPage(url: URL, signal: AbortSignal, body: URLSearchParams | undefined,
+  send: HttpsRequest, resolveAddress: typeof resolvePublic): Promise<WebResponse> {
   const target = httpsTarget(url.href);
   if (!target) throw new WebFailure('address_blocked', false);
   signal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const pin = await resolvePublic(target.hostname.replace(/^\[|\]$/g, ''), signal);
+  const pin = await resolveAddress(target.hostname.replace(/^\[|\]$/g, ''), signal);
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const encoded = body?.toString();
-    const req = request(target, {
+    const req = send(target, {
       method: body ? 'POST' : 'GET', signal, agent: false, family: pin.family,
       lookup: (_host, _options, done) => done(null, pin.address, pin.family),
       headers: {
@@ -79,7 +92,7 @@ export const webRequest: WebRequest = async (url, signal, body) => {
     req.on('error', () => reject(new WebFailure('transport', true)));
     req.end(encoded);
   });
-};
+}
 
 async function resolvePublic(hostname: string, signal: AbortSignal) {
   let abort = () => {};

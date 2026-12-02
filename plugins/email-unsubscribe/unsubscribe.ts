@@ -71,10 +71,15 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
       const verified = await (ports.verify ?? verifyOneClick)(message.raw, signal);
       if (verified) {
         const response = await ports.web(url, signal, new URLSearchParams({ 'List-Unsubscribe': 'One-Click' }));
-        if (ok(response)) {
-          return inspectPage(response.html, url).kind === 'confirmed'
-            ? { status: 'confirmed', method, reason: 'sender_confirmed' }
-            : { status: 'request_sent', method, reason: 'one_click_accepted' };
+        // Partial Content is a response to a range GET. Its body cannot
+        // establish the outcome of this POST.
+        if (ok(response) && response.status !== 206) {
+          const page = inspectPage(response.html, url, message.recipient);
+          // HTTP 202 explicitly leaves processing incomplete.
+          if (page.kind === 'confirmed' && response.status !== 202)
+            return { status: 'confirmed', method, reason: 'sender_confirmed' };
+          if (page.kind !== 'blocked' && page.kind !== 'form')
+            return { status: 'request_sent', method, reason: 'one_click_accepted' };
         }
         if (![404, 405, 410, 415].includes(response.status)) {
           const reason = 'unexpected_post_response';
