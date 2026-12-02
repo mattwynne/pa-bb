@@ -233,6 +233,7 @@ export default function plugin(bb: BbPluginApi) {
       try {
         if (input.selected) {
           const [availability, found] = await Promise.all([runtime(true), discover(true)]);
+          life.signal.throwIfAborted();
           if (pendingSelections.get(input.key) !== revision) return null;
           const account = found.sources.find(source => source.key === input.key);
           if (availability !== 'ready' || !account) throw new Error('Install MsgVault and check the provider connection before indexing.');

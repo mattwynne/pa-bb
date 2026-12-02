@@ -27,3 +27,9 @@ Existing mail tools remain available:
 - `email_read` reads plain text from a search result using its account key and numeric message ID.
 
 BB logs fixed discovery, indexing, and MsgVault failure categories. For a provider failure, check the upstream plugin’s bounded archive diagnostic. A successful scan records the end of a provider traversal and does not establish that the live mailbox has stayed unchanged.
+
+## Installed ID migration
+
+The installed ID is currently `email`. Keep that package and marketplace identity until a production cutover is approved. BB 0.50.1 supports reload, disable and rollback for a single ID. Installing a package named `bb-plugin-msgvault` creates a separate registration. It does not carry over host-managed settings, KV, schedules or registration history. The current MsgVault plugin stores its account state in its own SQLite database and declares no host settings, KV or secrets. Its schedule is registered by the plugin and its scan position and due time live in the SQLite database.
+
+The [migration rehearsal](migration/README.md) covers a two-registration cutover and rollback for the plugin-owned data. Gmail and Fastmail must both recognize the new caller ID before a live cutover.

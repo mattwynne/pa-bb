@@ -59,6 +59,7 @@ type Daemon = { child: ChildProcess; ready: Promise<string>; users: number; idle
 
 export class MsgVault {
   private daemons = new Map<string, Daemon>();
+  private readonly localProcesses = new Set<Promise<void>>();
   private readonly lifetime = new AbortController();
 
   constructor(private readonly diagnose: (category: string) => void) {}
@@ -79,9 +80,15 @@ export class MsgVault {
   }
 
   private async local(home: string, args: string[], signal: AbortSignal, timeout: number, maxBuffer = outputLimit) {
-    const result = await execute(cmd, [...globals(home), ...args], {
+    signal.throwIfAborted();
+    const command = execute(cmd, [...globals(home), ...args], {
       cwd: home, env: this.env(home), timeout, maxBuffer, signal, killSignal: 'SIGKILL',
     });
+    // execFile can reject on abort before the child has finished closing SQLite.
+    const closed = new Promise<void>(resolve => command.child.once('close', () => resolve()));
+    this.localProcesses.add(closed);
+    void closed.then(() => this.localProcesses.delete(closed));
+    const result = await command;
     return result.stdout;
   }
 
@@ -282,5 +289,6 @@ export class MsgVault {
       clearTimeout(daemon.idle);
       await this.stop(daemon);
     }));
+    await Promise.all(this.localProcesses);
   }
 }
