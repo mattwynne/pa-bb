@@ -16,6 +16,11 @@ const error = z.object({ ok: z.literal(false), error: z.string() });
 const success = <T extends z.ZodRawShape>(fields: T) => z.union([error, z.object({ ok: z.literal(true), ...fields })]);
 const count = z.number().int().nonnegative().safe();
 const recordId = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/);
+const gallerySelection = z.object({
+  library: recordId,
+  ids: z.array(recordId).min(1).max(GALLERY_LIMIT).refine(ids => new Set(ids).size === ids.length),
+}).strict();
+const coordinate = z.string().max(32);
 const date = z.iso.datetime().nullable();
 const scope = z.object({ library: recordId, album: recordId.nullable(), savedFrom: recordId.optional(), order: z.enum(['newest', 'oldest']) }).strict();
 const version = z.enum(['thumb', 'medium', 'large', 'original']);
@@ -77,10 +82,14 @@ export const rpcContract = defineRpcContract({
   destinations: { input: z.null(), output: success(destinationList.shape) },
   destinationAudience: { input: z.object({ destination: destinationId, expectedAccount: accountDid }).strict(), output: success(destinationAudience.shape) },
   rememberDestination: { input: z.object({ destination: destinationId, expectedAccount: accountDid.optional() }).strict(), output: success({}) },
+  galleryLocations: {
+    input: gallerySelection,
+    output: success({ locations: z.array(z.union([z.null(), z.literal('unavailable'),
+      z.object({ latitude: coordinate, longitude: coordinate })])).max(GALLERY_LIMIT) }),
+  },
   shareGallery: {
-    input: z.object({
-      job: id, library: recordId, destination: destinationId, expectedAccount: accountDid.optional(), expectedVisibility: visibility.optional(), checkOnly: z.boolean().optional(),
-      ids: z.array(recordId).min(1).max(GALLERY_LIMIT).refine(ids => new Set(ids).size === ids.length),
+    input: gallerySelection.extend({
+      job: id, destination: destinationId, expectedAccount: accountDid.optional(), expectedVisibility: visibility.optional(), checkOnly: z.boolean().optional(),
       title: z.string().trim().min(1).refine(value => byteLength(value) <= TITLE_LIMIT),
       words: z.string().trim().refine(value => byteLength(value) <= WORDS_LIMIT),
     }).strict(),

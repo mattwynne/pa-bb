@@ -10,7 +10,8 @@ if (!base) throw new Error('Set BB_REVIEW_BASE to a running BB with Photos insta
 const signInOnly = process.env.BB_REVIEW_SIGN_IN_ONLY === '1';
 const receiptsOnly = process.env.BB_REVIEW_RECEIPTS_ONLY === '1';
 const libraryOnly = process.env.BB_REVIEW_LIBRARY_ONLY === '1';
-const sharingOnly = signInOnly || process.env.BB_REVIEW_SHARING_ONLY === '1';
+const locationOnly = process.env.BB_REVIEW_LOCATION_ONLY === '1';
+const sharingOnly = signInOnly || locationOnly || process.env.BB_REVIEW_SHARING_ONLY === '1';
 const signedOut = { state: 'signed_out' };
 const signedIn = { state: 'signed_in', handle: 'person.example.test' };
 const fixtures = {
@@ -572,6 +573,7 @@ try {
     const issuedTickets = new Map();
     let indexCalls = 0;
     let ready = pinchOnly || sharingOnly;
+    let locationFixture = [{ latitude: '49.25', longitude: '-123.1' }, 'unavailable'];
     let indexOverride;
     let albumError = true;
     const lastVersions = new Set();
@@ -596,6 +598,10 @@ try {
         assert.equal(input.expectedAccount, fixtures.accountDid);
         lastDestination = input.destination;
         result = { ok: true };
+      }
+      else if (method === 'galleryLocations') {
+        assert.equal(input.library, library);
+        result = { ok: true, locations: input.ids.map((_, index) => locationOnly ? locationFixture[index] ?? null : null) };
       }
       else if (method === 'shareGallery') { submitted = input; ++submitCount; result = { ok: true }; }
       else if (method === 'galleryProgress') {
@@ -710,6 +716,28 @@ try {
       for (const index of [1, 0]) await selectTile(index);
       await journal.getByRole('button', { name: 'Make a gallery' }).click();
       const dialog = page.getByRole('dialog', { name: 'New gallery' });
+      if (locationOnly) {
+        const location = dialog.getByRole('region', { name: 'Gallery location' });
+        await location.getByText('49.25, -123.1', { exact: true }).first().waitFor();
+        await location.getByText('Some photo locations couldn’t be checked.', { exact: false }).waitFor();
+        const details = location.getByText('Per-photo locations', { exact: true });
+        await details.focus();
+        await page.keyboard.press('Enter');
+        await location.getByRole('listitem').getByText('Couldn’t check', { exact: true }).waitFor();
+        await location.scrollIntoViewIfNeeded();
+        await shot('location-preview');
+        await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+        locationFixture = [null, null];
+        await journal.getByRole('button', { name: 'Make a gallery' }).click();
+        await location.getByText('No GPS found in the selected photos.').waitFor();
+        await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+        locationFixture = ['unavailable', null];
+        await journal.getByRole('button', { name: 'Make a gallery' }).click();
+        await location.getByText('Couldn’t confirm a photo location.').waitFor();
+        assert.equal(submitCount, 0);
+        await page.close();
+        continue;
+      }
       const share = dialog.getByRole('button', { name: 'Share with The picnic club', exact: true });
       const chooser = dialog.getByRole('button', { name: /^Post to/ });
       const activate = locator => mobile ? locator.tap() : locator.press('Enter');

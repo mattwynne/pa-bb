@@ -150,7 +150,8 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
   tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' | 'original' }, signal: AbortSignal): Promise<Tickets>;
   base(): string; fetcher?: FetchLike;
 }) {
-  return async (library: string, ids: string[], signal: AbortSignal, step: ShareStep = unobservedStep) => {
+  async function sourceReader<Result>(library: string, ids: string[], signal: AbortSignal, step: ShareStep,
+    fromSource: (bytes: Buffer, photo?: number) => Promise<Result>) {
     const large = await step('rendition_tickets', 'photo_prepare', async () => {
       const result = await tickets({ library, ids, version: 'large' }, signal);
       if (!result.ok) throw new PhotosError('photo_prepare');
@@ -167,13 +168,9 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
           facts.sizeBand = byteBand(bytes.length);
           return bytes;
         }, photo);
-      const rendition = async (ticket: string): Promise<Rendition> => {
+      const rendition = async (ticket: string): Promise<Result & { location?: PhotoLocation; locationUnavailable?: true }> => {
         const bytes = await fetchPhoto(ticket, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
-        const encoded = await step('photo_encode', 'photo_prepare', async facts => {
-          const result = await grainJpeg(bytes, signal);
-          facts.sizeBand = byteBand(result.bytes.length);
-          return result;
-        }, photo);
+        const result = await fromSource(bytes, photo);
         let location = photoLocation(bytes);
         if (!location) {
           // Apple previews can omit GPS. Use the original only as a metadata source.
@@ -185,9 +182,12 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
               return Object.hasOwn(result.tickets, id) && result.tickets[id];
             }, photo);
             if (original && original !== ticket) location = photoLocation(await fetchPhoto(original, originalSignal));
-          } catch { signal.throwIfAborted(); }
+          } catch {
+            signal.throwIfAborted();
+            return { ...result, locationUnavailable: true as const };
+          }
         }
-        return location ? { ...encoded, location } : encoded;
+        return { ...result, ...(location && { location }) };
       };
       const preferred = Object.hasOwn(large, id) && large[id];
       if (preferred) {
@@ -202,6 +202,31 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
       }, photo);
       return rendition(alternate);
     };
+  }
+
+  return {
+    prepare(library: string, ids: string[], signal: AbortSignal, step: ShareStep = unobservedStep) {
+      return sourceReader(library, ids, signal, step, (bytes, photo) =>
+        step('photo_encode', 'photo_prepare', async facts => {
+          const result = await grainJpeg(bytes, signal);
+          facts.sizeBand = byteBand(result.bytes.length);
+          return result;
+        }, photo));
+    },
+    async preview(library: string, ids: string[], signal: AbortSignal) {
+      const read = await sourceReader(library, ids, signal, unobservedStep, async () => ({}));
+      const locations: (PhotoLocation | null | 'unavailable')[] = [];
+      for (let offset = 0; offset < ids.length; offset += 3) {
+        if (signal.aborted) {
+          locations.push(...ids.slice(offset).map(() => 'unavailable' as const));
+          break;
+        }
+        const batch = await Promise.allSettled(ids.slice(offset, offset + 3).map(id => read(id)));
+        locations.push(...batch.map(item => item.status === 'rejected' || item.value.locationUnavailable
+          ? 'unavailable' : item.value.location ?? null));
+      }
+      return locations;
+    },
   };
 }
 
@@ -273,7 +298,7 @@ const rejected: ShareResult = { state: 'failed', message: new PhotosError('grain
 export function galleryPipeline({ lookup, prepare, call, fetcher = fetch, receipts, log, remember }: {
   lookup(): Promise<GrainSession>;
   remember?(session: GrainSession, destination: string): void;
-  prepare: ReturnType<typeof appleRenditions>;
+  prepare: ReturnType<typeof appleRenditions>['prepare'];
   call: GrainCall;
   fetcher?: FetchLike;
   receipts: Receipts;

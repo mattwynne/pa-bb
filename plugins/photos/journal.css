@@ -223,6 +223,19 @@
 .pa-journal__title-input::placeholder, .pa-journal__words::placeholder { color: var(--muted-foreground); opacity: .7; }
 .pa-journal__left { min-height: 1rem; color: var(--muted-foreground); font-size: .75rem; text-align: end; }
 .pa-journal__chips { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+.pa-journal__location {
+  margin: .85rem 0;
+  padding: .7rem 0;
+  border-bottom: 1px solid var(--border);
+  font-size: .875rem;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+.pa-journal__location-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .75rem; }
+.pa-journal__location strong { color: var(--foreground); }
+.pa-journal__location p, .pa-journal__location details { margin: .3rem 0 0; }
+.pa-journal__location summary { width: fit-content; cursor: pointer; }
+.pa-journal__location ol { margin: .3rem 0 0; padding-inline-start: 1.5rem; list-style: decimal; }
 .pa-journal__chip { display: inline-flex; align-items: center; gap: .35rem; padding: .3rem .75rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted-foreground); font-size: .8125rem; text-decoration: none; }
 .pa-journal__sheet-footer {
   flex: none; display: grid; gap: .6rem; border-top: 1px solid var(--border);

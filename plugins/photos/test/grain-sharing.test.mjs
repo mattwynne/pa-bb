@@ -225,7 +225,7 @@ test('Apple large/medium tickets are streamed from BB loopback and JPEG output i
   assert.ok(encoded.bytes.length <= 1_000_000);
 
   const calls = [];
-  const prepare = appleRenditions({
+  const { prepare } = appleRenditions({
     base: () => 'http://127.0.0.1:4321',
     tickets: async input => {
       calls.push(input);
@@ -258,7 +258,7 @@ test('GPS comes from the preview or a bounded original read, and upload JPEGs ca
 
   for (const source of ['preview', 'original', 'unavailable']) {
     const fetched = [];
-    const prepare = appleRenditions({
+    const { prepare, preview: checkLocations } = appleRenditions({
       base: () => 'http://127.0.0.1:4321',
       tickets: async ({ version }) => ({ ok: true, tickets: { a: version } }),
       fetcher: async url => {
@@ -274,6 +274,9 @@ test('GPS comes from the preview or a bounded original read, and upload JPEGs ca
     assert.deepEqual(photo.location, source === 'unavailable' ? undefined : vancouverLocation);
     assert.equal((await sharp(photo.bytes).metadata()).exif, undefined);
     assert.deepEqual(fetched, source === 'preview' ? ['large'] : ['large', 'original']);
+    fetched.length = 0;
+    assert.deepEqual(await checkLocations('library-fixture', ['a'], signal),
+      [source === 'unavailable' ? 'unavailable' : vancouverLocation]);
   }
 });
 
@@ -699,6 +702,12 @@ test('OAuth callback and agent use the same verified account and the host parity
       headers: { origin, 'sec-fetch-site': site, 'content-type': 'application/json' }, body: '{}',
     });
     assert.equal((await start(bbOrigin, 'cross-site')).status, 400);
+    const locationInput = { library: input.library, ids: input.ids };
+    const preview = await behavior.callRpc('galleryLocations', locationInput, andAbort);
+    assert.deepEqual(preview, { ok: true, locations: [null, null] });
+    const agentPreview = await behavior.callAgentTool('photos_gallery_locations', locationInput);
+    assert.deepEqual(JSON.parse(agentPreview.content[0].text), preview);
+    assert.deepEqual(calls, []);
     assert.equal(mock.calls.length, 0);
     async function signIn(origin) {
       const started = await start(origin);

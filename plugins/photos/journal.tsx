@@ -45,6 +45,41 @@ function Preview({ photo, decorative = false }: { photo: Selection; decorative?:
       aria-label={decorative ? undefined : photoLabel(photo)} />;
 }
 
+type LocationReply = z.infer<typeof rpcContract.galleryLocations.output>;
+
+function GalleryLocations({ rpc, photos }: { rpc: Rpc; photos: Selection[] }) {
+  const selection = useMemo(() => ({ library: photos[0].library, ids: photos.map(photo => photo.asset.id) }), [photos]);
+  const [reply, setReply] = useState<LocationReply>();
+  useEffect(() => {
+    let active = true;
+    setReply(undefined);
+    void rpc.call('galleryLocations', selection).then(
+      result => { if (active) setReply(result); },
+      () => { if (active) setReply({ ok: false, error: 'Couldn’t check photo locations.' }); },
+    );
+    return () => { active = false; };
+  }, [rpc, selection]);
+  const locations = reply?.ok ? reply.locations : [];
+  const tagged = locations.filter(location => location !== null && location !== 'unavailable');
+  const first = tagged[0];
+  const incomplete = locations.includes('unavailable');
+  const summary = !reply ? 'Checking photo locations…'
+    : !reply.ok ? reply.error
+    : first ? `${first.latitude}, ${first.longitude}`
+    : incomplete ? 'Couldn’t confirm a photo location.' : 'No GPS found in the selected photos.';
+  return <section className="pa-journal__location" aria-label="Gallery location">
+    <div className="pa-journal__location-heading"><strong>Gallery location</strong><span role="status">{summary}</span></div>
+    {first && <p>{tagged.length === 1 ? '1 photo has GPS. Sharing includes exact coordinates.' : `${tagged.length} photos have GPS. Sharing includes exact coordinates.`}
+      {incomplete && ' Some photo locations couldn’t be checked.'}</p>}
+    {first && locations.length > 1 && <details>
+      <summary>Per-photo locations</summary>
+      <ol>{locations.map((location, index) => <li key={selection.ids[index]}>
+        {location === 'unavailable' ? 'Couldn’t check' : location ? `${location.latitude}, ${location.longitude}` : 'No GPS found'}
+      </li>)}</ol>
+    </details>}
+  </section>;
+}
+
 function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onShared }: {
   rpc: Rpc;
   photos: Selection[]; title: string; words: string;
@@ -186,6 +221,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       {rest.length > 0 && <ul className="pa-journal__strip" aria-label="Other photos in this gallery">
         {rest.map(photo => <li key={photoIdentity(photo)}><Preview photo={photo} /></li>)}
       </ul>}
+      <GalleryLocations rpc={rpc} photos={photos} />
       <label className="pa-journal__field">
         <span>Title</span>
         <input className="pa-journal__title-input" value={title} disabled={sending || uncertain}
