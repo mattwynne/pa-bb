@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -304,7 +304,22 @@ try {
   const final = await rpc('email', 'status');
   assert.equal(final.accounts.find(account => account.key === key('primary')).indexed, 2);
   assert.equal(final.accounts.find(account => account.key === key('paused')).phase, 'paused');
-  console.log('Stock BB rehearsal passed: drained scan, transferred two archives, preserved IDs and pause state, resumed without reimport, and rolled back with the new message.');
+
+  await disable('email');
+  const backup = join(data, 'archive-recovery');
+  await rename(stateDir('email'), backup);
+  const backupDatabase = await readFile(join(backup, 'data.db'));
+  const restarted = await cli('plugin', 'enable', 'msgvault');
+  if (restarted.plugin.status === 'disabled') await cli('plugin', 'reload', 'msgvault');
+  assert.deepEqual(await capabilities('msgvault'), tools);
+  await cli('plugin', 'remove', 'email');
+  const inventory = await cli('plugin', 'list');
+  assert.ok(!(inventory.plugins ?? inventory).some(plugin => plugin.id === 'email'));
+  assert.deepEqual(await capabilities('msgvault'), tools);
+  assert.deepEqual(await readFile(join(backup, 'data.db')), backupDatabase);
+  await disable('msgvault');
+  assert.deepEqual(await inspectArchive('msgvault', identifiers), afterResume);
+  console.log('Stock BB rehearsal passed: transfer, incremental resume, rollback with new writes, and separate archive retention after removing email.');
 } finally {
   await browser?.close();
   await stop();
