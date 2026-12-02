@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import inboxZero from '../server.ts';
 
-function settingsHarness() {
+async function settingsHarness(discover = () => ({
+  vaults: [{ vaultId: 'vault-a', name: 'My Vault' }],
+  configurationUnconfirmed: false,
+})) {
   let current;
   let fail = false;
   let descriptors;
@@ -11,7 +14,11 @@ function settingsHarness() {
   const ensureAvailable = () => {
     if (fail) throw new Error('synthetic-private-provider-content');
   };
-  inboxZero({
+  await inboxZero({
+    sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
+      assert.deepEqual({ pluginId, method, input }, { pluginId: 'obsidian', method: 'status', input: null });
+      return outputSchema.parse(discover());
+    } } },
     settings: {
       define(values) {
         descriptors = values;
@@ -40,7 +47,7 @@ function settingsHarness() {
 }
 
 test('settings and agent use the same vault-relative path validation', async () => {
-  const { tools, descriptors } = settingsHarness();
+  const { tools, descriptors } = await settingsHarness();
   const tool = tools.inbox_zero_log_folder;
   const descriptor = descriptors.logFolder;
   for (const logFolder of ['/outside', '../outside', 'Logs/../outside', 'Logs//Subfolder', 'C:/outside', 'Logs\\Outside', 'Logs\nOutside']) {
@@ -57,7 +64,7 @@ test('settings and agent use the same vault-relative path validation', async () 
 });
 
 test('setting failures report the operation without logging arguments or errors', async () => {
-  const { tools, warnings, fail } = settingsHarness();
+  const { tools, warnings, fail } = await settingsHarness();
   const tool = tools.inbox_zero_settings;
   fail();
   const results = [await tool.execute({}), await tool.execute({ logFolder: 'synthetic-private-folder' })];
@@ -67,7 +74,7 @@ test('setting failures report the operation without logging arguments or errors'
 });
 
 test('vault and rules updates preserve the saved log folder and validate each field', async () => {
-  const { tools, descriptors } = settingsHarness();
+  const { tools, descriptors } = await settingsHarness();
   const tool = tools.inbox_zero_settings;
   assert.deepEqual(JSON.parse(await tool.execute({})), { vaultId: null, rulesNote: null, logFolder: null });
 
@@ -81,4 +88,26 @@ test('vault and rules updates preserve the saved log folder and validate each fi
   assert.deepEqual(JSON.parse(await tool.execute({ vaultId: saved.vaultId, rulesNote: saved.rulesNote })), saved);
   assert.deepEqual(JSON.parse(await tool.execute({})), saved);
   assert.deepEqual(JSON.parse(await tool.execute({ rulesNote: '' })), { ...saved, rulesNote: null });
+});
+
+test('vault options use connected Obsidian names and allow clearing a selection', async () => {
+  const { tools, descriptors } = await settingsHarness(() => ({
+    vaults: [{ vaultId: 'a', name: 'Notes' }, { vaultId: 'b', name: 'Notes' }],
+    configurationUnconfirmed: false,
+  }));
+  assert.deepEqual(descriptors.vaultId.options, ['__none__', 'a', 'b']);
+  assert.equal(descriptors.vaultId.experimental_optionLabels.b, 'Notes (b)');
+  assert.equal(JSON.parse(await tools.inbox_zero_list_vaults.execute({})).available, true);
+  const settings = tools.inbox_zero_settings;
+  assert.equal(JSON.parse(await settings.execute({ vaultId: 'b' })).vaultId, 'b');
+  assert.equal(JSON.parse(await settings.execute({ vaultId: '' })).vaultId, null);
+  assert.equal(settings.parameters.safeParse({ vaultId: 'disconnected' }).success, false);
+});
+
+test('vault discovery failures show a recovery hint and keep private details out of logs', async () => {
+  const { descriptors, tools, warnings } = await settingsHarness(() => { throw new Error('private-vault-detail'); });
+  assert.deepEqual(descriptors.vaultId.options, ['__none__']);
+  assert.match(descriptors.vaultId.description, /reload Inbox Zero/);
+  assert.deepEqual(JSON.parse(await tools.inbox_zero_list_vaults.execute({})), { vaults: [], available: false });
+  assert.deepEqual(warnings, ['Inbox Zero vault discovery unavailable']);
 });

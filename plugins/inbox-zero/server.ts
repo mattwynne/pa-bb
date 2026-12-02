@@ -1,7 +1,14 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 
-const vaultId = z.string().regex(/^[A-Za-z0-9-]{0,64}$/, 'Enter a connected Obsidian vault ID.');
+const noVault = '__none__';
+const vaultCatalog = z.object({
+  vaults: z.array(z.object({
+    vaultId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/),
+    name: z.string().max(240).nullable(),
+  })).max(2000),
+  configurationUnconfirmed: z.boolean(),
+});
 const isRelativePath = (path: string) => path === path.trim()
   && !/[:\\\\\x00-\x1f\x7f]/.test(path)
   && path.split('/').every(part => part && part !== '.' && part !== '..');
@@ -14,16 +21,51 @@ const logFolder = z.string().max(1024).refine(
   path => path === '' || isRelativePath(path),
   'Enter a folder path relative to your Obsidian vault, or leave this blank.',
 );
-const config = z.object({ vaultId, rulesNote, logFolder }).strict();
-
-export default function inboxZero(bb: BbPluginApi) {
+export default async function inboxZero(bb: BbPluginApi) {
+  let vaults: Array<{ vaultId: string; name: string }> = [];
+  let available = false;
+  try {
+    const catalog = await bb.sdk.plugins.callRpc({
+      pluginId: 'obsidian',
+      method: 'status',
+      input: null,
+      outputSchema: vaultCatalog,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (catalog.configurationUnconfirmed) {
+      bb.log.warn('Inbox Zero vault discovery configuration_unconfirmed');
+    } else {
+      vaults = catalog.vaults.map(vault => ({ ...vault, name: vault.name?.trim() || 'Unnamed vault' }));
+      available = true;
+    }
+  } catch {
+    bb.log.warn('Inbox Zero vault discovery unavailable');
+  }
+  const labels = Object.fromEntries(vaults.map(vault => [
+    vault.vaultId,
+    vaults.some(other => other.vaultId !== vault.vaultId && other.name === vault.name)
+      ? `${vault.name} (${vault.vaultId})`
+      : vault.name,
+  ]));
+  const vaultDescription = !available
+    ? 'Vaults could not be loaded. Check Obsidian settings, then reload Inbox Zero.'
+    : vaults.length
+      ? 'The Obsidian vault that holds your rules and logs. Reload Inbox Zero after connecting another vault.'
+      : 'Connect a vault in Obsidian settings, then reload Inbox Zero.';
+  const vaultId = z.string().refine(
+    id => id === '' || Object.hasOwn(labels, id),
+    'Choose a vault connected in Obsidian settings.',
+  );
+  const config = z.object({ vaultId, rulesNote, logFolder }).strict();
   const settings = bb.settings.define({
     vaultId: {
-      type: 'string',
-      label: 'Obsidian vault ID',
-      description: 'ID of the connected Obsidian vault that holds your rules and logs. Ask BB to list connected Obsidian vaults to find the ID.',
-      default: '',
-      experimental_schema: vaultId,
+      type: 'select',
+      label: 'Obsidian vault',
+      description: vaultDescription,
+      options: [noVault, ...Object.keys(labels)],
+      experimental_optionLabels: { [noVault]: 'Choose a vault…', ...labels },
+      default: noVault,
+      experimental_schema: z.union([z.literal(noVault), vaultId]),
     },
     rulesNote: {
       type: 'string',
@@ -43,11 +85,12 @@ export default function inboxZero(bb: BbPluginApi) {
 
   async function readOrSave(changes: Partial<z.infer<typeof config>>, folderOnly = false) {
     const writing = Object.keys(changes).length > 0;
+    if (changes.vaultId === '') changes = { ...changes, vaultId: noVault };
     try {
       const current = writing ? await settings.experimental_set(changes) : await settings.get();
       const folder = { logFolder: current.logFolder || null };
       return JSON.stringify(folderOnly ? folder : {
-        vaultId: current.vaultId || null,
+        vaultId: current.vaultId && current.vaultId !== noVault ? current.vaultId : null,
         rulesNote: current.rulesNote || null,
         ...folder,
       });
@@ -62,6 +105,14 @@ export default function inboxZero(bb: BbPluginApi) {
     }
   }
 
+  bb.agents.registerTool({
+    name: 'inbox_zero_list_vaults',
+    description: 'List the connected Obsidian vaults offered in Inbox Zero Configuration.',
+    parameters: z.object({}).strict(),
+    async execute() {
+      return JSON.stringify({ vaults, available });
+    },
+  });
   bb.agents.registerTool({
     name: 'inbox_zero_settings',
     description: 'Read the Inbox Zero vault ID, shared rules note and decision log folder from BB Settings. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',

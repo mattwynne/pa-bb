@@ -6,7 +6,7 @@ Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout.
 
 ## Configure a run
 
-Under **BB Settings → Inbox Zero → Configuration**, enter the **Obsidian vault ID**, the **Shared rules note** path including `.md`, and the **Decision log folder**. Both paths are relative to the configured vault. You can ask BB to list your connected Obsidian vaults and find the ID. Agents can read and update these settings through `inbox_zero_settings`.
+Under **BB Settings → Inbox Zero → Configuration**, choose an **Obsidian vault** and enter the **Shared rules note** path including `.md` and the **Decision log folder**. Both paths are relative to that vault. After connecting another vault in Obsidian settings, reload Inbox Zero to refresh the choices. Agents can list choices through `inbox_zero_list_vaults` and read or update settings through `inbox_zero_settings`.
 
 Start Inbox Zero by asking an agent to run its skill or by saving an agent automation prompt. Choose one or more exact Fastmail mailbox paths. Use preview first to check matches in the BB transcript. Set mode to apply when the scope and standing rules are ready for unattended mailbox changes.
 
