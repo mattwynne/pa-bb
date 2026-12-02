@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent, RefObject } from 'react';
 import { journalDialogGestures, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
-import { viewerImage } from './journal-images.ts';
+import { photoIdentity, viewerImage } from './journal-images.ts';
 import type { PhotoRef, Rpc, ThumbnailVersion } from './journal-images.ts';
 import { clamp, isDismissSwipe } from './journal-model.ts';
 import type { Point } from './journal-model.ts';
@@ -60,7 +60,7 @@ function ViewerPhoto({ rpc, photo, thumb, preview, close, navigate }: {
   const images = useViewerImages(rpc, photo, thumb);
   useEffect(() => {
     const blob = images.thumb?.blob ?? images.full?.blob;
-    if (blob) preview.current = { id: photo.asset.id, blob };
+    if (blob) preview.current = { id: photoIdentity(photo), blob };
   }, [images, photo, preview]);
   const stage = useRef<HTMLDivElement>(null);
   const picture = useRef<HTMLDivElement>(null);
@@ -224,11 +224,11 @@ export function JournalViewer({ rpc, photo, thumb, selected, previous, next, pen
         {Number.isFinite(date) && <time dateTime={created!}>{captureDate.format(date)}</time>}
         {kind === 'video' && <span>Video preview</span>}
       </div>
-      {kind !== 'video' && <button type="button" className="pa-journal__quiet" onClick={() => onToggle(preview.current?.id === photo.asset.id ? preview.current.blob : thumb)}>
+      {kind !== 'video' && <button type="button" className="pa-journal__quiet" onClick={() => onToggle(preview.current?.id === photoIdentity(photo) ? preview.current.blob : thumb)}>
         {selected ? 'Remove from selection' : 'Add to selection'}
       </button>}
     </header>
-    <ViewerPhoto key={photo.asset.id} rpc={rpc} photo={photo} thumb={thumb} preview={preview} close={close} navigate={navigate} />
+    <ViewerPhoto key={photoIdentity(photo)} rpc={rpc} photo={photo} thumb={thumb} preview={preview} close={close} navigate={navigate} />
     <footer className="pa-journal__viewer-nav" aria-label="Browse photos">
       <button type="button" className="pa-journal__quiet" aria-label="Previous photo" disabled={!previous} onClick={() => navigate(-1)}>‹</button>
       <span role="status">{pending ? 'Loading photo…' : navigationFailed ? 'Couldn’t open this photo. Try again.' : ''}</span>

@@ -8,6 +8,7 @@ import './app.css';
 import { JournalPanel } from './journal.tsx';
 import { destinationDetail } from './destination.ts';
 import { useDestinations } from './use-destinations.ts';
+import { bothLibraries, combinedLibraries } from './journal-libraries.ts';
 
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/photos/README.md';
 const HTTP = '/api/v1/plugins/photos/http';
@@ -80,6 +81,7 @@ function JournalLibrary() {
         setDraft(event.currentTarget.value);
         setSaved(false);
       }}>
+        {combinedLibraries(choices.libraries) && <option value={bothLibraries}>Both Libraries</option>}
         {choices.libraries.map(library => <option key={library.id} value={library.id}>{library.name}</option>)}
       </select>
     </label>

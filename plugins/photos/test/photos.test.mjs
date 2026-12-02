@@ -77,6 +77,74 @@ test('Photos delegates library access to iCloud and offers recovery if the capab
   });
 });
 
+test('both libraries share a saved filter, chronological pages, and date offsets across UI and agent reads', async () => {
+  const libraries = [
+    { id: 'PrimarySync', name: 'Personal Library', kind: 'personal' },
+    { id: 'SharedSync-A', name: 'Shared Library', kind: 'shared' },
+  ];
+  const asset = (id, created) => ({ id, created, added: null, width: null, height: null, kind: 'photo',
+    favorite: false, filename: null, duration: null, versions: {} });
+  const january = '2026-01-01T00:00:00.000Z', february = '2026-02-01T00:00:00.000Z';
+  const personal = [asset('z', february), asset('same', january), asset('a', january), asset('undated', null)];
+  const shared = [asset('y', february), asset('same', january), asset('b', january)];
+  let sharedAvailable = true;
+  let sharedFailed = false;
+  const host = createFakePluginHost({ pluginId: 'photos', sdk: { plugins: { callRpc({ method, input }) {
+    if (method === 'photoLibraries') return { ok: true, libraries: sharedAvailable ? libraries : libraries.slice(0, 1) };
+    assert.ok(libraries.some(library => library.id === input.library));
+    const first = input.library === libraries[0].id;
+    const source = first ? personal : shared;
+    if (method === 'photoIndexStatus') return !first && sharedFailed
+      ? { ok: false, error: privateText }
+      : { ok: true, state: 'ready', indexed: source.length, total: source.length, updatedAt: february, error: null };
+    const rows = input.order === 'newest' ? source : [...source].reverse();
+    if (method === 'photoAssets') return { ok: true, total: rows.length, assets: rows.slice(input.offset, input.offset + input.limit) };
+    if (method === 'photoMonths') return { ok: true, months: rows.flatMap((row, offset) => {
+      const month = row.created?.slice(0, 7);
+      if (!month || rows[offset - 1]?.created?.slice(0, 7) === month) return [];
+      return [{ month, offset, count: rows.filter(item => item.created?.startsWith(month)).length }];
+    }) };
+    assert.fail(method);
+  } } } });
+  await registerPhotos(host.bb);
+  const { behavior } = host.harness;
+  const rpc = (method, input) => behavior.callRpc(method, input, caller);
+  const tool = async (name, input) => JSON.parse((await behavior.callAgentTool(name, input)).content[0].text);
+  const scope = { library: 'both', album: null, order: 'newest' };
+  const pair = ({ id, sourceLibrary }) => [id, sourceLibrary === 'PrimarySync' ? 'personal' : 'shared'];
+  try {
+    assert.equal((await rpc('photoLibraries', null)).selected, 'PrimarySync');
+    assert.equal((await tool('photos_journal_library', { library: 'both' })).ok, true);
+    assert.equal((await rpc('photoLibraries', null)).selected, 'both');
+    assert.equal((await rpc('photoIndexStatus', { library: 'both' })).indexed, 7);
+    for (const [order, expected] of [
+      ['newest', [['z', 'personal'], ['y', 'shared'], ['same', 'personal'], ['same', 'shared'], ['b', 'shared'], ['a', 'personal'], ['undated', 'personal']]],
+      ['oldest', [['undated', 'personal'], ['a', 'personal'], ['b', 'shared'], ['same', 'personal'], ['same', 'shared'], ['y', 'shared'], ['z', 'personal']]],
+    ]) {
+      for (let offset = 0; offset <= expected.length; offset++) {
+        const result = await rpc('photoAssets', { ...scope, order, offset, limit: 3 });
+        assert.equal(result.total, 7);
+        assert.deepEqual(result.assets.map(pair), expected.slice(offset, offset + 3));
+      }
+    }
+    assert.deepEqual((await rpc('photoMonths', { ...scope, order: 'oldest' })).months,
+      [{ month: '2026-01', offset: 1, count: 4 }, { month: '2026-02', offset: 5, count: 2 }]);
+    const recent = await tool('photos_list_recent', { library: 'both', limit: 2 });
+    assert.deepEqual(recent.assets.map(({ id, library }) => [id, library]), [['z', 'PrimarySync'], ['y', 'SharedSync-A']]);
+    assert.equal(recent.incomplete, false);
+    sharedFailed = true;
+    const partial = await tool('photos_list_recent', { library: 'both', limit: 2 });
+    assert.equal(partial.incomplete, true);
+    assert.ok(partial.assets.every(row => row.library === 'PrimarySync'));
+    assert.doesNotMatch(JSON.stringify([partial, host.harness.inspection.logEntries]), new RegExp(privateText));
+    sharedAvailable = false;
+    assert.equal((await tool('photos_journal_library', {})).selected, 'PrimarySync');
+    assert.equal((await rpc('saveJournalLibrary', { library: 'both' })).ok, false);
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});
+
 test('Grain verifies before saving and exposes paginated tools with safe failure diagnostics', async () => {
   await withHost(async ({ host, grain, grainStorage, post, rpc }) => {
     const behavior = host.harness.behavior;

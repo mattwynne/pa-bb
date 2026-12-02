@@ -289,7 +289,8 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
   const visibleEnd = Math.min(atRow(rendered.end), showCount);
   const adjacent = viewing ? pageOffsets(viewing.index - 1, viewing.index + 2, showCount) : [];
   const targetPage = viewTarget === null ? [] : pageOffsets(viewTarget, viewTarget + 1, showCount);
-  const snapshot = savedFrom ? JSON.stringify([index.updatedAt, originRevision, appCount]) : album ? 'album' : index.updatedAt ?? (index.state === 'ready' ? 'ready' : 'gathering');
+  const snapshot = savedFrom ? JSON.stringify([index.updatedAt, originRevision, appCount])
+    : album ? 'album' : index.snapshot ?? index.updatedAt ?? (index.state === 'ready' ? 'ready' : 'gathering');
   const monthGeneration = gathering ? Math.ceil(index.indexed / 500) : -1;
 
   useEffect(() => {
@@ -302,7 +303,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
       setMonthFailed(false);
     }).catch(() => { if (active) setMonthFailed(true); });
     return () => { active = false; };
-  }, [rpc, scope, monthGeneration, monthRetry, index.updatedAt, appCount, originRevision]);
+  }, [rpc, scope, monthGeneration, monthRetry, index.updatedAt, index.snapshot, appCount, originRevision]);
 
   const visiblePages = pageOffsets(firstIndex, visibleEnd, showCount, position.backwards);
   const stagedGeometry = stage && gridGeometry(measure.width, stage.level);
@@ -326,7 +327,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
 
   const photoAt = (at: number): PhotoRef | null => {
     const asset = data?.pages.at(at);
-    return asset ? { library, asset } : null;
+    return asset ? { library: asset.sourceLibrary ?? library, asset } : null;
   };
   const pageVersion = data?.pages.version;
   const sharpPixels = zoom.level === 0 ? Math.ceil(tile * resolution) : 0;
@@ -335,7 +336,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
   function gpuPhotoFor(asset: Asset) {
     let photo = gpuPhotos.get(asset);
     if (!photo) {
-      photo = gpuPhoto({ library, asset }, sharpPixels);
+      photo = gpuPhoto({ library: asset.sourceLibrary ?? library, asset }, sharpPixels);
       gpuPhotos.set(asset, photo);
     }
     return photo;
@@ -978,7 +979,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
               if (!photo) return null;
               const order = selection.get(photoIdentity(photo)) ?? 0;
               const slot = at + leading;
-              return <CanvasTileButton key={photo.asset.id} at={at} photo={photo.asset} label={photoLabel(photo)}
+              return <CanvasTileButton key={photoIdentity(photo)} at={at} photo={photo.asset} label={photoLabel(photo)}
                 x={slot % columns * stride} y={(Math.floor(slot / columns) - band.start) * stride} size={tile}
                 order={order} tab={at === firstTab} />;
             })}
@@ -993,7 +994,7 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
               const order = photo ? selection.get(photoIdentity(photo)) ?? 0 : 0;
               const slot = at + leading;
               const hidden = (at < start || at >= end) && at !== focus;
-              return <GridTile key={photo?.asset.id ?? `skeleton:${at}`} at={at} photo={photo?.asset}
+              return <GridTile key={photo ? photoIdentity(photo) : `skeleton:${at}`} at={at} photo={photo?.asset}
                 label={photo ? photoLabel(photo) : undefined} hidden={hidden}
                 x={hidden ? 0 : slot % columns * stride} y={hidden ? 0 : (Math.floor(slot / columns) - band.start) * stride}
                 images={data?.images} keyVersion={request?.key}

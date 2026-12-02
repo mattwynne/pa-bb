@@ -38,11 +38,12 @@ export function denseThumbnail(source: ThumbnailRequest): ThumbnailRequest {
 }
 
 export function ticketBatches(requests: ThumbnailRequest[]) {
-  const groups = new Map<ThumbnailVersion, ThumbnailRequest[]>();
+  const groups = new Map<string, ThumbnailRequest[]>();
   for (const request of requests) {
-    const group = groups.get(request.version);
+    const key = JSON.stringify([request.library, request.version]);
+    const group = groups.get(key);
     if (group) group.push(request);
-    else groups.set(request.version, [request]);
+    else groups.set(key, [request]);
   }
   return Array.from(groups.values()).flatMap(group =>
     Array.from({ length: Math.ceil(group.length / 200) }, (_, part) => group.slice(part * 200, (part + 1) * 200)));

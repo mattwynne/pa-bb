@@ -27,6 +27,8 @@
   background: var(--background); color: var(--foreground); font: inherit; font-size: .8125rem; cursor: pointer;
 }
 .pa-journal__pill:hover { background: var(--muted); }
+.pa-journal__library-filter { padding-inline-end: .5rem; }
+.pa-journal__album-libraries { padding-inline: clamp(.8rem, 3vw, 2.25rem); }
 .pa-journal__progress { padding: 0 clamp(.8rem, 3vw, 2.25rem) .8rem; color: var(--muted-foreground); font-size: .8125rem; }
 .pa-journal__progress progress {
   appearance: none; display: block; margin-top: .45rem; width: min(100%, 21rem); height: .22rem;
@@ -192,6 +194,7 @@
 .pa-journal__tray-clear { min-height: 2.25rem; padding: 0 .75rem; color: inherit; background: transparent; opacity: .75; }
 .pa-journal__tray-clear:hover { opacity: 1; }
 .pa-journal__tray-make { min-height: 2.25rem; color: var(--foreground); background: var(--background); white-space: nowrap; }
+.pa-journal__tray-hint { font-size: .8125rem; max-width: 12rem; }
 .pa-journal__tray :is(button):focus-visible { outline-color: var(--background); }
 
 .pa-journal__sheet {

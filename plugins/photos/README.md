@@ -18,6 +18,8 @@ Photos uses the Apple session managed by iCloud. The iCloud plugin provides read
 
 Open **Journal** from BB’s navigation to see the whole library, newest first. On your first visit, iCloud gathers the library in the background and Journal shows photos as they arrive. Scroll to browse, jump to a month using the date picker or timeline, or open **Albums**.
 
+Use the **Journal library** filter to switch between **Personal Library**, **Shared Library**, and **Both Libraries**. Both Libraries shows one timeline in capture-date order. In this view, choose a library when browsing albums. A Grain gallery uses photos from one library.
+
 To switch between accessible Personal and Shared libraries, open **Photos Settings**, choose a **Journal library** under **iCloud Photos**, and select **Save library**.
 
 Journal requires the iCloud plugin’s indexed Photos library and image versions. It loads Apple’s previews and keeps a bounded cache in this browser. The original download and preview controls are available in Photos settings.

@@ -7,6 +7,8 @@ import type { Selection } from './journal-grid.tsx';
 import { JournalError, unwrap } from './journal-images.ts';
 import type { Rpc } from './journal-images.ts';
 import type { PhotoAlbum, PhotoIndex, rpcContract } from './contract.ts';
+import { bothLibraries, combinedLibraries } from './journal-libraries.ts';
+import type { PhotoLibrary } from './journal-libraries.ts';
 import { indexNotice, indexProgress, isGathering, observeIndex, toggleSelection } from './journal-model.ts';
 import { byteLength, clampBytes, shareGallery, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
 import { destinationDetail, preferredDestination } from './destination.ts';
@@ -17,7 +19,7 @@ import { journalDialogGestures, useComposerViewport, useJournalDialog, useSwipeD
 import './journal.css';
 
 type Status = z.infer<typeof rpcContract.status.output>;
-type Library = { id: string; name: string; kind: 'personal' | 'shared' };
+type LibraryChoices = { libraries: PhotoLibrary[]; selected: string | null };
 const spring = { type: 'spring', stiffness: 420, damping: 34, mass: 0.8 } as const;
 const grainSettings = '/plugins/photos?configure=photos';
 const settingsLink = '/plugins/icloud?configure=icloud';
@@ -328,10 +330,18 @@ function Albums({ rpc, library, parent, onOpen }: {
   </section>;
 }
 
-function LibraryView({ rpc, library }: {
-  rpc: Rpc; library: Library;
+function LibraryView({ rpc, choices, initialView }: {
+  rpc: Rpc; choices: LibraryChoices; initialView: string;
 }) {
-  const [index, setIndex] = useState<PhotoIndex | null>(null);
+  const [currentIndex, setCurrentIndex] = useState<{ library: string; index: PhotoIndex }>();
+  const [view, setView] = useState(initialView);
+  const [savingView, setSavingView] = useState(false);
+  const [viewError, setViewError] = useState('');
+  const [albumLibrary, setAlbumLibrary] = useState<PhotoLibrary | null>(null);
+  const combined = view === bothLibraries;
+  const bothAvailable = !!combinedLibraries(choices.libraries);
+  const library = albumLibrary?.id ?? view;
+  const index = currentIndex?.library === library ? currentIndex.index : null;
   const [retryIndex] = useState(() => new EventTarget());
   const [album, setAlbum] = useState<PhotoAlbum | null>(null);
   const [origin, setOrigin] = useState<{ id: string; name: string } | null>(null);
@@ -363,11 +373,12 @@ function LibraryView({ rpc, library }: {
 
   useEffect(() => {
     const controller = new AbortController();
-    void observeIndex(() => rpc.call('photoIndexStatus', { library: library.id }), setIndex, controller.signal, retryIndex);
+    void observeIndex(() => rpc.call('photoIndexStatus', { library }),
+      index => setCurrentIndex({ library, index }), controller.signal, retryIndex);
     return () => controller.abort();
-  }, [rpc, library.id, retryIndex]);
+  }, [rpc, library, retryIndex]);
 
-  const canFilter = library.kind === 'personal' && index?.savedFromSupported && !albumsOpen && (!album || album.id === 'smart:all');
+  const canFilter = !combined && index?.savedFromSupported && !albumsOpen && (!album || album.id === 'smart:all');
   const filter = canFilter ? origin : null;
   useEffect(() => {
     if (!canFilter || (!picker && !origin)) return;
@@ -377,7 +388,7 @@ function LibraryView({ rpc, library }: {
       const found = [];
       try {
         for (let page = 0; page < appPages; page++) {
-          const result = unwrap(await rpc.call('photoSavedFrom', { library: library.id, offset: page * 100, limit: 100 }));
+          const result = unwrap(await rpc.call('photoSavedFrom', { library, offset: page * 100, limit: 100 }));
           if (!active) return;
           found.push(...result.apps);
           if (!result.more || page + 1 === appPages) {
@@ -394,7 +405,25 @@ function LibraryView({ rpc, library }: {
     }
     void read();
     return () => { active = false; clearTimeout(timer); };
-  }, [rpc, library.id, canFilter, picker, origin, appPages, retryApps, index?.updatedAt]);
+  }, [rpc, library, canFilter, picker, origin, appPages, retryApps, index?.updatedAt]);
+
+  async function changeView(next: string) {
+    setSavingView(true);
+    setViewError('');
+    try {
+      unwrap(await rpc.call('saveJournalLibrary', { library: next }));
+      setPicker(false);
+      setOrigin(null);
+      setApps([]);
+      setAppPages(1);
+      setCoverage('loading');
+      setView(next);
+    } catch (error) {
+      setViewError(error instanceof JournalError ? error.message : 'Could not save the Journal library filter.');
+    } finally {
+      setSavingView(false);
+    }
+  }
 
   function chooseApp(app: typeof origin) {
     setOrigin(app);
@@ -430,6 +459,9 @@ function LibraryView({ rpc, library }: {
     } else if (folders.length) {
       setFolders(trail => trail.slice(0, -1));
       backButton.current?.focus({ preventScroll: true });
+    } else if (albumLibrary) {
+      setAlbumLibrary(null);
+      backButton.current?.focus({ preventScroll: true });
     } else {
       setAlbumsOpen(false);
       headerFocus.current = 'albums';
@@ -454,28 +486,36 @@ function LibraryView({ rpc, library }: {
     }
     document.addEventListener('keydown', onEscape, true);
     return () => document.removeEventListener('keydown', onEscape, true);
-  }, [albumsOpen, album, folders.length]);
+  }, [albumsOpen, album, albumLibrary, folders.length]);
 
   const gathering = index && isGathering(index) && !index.updatedAt;
   const notice = indexNotice(index);
   const folder = folders.at(-1);
-  const heading = albumsOpen ? folder?.name ?? 'Albums' : album?.name ?? 'All Photos';
+  const heading = albumsOpen ? folder?.name ?? albumLibrary?.name ?? 'Albums' : album?.name ?? 'All Photos';
   const appCount = filter ? apps.find(app => app.id === filter.id)?.count ?? 0 : null;
   const count = albumsOpen ? null : appCount ?? (album ? album.count : index?.total);
+  const mixedSelection = selected.some(photo => photo.library !== selected[0].library);
 
   return <div className="pa-journal__library" ref={root}>
     <header className="pa-journal__header">
       <div className="pa-journal__heading">
         {(albumsOpen || album) && <button className="pa-journal__quiet pa-journal__back" type="button" ref={backButton} onClick={back}>
-          {albumsOpen && !folder ? 'Close' : '‹ Back'}
+          {albumsOpen && !folder && !albumLibrary ? 'Close' : '‹ Back'}
         </button>}
         <h1 className="pa-journal__serif">{heading}</h1>
         {count != null && !gathering && <p className="pa-journal__meta">{count.toLocaleString()} {count === 1 ? 'item' : 'items'}</p>}
       </div>
       {!albumsOpen && !album && <div className="pa-journal__actions">
-        <button className="pa-journal__pill" type="button" ref={albumsButton} onClick={browseAlbums}>Albums</button>
+        {choices.libraries.length > 1 && <select className="pa-journal__pill pa-journal__library-filter"
+          aria-label="Journal library" aria-disabled={savingView} value={view}
+          onChange={event => { if (!savingView) void changeView(event.currentTarget.value); }}>
+          {bothAvailable && <option value={bothLibraries}>Both Libraries</option>}
+          {choices.libraries.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select>}
+        <button className="pa-journal__pill" type="button" ref={albumsButton} disabled={savingView} onClick={browseAlbums}>Albums</button>
       </div>}
     </header>
+    {viewError && <p className="pa-journal__quiet-text" role="alert">{viewError}</p>}
 
     {canFilter && <div className="pa-journal__origin" onBlur={event => {
       if (!event.currentTarget.contains(event.relatedTarget)) setPicker(false);
@@ -528,7 +568,12 @@ function LibraryView({ rpc, library }: {
       <span>Reconnect Apple in iCloud settings.</span>
       <a className="pa-journal__quiet" href={settingsLink}>Open iCloud settings</a>
     </div>}
-    {albumsOpen ? <Albums rpc={rpc} library={library.id} parent={folder?.id ?? null} onOpen={next => {
+    {albumsOpen && combined && !albumLibrary ? <div className="pa-journal__actions pa-journal__album-libraries">
+      {choices.libraries.map(item => <button type="button" className="pa-journal__pill" key={item.id} onClick={() => {
+        setAlbumLibrary(item);
+        backButton.current?.focus({ preventScroll: true });
+      }}>{item.name}</button>)}
+    </div> : albumsOpen ? <Albums key={library} rpc={rpc} library={library} parent={folder?.id ?? null} onOpen={next => {
       if (next.kind === 'folder') {
         setFolders(trail => [...trail, next]);
         backButton.current?.focus({ preventScroll: true });
@@ -538,8 +583,8 @@ function LibraryView({ rpc, library }: {
         headerFocus.current = 'back';
       }
     }} />
-      : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={JSON.stringify([album?.id, filter?.id])} savedFrom={filter?.id} originRevision={originRevision} appCount={appCount} partial={!!filter && coverage !== 'complete'}
-        rpc={rpc} library={library.id} album={album?.id ?? null} index={index} selection={order} onToggle={toggle} />}
+      : index && (!notice || notice === 'refresh-failed' || index.indexed > 0) && <JournalGrid key={JSON.stringify([library, album?.id, filter?.id])} savedFrom={filter?.id} originRevision={originRevision} appCount={appCount} partial={!!filter && coverage !== 'complete'}
+        rpc={rpc} library={library} album={album?.id ?? null} index={index} selection={order} onToggle={toggle} />}
 
     <AnimatePresence>
       {!albumsOpen && selected.length > 0 && <motion.div className="pa-journal__tray" role="region" aria-label="Selected photos"
@@ -550,7 +595,9 @@ function LibraryView({ rpc, library }: {
         </span>
         <span className="pa-journal__tray-count">{selected.length.toLocaleString()} {selected.length === 1 ? 'photo' : 'photos'}{selected.length === GALLERY_LIMIT ? ' · limit reached' : ''}</span>
         <button type="button" className="pa-journal__tray-clear" onClick={() => setSelected([])}>Clear</button>
-        <button type="button" className="pa-journal__tray-make" ref={makeButton} onClick={() => setComposing(true)}>Make a gallery</button>
+        {mixedSelection
+          ? <span className="pa-journal__tray-hint" role="status">Choose photos from one library per gallery.</span>
+          : <button type="button" className="pa-journal__tray-make" ref={makeButton} onClick={() => setComposing(true)}>Make a gallery</button>}
       </motion.div>}
     </AnimatePresence>
 
@@ -564,7 +611,7 @@ function LibraryView({ rpc, library }: {
 export function JournalPanel() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<Status | null>(null);
-  const [library, setLibrary] = useState<Library | null | undefined>(undefined);
+  const [choices, setChoices] = useState<LibraryChoices>();
   const [failure, setFailure] = useState('');
   const [retry, setRetry] = useState(0);
 
@@ -579,7 +626,7 @@ export function JournalPanel() {
         if (next.apple !== 'shared') return;
         const result = unwrap(await rpc.call('photoLibraries', null));
         if (!active) return;
-        setLibrary(result.libraries.find(item => item.id === result.selected) ?? null);
+        setChoices(result);
       } catch (error) {
         if (active) setFailure(error instanceof JournalError ? error.message : 'Your photo libraries couldn’t be opened.');
       }
@@ -587,18 +634,18 @@ export function JournalPanel() {
     return () => { active = false; };
   }, [rpc, retry]);
 
-  if (library) return <MotionConfig reducedMotion="user">
-    <div className="pa-journal"><LibraryView key={library.id} rpc={rpc} library={library} /></div>
+  if (choices?.selected) return <MotionConfig reducedMotion="user">
+    <div className="pa-journal"><LibraryView rpc={rpc} choices={choices} initialView={choices.selected} /></div>
   </MotionConfig>;
 
   const configured = status?.apple === 'shared';
-  const showRecovery = !!failure || !!status && !configured || library === null;
+  const showRecovery = !!failure || !!status && !configured || choices?.selected === null;
   return <div className="pa-journal"><div className="pa-journal__empty">
     <h1 className="pa-journal__serif">{showRecovery ? 'Your photos will appear here' : 'All Photos'}</h1>
     <p role={failure ? 'alert' : 'status'}>{failure || (status?.apple === 'disconnected'
       ? 'Connect your Apple account in iCloud settings.'
       : status?.apple === 'unavailable' ? 'Enable or update the iCloud plugin in Settings.'
-        : library === null ? 'No photo library was found in iCloud.' : 'Loading photos…')}</p>
+        : choices?.selected === null ? 'No photo library was found in iCloud.' : 'Loading photos…')}</p>
     {showRecovery && <div className="pa-journal__row">
       <a className="pa-journal__primary" href={settingsLink}>Open iCloud settings</a>
       <button type="button" className="pa-journal__quiet" onClick={() => setRetry(value => value + 1)}>Try again</button>

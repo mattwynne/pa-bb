@@ -3,6 +3,9 @@ import { dirname, isAbsolute, join } from 'node:path';
 import type { BbPluginApi, JsonValue, PluginAgentToolContentPart } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { photoLibrariesResult, rpcContract } from './contract.ts';
+import type { PhotoIndex, PhotoScope } from './contract.ts';
+import { bothLibraries, combinedLibraries } from './journal-libraries.ts';
+import { combinedIndex, combinedMonths, combinedPage } from './combined-library.ts';
 import { failure, PhotosError } from './errors.ts';
 import type { Category } from './errors.ts';
 import { endpointSchema, grainConfiguration, grainMcp } from './grain.ts';
@@ -136,7 +139,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
       const saved = await bb.storage.kv.get<unknown>(journalLibraryKey);
       const selected = result.libraries.find(library => library.id === saved)
         ?? result.libraries.find(library => library.kind === 'personal') ?? result.libraries[0];
-      return { ...result, selected: selected?.id ?? null };
+      return { ...result, selected: saved === bothLibraries && combinedLibraries(result.libraries) ? bothLibraries : selected?.id ?? null };
     } catch {
       log('Photos journal_library_read storage');
       return { ok: false as const, error: 'Could not read your Journal library setting. Try again.' };
@@ -145,7 +148,7 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
   async function saveJournalLibrary(library: string, signal: AbortSignal) {
     const result = await listLibraries(signal);
     if (!result.ok) return result;
-    if (!result.libraries.some(item => item.id === library))
+    if (library === bothLibraries ? !combinedLibraries(result.libraries) : !result.libraries.some(item => item.id === library))
       return { ok: false as const, error: 'This photo library is no longer available. Reload the library choices and try again.' };
     signal.throwIfAborted();
     try {
@@ -156,6 +159,70 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
       return { ok: false as const, error: 'Could not confirm the Journal library change. Reload the library choices.' };
     }
   }
+
+  const bothUnavailable = { ok: false as const, error: 'Both Libraries requires a Personal Library and a Shared Library.' };
+  const indexRead = (library: string, signal: AbortSignal) => journalRead('photoIndexStatus',
+    { library }, rpcContract.photoIndexStatus.output, signal);
+
+  async function combinedSources(signal: AbortSignal) {
+    const result = await listLibraries(signal);
+    if (!result.ok) return result;
+    const sources = combinedLibraries(result.libraries);
+    if (!sources) return bothUnavailable;
+    const indexes = await Promise.all(sources.map(async ({ id }): Promise<PhotoIndex> => {
+      const status = await indexRead(id, signal);
+      return status.ok ? status : { state: 'error', indexed: 0, total: null, updatedAt: null, error: status.error };
+    }));
+    return { ok: true as const, sources, indexes };
+  }
+
+  async function journalIndex(library: string, signal: AbortSignal) {
+    if (library !== bothLibraries) return indexRead(library, signal);
+    const result = await combinedSources(signal);
+    return result.ok ? { ok: true as const, ...combinedIndex(result.indexes[0], result.indexes[1]) } : result;
+  }
+
+  const assetRead = (input: PhotoScope & { offset: number; limit: number }, signal: AbortSignal) =>
+    journalRead('photoAssets', input, rpcContract.photoAssets.output, signal);
+
+  async function journalAssets(input: PhotoScope & { offset: number; limit: number }, signal: AbortSignal) {
+    if (input.library !== bothLibraries) return assetRead(input, signal);
+    if (input.album || input.savedFrom) return bothUnavailable;
+    const result = await combinedSources(signal);
+    if (!result.ok) return result;
+    const { indexes, sources } = result;
+    const source = (i: number) => ({
+      library: sources[i].id, indexed: indexes[i].indexed,
+      async read(offset: number, limit: number) {
+        const reply = await assetRead({ ...input, library: sources[i].id, offset, limit }, signal);
+        if (!reply.ok) throw new JournalAssetReadError(reply.error);
+        return reply.assets;
+      },
+    });
+    try {
+      const page = await combinedPage([source(0), source(1)], input.order, input.offset, input.limit);
+      return { ok: true as const, ...page, incomplete: indexes.some(index => index.state !== 'ready' || !!index.error) };
+    } catch (error) {
+      if (error instanceof JournalAssetReadError) return { ok: false as const, error: error.message };
+      if (!signal.aborted) log('Photos combined_assets index_changed');
+      return { ok: false as const, error: 'Your photo libraries changed while loading this page. Try again.' };
+    }
+  }
+
+  async function journalMonths(input: PhotoScope, signal: AbortSignal) {
+    const read = (library: string) => journalRead('photoMonths', { ...input, library }, rpcContract.photoMonths.output, signal);
+    if (input.library !== bothLibraries) return read(input.library);
+    if (input.album || input.savedFrom) return bothUnavailable;
+    const result = await combinedSources(signal);
+    if (!result.ok) return result;
+    const [first, second] = await Promise.all(result.sources.map(({ id }) => read(id)));
+    if (!first.ok) return first;
+    if (!second.ok) return second;
+    const sources = [first, second].map(({ months }, i) => ({ months, indexed: result.indexes[i].indexed }));
+    return { ok: true as const, months: combinedMonths(sources, input.order) };
+  }
+
+  class JournalAssetReadError extends Error {}
   type ShareInput = z.infer<typeof rpcContract.shareGallery.input>;
   const receipts = shareReceipts(bb);
   const preferences = destinationPreferences(bb.storage.database());
@@ -272,10 +339,10 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
     download(input, ctx) { clientOnly(ctx); return photoRead('photosTicket', input, rpcContract.download.output, ctx.experimental_signal); },
     photoLibraries(_, ctx) { clientOnly(ctx); return journalLibraries(ctx.experimental_signal); },
     saveJournalLibrary({ library }, ctx) { clientOnly(ctx); return saveJournalLibrary(library, ctx.experimental_signal); },
-    photoIndexStatus(input, ctx) { clientOnly(ctx); return journalRead('photoIndexStatus', input, rpcContract.photoIndexStatus.output, ctx.experimental_signal); },
-    photoAssets(input, ctx) { clientOnly(ctx); return journalRead('photoAssets', input, rpcContract.photoAssets.output, ctx.experimental_signal); },
+    photoIndexStatus({ library }, ctx) { clientOnly(ctx); return journalIndex(library, ctx.experimental_signal); },
+    photoAssets(input, ctx) { clientOnly(ctx); return journalAssets(input, ctx.experimental_signal); },
     photoSavedFrom(input, ctx) { clientOnly(ctx); return journalRead('photoSavedFrom', input, rpcContract.photoSavedFrom.output, ctx.experimental_signal); },
-    photoMonths(input, ctx) { clientOnly(ctx); return journalRead('photoMonths', input, rpcContract.photoMonths.output, ctx.experimental_signal); },
+    photoMonths(input, ctx) { clientOnly(ctx); return journalMonths(input, ctx.experimental_signal); },
     photoAlbums(input, ctx) { clientOnly(ctx); return journalRead('photoAlbums', input, rpcContract.photoAlbums.output, ctx.experimental_signal); },
     photoVersionTickets(input, ctx) { clientOnly(ctx); return journalRead('photoVersionTickets', input, rpcContract.photoVersionTickets.output, ctx.experimental_signal); },
     async checkGrain(_, ctx) {
@@ -411,24 +478,24 @@ export async function registerPhotos(bb: BbPluginApi, dependencies: {
   bb.agents.registerTool({ name: 'photos_saved_from_months', description: 'List month offsets and counts for one exact importing app in the personal library.',
     parameters: rpcContract.photoMonths.input.pick({ library: true, order: true }).extend({ savedFrom: rpcContract.photoAssets.input.shape.library }),
     execute: (input, ctx) => respond(async () => asText(await journalRead('photoMonths', { ...input, album: null }, rpcContract.photoMonths.output, ctx.signal))) });
-  bb.agents.registerTool({ name: 'photos_list_recent', description: 'List accessible iCloud photo libraries or recent photo asset IDs and capture dates from one exact library. Reads metadata for the requested photo work.',
+  bb.agents.registerTool({ name: 'photos_list_recent', description: 'List accessible iCloud photo libraries or recent items from an exact library. Pass both to browse the combined timeline; results include each item’s source library.',
     parameters: z.object({ library: rpcContract.photoAssets.input.shape.library.optional(), savedFrom: rpcContract.photoAssets.input.shape.savedFrom,
       order: z.enum(['newest', 'oldest']).default('newest'), offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(100).default(30) }).strict(),
     execute: ({ library, savedFrom, order, offset, limit }, ctx) => respond(async () => {
       if (!library && savedFrom) return asText({ ok: false, error: "Choose a personal library." });
       if (!library) return asText(await listLibraries(ctx.signal));
+      if (library === bothLibraries && savedFrom) return asText({ ok: false, error: "Choose a personal library for Saved from." });
       const coverage = savedFrom ? await journalRead('photoSavedFrom', { library, offset: 0, limit: 1 }, rpcContract.photoSavedFrom.output, ctx.signal) : null;
       if (coverage && !coverage.ok) return asText(coverage);
-      const result = await journalRead('photoAssets', { library, album: null, order, offset, limit, ...(savedFrom && { savedFrom }) },
-        rpcContract.photoAssets.output, ctx.signal);
+      const result = await journalAssets({ library, album: null, order, offset, limit, ...(savedFrom && { savedFrom }) }, ctx.signal);
       if (!result.ok) return asText(result);
-      return asText({ ...result, ...(coverage && { complete: coverage.complete, pending: coverage.pending, failed: coverage.failed }), assets: result.assets.map(({ id, created, kind, versions }) => ({
-        id, created, kind, shareable: kind !== 'video' && Boolean(versions.large || versions.medium),
+      return asText({ ...result, ...(coverage && { complete: coverage.complete, pending: coverage.pending, failed: coverage.failed }), assets: result.assets.map(({ id, created, kind, versions, sourceLibrary }) => ({
+        id, created, kind, ...(library === bothLibraries && { library: sourceLibrary }), shareable: kind !== 'video' && Boolean(versions.large || versions.medium),
       })) });
     }) });
   bb.agents.registerTool({
     name: 'photos_journal_library',
-    description: 'Read the active Journal library and available iCloud Photos libraries. Supply an exact library ID only when the user explicitly requests a change to the Journal library.',
+    description: 'Read the active Journal library and available iCloud Photos libraries. Supply an exact library ID or both only when the user explicitly requests a change.',
     parameters: rpcContract.saveJournalLibrary.input.partial(),
     execute: async ({ library }, ctx) => {
       const result = library ? await saveJournalLibrary(library, ctx.signal) : await journalLibraries(ctx.signal);

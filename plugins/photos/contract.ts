@@ -27,6 +27,7 @@ const version = z.enum(['thumb', 'medium', 'large', 'original']);
 const resource = z.object({ width: count.nullable(), height: count.nullable(), bytes: count.nullable(), type: z.string().nullable() });
 const asset = z.object({
   id: recordId, created: date, added: date,
+  sourceLibrary: recordId.optional(),
   width: count.nullable(), height: count.nullable(),
   kind: z.enum(['photo', 'video', 'live']), favorite: z.boolean(), filename: z.string().nullable(),
   duration: z.number().nonnegative().nullable(), versions: z.partialRecord(version, resource),
@@ -38,6 +39,7 @@ const album = z.object({
 const indexStatus = z.object({
   state: z.enum(['empty', 'indexing', 'ready', 'error']), indexed: count, total: count.nullable(),
   savedFromSupported: z.boolean().optional(), updatedAt: date, error: z.string().nullable(),
+  snapshot: z.string().optional(),
 });
 const libraries = z.array(z.object({ id: recordId, name: z.string(), kind: z.enum(['personal', 'shared']) }));
 
@@ -72,7 +74,7 @@ export const rpcContract = defineRpcContract({
       more: z.boolean(), revision: count, pending: count, complete: z.boolean(), failed: z.boolean() }),
   },
   photoAssets: { input: scope.extend({ offset: count, limit: count.min(1).max(200) }).strict(),
-    output: success({ total: count, assets: z.array(asset).max(200) }) },
+    output: success({ total: count, assets: z.array(asset).max(200), incomplete: z.boolean().optional() }) },
   photoMonths: { input: scope, output: success({ months: z.array(month) }) },
   photoAlbums: { input: z.object({ library: recordId }).strict(), output: success({ albums: z.array(album) }) },
   photoVersionTickets: { input: z.object({ library: recordId, ids: z.array(recordId).min(1).max(200), version }).strict(),

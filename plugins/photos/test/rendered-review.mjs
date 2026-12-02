@@ -110,6 +110,8 @@ try {
     let selectedLibrary = libraries[0].id;
     let libraryError = false;
     let appReads = 0;
+    const thumbnailLibraries = new Set();
+    await page.route('**/api/v1/plugins/icloud/http/photo-version?ticket=*', route => route.fulfill({ body: png, contentType: 'image/png' }));
     const dir = name => ({ name, directory: true, size: null });
     const file = name => ({ name, directory: false, size: png.length });
     await page.route('**/api/v1/plugins/photos/rpc/**', route => {
@@ -129,9 +131,8 @@ try {
         result = libraryError ? { ok: false, error: 'Could not confirm the Journal library change.' } : { ok: true };
         if (result.ok) selectedLibrary = input.library;
       } else if (method === 'photoIndexStatus') {
-        assert.equal(input.library, selectedLibrary);
-        const count = selectedLibrary === libraries[0].id ? 4 : 0;
-        result = { ok: true, state: 'ready', savedFromSupported: selectedLibrary === libraries[0].id, indexed: count, total: count, updatedAt: null, error: null };
+        const count = input.library === 'both' ? 5 : input.library === libraries[0].id ? 4 : 1;
+        result = { ok: true, state: 'ready', savedFromSupported: input.library === libraries[0].id, indexed: count, total: count, updatedAt: null, error: null };
       } else if (method === 'photoSavedFrom') {
         appReads++;
         result = libraryOnly && appReads <= 2
@@ -139,12 +140,22 @@ try {
           : { ok: true, apps: [{ id: 'example.social', name: 'Instagram', count: 2 }], more: false, revision: 1, pending: 0, complete: true, failed: false };
       } else if (method === 'photoAssets') {
         if (input.savedFrom) assert.equal(input.savedFrom, 'example.social');
-        const ids = input.savedFrom ? [1, 3] : [1, 2, 3, 4];
-        result = { ok: true, total: ids.length, assets: ids.map(n => ({ id: String(n), created: '2026-01-01T12:00:00Z', added: null,
-          width: 100, height: 100, kind: 'photo', favorite: false, filename: null, duration: null, versions: {} })) };
+        const ids = input.savedFrom ? [1, 3] : input.library === 'both' ? [5, 1, 2, 3, 4]
+          : input.library === libraries[1].id ? [5] : [1, 2, 3, 4];
+        result = { ok: true, total: ids.length, assets: ids.map(n => ({ id: String(n),
+          ...(input.library === 'both' && { sourceLibrary: libraries[n === 5 ? 1 : 0].id }),
+          created: n === 5 ? '2026-02-01T12:00:00Z' : '2026-01-01T12:00:00Z', added: null,
+          width: 100, height: 100, kind: 'photo', favorite: false, filename: null, duration: null,
+          versions: input.library === 'both' ? { thumb: { width: 100, height: 100, bytes: png.length, type: 'image/png' } } : {} })) };
       } else if (method === 'photoVersionTickets') {
-        result = { ok: true, tickets: Object.fromEntries(input.ids.map(id => [id, null])) };
+        if (selectedLibrary === 'both') {
+          assert.ok(input.ids.every(id => input.library === libraries[id === '5' ? 1 : 0].id));
+          thumbnailLibraries.add(input.library);
+        }
+        result = { ok: true, tickets: Object.fromEntries(input.ids.map(id => [id, selectedLibrary === 'both' ? randomUUID() : null])) };
       } else if (method === 'photoMonths') result = { ok: true, months: [] };
+      else if (method === 'photoAlbums') result = { ok: true, albums: input.library === libraries[1].id
+        ? [{ id: 'family', name: 'Family album', kind: 'album', parent: null, count: 1 }] : [] };
       else if (method === 'checkGrain') result = grainError ? { ok: false, error: 'Grain rejected the credentials.' } : { ok: true };
       else if (method === 'browse') {
         const { parent } = input;
@@ -343,7 +354,7 @@ try {
       await picker.waitFor();
       assert.equal(await picker.inputValue(), libraries[0].id);
       await picker.focus();
-      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('ArrowUp');
       await page.keyboard.press('Tab');
       const save = apple.getByRole('button', { name: 'Save library' });
       assert.equal(await save.evaluate(el => el === document.activeElement), true);
@@ -361,12 +372,39 @@ try {
       await page.screenshot({ path: `${artifacts}/library-settings-${width}.png` });
       await page.goto(`${base}/plugins/photos/journal`, { waitUntil: 'domcontentloaded' });
       const journal = page.locator('.pa-journal');
-      await journal.getByText('0 items', { exact: true }).waitFor();
-      assert.equal(await journal.getByRole('combobox', { name: /library/i }).count(), 0);
+      const filter = journal.getByRole('combobox', { name: 'Journal library' });
+      await journal.getByText('1 item', { exact: true }).waitFor();
+      assert.equal(await filter.inputValue(), libraries[1].id);
       await journal.getByRole('button', { name: 'Albums' }).waitFor();
+      libraryError = true;
+      await filter.selectOption('both');
+      await journal.getByRole('alert').getByText('Could not confirm the Journal library change.').waitFor();
+      assert.equal(await filter.inputValue(), libraries[1].id);
+      libraryError = false;
+      await filter.focus();
+      await page.keyboard.press('Home');
+      await journal.getByText('5 items', { exact: true }).waitFor();
+      assert.equal(await filter.inputValue(), 'both');
+      assert.equal(await filter.evaluate(el => el === document.activeElement), true);
+      await journal.getByRole('button', { name: /Photo from February 1/ }).waitFor();
+      assert.equal(await journal.getByRole('button', { name: /Photo from January 1/ }).count(), 4);
+      for (let retry = 0; thumbnailLibraries.size < 2 && retry < 20; retry++) await delay(100);
+      assert.deepEqual([...thumbnailLibraries].sort(), libraries.map(item => item.id));
+      assert.equal(await journal.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await page.screenshot({ path: `${artifacts}/both-libraries-${width}.png` });
+      await journal.getByRole('button', { name: /Photo from February 1/ }).press('Enter');
+      await journal.getByRole('button', { name: /Photo from January 1/ }).first().press('Enter');
+      await journal.getByText('Choose photos from one library per gallery.').waitFor();
+      await journal.getByRole('button', { name: 'Clear', exact: true }).press('Enter');
+      await journal.getByRole('button', { name: 'Albums' }).click();
+      await journal.getByRole('button', { name: 'Shared library', exact: true }).press('Enter');
+      await journal.getByRole('button', { name: /Family album/ }).waitFor();
+      await journal.getByRole('button', { name: /Back/ }).press('Enter');
+      await journal.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+      await journal.getByText('5 items', { exact: true }).waitFor();
       await page.goto(`${settingsBase}/plugins/photos?configure=photos`, { waitUntil: 'domcontentloaded' });
       await picker.waitFor();
-      assert.equal(await picker.inputValue(), libraries[1].id);
+      assert.equal(await picker.inputValue(), 'both');
       await picker.selectOption(libraries[0].id);
       await save.click();
       await apple.getByText('Journal library saved.').waitFor();
