@@ -18,6 +18,38 @@ assistant tools and connection settings, not a note browser, editor or graph.
 Use only on single-user BB installations; BB plugins are full-trust server code,
 not a per-user security boundary.
 
+## Which vaults are available?
+
+In chat, call `obsidian_list_vaults({})`. For a plugin picker, use
+`bb.sdk.plugins.callRpc` with `pluginId: "obsidian"`, `method: "vaultLocations"`
+and `input: null`. Both discover directories with an `.obsidian` marker
+in connected mirrors and return the same catalog. For example:
+
+```json
+{"vaults":[{"id":"mirror-a","name":"Field Notes","root":"Notebooks/Field Notes"}],"incomplete":false}
+```
+
+Display **Field Notes**. Identify the selection by the pair `(id, root)`:
+one mirror can contain several vaults, and names can repeat. A nested vault
+takes its name from the final directory component. An empty root (`""`) means
+the mirror directory itself is the vault and its connection name is displayed.
+Use `obsidian_status` for connection names, local access and sync status.
+
+For `Projects/Survey.md` inside Field Notes, pass
+`{"vaultId":"mirror-a","path":"Notebooks/Field Notes/Projects/Survey.md"}`
+to `obsidian_read_note`. Use the same address for `obsidian_edit_note` and
+for the plugin RPCs `readNoteSection` and `writeNoteSection`, with each
+operation's required arguments. For an empty root, pass `Projects/Survey.md`
+directly. Paths returned by `vaultInventory` already include the root.
+Desktop-backed operations require the selected Desktop vault to match.
+
+GTD stores a picker key of `id/root` (just `id` for an empty root) and passes
+the connection ID as `vaultId` to Obsidian. When `incomplete` is true, show the
+returned choices as partial. An empty partial result or a failed call leaves
+availability unknown. Preserve a saved choice across those outcomes. Only an
+empty complete catalog establishes that discovery found no vaults.
+[GTD's Obsidian adapter](../gtd/adapters/obsidian.ts)
+
 ## Tools
 
 Obsidian Desktop supplies note reads, search, metadata, links, tasks and moves
@@ -41,7 +73,7 @@ recovery. Connecting a vault installs the pinned, checksum-verified Desktop and 
   An occupied destination is refused. Obsidian rewrites links. Inspect the
   durable file outcome with `obsidian_move_status` before retrying an
   interrupted move.
-- `obsidian_status` reports connected vaults, local access, sync and exact
+- `obsidian_status` reports connected mirrors, local access, sync and exact
   save or conflict evidence. `obsidian_create_note`, `obsidian_edit_note`
   and `obsidian_update_properties` use the checked behavior below.
 - `obsidian_recover_receipts` inspects and settles proven outcomes by operation
@@ -157,8 +189,8 @@ an iCloud listing at the time of the check. A synced client can update later.
 
 - iCloud owns Apple setup, mirror storage and native sync. It grants directory
   access only to the host-verified Obsidian plugin and checks the current
-  connected vault revision and mirror identity. Tools and inventories expose
-  vault-relative paths. Saved vault selections keep their existing IDs.
+  connected vault revision and mirror identity. Note tools and inventories expose
+  mirror-relative paths. Saved vault selections keep their existing IDs.
 - iCloud enables filesystem access after the mirror has finished initialization
   and cleared pending legacy writes and recovery. It fences legacy writes
   before granting directory access. Pending and conflicted legacy mirrors

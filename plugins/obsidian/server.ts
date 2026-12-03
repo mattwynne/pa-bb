@@ -226,6 +226,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
     obsidian_move_note: (input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'>, signal: AbortSignal) => service.movePath({ ...input, kind: 'note' }, signal),
     obsidian_move_folder: (input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'>, signal: AbortSignal) => service.movePath({ ...input, kind: 'folder' }, signal),
     obsidian_move_status: service.moveReceipt.bind(service), obsidian_status: (input: Parameters<Obsidian['status']>[0]) => service.status(input, true),
+    obsidian_list_vaults: () => service.vaultLocations(),
     obsidian_search_notes: service.search.bind(service),
     obsidian_read_note: service.read.bind(service), obsidian_get_note_metadata: service.metadata.bind(service), obsidian_resolve_link: service.resolve.bind(service),
     obsidian_list_tasks: service.tasks.bind(service), obsidian_create_note: service.create.bind(service), obsidian_edit_note: service.edit.bind(service),
