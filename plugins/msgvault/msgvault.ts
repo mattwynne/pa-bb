@@ -47,6 +47,8 @@ const details = z.object({
   to: z.array(address).nullish(),
   sent_at: z.string().nullish(),
   body_text: z.string().nullish(),
+  rfc822_message_id: z.string().nullish(),
+  source_message_id: z.string().nullish(),
 });
 
 export class VaultError extends Error {
@@ -267,19 +269,32 @@ export class MsgVault {
     } catch { throw new VaultError('response'); }
   }
 
-  async read(home: string, id: number, signal: AbortSignal) {
+  private async readRow(home: string, id: number, signal: AbortSignal) {
     const output = await this.run(home, ['show-message', '--json', '--strip-quoted', '--', String(id)], signal, 12_000, 48 * 1024 * 1024);
     try {
       const row = details.parse(JSON.parse(output));
       if (row.id !== id) throw new Error();
-      const addressList = (addresses: typeof row.from) => (addresses ?? []).slice(0, 20)
-        .map(item => ({ email: item.email.slice(0, 320), name: item.name?.slice(0, 200) ?? null }));
-      const body = row.body_text ?? '';
-      return {
-        id, subject: row.subject.slice(0, 400), from: addressList(row.from), to: addressList(row.to),
-        sentAt: row.sent_at ?? null, body: body.slice(0, 20_000), truncated: body.length > 20_000,
-      };
+      return row;
     } catch { throw new VaultError('response'); }
+  }
+
+  async provenance(home: string, id: number, signal: AbortSignal) {
+    const row = await this.readRow(home, id, signal);
+    const hash = /^eml-([0-9a-f]{64})$/.exec(row.source_message_id ?? '')?.[1];
+    return hash && row.rfc822_message_id
+      ? { sha256: hash, rfcMessageId: row.rfc822_message_id, title: row.subject.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 400) || '(no subject)' }
+      : null;
+  }
+
+  async read(home: string, id: number, signal: AbortSignal) {
+    const row = await this.readRow(home, id, signal);
+    const addressList = (addresses: typeof row.from) => (addresses ?? []).slice(0, 20)
+      .map(item => ({ email: item.email.slice(0, 320), name: item.name?.slice(0, 200) ?? null }));
+    const body = row.body_text ?? '';
+    return {
+      id, subject: row.subject.slice(0, 400), from: addressList(row.from), to: addressList(row.to),
+      sentAt: row.sent_at ?? null, body: body.slice(0, 20_000), truncated: body.length > 20_000,
+    };
   }
 
   async close() {

@@ -153,6 +153,17 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
     },
   });
   bb.rpc.register(emailArchiveContract, {
+    emailArchiveConversation: (input, context) => archiveRead(context, 'conversation', async signal => {
+      const account = (await auth.list()).find((item: { subject: string; email: string }) => item.subject === input.accountId);
+      if (!account) return { status: 'unavailable' } as const;
+      const match = await archive.conversation(input, signal);
+      if (match.status !== 'match') return match;
+      const live = await readConversation({ account: account.email, threadId: match.threadId }, signal, {
+        subject: account.subject, messageId: match.messageId,
+      });
+      if (live.status !== 'ok') return { status: live.status === 'not_found' ? 'unresolved' : 'unavailable' } as const;
+      return { status: 'verified', url: live.url } as const;
+    }),
     emailArchiveAccounts: (_, context) => archiveRead(context, 'accounts', async () => (await auth.list()).map(({ subject, email }: { subject: string; email: string }) => ({ id: subject, email }))),
     emailArchivePage: ({ accountId, cursor }, context) => archiveRead(context, 'page', signal => archive.page(accountId, cursor, signal)),
     emailArchiveMessage: ({ accountId, messageId }, context) => archiveRead(context, 'message', signal => archive.message(accountId, messageId, signal)),

@@ -2,7 +2,7 @@ import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract } from './contract.js';
 import { z } from 'zod';
-import { emailArchiveContract, fastmailArchiveAccounts, fastmailArchivePage, fastmailArchiveMessage, fastmailUnsubscribeMessage, fastmailUnsubscribeContract, fastmailSendUnsubscribe } from './attachment-download.js';
+import { emailArchiveContract, fastmailArchiveAccounts, fastmailArchiveConversation, fastmailArchivePage, fastmailArchiveMessage, fastmailUnsubscribeMessage, fastmailUnsubscribeContract, fastmailSendUnsubscribe } from './attachment-download.js';
 import { FastmailConnection, callbackUrl, parseCallback } from './core.mjs';
 import { resultFor } from './result.mjs';
 import { failureCategory } from './diagnostic.mjs';
@@ -265,6 +265,8 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     }
   }
   bb.rpc.register(emailArchiveContract, {
+    emailArchiveConversation: (input, context) =>
+      archiveRead(context, 'conversation', (token, options) => fastmailArchiveConversation(token, options, input)),
     emailArchiveAccounts: (_, context) => archiveRead(context, 'accounts', fastmailArchiveAccounts),
     emailArchivePage: ({ accountId, cursor }, context) => archiveRead(context, 'page', (token, options) => fastmailArchivePage(token, options, accountId, cursor)),
     emailArchiveMessage: ({ accountId, messageId }, context) => archiveRead(context, 'message', (token, options) => fastmailArchiveMessage(token, options, accountId, messageId)),

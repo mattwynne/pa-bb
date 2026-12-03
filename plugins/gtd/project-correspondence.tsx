@@ -3,6 +3,7 @@ import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { rpcContract, type correspondenceChange } from './contract.ts';
 import { correspondenceDate, mailProvider, uniqueConversations, type correspondenceLinks, type projectCorrespondence, type MailStatus } from './core/correspondence.ts';
+import { ArchiveMailFinder } from './archive-mail-finder.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 
@@ -86,6 +87,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   const [feedback, setFeedback] = useState('');
   const [snoozedMailIncomplete, setSnoozedMailIncomplete] = useState(false);
   const editing = useRef(false);
+  const unconfirmedAttachments = useRef(new Map<string, string>());
   const unconfirmedRefresh = useRef(false);
   const refresh = useRef<() => void>(() => {});
   useEffect(() => {
@@ -161,6 +163,43 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
     return saved;
   };
 
+  const attach = async ({ url, title }: { url: string; title: string }) => {
+    if (editing.current || busy) return false;
+    const pendingReceipt = unconfirmedAttachments.current.get(url);
+    if (pendingReceipt) {
+      setFeedback(`Attachment could not be confirmed. Check the Obsidian receipt ${pendingReceipt}.`);
+      return false;
+    }
+    editing.current = true;
+    setSaving(true);
+    setFeedback('');
+    const operationId = crypto.randomUUID();
+    const uncertain = () => {
+      unconfirmedAttachments.current.set(url, operationId);
+      setFeedback(`Attachment could not be confirmed. Check the Obsidian receipt ${operationId}.`);
+    };
+    let saved = false;
+    try {
+      const result = await rpc.current.call('addCorrespondence', { source, id, url, title, operationId });
+      if ('code' in result) setFeedback(result.nextAction);
+      else if (result.state === 'uncertain') uncertain();
+      else if (result.state === 'not_saved') setFeedback(result.nextAction);
+      else {
+        saved = true;
+        if (result.state === 'added') {
+          setFilter('active');
+          setFeedback('Conversation attached to Active.');
+        } else setFeedback(`Conversation is already linked in ${result.status}.`);
+      }
+    } catch { uncertain(); }
+    finally {
+      editing.current = false;
+      setSaving(false);
+      if (saved) refresh.current();
+    }
+    return saved;
+  };
+
   const selected = conversations?.[filter];
   const refreshButton = (!!conversations?.active.links.length || !!conversations?.snoozed.links.length || readError) &&
     <button type="button" aria-disabled={busy || saving} onClick={() => refresh.current()}>Refresh email</button>;
@@ -185,6 +224,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
         {snoozedMailIncomplete && <p role="status">Unread status is unavailable for some snoozed conversations. Their return dates still apply.</p>}
         {!!conversations.snoozed.links.length && <ConversationRows links={conversations.snoozed.links} busy={busy || saving} onChange={change} />}
       </details>}
+      <ArchiveMailFinder attach={attach} busy={busy || saving} />
     </>}
   </FoldableSection>;
 }

@@ -1,5 +1,6 @@
-// Run with a built MsgVault and Fastmail, MsgVault 0.26 on PATH, and a local BB app package.
+// Run with built MsgVault, Fastmail and GTD plugins, MsgVault 0.26 on PATH, and a local BB app package.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { closeSync, openSync } from 'node:fs';
@@ -51,6 +52,7 @@ try {
   await eventually(() => fetch(base).then(r => r.ok).catch(() => false), Boolean);
   await cli('plugin', 'install', pkg, '--yes', '--json');
   await cli('plugin', 'install', resolve(pkg, '../fastmail'), '--yes', '--json');
+  await cli('plugin', 'install', resolve(pkg, '../gtd'), '--yes', '--json');
   assert.equal((await status()).runtime, 'ready');
   assert.deepEqual((await status()).accounts, []);
   await assert.rejects(cli('plugin', 'rpc', 'call', 'fastmail', 'emailArchiveAccounts', '--json'),
@@ -84,23 +86,33 @@ try {
     'Date: Tue, 10 Nov 2026 11:22:33 +0000', 'Message-ID: <private-fixture@example.test>',
     'Subject: PRIVATE_MSGVAULT_FIXTURE', '', 'PRIVATE_MSGVAULT_FIXTURE full message body.', '',
   ].join('\r\n')).toString('base64');
+  const otherMime = Buffer.from(Buffer.from(mime, 'base64').toString().replace('full message body', 'different copy')).toString('base64');
+  const digest = value => createHash('sha256').update(Buffer.from(value, 'base64')).digest('hex');
+  const verifiedUrl = 'https://mail.google.com/mail/?authuser=reader%40example.test#all/ac123';
   await writeFile(join(fixture, 'server.ts'), `
     import { z } from 'zod';
     export default bb => bb.rpc.register({
       emailArchiveAccounts: { input: z.null(), output: z.unknown() },
       emailArchivePage: { input: z.object({accountId: z.string(), cursor: z.string().nullable()}), output: z.unknown() },
       emailArchiveMessage: { input: z.object({accountId: z.string(), messageId: z.string()}), output: z.unknown() },
+      emailArchiveConversation: { input: z.object({accountId: z.string(), rfcMessageId: z.string(), sha256: z.string()}), output: z.unknown() },
     }, {
       emailArchiveAccounts: (_, ctx) => {
         if (ctx.experimental_caller.pluginId !== 'msgvault') throw Error('Bad caller');
-        return [{id:'fixture',email:'reader@example.test'},{id:'failure',email:'error@example.test'}];
+        return [{id:'fixture',email:'reader@example.test'},{id:'other',email:'other@example.test'},{id:'failure',email:'error@example.test'}];
       },
       emailArchivePage: ({accountId}) => accountId === 'failure' ? { malformed: 'PRIVATE_MSGVAULT_FIXTURE' } : {ids:['msg-1'],next:null},
-      emailArchiveMessage: () => ({status:'ok',mime:${JSON.stringify(mime)}}),
+      emailArchiveMessage: ({accountId}) => ({status:'ok',mime:accountId === 'other' ? ${JSON.stringify(otherMime)} : ${JSON.stringify(mime)}}),
+      emailArchiveConversation: ({accountId, rfcMessageId, sha256}, ctx) => {
+        if (ctx.experimental_caller.pluginId !== 'msgvault' || rfcMessageId !== 'private-fixture@example.test') throw Error('Wrong provenance');
+        if (accountId === 'other' && sha256 === ${JSON.stringify(digest(otherMime))}) return {status:'unresolved'};
+        if (accountId === 'fixture' && sha256 === ${JSON.stringify(digest(mime))}) return {status:'verified',url:${JSON.stringify(verifiedUrl)}};
+        throw Error('Wrong archive account or original bytes');
+      },
     });
   `);
   await cli('plugin', 'install', fixture, '--yes', '--json');
-  await eventually(status, state => state.accounts.length === 2);
+  await eventually(status, state => state.accounts.length === 3);
 
   async function checkLayout(region) {
     assert.ok(await region.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Settings overflow horizontally');
@@ -118,6 +130,24 @@ try {
     if (width !== 390) continue;
     await action.press('Enter');
     await eventually(status, state => state.accounts.some(account => account.indexed === 1 && account.phase === 'searchable'));
+    await region.getByRole('button', { name: 'Index account other@example.test' }).click();
+    await eventually(status, state => state.accounts.filter(account => account.indexed === 1 && account.phase === 'searchable').length === 2);
+    const rpcInput = join(root, 'round-trip.json');
+    const gtd = async (method, input) => {
+      await writeFile(rpcInput, JSON.stringify(input), { mode: 0o600 });
+      const response = JSON.parse(await cli('plugin', 'rpc', 'call', 'gtd', method, '--input-file', rpcInput, '--json'));
+      return response.result ?? response;
+    };
+    const hits = await gtd('findArchivedMail', { query: 'subject:"PRIVATE_MSGVAULT_FIXTURE"' });
+    assert.equal(hits.status, 'ok');
+    assert.equal(hits.matches.length, 2);
+    for (const hit of hits.matches) {
+      assert.equal(hit.id, 1);
+      const match = await gtd('verifyArchivedMail', { account: hit.account, id: hit.id });
+      assert.deepEqual(match, hit.email === 'reader@example.test'
+        ? { status: 'verified', url: verifiedUrl, title: 'PRIVATE_MSGVAULT_FIXTURE' }
+        : { status: 'unresolved' });
+    }
     const pause = region.getByRole('button', { name: 'Pause reader@example.test' });
     await pause.waitFor();
     await pause.click();
@@ -132,7 +162,7 @@ try {
   assert.match(log, /MsgVault index_provider failed/);
   assert.doesNotMatch(log, /PRIVATE_MSGVAULT_FIXTURE|@example\.test/);
   assert.doesNotMatch(await readFile(join(root, 'data/logs/server.1.log'), 'utf8'), /PRIVATE_MSGVAULT_FIXTURE/);
-  console.log('Disposable BB verified empty, connected, indexed, paused and error states at desktop and narrow sizes. Verified keyboard activation, provider caller refusal and bounded diagnostics.');
+  console.log('Disposable BB verified empty, connected, indexed, paused and error states at desktop and narrow sizes. Verified keyboard activation, provider caller refusal, exact two-account round trip, and bounded diagnostics.');
 } finally {
   await browser?.close();
   if (server.exitCode === null) {

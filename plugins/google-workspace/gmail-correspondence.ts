@@ -41,9 +41,9 @@ export function gmailCorrespondence(auth: {
   accessSubject(subject: string): Promise<string>;
 }, request: typeof fetch = fetch, now = Date.now) {
   const retryAt = new Map<string, number>();
-  return async (input: z.infer<typeof gmailConversationInput>, signal: AbortSignal) => {
+  return async (input: z.infer<typeof gmailConversationInput>, signal: AbortSignal, anchor?: { subject: string; messageId: string }) => {
     const accounts = (await auth.list()).filter(account => account.email.toLowerCase() === input.account.toLowerCase());
-    if (accounts.length !== 1) return { status: 'account_missing' } as const;
+    if (accounts.length !== 1 || (anchor && accounts[0]?.subject !== anchor.subject)) return { status: 'account_missing' } as const;
     const { subject, email } = accounts[0]!;
     const retry = retryAt.get(subject);
     if (retry !== undefined && retry > now()) return { status: 'unavailable' } as const;
@@ -77,6 +77,7 @@ export function gmailCorrespondence(auth: {
     if (result.id !== input.threadId || result.messages.some(message => message.threadId !== result.id) ||
         new Set(result.messages.map(message => message.id)).size !== result.messages.length)
       throw new Error('Invalid Gmail thread metadata.');
+    if (anchor && !result.messages.some(message => message.id === anchor.messageId)) return { status: 'not_found' } as const;
     if (!(await auth.list()).some(account => account.subject === subject && account.email === email))
       return { status: 'account_missing' } as const;
     const eligible = result.messages.filter(message => !message.labelIds.some(label => ['DRAFT', 'TRASH', 'SPAM'].includes(label)));

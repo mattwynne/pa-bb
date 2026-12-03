@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
@@ -380,5 +381,47 @@ test('Email Unsubscribe can read and send only through the selected Gmail connec
     assert.deepEqual(await invoke('sendUnsubscribeMail', mail), { status: 'request_sent' });
     assert.deepEqual([reads, sends], [2, 1]);
     assert.doesNotMatch(JSON.stringify(w.host.harness.inspection.logEntries), /PRIVATE_UNSUBSCRIBE_MESSAGE|SECRET_ACCESS|alice@example/);
+  } finally { await w.close(); }
+});
+
+test('Gmail attaches only an exact archived message in the selected account and verified thread', async () => {
+  const rfcMessageId = 'same@example.test';
+  const mime = Buffer.from('Message-ID: <' + rfcMessageId + '>\r\nSubject: Same subject\r\n\r\nPRIVATE_FIXTURE');
+  const other = Buffer.from(mime.toString().replace('PRIVATE_FIXTURE', 'Different text'));
+  const input = { accountId: 'alice-id', rfcMessageId, sha256: createHash('sha256').update(mime).digest('hex') };
+  let mode = 'unique';
+  const w = await world(undefined, { gmailFetch: async url => {
+    const target = new URL(url);
+    if (target.pathname.endsWith('/messages')) {
+      assert.equal(target.searchParams.get('q'), 'rfc822msgid:<' + rfcMessageId + '>');
+      assert.equal(target.searchParams.get('includeSpamTrash'), 'true');
+      if (mode === 'failure') return new Response('PRIVATE_FIXTURE', { status: 403 });
+      return Response.json({ messages: [{ id: '11', threadId: 'aa' }, { id: '22', threadId: 'bb' }],
+        ...(mode === 'paged' ? { nextPageToken: 'next' } : {}) });
+    }
+    const id = target.pathname.split('/').at(-1);
+    if (target.searchParams.get('format') === 'raw') {
+      const raw = mode === 'different' || (id === '22' && mode !== 'ambiguous') ? other : mime;
+      return Response.json({ id, threadId: id === '11' ? 'aa' : 'bb', raw: raw.toString('base64url') });
+    }
+    assert.equal(id, 'aa');
+    return Response.json({ id, messages: [{ id: mode === 'moved' ? '33' : '11', threadId: id, internalDate: '1000' }] });
+  } });
+  const caller = { experimental_caller: { kind: 'plugin', pluginId: 'msgvault' } };
+  const resolve = (value = input) => w.host.harness.behavior.callRpc('emailArchiveConversation', value, caller);
+  try {
+    await w.connect();
+    await assert.rejects(w.rpc('emailArchiveConversation', input), { code: 'forbidden' });
+    assert.deepEqual(await resolve(), { status: 'verified', url: 'https://mail.google.com/mail/?authuser=alice%40example.test#all/aa' });
+    for (const [next, status] of [['different', 'unresolved'], ['ambiguous', 'ambiguous'], ['paged', 'ambiguous'], ['moved', 'unresolved']]) {
+      mode = next;
+      assert.deepEqual(await resolve(), { status });
+    }
+    assert.deepEqual(await resolve({ ...input, accountId: 'other-id' }), { status: 'unavailable' });
+    mode = 'failure';
+    await assert.rejects(resolve(), /Gmail archive read failed/);
+    const logs = JSON.stringify(w.host.harness.inspection.logEntries);
+    assert.match(logs, /archive_conversation authorization/);
+    assert.doesNotMatch(logs, /PRIVATE_FIXTURE|SECRET_ACCESS|same@example/);
   } finally { await w.close(); }
 });

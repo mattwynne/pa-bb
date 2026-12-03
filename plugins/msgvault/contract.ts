@@ -35,6 +35,27 @@ export const message = z.discriminatedUnion('status', [
   }),
   z.object({ status: z.enum(['missing', 'too_large']) }),
 ]);
+export const archiveSearchInput = z.object({
+  query: z.string().trim().min(1).max(1500).refine(value => !value.includes('\0')),
+  account: accountKey.optional(),
+  limit: z.number().int().min(1).max(30).default(15),
+});
+export const archiveSelection = z.object({ account: accountKey, id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict();
+export const rfcMessageId = z.string().max(254).regex(/^[A-Za-z0-9._%+!$&*='~-]+@[A-Za-z0-9.-]+$/);
+export const providerConversation = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('verified'), url: z.url({ protocol: /^https$/ }).max(2048) }).strict(),
+  z.object({ status: z.enum(['ambiguous', 'unresolved', 'unavailable']) }).strict(),
+]);
+export const archivedConversation = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('verified'), url: z.url({ protocol: /^https$/ }).max(2048), title: z.string().min(1).max(400) }).strict(),
+  z.object({ status: z.enum(['ambiguous', 'unresolved', 'unavailable']) }).strict(),
+]);
+export const archivedMailMatches = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ok'), matches: z.array(archiveSelection.extend({
+    email: z.string().max(320), subject: z.string().max(400), from: z.string().max(320).nullable(), sentAt: z.string().nullable(),
+  })).max(30), partial: z.boolean(), hasMore: z.boolean() }),
+  z.object({ status: z.enum(['unconfigured', 'unavailable']) }),
+]);
 export const accountView = z.object({
   key: accountKey,
   provider: providerId,

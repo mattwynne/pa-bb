@@ -1193,6 +1193,30 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     undoActionProjectRemoval: (input, context) => undoActionProjectRemoval(input, context.experimental_signal),
     readAreaActions: (input, context) => readNoteActions({ ...input, kind: 'area' }, context.experimental_signal),
     changeAreaAction: (input, context) => changeNoteAction({ ...input, kind: 'area' }, context.experimental_signal, false),
+    async findArchivedMail({ query }, context) {
+      try {
+        return await bb.sdk.plugins.callRpc({
+          pluginId: 'msgvault', method: 'searchArchivedMail', input: { query, limit: 15 },
+          outputSchema: rpcContract.findArchivedMail.output, signal: context.experimental_signal,
+        });
+      } catch {
+        if (!context.experimental_signal.aborted) bb.log.warn('GTD correspondence_archive_search unavailable');
+        return { status: 'unavailable' } as const;
+      }
+    },
+    async verifyArchivedMail(input, context) {
+      try {
+        const result = await bb.sdk.plugins.callRpc({
+          pluginId: 'msgvault', method: 'resolveArchivedConversation', input,
+          outputSchema: rpcContract.verifyArchivedMail.output, signal: context.experimental_signal,
+        });
+        return result.status === 'verified' && !mailProvider(result.url) ? { status: 'unresolved' } as const : result;
+      } catch {
+        if (!context.experimental_signal.aborted) bb.log.warn('GTD correspondence_archive_verify unavailable');
+        return { status: 'unavailable' } as const;
+      }
+    },
+    addCorrespondence: (input, context) => mailActions.add(input, context.experimental_signal),
     readCorrespondence: (input, context) => readCorrespondence(input, context.experimental_signal),
     refreshCorrespondence: (input, context) => mailActions.refresh(input, context.experimental_signal),
     changeCorrespondenceSnooze: ({ url, change, ...input }, context) =>

@@ -117,6 +117,37 @@ export const relationshipUpdate = actionTarget.extend({
 export const nextAction = z.object({ text: standardText.nullable() }).strict();
 export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
+export const correspondenceAdd = reference.extend({
+  url: correspondenceLink.shape.url.regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u).describe('Exact verified provider URL. Keep it unchanged.'),
+  title: correspondenceLink.shape.title.trim().regex(/^[^\x00-\x1f\x7f]+$/).describe('Email subject, or (no subject).'),
+  status: z.enum(['active', 'archived']).optional(),
+  operationId: z.uuid(),
+});
+const savedConversationStatus = z.enum(['active', 'archived', 'snoozed']);
+const savedConversationId = z.string().regex(/^[0-9a-f]{64}$/);
+export const correspondenceAddResult = z.union([
+  z.object({ state: z.literal('already_linked'), status: savedConversationStatus, conversationId: savedConversationId }),
+  correspondenceReceipt.extend({ state: z.literal('added'), status: savedConversationStatus, conversationId: savedConversationId }),
+  z.object({ state: z.literal('uncertain'), operationId: z.uuid(), nextAction: z.string() }),
+  correspondenceReceipt.extend({ state: z.literal('not_saved'), nextAction: z.string() }),
+  z.object({ code: z.enum(['unsupported', 'invalid_section', 'mail_unverified']), mailStatus: z.string().optional(), nextAction: z.string() }),
+]);
+export const archiveSearchQuery = z.string().trim().min(1).max(1500).refine(value => !value.includes('\0'));
+export const archiveMailSelection = z.object({
+  account: z.string().regex(/^[0-9a-f]{64}$/),
+  id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+}).strict();
+export const archiveMailMatches = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ok'), matches: z.array(archiveMailSelection.extend({
+    email: z.string().max(320), subject: z.string().max(400), from: z.string().max(320).nullable(),
+    sentAt: z.string().nullable(),
+  })).max(30), partial: z.boolean(), hasMore: z.boolean() }),
+  z.object({ status: z.enum(['unconfigured', 'unavailable']) }),
+]);
+export const archiveMailVerification = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('verified'), url: correspondenceAdd.shape.url, title: correspondenceAdd.shape.title }),
+  z.object({ status: z.enum(['ambiguous', 'unresolved', 'unavailable']) }),
+]);
 export const rpcContract = defineRpcContract({
   readPerson: { input: personReference, output: personPage },
   readPersonPortrait: { input: personReference, output: personPortrait.nullable() },
@@ -135,6 +166,9 @@ export const rpcContract = defineRpcContract({
     source: reference.shape.source, areaId: reference.shape.id.nullable(),
     status: z.union([z.literal('all'), statusSchema]),
   }).strict(), output: areaMailStatus },
+  findArchivedMail: { input: z.object({ query: archiveSearchQuery }).strict(), output: archiveMailMatches },
+  verifyArchivedMail: { input: archiveMailSelection, output: archiveMailVerification },
+  addCorrespondence: { input: correspondenceAdd, output: correspondenceAddResult },
   readCorrespondence: { input: reference, output: projectCorrespondence },
   readCorrespondenceStatus: { input: reference, output: correspondenceStatus },
   refreshCorrespondence: { input: reference, output: correspondenceRefresh },

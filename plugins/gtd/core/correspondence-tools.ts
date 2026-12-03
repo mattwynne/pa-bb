@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceChange, correspondenceChangeResult, correspondenceReceipt, correspondenceRefresh, reference } from '../contract.ts';
+import { correspondenceAdd, correspondenceAddResult, correspondenceChange, correspondenceChangeResult, correspondenceReceipt, correspondenceRefresh, reference } from '../contract.ts';
 import { correspondenceDate, correspondenceLink, linkLimit, lookupCorrespondence, mailProvider, returnDate, type MailStatus, type projectCorrespondence } from './correspondence.ts';
 import { safeError } from './model.ts';
 
@@ -14,12 +14,6 @@ const listInput = reference.extend({
 const conversation = reference.extend({ conversationId: z.string().regex(/^[a-f0-9]{64}$/) });
 const archiveInput = conversation.extend({ operationId: z.uuid() });
 const snoozeInput = archiveInput.extend({ returnDate });
-const addInput = reference.extend({
-  url: correspondenceLink.shape.url.regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u).describe('Exact verified provider URL. Keep it unchanged.'),
-  title: correspondenceLink.shape.title.trim().regex(/^[^\x00-\x1f\x7f]+$/).describe('Email subject, or (no subject).'),
-  status: z.enum(['active', 'archived']).optional(),
-  operationId: z.uuid(),
-});
 type Reference = z.infer<typeof reference>;
 type SavedConversations = { hash: string; correspondence: z.infer<typeof projectCorrespondence> };
 export type CorrespondenceWrite = Reference & { expectedHash: string; operationId: string } & (
@@ -118,7 +112,28 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
       mail: active.slice(0, linkLimit).map(({ url }) => ({ url, mail: mail.get(url)! })),
     };
   };
-  return { find, change, refresh };
+  const add = async (input: z.infer<typeof correspondenceAdd>, signal: AbortSignal): Promise<z.infer<typeof correspondenceAddResult>> => {
+    if (!mailProvider(input.url)) return { code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
+    const { hash, correspondence } = await ports.read(input, signal);
+    const existing = savedLinks(correspondence).find(link => link.url === input.url);
+    if (existing) return { state: 'already_linked', status: existing.status, conversationId: existing.conversationId };
+    const status = input.status ?? 'active';
+    const reserved = status === 'active' ? correspondence.snoozed.links.length : 0;
+    if (Object.values(correspondence).some(section => section.incomplete) || correspondence[status].links.length + reserved >= linkLimit)
+      return { code: 'invalid_section', nextAction: 'Check for incomplete entries or a full correspondence section in Obsidian.' };
+    signal.throwIfAborted();
+    const verified = await ports.verify(input.url);
+    signal.throwIfAborted();
+    if (verified.status !== 'ok') return { code: 'mail_unverified', mailStatus: verified.status,
+      nextAction: 'Check the link and the connected mailbox before adding it.' };
+    const result = await ports.write({ ...input, kind: 'add', status, expectedHash: hash }, signal);
+    if (result.outcome === 'saved_locally_pending_sync') return { state: 'added', status, conversationId: conversationId(input.url), ...result };
+    if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId,
+      nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' };
+    return { state: 'not_saved', ...result, nextAction: result.reason === 'changed'
+      ? 'List the project correspondence again. The note changed.' : 'Check the correspondence sections in Obsidian.' };
+  };
+  return { find, change, refresh, add };
 }
 
 export function registerCorrespondenceTools(bb: BbPluginApi, ports: CorrespondencePorts, actions: ReturnType<typeof correspondenceActions>) {
@@ -173,25 +188,12 @@ export function registerCorrespondenceTools(bb: BbPluginApi, ports: Corresponden
     },
   });
   bb.agents.registerTool({
-    name: correspondenceToolNames[3], parameters: addInput,
-    description: 'On request, attach a Fastmail or Gmail email conversation to one GTD project in Obsidian. Pass the exact project source and id, provider-verified URL, subject and a fresh operationId (UUID). Defaults to active. Pass archived for reference. Resolve links with fastmail_resolve_email_url or gworkspace_resolve_gmail_thread_url. Uses metadata to verify the URL before saving and returns an existing exact URL with its current status. Inspect the Obsidian receipt for uncertain saves.',
+    name: correspondenceToolNames[3], parameters: correspondenceAdd,
+    description: 'On request, attach a Fastmail or Gmail email conversation to one GTD project in Obsidian. Pass the exact project source and id, provider-verified URL, subject and a fresh operationId (UUID). Defaults to active. Pass archived for reference. Resolve links with fastmail_resolve_email_url or gworkspace_resolve_gmail_thread_url, or use email_resolve_archived_conversation for a selected MsgVault result. Uses metadata to verify the URL before saving and returns an existing exact URL with its current status. Inspect the Obsidian receipt for uncertain saves.',
     async execute(input, context) {
       try {
-        if (!mailProvider(input.url)) return reply({ code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' }, true);
-        const { hash, correspondence } = await ports.read(input, context.signal);
-        const existing = savedLinks(correspondence).find(link => link.url === input.url);
-        if (existing) return reply({ state: 'already_linked', status: existing.status, conversationId: existing.conversationId });
-        const status = input.status ?? 'active';
-        const reserved = status === 'active' ? correspondence.snoozed.links.length : 0;
-        if (Object.values(correspondence).some(section => section.incomplete) || correspondence[status].links.length + reserved >= linkLimit)
-          return reply({ code: 'invalid_section', nextAction: 'Check for incomplete entries or a full correspondence section in Obsidian.' }, true);
-        context.signal.throwIfAborted();
-        const verified = await ports.verify(input.url);
-        context.signal.throwIfAborted();
-        if (verified.status !== 'ok') return reply({ code: 'mail_unverified', mailStatus: verified.status,
-          nextAction: 'Check the link and the connected mailbox before adding it.' }, true);
-        const result = await ports.write({ ...input, kind: 'add', status, expectedHash: hash }, context.signal);
-        return writeReply(result, { state: 'added', status, conversationId: conversationId(input.url) });
+        const result = await actions.add(input, context.signal);
+        return reply(result, 'code' in result || result.state === 'uncertain' || result.state === 'not_saved');
       } catch (error) { return readFailure(error, context.signal); }
     },
   });

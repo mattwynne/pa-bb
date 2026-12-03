@@ -172,6 +172,11 @@ try {
     const fastmailUnresolved = 'https://app.fastmail.com/mail/Archive/S_missing?u=1234abcd';
     const archivedMail = 'https://mail.google.com/mail/?authuser=example%40example.com#all/abba';
     let heldCorrespondence, heldStatus, correspondenceReads = 0;
+    const archiveTitle = 'Synthetic archive match';
+    const archiveKeyA = 'a'.repeat(64), archiveKeyB = 'b'.repeat(64);
+    const archiveUrl = 'https://mail.google.com/mail/?authuser=reader%40example.test#all/ac123';
+    const attached = [];
+    let archiveOutcome = 'unresolved';
     let workshopReturnDate, failCorrespondenceRead = false;
     let archivedFixture = 'ready';
     const snoozeDate = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
@@ -485,6 +490,31 @@ try {
             ...(change.operation === 'edit' && change.status === 'done' ? { completionVersion: actionVersion, previousStatus } : {}) };
         }
       }
+      if (method === 'findArchivedMail') {
+        const resultStatus = input.query === 'offline' ? 'unavailable' : input.query === 'setup' ? 'unconfigured' : 'ok';
+        result = resultStatus === 'ok' ? { status: 'ok', partial: false, hasMore: false,
+          matches: input.query === 'empty' ? [] : [archiveKeyA, archiveKeyB].map((account, index) => ({
+            account, id: 1, subject: archiveTitle, email: ['reader@example.test', 'other@example.test'][index],
+            from: 'sender@example.test', sentAt: '2026-11-25T12:00:00.000Z',
+          })),
+        } : { status: resultStatus };
+      }
+      if (method === 'verifyArchivedMail') {
+        assert.equal(input.id, 1);
+        if (input.account === archiveKeyA) result = { status: 'verified', url: archiveUrl, title: archiveTitle };
+        else {
+          assert.equal(input.account, archiveKeyB);
+          result = { status: archiveOutcome };
+        }
+      }
+      if (method === 'addCorrespondence') {
+        assert.deepEqual({ source: input.source, id: input.id, url: input.url, title: input.title },
+          { source: 'one', id: projectId, url: archiveUrl, title: archiveTitle });
+        assert.match(input.operationId, /^[0-9a-f-]{36}$/);
+        attached.push({ url: input.url, title: input.title });
+        result = { state: 'added', status: 'active', outcome: 'saved_locally_pending_sync',
+          conversationId: 'a'.repeat(64), operationId: input.operationId };
+      }
       if (method === 'readCorrespondence' || method === 'refreshCorrespondence') {
         if (method === 'readCorrespondence') {
           correspondenceReads++;
@@ -499,6 +529,7 @@ try {
         if (returned.length) workshopReturnDate = undefined;
         const correspondence = {
           active: { incomplete: false, links: mode === 'correspondence' ? [
+            ...attached,
             ...(workshopArchived || workshopReturnDate ? [] : [workshop]),
             { title: 'Venue booking', url: fastmail },
             { title: 'Venue reply', url: fastmailReply },
@@ -1886,6 +1917,43 @@ try {
       await readError.waitFor({ state: 'detached' });
       await assertSingle([archivedMail, gmail]);
       assert.equal(await page.evaluate(() => window.duplicateCorrespondence), false);
+      const finder = correspondence.getByText('Find and attach', { exact: true });
+      await workshop.focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await finder.evaluate(node => node === document.activeElement && node.matches(':focus-visible')));
+      await finder.press('Enter');
+      const archiveInput = correspondence.getByRole('searchbox', { name: 'Search archived mail' });
+      for (const [term, message] of [
+        ['setup', 'Choose an account to index in MsgVault settings.'],
+        ['offline', 'Archive search is unavailable. Check MsgVault settings.'],
+        ['empty', 'No matching archived messages.'],
+      ]) {
+        await archiveInput.fill(term);
+        await archiveInput.press('Enter');
+        await correspondence.getByText(message, { exact: true }).waitFor();
+      }
+      await archiveInput.fill(archiveTitle);
+      await archiveInput.press('Enter');
+      await correspondence.getByText('Choose the matching message and account.').waitFor();
+      const other = correspondence.getByRole('button', { name: 'Verify ' + archiveTitle + ' in other@example.test' });
+      await other.click();
+      await correspondence.getByText('This archived message could not be matched to a provider conversation.').waitFor();
+      archiveOutcome = 'ambiguous';
+      await other.click();
+      await correspondence.getByText('More than one provider conversation could match. Choose another archived message.').waitFor();
+      assert.equal(await correspondence.getByRole('button', { name: 'Attach verified conversation' }).count(), 0);
+      assert.equal(attached.length, 0);
+      await correspondence.getByRole('button', { name: 'Verify ' + archiveTitle + ' in reader@example.test' }).press('Enter');
+      const attachArchive = correspondence.getByRole('button', { name: 'Attach verified conversation' });
+      await attachArchive.waitFor();
+      assert.ok(await correspondence.evaluate(node => node.scrollWidth === node.clientWidth));
+      await page.screenshot({ path: join(artifacts, `project-correspondence-find-and-attach-${width}.png`) });
+      await attachArchive.press('Enter');
+      await correspondence.getByText('Conversation attached to Active.').waitFor();
+      const savedArchive = correspondence.getByRole('link', { name: archiveTitle });
+      await savedArchive.waitFor();
+      assert.equal(await savedArchive.getAttribute('href'), archiveUrl);
+      assert.equal(attached.length, 1);
     } else if (mode === 'create-project') {
       await openLearning();
       await switchArea('Folder');

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { saveOriginal, safeAttachmentName } from './attachment-file.ts';
+import { fastmailWebUserId, messageWebUrl } from './email-url.ts';
 
 const CORE = 'urn:ietf:params:jmap:core';
 const MAIL = 'urn:ietf:params:jmap:mail';
@@ -172,6 +173,7 @@ class DownloadClient {
     return endpoint(this.template.replace(/\{(accountId|blobId|name|type)\}/g, (_, key: string) => encodeURIComponent(
       ({ accountId: this.accountId, blobId, name, type } as Json)[key])), true);
   }
+  explicitWebUser: unknown;
   async open() {
     const session = await this.json('https://api.fastmail.com/jmap/session', 'attachment_session');
     const aid = session.primaryAccounts?.[MAIL];
@@ -180,6 +182,7 @@ class DownloadClient {
     if (session.accounts[aid].isPersonal !== true) return attachmentFail('attachment_session', 'personal_account_required');
     if (!object(session.accounts[aid].accountCapabilities?.[MAIL])) return attachmentFail('attachment_session', 'mail_access_missing');
     this.submissionAvailable = object(session.accounts[aid].accountCapabilities?.[SUBMISSION]) && session.accounts[aid].isReadOnly === false;
+    this.explicitWebUser = session.userId;
     this.accountId = aid; this.username = session.username; this.api = endpoint(session.apiUrl);
     if (typeof session.downloadUrl !== 'string' || session.downloadUrl.length > 2048) return attachmentFail('attachment_session', 'invalid_download_template');
     // Only the documented Fastmail JMAP template; no signed URLs or redirects.
@@ -258,7 +261,17 @@ const archiveRaw = z.discriminatedUnion('status', [
   z.object({ status: z.literal('ok'), mime: z.string().max(Math.ceil(maxMimeBytes * 4 / 3) + 4) }),
   z.object({ status: z.enum(['missing', 'too_large']) }),
 ]);
+export const archiveConversationInput = z.object({
+  accountId: id,
+  rfcMessageId: z.string().max(254).regex(/^[A-Za-z0-9._%+!$&*='~-]+@[A-Za-z0-9.-]+$/),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+export const archiveConversation = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('verified'), url: z.string().max(2048) }).strict(),
+  z.object({ status: z.enum(['ambiguous', 'unresolved', 'unavailable']) }).strict(),
+]);
 export const emailArchiveContract = {
+  emailArchiveConversation: { input: archiveConversationInput, output: archiveConversation },
   emailArchiveAccounts: { input: z.null(), output: z.array(z.object({ id, email: account })).max(1) },
   emailArchivePage: { input: z.object({ accountId: id, cursor: archiveCursor.nullable() }), output: archivePage },
   emailArchiveMessage: { input: z.object({ accountId: id, messageId: id }), output: archiveRaw },
@@ -317,6 +330,47 @@ export async function fastmailArchiveMessage(token: string | undefined, options:
   if (bytes.length !== email.size) attachmentFail('archive_mime', 'size_mismatch');
   options.ensureCurrent();
   return { status: 'ok', mime: bytes.toString('base64') };
+}
+
+// The JMAP header filter supplies candidates. Only an exact match to the imported
+// MIME bytes, within the authenticated archive account, establishes provenance.
+export async function fastmailArchiveConversation(token: string | undefined, options: SessionOptions,
+  { accountId, rfcMessageId, sha256 }: z.infer<typeof archiveConversationInput>,
+): Promise<z.infer<typeof archiveConversation>> {
+  const client = await archiveSession(token, options, accountId);
+  const webUser = fastmailWebUserId(accountId);
+  if (client.explicitWebUser !== undefined && client.explicitWebUser !== webUser)
+    attachmentFail('archive_conversation', 'account_selector_mismatch');
+  const query = z.object({ ids: z.array(id).max(5), position: z.literal(0), total: z.number().int().nonnegative() })
+    .parse(await client.method('Email/query', {
+      filter: { header: ['Message-ID', rfcMessageId] }, limit: 5, calculateTotal: true,
+    }, [MAIL]));
+  if (query.total > 5) return { status: 'ambiguous' };
+  if (query.total !== query.ids.length || new Set(query.ids).size !== query.ids.length)
+    attachmentFail('archive_conversation', 'invalid_response');
+  if (!query.ids.length) return { status: 'unresolved' };
+  const candidate = z.object({ id, threadId: id, blobId: id, size: z.number().int().positive(),
+    messageId: z.array(z.string()).max(16).nullable() });
+  const response = await client.call('Email/get', {
+    ids: query.ids, properties: ['id', 'threadId', 'blobId', 'size', 'messageId'],
+  }, [MAIL]);
+  const list = z.array(candidate).length(query.ids.length).parse(response.list);
+  const expected = new Set(query.ids);
+  if (list.some(email => !expected.delete(email.id))) attachmentFail('archive_conversation', 'invalid_response');
+  const matches = new Map<string, string>();
+  for (const email of list) {
+    if (!email.messageId?.includes(rfcMessageId) || email.size > maxMimeBytes) continue;
+    const url = client.downloadUrl(email.blobId, 'message.eml', 'message/rfc822');
+    const blob = await client.request(url, 'archive_conversation_mime');
+    const bytes = await bounded(blob, email.size, client.signal, 'archive_conversation_mime');
+    if (bytes.length !== email.size) attachmentFail('archive_conversation', 'size_mismatch');
+    if (createHash('sha256').update(bytes).digest('hex') === sha256 && !matches.has(email.threadId))
+      matches.set(email.threadId, email.id);
+  }
+  options.ensureCurrent();
+  if (matches.size > 1) return { status: 'ambiguous' };
+  const match = matches.entries().next().value;
+  return match ? { status: 'verified', url: messageWebUrl(match[0], match[1], accountId) } : { status: 'unresolved' };
 }
 
 const unsubscribeMimeLimit = 2 * 1024 * 1024;

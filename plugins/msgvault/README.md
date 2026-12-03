@@ -24,6 +24,7 @@ Existing mail tools remain available:
 
 - `email_indexed_accounts` lists the selected accounts and scan coverage.
 - `email_search` accepts terms, phrases and [MsgVault search operators](https://www.msgvault.io/docs/cli-reference/#search), such as `subject:invoice after:2026-01-01`. It can search across selected accounts or use an exact account key from the inventory. Output includes a bounded preview and an indication of incomplete coverage.
+- `email_resolve_archived_conversation` verifies an exact result from `email_search` in its originating Fastmail or Gmail mailbox. It returns a provider URL and title only for a verified conversation. Use that URL unchanged with `gtd_add_correspondence`.
 - `email_read` reads plain text from a search result using its account key and numeric message ID.
 
 BB logs fixed discovery, indexing, and MsgVault failure categories. For a provider failure, check the upstream plugin’s bounded archive diagnostic. A successful scan records the end of a provider traversal and does not establish that the live mailbox has stayed unchanged.

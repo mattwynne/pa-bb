@@ -3,7 +3,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { accountKey, accounts, accountView, maxMimeBytes, message, page, providerId, rpcContract, type ProviderId } from './contract.ts';
+import { accountKey, accounts, accountView, archiveSearchInput, archiveSelection, archivedConversation, archivedMailMatches, providerConversation, rfcMessageId, maxMimeBytes, message, page, providerId, rpcContract, type ProviderId } from './contract.ts';
 import { MsgVault, VaultError } from './msgvault.ts';
 
 const providers = providerId.options;
@@ -274,50 +274,108 @@ export default function plugin(bb: BbPluginApi) {
     parameters: z.object({}), instructions: toolInstructions,
     execute: () => payload({ accounts: configured().filter(row => row.selected).map(summary) }),
   });
-  bb.agents.registerTool({
-    name: 'email_search', description: 'Search email archived in MsgVault. Accepts keywords and Gmail-like filters such as from:, subject:, and after:. Scope to an exact account key if supplied.',
-    parameters: z.object({
-      query: z.string().trim().min(1).max(1500).refine(value => !value.includes('\0')),
-      account: accountKey.optional(),
-      limit: z.number().int().min(1).max(30).default(15),
-    }),
-    instructions: toolInstructions,
-    async execute({ query, account, limit }, context) {
-      const rows = configured().filter(row => row.selected && (!account || account === row.key));
-      if (!rows.length) return payload('Choose accounts to index in BB MsgVault settings.', true);
-      if (await runtime() !== 'ready') return payload('MsgVault is unavailable. Check BB MsgVault settings.', true);
-      const signal = AbortSignal.any([context.signal, life.signal, AbortSignal.timeout(25_000)]);
-      const results: Array<Awaited<ReturnType<MsgVault['search']>>[number] & { account: string; email: string }> = [];
-      const failures = new Set<string>();
-      let hasMore = false;
-      let index = 0;
-      await Promise.all(Array.from({ length: Math.min(rows.length, 3) }, async () => {
-        while (index < rows.length && !signal.aborted) {
-          const row = rows[index++];
-          if (!row.indexed) continue;
-          const accountLifetime = accountSignal(row.key);
-          try {
-            const found = await vault.search(home(row.key), query, limit + 1, AbortSignal.any([signal, accountLifetime]));
-            if (accountLifetime.aborted || !selected(row.key)) continue;
-            hasMore ||= found.length > limit;
-            results.push(...found.map(item => ({ ...item, account: row.key, email: row.email })));
-          } catch (error) {
-            if (!accountLifetime.aborted) {
-              failures.add(row.key);
-              bb.log.warn(`MsgVault search ${error instanceof VaultError ? error.category : 'failed'}`);
-            }
+  async function searchArchive({ query, account, limit }: z.infer<typeof archiveSearchInput>, callerSignal: AbortSignal) {
+    const rows = configured().filter(row => row.selected && (!account || account === row.key));
+    if (!rows.length) return { status: 'unconfigured' } as const;
+    if (await runtime() !== 'ready') return { status: 'unavailable' } as const;
+    const signal = AbortSignal.any([callerSignal, life.signal, AbortSignal.timeout(25_000)]);
+    const results: Array<Awaited<ReturnType<MsgVault['search']>>[number] & { account: string; email: string }> = [];
+    const failures = new Set<string>();
+    let hasMore = false;
+    let index = 0;
+    await Promise.all(Array.from({ length: Math.min(rows.length, 3) }, async () => {
+      while (index < rows.length && !signal.aborted) {
+        const row = rows[index++];
+        if (!row.indexed) continue;
+        const accountLifetime = accountSignal(row.key);
+        try {
+          const found = await vault.search(home(row.key), query, limit + 1, AbortSignal.any([signal, accountLifetime]));
+          if (accountLifetime.aborted || !selected(row.key)) continue;
+          hasMore ||= found.length > limit;
+          results.push(...found.map(item => ({ ...item, account: row.key, email: row.email })));
+        } catch (error) {
+          if (!accountLifetime.aborted) {
+            failures.add(row.key);
+            bb.log.warn(`MsgVault search ${error instanceof VaultError ? error.category : 'failed'}`);
           }
         }
-      }));
-      for (const row of rows.slice(index)) failures.add(row.key);
-      const matches = results.filter(item => selected(item.account));
-      matches.sort((a, b) => (b.sentAt ?? '').localeCompare(a.sentAt ?? ''));
-      return payload({
-        matches: matches.slice(0, limit), hasMore: hasMore || matches.length > limit,
-        searchedAccounts: rows.filter(row => selected(row.key)).map(row => ({ ...summary(row), searchFailed: failures.has(row.key) })),
-        partial: failures.size > 0 || rows.some(row => !row.completed || row.omitted > 0 || row.error || !selected(row.key)),
-      }, failures.size === rows.length);
+      }
+    }));
+    for (const row of rows.slice(index)) failures.add(row.key);
+    const matches = results.filter(item => selected(item.account));
+    matches.sort((a, b) => (b.sentAt ?? '').localeCompare(a.sentAt ?? ''));
+    if (failures.size === rows.length) return { status: 'unavailable' } as const;
+    return {
+      status: 'ok' as const,
+      matches: matches.slice(0, limit), hasMore: hasMore || matches.length > limit,
+      searchedAccounts: rows.filter(row => selected(row.key)).map(row => ({ ...summary(row), searchFailed: failures.has(row.key) })),
+      partial: failures.size > 0 || rows.some(row => !row.completed || row.omitted > 0 || row.error || !selected(row.key)),
+    };
+  }
+
+  async function resolveConversation({ account, id }: z.infer<typeof archiveSelection>, callerSignal: AbortSignal): Promise<z.infer<typeof archivedConversation>> {
+    const row = getRow(account);
+    if (!row?.selected || !row.indexed) return { status: 'unresolved' };
+    const signal = AbortSignal.any([callerSignal, life.signal, accountSignal(account), AbortSignal.timeout(30_000)]);
+    let stage = 'archive';
+    try {
+      const provenance = await vault.provenance(home(account), id, signal);
+      if (!provenance || !rfcMessageId.safeParse(provenance.rfcMessageId).success) return { status: 'unresolved' };
+      const { sha256, rfcMessageId: messageId, title } = provenance;
+      stage = 'provider';
+      const found = await providerCall(row.provider, 'emailArchiveConversation', {
+        accountId: row.remote, rfcMessageId: messageId, sha256,
+      }, providerConversation, signal);
+      signal.throwIfAborted();
+      if (!selected(account)) return { status: 'unresolved' };
+      return found.status === 'verified' ? { ...found, title } : found;
+    } catch (error) {
+      if (signal.aborted && !selected(account)) return { status: 'unresolved' };
+      if (!callerSignal.aborted && !life.signal.aborted)
+        bb.log.warn(`MsgVault resolve_${stage} ${error instanceof VaultError ? error.category : 'unavailable'}`);
+      return { status: 'unavailable' };
+    }
+  }
+
+  function gtdCaller(context: { experimental_caller: { kind: string; pluginId?: string } }) {
+    if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'gtd')
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request this archive operation.' });
+  }
+  bb.rpc.register({
+    searchArchivedMail: { input: archiveSearchInput, output: archivedMailMatches },
+    resolveArchivedConversation: { input: archiveSelection, output: archivedConversation },
+  }, {
+    async searchArchivedMail(input, context) {
+      gtdCaller(context);
+      const results = await searchArchive(input, context.experimental_signal);
+      if (results.status !== 'ok') return results;
+      const { partial, hasMore } = results;
+      return { status: 'ok' as const, partial, hasMore,
+        matches: results.matches.map(({ account, id, email, subject, from, sentAt }) => ({ account, id, email, subject, from, sentAt })) };
     },
+    resolveArchivedConversation(input, context) {
+      gtdCaller(context);
+      return resolveConversation(input, context.experimental_signal);
+    },
+  }, { experimental_discoverable: false });
+
+  bb.agents.registerTool({
+    name: 'email_search', description: 'Search email archived in MsgVault. Accepts keywords and Gmail-like filters such as from:, subject:, and after:. Scope to an exact account key if supplied.',
+    parameters: archiveSearchInput, instructions: toolInstructions,
+    async execute(input, context) {
+      const result = await searchArchive(input, context.signal);
+      if (result.status === 'unconfigured') return payload('Choose accounts to index in BB MsgVault settings.', true);
+      if (result.status === 'unavailable') return payload('MsgVault search is unavailable. Check BB MsgVault settings.', true);
+      const { status: _status, ...output } = result;
+      return payload(output);
+    },
+  });
+  bb.agents.registerTool({
+    name: 'email_resolve_archived_conversation',
+    description: 'Verify a MsgVault result in its originating Fastmail or Gmail account. Supply the exact account key and numeric ID from email_search. A verified result returns the provider URL and title for gtd_add_correspondence. Ambiguous, unresolved and unavailable results have no URL.',
+    parameters: archiveSelection,
+    instructions: toolInstructions + ' Ask which result to use when the user’s request matches multiple accounts or messages. Use the verified provider URL unchanged. Never turn an archive ID or a subject match into a provider link.',
+    async execute(input, context) { return payload(await resolveConversation(input, context.signal)); },
   });
   bb.agents.registerTool({
     name: 'email_read', description: 'Read bounded plain text for a MsgVault search result using the exact account key and numeric message ID.',
@@ -406,7 +464,7 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
   bb.agents.configure(() => ({
-    tools: ['email_indexed_accounts', 'email_search', 'email_read', 'msgvault_list_archives', 'msgvault_list_tools', 'msgvault_call_tool'],
+    tools: ['email_indexed_accounts', 'email_search', 'email_read', 'email_resolve_archived_conversation', 'msgvault_list_archives', 'msgvault_list_tools', 'msgvault_call_tool'],
     skills: [],
   }));
   bb.onDispose(async () => {

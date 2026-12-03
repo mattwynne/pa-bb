@@ -1,5 +1,9 @@
 # Email correspondence for GTD projects
 
+In a project’s Correspondence panel, open **Find and attach** to search the selected MsgVault archives. Match the subject and mailbox, choose **Verify**, then attach the verified conversation. The attachment goes to Active. Results with an ambiguous or unresolved match have no attachment action.
+
+For the equivalent agent workflow, use `email_search`, then pass the selected result’s account key and local message ID to `email_resolve_archived_conversation`. Pass its verified URL and title to `gtd_add_correspondence`. For EML imports, MsgVault retains the original MIME digest and RFC Message-ID. Fastmail and Gmail check candidates within the originating account and verify the original bytes before returning a provider conversation link. A missing identifier, removed message, changed MIME, or unconfirmed provider response can leave a result unresolved or unavailable.
+
 GTD project pages link to related Fastmail and Gmail conversations and show unread messages for active conversations. Obsidian owns the project lists. The connected mailbox owns read and unread state.
 
 ## Project note

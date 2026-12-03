@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
@@ -114,5 +115,57 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
       { status: 'request_sent', draftMayRemain: false });
     assert.deepEqual([downloaded, sent], [1, 1]);
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /SECRET_JMAP|PRIVATE_UNSUBSCRIBE_MESSAGE|primary@example/);
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
+test('Fastmail verifies archived bytes and binds a unique thread in the exact archive account', async () => {
+  const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
+  const caller = { experimental_caller: { kind: 'plugin', pluginId: 'msgvault' } };
+  const mail = 'urn:ietf:params:jmap:mail';
+  const accountId = 'u1234abcd';
+  const rfcMessageId = 'same@example.test';
+  const mime = Buffer.from('Message-ID: <' + rfcMessageId + '>\r\nSubject: Same subject\r\n\r\nPRIVATE_FIXTURE');
+  const other = Buffer.from(mime.toString().replace('PRIVATE_FIXTURE', 'Different text'));
+  const input = { accountId, rfcMessageId, sha256: createHash('sha256').update(mime).digest('hex') };
+  let mode = 'unique';
+  await plugin(host.bb, () => assert.fail('No MCP connection is needed'), async (url, options) => {
+    if (url.endsWith('/session')) return Response.json({
+      username: 'primary@example.test', apiUrl: 'https://api.fastmail.com/jmap/api/',
+      downloadUrl: 'https://download.fastmailusercontent.com/jmap/download/{accountId}/{blobId}/{name}?type={type}',
+      primaryAccounts: { [mail]: accountId }, accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [mail]: {} } } },
+    });
+    const bytes = mode === 'different' || (mode !== 'ambiguous' && url.includes('/B2/')) ? other : mime;
+    if (url.includes('/download/')) return new Response(bytes);
+    const [method, args, tag] = JSON.parse(options.body).methodCalls[0];
+    assert.equal(args.accountId, accountId);
+    const reply = data => Response.json({ methodResponses: [[method, { accountId, ...data }, tag]] });
+    if (method === 'Email/query') {
+      assert.deepEqual(args.filter, { header: ['Message-ID', rfcMessageId] });
+      assert.equal(args.limit, 5);
+      if (mode === 'failure') return new Response('PRIVATE_FIXTURE', { status: 403 });
+      return reply({ ids: ['M1', 'M2'], position: 0, total: 2 });
+    }
+    assert.equal(method, 'Email/get');
+    return reply({ notFound: [], list: ['M1', 'M2'].map((id, i) => ({
+      id, threadId: 'T' + (i + 1), blobId: 'B' + (i + 1), messageId: [rfcMessageId],
+      size: mode === 'different' || (mode !== 'ambiguous' && i) ? other.length : mime.length,
+    })) });
+  });
+  const resolve = (value = input) => host.harness.behavior.callRpc('emailArchiveConversation', value, caller);
+  try {
+    await assert.rejects(host.harness.behavior.callRpc('emailArchiveConversation', input), { code: 'forbidden' });
+    assert.deepEqual(await resolve(), {
+      status: 'verified', url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=1234abcd',
+    });
+    mode = 'different';
+    assert.deepEqual(await resolve(), { status: 'unresolved' });
+    mode = 'ambiguous';
+    assert.deepEqual(await resolve(), { status: 'ambiguous' });
+    await assert.rejects(resolve({ ...input, accountId: 'u00000000' }), /Fastmail archive read failed/);
+    mode = 'failure';
+    await assert.rejects(resolve(), /Fastmail archive read failed/);
+    const logs = JSON.stringify(host.harness.inspection.logEntries);
+    assert.match(logs, /archive_conversation http_status=403/);
+    assert.doesNotMatch(logs, /PRIVATE_FIXTURE|SECRET_JMAP|same@example/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
