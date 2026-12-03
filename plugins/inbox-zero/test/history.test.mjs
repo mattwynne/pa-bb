@@ -76,3 +76,17 @@ test('shows Vancouver offsets at historical and permanent-clock boundaries', () 
   assert.equal(new Date(vancouverMidnight('2026-12-01')).toISOString(), '2026-12-01T07:00:00.000Z');
   assert.equal(vancouverDate(Date.parse('2026-12-01T07:00:00Z')), '2026-12-01');
 });
+
+test('stacked populations use cumulative bands and keep partial observations distinct', async () => {
+  const { adjacentSamples, populationStack } = await import('../history-chart.ts');
+  const partial = populationStack({ capturedAt, counts });
+  assert.equal(partial.complete, false);
+  assert.equal(partial.total, 5);
+  assert.deepEqual(partial.bands, [null, { bottom: 0, top: 0 }, { bottom: 0, top: 2 }, null, { bottom: 2, top: 5 }]);
+  const full = populationStack({ capturedAt, counts: { Screener: 2, Inbox: 5, Feed: 8, Paperwork: 13, Archive: 21 } });
+  assert.deepEqual(full.bands, [{ bottom: 0, top: 2 }, { bottom: 2, top: 7 }, { bottom: 7, top: 15 },
+    { bottom: 15, top: 28 }, { bottom: 28, top: 49 }]);
+  assert.equal(full.complete, true);
+  assert.equal(adjacentSamples(capturedAt, capturedAt + samplePeriod), true);
+  assert.equal(adjacentSamples(capturedAt, capturedAt + 2 * samplePeriod), false);
+});

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { folderNames, historyRpc, importLimit, samplePeriod, type Counts } from './history-contract.ts';
+import { adjacentSamples, populationStack } from './history-chart.ts';
 import { addDays, vancouverDate, vancouverMidnight, vancouverTime } from './vancouver.ts';
 
 type Samples = z.infer<typeof historyRpc.historyRead.output>['samples'];
@@ -11,6 +12,7 @@ const formatCount = (label: string, value: number | null) => label + ' ' + (valu
 
 function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: number; to: number; imported: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const [mode, setMode] = useState<'stacked' | 'trends'>('stacked');
   const [shown, setShown] = useState<readonly (keyof Counts)[]>(folderNames);
   const [selected, setSelected] = useState<number>();
   const chosen = samples[Math.min(selected ?? samples.length - 1, samples.length - 1)];
@@ -27,7 +29,9 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
       ctx.scale(pixel, pixel);
       const style = getComputedStyle(node);
       const left = 48, right = width - 14, top = 14, bottom = height - 28;
-      const maximum = samples.reduce((max, row) => shown.reduce((count, name) => Math.max(count, row.counts[name] ?? 0), max), 1);
+      const stacks = mode === 'stacked' ? samples.map(populationStack) : [];
+      const maximum = mode === 'stacked' ? stacks.reduce((max, stack) => Math.max(max, stack.total), 1) :
+        samples.reduce((max, row) => shown.reduce((count, name) => Math.max(count, row.counts[name] ?? 0), max), 1);
       const step = Math.max(1, Math.ceil(maximum / 4));
       const x = (time: number) => left + (right - left) * (time - from) / (to - from);
       const y = (value: number) => bottom - (bottom - top) * value / (step * 4);
@@ -44,20 +48,55 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
         ctx.globalAlpha = 0.4; ctx.beginPath(); ctx.moveTo(x(chosen.capturedAt), top);
         ctx.lineTo(x(chosen.capturedAt), bottom); ctx.stroke(); ctx.globalAlpha = 1;
       }
-      const slot = (time: number) => Math.floor(time / samplePeriod);
-      for (const [index, name] of folderNames.entries()) {
-        if (!shown.includes(name)) continue;
-        ctx.strokeStyle = colors[index]; ctx.fillStyle = colors[index]; ctx.lineWidth = 1.5;
-        let prior: { time: number; value: number } | undefined;
-        for (const sample of samples) {
-          const value = sample.counts[name];
-          if (value === null) { prior = undefined; continue; }
-          const time = sample.capturedAt;
-          if (!imported && prior && slot(time) === slot(prior.time) + 1) {
-            ctx.beginPath(); ctx.moveTo(x(prior.time), y(prior.value)); ctx.lineTo(x(time), y(value)); ctx.stroke();
+      if (mode === 'stacked') {
+        const widthAtTime = imported ? Math.min(14, Math.max(2, (right-left) / (stacks.length * 1.5))) :
+          Math.max(1, Math.min(12, (right-left) * samplePeriod / (to-from) * 0.8));
+        // Paint areas only between two fully observed consecutive scheduled samples.
+        // Partial observations are separate columns showing their known subtotal.
+        let prior: ReturnType<typeof populationStack> | undefined;
+        for (const stack of stacks) {
+          const px = x(stack.capturedAt);
+          stack.bands.forEach((band, index) => {
+            if (!band) return;
+            const previousBand = prior?.bands[index];
+            ctx.fillStyle = colors[index];
+            if (!imported && prior?.complete && stack.complete && previousBand &&
+                adjacentSamples(prior.capturedAt, stack.capturedAt)) {
+              const previousX = x(prior.capturedAt);
+              ctx.beginPath();
+              ctx.moveTo(previousX, y(previousBand.bottom));
+              ctx.lineTo(previousX, y(previousBand.top));
+              ctx.lineTo(px, y(band.top));
+              ctx.lineTo(px, y(band.bottom));
+              ctx.closePath(); ctx.fill();
+            } else if (band.top > band.bottom) {
+              ctx.globalAlpha = stack.complete ? 1 : 0.55;
+              ctx.fillRect(px - widthAtTime / 2, y(band.top), widthAtTime, y(band.bottom) - y(band.top));
+              ctx.globalAlpha = 1;
+            }
+          });
+          if (!stack.complete) {
+            ctx.strokeStyle = style.color; ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(px - widthAtTime / 2, y(stack.total));
+            ctx.lineTo(px + widthAtTime / 2, y(stack.total)); ctx.stroke();
           }
-          ctx.beginPath(); ctx.arc(x(time), y(value), imported ? 2.4 : 1.7, 0, Math.PI * 2); ctx.fill();
-          prior = { time, value };
+          prior = stack;
+        }
+      } else {
+        for (const [index, name] of folderNames.entries()) {
+          if (!shown.includes(name)) continue;
+          ctx.strokeStyle = colors[index]; ctx.fillStyle = colors[index]; ctx.lineWidth = 1.5;
+          let prior: { time: number; value: number } | undefined;
+          for (const sample of samples) {
+            const value = sample.counts[name];
+            if (value === null) { prior = undefined; continue; }
+            const time = sample.capturedAt;
+            if (!imported && prior && adjacentSamples(prior.time, time)) {
+              ctx.beginPath(); ctx.moveTo(x(prior.time), y(prior.value)); ctx.lineTo(x(time), y(value)); ctx.stroke();
+            }
+            ctx.beginPath(); ctx.arc(x(time), y(value), imported ? 2.4 : 1.7, 0, Math.PI * 2); ctx.fill();
+            prior = { time, value };
+          }
         }
       }
     };
@@ -65,17 +104,25 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
     const resize = new ResizeObserver(draw);
     resize.observe(node);
     return () => resize.disconnect();
-  }, [samples, from, to, imported, chosen, shown]);
+  }, [samples, from, to, imported, chosen, mode, shown]);
 
   return <>
-    <div className="iz-history-legend" aria-label="Visible folders">
+    <label className="iz-history-mode">View<select value={mode} onChange={event => setMode(event.target.value === 'trends' ? 'trends' : 'stacked')}>
+      <option value="stacked">Stacked populations</option><option value="trends">Folder trends</option>
+    </select></label>
+    <p>{mode === 'stacked' ? (imported ? 'Each column is an imported observation. Faded columns show only the folders recorded for that observation.'
+      : 'The five layers show folder populations. Gaps interrupt the stack. Faded columns show only the folders with observed counts.')
+      : (imported ? 'Dots show the observations in the imported file.' : 'Lines join consecutive 15-minute samples for each folder.')}</p>
+    <div className="iz-history-legend" aria-label="Folder legend">
       {folderNames.map((name, index) => <label className="iz-check" key={name}>
-        <input type="checkbox" checked={shown.includes(name)} onChange={event => {
+        {mode === 'trends' && <input type="checkbox" checked={shown.includes(name)} onChange={event => {
           setShown(event.currentTarget.checked ? [...shown, name] : shown.filter(value => value !== name));
-        }} /><span aria-hidden="true" style={{ background: colors[index] }} />{name}
+        }} />}<span aria-hidden="true" style={{ background: colors[index] }} />{name}
       </label>)}
     </div>
-    <canvas ref={canvas} className="iz-history-canvas" aria-label="Recorded folder counts. Use the sample inspector for exact values."
+    <canvas ref={canvas} className="iz-history-canvas" aria-label={mode === 'stacked'
+      ? 'Stacked folder populations. Use the sample inspector for exact values.'
+      : 'Individual folder trends. Use the sample inspector for exact values.'}
       onClick={event => {
         if (!samples.length) return;
         const rect = event.currentTarget.getBoundingClientRect();
@@ -89,7 +136,11 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
         value={Math.min(selected ?? samples.length - 1, samples.length - 1)} aria-valuetext={vancouverTime(chosen.capturedAt)}
         onChange={event => setSelected(Number(event.target.value))} /></label>}
       <p>{vancouverTime(chosen.capturedAt)} Vancouver time</p>
-      <ul className="iz-history-values">{folderNames.filter(name => shown.includes(name)).map(name => <li key={name}>{formatCount(name, chosen.counts[name])}</li>)}</ul>
+      {mode === 'stacked' && (() => {
+        const stack = populationStack(chosen);
+        return <p>{stack.complete ? 'All five folders ' : 'Observed folders only '}{stack.total}</p>;
+      })()}
+      <ul className="iz-history-values">{folderNames.map(name => <li key={name}>{formatCount(name, chosen.counts[name])}</li>)}</ul>
     </div>}
   </>;
 }
@@ -146,7 +197,6 @@ export function HistoryPanel() {
       <button className="iz-primary" disabled={busy || !source}>Show</button>
     </form> : !busy && <p>No samples yet. BB samples every 15 minutes when Fastmail folder access is available.</p>}
     {result && (result.samples.length ? <>
-      <p>{result.id === 'imported' ? 'Dots show the observations in the imported file.' : 'The chart draws lines between consecutive 15-minute samples. Gaps show missing observations.'}</p>
       <FolderGraph key={result.id + result.from + result.to} samples={result.samples} from={result.from} to={result.to} imported={result.id === 'imported'} />
       {result.truncated && <p role="status">Showing the earliest 10,000 observations. Choose a shorter date range for full coverage.</p>}
     </> : <p role="status">No observations in this range.</p>)}

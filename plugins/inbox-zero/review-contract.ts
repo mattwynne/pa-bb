@@ -43,6 +43,7 @@ export const reviewState = z.object({
   mail: z.array(z.object({
     emailId: mailId, original: original.optional(), threadId: z.string().optional(),
     scout: z.enum(['pending', 'running', 'complete', 'failed', 'unavailable']),
+    subscriptionBlocked: z.literal(true).optional(),
     archive: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
   })).max(5),
   decisions: z.array(proposal), recovery: z.array(recoveryEntry).max(8),

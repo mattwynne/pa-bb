@@ -18,11 +18,11 @@ Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout.
 
 ## Review subscriptions
 
-Open **Subscriptions**, then choose a Fastmail folder and order. Review the original and decide for that issue. When BB can verify the list and its authenticated unsubscribe header, it shows the exact list and request method for confirmation. Weak or ambiguous evidence leaves you a link to the original. An approved request leaves the message in the same folder. Check a sent or uncertain request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. For an agent, use `inbox_zero_subscriptions`.
+Open **Subscriptions**, then choose a Fastmail folder and order. Review the original and decide for that issue. When BB can verify the list and its authenticated unsubscribe header, it shows the exact list and request method for confirmation. Weak or ambiguous evidence leaves you a link to the original. Opening a subscription decision holds separately authorized archive work until the decision settles. Browsing leaves that work eligible. Check a sent or uncertain request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. For an agent, use `inbox_zero_subscriptions`.
 
 ## Folder history
 
-Open **Folder history** to see observed message counts for Screener, Inbox, Feed, Paperwork and Archive. BB samples Fastmail every 15 minutes independently of review. Missing observations appear as gaps. Use the date range and sample control to inspect counts in Vancouver time. **Import folder history** accepts the original [NDJSON export format](docs/iterations/001-inbox-zero-decision-review/planning-references.md#historical-data) and keeps imported samples in their own series. For an agent, use `inbox_zero_folder_history` and `inbox_zero_import_folder_history`.
+Open **Folder history** to see observed message counts for Screener, Inbox, Feed, Paperwork and Archive. The stacked view shows the five folder populations together. BB samples Fastmail every 15 minutes independently of review. Missing observations appear as gaps. Use the date range and sample control to inspect counts in Vancouver time. **Import folder history** accepts the original [NDJSON export format](docs/iterations/001-inbox-zero-decision-review/planning-references.md#historical-data) and keeps imported samples in their own series. For an agent, use `inbox_zero_folder_history` and `inbox_zero_import_folder_history`.
 
 ## Configure a run
 

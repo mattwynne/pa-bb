@@ -223,7 +223,8 @@ function ReviewPanel() {
       <ul className="iz-mail">
         {state.mail.map(entry => <li key={entry.emailId}>
           <div>{entry.original ? <a href={entry.original.url} target="_blank" rel="noreferrer">{entry.original.subject || '(no subject)'}</a> : 'Original link pending'}
-            <small>{scoutingStatus[entry.scout]}{entry.archive && ' · ' + archiveStatus[entry.archive]}</small></div>
+            <small>{scoutingStatus[entry.scout]}{entry.archive && ' · ' + archiveStatus[entry.archive]}</small>
+            {entry.subscriptionBlocked && <small>Archive is waiting on a <a href="/plugins/inbox-zero/subscriptions">subscription decision</a>.</small>}</div>
           <div className="iz-buttons">
             <button type="button" onClick={() => void open(entry.emailId)} disabled={busy}>Open discussion</button>
             {entry.original && <button type="button" disabled={busy}

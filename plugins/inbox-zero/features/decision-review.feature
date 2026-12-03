@@ -67,4 +67,4 @@ Feature: Review a Fastmail folder and capture its commitments
     And I check the request after a restart
     Then the first issue has one recorded attempt and the second still needs a decision
     When I close the first request after checking the original
-    Then the first issue stays out of automatic archive
+    Then the first issue still has other unresolved review work

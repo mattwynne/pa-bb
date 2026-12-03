@@ -33,3 +33,4 @@
 .iz-review details form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 8px; }
 .iz-review input[type="file"] { box-sizing: border-box; min-width: 0; width: 100%; }
 .iz-review details button { justify-self: start; }
+.iz-history-mode { width: max-content; max-width: 100%; }

@@ -3,7 +3,7 @@ import { original, scope } from './review-contract.ts';
 
 const mailId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
-export const subscriptionStatus = z.enum(['open', 'pending', 'confirmed', 'request_sent', 'unverified', 'manual', 'kept']);
+export const subscriptionStatus = z.enum(['discovered', 'open', 'pending', 'confirmed', 'request_sent', 'unverified', 'manual', 'kept']);
 export const subscriptionCandidate = z.strictObject({
   listId: z.string().min(1).max(253), listName: z.string().min(1).max(180).optional(),
   method: z.enum(['one_click', 'web', 'mailto']), fingerprint,
@@ -25,7 +25,7 @@ export const subscriptionInspection = z.strictObject({
 });
 const entry = subscriptionInspection.extend({
   emailId: mailId, original: original.optional(), status: subscriptionStatus,
-  operationId: z.uuid().optional(), recoveryProof: fingerprint.optional(),
+  mailboxId: mailId.optional(), operationId: z.uuid().optional(), recoveryProof: fingerprint.optional(),
 });
 export type Subscription = z.infer<typeof entry>;
 export type SubscriptionInspection = z.infer<typeof subscriptionInspection>;
@@ -45,6 +45,7 @@ export const subscriptionRpc = {
   subscriptionsRead: { input: z.null(), output: round },
   subscriptionsStart: { input: scope, output: round },
   subscriptionsNext: { input: z.null(), output: round },
+  subscriptionsBegin: { input: subscriptionRef, output: round },
   subscriptionsKeep: { input: subscriptionRef, output: round },
   subscriptionsApply: { input: requested, output: round },
   subscriptionsInspect: { input: subscriptionRef, output: entry },

@@ -22,7 +22,7 @@ export function registerReview(bb: BbPluginApi, settings: {
   });
   const store = sqliteReviewStore(bb.storage);
   const service = reviewService(store, adapters.ports);
-  registerSubscriptions(bb, store, service.withReviewLock, adapters.ports);
+  registerSubscriptions(bb, store, service.withReviewLock, adapters.ports, service.resumeSubscriptionArchive);
   const setup = async () => discovery.parse({
     ...await adapters.setup(), scouting: (await settings.get()).claudeScouting === true,
   });

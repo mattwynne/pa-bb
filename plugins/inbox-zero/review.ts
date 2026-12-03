@@ -149,6 +149,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         const value = record(data, account, emailId);
         const original = value?.originals?.find(mail => mail.id === emailId);
         return { emailId, scout: value?.scout ?? 'pending', ...(original ? { original } : {}),
+          ...(subscriptionOwnsSource(value) ? { subscriptionBlocked: true as const } : {}),
           ...(value?.thread?.threadId ? { threadId: value.thread.threadId } : {}),
           ...(value?.archive ? { archive: value.archive.status } : value?.retainMail ? { archive: 'retained' as const } : {}) };
       }),
@@ -386,7 +387,8 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
   }
   async function dispatchArchive(data: ReviewData, entry: Source, archive: Archive, reconcile: boolean) {
-    if (!reconcile && archive.plan.filing === 'standing' && (entry.retainMail || subscriptionOwnsSource(entry))) {
+    if (!reconcile && archive.plan.filing === 'standing' && subscriptionOwnsSource(entry)) return;
+    if (!reconcile && archive.plan.filing === 'standing' && entry.retainMail) {
       archive.status = 'retained';
       store.save(data);
       return;
@@ -425,39 +427,51 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
     for (const [account, entries] of Object.entries(data.sources)) {
       for (const [key, entry] of Object.entries(entries)) {
-        if (entry.standing?.status === 'queued') await dispatchArchive(data, entry, entry.standing, false);
-        else if (entry.standing && awaitingEvidence(entry.standing.status) && canCheck())
-          await dispatchArchive(data, entry, entry.standing, true);
-        const prior = entry.archive;
-        if (prior && awaitingEvidence(prior.status)) {
-          if (canCheck()) await dispatchArchive(data, entry, prior, true);
-          continue;
-        }
-        if (prior && ['confirmed', 'skipped', 'permanent', 'retained'].includes(prior.status)) continue;
-        const id = fromKey(key);
-        const refs = dependencies(data, fromKey(account), id, entry);
-        if (!refs || !entry.evidence || !entry.mailboxId) {
-          if (prior?.status === 'queued') {
-            prior.status = 'changed';
-            store.save(data);
-          }
-          continue;
-        }
-        const plan: ArchivePlan = { ...entry.evidence, expectedMailboxIds: [entry.mailboxId], filing: 'review' };
-        const archive: Archive = { operationId: randomUUID(), dependency: refs, plan, status: 'queued' };
-        if (prior && ['queued', 'retryable'].includes(prior.status) &&
-            JSON.stringify([prior.dependency, prior.plan]) === JSON.stringify([refs, plan]))
-          archive.operationId = prior.operationId;
-        entry.archive = archive;
-        store.save(data);
-        await dispatchArchive(data, entry, archive, false);
+        await processSourceArchive(data, fromKey(account), fromKey(key), entry, canCheck);
       }
     }
+  }
+
+  async function processSourceArchive(data: ReviewData, accountId: string, id: string, entry: Source, canCheck: () => boolean) {
+    const standing = entry.standing;
+    if (standing?.status === 'queued' && !(entry.archive && awaitingEvidence(entry.archive.status)))
+      await dispatchArchive(data, entry, standing, false);
+    else if (standing && awaitingEvidence(standing.status) && canCheck())
+      await dispatchArchive(data, entry, standing, true);
+    if (standing && awaitingEvidence(standing.status)) return;
+    const prior = entry.archive;
+    if (prior && awaitingEvidence(prior.status)) {
+      if (canCheck()) await dispatchArchive(data, entry, prior, true);
+      return;
+    }
+    if (subscriptionOwnsSource(entry) || (prior && ['confirmed', 'skipped', 'permanent', 'retained'].includes(prior.status))) return;
+    const refs = dependencies(data, accountId, id, entry);
+    if (!refs || !entry.evidence || !entry.mailboxId) {
+      if (prior?.status === 'queued') {
+        prior.status = 'changed';
+        store.save(data);
+      }
+      return;
+    }
+    const plan: ArchivePlan = { ...entry.evidence, expectedMailboxIds: [entry.mailboxId], filing: 'review' };
+    const archive: Archive = { operationId: randomUUID(), dependency: refs, plan, status: 'queued' };
+    if (prior && ['queued', 'retryable'].includes(prior.status) &&
+        JSON.stringify([prior.dependency, prior.plan]) === JSON.stringify([refs, plan]))
+      archive.operationId = prior.operationId;
+    entry.archive = archive;
+    store.save(data);
+    await dispatchArchive(data, entry, archive, false);
   }
 
   return {
     view,
     withReviewLock: exclusive,
+    async resumeSubscriptionArchive({ accountId, emailId }: { accountId: string; emailId: string }) {
+      // Called only from a subscription settlement already inside this lane.
+      const data = store.read();
+      const entry = record(data, accountId, emailId);
+      if (entry) await processSourceArchive(data, accountId, emailId, entry, () => false);
+    },
     discussion(threadId: string) {
       const data = store.read();
       for (const [account, entries] of Object.entries(data.sources)) {
@@ -610,7 +624,10 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         if (prior?.operationId !== input.operationId) continue;
         if (JSON.stringify(prior.paths) !== JSON.stringify(input.paths)) return { status: 'scope_changed' };
         if (awaitingEvidence(prior.status)) await dispatchArchive(data, entry, prior, true);
-        else if (prior.status === 'queued') await dispatchArchive(data, entry, prior, false);
+        else if (prior.status === 'queued') {
+          if (subscriptionOwnsSource(entry)) return { status: 'review_owned' };
+          await dispatchArchive(data, entry, prior, false);
+        }
         return { status: prior.status };
       }
       // Bind fresh MCP evidence to the authenticated JMAP account for new claims.

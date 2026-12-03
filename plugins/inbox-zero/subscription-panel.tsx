@@ -10,15 +10,21 @@ type Setup = z.infer<typeof reviewRpc.reviewSetup.output>;
 type Confirmation = z.infer<typeof subscriptionConfirmation>;
 const methodLabel = { one_click: 'One-click request', web: 'Sender’s unsubscribe page', mailto: 'Unsubscribe email' };
 const statusLabel = {
-  open: 'Awaiting your decision', pending: 'Request awaiting verification', confirmed: 'Unsubscribe confirmed',
+  discovered: 'Ready to review', open: 'Subscription decision open', pending: 'Request awaiting verification', confirmed: 'Unsubscribe confirmed',
   request_sent: 'Request sent. The sender has not confirmed removal.', unverified: 'Request outcome unverified',
   manual: 'Manual follow-up needed', kept: 'Decision closed',
 };
 const suggestionText = {
-  open_original: 'An exact list and request could not be verified. Open the original to check its subscription options.',
+  open_original: 'An exact list and request could not be verified.',
   review_other_work: 'Decide whether you want future issues. The original still has work to review.',
   keep_account_updates: 'The subject suggests an account update. Check whether you need future messages before unsubscribing.',
   consider_unsubscribe: 'Consider unsubscribing if you no longer use issues from this verified list.',
+};
+const manualFollowup = {
+  identity_unverified: 'Use the sender’s trusted subscription settings and confirm the specific list.',
+  method_unavailable: 'Open the original in Fastmail or use the sender’s trusted subscription settings.',
+  message_unavailable: 'Check that Email Unsubscribe can read the Fastmail source, or open the original and manage the subscription with the sender.',
+  verified: '',
 };
 const needsCheck = (item: Subscription) => ['pending', 'request_sent', 'unverified', 'manual'].includes(item.status);
 
@@ -48,10 +54,10 @@ function Confirm({ payload, busy, confirm, cancel }: {
     </> : <>
       <p>{statusLabel[payload.status]}</p>
       <Receipt receipt={payload.receipt} />
-      <p>Close this attempt and keep the email out of automatic archive.</p>
+      <p>Close this attempt without sending another request. Any separately authorized archive can proceed once the email is eligible.</p>
     </>}
     <div className="iz-buttons">
-      <button className="iz-primary" type="submit" disabled={busy}>{payload.kind === 'unsubscribe' ? 'Confirm unsubscribe' : 'Close and keep email'}</button>
+      <button className="iz-primary" type="submit" disabled={busy}>{payload.kind === 'unsubscribe' ? 'Confirm unsubscribe' : 'Close request'}</button>
       <button type="button" onClick={cancel} disabled={busy}>Cancel</button>
     </div>
   </form>;
@@ -140,6 +146,17 @@ export function SubscriptionPanel() {
     </form>}
     {round?.scope && <>
       {round.unresolvedCount > round.unresolved.length && <p>Close earlier requests to see the remaining {round.unresolvedCount - round.unresolved.length}.</p>}
+      {round.unresolved.length > 0 && <section className="iz-card" aria-label="Earlier subscription decisions">
+        <h2>Earlier subscription decisions</h2>
+        <ul className="iz-mail">
+          {round.unresolved.map(entry => <li key={entry.emailId}>
+            <button type="button" disabled={busy} onClick={() => browse(entry.emailId)}>
+              {entry.original?.subject || 'Fastmail email'}
+            </button>
+            <small>{statusLabel[entry.status]}</small>
+          </li>)}
+        </ul>
+      </section>}
       {round.unavailable > 0 && <p role="status">{round.unavailable} emails could not be verified in this folder.</p>}
       {!items.length && <p>No verified originals on this page.</p>}
       {active && ref && <section className="iz-card" aria-label="Current email">
@@ -150,19 +167,24 @@ export function SubscriptionPanel() {
         </>}
         <p role="status">{statusLabel[active.status]}</p>
         {active.candidate && <p>{active.candidate.listName ? active.candidate.listName + ' · ' : ''}{active.candidate.listId}</p>}
-        {active.status === 'open' && item && <p>{suggestionText[item.suggestion]}</p>}
+        {['discovered', 'open'].includes(active.status) && item && <p>{suggestionText[item.suggestion]}{' '}
+          {!item.candidate && manualFollowup[item.reason]}</p>}
+        {needsCheck(active) && <p>Check the request before closing it. If the outcome is unclear, verify the list in your mail app or the sender’s subscription settings before sending another request.</p>}
         {item && item.openDecisions.length > 0 && <ul className="iz-links">
           {item.openDecisions.map((summary, index) => <li key={index}>{summary}</li>)}
         </ul>}
         <Receipt receipt={active.receipt} />
         <div className="iz-buttons">
-          {active.status === 'open' && <>
-            {active.original && active.candidate && <button className="iz-primary" disabled={busy} onClick={() => {
-              if (active.original && active.candidate) {
-                const { listId, listName, method } = active.candidate;
-                setConfirmation({ kind: 'unsubscribe', original: active.original, listId, listName, method });
+          {['discovered', 'open'].includes(active.status) && <>
+            {active.original && active.candidate && <button className="iz-primary" disabled={busy} onClick={() => void change(async () => {
+              const opened = await rpc.call('subscriptionsBegin', ref);
+              update(opened);
+              const pending = [...opened.email, ...opened.unresolved].find(entry => entry.emailId === active.emailId);
+              if (pending?.status === 'open' && pending.original && pending.candidate) {
+                const { listId, listName, method } = pending.candidate;
+                setConfirmation({ kind: 'unsubscribe', original: pending.original, listId, listName, method });
               }
-            }}>Review unsubscribe</button>}
+            })}>Review unsubscribe</button>}
             <button disabled={busy} onClick={() => void change(async () => update(await rpc.call('subscriptionsKeep', ref)))}>Keep subscription</button>
           </>}
           {needsCheck(active) && <button disabled={busy} onClick={() => void change(async () => setRecovery(await rpc.call('subscriptionsInspect', ref)))}>Check request</button>}
