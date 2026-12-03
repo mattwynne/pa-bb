@@ -7,7 +7,7 @@ import { addDays, historyRanges, rangeStart, type HistoryRange, vancouverDate, v
 
 type Samples = z.infer<typeof historyRpc.historyRead.output>['samples'];
 type Series = z.infer<typeof historyRpc.historySources.output>[number];
-const colors = ['#a663df', '#327ad4', '#00885f', '#c96610', '#b13864'];
+const colors: Record<keyof Counts, string> = { Archive: '#b13864', Paperwork: '#c96610', Feed: '#00885f', Inbox: '#327ad4', Screener: '#a663df' };
 const formatCount = (label: string, value: number | null) => label + ' ' + (value ?? 'missing');
 
 type Mode = 'stacked' | 'trends';
@@ -61,7 +61,7 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
           stack.bands.forEach((band, index) => {
             if (!band) return;
             const previousBand = prior?.bands[index];
-            ctx.fillStyle = colors[index];
+            ctx.fillStyle = colors[folderNames[index]];
             if (!samples[i].historical && !samples[i-1]?.historical && prior?.complete && stack.complete && previousBand &&
                 adjacentSamples(prior.capturedAt, stack.capturedAt)) {
               const previousX = x(prior.capturedAt);
@@ -85,9 +85,9 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
           prior = stack;
         }
       } else {
-        for (const [index, name] of folderNames.entries()) {
+        for (const name of folderNames) {
           if (!shown.includes(name)) continue;
-          ctx.strokeStyle = colors[index]; ctx.fillStyle = colors[index]; ctx.lineWidth = 1.5;
+          ctx.strokeStyle = colors[name]; ctx.fillStyle = colors[name]; ctx.lineWidth = 1.5;
           let prior: { time: number; value: number; historical?: true } | undefined;
           for (const sample of samples) {
             const value = sample.counts[name];
@@ -115,10 +115,10 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
     <p>{mode === 'stacked' ? 'Faded columns show the subtotal for folders observed.' :
       'Dots mark observations. Lines join consecutive live samples.'} Counts use a square-root scale.</p>
     <div className="iz-history-legend" aria-label="Folder legend">
-      {folderNames.map((name, index) => <label className="iz-check" key={name}>
+      {folderNames.map(name => <label className="iz-check" key={name}>
         {mode === 'trends' && <input type="checkbox" checked={shown.includes(name)} onChange={event => {
           setShown(event.currentTarget.checked ? [...shown, name] : shown.filter(value => value !== name));
-        }} />}<span aria-hidden="true" style={{ background: colors[index] }} />{name}
+        }} />}<span aria-hidden="true" style={{ background: colors[name] }} />{name}
       </label>)}
     </div>
     <canvas ref={canvas} className="iz-history-canvas" aria-label={mode === 'stacked'

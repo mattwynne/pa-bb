@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const folderNames = ['Screener', 'Inbox', 'Feed', 'Paperwork', 'Archive'] as const;
+export const folderNames = ['Archive', 'Paperwork', 'Feed', 'Inbox', 'Screener'] as const;
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const folderCounts = z.strictObject({ Screener: count.nullable(), Inbox: count.nullable(), Feed: count.nullable(),
   Paperwork: count.nullable(), Archive: count.nullable() });

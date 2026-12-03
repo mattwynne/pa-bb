@@ -82,10 +82,10 @@ test('stacked populations use cumulative bands and keep partial observations dis
   const partial = populationStack({ capturedAt, counts });
   assert.equal(partial.complete, false);
   assert.equal(partial.total, 5);
-  assert.deepEqual(partial.bands, [null, { bottom: 0, top: 0 }, { bottom: 0, top: 2 }, null, { bottom: 2, top: 5 }]);
+  assert.deepEqual(partial.bands, [{ bottom: 0, top: 3 }, null, { bottom: 3, top: 5 }, { bottom: 5, top: 5 }, null]);
   const full = populationStack({ capturedAt, counts: { Screener: 2, Inbox: 5, Feed: 8, Paperwork: 13, Archive: 21 } });
-  assert.deepEqual(full.bands, [{ bottom: 0, top: 2 }, { bottom: 2, top: 7 }, { bottom: 7, top: 15 },
-    { bottom: 15, top: 28 }, { bottom: 28, top: 49 }]);
+  assert.deepEqual(full.bands, [{ bottom: 0, top: 21 }, { bottom: 21, top: 34 }, { bottom: 34, top: 42 },
+    { bottom: 42, top: 47 }, { bottom: 47, top: 49 }]);
   assert.equal(full.complete, true);
   assert.equal(adjacentSamples(capturedAt, capturedAt + samplePeriod), true);
   assert.equal(adjacentSamples(capturedAt, capturedAt + 2 * samplePeriod), false);
