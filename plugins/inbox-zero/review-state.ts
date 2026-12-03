@@ -17,14 +17,16 @@ export type Decision = Finding & Pick<z.infer<typeof proposal>, 'id' | 'revision
 export type Capture = {
   owner: { id: string; revision: number };
   target: Approval['target']; action: string; links: string[];
-  status: CaptureOutcome | 'pending';
+  status: CaptureOutcome | 'pending' | 'retained';
+  resolution?: string;
   attemptId?: string;
   versions: Record<string, { version: string; individual: boolean }>;
 };
 export type Archive = {
   operationId: string; plan: ArchivePlan;
   dependency: { id: string; revision: number }[];
-  status: ArchiveOutcome | 'pending';
+  status: ArchiveOutcome | 'queued' | 'pending' | 'retained';
+  resolution?: string;
   paths?: string[];
 };
 export type Source = {
@@ -32,6 +34,7 @@ export type Source = {
   thread?: { requestId: string; threadId?: string };
   evidence?: MailSource;
   observedVersion?: string;
+  retainMail?: true;
   individualVersion?: string;
   originals?: Original[];
   mailboxId?: string;

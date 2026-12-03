@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { evidence, finding, type reviewRpc } from './review-contract.ts';
+import { createHash, randomUUID } from 'node:crypto';
+import { evidence, finding, type recoveryPreview, type reviewRpc } from './review-contract.ts';
 import type { Approval, Archive, ArchiveOutcome, ArchivePlan, Capture, CaptureOutcome, Decision, Finding, MailSource, Scope, Source, ReviewData, ReviewStore, View } from './review-state.ts';
 import { z } from 'zod';
 
 type Evidence = z.infer<typeof evidence>;
+type RecoveryPreview = z.infer<typeof recoveryPreview>;
 type Ref = { id: string; revision: number };
 type Standing = z.infer<typeof import('./review-contract.ts').standing>;
 type Manual = z.infer<typeof reviewRpc.reviewRecord.input>;
@@ -15,6 +16,9 @@ export type ReviewPorts = {
   investigate(input: Evidence, signal: AbortSignal): Promise<Finding[] | null>;
   thread(requestId: string, spawn: boolean): Promise<string | undefined>;
   capture(effect: Capture, operationId: string, reconcile: boolean): Promise<CaptureOutcome>;
+  captureEvidence(effect: Capture, operationId: string): Promise<{
+    noteVersion: string; receipt: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain' | null; actionPresent: boolean;
+  }>;
   archive(plan: ArchivePlan, operationId: string, reconcile: boolean): Promise<ArchiveOutcome>;
   standing(input: Standing): Promise<MailSource & { expectedMailboxIds: string[] }>;
   diagnose(stage: string, category: string): void;
@@ -23,6 +27,11 @@ export type ReviewPorts = {
 const findings = z.array(finding).max(8);
 const scopedKey = (id: string) => 'mail:' + id;
 const fromKey = (key: string) => key.slice(5);
+const awaitingEvidence = (status: string) => status === 'pending' || status === 'uncertain';
+const recoveryLimit = 8;
+type Recoverable =
+  | { kind: 'capture'; operationId: string; effect: Capture; owner: Decision }
+  | { kind: 'archive'; operationId: string; archive: Archive; entry: Source };
 
 export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   let lane: Promise<unknown> = Promise.resolve();
@@ -70,28 +79,83 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   function linked(data: ReviewData, account: string, sourceId: string) {
     return Object.values(data.decisions).filter(item => item.accountId === account && !item.superseded && item.sourceIds.includes(sourceId));
   }
+  function* unresolved(data: ReviewData): Generator<Recoverable> {
+    for (const [operationId, effect] of Object.entries(data.captures)) {
+      const owner = data.decisions[effect.owner.id];
+      if (owner && awaitingEvidence(effect.status)) yield { kind: 'capture', operationId, effect, owner };
+    }
+    for (const entries of Object.values(data.sources)) {
+      for (const entry of Object.values(entries)) {
+        for (const archive of [entry.archive, entry.standing]) {
+          if (archive && awaitingEvidence(archive.status)) yield { kind: 'archive', operationId: archive.operationId, archive, entry };
+        }
+      }
+    }
+  }
+  function recoveryLabel(item: Recoverable) {
+    return item.kind === 'capture' ? item.effect.action
+      : item.entry.originals?.find(mail => mail.id === item.archive.plan.emailId)?.subject || 'Fastmail message';
+  }
+  function captureBlocked(data: ReviewData, accountId: string, sourceIds: string[], decisionId?: string) {
+    return Object.values(data.captures).some(effect => awaitingEvidence(effect.status) &&
+      (effect.owner.id === decisionId || (data.decisions[effect.owner.id]?.accountId === accountId &&
+        sourceIds.some(id => Object.hasOwn(effect.versions, scopedKey(id))))));
+  }
+  async function inspectRecovery(data: ReviewData, operationId: string) {
+    for (const item of unresolved(data)) {
+      if (item.operationId !== operationId) continue;
+      const label = recoveryLabel(item);
+      const preview = { operationId, label };
+      const digest = (facts: unknown) => createHash('sha256').update(JSON.stringify([operationId, facts])).digest('hex');
+      if (item.kind === 'capture') {
+        const { effect, owner } = item;
+        const read = await ports.captureEvidence(effect, effect.attemptId ?? operationId);
+        const observed = read.receipt === 'saved_locally_pending_sync' && read.actionPresent ? 'confirmed'
+          : read.receipt === 'not_saved' && !read.actionPresent ? 'not_saved'
+          : read.actionPresent ? 'action_present' : 'action_absent';
+        const display: RecoveryPreview = { ...preview, kind: 'capture', observed, target: effect.target, evidence: digest(read),
+          originals: originals(data, owner.accountId, Object.keys(effect.versions).map(fromKey)) };
+        return { item, display };
+      }
+      const plan = item.archive.plan;
+      const read = await ports.readOriginal(plan.accountId, plan.emailId);
+      if (read.accountId !== plan.accountId || read.emailId !== plan.emailId || read.identity !== plan.identity)
+        throw new Error('Fastmail could not verify the exact original.');
+      const currentMailboxIds = [...read.mailboxIds].sort();
+      const display: RecoveryPreview = { ...preview, kind: 'archive', observed: 'mailbox_state', originals: [read.original],
+        currentMailboxIds, removedMailboxIds: plan.expectedMailboxIds, evidence: digest([read.identity, currentMailboxIds]) };
+      return { item, display };
+    }
+    throw new Error('This operation no longer needs verification. Refresh Inbox Zero.');
+  }
   function view(): View {
     const data = store.read();
     const selected = data.selected;
-    if (!selected) return { selected, offset: data.offset, batch: data.batch, mail: [], decisions: [] };
+    const recovery: View['recovery'] = [];
+    for (const item of unresolved(data)) {
+      recovery.push({ operationId: item.operationId, kind: item.kind, label: recoveryLabel(item) });
+      if (recovery.length === recoveryLimit) break;
+    }
+    if (!selected) return { selected, offset: data.offset, batch: data.batch, mail: [], decisions: [], recovery };
     const account = selected.accountId;
     const sourceOrder = new Map(data.visible.map((id, index) => [id, index]));
     const decisions = Object.values(data.decisions).filter(item => !item.superseded && item.accountId === account &&
       item.sourceIds.some(id => sourceOrder.has(id)));
     const first = (item: Decision) => Math.min(...item.sourceIds.map(id => sourceOrder.get(id) ?? Infinity));
     decisions.sort((left, right) => Number(left.state === 'settled') - Number(right.state === 'settled') || first(left) - first(right));
-    return { selected, offset: data.offset, batch: data.batch,
+    return { selected, offset: data.offset, batch: data.batch, recovery,
       mail: data.visible.map(emailId => {
         const value = record(data, account, emailId);
         const original = value?.originals?.find(mail => mail.id === emailId);
         return { emailId, scout: value?.scout ?? 'pending', ...(original ? { original } : {}),
           ...(value?.thread?.threadId ? { threadId: value.thread.threadId } : {}),
-          ...(value?.archive ? { archive: value.archive.status } : {}) };
+          ...(value?.archive ? { archive: value.archive.status } : value?.retainMail ? { archive: 'retained' as const } : {}) };
       }),
-      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId }) => ({
+      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId }) => ({
         id, revision, state, summary, sourceIds,
         ...(uncertainty ? { uncertainty } : {}), ...(action ? { action } : {}),
         originals: originals(data, account, sourceIds),
+        ...(captureBlocked(data, accountId, sourceIds, id) ? { recoveryBlocked: true as const } : {}),
         ...(effectId && data.captures[effectId] ? { outcome: data.captures[effectId].status } : {}),
       })),
     };
@@ -127,8 +191,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       item.revision++;
       item.state = 'open';
       item.uncertainty = 'The email conversation changed. Review this decision again.';
-      // The journal retains the previous approved operation and its outcome.
-      delete item.effectId;
+      if (!item.effectId || !awaitingEvidence(data.captures[item.effectId]?.status ?? '')) delete item.effectId;
     }
   }
   async function scoutBatch(scope: Scope, offset: number, round: string, request: AbortSignal) {
@@ -166,7 +229,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const data = store.read();
       if (data.round !== round) return false;
       const entry = own(data, scope.accountId, id);
-      if (entry.standing && ['pending', 'uncertain'].includes(entry.standing.status)) {
+      if (entry.standing && (entry.standing.status === 'queued' || awaitingEvidence(entry.standing.status))) {
         entry.scout = 'failed'; store.save(data); return false;
       }
       const previous = entry.scout === 'complete';
@@ -267,7 +330,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
             item.revision++;
             item.state = 'open';
             item.uncertainty = 'The original email changed. Review it again.';
-            delete item.effectId;
+            if (!item.effectId || !awaitingEvidence(data.captures[item.effectId]?.status ?? '')) delete item.effectId;
             entry.individualVersion = source.identity;
           } else entry.observedVersion = source.version;
           entry.scout = 'pending';
@@ -301,16 +364,17 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     store.save(data);
   }
   async function dispatchCapture(data: ReviewData, operationId: string, effect: Capture) {
-    if (effect.status === 'pending' || effect.status === 'uncertain') {
+    if (awaitingEvidence(effect.status)) {
       await observeCapture(data, operationId, effect, true);
     } else if (effect.status === 'retryable') {
       const item = data.decisions[effect.owner.id];
-      if (item?.revision === effect.owner.revision && item.effectId === operationId)
+      if (item?.revision === effect.owner.revision && item.effectId === operationId &&
+          !captureBlocked(data, item.accountId, item.sourceIds, item.id))
         await sendCapture(data, operationId, effect, item);
     }
   }
   function dependencies(data: ReviewData, account: string, id: string, entry: Source) {
-    if (entry.scout !== 'complete' || !entry.evidence || !entry.mailboxId ||
+    if (entry.retainMail || captureBlocked(data, account, [id]) || entry.scout !== 'complete' || !entry.evidence || !entry.mailboxId ||
       !entry.evidence.mailboxIds.includes(entry.mailboxId)) return;
     const inFlight = Object.values(data.sources[scopedKey(account)] ?? {}).some(source =>
       source.scout === 'running' && source.observedVersion === entry.evidence!.version);
@@ -321,6 +385,10 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
   }
   async function dispatchArchive(data: ReviewData, entry: Source, archive: Archive, reconcile: boolean) {
+    if (!reconcile) {
+      archive.status = 'pending';
+      store.save(data);
+    }
     try {
       archive.status = await ports.archive(archive.plan, archive.operationId, reconcile);
     } catch {
@@ -333,31 +401,46 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         item.state = 'open';
         item.revision++;
         item.uncertainty = 'Fastmail evidence changed before archive. Review the source again.';
-        delete item.effectId;
+        if (!item.effectId || !awaitingEvidence(data.captures[item.effectId]?.status ?? '')) delete item.effectId;
       }
     }
     store.save(data);
   }
-  async function drain() {
+  async function drain(reconcile = false) {
     const data = store.read();
-    for (const [operationId, effect] of Object.entries(data.captures)) await dispatchCapture(data, operationId, effect);
+    let remainingChecks = reconcile ? recoveryLimit : 0;
+    function canCheck() {
+      if (remainingChecks === 0) return false;
+      remainingChecks--;
+      return true;
+    }
+    for (const [operationId, effect] of Object.entries(data.captures)) {
+      if (!awaitingEvidence(effect.status) || canCheck()) await dispatchCapture(data, operationId, effect);
+    }
     for (const [account, entries] of Object.entries(data.sources)) {
       for (const [key, entry] of Object.entries(entries)) {
-        if (entry.standing && ['pending', 'uncertain'].includes(entry.standing.status))
+        if (entry.standing?.status === 'queued') await dispatchArchive(data, entry, entry.standing, false);
+        else if (entry.standing && awaitingEvidence(entry.standing.status) && canCheck())
           await dispatchArchive(data, entry, entry.standing, true);
         const prior = entry.archive;
-        if (prior && ['pending', 'uncertain'].includes(prior.status)) {
-          await dispatchArchive(data, entry, prior, true);
+        if (prior && awaitingEvidence(prior.status)) {
+          if (canCheck()) await dispatchArchive(data, entry, prior, true);
           continue;
         }
-        if (prior && ['confirmed', 'skipped', 'permanent'].includes(prior.status)) continue;
+        if (prior && ['confirmed', 'skipped', 'permanent', 'retained'].includes(prior.status)) continue;
         const id = fromKey(key);
         const refs = dependencies(data, fromKey(account), id, entry);
-        if (!refs || !entry.evidence || !entry.mailboxId) continue;
+        if (!refs || !entry.evidence || !entry.mailboxId) {
+          if (prior?.status === 'queued') {
+            prior.status = 'changed';
+            store.save(data);
+          }
+          continue;
+        }
         const plan: ArchivePlan = { ...entry.evidence, expectedMailboxIds: [entry.mailboxId], filing: 'review' };
-        const archive: Archive = { operationId: randomUUID(), dependency: refs, plan, status: 'pending' };
-        // Reusing a retryable intent requires the same revision and filing plan.
-        if (prior?.status === 'retryable' && JSON.stringify([prior.dependency, prior.plan]) === JSON.stringify([refs, plan]))
+        const archive: Archive = { operationId: randomUUID(), dependency: refs, plan, status: 'queued' };
+        if (prior && ['queued', 'retryable'].includes(prior.status) &&
+            JSON.stringify([prior.dependency, prior.plan]) === JSON.stringify([refs, plan]))
           archive.operationId = prior.operationId;
         entry.archive = archive;
         store.save(data);
@@ -386,7 +469,37 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const filed = data.visible.filter(id => ['confirmed', 'skipped'].includes(record(data, data.selected!.accountId, id)?.archive?.status ?? '')).length;
       return newBatch(data.selected, data.offset + data.visible.length - filed);
     }),
-    recheck: () => exclusive(async () => { await drain(); return view(); }),
+    recheck: () => exclusive(async () => { await drain(true); return view(); }),
+    inspectRecovery: (operationId: string) => exclusive(async () => (await inspectRecovery(store.read(), operationId)).display),
+    closeRecovery: ({ operationId, evidence }: { operationId: string; evidence: string }) => exclusive(async () => {
+      const data = store.read();
+      const { item, display } = await inspectRecovery(data, operationId);
+      if (display.evidence !== evidence) throw new Error('The provider evidence changed. Inspect this operation again.');
+      if (item.kind === 'archive') {
+        item.archive.status = 'retained';
+        item.entry.retainMail = true;
+        item.archive.resolution = evidence;
+      } else {
+        const { effect, owner } = item;
+        const current = owner.revision === effect.owner.revision && owner.effectId === operationId && !owner.superseded;
+        if (display.observed === 'confirmed') {
+          effect.status = 'confirmed';
+          if (current) owner.state = 'settled';
+        } else {
+          // Keep the provider state and stop this exact attempt. Any future
+          // capture requires a fresh approval. Mail stays outside auto-archive.
+          effect.status = 'retained';
+          if (owner.effectId === operationId && !owner.superseded) {
+            owner.state = current && display.observed === 'action_present' ? 'settled' : 'open';
+            owner.revision++;
+          }
+          for (const key of Object.keys(effect.versions)) own(data, owner.accountId, fromKey(key)).retainMail = true;
+        }
+        effect.resolution = evidence;
+      }
+      store.save(data);
+      return view();
+    }),
     recover: () => exclusive(async () => {
       const data = store.read();
       if (data.batch === 'loading') data.batch = 'unavailable';
@@ -394,7 +507,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         if (entry.scout === 'running') entry.scout = 'failed';
       }
       store.save(data);
-      await drain();
+      await drain(true);
     }),
     untilIdle: async () => { while (workers.size) await Promise.allSettled([...workers]); await lane; },
     async close() { lifetime.abort(); await Promise.allSettled([...workers, lane]); },
@@ -427,6 +540,8 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     approve: ({ id, revision, target, action }: Approval) => exclusive(async () => {
       const data = store.read();
       const item = requireDecision(data, { id, revision });
+      if (captureBlocked(data, item.accountId, item.sourceIds, item.id))
+        throw new Error('A linked capture is still awaiting verification. Resolve it before approving another.');
       const links = originals(data, item.accountId, item.sourceIds).map(mail => mail.url);
       if (links.length !== item.sourceIds.length) throw new Error('One or more original email links are unavailable.');
       const existing = item.effectId ? data.captures[item.effectId] : undefined;
@@ -442,13 +557,11 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const signature = JSON.stringify([target.kind, target.source, target.id, action, links]);
       const sameCapture = Object.entries(data.captures).find(([, effect]) =>
         effect.owner.id === item.id && JSON.stringify([effect.target.kind, effect.target.source, effect.target.id, effect.action, effect.links]) === signature &&
-        ['pending', 'uncertain', 'confirmed'].includes(effect.status));
-      if (sameCapture?.[1].status === 'confirmed') {
+        effect.status === 'confirmed');
+      if (sameCapture) {
         item.state = 'settled';
         item.effectId = sameCapture[0];
         store.save(data);
-      } else if (sameCapture) {
-        throw new Error('This action has an unresolved write. Check pending results before approving it again.');
       } else {
         const operationId = randomUUID();
         const effect: Capture = { owner: { id, revision: item.revision }, target, action, links, versions, status: 'retryable' };
@@ -463,7 +576,10 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }),
     dismiss: (ref: Ref) => exclusive(async () => {
       const data = store.read();
-      requireDecision(data, ref).state = 'settled';
+      const item = requireDecision(data, ref);
+      if (captureBlocked(data, item.accountId, item.sourceIds, item.id))
+        throw new Error('A linked capture is still awaiting verification.');
+      item.state = 'settled';
       store.save(data);
       await drain();
       return view();
@@ -486,18 +602,19 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         const prior = entry?.standing;
         if (prior?.operationId !== input.operationId) continue;
         if (JSON.stringify(prior.paths) !== JSON.stringify(input.paths)) return { status: 'scope_changed' };
-        if (['pending', 'uncertain'].includes(prior.status)) await dispatchArchive(data, entry, prior, true);
+        if (awaitingEvidence(prior.status)) await dispatchArchive(data, entry, prior, true);
+        else if (prior.status === 'queued') await dispatchArchive(data, entry, prior, false);
         return { status: prior.status };
       }
       // Bind fresh MCP evidence to the authenticated JMAP account for new claims.
       const observed = await ports.standing(input);
       const existing = record(data, observed.accountId, observed.emailId);
-      if (existing?.mailboxId || linked(data, observed.accountId, observed.emailId).length ||
+      if (existing?.retainMail || existing?.mailboxId || linked(data, observed.accountId, observed.emailId).length ||
           (data.selected?.accountId === observed.accountId && data.visible.includes(observed.emailId)))
         return { status: 'review_owned' };
       const entry = own(data, observed.accountId, observed.emailId);
       if (entry.standing) return { status: 'already_claimed' };
-      const archive: Archive = { operationId: input.operationId, plan: { ...observed, filing: 'standing' }, dependency: [], paths: input.paths, status: 'pending' };
+      const archive: Archive = { operationId: input.operationId, plan: { ...observed, filing: 'standing' }, dependency: [], paths: input.paths, status: 'queued' };
       entry.standing = archive;
       store.save(data);
       await dispatchArchive(data, entry, archive, false);

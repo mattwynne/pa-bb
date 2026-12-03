@@ -13,8 +13,8 @@ const areaPage = z.object({ source: z.object({ id: z.string() }), areas: entries
 const saveOutcome = z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']);
 const captureResult = z.object({ outcome: z.enum([...saveOutcome.options, 'unchanged']),
   reason: z.enum(['changed', 'invalid_section', 'missing_action', 'unavailable']).optional() });
-const receiptEvidence = z.object({ receipt: saveOutcome.nullable() });
-const noteActions = z.object({ actions: z.array(z.object({ text: z.string() })) });
+const receiptEvidence = z.object({ hash: z.string().regex(/^[a-f0-9]{64}$/), receipt: saveOutcome.nullable() });
+const noteActions = z.object({ version: z.string().regex(/^[a-f0-9]{64}$/), actions: z.array(z.object({ text: z.string() })) });
 const ids = z.object({ ids: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,256}$/)).max(5) });
 
 export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: () => Promise<{ enabled: boolean; signal: AbortSignal }>) {
@@ -47,6 +47,19 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
       if (cursor) complete = false;
     }
     return { targets: result, targetsComplete: complete };
+  }
+  function captureText({ action, links }: Parameters<ReviewPorts['capture']>[0]) {
+    const escaped = action.replace(/[\\`*_{}\[\]<>!~|]/g, '\\$&');
+    return [escaped, ...links.map((url, index) => '[Email ' + (index + 1) + '](' + url + ')')].join(' ');
+  }
+  async function captureEvidence(effect: Parameters<ReviewPorts['capture']>[0], operationId: string) {
+    const { target } = effect;
+    const receipt = await call('obsidian', 'noteEvidence', {
+      vaultId: target.source, path: target.id, operationId,
+    }, receiptEvidence);
+    const section = await gtd('readNoteActions', target, noteActions);
+    if (section.version !== receipt.hash) throw new Error('The GTD note changed during read-back.');
+    return { receipt: receipt.receipt, noteVersion: receipt.hash, actionPresent: section.actions.some(item => item.text === captureText(effect)) };
   }
   const ports: ReviewPorts = {
     diagnose,
@@ -92,26 +105,21 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
       return matched;
     },
     async capture(effect, operationId, reconcile): Promise<CaptureOutcome> {
-      const { target, action, links } = effect;
-      const escaped = action.replace(/[\\`*_{}\[\]<>!~|]/g, '\\$&');
-      const text = [escaped, ...links.map((url, index) => '[Email ' + (index + 1) + '](' + url + ')')].join(' ');
+      const text = captureText(effect);
       if (text.length > 2000) return 'permanent';
       if (!reconcile) {
-        const result = await gtd('changeNoteAction', { ...target, operationId, change: { operation: 'add', text } }, captureResult);
+        const result = await gtd('changeNoteAction', { ...effect.target, operationId, change: { operation: 'add', text } }, captureResult);
         if (result.outcome === 'not_saved') {
           return result.reason === 'invalid_section' || result.reason === 'missing_action' ? 'permanent' : 'retryable';
         }
       }
-      const receipt = await call('obsidian', 'noteEvidence', {
-        vaultId: target.source, path: target.id, operationId,
-      }, receiptEvidence);
-      if (receipt.receipt === 'not_saved') return 'retryable';
-      if (receipt.receipt !== 'saved_locally_pending_sync') return 'uncertain';
-      const section = await gtd('readNoteActions', target, noteActions);
-      if (section.actions.some(item => item.text === text)) return 'confirmed';
-      diagnose('review_gtd_capture', 'readback_unconfirmed');
+      const readback = await captureEvidence(effect, operationId);
+      if (readback.receipt === 'not_saved' && !readback.actionPresent) return 'retryable';
+      if (readback.receipt === 'saved_locally_pending_sync' && readback.actionPresent) return 'confirmed';
+      if (readback.receipt === 'saved_locally_pending_sync') diagnose('review_gtd_capture', 'readback_unconfirmed');
       return 'uncertain';
     },
+    captureEvidence,
     archive: (plan, operationId, reconcile) => mail('inboxZeroArchive', { ...plan, operationId, reconcile }, archiveOutcome),
     standing: input => {
       const { emailId, paths } = standing.parse(input);

@@ -47,8 +47,12 @@ export function fixture({ durable = false } = {}) {
       if (options.captureResponseLost) throw new Error('synthetic-private-provider-content');
       return 'confirmed';
     },
+    async captureEvidence(_effect, id) {
+      return { noteVersion: options.noteVersion ?? 'f'.repeat(64), receipt: null,
+        actionPresent: captures.has(id) && !options.actionRemoved };
+    },
     async archive(plan, _operationId, reconcile) {
-      if (reconcile) return archives.includes(plan.emailId) ? 'confirmed' : 'uncertain';
+      if (reconcile) return archives.includes(plan.emailId) && !mail.get(plan.emailId).includes(folder) ? 'confirmed' : 'uncertain';
       archiveDispatches++;
       if (options.archiveRetry) { options.archiveRetry = false; return 'retryable'; }
       const current = mail.get(plan.emailId);
@@ -62,7 +66,7 @@ export function fixture({ durable = false } = {}) {
     standing: async input => ({ ...primary(input.emailId), expectedMailboxIds: [folder] }),
     diagnose() {},
   };
-  return { restart: () => reviewService(store, ports), archives, captures, mail, threads, options,
+  return { restart: () => reviewService(store, ports), store, ports, archives, captures, mail, threads, options,
     get investigations() { return investigations; }, get captureDispatches() { return captureDispatches; }, get archiveDispatches() { return archiveDispatches; },
     close: () => database?.close() };
 }

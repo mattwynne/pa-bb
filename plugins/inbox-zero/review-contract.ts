@@ -24,18 +24,28 @@ const selectedSources = z.array(mailId).min(1).max(5);
 export const finding = z.strictObject({
   summary: explanation, uncertainty: explanation.optional(), action: action.optional(), sourceIds: selectedSources,
 });
+const recoveryEntry = z.object({ operationId: uuid, kind: z.enum(['capture', 'archive']), label: z.string().max(1024) });
+const unresolvedOutcome = z.enum(['queued', 'pending', 'uncertain', 'confirmed', 'retryable', 'permanent', 'retained']);
+export const recoveryPreview = recoveryEntry.extend({
+  evidence: z.string().regex(/^[a-f0-9]{64}$/),
+  observed: z.enum(['confirmed', 'not_saved', 'action_present', 'action_absent', 'mailbox_state']),
+  target: destination.optional(),
+  removedMailboxIds: z.array(mailId).max(25).optional(),
+  currentMailboxIds: z.array(mailId).max(128).optional(),
+  originals: z.array(original).max(5),
+});
 export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
-  originals: z.array(original).max(5), outcome: z.enum(['pending', 'uncertain', 'confirmed', 'retryable', 'permanent']).optional(),
+  originals: z.array(original).max(5), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
 });
 export const reviewState = z.object({
   selected: scope.nullable(), offset: z.number(), batch: z.enum(['idle', 'loading', 'ready', 'unavailable', 'empty']),
   mail: z.array(z.object({
     emailId: mailId, original: original.optional(), threadId: z.string().optional(),
     scout: z.enum(['pending', 'running', 'complete', 'failed', 'unavailable']),
-    archive: z.enum(['pending', 'confirmed', 'skipped', 'retryable', 'permanent', 'uncertain', 'changed']).optional(),
+    archive: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
   })).max(5),
-  decisions: z.array(proposal),
+  decisions: z.array(proposal), recovery: z.array(recoveryEntry).max(8),
 });
 export const decisionRef = z.strictObject({ id: uuid, revision: z.number().int().positive() });
 export const approval = decisionRef.extend({ target: destination, action });
@@ -55,6 +65,8 @@ export const reviewRpc = {
   reviewStart: { input: scope, output: reviewState },
   reviewNext: { input: z.null(), output: reviewState },
   reviewRecheck: { input: z.null(), output: reviewState },
+  reviewInspectRecovery: { input: z.strictObject({ operationId: uuid }), output: recoveryPreview },
+  reviewCloseRecovery: { input: z.strictObject({ operationId: uuid, evidence: recoveryPreview.shape.evidence }), output: reviewState },
   reviewOpenThread: { input: z.strictObject({ emailId: mailId }), output: z.object({ threadId: z.string().nullable() }) },
   reviewRecord: { input: manual, output: reviewState },
   reviewApprove: { input: approval, output: reviewState },
@@ -66,5 +78,6 @@ export const confirmation = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('capture'), decision: proposal, targetTitle: z.string(), action }),
   z.object({ kind: z.literal('dismiss'), decision: proposal }),
   z.object({ kind: z.literal('enable') }),
+  z.object({ kind: z.literal('recovery'), preview: recoveryPreview }),
 ]);
 export const scoutConsentText = 'Send the subjects, plain-text message bodies, receipt times and temporary source citations for each selected email and its bounded Fastmail conversation to Anthropic using the Claude Code login on this BB server.';

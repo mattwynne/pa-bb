@@ -1,10 +1,11 @@
 import React, { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { definePluginApp, useBbNavigate, useRpc, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import { action, confirmation, reviewRpc, scoutConsentText } from './review-contract.ts';
+import { action, confirmation, type recoveryPreview, reviewRpc, scoutConsentText } from './review-contract.ts';
 import './review.css';
 
 type State = z.infer<typeof reviewRpc.reviewState.output>;
+type Recovery = z.infer<typeof recoveryPreview>;
 type Setup = z.infer<typeof reviewRpc.reviewSetup.output>;
 type Decision = State['decisions'][number];
 type SplitItems = z.infer<typeof reviewRpc.reviewSplit.input>['items'];
@@ -15,6 +16,7 @@ const scoutingStatus = {
   unavailable: 'Scouting unavailable', failed: 'Scouting interrupted or incomplete',
 };
 const archiveStatus = {
+  queued: 'Archive queued', retained: 'Current Fastmail placement kept',
   pending: 'Archive pending', confirmed: 'Archive verified', skipped: 'Moved in Fastmail', changed: 'Mail changed. Scout again.',
   retryable: 'Archive can be retried', permanent: 'Fastmail refused archive', uncertain: 'Archive awaiting verification',
 };
@@ -37,18 +39,39 @@ function ApprovalBox({ children, label, onConfirm, onCancel, busy }: {
   </form>;
 }
 
+function RecoveryDetails({ preview, folders = [] }: { preview: Recovery; folders?: { id: string; path: string }[] }) {
+  const describeFolders = (ids: string[] = []) => ids.map(id => folders.find(folder => folder.id === id)?.path ?? ('Folder ID ' + id)).join(', ');
+  return <>
+    {preview.kind === 'capture' && <p>{preview.label}</p>}
+    <Links messages={preview.originals} />
+    {preview.kind === 'archive' ? <>
+      <p>The archive would remove {describeFolders(preview.removedMailboxIds)}.</p>
+      <p>Fastmail currently lists this email in {describeFolders(preview.currentMailboxIds)}.</p>
+      <p>Keep the current placement and stop automatic archiving for this email.</p>
+    </> : <>
+      <p>Destination in GTD is {preview.target?.id}.</p>
+      <p>{preview.observed === 'confirmed' ? 'The saved action and its receipt are verified.'
+        : preview.observed === 'not_saved' ? 'GTD has a receipt showing the attempt did not save, and the exact action is absent.'
+        : preview.observed === 'action_present' ? 'The exact action is present. Its save receipt is unverified.'
+        : 'The exact action is absent. The earlier outcome is unverified.'}</p>
+      {preview.observed !== 'confirmed' && <p>Close this attempt and keep the original email out of automatic archive. Any new capture requires a fresh approval.</p>}
+    </>}
+  </>;
+}
+
 function ConfirmInteraction({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const payload = confirmation.safeParse(interaction.payload).data;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   if (!payload) return <p role="alert">This Inbox Zero review could not be opened.</p>;
   const enabling = payload.kind === 'enable';
-  return <ApprovalBox busy={busy} label={enabling ? 'Enable Claude Code scouting' : payload.kind === 'capture' ? 'Save linked action' : 'Dismiss decision'}
+  return <ApprovalBox busy={busy} label={enabling ? 'Enable Claude Code scouting' : payload.kind === 'capture' ? 'Save linked action'
+    : payload.kind === 'recovery' ? 'Keep current result' : 'Dismiss decision'}
     onConfirm={() => {
       setBusy(true);
       void submit(true).catch(() => { setBusy(false); setError(true); });
     }} onCancel={() => void cancel()}>
-    {enabling ? <p>{scoutConsentText}</p> : <>
+    {enabling ? <p>{scoutConsentText}</p> : payload.kind === 'recovery' ? <RecoveryDetails preview={payload.preview} /> : <>
       <p>{payload.decision.summary}</p>
       {payload.kind === 'capture' && <p>Save “{payload.action}” in {payload.targetTitle} with these original links.</p>}
       <Links messages={payload.decision.originals} />
@@ -99,6 +122,7 @@ function ReviewPanel() {
   const [target, setTarget] = useState('');
   const [text, setText] = useState('');
   const [manualEmail, setManualEmail] = useState('');
+  const [recovery, setRecovery] = useState<Recovery>();
 
   async function load() {
     setError('');
@@ -130,9 +154,15 @@ function ReviewPanel() {
     void change(() => rpc.call('reviewStart', { accountId: setup.catalog!.accountId, mailboxId: folder, order }));
   };
   async function change(run: () => Promise<State>) {
-    setMode(undefined); setBusy(true); setError('');
+    setMode(undefined); setRecovery(undefined); setBusy(true); setError('');
     try { setState(await run()); }
     catch { setError('The change could not be confirmed. Check again before retrying.'); }
+    finally { setBusy(false); }
+  }
+  async function inspect(operationId: string) {
+    setBusy(true); setError(''); setMode(undefined); setRecovery(undefined);
+    try { setRecovery(await rpc.call('reviewInspectRecovery', { operationId })); }
+    catch { setError('Could not verify the current provider state. Check the source and inspect again.'); }
     finally { setBusy(false); }
   }
   function review(mode: Mode) {
@@ -173,6 +203,19 @@ function ReviewPanel() {
       {state?.batch === 'unavailable' && <p>The batch could not be loaded. Choose a folder and start again.</p>}
       {state?.batch === 'loading' && <p>Loading the selected folder…</p>}
     </div>
+    {!!state?.recovery.length && <section className="iz-card" aria-label="Operations awaiting verification">
+      <h2>Awaiting verification</h2>
+      {state.recovery.map(item => <div key={item.operationId} className="iz-buttons">
+        <button type="button" disabled={busy} onClick={() => void inspect(item.operationId)}>
+          {item.kind === 'archive' ? 'Inspect archive' : 'Inspect capture'} · {item.label}
+        </button>
+      </div>)}
+      <button type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewRecheck', null))}>Check pending results</button>
+      {recovery && <ApprovalBox busy={busy} label="Keep current result" onCancel={() => setRecovery(undefined)}
+        onConfirm={() => void change(() => rpc.call('reviewCloseRecovery', { operationId: recovery.operationId, evidence: recovery.evidence }))}>
+        <RecoveryDetails preview={recovery} folders={setup?.catalog?.folders} />
+      </ApprovalBox>}
+    </section>}
     {state?.mail.length ? <section aria-label="Email in this batch">
       <ul className="iz-mail">
         {state.mail.map(entry => <li key={entry.emailId}>
@@ -193,7 +236,7 @@ function ReviewPanel() {
         <p>Incomplete scouting keeps this email in the selected folder.</p>
       </ApprovalBox>}
       <div className="iz-buttons">
-        {(state.mail.some(mail => ['pending', 'uncertain', 'retryable'].includes(mail.archive ?? '')) ||
+        {!state.recovery.length && (state.mail.some(mail => ['pending', 'uncertain', 'retryable'].includes(mail.archive ?? '')) ||
           state.decisions.some(item => item.state === 'approved')) &&
           <button type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewRecheck', null))}>Check pending results</button>}
         {state.mail.length === 5 && <button type="button" disabled={busy || scouting} onClick={() => void change(() => rpc.call('reviewNext', null))}>Next email batch</button>}
@@ -207,12 +250,14 @@ function ReviewPanel() {
       {active.uncertainty && <p role="status">{active.uncertainty}</p>}
       <Links messages={active.originals} />
       {active.action && mode !== 'capture' && active.state === 'open' && <p>Suggested action: {active.action}</p>}
-      {active.state === 'settled' && <p role="status">{active.outcome === 'confirmed' ? 'Linked action verified in GTD.' : 'Decision dismissed.'}</p>}
+      {active.state === 'settled' && <p role="status">{active.outcome === 'confirmed' ? 'Linked action verified in GTD.'
+        : active.outcome === 'retained' ? 'Current GTD action kept.' : 'Decision dismissed.'}</p>}
+      {active.recoveryBlocked && active.state === 'open' && <p role="status">A linked capture is awaiting verification.</p>}
       {active.state === 'approved' && <p role="status">Capture {active.outcome === 'retryable' ? 'can be retried' : 'awaiting verification'}. Use Check pending results.</p>}
       {active.outcome === 'permanent' && <p role="alert">Could not save the action. Check the GTD destination.</p>}
       {active.state === 'open' && !mode && <div className="iz-buttons">
-        <button className="iz-primary" disabled={busy || !setup?.targets.length} onClick={() => review('capture')}>Review GTD action</button>
-        <button disabled={busy} onClick={() => review('dismiss')}>Dismiss</button>
+        <button className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length} onClick={() => review('capture')}>Review GTD action</button>
+        <button disabled={busy || active.recoveryBlocked} onClick={() => review('dismiss')}>Dismiss</button>
         <button disabled={busy} onClick={() => review('split')}>Split</button>
         {orderedOriginals?.[0] &&
           <button disabled={busy} onClick={() => void open(orderedOriginals[0].id)}>Open discussion</button>}

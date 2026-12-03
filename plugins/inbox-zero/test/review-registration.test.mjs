@@ -35,10 +35,10 @@ test('review tools share the BB round and wait for user approval before capture'
           return { outcome: 'uncertain' };
         case 'noteEvidence':
           assert.deepEqual(input, { vaultId: target.source, path: target.id, operationId: saved.operationId });
-          return { receipt: durable ? 'saved_locally_pending_sync' : null };
+          return { hash: 'c'.repeat(64), receipt: durable ? 'saved_locally_pending_sync' : null };
         case 'readNoteActions':
           assert.deepEqual(input, target);
-          return { actions: [{ text: saved.change.text }] };
+          return { version: 'c'.repeat(64), actions: [{ text: saved.change.text }] };
         default: throw Error('SYNTHETIC_PRIVATE_UNEXPECTED_CALL');
       }
     } } },
@@ -47,6 +47,11 @@ test('review tools share the BB round and wait for user approval before capture'
     cli: { register() {} },
     ui: { async requestInput({ rendererId, payload }) {
       assert.equal(rendererId, 'confirm-inbox-zero');
+      if (payload.kind === 'recovery') {
+        assert.equal(payload.preview.operationId, saved.operationId);
+        assert.equal(payload.preview.observed, durable ? 'confirmed' : 'action_present');
+        return allowed ? { outcome: 'submitted', value: true } : { outcome: 'cancelled' };
+      }
       assert.equal(payload.kind, 'capture');
       assert.equal(payload.action, 'Return the consent form');
       assert.equal(payload.targetTitle, 'School');
@@ -72,8 +77,15 @@ test('review tools share the BB round and wait for user approval before capture'
     allowed = true;
     const pending = await agent(capture);
     assert.equal(pending.decisions[0].outcome, 'uncertain');
+    const recovery = { operationId: pending.recovery[0].operationId };
+    const preview = await agent({ operation: 'inspect_recovery', recovery });
+    assert.equal(preview.observed, 'action_present');
+    allowed = false;
+    assert.deepEqual(await agent({ operation: 'close_recovery', recovery }), { state: 'cancelled' });
+    assert.equal(rpcs.reviewState(null, client).recovery[0].operationId, recovery.operationId);
     durable = true;
-    const current = await agent({ operation: 'recheck' });
+    allowed = true;
+    const current = await agent({ operation: 'close_recovery', recovery });
     assert.equal(current.decisions[0].outcome, 'confirmed');
     assert.equal(current.mail[0].archive, undefined);
     assert.equal(fixtureWrites, 1);
