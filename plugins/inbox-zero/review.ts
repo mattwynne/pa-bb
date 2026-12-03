@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { evidence, finding, isPaperworkFolder, subjectTerms, type folders, type recoveryPreview, type reviewRpc } from './review-contract.ts';
+import { evidence, finding, isPaperworkFolder, subjectTerms, type folders, type priorAction, type recoveryPreview, type reviewRpc } from './review-contract.ts';
 import type { Approval, Archive, ArchiveOutcome, ArchivePlan, Capture, CaptureOutcome, Decision, Finding, MailSource, Scope, Source, ReviewData, ReviewStore, View } from './review-state.ts';
 import { z } from 'zod';
 import type { RelatedMatches, RelatedSearch, RelatedSelection } from './related-contract.ts';
@@ -23,6 +23,7 @@ export type ReviewPorts = {
   capture(effect: Capture, operationId: string, reconcile: boolean): Promise<CaptureOutcome>;
   captureEvidence(effect: Capture, operationId: string): Promise<{
     noteVersion: string; receipt: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain' | null; actionPresent: boolean;
+    currentAction?: { line: number; text: string };
   }>;
   archive(plan: ArchivePlan, operationId: string, reconcile: boolean): Promise<ArchiveOutcome>;
   standing(input: Standing): Promise<MailSource & { expectedMailboxIds: string[] }>;
@@ -90,6 +91,24 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   }
   function linked(data: ReviewData, account: string, sourceId: string) {
     return Object.values(data.decisions).filter(item => item.accountId === account && !item.superseded && item.sourceIds.includes(sourceId));
+  }
+  function previousCapture(data: ReviewData, item: Ref) {
+    return Object.entries(data.captures).reverse().find(([, effect]) => effect.owner.id === item.id &&
+      effect.owner.revision < item.revision && effect.status === 'confirmed');
+  }
+  async function inspectPriorAction(data: ReviewData, ref: Ref): Promise<z.infer<typeof priorAction> | null> {
+    requireDecision(data, ref);
+    const previous = previousCapture(data, ref);
+    if (!previous) return null;
+    const [id, effect] = previous;
+    try {
+      const read = await ports.captureEvidence(effect, effect.attemptId ?? id);
+      if (read.receipt === 'saved_locally_pending_sync' && read.actionPresent && read.currentAction) {
+        return { state: 'verified', target: effect.target,
+          correction: { version: read.noteVersion, line: read.currentAction.line, previous: read.currentAction.text } };
+      }
+    } catch { ports.diagnose('review_prior_action', 'unavailable'); }
+    return { state: 'ambiguous', target: effect.target };
   }
   function* unresolved(data: ReviewData): Generator<Recoverable> {
     for (const [operationId, effect] of Object.entries(data.captures)) {
@@ -166,30 +185,34 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
           ...(value?.paperwork && value.paperwork.plan.destMailboxId !== selected.mailboxId ? { paperwork: value.paperwork.status } : {}),
           ...(value?.archive ? { archive: value.archive.status } : value?.retainMail ? { archive: 'retained' as const } : {}) };
       }),
-      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId, hints, related, suggestedTarget, suggestedCalendar, acknowledged }) => ({
-        id, revision, state, summary, sourceIds,
-        ...(uncertainty ? { uncertainty } : {}), ...(action ? { action } : {}),
-        ...(hints ? { hints } : {}), ...(related ? { related } : {}), ...(suggestedTarget ? { suggestedTarget } : {}),
-        ...(suggestedCalendar ? { suggestedCalendar } : {}),
-        ...(acknowledged ? { acknowledged } : {}),
-        originals: originals(data, account, sourceIds),
-        reviewNeeded: originals(data, account, sourceIds.filter(sourceId => {
-          const source = record(data, account, sourceId);
-          return source?.scout !== 'complete' || !source.mailboxId;
-        })).map(original => {
-          const owner = record(data, account, original.id);
-          return { original, mailboxIds: owner?.candidateMailboxIds ?? (owner?.mailboxId ? [owner.mailboxId] : []) };
-        }),
-        ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
-          state.preview.ref.revision === revision && state.referenceStatus === 'verified' && state.calendarStatus === 'verified' &&
-          !state.closed && !state.sourceChanged && !state.referenceDrift) ? { calendarReferenceVerified: true as const } : {}),
-        ...(Object.values(data.replies ?? {}).some(work => work.ref.id === id && work.ref.revision === revision &&
-          work.effects.capture?.write === 'verified') ? { replyVerified: true as const } : {}),
-        ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
-          state.resolvedRevision === revision) ? { keptAfterCalendar: true as const } : {}),
-        ...(captureBlocked(data, accountId, sourceIds, id) ? { recoveryBlocked: true as const } : {}),
-        ...(effectId && data.captures[effectId] ? { outcome: data.captures[effectId].status } : {}),
-      })),
+      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId, hints, related, suggestedTarget, suggestedCalendar, acknowledged }) => {
+        const priorTarget = state === 'open' ? previousCapture(data, { id, revision })?.[1].target : undefined;
+        return {
+          id, revision, state, summary, sourceIds,
+          ...(uncertainty ? { uncertainty } : {}), ...(action ? { action } : {}),
+          ...(hints ? { hints } : {}), ...(related ? { related } : {}), ...(suggestedTarget ? { suggestedTarget } : {}),
+          ...(priorTarget ? { previousCapture: priorTarget } : {}),
+          ...(suggestedCalendar ? { suggestedCalendar } : {}),
+          ...(acknowledged ? { acknowledged } : {}),
+          originals: originals(data, account, sourceIds),
+          reviewNeeded: originals(data, account, sourceIds.filter(sourceId => {
+            const source = record(data, account, sourceId);
+            return source?.scout !== 'complete' || !source.mailboxId;
+          })).map(original => {
+            const owner = record(data, account, original.id);
+            return { original, mailboxIds: owner?.candidateMailboxIds ?? (owner?.mailboxId ? [owner.mailboxId] : []) };
+          }),
+          ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
+            state.preview.ref.revision === revision && state.referenceStatus === 'verified' && state.calendarStatus === 'verified' &&
+            !state.closed && !state.sourceChanged && !state.referenceDrift) ? { calendarReferenceVerified: true as const } : {}),
+          ...(Object.values(data.replies ?? {}).some(work => work.ref.id === id && work.ref.revision === revision &&
+            work.effects.capture?.write === 'verified') ? { replyVerified: true as const } : {}),
+          ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
+            state.resolvedRevision === revision) ? { keptAfterCalendar: true as const } : {}),
+          ...(captureBlocked(data, accountId, sourceIds, id) ? { recoveryBlocked: true as const } : {}),
+          ...(effectId && data.captures[effectId] ? { outcome: data.captures[effectId].status } : {}),
+        };
+      }),
     };
   }
   function originals(data: ReviewData, account: string, ids: string[]) {
@@ -656,6 +679,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   }
   return {
     view,
+    priorAction: (ref: Ref) => exclusive(() => inspectPriorAction(store.read(), ref)),
     withReviewLock: exclusive,
     paperworkPreview: (emailId: string) => exclusive(async () => (await paperPreview(store.read(), emailId)).preview),
     paperwork: (emailId: string, proof: string) => exclusive(async () => {
@@ -860,12 +884,19 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       store.save(data);
       return view();
     }),
-    approve: ({ id, revision, target, action, correction, project }: Approval) => exclusive(async () => {
+    approve: ({ id, revision, target, action, correction, project, additionalAction }: Approval) => exclusive(async () => {
       const data = store.read();
       const item = requireDecision(data, { id, revision });
       if (item.related) throw new Error('Review the possible related originals before approving this action.');
       if (captureBlocked(data, item.accountId, item.sourceIds, item.id))
         throw new Error('A linked capture is still awaiting verification. Resolve it before approving another.');
+      if (previousCapture(data, item) && !additionalAction) {
+        if (!correction) throw new Error('Review the previous action correction or explicitly choose to create another action.');
+        const previous = await inspectPriorAction(data, item);
+        if (previous?.state === 'verified' && (previous.target.kind !== target.kind || previous.target.source !== target.source || previous.target.id !== target.id ||
+            previous.correction.line !== correction.line || previous.correction.version !== correction.version || previous.correction.previous !== correction.previous))
+          throw new Error('The previous GTD action changed. Refresh and review the current action.');
+      }
       const links = originals(data, item.accountId, item.sourceIds).map(mail => mail.url);
       if (links.length !== item.sourceIds.length) throw new Error('One or more original email links are unavailable.');
       const existing = item.effectId ? data.captures[item.effectId] : undefined;

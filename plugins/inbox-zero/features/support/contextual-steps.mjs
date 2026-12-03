@@ -20,7 +20,7 @@ const original = (id, subject, folders = ['Inbox']) => ({ id, subject, folders, 
 function scenario(world, originals, plans) {
   const db = new DatabaseSync(':memory:');
   const store = sqliteReviewStore({ database: () => db, migrate: (_, sql) => sql.forEach(statement => db.exec(statement)) });
-  const reads = [], bodyInputs = [], captures = new Map(), archived = [];
+  const reads = [], bodyInputs = [], captures = new Map(), archived = [], note = [];
   const scan = new Map(originals.map(item => [item.id, item]));
   const expected = id => {
     const { folders: mailboxIds, ...mail } = scan.get(id);
@@ -60,8 +60,20 @@ function scenario(world, originals, plans) {
       if (reconcile) return captures.has(id) ? 'confirmed' : 'uncertain';
       assert.equal(captures.has(id), false);
       captures.set(id, effect);
+      const text = [effect.action, ...effect.links.map((url, index) => '[Email ' + (index + 1) + '](' + url + ')')].join(' ');
+      if (effect.correction && note.length) {
+        const row = note[effect.correction.line - 1];
+        assert.equal(row.text, effect.correction.previous);
+        Object.assign(row, { text });
+      } else note.push({ text });
       if (effect.project && plans.loseProjectResponse) throw Error('Synthetic lost project save result');
       return 'confirmed';
+    },
+    async captureEvidence(effect, id) {
+      const expected = [effect.action, ...effect.links.map((url, index) => '[Email ' + (index + 1) + '](' + url + ')')].join(' ');
+      const matches = note.map((row, index) => ({ ...row, line: index + 1 })).filter(row => row.text === expected);
+      return { receipt: captures.has(id) ? 'saved_locally_pending_sync' : null, noteVersion: hash, actionPresent: matches.length > 0,
+        ...(matches.length === 1 ? { currentAction: matches[0] } : {}) };
     },
     async archive(plan, _id, reconcile) {
       assert.equal(reconcile, false);
@@ -74,7 +86,7 @@ function scenario(world, originals, plans) {
     },
     diagnose() {},
   };
-  world.ctx = { db, store, reads, bodyInputs, captures, archived, scan, ports };
+  world.ctx = { db, store, reads, bodyInputs, captures, archived, scan, ports, note };
   world.open = () => {
     world.review = reviewService(store, ports);
     return world.review;
@@ -299,4 +311,66 @@ Then('the linked question is captured and the email can archive', function () {
   assert.match(effect.action, /^Decide whether/);
   assert.equal(effect.links[0], this.ctx.scan.get('Mquick').url);
   assert.deepEqual(this.ctx.archived, ['Mquick']);
+});
+
+Given('a captured Friday action whose original still has a separate decision', async function () {
+  const mail = original('Mfirst', 'Trip consent and concert');
+  const first = decision('The consent form is due Friday', [mail.id], { kind: 'existing_project', relatedQuery: 'Consent date' }, 'Return the consent form by Friday');
+  this.reopenedPlans = {
+    Mfirst: [first, decision('Discuss the concert with Anna', [mail.id], { kind: 'agenda' }, 'Raise the concert on the agenda')],
+    combined: [{ ...first, summary: 'The form is due Thursday', action: 'Return the consent form by Thursday', sourceIds: [mail.id, 'Mlate'] }],
+    related: {},
+  };
+  scenario(this, [mail], this.reopenedPlans);
+  await readFolder(this, 'Inbox');
+  const item = get(this, 'existing_project');
+  this.earlierDecision = item.id;
+  await this.review.approve({ ...ref(item), target: project, action: item.action });
+  assert.equal(this.ctx.note.length, 1);
+  assert.equal(get(this, 'existing_project').outcome, 'confirmed');
+  assert.deepEqual(this.ctx.archived, []);
+});
+When('a separate Thursday correction appears and I link that original', async function () {
+  this.ctx.scan.set('Mlate', original('Mlate', 'Correction to Thursday', ['Paperwork']));
+  this.reopenedPlans.related.Mfirst = { 'Consent date': ['Mlate'] };
+  await readFolder(this, 'Inbox');
+  const item = get(this, 'existing_project');
+  assert.equal(item.id, this.earlierDecision);
+  const input = { ...ref(item), query: item.related.query, emailIds: ['Mlate'] };
+  const { proof } = await this.review.previewRelated(input);
+  const { findings: [{ sourceIds: _, ...wording }] } = await this.review.scoutRelated({ ...input, proof });
+  await this.review.attachRelated({ ...input, proof, wording });
+});
+Then('Inbox Zero offers the exact previous action and blocks a default second capture', async function () {
+  const item = get(this, 'existing_project');
+  assert.deepEqual(item.previousCapture, project);
+  this.verifiedPrevious = await this.review.priorAction(ref(item));
+  assert.equal(this.verifiedPrevious.state, 'verified');
+  assert.match(this.verifiedPrevious.correction.previous, /Return the consent form by Friday/);
+  await assert.rejects(this.review.approve({ ...ref(item), target: project, action: item.action }), /previous action correction/);
+  assert.equal(this.ctx.note.length, 1);
+});
+When('I approve the correction to that previous action', async function () {
+  const item = get(this, 'existing_project');
+  await this.review.approve({ ...ref(item), target: this.verifiedPrevious.target, correction: this.verifiedPrevious.correction, action: item.action });
+});
+Then('GTD has one corrected action linking both originals and the other decision stays open', function () {
+  assert.equal(this.ctx.note.length, 1);
+  assert.match(this.ctx.note[0].text, /Return the consent form by Thursday/);
+  assert.ok(this.ctx.note[0].text.includes(this.ctx.scan.get('Mfirst').url));
+  assert.ok(this.ctx.note[0].text.includes(this.ctx.scan.get('Mlate').url));
+  assert.equal(get(this, 'existing_project').outcome, 'confirmed');
+  assert.equal(get(this, 'agenda').state, 'open');
+  assert.deepEqual(this.ctx.archived, []);
+});
+When('the previous GTD action cannot be matched', function () {
+  this.ctx.note[0].text = 'Edited in GTD while the original was being reviewed';
+});
+Then('the earlier action is ambiguous and a new action requires a deliberate choice', async function () {
+  const item = get(this, 'existing_project');
+  assert.deepEqual(await this.review.priorAction(ref(item)), { state: 'ambiguous', target: project });
+  await assert.rejects(this.review.approve({ ...ref(item), target: project, action: item.action }), /explicitly choose/);
+  assert.equal(this.ctx.note.length, 1);
+  await this.review.approve({ ...ref(item), target: project, action: item.action, additionalAction: true });
+  assert.equal(this.ctx.note.length, 2);
 });

@@ -62,6 +62,7 @@ export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
   originals: z.array(original).max(5),
   related: proactiveRelated.optional(), suggestedTarget: suggestedTarget.optional(), suggestedCalendar: calendarSuggestion.optional(), acknowledged: z.literal(true).optional(),
+  previousCapture: destination.optional(),
   reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(5).optional(),
   replyVerified: z.literal(true).optional(),
   calendarReferenceVerified: z.literal(true).optional(), keptAfterCalendar: z.literal(true).optional(), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
@@ -81,8 +82,12 @@ export const decisionRef = z.strictObject({ id: uuid, revision: z.number().int()
 export const projectOutcome = shortHint.refine(value => !value.startsWith('.') && !/[<>:"/\\|?*#\[\]]/.test(value) &&
   new TextEncoder().encode(value).length <= 252, 'Choose a valid project title.');
 export const correction = z.strictObject({ line: z.number().int().positive().max(16000), version: z.string().regex(/^[a-f0-9]{64}$/), previous: z.string().min(1).max(2000) });
-export const approval = decisionRef.extend({ target: destination, action, correction: correction.optional(), project: projectOutcome.optional() })
-  .refine(input => !(input.project && input.correction) && (!input.project || input.target.kind === 'area'));
+export const priorAction = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.literal('verified'), target: destination, correction }),
+  z.strictObject({ state: z.literal('ambiguous'), target: destination }),
+]);
+export const approval = decisionRef.extend({ target: destination, action, correction: correction.optional(), project: projectOutcome.optional(), additionalAction: z.literal(true).optional() })
+  .refine(input => !((input.project || input.additionalAction) && input.correction) && (!input.project || input.target.kind === 'area'));
 export const correctionOptions = z.object({ version: correction.shape.version,
   actions: z.array(z.object({ line: correction.shape.line, text: correction.shape.previous })).max(1000) });
 export const outcome = z.enum(['confirmed', 'retryable', 'permanent', 'uncertain']);
@@ -107,6 +112,7 @@ export const reviewRpc = {
   reviewOpenThread: { input: z.strictObject({ emailId: mailId }), output: z.object({ threadId: z.string().nullable() }) },
   reviewRecord: { input: manual, output: reviewState },
   reviewApprove: { input: approval, output: reviewState },
+  reviewPriorAction: { input: decisionRef, output: priorAction.nullable() },
   reviewCorrectionOptions: { input: destination, output: correctionOptions },
   reviewPaperworkPreview: { input: z.object({ emailId: mailId }), output: z.object({ original, from: z.string(), to: z.string(), proof: z.string().regex(/^[a-f0-9]{64}$/) }) },
   reviewPaperwork: { input: z.object({ emailId: mailId, proof: z.string().regex(/^[a-f0-9]{64}$/) }), output: reviewState },
@@ -116,7 +122,7 @@ export const reviewRpc = {
 
 export const confirmation = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('capture'), decision: proposal, targetTitle: z.string(), action,
-    correction: correction.optional(), project: projectOutcome.optional() }),
+    correction: correction.optional(), project: projectOutcome.optional(), additionalAction: z.literal(true).optional() }),
   z.object({ kind: z.literal('dismiss'), decision: proposal }),
   z.object({ kind: z.literal('enable') }),
   z.object({ kind: z.literal('recovery'), preview: recoveryPreview }),

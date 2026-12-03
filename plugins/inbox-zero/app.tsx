@@ -17,6 +17,7 @@ type SplitItems = z.infer<typeof reviewRpc.reviewSplit.input>['items'];
 type Mode = 'capture' | 'dismiss' | 'split' | 'manual' | 'calendar' | 'related' | 'reply' | 'project_offer' | 'project';
 type Paperwork = z.infer<typeof reviewRpc.reviewPaperworkPreview.output>;
 type Corrections = z.infer<typeof reviewRpc.reviewCorrectionOptions.output>;
+type PriorAction = NonNullable<z.infer<typeof reviewRpc.reviewPriorAction.output>>;
 const targetKey = ({ kind, source, id }: { kind: string; source: string; id: string }) => JSON.stringify([kind, source, id]);
 
 const scoutingStatus = {
@@ -76,7 +77,7 @@ function ConfirmInteraction({ interaction, submit, cancel }: PluginPendingIntera
   const [error, setError] = useState(false);
   if (!payload) return <p role="alert">This Inbox Zero review could not be opened.</p>;
   const enabling = payload.kind === 'enable';
-  return <ApprovalBox busy={busy} label={enabling ? 'Enable Claude Code scouting' : payload.kind === 'capture' ? payload.project ? 'Create linked project' : payload.correction ? 'Save action correction' : 'Save linked action'
+  return <ApprovalBox busy={busy} label={enabling ? 'Enable Claude Code scouting' : payload.kind === 'capture' ? payload.project ? 'Create linked project' : payload.correction ? 'Save action correction' : payload.additionalAction ? 'Create another linked action' : 'Save linked action'
     : payload.kind === 'recovery' ? 'Keep current result' : payload.kind === 'paperwork' ? 'File in Paperwork' : payload.decision.hints?.kind === 'news' ? 'Acknowledge news' : 'Dismiss decision'}
     onConfirm={() => {
       setBusy(true);
@@ -88,6 +89,7 @@ function ConfirmInteraction({ interaction, submit, cancel }: PluginPendingIntera
       {payload.kind === 'capture' && <>
         {payload.project && <p>Create {payload.project} in the {payload.targetTitle} Area.</p>}
         {payload.correction && <p>Current action · {payload.correction.previous}</p>}
+        {payload.additionalAction && <p>This creates a separate action and leaves the earlier action in place.</p>}
         <p>Save “{payload.action}” {payload.project ? 'as the initial project action' : 'in ' + payload.targetTitle} with these original links.</p>
       </>}
       <Links messages={payload.decision.originals} />
@@ -145,7 +147,9 @@ function ReviewPanel() {
   const [project, setProject] = useState('');
   const [corrections, setCorrections] = useState<Corrections>();
   const [line, setLine] = useState('');
-  const [purpose, setPurpose] = useState<'normal' | 'someday' | 'agenda' | 'defer'>('normal');
+  const [purpose, setPurpose] = useState<'normal' | 'someday' | 'agenda' | 'defer' | 'prior' | 'additional'>('normal');
+  const [prior, setPrior] = useState<{ id: string; revision: number; result: PriorAction | null }>();
+  const [priorRefresh, setPriorRefresh] = useState(0);
 
   async function load() {
     setError('');
@@ -170,6 +174,17 @@ function ReviewPanel() {
   }, [rpc, scouting, busy]);
 
   const active = state?.decisions.find(item => item.id === selected) ?? state?.decisions[0];
+  const priorId = active?.previousCapture && !active.related ? active.id : undefined;
+  const priorRevision = priorId ? active?.revision : undefined;
+  const checkedPrior = prior?.id === priorId && prior?.revision === priorRevision ? prior?.result : undefined;
+  useEffect(() => {
+    if (!priorId || !priorRevision) return;
+    let ignore = false;
+    void rpc.call('reviewPriorAction', { id: priorId, revision: priorRevision }).then(result => {
+      if (!ignore) setPrior({ id: priorId, revision: priorRevision, result });
+    }).catch(() => { if (!ignore) setPrior({ id: priorId, revision: priorRevision, result: null }); });
+    return () => { ignore = true; };
+  }, [rpc, priorId, priorRevision, priorRefresh]);
   const inboxPath = setup?.catalog?.folders.find(item => item.inbox)?.path;
   const matchingTarget = setup?.targets.find(destination => targetKey(destination) === target);
   const start = (event: FormEvent) => {
@@ -180,7 +195,10 @@ function ReviewPanel() {
   async function change(run: () => Promise<State>) {
     setMode(undefined); setRecovery(undefined); setPaperwork(undefined); setBusy(true); setError('');
     try { setState(await run()); }
-    catch { setError('The change could not be confirmed. Check again before retrying.'); }
+    catch {
+      setError('The change could not be confirmed. Check again before retrying.');
+      if (purpose === 'prior') { setPrior(undefined); setPriorRefresh(value => value + 1); }
+    }
     finally { setBusy(false); }
   }
   async function inspect(operationId: string) {
@@ -195,11 +213,22 @@ function ReviewPanel() {
     setText(choice === 'defer' && wording ? 'Decide whether to ' + wording.charAt(0).toLowerCase() + wording.slice(1) : wording);
     setTarget(active?.suggestedTarget ? targetKey(active.suggestedTarget) : '');
   }
-  async function chooseCorrection() {
-    if (!matchingTarget) return;
+  function previousCorrection() {
+    if (!active?.previousCapture) return;
+    const destination = active.previousCapture;
+    review('capture', 'prior');
+    setTarget(targetKey(destination));
+    if (checkedPrior?.state === 'verified') {
+      const { version, line, previous } = checkedPrior.correction;
+      setCorrections({ version, actions: [{ line, text: previous }] });
+      setLine(String(line));
+    } else void chooseCorrection(destination);
+  }
+  async function chooseCorrection(destination: z.infer<typeof reviewRpc.reviewCorrectionOptions.input> | undefined = matchingTarget) {
+    if (!destination) return;
     setBusy(true); setError('');
     try {
-      const { kind, source, id } = matchingTarget;
+      const { kind, source, id } = destination;
       const options = await rpc.call('reviewCorrectionOptions', { kind, source, id });
       setCorrections(options);
       const previous = active?.hints?.existingAction;
@@ -314,13 +343,23 @@ function ReviewPanel() {
       {active.state === 'approved' && <p role="status">Capture {active.outcome === 'retryable' ? 'can be retried' : 'awaiting verification'}. Use Check pending results.</p>}
       {active.outcome === 'permanent' && <p role="alert">Could not save the action. Check the GTD destination.</p>}
       {active.state === 'open' && !active.related && !mode && <div className="iz-buttons">
-        {active.hints?.kind === 'new_project' && <button type="button" className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length}
+        {active.previousCapture && <div>
+          <p role="status">{checkedPrior === undefined ? 'Checking the earlier GTD capture…' : checkedPrior?.state === 'verified'
+            ? 'An earlier action for this decision was verified in GTD.' : 'Could not verify one exact earlier action. Check the current GTD actions before choosing a correction.'}</p>
+          <div className="iz-buttons">
+            <button type="button" className="iz-primary" disabled={busy || active.recoveryBlocked || checkedPrior === undefined}
+              onClick={previousCorrection}>{checkedPrior?.state === 'verified' ? 'Review previous action correction' : 'Choose an existing action'}</button>
+            <button type="button" disabled={busy || active.recoveryBlocked || !setup?.targets.length || checkedPrior === undefined}
+              onClick={() => review('capture', 'additional')}>Review an additional action</button>
+          </div>
+        </div>}
+        {!active.previousCapture && active.hints?.kind === 'new_project' && <button type="button" className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length}
           onClick={() => review('project_offer')}>Make this a project?</button>}
-        {active.hints?.kind !== 'news' && <button className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length}
+        {!active.previousCapture && active.hints?.kind !== 'news' && <button className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length}
           onClick={() => review('capture', active.hints?.kind === 'agenda' ? 'agenda' : active.hints?.kind === 'someday' ? 'someday' : 'normal')}>
           {active.hints?.kind === 'agenda' ? 'Capture for agenda' : active.hints?.kind === 'someday' ? 'Capture for Someday/Maybe' : active.hints?.kind === 'new_project' ? 'Capture one-off action' : 'Review GTD action'}</button>}
-        {active.hints?.kind !== 'news' && <button disabled={busy || active.recoveryBlocked || !setup?.targets.length} onClick={() => review('capture', 'defer')}>Capture a decision for later</button>}
-        {(active.hints?.kind !== 'someday' && active.hints?.kind !== 'news') && setup?.targets.some(row => row.status === 'someday') &&
+        {!active.previousCapture && active.hints?.kind !== 'news' && <button disabled={busy || active.recoveryBlocked || !setup?.targets.length} onClick={() => review('capture', 'defer')}>Capture a decision for later</button>}
+        {!active.previousCapture && (active.hints?.kind !== 'someday' && active.hints?.kind !== 'news') && setup?.targets.some(row => row.status === 'someday') &&
           <button disabled={busy || active.recoveryBlocked} onClick={() => review('capture', 'someday')}>Capture for Someday/Maybe</button>}
         <button disabled={busy || active.recoveryBlocked} onClick={() => review('dismiss')}>
           {active.hints?.kind === 'news' ? 'Acknowledge news' : active.hints?.kind === 'quick_done' ? 'Mark handled' : 'Dismiss'}</button>
@@ -338,7 +377,7 @@ function ReviewPanel() {
         }}>Show project proposal</button><button type="button" onClick={() => review('capture')}>Capture one-off action</button>
           <button type="button" onClick={() => setMode(undefined)}>Back</button></div>
       </section>}
-      {(mode === 'capture' || mode === 'project') && <ApprovalBox busy={busy} label={mode === 'project' ? 'Create linked project' : corrections ? 'Save action correction' : 'Save linked action'} onCancel={() => setMode(undefined)}
+      {(mode === 'capture' || mode === 'project') && <ApprovalBox busy={busy} label={mode === 'project' ? 'Create linked project' : purpose === 'additional' ? 'Create another linked action' : corrections || purpose === 'prior' ? 'Save action correction' : 'Save linked action'} onCancel={() => setMode(undefined)}
         onConfirm={() => {
           const proposed = action.safeParse(text).data;
           if (!matchingTarget || !proposed || active.originals.length !== active.sourceIds.length) {
@@ -347,26 +386,30 @@ function ReviewPanel() {
           const { kind, source, id } = matchingTarget;
           const prior = corrections?.actions.find(row => String(row.line) === line);
           const proposedProject = mode === 'project' ? projectOutcome.safeParse(project).data : undefined;
-          if ((mode === 'project' && !proposedProject) || (corrections && !prior) || (purpose === 'someday' && matchingTarget.status !== 'someday')) {
+          if ((mode === 'project' && !proposedProject) || ((corrections || purpose === 'prior') && !prior) || (purpose === 'someday' && matchingTarget.status !== 'someday')) {
             setError('Choose the exact action or a valid project outcome and destination.'); return;
           }
           void change(() => rpc.call('reviewApprove', { id: active.id, revision: active.revision, target: { kind, source, id }, action: proposed,
             ...(proposedProject ? { project: proposedProject } : {}),
+            ...(purpose === 'additional' ? { additionalAction: true as const } : {}),
             ...(prior && corrections ? { correction: { line: prior.line, previous: prior.text, version: corrections.version } } : {}) }));
         }}>
         {mode === 'project' && <label>Project outcome<input required maxLength={240} value={project} onChange={event => setProject(event.target.value)} /></label>}
         <label>{mode === 'project' ? 'Initial action' : purpose === 'agenda' ? 'Agenda action' : purpose === 'defer' ? 'Decision to revisit' : 'Action'}<input maxLength={400} required autoFocus value={text} onChange={event => setText(event.target.value)} /></label>
-        <label>GTD destination<select value={target} required onChange={event => { setTarget(event.target.value); setCorrections(undefined); setLine(''); }}>
+        <label>GTD destination<select value={target} required disabled={purpose === 'prior'} onChange={event => { setTarget(event.target.value); setCorrections(undefined); setLine(''); }}>
           <option value="">Choose an Area or project</option>
-          {setup?.targets.filter(item => mode === 'project' ? item.kind === 'area' : purpose === 'someday' ? item.status === 'someday' : item.status !== 'someday').map(item => {
+          {setup?.targets.filter(item => purpose === 'prior' ? targetKey(item) === target : mode === 'project' ? item.kind === 'area' : purpose === 'someday' ? item.status === 'someday' : item.status !== 'someday').map(item => {
             const key = targetKey(item);
             return <option key={key} value={key}>{item.title} · {item.kind === 'area' ? 'Area' : item.status === 'someday' ? 'Someday/Maybe' : 'Project'}</option>;
           })}
         </select></label>
         {mode === 'capture' && !corrections && matchingTarget && purpose === 'normal' && <button type="button" disabled={busy} onClick={() => void chooseCorrection()}>Correct an existing action</button>}
-        {corrections && <><label>Existing action<select required value={line} onChange={event => setLine(event.target.value)}>
+        {corrections && purpose === 'prior' && checkedPrior?.state === 'verified' ? <>
+          <p>Current GTD action</p><blockquote className="iz-reference-text">{checkedPrior.correction.previous}</blockquote>
+        </> : corrections && <><label>Existing action<select required value={line} onChange={event => setLine(event.target.value)}>
           <option value="">Choose an exact action</option>{corrections.actions.map(row => <option key={row.line} value={row.line}>{row.text}</option>)}
-        </select></label><button type="button" onClick={() => { setCorrections(undefined); setLine(''); }}>Save as a new action instead</button></>}
+        </select></label>{purpose !== 'prior' && <button type="button" onClick={() => { setCorrections(undefined); setLine(''); }}>Save as a new action instead</button>}</>}
+        {purpose === 'additional' && <p>This creates a separate action and leaves the earlier action in place.</p>}
         {!setup?.targetsComplete && <p>GTD returned a partial destination list.</p>}
         <p>Save the action with the original links above. Eligible originals can then be archived after their remaining decisions settle.</p>
       </ApprovalBox>}

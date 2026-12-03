@@ -50,3 +50,16 @@ Feature: Prepare evidence and decide how each email belongs in GTD
     Then the email stays open for the deferred question and no redundant task exists
     When I capture what needs further thought in the selected Area
     Then the linked question is captured and the email can archive
+
+  Scenario: A newly linked correction updates the existing verified GTD action
+    Given a captured Friday action whose original still has a separate decision
+    When a separate Thursday correction appears and I link that original
+    Then Inbox Zero offers the exact previous action and blocks a default second capture
+    When I approve the correction to that previous action
+    Then GTD has one corrected action linking both originals and the other decision stays open
+
+  Scenario: An earlier capture without one verifiable current action remains ambiguous
+    Given a captured Friday action whose original still has a separate decision
+    When a separate Thursday correction appears and I link that original
+    And the previous GTD action cannot be matched
+    Then the earlier action is ambiguous and a new action requires a deliberate choice

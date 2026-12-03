@@ -97,8 +97,11 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
     }
     const section = await gtd('readNoteActions', target, noteActions);
     if (section.version !== receipt.hash) throw new Error('The GTD note changed during read-back.');
-    return { receipt: receipt.receipt, noteVersion: receipt.hash,
-      actionPresent: (!effect.project || receipt.properties?.area === effect.project.areaId) && section.actions.some(item => item.text === captureText(effect)) };
+    const expected = captureText(effect);
+    const matches = !effect.project || receipt.properties?.area === effect.project.areaId ? section.actions.filter(item => item.text === expected) : [];
+    const matched = matches.length === 1 ? matches[0] : undefined;
+    return { receipt: receipt.receipt, noteVersion: receipt.hash, actionPresent: matches.length > 0,
+      ...(matched?.line ? { currentAction: { line: matched.line, text: matched.text } } : {}) };
   }
   const ports: ReviewPorts = {
     diagnose,
