@@ -42,6 +42,21 @@
 }
 .gtd-composer-record > a:hover { background: var(--state-hover, var(--accent)); }
 .gtd-composer-record > a:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+.gtd-thread-suggestion { flex-wrap: wrap; white-space: normal; }
+.gtd-thread-suggestion > span { min-width: 0; overflow-wrap: anywhere; }
+.gtd-suggestion-actions { display: flex; gap: 4px; }
+.gtd-suggestion-actions button {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.gtd-suggestion-actions button:first-child { background: var(--accent); }
+.gtd-suggestion-actions button:hover:not(:disabled) { background: var(--state-hover, var(--accent)); }
+.gtd-suggestion-actions button:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+.gtd-suggestion-actions button:disabled { cursor: default; opacity: .65; }
 
 .gtd-nav { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; container: gtd / inline-size; font-size: 13px; color: var(--foreground); }
 .gtd-content { --gtd-action-size: 30px; --gtd-crumb-padding: 4px; box-sizing: border-box; max-width: 48rem; margin-inline: auto; padding: 18px 24px 40px; overflow-wrap: anywhere; }

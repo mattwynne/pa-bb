@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { definePluginApp, Markdown, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, Markdown, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
@@ -462,6 +462,38 @@ function ComposerRecordSummary({ input, kind }: { input: ExperimentalThreadConte
   </span>;
 }
 
+function useThreadSuggestion(threadId: string) {
+  return useRpcQuery({ contract: rpcContract, method: 'readThreadSuggestion', input: { threadId } });
+}
+
+function ThreadSuggestionSummary({ threadId }: ExperimentalThreadContextSegmentInput) {
+  const { data, refetch } = useThreadSuggestion(threadId);
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState(false);
+  if (!data) return null;
+  const { title, ...target } = data;
+  const decide = async (decision: 'accept' | 'dismiss') => {
+    setPending(true);
+    try {
+      await rpc.call('decideThreadSuggestion', { threadId, target, decision });
+      linksChanged();
+    } catch {
+      toast.error('Could not confirm the GTD suggestion decision. Check the thread link before trying again.');
+    } finally {
+      void refetch();
+      setPending(false);
+    }
+  };
+  return <div className="gtd-composer-record gtd-thread-suggestion">
+    <Icon name="ListTodo" aria-hidden="true" />
+    <span>Suggested {target.kind === 'area' ? 'Area' : 'project'}: <strong>{title}</strong></span>
+    <div className="gtd-suggestion-actions">
+      <button type="button" disabled={pending} onClick={() => void decide('accept')}>Accept link</button>
+      <button type="button" disabled={pending} onClick={() => void decide('dismiss')}>Dismiss</button>
+    </div>
+  </div>;
+}
+
 function ThreadRow({ thread, showArchived }: { thread: PluginSidebarThread; showArchived?: boolean }) {
   const navigate = useBbNavigate(); const split = useSplit(thread.id);
   const target = { ...thread, environment: thread.environment?.id ? { id: thread.environment.id, path: thread.environment.path } : null };
@@ -883,14 +915,21 @@ export default definePluginApp(app => {
     useVisible: input => useComposerRecord(input)?.kind === kind,
     summary: input => <ComposerRecordSummary input={input} kind={kind} />,
   });
+  app.slots.experimental_threadContextSegment({
+    id: 'gtd-suggestion', title: 'GTD suggestion', group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 21,
+    useVisible: ({ threadId }) => Boolean(useThreadSuggestion(threadId).data),
+    summary: ThreadSuggestionSummary,
+  });
   app.slots.experimental_threadAction({ id: 'project', title: 'GTD project', icon: 'ListTodo', group: 'organize',
     useData: ({ threadIds }) => ({ inventory: useInventory(false, threadIds.length > 0), ...useLinks(threadIds), threadIds: new Set(threadIds), rpc: useRpc<typeof rpcContract>() }),
     item: ({ thread, data }) => {
       const { inventory } = data;
       const stored = data.links[thread.id]?.project;
+      const storedArea = data.links[thread.id]?.area;
       const association = reference.safeParse(stored).data;
+      const areaAssociation = reference.safeParse(storedArea).data;
       const linksLoading = data.loading || !data.threadIds.has(thread.id);
-      const linkError = data.error || (stored !== undefined && !association);
+      const linkError = data.error || (stored !== undefined && !association) || (storedArea !== undefined && !areaAssociation);
       const linkKnown = !linksLoading && !linkError;
       const inventoryReady = !inventory.loading && !inventory.error;
       const projects = inventoryReady ? inventory.projects : [];
@@ -903,7 +942,8 @@ export default definePluginApp(app => {
       const status = [linkStatus, projectStatus].filter(Boolean).join(' ')
         || (association && !current ? 'The linked GTD project is unavailable.' : '');
       const items = [
-        { id: 'unlink', label: 'No GTD project', selected: linkKnown && !association, disabled: !linkKnown || !association, project: null },
+        { id: 'unlink', label: areaAssociation ? 'Remove GTD link' : 'No GTD project', selected: linkKnown && !association && !areaAssociation,
+          disabled: !linkKnown || (!association && !areaAssociation), project: null },
         ...projects.map(project => ({
           id: `project:${project.id}`, label: project.title, selected: project === current, disabled: !linkKnown,
           project: { source: inventory.source, id: project.id },
@@ -912,7 +952,7 @@ export default definePluginApp(app => {
       return {
         label: 'GTD project',
         icon: 'ListTodo',
-        detail: status || current?.title || 'No GTD project',
+        detail: status || current?.title || (areaAssociation ? 'Linked to a GTD Area' : 'No GTD project'),
         choices: { items: data.error || inventory.error ? [{ id: 'retry', label: 'Retry GTD', selected: false, disabled: false }, ...items] : items,
           hint: status || 'Changes only the personal GTD association.' },
         run: async ({ value }) => {

@@ -9,6 +9,12 @@ export const reference = z.object({
   source: z.string().min(1).max(1100),
   id: z.string().min(1).max(1024).describe('Exact path ID returned by the GTD inventory.'),
 }).strict();
+export const threadTarget = reference.extend({ kind: z.enum(['project', 'area']) });
+export const threadSuggestionInput = z.object({ threadId: z.string().min(1).max(128) }).strict();
+export const threadSuggestion = threadTarget.extend({ title: z.string().min(1).max(240) });
+export const decideThreadSuggestionInput = threadSuggestionInput.extend({
+  target: threadTarget, decision: z.enum(['accept', 'dismiss']),
+});
 export const threadRequest = reference.extend({
   requestId: z.string().uuid().describe('Fresh UUID for this user-requested creation. Retain it for receipt inspection; never mint another ID to bypass an uncertain creation.'),
 });
@@ -219,6 +225,9 @@ export const rpcContract = defineRpcContract({
   listAreas: { input: areaListInput, output: areaPageSchema },
   createProject: { input: createProjectInput, output: createProjectResult },
   associate: { input: z.object({ threadId: z.string().min(1).max(128), project: reference.nullable() }).strict(), output: z.null() },
+  readThreadSuggestion: { input: threadSuggestionInput, output: threadSuggestion.nullable(),
+    tags: ({ threadId }) => [`thread-suggestion:${threadId}`] },
+  decideThreadSuggestion: { input: decideThreadSuggestionInput, output: z.null() },
   changeProject: { input: projectActionInput, output: z.object({
     state: z.enum(['done', 'assigned', 'partial', 'blocked', 'unconfirmed']),
     message: z.string(),

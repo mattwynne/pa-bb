@@ -205,6 +205,8 @@ try {
     const firstThreadTitle = () => mode === 'area-relationship-review' && reviewCreations.length > 1
       ? 'Update relationships · Learning' : 'Choose tools';
     const associations = new Map(['fixture1', 'fixture2'].map(id => [id, mode === 'missing' ? { ...ref, id: 'Projects/Deleted.md' } : ref]));
+    let suggestion = null, suggestionFailure = false, acceptedArea = null;
+    const suggestionDecisions = [];
     const thread = (id, projectId, title, updatedAt, archivedAt = null) => ({
       ...makeThreadResponse({ id, projectId, title, updatedAt, archivedAt, createdAt: 1,
         ...(mode === 'composer-project' && id === 'fixture2' ? { parentThreadId: 'fixture1' } : {}) }),
@@ -246,6 +248,10 @@ try {
     await page.route(/\/api\/v1\/threads\/fixture1(?:\?|$)/, route =>
       route.fulfill({ json: thread('fixture1', 'proj_personal', firstThreadTitle(), 100) }));
     if (mode === 'composer-project') {
+      await page.route(/\/api\/v1\/threads\/(?:fixture1|fixture2|unlinked|area1)\/tabs(?:\?|$)/, route => {
+        const input = route.request().postDataJSON();
+        return route.fulfill({ json: { revision: input ? input.expectedRevision + 1 : 0, tabs: input?.tabs ?? [] } });
+      });
       await page.route(/\/api\/v1\/threads\/fixture2(?:\?|$)/, route =>
         route.fulfill({ json: thread('fixture2', 'proj_personal', 'Practice joints', 200) }));
       await page.route(/\/api\/v1\/threads\/unlinked(?:\?|$)/, route =>
@@ -265,6 +271,7 @@ try {
     await page.route('**/api/v1/threads/plugin-metadata', route => route.fulfill({
       json: { threads: route.request().postDataJSON().threadIds.map(threadId => {
         if (mode === 'composer-project') {
+          if (threadId === 'unlinked' && acceptedArea) return { threadId, metadata: { area: acceptedArea } };
           if (threadId === 'area1') return { threadId, metadata: { area: composerAreaRef } };
           if (threadId === 'fixture1' || threadId === 'fixture2') return { threadId, metadata: { project: ref, area: composerAreaRef } };
         }
@@ -617,6 +624,16 @@ try {
         }
       }
       if (method === 'associate') { if (input.project) associations.set(input.threadId, input.project); else associations.delete(input.threadId); result = null; }
+      if (method === 'readThreadSuggestion') result = input.threadId === 'unlinked' ? suggestion : null;
+      if (method === 'decideThreadSuggestion') {
+        assert.equal(input.threadId, 'unlinked');
+        assert.deepEqual(input.target, { kind: suggestion.kind, source: suggestion.source, id: suggestion.id });
+        if (suggestionFailure) return readError();
+        suggestionDecisions.push(input.decision);
+        if (input.decision === 'accept') acceptedArea = composerAreaRef;
+        suggestion = null;
+        result = null;
+      }
       return route.fulfill({ json: { ok: true, result } });
     });
     await page.goto(base);
@@ -700,6 +717,31 @@ try {
         assert.equal(await gtdLink.count(), 0);
         await openThread('unlinked', 'Unlinked thread');
         assert.equal(await gtdLink.count(), 0);
+        suggestion = { kind: 'project', ...ref, title: 'Learn woodworking' };
+        await page.reload();
+        const proposal = composerContext.getByRole('group', { name: 'GTD suggestion' });
+        await proposal.getByText('Learn woodworking', { exact: true }).waitFor();
+        const dismiss = proposal.getByRole('button', { name: 'Dismiss', exact: true });
+        await proposal.getByRole('button', { name: 'Accept link' }).focus();
+        await page.keyboard.press('Tab');
+        assert.equal(await dismiss.evaluate(button => button === document.activeElement && button.matches(':focus-visible')), true);
+        await page.screenshot({ path: join(artifacts, `gtd-suggestion-${width}.png`) });
+        await page.keyboard.press('Enter');
+        await proposal.waitFor({ state: 'hidden' });
+        assert.deepEqual(suggestionDecisions, ['dismiss']);
+        suggestion = { kind: 'area', ...composerAreaRef, title: composerArea.title };
+        suggestionFailure = true;
+        await page.reload();
+        const accept = proposal.getByRole('button', { name: 'Accept link' });
+        await accept.click();
+        await page.getByText('Could not confirm the GTD suggestion decision.', { exact: false }).waitFor();
+        assert.deepEqual(suggestionDecisions, ['dismiss']);
+        await accept.waitFor();
+        suggestionFailure = false;
+        await accept.click();
+        await proposal.waitFor({ state: 'hidden' });
+        await areaLink.waitFor();
+        assert.deepEqual(suggestionDecisions, ['dismiss', 'accept']);
         assert.deepEqual(errors, []);
         console.log(`${mode} ${width}: rendered and checked`);
         await page.close();

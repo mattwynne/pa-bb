@@ -1,9 +1,10 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import { readThreadReferences } from './thread-references.ts';
-import { newThreadInput, reference } from '../contract.ts';
+import { newThreadInput, reference, type threadTarget } from '../contract.ts';
 import { areaSnapshotSchema, snapshotSchema, type AreaBackendSelection, type BackendSelection } from './model.ts';
 export type ProjectReference = z.infer<typeof reference>;
+export type ThreadTarget = z.infer<typeof threadTarget>;
 type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
   | { kind: 'area'; purpose: 'relationship-review'; apply: boolean }
   | { kind: 'project' | 'area'; purpose: 'action'; line: number; version: string;
@@ -13,10 +14,10 @@ export class ActionChangedError extends Error {}
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>) {
   const db = bb.storage.database();
   db.exec('CREATE TABLE IF NOT EXISTS thread_requests (id TEXT PRIMARY KEY, reference TEXT NOT NULL, thread_id TEXT)');
-  const resolve = async (ref: ProjectReference, signal: AbortSignal) => {
+  const resolve = async (ref: ProjectReference, signal: AbortSignal, activeOnly = false) => {
     const { backend, key } = await select();
     const snapshot = snapshotSchema.parse(await backend.readProjects(signal));
-    const project = snapshot.projects.find(p => p.id === ref.id);
+    const project = snapshot.projects.find(p => p.id === ref.id && (!activeOnly || p.status === 'active'));
     if ((await select()).key !== key) throw new Error('Project source changed. Refresh the GTD list before trying again.');
     signal.throwIfAborted();
     if (snapshot.source.id !== ref.source || !project) throw new Error('Project unavailable. Refresh the GTD list before trying again.');
@@ -32,12 +33,21 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
     return area;
   };
   return {
-    async associate(input: { threadId: string; project: ProjectReference | null }, signal: AbortSignal) {
+    resolveTarget: (target: ThreadTarget, signal: AbortSignal) =>
+      target.kind === 'area' ? resolveArea(target, signal) : resolve(target, signal, true),
+    async associate(threadId: string, target: ThreadTarget | null, signal: AbortSignal,
+      beforeWrite: () => void | Promise<void>, suggestion = false) {
       try {
-        const { project } = input;
-        if (project) await resolve(project, signal);
+        if (target) {
+          if (target.kind === 'area') await resolveArea(target, signal);
+          else await resolve(target, signal, suggestion);
+        }
         signal.throwIfAborted();
-        await bb.sdk.threads.updatePluginMetadata({ threadId: input.threadId, ...(project ? { set: { project }, remove: ['area'] } : { remove: ['project'] }) });
+        await beforeWrite();
+        signal.throwIfAborted();
+        await bb.sdk.threads.updatePluginMetadata({ threadId, ...(target
+          ? { set: { [target.kind]: { source: target.source, id: target.id } }, remove: [target.kind === 'project' ? 'area' : 'project'] }
+          : { remove: ['project', 'area'] }) });
         return null;
       } catch { bb.log.warn('GTD association unconfirmed'); throw new Error('Association was not confirmed. Refresh the thread before another change. Its coding environment was not moved.'); }
     },
