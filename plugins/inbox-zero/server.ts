@@ -1,7 +1,6 @@
 import { isRelativePath, providerPath, vaultChoices, vaultScope } from './vaults.ts';
 import { registerFolderHistory } from './history.ts';
-import { registerReview } from './review-registration.ts';
-import { scoutConsentText } from './review-contract.ts';
+import { registerDeck } from './deck-registration.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { migrateFolders, noVault, previousSettings, refreshAfterStartup, upgradeKey, type Folders } from './vault-upgrade.ts';
@@ -13,11 +12,9 @@ const logFolder = z.string().max(1024).refine(
   path => path === '' || isRelativePath(path),
   'Enter a folder path relative to your Obsidian vault, or leave this blank.',
 );
-const referenceFolder = logFolder;
 const storedPaths = (folders: Partial<Folders>) => ({
   ...(folders.rulesFolder === undefined ? {} : { rulesPath: folders.rulesFolder }),
   ...(folders.logFolder === undefined ? {} : { logPath: folders.logFolder }),
-  ...(folders.referenceFolder === undefined ? {} : { referencePath: folders.referenceFolder }),
 });
 export default async function inboxZero(bb: BbPluginApi) {
   const previous = await previousSettings(bb);
@@ -44,9 +41,8 @@ export default async function inboxZero(bb: BbPluginApi) {
     id => id === '' || Object.hasOwn(labels, id),
     'Choose a vault connected in Obsidian settings.',
   );
-  const config = z.object({ vaultId, rulesFolder, logFolder, referenceFolder }).strict();
+  const config = z.object({ vaultId, rulesFolder, logFolder }).strict();
   const settings = bb.settings.define({
-    claudeScouting: { type: 'boolean', label: 'Scout email with Anthropic Claude Code', description: scoutConsentText, default: false },
     vault: {
       type: 'select',
       label: 'Obsidian vault',
@@ -68,24 +64,21 @@ export default async function inboxZero(bb: BbPluginApi) {
       description: 'Path to an existing folder inside that vault where Inbox Zero writes its dated logs.',
       experimental_schema: logFolder,
     },
-    referencePath: { type: 'string', label: 'Reference notes folder',
-      description: 'Optional folder in the selected vault where Inbox Zero checks for an exact note named in an email. Note content stays in BB.', experimental_schema: referenceFolder },
   });
 
-  // The new picker key and all three folders are persisted together. If a
+  // The new picker key and both folders are persisted together. If a
   // restart interrupts cleanup, a stored picker value wins over the old one.
   const current = await settings.get();
   if (current.vault === undefined) {
     const folders = {
       rulesFolder: current.rulesPath ?? previous.rulesFolder,
       logFolder: current.logPath ?? previous.logFolder,
-      referenceFolder: current.referencePath ?? previous.referenceFolder,
     };
     const migration = migrateFolders(previous.vaultId, folders, vaults, available);
     if (migration) {
       await settings.experimental_set({ vault: migration.vault, ...storedPaths(migration) });
     } else if ((current.rulesPath === undefined && folders.rulesFolder) ||
-        (current.logPath === undefined && folders.logFolder) || (current.referencePath === undefined && folders.referenceFolder)) {
+        (current.logPath === undefined && folders.logFolder)) {
       // Keep unresolved destinations editable without touching the keys that a
       // previous plugin instance can still read during a hot upgrade.
       await settings.experimental_set(storedPaths(folders));
@@ -108,14 +101,9 @@ export default async function inboxZero(bb: BbPluginApi) {
     const scope = selection && selection !== noVault ? vaultScope(selection) : null;
     const path = (value: string) => current.vault === undefined ? providerPath(scope?.root ?? '', value)
       : scope?.root && value ? scope.root + '/' + value : value;
-    return { selection, scope, rulesFolder: path(current.rulesPath ?? ''), logFolder: path(current.logPath ?? ''),
-      referenceFolder: path(current.referencePath ?? '') };
+    return { selection, scope, rulesFolder: path(current.rulesPath ?? ''), logFolder: path(current.logPath ?? '') };
   }
-  registerReview(bb, { ...settings, async get() {
-    const prefs = await settings.get();
-    const target = destinations(prefs);
-    return { ...prefs, vaultId: target.selection, referenceFolder: target.referenceFolder };
-  } });
+  registerDeck(bb);
   registerFolderHistory(bb);
 
   async function readOrSave(changes: Partial<z.infer<typeof config>>, folderOnly = false) {
@@ -128,19 +116,18 @@ export default async function inboxZero(bb: BbPluginApi) {
       const chosen = vault ?? before.vault;
       if (chosen && chosen !== noVault) {
         const { root } = vaultScope(chosen);
-        for (const key of ['rulesFolder', 'logFolder', 'referenceFolder'] as const) {
+        for (const key of ['rulesFolder', 'logFolder'] as const) {
           const value = folders[key];
           if (root && value?.startsWith(root + '/')) folders[key] = value.slice(root.length + 1);
         }
       }
       const current = writing ? await settings.experimental_set({ ...storedPaths(folders), ...(vault === undefined ? {} : { vault }) }) : before;
-      const { selection, scope, rulesFolder, referenceFolder, logFolder } = destinations(current);
+      const { selection, scope, rulesFolder, logFolder } = destinations(current);
       const folder = { logFolder: logFolder || null };
       return JSON.stringify(folderOnly ? folder : {
         vaultId: scope?.vaultId ?? null,
         ...(scope?.root ? { selection, root: scope.root } : {}),
         rulesFolder: rulesFolder || null,
-        ...(referenceFolder ? { referenceFolder } : {}),
         ...folder,
       });
     } catch {

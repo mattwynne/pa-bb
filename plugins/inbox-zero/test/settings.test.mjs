@@ -52,7 +52,7 @@ async function settingsHarness(discover = () => ({
         };
       },
     },
-    agents: { registerTool(value) { tools[value.name] = value; } },
+    agents: { configure() {}, registerTool(value) { tools[value.name] = value; } },
     log: { warn(message) { warnings.push(message); } },
   });
   return {
@@ -129,15 +129,15 @@ test('vault discovery failures show a recovery hint and keep private details out
 
 const nestedVaults = () => ({ vaults: [{ id: 'one', root: 'Life', name: 'Life' },
   { id: 'one', root: 'Team/Life', name: 'Life' }], incomplete: false });
-const oldFolders = { rulesFolder: 'Life/Rules', logFolder: 'Life/Logs', referenceFolder: 'Life/Reference' };
+const oldFolders = { rulesFolder: 'Life/Rules', logFolder: 'Life/Logs' };
 
 test('upgrade and restart keep provider destinations while settings show relative folders', async () => {
   for (const vaultId of ['one', 'one/Life']) {
-    const kv = new Map([['vault-picker-upgrade-v1', { vaultId, ...oldFolders }]]);
+    const kv = new Map([['vault-picker-upgrade-v1', { vaultId, ...oldFolders, referenceFolder: 'Unused legacy reference folder' }]]);
     const h = await settingsHarness(nestedVaults, oldFolders, kv);
     assert.deepEqual(h.descriptors.vault.options, ['__none__', 'one/Life', 'one/Team/Life']);
-    assert.deepEqual([h.values().vault, h.values().rulesPath, h.values().logPath, h.values().referencePath],
-      ['one/Life', 'Rules', 'Logs', 'Reference']);
+    assert.deepEqual([h.values().vault, h.values().rulesPath, h.values().logPath],
+      ['one/Life', 'Rules', 'Logs']);
     const restarted = await settingsHarness(nestedVaults, h.values(), kv);
     const tool = restarted.tools.inbox_zero_settings;
     const expected = { vaultId: 'one', root: 'Life', selection: 'one/Life', ...oldFolders };
@@ -150,7 +150,7 @@ test('upgrade and restart keep provider destinations while settings show relativ
 
 test('unproven destinations stay on the original connection until a vault is chosen', async () => {
   for (const [folders, incomplete] of [[{ ...oldFolders, logFolder: 'Other/Logs' }, false],
-    [{ ...oldFolders, logFolder: 'Life' }, false], [oldFolders, true], [{ rulesFolder: '', logFolder: '', referenceFolder: '' }, false]]) {
+    [{ ...oldFolders, logFolder: 'Life' }, false], [oldFolders, true], [{ rulesFolder: '', logFolder: '' }, false]]) {
     const kv = new Map([['vault-picker-upgrade-v1', { vaultId: 'one', ...folders }]]);
     const h = await settingsHarness(() => ({ ...nestedVaults(), incomplete }), folders, kv);
     assert.equal(h.values().vault, undefined);

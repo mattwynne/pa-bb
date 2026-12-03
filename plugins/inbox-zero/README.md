@@ -1,34 +1,16 @@
 # Inbox Zero
 
-Open **Review** in Inbox Zero to review a Fastmail folder and capture GTD actions with links to their original messages. Inbox Zero also applies standing cleanup rules to newly received mail and logs those decisions in a private Obsidian folder.
+## Review Fastmail
 
-## Review a folder
+Open **Review**, choose a Fastmail folder such as Screener or Inbox, and select **Start review**. Review takes a batch of up to 25 messages, groups them by conversation, and prepares the current card and up to two ahead. Each conversation runs in its own hidden Personal thread with the normal BB provider and tools. Starting a batch lets those threads read the selected mail and consult the relevant triage skill and policy notes.
 
-Connect Fastmail JMAP mail access and configure GTD. To scout automatically, opt in to **Scout email with Anthropic Claude Code** in Inbox Zero Configuration. Each scout sends subjects, plain text, receipt times and temporary citations for the admitted conversation to Anthropic. It uses an existing personal Claude Pro or Max login on a Linux BB server. It stops if it detects managed Claude configuration or cannot verify the runtime. Scouting is off by default.
+Choose an option or type an instruction and select **Queue decision**. The next ready card becomes current immediately. **Ask a question** keeps the card available and opens the conversation transcript. Decisions run one at a time in submission order. The agent checks for changed records before writing and verifies the approved effects before reporting a result. **Results** opens each conversation for questions or a correction.
 
-Choose a folder and order, then start **Review**. The scout reads the conversation in batches, up to 100 messages and 240,000 bytes of bounded plain text. The Review card flags incomplete coverage, including individual bodies that Fastmail cannot return in full. A new reply can update an earlier outcome while leaving its saved receipts available. Independently admitted emails from the same sender can be grouped when they support the same outcome. The related-email action checks metadata first. Scouting selected bodies outside the round requires its own confirmation.
+**Stop** cancels unsent decisions, stops preparation and lets the running turn finish. **Resume** continues the stopped batch. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
 
-The card shows the outcome, links to the originals, and **Chat about this**, including when there are no proposed changes. Select the GTD, calendar, or Obsidian commands you want. Fill in any missing details, then choose **Review selected changes**. Check the exact destinations, before and after values, and calendar recipients before approving. The configured reference folder limits Obsidian reference proposals. GTD context names and project status folders come from the configured vault.
+Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_stop` and `inbox_review_resume` for the same operations. Only start a live batch or queue a decision at the user's request.
 
-For an uncategorized sender, review the contact and all addresses before choosing **Paperwork** or **Feed** routing for future mail. Creating a missing contact and routing it can be reviewed together. When an email is ready to leave the review folder, select **Archive** and approve the exact original and folder change separately. **Next**, **Back**, and **Chat about this** leave the Fastmail folders as they are.
-
-Each selected write has its own receipt. Use **Command receipts** to check an interrupted write before deciding whether to close the attempt. The Review panel also includes recovery for actions approved in earlier versions. Agents use `inbox_zero_review_setup`, `inbox_zero_review`, `inbox_zero_commands`, and `inbox_zero_scouting_consent`. Command approval and closure from chat open a BB confirmation.
-
-A host can check the restricted Claude Code boundary with `bb inbox-zero scout-check`. It sends only a synthetic prompt. Unknown capabilities, external plugins, MCP servers or observed hook activity stop automatic scouting.
-
-Standing cleanup keeps its existing apply authorization and decision log. Its guarded archive step requires the configured JMAP mail token and freshly verified MCP source evidence, including for Inbox. It yields to active review ownership.
-
-Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout. Recurring runs use BB Automations.
-
-## Track a reply
-
-For reply work, use `inbox_zero_replies` or open **Capture reply action** on an earlier decision to save the incoming link in GTD. Start a personal reply in Fastmail, or approve a draft for review. BB checks Drafts and Sent for the corresponding reply in the authenticated account. Fastmail still handles sending. If several replies could match, choose the exact sent message.
-
-To track a response, include a Waiting For action when capturing the reply. The **Waiting For** context must exist in the connected GTD source. Open the reply history to record a promise on the same GTD action or confirm the answer. Review missed promises in GTD Waiting For. A confirmed time can open a separate calendar review. Use `inbox_zero_replies` for the same operations.
-
-## Review subscriptions
-
-After reviewing the content of a verified newsletter, choose Feed routing for future issues or **Review unsubscribe**. Check the exact list, original and request method in the confirmation. **Keep subscription** skips both changes. Check an uncertain or sent request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. Old Subscriptions links open Review, where **Earlier subscription decisions** includes unresolved requests. Agents can use `inbox_zero_subscriptions` with `read_review`.
+Standing cleanup keeps its existing authorization and decision log. Its guarded archive step requires configured JMAP mail access and freshly verified MCP source evidence. It yields to the decision deck while the conversation is under review.
 
 ## Folder history
 

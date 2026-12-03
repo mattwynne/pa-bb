@@ -103,6 +103,9 @@ test('review mail is caller checked, scoped in newest order and cites exact pers
     const { folders } = await f.call('inboxZeroFolders', null);
     assert.deepEqual(folders.map(folder => folder.path), ['Inbox', 'Paperwork']);
     assert.deepEqual(await f.call('inboxZeroQueue', { accountId, mailboxId: 'work', order: 'newest', offset: 0 }), { ids: [emailId] });
+    assert.deepEqual(await f.call('inboxZeroQueue', { accountId, mailboxId: 'work', order: 'newest', offset: 0, includeConversations: true }), {
+      ids: [emailId], conversations: [{ emailId, conversationId: 'Tfixture', subject: 'Synthetic bulletin' }],
+    });
     const read = await f.call('inboxZeroEvidence', { accountId, emailId });
     assert.equal(read.messages[0].url, 'https://app.fastmail.com/mail/Archive/Tfixture.Mfixture?u=10203040');
     f.longConversation();

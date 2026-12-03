@@ -39,8 +39,10 @@ export const inboxZeroMailContract = {
   inboxZeroRelated: { input: exact.extend({ query: z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/) }),
     output: z.object({ matches: z.array(z.object({ original: evidence.omit({ text: true }), mailboxIds: z.array(id).max(128) })).max(10),
       incomplete: z.boolean() }) },
-  inboxZeroQueue: { input: account.extend({ mailboxId: id, order: z.enum(['oldest', 'newest']), offset: z.number().int().min(0).max(10000) }).strict(),
-    output: z.object({ ids: z.array(id).max(5) }) },
+  inboxZeroQueue: { input: account.extend({ mailboxId: id, order: z.enum(['oldest', 'newest']), offset: z.number().int().min(0).max(10000), includeConversations: z.literal(true).optional() }).strict(),
+    output: z.object({ ids: z.array(id).max(5), conversations: z.array(z.object({
+      emailId: id, conversationId: id, subject: z.string().max(400),
+    })).max(5).optional() }) },
   inboxZeroOriginal: { input: exact, output: observedSource.extend({ original: evidence.omit({ text: true }), sender: z.email().optional() }) },
   inboxZeroSourceState: { input: exact, output: observedSource },
   inboxZeroArchivePreview: { input: exact.extend({ mailboxId: id }), output: observedSource.extend({
@@ -50,7 +52,7 @@ export const inboxZeroMailContract = {
     messages: z.array(evidence).min(1).max(evidenceLimit), coverage, sender: z.email().optional(),
   }) },
   inboxZeroStandingSource: { input: z.strictObject({ emailId: id, paths: z.array(z.string().min(1).max(512)).min(1).max(25) }),
-    output: observedSource.extend({ expectedMailboxIds: z.array(id).min(1).max(25) }) },
+    output: observedSource.extend({ conversationId: id, expectedMailboxIds: z.array(id).min(1).max(25) }) },
   inboxZeroArchive: { input: archivePlan.extend({ operationId: z.uuid(), reconcile: z.boolean() }), output: archiveResult },
 };
 type Exact = z.infer<typeof exact>;
@@ -139,7 +141,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       return { accountId: client.accountId, folders: [...boxes.values()].filter(box => reviewable(box.role) && box.rights.mayReadItems === true)
         .map(box => ({ id: box.id, path: box.path, inbox: box.id === inbox })).sort((a, b) => a.path.localeCompare(b.path) || a.id.localeCompare(b.id)) };
     },
-    async queue({ accountId, mailboxId, order, offset }: z.infer<typeof inboxZeroMailContract.inboxZeroQueue.input>) {
+    async queue({ accountId, mailboxId, order, offset, includeConversations }: z.infer<typeof inboxZeroMailContract.inboxZeroQueue.input>) {
       const client = await connect(accountId);
       const { boxes } = await client.mailboxes();
       const box = boxes.get(mailboxId);
@@ -150,7 +152,17 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       }, 'inbox_zero_queue');
       const page = z.object({ ids: z.array(id).max(5), position: z.literal(offset) }).parse(result);
       if (new Set(page.ids).size !== page.ids.length) invalid();
-      return { ids: page.ids };
+      if (!includeConversations) return { ids: page.ids };
+      if (!page.ids.length) return { ids: [], conversations: [] };
+      const metadata = await client.call('Email/get', {
+        ids: page.ids, properties: ['id', 'threadId', 'subject', 'mailboxIds'],
+      }, 'inbox_zero_queue_metadata');
+      const rows = getRows(metadata, observed.pick({ id: true, threadId: true, mailboxIds: true })
+        .extend({ subject: z.string().nullable() }), page.ids);
+      return { ids: page.ids, conversations: page.ids.flatMap(emailId => {
+        const row = rows.find(item => item.id === emailId)!;
+        return Object.hasOwn(row.mailboxIds, mailboxId) ? [{ emailId, conversationId: row.threadId, subject: (row.subject ?? '').slice(0, 400) }] : [];
+      }) };
     },
     async related(input: z.infer<typeof inboxZeroMailContract.inboxZeroRelated.input>) {
       const client = await connect(input.accountId);
@@ -264,7 +276,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     async standing(input: z.infer<typeof inboxZeroMailContract.inboxZeroStandingSource.input>, verifiedAccountId: string) {
       const client = await connect(verifiedAccountId);
       const exactInput = { accountId: client.accountId, emailId: input.emailId };
-      const { mailboxIds, version, identity } = await singleObservation(client, exactInput);
+      const { mailboxIds, version, identity, primary } = await singleObservation(client, exactInput);
       const { boxes, inbox } = await client.mailboxes();
       const expectedMailboxIds = input.paths.map(path => {
         const matches = [...boxes.values()].filter(box => reviewable(box.role) && (path === 'Inbox' ? box.id === inbox : box.path === path));
@@ -272,7 +284,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
         return matches[0].id;
       });
       if (new Set(expectedMailboxIds).size !== expectedMailboxIds.length) invalid('ambiguous_mailbox');
-      return { ...exactInput, mailboxIds, version, identity, expectedMailboxIds };
+      return { ...exactInput, mailboxIds, version, identity, conversationId: primary.threadId, expectedMailboxIds };
     },
     async archive(input: ArchivePlan & { reconcile: boolean }): Promise<z.infer<typeof archiveResult>> {
       let dispatched = input.reconcile;

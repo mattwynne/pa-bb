@@ -4,9 +4,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isRelativePath, providerPath, vaultChoices, vaultScope } from './vaults.ts';
 
 export const noVault = '__none__';
-const keys = ['rulesFolder', 'logFolder', 'referenceFolder'] as const;
+const keys = ['rulesFolder', 'logFolder'] as const;
 const previous = z.object({ vaultId: z.string(), rulesFolder: z.string().default(''),
-  logFolder: z.string().default(''), referenceFolder: z.string().default('') });
+  logFolder: z.string().default('') });
 export type Folders = Pick<z.infer<typeof previous>, typeof keys[number]>;
 export const upgradeKey = 'vault-picker-upgrade-v1';
 
@@ -26,7 +26,7 @@ export async function previousSettings(bb: BbPluginApi) {
 
   const field = (label: string) => ({ type: 'string' as const, label, default: '' });
   const raw = bb.settings.define({ vaultId: field('Obsidian vault'), rulesFolder: field('Rules folder'),
-    logFolder: field('Decision log folder'), referenceFolder: field('Reference notes folder') });
+    logFolder: field('Decision log folder') });
   await bb.storage.kv.set(upgradeKey, previous.parse(await raw.get()));
   // Declarations are fixed for the lifetime of a plugin instance. Finish the
   // one-time cold upgrade with the normal picker after the factory returns.
@@ -53,9 +53,9 @@ export function migrateFolders(selection: string, folders: Folders, vaults: { va
   const vault = candidates[0].vaultId;
   const { root } = vaultScope(vault);
   const relative = (path: string) => path && root ? path.slice(root.length + 1) : path;
-  const [rulesFolder, logFolder, referenceFolder] = paths.map(relative);
-  if (![rulesFolder, logFolder, referenceFolder].every(path => !path || isRelativePath(path))) return;
-  return { vault, rulesFolder, logFolder, referenceFolder };
+  const [rulesFolder, logFolder] = paths.map(relative);
+  if (![rulesFolder, logFolder].every(path => !path || isRelativePath(path))) return;
+  return { vault, rulesFolder, logFolder };
 }
 
 // On a cold stock BB start the picker can load before Obsidian. Give the host
