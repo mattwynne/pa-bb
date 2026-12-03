@@ -28,7 +28,7 @@ Move the exact source email to Trash only when an unsubscribe request was sent o
 | `in_progress` | Wait for the child, then apply this table to its final result |
 | `needs_user` (including `one_click_signature_unverified`), `unavailable`, an error, or a blocked child | Keep it |
 
-When you keep it, say so, and explain that the user still needs it for a manual unsubscribe. Link the original message with its provider link when available. Stop there and do not make the step 3 offer.
+When you keep it, say so, and explain that the user still needs it for a manual unsubscribe. Link the original message with its provider link when available. Then continue to step 3.
 
 To delete:
 
@@ -39,7 +39,7 @@ Read the email back and confirm it is in Trash. If the move fails or its outcome
 
 ## 3. Offer to archive the sender's other mail
 
-This step is only an offer. Never archive in bulk without the user's explicit yes to the stated count and address.
+Make this offer every time, whether the source email was trashed or kept. This step is only an offer. Never archive in bulk without the user's explicit yes to the stated count and address.
 
 1. Take the exact sender address from the source email's From header. If it has no single clear address, say so and skip the offer.
 2. Search for other mail from that exact address that is still in Inbox or Screener. For Fastmail, search `from:<address> in:Inbox`, and `from:<address> in:Screener` when the account has a Screener mailbox. For Gmail, search `from:<address> in:inbox`. Follow every page cursor. Keep only results whose From address matches exactly, ignoring case, and exclude the source email.
