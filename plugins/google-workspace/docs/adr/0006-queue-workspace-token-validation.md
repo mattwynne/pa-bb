@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 
-Status: accepted
+Status: superseded by [ADR 0007](0007-limit-workspace-calls-in-bb.md)
 
 Builds on [ADR 0004: Use Workspace MCP behind a thin Google Workspace plugin](../../../../docs/adrs/0004-google-workspace-mcp.md).
 
