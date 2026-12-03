@@ -21,11 +21,25 @@ export function addDays(date: string, days: number) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * day).toISOString().slice(0, 10);
 }
 
+const localClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/Vancouver', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
 export function vancouverTime(at: number) {
   const time = at >= permanentOffset
     ? new Date(at - 7 * hour).toISOString().slice(11, 16)
-    : new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Vancouver', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+    : localClock.format(at);
   return vancouverDate(at) + ' ' + time;
+}
+
+export function vancouverRepeatedOffset(at: number, local = vancouverTime(at)) {
+  if (at >= permanentOffset) return undefined;
+  if (vancouverTime(at + hour) !== local && vancouverTime(at - hour) !== local) return undefined;
+  const utcMinute = Math.floor(at / 60_000) * 60_000;
+  const minutes = (Date.parse(local.replace(' ', 'T') + ':00Z') - utcMinute) / 60_000;
+  const magnitude = Math.abs(minutes);
+  return 'UTC' + (minutes < 0 ? '−' : '+') + String(Math.floor(magnitude / 60)).padStart(2, '0') +
+    ':' + String(magnitude % 60).padStart(2, '0');
 }
 
 export function wallTime(value: string, timeZone: string) {

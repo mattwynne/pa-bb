@@ -39,6 +39,7 @@
 .iz-history-tile[aria-pressed="false"] .iz-history-folder > span { opacity: .45; }
 .iz-history-tile-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; line-height: 1.15; }
 .iz-history-tile-value > strong { font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.iz-history-unavailable { font-size: 13px; font-weight: 500; }
 .iz-history-tile-value > abbr { color: var(--muted-foreground); font-size: 11px; text-decoration: none; }
 .iz-history-delta { flex-basis: 100%; }
 .iz-history-chart { display: block; width: 100%; height: 284px; touch-action: pan-y; user-select: none; cursor: crosshair; }

@@ -1,4 +1,4 @@
-import { samplePeriod, type Counts } from './history-contract.ts';
+import { folderNames, samplePeriod, type Counts } from './history-contract.ts';
 import { vancouverDate } from './vancouver.ts';
 
 export type Folder = keyof Counts;
@@ -15,7 +15,7 @@ export function stackSample(sample: Observation, shown: readonly Folder[]) {
   let total = 0;
   for (const folder of shown) {
     const value = chartValue(sample, folder);
-    if (value === null) return null;
+    if (value === null) break;
     bands.push({ bottom: total, top: total + value });
     total += value;
   }
@@ -40,34 +40,55 @@ function timeGap(samples: readonly Observation[], index: number) {
   return later.capturedAt - earlier.capturedAt > 3 * cadence;
 }
 
-export function stackSegments(samples: readonly Observation[], shown: readonly Folder[]) {
-  type Stack = NonNullable<ReturnType<typeof stackSample>>;
-  const segments: Stack[][] = [];
-  let current: Stack[] | undefined;
-  for (const [index, sample] of samples.entries()) {
-    const point = stackSample(sample, shown);
-    if (!point) { current = undefined; continue; }
-    if (!current || timeGap(samples, index)) {
-      current = [];
-      segments.push(current);
-    }
-    current.push(point);
+type Stack = ReturnType<typeof stackSample>;
+type BandPoint = { sample: Observation; band: Stack['bands'][number] };
+export type HistoryBounds = { from: number; to: number };
+
+export function plotHistory(samples: readonly Observation[], shown: readonly Folder[], daily: boolean) {
+  let archiveMinimum: number | null = null;
+  for (const sample of samples) {
+    const value = chartValue(sample, 'Archive');
+    if (value !== null) archiveMinimum = Math.min(archiveMinimum ?? value, value);
   }
-  return segments;
+  const archiveAvailable = archiveMinimum !== null;
+  const selected = archiveAvailable ? shown : shown.filter(folder => folder !== 'Archive');
+  const folders = selected.length ? selected : folderNames.filter(folder => folder !== 'Archive');
+  const stacks = samples.map(sample => stackSample(sample, folders));
+  const points = daily ? dailyRepresentatives(stacks) : samples;
+  const retained = daily ? new Set(points) : undefined;
+  const breaks = samples.map((_, index) => index > 0 && timeGap(samples, index));
+  const series = folders.map((folder, bandIndex) => {
+    const segments: BandPoint[][] = [];
+    let current: BandPoint[] | undefined;
+    for (const [index, { sample, bands }] of stacks.entries()) {
+      const band = bands[bandIndex];
+      // Run boundaries come from the original samples, even if those samples
+      // are omitted by daily reduction.
+      if (!band || breaks[index]) current = undefined;
+      if (!band || (retained && !retained.has(sample))) continue;
+      if (!current) {
+        current = [];
+        segments.push(current);
+      }
+      current.push({ sample, band });
+    }
+    return { folder, segments };
+  });
+  const maximum = stacks.reduce((max, stack) => Math.max(max, stack.total), 0);
+  const axis = countAxis(folders.includes('Archive') ? archiveMinimum : null, maximum);
+  return { archiveAvailable, folders, axis, points, series, deltas: rangeDeltas(samples, folderNames) };
 }
 
-export function dailyLiveSamples<T extends Observation>(samples: readonly T[]): T[] {
-  const latest = new Map<string, T>();
-  const days = samples.map(sample => {
-    if (sample.historical) return null;
-    const date = vancouverDate(sample.capturedAt);
-    latest.set(date, sample);
-    return date;
-  });
-  return samples.filter((sample, index) => {
-    const date = days[index];
-    return date === null || latest.get(date) === sample;
-  });
+function dailyRepresentatives(stacks: readonly Stack[]) {
+  const daily = new Map<string, Stack>();
+  for (const stack of stacks) {
+    if (stack.sample.historical || !stack.bands.length) continue;
+    const date = vancouverDate(stack.sample.capturedAt);
+    // Prefer the observation with the most usable bands, then the latest.
+    if (stack.bands.length >= (daily.get(date)?.bands.length ?? 0)) daily.set(date, stack);
+  }
+  const retained = new Set(daily.values());
+  return stacks.filter(stack => stack.sample.historical ? stack.bands.length > 0 : retained.has(stack)).map(stack => stack.sample);
 }
 
 export function countAxis(archiveMinimum: number | null, maximum: number) {
@@ -82,16 +103,33 @@ export function countAxis(archiveMinimum: number | null, maximum: number) {
   return { min, max, ticks };
 }
 
-export function nearestSample(samples: readonly Observation[], at: number) {
-  if (!samples.length) return -1;
+function sampleLowerBound(samples: readonly Observation[], at: number) {
   let low = 0;
-  let high = samples.length - 1;
+  let high = samples.length;
   while (low < high) {
     const mid = Math.floor((low + high) / 2);
     if (samples[mid].capturedAt < at) low = mid + 1;
     else high = mid;
   }
-  return low > 0 && at - samples[low - 1].capturedAt <= samples[low].capturedAt - at ? low - 1 : low;
+  return low;
+}
+
+export function exactSample(samples: readonly Observation[], at: number) {
+  const index = sampleLowerBound(samples, at);
+  return samples[index]?.capturedAt === at ? index : -1;
+}
+
+export function nearestSample(samples: readonly Observation[], at: number) {
+  if (!samples.length) return -1;
+  const index = Math.min(samples.length - 1, sampleLowerBound(samples, at));
+  return index > 0 && at - samples[index - 1].capturedAt <= samples[index].capturedAt - at ? index - 1 : index;
+}
+
+export function brushBounds(samples: readonly Observation[], bounds: HistoryBounds, start: number, end: number) {
+  const from = Math.max(bounds.from, Math.min(start, end));
+  const to = Math.min(bounds.to, Math.max(start, end));
+  if (from >= to || sampleLowerBound(samples, to) - sampleLowerBound(samples, from) < 2) return undefined;
+  return { from, to };
 }
 
 export function rangeDeltas(samples: readonly Observation[], folders: readonly Folder[]) {
