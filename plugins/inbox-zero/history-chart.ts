@@ -1,9 +1,9 @@
 import { folderNames, samplePeriod, type Counts } from './history-contract.ts';
 
-type Observation = { capturedAt: number; counts: Counts; archiveLowerBound?: number };
+type Observation = { capturedAt: number; counts: Counts; archiveEstimate?: number };
 
 export function chartValue(sample: Observation, folder: keyof Counts) {
-  return sample.counts[folder] ?? (folder === 'Archive' ? sample.archiveLowerBound ?? null : null);
+  return sample.counts[folder] ?? (folder === 'Archive' ? sample.archiveEstimate ?? null : null);
 }
 
 export function populationStack(sample: Observation) {

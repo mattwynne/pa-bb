@@ -74,10 +74,10 @@ function FolderGraph({ provenance, samples, from, to, mode, setMode }: {
               ctx.closePath(); ctx.fill();
             } else if (band.top > band.bottom) {
               ctx.globalAlpha = stack.complete ? 1 : 0.55;
-              if (index === 0 && samples[i].archiveLowerBound !== undefined) ctx.globalAlpha = 0.25;
+              if (index === 0 && samples[i].archiveEstimate !== undefined) ctx.globalAlpha = 0.25;
               ctx.fillRect(px - widthAtTime / 2, y(band.top), widthAtTime, y(band.bottom) - y(band.top));
               ctx.globalAlpha = 1;
-              if (index === 0 && samples[i].archiveLowerBound !== undefined) {
+              if (index === 0 && samples[i].archiveEstimate !== undefined) {
                 ctx.fillRect(px - widthAtTime / 2, y(band.top), widthAtTime, 2);
               }
             }
@@ -98,7 +98,7 @@ function FolderGraph({ provenance, samples, from, to, mode, setMode }: {
             const value = chartValue(sample, name);
             if (value === null) { prior = undefined; continue; }
             const time = sample.capturedAt;
-            if (name === 'Archive' && sample.archiveLowerBound !== undefined) {
+            if (name === 'Archive' && sample.archiveEstimate !== undefined) {
               const px = x(time), py = y(value);
               ctx.beginPath(); ctx.moveTo(px, py - 2); ctx.lineTo(px - 2, py + 2);
               ctx.lineTo(px + 2, py + 2); ctx.closePath(); ctx.stroke();
@@ -125,9 +125,9 @@ function FolderGraph({ provenance, samples, from, to, mode, setMode }: {
     </select></label>
     <p>{mode === 'stacked' ? 'Faded columns show partial totals.' :
       'Dots mark observations. Lines join consecutive live samples.'} Counts use a square-root scale.</p>
-    {provenance && samples.some(row => row.archiveLowerBound !== undefined) && <p>{mode === 'stacked'
-      ? 'Pale Archive bands with capped tops show historical lower bounds.'
-      : 'Open triangles show historical Archive lower bounds.'}</p>}
+    {provenance && samples.some(row => row.archiveEstimate !== undefined) && <p>{mode === 'stacked'
+      ? 'Pale Archive bands with capped tops show historical estimates.'
+      : 'Open triangles show historical Archive estimates.'}</p>}
     <div className="iz-history-legend" aria-label="Folder legend">
       {folderNames.map(name => <label className="iz-check" key={name}>
         {mode === 'trends' && <input type="checkbox" checked={shown.includes(name)} onChange={event => {
@@ -136,8 +136,8 @@ function FolderGraph({ provenance, samples, from, to, mode, setMode }: {
       </label>)}
     </div>
     <canvas ref={canvas} className="iz-history-canvas" aria-label={mode === 'stacked'
-      ? 'Stacked folder populations. Use the sample inspector for counts and lower bounds.'
-      : 'Individual folder trends. Use the sample inspector for counts and lower bounds.'}
+      ? 'Stacked folder populations. Use the sample inspector for measured counts and Archive estimates.'
+      : 'Individual folder trends. Use the sample inspector for measured counts and Archive estimates.'}
       onClick={event => {
         if (!samples.length) return;
         const rect = event.currentTarget.getBoundingClientRect();
@@ -153,12 +153,11 @@ function FolderGraph({ provenance, samples, from, to, mode, setMode }: {
       <p>{vancouverTime(chosen.capturedAt)} Vancouver time</p>
       {mode === 'stacked' && (() => {
         const stack = populationStack(chosen);
-        return <p>{chosen.archiveLowerBound !== undefined ? 'Total at least ' : stack.complete ? 'All five folders ' : 'Observed folders only '}{stack.total}</p>;
+        return <p>{chosen.archiveEstimate !== undefined ? 'Estimated subtotal ' : stack.complete ? 'All five folders ' : 'Observed folders only '}{stack.total}</p>;
       })()}
-      <ul className="iz-history-values">{folderNames.map(name => <li key={name}>{name === 'Archive' && chosen.archiveLowerBound !== undefined
-        ? 'Archive at least ' + chosen.archiveLowerBound + ' (lower bound)' : formatCount(name, chosen.counts[name])}</li>)}</ul>
-      {chosen.archiveLowerBound !== undefined && provenance && <p>Based on surviving Archive members as of {vancouverTime(Date.parse(provenance.asOf))} Vancouver time.
-        Only IMAP SAVEDATE values later than INTERNALDATE qualify. Earlier departures are unknown.</p>}
+      <ul className="iz-history-values">{folderNames.map(name => <li key={name}>{name === 'Archive' && chosen.archiveEstimate !== undefined
+        ? 'Archive estimate ' + chosen.archiveEstimate : formatCount(name, chosen.counts[name])}</li>)}</ul>
+      {chosen.archiveEstimate !== undefined && provenance && <p>The reconstruction counts distinct emails. A fixed adjustment aligns the last historical estimate with the first measured Archive count.</p>}
     </div>}
   </>;
 }
@@ -192,7 +191,7 @@ export function HistoryPanel() {
   const to = range === 'Custom' ? custom.to : today;
   const valid = from && to && from <= to;
   const source = series?.id, last = series?.last;
-  const key = [source, series?.archiveAsOf, from, to].join('/');
+  const key = [source, series?.archiveAsOf, series?.archiveOffset, from, to].join('/');
   useEffect(() => {
     if (!source || !valid) return;
     let active = true;

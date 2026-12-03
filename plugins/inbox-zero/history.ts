@@ -1,6 +1,6 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { archiveBackfill, archiveProvenance, folderCounts, historyRpc, parseHistory, folderNames, samplePeriod, type Counts } from './history-contract.ts';
+import { archiveBackfill, archiveProvenance, distinctArchive, folderCounts, historyRpc, parseHistory, folderNames, samplePeriod, type Counts } from './history-contract.ts';
 
 const importSource = 'imported';
 const countSnapshot = z.strictObject({ accountId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/), counts: folderCounts });
@@ -19,6 +19,9 @@ export function folderHistory(storage: BbPluginApi['storage']) {
     source TEXT PRIMARY KEY, provenance TEXT NOT NULL
   ); CREATE TABLE IF NOT EXISTS inbox_zero_archive_bound_samples (
     source TEXT NOT NULL, captured_at INTEGER NOT NULL, minimum INTEGER NOT NULL,
+    PRIMARY KEY(source, captured_at)
+  ); CREATE TABLE IF NOT EXISTS inbox_zero_archive_distinct (
+    source TEXT NOT NULL, captured_at INTEGER NOT NULL, emails INTEGER NOT NULL, as_of TEXT NOT NULL,
     PRIMARY KEY(source, captured_at)
   )`);
   // The legacy file has no account field. Bind only when the saved live history
@@ -61,7 +64,43 @@ export function folderHistory(storage: BbPluginApi['storage']) {
     }
     return { added, existing: rows.size - added };
   }
+  function calibration(source: string) {
+    return db.prepare(`WITH first_live AS (
+      SELECT captured_at, json_extract(counts, '$.Archive') AS measured FROM inbox_zero_folder_history
+      WHERE source = ? AND json_extract(counts, '$.Archive') IS NOT NULL ORDER BY captured_at LIMIT 1
+    ) SELECT measured - emails AS archiveOffset, as_of AS distinctAsOf
+      FROM first_live JOIN inbox_zero_archive_distinct d ON d.captured_at < first_live.captured_at
+      WHERE d.source = ? ORDER BY d.captured_at DESC LIMIT 1`).get(source, source) as
+      { archiveOffset: number; distinctAsOf: string } | undefined;
+  }
   return {
+    applyDistinctArchive(input: unknown) {
+      const { source, asOf, observations } = distinctArchive.parse(input);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const raw = db.prepare(`SELECT b.captured_at AS at, b.minimum, d.emails, d.as_of AS asOf
+          FROM inbox_zero_archive_bound_samples b LEFT JOIN inbox_zero_archive_distinct d
+          USING (source, captured_at) WHERE b.source = ? ORDER BY b.captured_at`).all(source) as
+          { at: number; minimum: number; emails: number | null; asOf: string | null }[];
+        if (source !== boundAccount() || raw.length !== observations.length)
+          throw new Error('Archive reconstruction does not match the bound timeline.');
+        const insert = db.prepare('INSERT INTO inbox_zero_archive_distinct VALUES (?, ?, ?, ?)');
+        let added = 0;
+        for (const [i, { capturedAt, archiveLowerBound, distinctEmails }] of observations.entries()) {
+          const prior = raw[i];
+          if (capturedAt !== prior.at || archiveLowerBound !== prior.minimum || distinctEmails > prior.minimum ||
+              capturedAt > Date.parse(asOf) || (i > 0 && distinctEmails < observations[i - 1].distinctEmails) ||
+              (prior.emails !== null && (distinctEmails !== prior.emails || asOf !== prior.asOf)))
+            throw new Error('Conflicting Archive reconstruction.');
+          if (prior.emails === null) { insert.run(source, capturedAt, distinctEmails, asOf); added++; }
+        }
+        db.exec('COMMIT');
+        return { added, existing: raw.length - added };
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
     applyArchiveBounds(input: unknown) {
       const { source, observations, ...metadata } = archiveBackfill.parse(input);
       const provenance = JSON.stringify(metadata);
@@ -102,13 +141,13 @@ export function folderHistory(storage: BbPluginApi['storage']) {
         LEFT JOIN inbox_zero_archive_bounds bounds ON bounds.source = series.id ORDER BY last DESC, id`)
         .all(boundAccount() ?? null) as { id: string; first: number; last: number; archiveAsOf: string | null }[];
       return historyRpc.historySources.output.parse(rows.map(({ archiveAsOf, ...series }) =>
-        archiveAsOf ? { ...series, archiveAsOf } : series));
+        archiveAsOf ? { ...series, archiveAsOf, archiveOffset: calibration(series.id)?.archiveOffset } : series));
     },
     read({ source, from, to, limit = 10000 }: z.infer<typeof historyRpc.historyRead.input>) {
       const combined = source === boundAccount();
       const query = db.prepare(`SELECT captured_at AS capturedAt, counts FROM inbox_zero_folder_history
         WHERE source = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at LIMIT ?`);
-      type Sample = { capturedAt: number; counts: Counts; historical?: true; archiveLowerBound?: number };
+      type Sample = { capturedAt: number; counts: Counts; historical?: true; archiveLowerBound?: number; archiveDistinctEmails?: number; archiveEstimate?: number };
       const samples = new Map<number, Sample>();
       for (const id of combined ? [importSource, source] : [source]) {
         for (const row of query.all(id, from, to, limit + 1) as { capturedAt: number; counts: string }[]) {
@@ -123,16 +162,22 @@ export function folderHistory(storage: BbPluginApi['storage']) {
       const page = sorted.slice(0, limit);
       const evidence = combined && db.prepare('SELECT provenance FROM inbox_zero_archive_bounds WHERE source = ?')
         .get(source) as { provenance: string } | undefined;
+      const anchor = evidence ? calibration(source) : undefined;
       if (evidence && page.length) {
-        const bounds = db.prepare(`SELECT captured_at AS at, minimum FROM inbox_zero_archive_bound_samples
-          WHERE source = ? AND captured_at BETWEEN ? AND ?`).all(source, from, page[page.length - 1].capturedAt) as
-          { at: number; minimum: number }[];
-        for (const { at, minimum } of bounds) {
+        const bounds = db.prepare(`SELECT captured_at AS at, minimum, emails FROM inbox_zero_archive_bound_samples
+          LEFT JOIN inbox_zero_archive_distinct USING (source, captured_at) WHERE source = ? AND captured_at BETWEEN ? AND ?`).all(source, from, page[page.length - 1].capturedAt) as
+          { at: number; minimum: number; emails: number | null }[];
+        for (const { at, minimum, emails } of bounds) {
           const sample = samples.get(at);
-          if (sample?.counts.Archive === null) sample.archiveLowerBound = minimum;
+          if (sample?.counts.Archive !== null) continue;
+          sample.archiveLowerBound = minimum;
+          if (emails !== null) {
+            sample.archiveDistinctEmails = emails;
+            if (anchor && emails + anchor.archiveOffset >= 0) sample.archiveEstimate = emails + anchor.archiveOffset;
+          }
         }
       }
-      return { samples: page, truncated: sorted.length > limit,
+      return { ...anchor, samples: page, truncated: sorted.length > limit,
         ...(evidence ? { archiveProvenance: archiveProvenance.parse(JSON.parse(evidence.provenance)) } : {}) };
     },
     collect(snapshot: z.infer<typeof countSnapshot>, capturedAt: number) {
@@ -183,6 +228,14 @@ export function registerFolderHistory(bb: BbPluginApi) {
   bb.rpc.register(historyRpc, {
     historySources: (_, context) => { requireClient(context); return history.sources(); },
     historyRead: (input, context) => { requireClient(context); return history.read(input); },
+    applyDistinctArchive: (input, context) => {
+      requireClient(context);
+      try { return history.applyDistinctArchive(input); }
+      catch {
+        bb.log.warn('Inbox Zero archive_distinct rejected');
+        throw new experimental_PluginRpcRefusal({ code: 'invalid', message: 'Check the account, cutoff counts and existing reconstruction.' });
+      }
+    },
     applyArchiveBounds: (input, context) => {
       requireClient(context);
       try { return history.applyArchiveBounds(input); }
@@ -197,7 +250,7 @@ export function registerFolderHistory(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'inbox_zero_folder_history',
     parameters: z.strictObject({ range: historyRpc.historyRead.input.optional() }),
-    description: 'List account timelines (latest first), or read one over [from,to) in epoch milliseconds. The bound account includes its backfill. archiveLowerBound is a survivor minimum with page-level archiveProvenance. counts contains measurements and nulls. If truncated, continue from the last capturedAt + 1 with the same to. Legacy source imported reads the original backfill.',
+    description: 'List account timelines (latest first), or read one over [from,to) in epoch milliseconds. The bound account includes its backfill. archiveEstimate is the chart estimate: archiveDistinctEmails plus the same-account archiveOffset. distinctAsOf dates the deduplicated reconstruction. The legacy archiveLowerBound counts copies. archiveProvenance describes that original audit. counts contains measurements and nulls. If truncated, continue from the last capturedAt + 1 with the same to. Legacy source imported reads the original backfill.',
     execute: ({ range }) => JSON.stringify(range ? history.read(range) : history.sources()),
   });
   bb.agents.registerTool({
