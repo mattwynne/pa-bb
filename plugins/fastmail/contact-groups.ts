@@ -56,6 +56,8 @@ export interface ContactGroupParams {
 	group?: string;
 	email?: string;
 	contactUid?: string;
+	expectedContact?: { uid: string; name: string; emails: string[] };
+	expectedGroups?: string[];
 	apply?: boolean;
 }
 
@@ -446,6 +448,22 @@ export class GroupService {
 		return cards;
 	}
 
+	async findExactContacts(email: string) {
+		const books = await this.books();
+		const [contacts, groups] = await Promise.all([
+			Promise.all(books.map(book => this.query(book, ["EMAIL"], email))),
+			Promise.all(books.map(book => this.query(book, ["KIND", "X-ADDRESSBOOKSERVER-KIND"], "group"))),
+		]);
+		return contacts.flat().filter(card => !card.isGroup && card.emails.some(address => caseFoldEquals(address, email)))
+			.map(card => {
+				const cardGroups = groups.flat().filter(group => group.isGroup);
+				const member = memberRef(card.uid);
+				return { uid: card.uid, name: card.name, emails: [...card.emails].sort(),
+					groupUids: cardGroups.filter(group => group.members.map(normalizedRef).includes(member)).map(group => group.uid),
+					compatibleGroupUids: cardGroups.filter(group => group.book === card.book).map(group => group.uid) };
+			});
+	}
+
 	async execute(params: ContactGroupParams): Promise<Record<string, any>> {
 		const { action, group, email, contactUid } = params;
 		const apply = params.apply === true;
@@ -491,6 +509,10 @@ export class GroupService {
 		if (contact.book !== selected.book) throw new ContactGroupsError("Contact and group are in different address books; refusing cross-book membership.");
 		const target = memberRef(contact.uid);
 		const memberships = groups.filter(candidate => candidate.members.map(normalizedRef).includes(target)).map(groupSummary);
+		if (params.expectedContact && (contact.uid !== params.expectedContact.uid || contact.name !== params.expectedContact.name ||
+			JSON.stringify([...contact.emails].sort()) !== JSON.stringify([...params.expectedContact.emails].sort()) ||
+			JSON.stringify(memberships.map(group => group.uid).sort()) !== JSON.stringify([...params.expectedGroups ?? []].sort())))
+			throw new ContactGroupsError("Contact or routing changed. Review the current membership.", "conflict");
 		Object.assign(result, {
 			contact: { uid: contact.uid, name: contact.name, emails: contact.emails },
 			isMember: selected.members.map(normalizedRef).includes(target),
@@ -508,6 +530,8 @@ export class GroupService {
 		if (!current.isGroup || current.uid !== selected.uid || current.name !== selected.name) {
 			throw new ContactGroupsError("Group identity changed; re-read before retrying.");
 		}
+		if (params.expectedContact && current.members.map(normalizedRef).includes(target) !== result.isMember)
+			throw new ContactGroupsError("Routing changed. Review the current membership.", "conflict");
 		const after = changeMembership(before, contact.uid, action);
 		Object.assign(result, {
 			group: groupSummary(current),

@@ -9,16 +9,17 @@ import { subscriptionOwnsSource, subscriptionStatusOf } from './subscriptions.ts
 import type { SubscriptionInspection } from './subscription-contract.ts';
 import { findingKey, originalKey, reviewPosition } from './review-navigation.ts';
 
-type Evidence = z.infer<typeof evidence>;
+type Evidence = z.infer<typeof evidence> & { previous?: { id: string; summary: string }[] };
 type Prepared = Finding & Pick<Decision, 'related' | 'suggestedTarget' | 'suggestedCalendar' | 'destinationScout' | 'groundedGrouping'>;
 type RecoveryPreview = z.infer<typeof recoveryPreview>;
 type Ref = { id: string; revision: number };
 type Standing = z.infer<typeof import('./review-contract.ts').standing>;
 type Manual = z.infer<typeof reviewRpc.reviewRecord.input>;
 export type ReviewPorts = {
+  commandReview?: true;
   queue(scope: Scope, offset: number): Promise<string[]>;
   evidence(accountId: string, emailId: string): Promise<Evidence>;
-  readOriginal(accountId: string, emailId: string): Promise<MailSource & { original: import('./review-state.ts').Original }>;
+  readOriginal(accountId: string, emailId: string): Promise<MailSource & { original: import('./review-state.ts').Original; sender?: string }>;
   readSource(accountId: string, emailId: string): Promise<MailSource>;
   investigate(input: Evidence, signal: AbortSignal): Promise<Finding[] | null>;
   thread(requestId: string, spawn: boolean): Promise<string | undefined>;
@@ -191,6 +192,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const value = record(data, account, emailId);
       const original = value?.originals?.find(mail => mail.id === emailId);
       return { emailId, scout: value?.scout ?? 'pending', ...(original ? { original } : {}),
+        ...(value?.commandReview ? { commandReview: true as const } : {}), ...(value?.coverage ? { coverage: value.coverage } : {}),
         ...(subscriptionOwnsSource(value) ? { subscriptionBlocked: true as const } : {}),
         ...(value?.thread?.threadId ? { threadId: value.thread.threadId } : {}),
         ...(value?.paperwork && value.paperwork.plan.destMailboxId !== selected!.mailboxId ? { paperwork: value.paperwork.status } : {}),
@@ -205,10 +207,12 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         ...(!scouting && !current && !canFetch ? { end: data.batch === 'unavailable' ? 'incomplete' as const
           : first ? 'outstanding' as const : 'clear' as const } : {}),
       },
-      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId, hints, related, suggestedTarget, destinationScout, suggestedCalendar, acknowledged }) => {
+      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId, hints, related, suggestedTarget, destinationScout, suggestedCalendar, acknowledged, commands, changes, parent }) => {
         const priorTarget = state === 'open' ? previousCapture(data, { id, revision })?.[1].target : undefined;
         return {
           id, revision, state, summary, sourceIds,
+          ...(commands ? { commands } : {}), ...(changes ? { changes } : {}),
+          ...(record(data, account, parent)?.coverage ? { coverage: record(data, account, parent)!.coverage } : {}),
           ...(uncertainty ? { uncertainty } : {}), ...(action ? { action } : {}),
           ...(hints ? { hints } : {}), ...(related ? { related } : {}), ...(suggestedTarget ? { suggestedTarget } : {}),
           ...(destinationScout ? { destinationScout } : {}),
@@ -295,6 +299,9 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         throw new Error('A finding cites email outside the reviewed evidence.');
       const invitation = item.hints?.calendar?.invitationSourceId;
       if (invitation && !item.sourceIds.includes(invitation)) throw new Error('A calendar suggestion must cite the exact invitation.');
+      if (item.commands?.some(command => new Set(command.sourceIds).size !== command.sourceIds.length ||
+          command.sourceIds.some(id => !item.sourceIds.includes(id))))
+        throw new Error('A command cites email outside the finding.');
       return item;
     });
   }
@@ -354,7 +361,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const grounded = phrase && phrase.length >= 8 && !item.uncertainty && item.sourceIds.every(id =>
         source.messages.some(mail => mail.id === id && groupingSubject(mail.subject + ' ' + mail.text).includes(phrase)));
       prepared.push({ ...item, ...(grounded ? { groundedGrouping: true as const } : {}),
-        ...(related ? { related } : {}), ...await suggestContext(scope.accountId, item, source.messages) });
+        ...(related ? { related } : {}), ...(!item.commands ? await suggestContext(scope.accountId, item, source.messages) : {}) });
     }
     return prepared;
   }
@@ -370,14 +377,22 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     candidates.sort((a, b) => order.get(a.sourceIds[0])! - order.get(b.sourceIds[0])!);
     for (const item of candidates) {
       const hints = item.hints!;
+      const sender = record(data, scope.accountId, item.parent)?.sender;
+      if (item.commands && !sender) continue;
       const key = JSON.stringify([hints.grouping!.purpose, groupingSubject(hints.grouping!.subject),
-        hints.kind, hints.calendar?.proposedStart, hints.projectTitle, hints.areaTitle]);
+        hints.kind, hints.calendar?.proposedStart, hints.projectTitle, hints.areaTitle, sender,
+        item.commands?.map(({ sourceIds: _sources, ...command }) => command)]);
       const earlier = grouped.get(key);
       if (!earlier) { grouped.set(key, item); continue; }
       const sources = [...new Set([...earlier.sourceIds, ...item.sourceIds])];
       // Overlapping findings may represent separate work on the same email.
-      if (sources.length !== earlier.sourceIds.length + item.sourceIds.length || sources.length > 5) continue;
+      if (sources.length !== earlier.sourceIds.length + item.sourceIds.length || sources.length > (item.commands ? 100 : 5)) continue;
       earlier.sourceIds = sources;
+      if (earlier.commands && item.commands) {
+        earlier.commands = earlier.commands.map((command, index) => ({
+          ...command, sourceIds: [...new Set([...command.sourceIds, ...item.commands![index].sourceIds])],
+        }));
+      }
       earlier.revision++;
       item.superseded = true;
       if (data.navigation?.cursor === findingKey(item.id)) data.navigation.cursor = findingKey(earlier.id);
@@ -486,7 +501,8 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       if (entry.standing && (entry.standing.status === 'queued' || awaitingEvidence(entry.standing.status))) {
         entry.scout = 'failed'; store.save(data); return false;
       }
-      const previous = entry.scout === 'complete';
+      const previous = entry.scout === 'complete' && (!ports.commandReview || entry.commandReview === true);
+      if (ports.commandReview) entry.commandReview = true;
       entry.scout = 'running';
       entry.scoutId = scoutId;
       entry.mailboxId = scope.mailboxId;
@@ -499,28 +515,46 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     let subscription: SubscriptionInspection | undefined;
     try {
       const seen = await ports.evidence(scope.accountId, id);
-      if (seen.accountId !== scope.accountId || seen.emailId !== id || !seen.mailboxIds.includes(scope.mailboxId) || !seen.messages.some(mail => mail.id === id))
+      if (seen.accountId !== scope.accountId || seen.emailId !== id || !seen.mailboxIds.includes(scope.mailboxId))
         throw new Error('Missing scoped evidence');
+      if (!seen.messages.some(mail => mail.id === id)) {
+        await exclusive(() => {
+          const data = store.read();
+          const entry = record(data, scope.accountId, id);
+          if (data.round !== round || entry?.scoutId !== scoutId) return;
+          entry.coverage = seen.coverage;
+          store.save(data);
+        });
+        throw new Error('Original body unavailable');
+      }
       const proceed = await exclusive(() => {
         const data = store.read();
         const entry = record(data, scope.accountId, id);
         if (entry?.scoutId !== scoutId || data.round !== round || request.aborted) return null;
-        const unchanged = (admitted.previous && entry.evidence?.version === seen.version) || seen.messages.some(mail => {
+        const unchanged = (admitted.previous && entry.evidence?.version === seen.version &&
+          entry.coverage?.incomplete === seen.coverage?.incomplete) || seen.messages.some(mail => {
           if (mail.id === id) return false;
           const related = record(data, scope.accountId, mail.id);
-          return related?.scout === 'complete' && related.evidence?.version === seen.version;
+          return related?.scout === 'complete' && related.evidence?.version === seen.version &&
+            (!ports.commandReview || related.commandReview === true) && related.coverage?.incomplete === seen.coverage?.incomplete;
         });
         for (const { text: _text, ...mail } of seen.messages) {
           const related = own(data, scope.accountId, mail.id);
-          reopen(data, scope.accountId, mail.id, seen.version);
+          if (!ports.commandReview) reopen(data, scope.accountId, mail.id, seen.version);
           if (related.evidence?.version && related.evidence.version !== seen.version && mail.id !== id) related.scout = 'pending';
           related.originals = [mail];
           related.observedVersion = seen.version;
         }
         const { messages: _messages, ...facts } = seen;
         entry.evidence = facts;
+        entry.sender = seen.sender;
+        entry.coverage = seen.coverage;
+        entry.conversationIds = seen.messages.map(mail => mail.id);
+        const previous = [...new Map(seen.messages.flatMap(mail => linked(data, scope.accountId, mail.id))
+          .filter(item => (item.commands || item.effectId || item.hints) && item.sourceIds.every(id => seen.messages.some(mail => mail.id === id)))
+          .map(item => [item.id, { id: item.id, summary: item.summary }])).values()].slice(-8);
         store.save(data);
-        return { unchanged, existing: unchanged ? linked(data, scope.accountId, id) : [] };
+        return { unchanged, previous, existing: unchanged ? linked(data, scope.accountId, id) : [] };
       });
       if (proceed?.unchanged) {
         const candidates = proceed.existing.filter(item => !item.related &&
@@ -551,7 +585,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         const key = scope.accountId + ':' + seen.version;
         let investigation = investigations.get(key);
         if (!investigation) {
-          investigation = ports.investigate(seen, request);
+          investigation = ports.investigate({ ...seen, previous: proceed.previous }, request);
           investigations.set(key, investigation);
         }
         const result = await investigation;
@@ -569,6 +603,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
             if (entry?.scoutId !== scoutId || data.round !== round || !snapshot.mailboxIds.includes(scope.mailboxId)) return;
             entry.originals = [snapshot.original];
             entry.individualVersion = snapshot.identity;
+            entry.sender = snapshot.sender;
             store.save(data);
           });
         } catch {
@@ -602,6 +637,27 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         entry.subscriptionInReview = true;
       if (entry.scout === 'complete' && next) {
         for (const item of next) {
+          const matching = item.commands ? Object.values(data.decisions).filter(before =>
+            before.accountId === scope.accountId && !before.superseded && before.commands &&
+            groupingSubject(before.summary) === groupingSubject(item.summary) &&
+            before.sourceIds.some(id => item.sourceIds.includes(id))) : [];
+          const prior = item.updates ? data.decisions[item.updates] : matching.length === 1 ? matching[0] : undefined;
+          if (prior && !prior.superseded && prior.accountId === scope.accountId &&
+              prior.sourceIds.some(id => entry.conversationIds?.includes(id)) && !entry.coverage?.incomplete) {
+            const old = new Set(prior.sourceIds);
+            const newOriginals = originals(data, scope.accountId, (entry.conversationIds ?? []).filter(id => !old.has(id) &&
+              item.sourceIds.includes(id)));
+            if (prior.summary === item.summary && !newOriginals.length && JSON.stringify(prior.commands) === JSON.stringify(item.commands)) continue;
+            Object.assign(prior, item, { revision: prior.revision + 1, state: 'open', parent: id,
+              changes: { previous: prior.summary, newOriginals } });
+            if (!item.related) delete prior.related;
+            delete prior.suggestedTarget;
+            delete prior.destinationScout;
+            delete prior.suggestedCalendar;
+            delete prior.effectId;
+            delete prior.updates;
+            continue;
+          }
           const duplicate = Object.values(data.decisions).some(prior =>
             prior.accountId === scope.accountId && !prior.superseded &&
             prior.summary === item.summary && prior.action === item.action &&
@@ -809,6 +865,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       if (canCheck()) await dispatchArchive(data, entry, prior, true);
       return;
     }
+    if (entry.commandReview && prior?.status !== 'queued') return;
     if (subscriptionOwnsSource(entry) || (prior && ['confirmed', 'skipped', 'permanent', 'retained'].includes(prior.status))) return;
     const refs = dependencies(data, accountId, id, entry);
     if (!refs || !entry.evidence || !entry.mailboxId) {
@@ -832,6 +889,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     const scope = data.selected;
     if (!scope || !inRound(data, emailId) || !ports.mailFolders) throw new Error('Choose an original in the current review folder.');
     const entry = record(data, scope.accountId, emailId);
+    if (entry?.commandReview) throw new Error('Use sender routing and explicit Archive in command review.');
     if (!entry || entry.scout === 'running' || subscriptionOwnsSource(entry) || entry.retainMail || captureBlocked(data, scope.accountId, [emailId]) ||
         [entry.archive, entry.standing, entry.paperwork].some(effect => effect && (awaitingEvidence(effect.status) || effect.status === 'queued')))
       throw new Error('Review existing operations on this original first.');
@@ -970,8 +1028,10 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       for (const [account, entries] of Object.entries(data.sources)) {
         for (const [id, entry] of Object.entries(entries)) {
           if (entry.thread?.threadId !== threadId) continue;
-          return { originals: entry.originals ?? (entry.subscription?.original ? [entry.subscription.original] : []), scout: entry.scout,
-            findings: linked(data, fromKey(account), fromKey(id)).map(({ summary, uncertainty, action }) => ({ summary, uncertainty, action })) };
+          const items = linked(data, fromKey(account), fromKey(id));
+          const links = originals(data, fromKey(account), [...new Set([fromKey(id), ...(entry.conversationIds ?? []), ...items.flatMap(item => item.sourceIds)])]);
+          return { originals: links.length ? links : entry.subscription?.original ? [entry.subscription.original] : [], scout: entry.scout,
+            findings: items.map(({ summary, uncertainty, action, commands, changes }) => ({ summary, uncertainty, action, commands, changes })) };
         }
       }
       return { status: 'unavailable' };
@@ -1112,6 +1172,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     approve: ({ id, revision, target, action, correction, project, additionalAction }: Approval) => exclusive(async () => {
       const data = store.read();
       const item = requireDecision(data, { id, revision });
+      if (item.commands) throw new Error('Review and approve the selected commands.');
       if (item.related) throw new Error('Review the possible related originals before approving this action.');
       if (captureBlocked(data, item.accountId, item.sourceIds, item.id))
         throw new Error('A linked capture is still awaiting verification. Resolve it before approving another.');
@@ -1162,6 +1223,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     dismiss: (ref: Ref) => exclusive(async () => {
       const data = store.read();
       const item = requireDecision(data, ref);
+      if (item.commands) throw new Error('Use Next to leave the proposals and Archive when review is complete.');
       if (item.related) throw new Error('Review the possible related originals before settling this decision.');
       if (captureBlocked(data, item.accountId, item.sourceIds, item.id))
         throw new Error('A linked capture is still awaiting verification.');

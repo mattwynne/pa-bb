@@ -9,6 +9,9 @@ import { registerCalendarReference } from './reference-calendar-registration.ts'
 import { registerReply } from './reply-registration.ts';
 import { registerRelated } from './related-registration.ts';
 import { registerSubscriptions } from './subscriptions.ts';
+import { commandAdapters } from './command-adapters.ts';
+import { reviewCommandService } from './commands.ts';
+import { registerCommands } from './command-registration.ts';
 
 const empty = z.object({}).strict();
 export function registerReview(bb: BbPluginApi, settings: {
@@ -25,6 +28,11 @@ export function registerReview(bb: BbPluginApi, settings: {
   }, async () => { const prefs = await settings.get(); return { vaultId: prefs.vaultId ?? '', referenceFolder: prefs.referenceFolder }; });
   const store = sqliteReviewStore(bb.storage);
   const service = reviewService(store, adapters.ports);
+  const commandPorts = commandAdapters(bb, lifetime.signal, async () => {
+    const prefs = await settings.get();
+    return { vaultId: prefs.vaultId ?? '', referenceFolder: prefs.referenceFolder };
+  });
+  registerCommands(bb, reviewCommandService(store, service.withReviewLock, adapters.ports, commandPorts));
   registerSubscriptions(bb, store, service.withReviewLock, adapters.ports, service.resumeSubscriptionArchive);
   registerCalendarReference(bb, store, service, adapters.ports, lifetime.signal);
   registerRelated(bb, service, lifetime.signal);

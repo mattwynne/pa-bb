@@ -164,14 +164,13 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   invalidate() { this.generation++; }
 
-  async createProject(input: { source: string; areaIds: string[]; name: string; operationId: string; initialAction?: string; expectedId?: string }, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
+  async createProject(input: { source: string; areaIds: string[]; name: string; operationId: string; initialAction?: string; expectedId?: string;
+    status?: 'active' | 'someday'; initialLinks?: string[] }, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
     const { vaultId, root = '', areasFolder, folder } = this.config;
     const { areaIds } = input;
     if (input.source !== vaultId || !areasFolder) throw new GtdError('invalid_source');
     const areaFolder = this.scope(areasFolder);
     const projectFolder = this.scope(folder);
-    const id = `${projectFolder}/${input.name}.md`;
-    if (!relativeFolder.safeParse(id).success || (input.expectedId && id !== input.expectedId)) throw new GtdError('invalid_source');
     const generation = this.generation;
     const inventory = await readVaultInventory(this.sdk, {
       vaultId, root, folders: [...new Set([areaFolder, projectFolder])],
@@ -179,7 +178,13 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     }, signal);
     const notes = new Set(inventory.notes.map(note => note.path));
     const folders = new Set(inventory.folders);
-    if (inventory.incomplete || !folders.has(projectFolder) || !areaIds.length) throw new GtdError('invalid_source');
+    const directories = input.status === 'someday' ? inventory.folders.filter(path =>
+      immediate(path, projectFolder) && posix.basename(path).toLowerCase() === 'someday') : [projectFolder];
+    if (directories.length !== 1) throw new GtdError('invalid_source');
+    const [directory] = directories;
+    const id = `${directory}/${input.name}.md`;
+    if (!relativeFolder.safeParse(id).success || (input.expectedId && id !== input.expectedId)) throw new GtdError('invalid_source');
+    if (inventory.incomplete || !folders.has(directory) || !areaIds.length) throw new GtdError('invalid_source');
     const resolve = areaLookup(root, areaFolder, notes, folders);
     for (const areaId of areaIds) {
       const areaPath = areaId.replace(/\/$/, '');
@@ -192,7 +197,9 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     await beforeSave();
     this.checkGeneration(generation, signal);
     const initialAction = input.initialAction ? `\n## TODO\n\n- [ ] ${input.initialAction}\n` : '';
-    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n${initialAction}`, input.operationId, signal);
+    const evidenceLinks = input.initialLinks?.length ? '\n## ' + correspondenceSections.active + '\n\n' +
+      input.initialLinks.map((url, index) => `- [Email ${index + 1}](${url})`).join('\n') + '\n' : '';
+    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n${initialAction}${evidenceLinks}`, input.operationId, signal);
   }
 
   async createProjectNote(input: { source: string; id: string; text: string; operationId: string }, signal: AbortSignal,

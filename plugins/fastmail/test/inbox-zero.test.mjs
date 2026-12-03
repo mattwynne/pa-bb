@@ -17,6 +17,7 @@ async function fixture({ filing = false } = {}) {
   let writes = 0;
   let state = '1';
   let threadIds = [emailId];
+  const bodyBatches = [];
   const log = [];
   const host = createFakePluginHost({
     pluginId: 'fastmail', settings: { jmapApiToken: token },
@@ -64,13 +65,15 @@ async function fixture({ filing = false } = {}) {
         return reply({ ids: [emailId], position: 0 });
       case 'Thread/get':
         return reply({ list: [{ id: 'Tfixture', emailIds: threadIds }], notFound: [] });
-      case 'Email/get': return reply({
+      case 'Email/get':
+        if (input.fetchTextBodyValues) bodyBatches.push(input.ids.length);
+        return reply({
         state, notFound: [], list: input.ids.map(id => ({
           id, blobId: 'B' + id, threadId: id === 'Mother' ? 'Tother' : 'Tfixture', mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
           ...(input.properties.includes('subject') ? { subject: 'Synthetic bulletin' } : {}),
           ...(input.properties.includes('messageId') ? { messageId: ['anchor@example.org'], inReplyTo: null, references: null } : {}),
           ...(input.fetchTextBodyValues ? { textBody: [{ partId: '1.1', type: 'text/plain' }],
-            bodyValues: { '1.1': { value: 'SYNTHETIC_PRIVATE_BODY', isTruncated: false, isEncodingProblem: false } } } : {}),
+            bodyValues: { '1.1': { value: 'SYNTHETIC_PRIVATE_BODY', isTruncated: mode === 'truncated' && id === 'M6', isEncodingProblem: false } } } : {}),
         })),
       });
       case 'Email/set': {
@@ -88,7 +91,7 @@ async function fixture({ filing = false } = {}) {
     }
   });
   const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
-  return { call, log, get writes() { return writes; }, move() { mailboxIds = { work: true }; },
+  return { call, log, bodyBatches, get writes() { return writes; }, move() { mailboxIds = { work: true }; },
     updateConversation() { threadIds = [...threadIds, 'Mnew']; },
     longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; }, mode: value => { mode = value; }, close: () => host.harness.lifecycle.dispose() };
 }
@@ -103,7 +106,17 @@ test('review mail is caller checked, scoped in newest order and cites exact pers
     const read = await f.call('inboxZeroEvidence', { accountId, emailId });
     assert.equal(read.messages[0].url, 'https://app.fastmail.com/mail/Archive/Tfixture.Mfixture?u=10203040');
     f.longConversation();
-    await assert.rejects(f.call('inboxZeroEvidence', { accountId, emailId }), /review evidence is unavailable/);
+    const long = await f.call('inboxZeroEvidence', { accountId, emailId });
+    assert.deepEqual(long.coverage, { total: 6, incomplete: false });
+    assert.equal(long.messages.length, 6);
+    assert.deepEqual(f.bodyBatches, [1, 5, 1]);
+    assert.notEqual(long.version, read.version);
+    f.mode('truncated');
+    const partial = await f.call('inboxZeroEvidence', { accountId, emailId });
+    assert.deepEqual(partial.coverage, { total: 6, incomplete: true });
+    assert.equal(partial.messages.some(row => row.id === 'M6'), false);
+    assert.match(f.log.join('\n'), /inbox_zero_evidence incomplete_body/);
+    assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
     const original = await f.call('inboxZeroOriginal', { accountId, emailId });
     assert.equal(original.original.url, read.messages[0].url);
     assert.equal(original.original.text, undefined);

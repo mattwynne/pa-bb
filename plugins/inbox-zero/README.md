@@ -4,31 +4,31 @@ Open **Review** in Inbox Zero to review a Fastmail folder and capture GTD action
 
 ## Review a folder
 
-Connect existing Fastmail JMAP mail access and configure an Area or project source in GTD. In Inbox Zero Configuration, opt in to **Scout email with Anthropic Claude Code** to send the subjects, plain text, receipt times and temporary citations from each selected message and its bounded Fastmail conversation to Anthropic. The feature uses an existing personal Claude Pro or Max login on a Linux BB server. It stops if it detects managed Claude configuration or cannot verify the runtime. It is off by default. Current automatic evidence is limited to a Fastmail conversation of up to five messages with bounded plain-text content.
+Connect Fastmail JMAP mail access and configure GTD. To scout automatically, opt in to **Scout email with Anthropic Claude Code** in Inbox Zero Configuration. Each scout sends subjects, plain text, receipt times and temporary citations for the admitted conversation to Anthropic. It uses an existing personal Claude Pro or Max login on a Linux BB server. It stops if it detects managed Claude configuration or cannot verify the runtime. Scouting is off by default.
 
-Choose a folder and order, then start **Review**. Use **Next** and **Back** to move between open decisions without changing the email. At the end, return to outstanding decisions if any remain. Each card links to its originals and to a discussion for each email. When BB finds a matching GTD project or Area, check the evidence and change the destination if needed. A linked capture adds one action to the selected GTD note. After the action is verified locally and every decision on an email is settled, Inbox Zero checks the current mail evidence and archives only the selected membership.
+Choose a folder and order, then start **Review**. The scout reads the conversation in batches, up to 100 messages and 240,000 bytes of bounded plain text. The Review card flags incomplete coverage, including individual bodies that Fastmail cannot return in full. A new reply can update an earlier outcome while leaving its saved receipts available. Independently admitted emails from the same sender can be grouped when they support the same outcome. The related-email action checks metadata first. Scouting selected bodies outside the round requires its own confirmation.
 
-When restricted Claude Code scouting is unavailable, open the email and choose **Add a decision**. You can still capture a linked action. Incomplete scouting keeps the original in the selected mailbox. Use **Check pending results** to reconcile interrupted effects. If a capture or archive remains uncertain, select **Inspect capture** or **Inspect archive** under **Awaiting verification**. Review the current provider state, then choose **Keep current result** to close that exact attempt. Closing an unverified capture keeps its originals out of automatic archive. Unchanged Fastmail folders cannot establish whether an earlier archive happened. For an agent, use `inbox_zero_review_setup`, `inbox_zero_review`, and `inbox_zero_scouting_consent`. Agent capture and dismissal open a confirmation for the user.
+The card shows the outcome, links to the originals, and **Chat about this**, including when there are no proposed changes. Select the GTD, calendar, or Obsidian commands you want. Fill in any missing details, then choose **Review selected changes**. Check the exact destinations, before and after values, and calendar recipients before approving. The configured reference folder limits Obsidian reference proposals. GTD context names and project status folders come from the configured vault.
+
+For an uncategorized sender, review the contact and all addresses before choosing **Paperwork** or **Feed** routing for future mail. Creating a missing contact and routing it can be reviewed together. When an email is ready to leave the review folder, select **Archive** and approve the exact original and folder change separately. **Next**, **Back**, and **Chat about this** leave the Fastmail folders as they are.
+
+Each selected write has its own receipt. Use **Command receipts** to check an interrupted write before deciding whether to close the attempt. The Review panel also includes recovery for actions approved in earlier versions. Agents use `inbox_zero_review_setup`, `inbox_zero_review`, `inbox_zero_commands`, and `inbox_zero_scouting_consent`. Command approval and closure from chat open a BB confirmation.
 
 A host can check the restricted Claude Code boundary with `bb inbox-zero scout-check`. It sends only a synthetic prompt. Unknown capabilities, external plugins, MCP servers or observed hook activity stop automatic scouting.
 
 Standing cleanup keeps its existing apply authorization and decision log. Its guarded archive step requires the configured JMAP mail token and freshly verified MCP source evidence, including for Inbox. It yields to active review ownership.
 
-Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout. The plugin uses the existing Fastmail and Obsidian integrations. Email Unsubscribe handles separately authorized requests for exact messages. Recurring runs use BB Automations.
-
-Review can group a signup and a reminder when the independently scouted originals support the same decision. Use **Other actions** to find related emails or split a decision. When correspondence is ambiguous, choose which originals and existing decisions to combine. Scouting extra bodies outside the selected queue uses a separate confirmation.
-
-Review a proposed time correction, an exact Obsidian section update, or both from the email decision. If more than one event matches, choose the event using its calendar and current time. Apply the time correction through **Open invitation email** in Fastmail, then check the result from Review. BB records a verified reference save even if the calendar step is still pending. An agent can use `inbox_zero_related_mail` and `inbox_zero_calendar_reference`.
+Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout. Recurring runs use BB Automations.
 
 ## Track a reply
 
-Use **Capture reply action** to save the incoming link in GTD. Start a personal reply in Fastmail, or approve a draft for review. BB checks Drafts and Sent for the corresponding reply in the authenticated account. Fastmail still handles sending. If several replies could match, choose the exact sent message.
+For reply work, use `inbox_zero_replies` or open **Capture reply action** on an earlier decision to save the incoming link in GTD. Start a personal reply in Fastmail, or approve a draft for review. BB checks Drafts and Sent for the corresponding reply in the authenticated account. Fastmail still handles sending. If several replies could match, choose the exact sent message.
 
 To track a response, include a Waiting For action when capturing the reply. The **Waiting For** context must exist in the connected GTD source. Open the reply history to record a promise on the same GTD action or confirm the answer. Review missed promises in GTD Waiting For. A confirmed time can open a separate calendar review. Use `inbox_zero_replies` for the same operations.
 
 ## Review subscriptions
 
-A verified list issue can offer **Review unsubscribe** in the same round. Check the exact list, original and request method in the confirmation. Choose **Keep subscription** to settle the subscription decision. Check an uncertain or sent request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. Old Subscriptions links open Review, where **Earlier subscription decisions** includes unresolved requests. Agents can use `inbox_zero_subscriptions` with `read_review`.
+After reviewing the content of a verified newsletter, choose Feed routing for future issues or **Review unsubscribe**. Check the exact list, original and request method in the confirmation. **Keep subscription** skips both changes. Check an uncertain or sent request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. Old Subscriptions links open Review, where **Earlier subscription decisions** includes unresolved requests. Agents can use `inbox_zero_subscriptions` with `read_review`.
 
 ## Folder history
 

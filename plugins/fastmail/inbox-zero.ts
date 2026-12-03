@@ -18,12 +18,15 @@ const evidence = z.object({
   id, receivedAt: observed.shape.receivedAt, url: z.string().max(2048), subject: z.string().max(400),
   text: z.string().max(12000),
 });
+const evidenceLimit = 100;
+const from = z.array(z.object({ email: z.email().max(320), name: z.string().max(512).nullable().optional() })).max(10).nullable();
+const coverage = z.object({ total: z.number().int().positive(), incomplete: z.boolean() });
 const observedSource = exact.extend({ mailboxIds: z.array(id).max(128), identity: hash, version: hash }).strict();
 const archivePlan = observedSource.extend({
   expectedMailboxIds: z.array(id).min(1).max(25), filing: z.enum(['review', 'standing', 'paperwork']), destMailboxId: id.optional(),
 }).strict();
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
-const thread = z.object({ id, emailIds: z.array(id).min(1).max(5) });
+const thread = z.object({ id, emailIds: z.array(id).min(1) });
 const rawBody = observed.extend({
   subject: z.string().nullable(),
   textBody: z.array(z.object({ partId: z.string().min(1).max(128), type: z.string() })).max(8),
@@ -38,9 +41,14 @@ export const inboxZeroMailContract = {
       incomplete: z.boolean() }) },
   inboxZeroQueue: { input: account.extend({ mailboxId: id, order: z.enum(['oldest', 'newest']), offset: z.number().int().min(0).max(10000) }).strict(),
     output: z.object({ ids: z.array(id).max(5) }) },
-  inboxZeroOriginal: { input: exact, output: observedSource.extend({ original: evidence.omit({ text: true }) }) },
+  inboxZeroOriginal: { input: exact, output: observedSource.extend({ original: evidence.omit({ text: true }), sender: z.email().optional() }) },
   inboxZeroSourceState: { input: exact, output: observedSource },
-  inboxZeroEvidence: { input: exact, output: observedSource.extend({ messages: z.array(evidence).min(1).max(5) }) },
+  inboxZeroArchivePreview: { input: exact.extend({ mailboxId: id }), output: observedSource.extend({
+    before: z.array(z.string()).max(128), after: z.array(z.string()).max(128), removed: z.string(),
+  }) },
+  inboxZeroEvidence: { input: exact, output: observedSource.extend({
+    messages: z.array(evidence).min(1).max(evidenceLimit), coverage, sender: z.email().optional(),
+  }) },
   inboxZeroStandingSource: { input: z.strictObject({ emailId: id, paths: z.array(z.string().min(1).max(512)).min(1).max(25) }),
     output: observedSource.extend({ expectedMailboxIds: z.array(id).min(1).max(25) }) },
   inboxZeroArchive: { input: archivePlan.extend({ operationId: z.uuid(), reconcile: z.boolean() }), output: archiveResult },
@@ -85,27 +93,33 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     const identity = identityOf(primary);
     return { state, primary, mailboxIds, identity, version: identity };
   }
-  async function observation(client: Jmap, input: Exact, body: boolean) {
-    const initial = await client.call('Email/get', { ids: [input.emailId], properties }, 'inbox_zero_source');
-    const [primary] = getRows(initial, observed, [input.emailId]);
+  async function observation(client: Jmap, input: Exact) {
+    const initial = await client.call('Email/get', { ids: [input.emailId], properties: [...properties, 'from'] }, 'inbox_zero_source');
+    const [primary] = getRows(initial, observed.extend({ from: from.optional() }), [input.emailId]);
     const threadRead = await client.call('Thread/get', { ids: [primary.threadId], properties: ['id', 'emailIds'] }, 'inbox_zero_thread');
     const [{ emailIds }] = getRows(threadRead, thread, [primary.threadId]);
     if (!emailIds.includes(primary.id) || new Set(emailIds).size !== emailIds.length) invalid();
-    const read = await client.call('Email/get', {
-      ids: emailIds,
-      properties: body ? [...properties, 'subject', 'textBody', 'bodyValues'] : properties,
-      ...(body ? { fetchTextBodyValues: true, maxBodyValueBytes: 12000 } : {}),
-    }, 'inbox_zero_evidence');
-    const state = z.string().min(1).parse(read.state);
-    if (initial.state !== state) invalid('state_changed');
-    const rows = getRows(read, observed, emailIds).sort((a, b) => a.id.localeCompare(b.id));
+    const state = z.string().min(1).parse(initial.state);
+    const selected = [primary.id, ...emailIds.filter(id => id !== primary.id).slice(-(evidenceLimit - 1))];
+    const rows: z.infer<typeof observed>[] = [];
+    for (let offset = 0; offset < selected.length; offset += 5) {
+      const ids = selected.slice(offset, offset + 5);
+      const read = await client.call('Email/get', { ids, properties }, 'inbox_zero_evidence_metadata');
+      if (read.state !== state) invalid('state_changed');
+      rows.push(...getRows(read, observed, ids));
+    }
+    rows.sort((a, b) => a.id.localeCompare(b.id));
     if (rows.some(row => row.threadId !== primary.threadId) || rows.find(row => row.id === primary.id)?.blobId !== primary.blobId) invalid();
-    const version = createHash('sha256').update(JSON.stringify(rows.map(row => [row.id, row.blobId, row.threadId]))).digest('hex');
+    const members = rows.map(row => [row.id, row.blobId, row.threadId]);
+    const version = createHash('sha256').update(JSON.stringify(rows.length === emailIds.length ? members : [emailIds, members])).digest('hex');
     const mailboxIds = sorted(Object.keys(primary.mailboxIds));
     if (!mailboxIds.length || mailboxIds.length > 128) invalid();
-    return { state, primary, mailboxIds, identity: identityOf(primary), version, read, emailIds };
+    return { state, primary, mailboxIds, identity: identityOf(primary), version, rows, total: emailIds.length };
   }
   return {
+    async verifyLogin(accountId: string, username: string) {
+      return (await connect(accountId)).matchesLogin(username);
+    },
     async counts() {
       const client = await connect();
       const { boxes, inbox } = await client.mailboxes(true);
@@ -141,10 +155,10 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     async related(input: z.infer<typeof inboxZeroMailContract.inboxZeroRelated.input>) {
       const client = await connect(input.accountId);
       const anchorRows = await client.call('Email/get', {
-        ids: [input.emailId], properties: [...properties, 'messageId', 'inReplyTo', 'references'],
+        ids: [input.emailId], properties: [...properties, 'from', 'messageId', 'inReplyTo', 'references'],
       }, 'inbox_zero_related_source');
       const headerIds = z.array(z.string().min(1).max(998).regex(/^[^\x00-\x20\x7f]+$/)).max(30).nullable();
-      const [anchor] = getRows(anchorRows, observed.extend({ messageId: headerIds, inReplyTo: headerIds, references: headerIds }),
+      const [anchor] = getRows(anchorRows, observed.extend({ from: from.optional(), messageId: headerIds, inReplyTo: headerIds, references: headerIds }),
         [input.emailId]);
       const received = Date.parse(anchor.receivedAt);
       const ids = [...new Set([...(anchor.messageId ?? []), ...(anchor.inReplyTo ?? []), ...(anchor.references ?? [])])].slice(0, 6);
@@ -179,36 +193,73 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     },
     async original(input: Exact) {
       const client = await connect(input.accountId);
-      const raw = await client.call('Email/get', { ids: [input.emailId], properties: [...properties, 'subject'] }, 'inbox_zero_original');
-      const [mail] = getRows(raw, observed.extend({ subject: z.string().nullable() }), [input.emailId]);
+      const raw = await client.call('Email/get', { ids: [input.emailId], properties: [...properties, 'subject', 'from'] }, 'inbox_zero_original');
+      const [mail] = getRows(raw, observed.extend({ subject: z.string().nullable(), from: from.optional() }), [input.emailId]);
       const mailboxIds = sorted(Object.keys(mail.mailboxIds));
       if (!mailboxIds.length || mailboxIds.length > 128) invalid();
       const identity = identityOf(mail);
-      return { ...input, mailboxIds, identity, version: identity, original: {
+      return { ...input, mailboxIds, identity, version: identity, ...(mail.from?.length === 1 ? { sender: mail.from[0].email } : {}), original: {
         id: mail.id, receivedAt: mail.receivedAt, subject: (mail.subject ?? '(no subject)').slice(0, 400),
         url: messageWebUrl(mail.threadId, mail.id, client.accountId),
       } };
     },
     async sourceState(input: Exact) {
       const client = await connect(input.accountId);
-      const { mailboxIds, identity, version } = await observation(client, input, false);
+      const { mailboxIds, identity, version } = await observation(client, input);
       return { ...input, mailboxIds, identity, version };
+    },
+    async archivePreview({ mailboxId, ...input }: Exact & { mailboxId: string }) {
+      const client = await connect(input.accountId);
+      const { mailboxIds, identity, version } = await observation(client, input);
+      const { boxes } = await client.mailboxes();
+      const removed = boxes.get(mailboxId);
+      if (!mailboxIds.includes(mailboxId) || !removed || !reviewable(removed.role) || !removed.rights.mayRemoveItems)
+        invalid('mailbox_unavailable');
+      const remaining = mailboxIds.filter(id => id !== mailboxId);
+      if (!remaining.length) {
+        const archive = [...boxes.values()].find(box => box.role === 'archive');
+        if (!archive?.rights.mayAddItems) invalid('mailbox_unavailable');
+        remaining.push(archive.id);
+      }
+      const paths = (ids: string[]) => ids.map(id => boxes.get(id)?.path ?? invalid('mailbox_unavailable'));
+      return { ...input, mailboxIds, identity, version, before: paths(mailboxIds), after: paths(remaining), removed: removed.path };
     },
     async evidence(input: Exact) {
       const client = await connect(input.accountId);
-      const { read, version, mailboxIds, identity, emailIds } = await observation(client, input, true);
-      const messages = getRows(read, rawBody, emailIds).map(row => {
-        const parts = row.textBody.map(({ partId, type }) => {
-          const value = row.bodyValues[partId];
-          if (type !== 'text/plain' || !value || value.isTruncated || value.isEncodingProblem) invalid('incomplete_body');
-          return value.value;
-        });
-        const text = parts.join('\n\n');
-        if (!text.trim() || text.length > 12000) invalid('incomplete_body');
-        return { id: row.id, receivedAt: row.receivedAt, url: messageWebUrl(row.threadId, row.id, client.accountId),
-          subject: (row.subject ?? '(no subject)').slice(0, 400), text };
-      });
-      return { ...input, mailboxIds, version, identity, messages };
+      const { state, primary, rows, total, version, mailboxIds, identity } = await observation(client, input);
+      const preferred = [...rows].sort((a, b) => Number(b.id === input.emailId) - Number(a.id === input.emailId) ||
+        Date.parse(b.receivedAt) - Date.parse(a.receivedAt) || a.id.localeCompare(b.id));
+      const messages: z.infer<typeof evidence>[] = [];
+      let remaining = 240_000;
+      for (let offset = 0; offset < preferred.length && remaining > 0; offset += 5) {
+        const ids = preferred.slice(offset, offset + 5).map(row => row.id);
+        const read = await client.call('Email/get', { ids, properties: [...properties, 'subject', 'textBody', 'bodyValues'],
+          fetchTextBodyValues: true, maxBodyValueBytes: 12000 }, 'inbox_zero_evidence');
+        if (read.state !== state) invalid('state_changed');
+        const bodies = getRows(read, observed.passthrough(), ids);
+        for (const id of ids) {
+          const observed = bodies.find(body => body.id === id)!;
+          if (observed.threadId !== primary.threadId || observed.blobId !== rows.find(mail => mail.id === id)?.blobId) invalid();
+          const parsed = rawBody.safeParse(observed);
+          if (!parsed.success) continue;
+          const row = parsed.data;
+          const parts = row.textBody.map(({ partId, type }) => {
+            const value = row.bodyValues[partId];
+            return type === 'text/plain' && value && !value.isTruncated && !value.isEncodingProblem ? value.value : null;
+          });
+          const text = parts.join('\n\n');
+          const size = Buffer.byteLength(text);
+          if (!text.trim() || parts.includes(null) || text.length > 12000 || size > remaining) continue;
+          remaining -= size;
+          messages.push({ id, receivedAt: row.receivedAt, url: messageWebUrl(row.threadId, row.id, client.accountId),
+            subject: (row.subject ?? '(no subject)').slice(0, 400), text });
+        }
+      }
+      messages.sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || a.id.localeCompare(b.id));
+      const incomplete = messages.length !== total;
+      if (incomplete) diagnose('inbox_zero_evidence', 'incomplete_body');
+      return { ...input, mailboxIds, version, identity, messages, coverage: { total, incomplete },
+        ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
     },
     async standing(input: z.infer<typeof inboxZeroMailContract.inboxZeroStandingSource.input>, verifiedAccountId: string) {
       const client = await connect(verifiedAccountId);
@@ -241,7 +292,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
           if (!archive || (input.filing === 'standing' && (remove.length !== 1 || remove[0] !== inbox))) return 'permanent';
           expected.push(archive.id);
         }
-        const readMembership = () => input.filing === 'review' ? observation(client, input, false) : singleObservation(client, input);
+        const readMembership = () => input.filing === 'review' ? observation(client, input) : singleObservation(client, input);
         const actual = await readMembership();
         if (input.reconcile) return input.identity === actual.identity && same(expected, actual.mailboxIds) ? 'confirmed' : 'uncertain';
         if (!remove.every(box => actual.mailboxIds.includes(box))) return 'skipped';

@@ -115,6 +115,8 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
   const add = async (input: z.infer<typeof correspondenceAdd>, signal: AbortSignal): Promise<z.infer<typeof correspondenceAddResult>> => {
     if (!mailProvider(input.url)) return { code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
     const { hash, correspondence } = await ports.read(input, signal);
+    if (input.expectedHash && input.expectedHash !== hash) return { state: 'not_saved', operationId: input.operationId,
+      outcome: 'not_saved', nextAction: 'Review the current correspondence before approving another write.' };
     const existing = savedLinks(correspondence).find(link => link.url === input.url);
     if (existing) return { state: 'already_linked', status: existing.status, conversationId: existing.conversationId };
     const status = input.status ?? 'active';

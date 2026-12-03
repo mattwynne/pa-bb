@@ -141,6 +141,7 @@ export class Jmap {
     }
     return addresses;
   }
+  matchesLogin(username: string) { return this.username !== undefined && this.username === username.trim().toLowerCase(); }
   async mailboxes(includeCounts = false): Promise<{ boxes: Map<string, Mailbox>; inbox: string }> {
     const properties = ['id', 'name', 'parentId', 'role', 'myRights', ...(includeCounts ? ['totalEmails'] : [])];
     const data = await this.call('Mailbox/get', { properties }, 'jmap_mailboxes');

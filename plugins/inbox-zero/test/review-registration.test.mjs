@@ -111,6 +111,12 @@ test('review tools share the BB round and wait for user approval before capture'
     const correct = await agent({ operation: 'corrections', target });
     assert.deepEqual(correct.actions, [{ line: 1, text: saved.change.text }]);
     const file = { operation: 'file_paperwork', email: { emailId } };
+    const finished = JSON.parse(db.prepare('SELECT body FROM decision_review_v1 WHERE id = 1').get().body);
+    assert.equal(finished.sources['mail:' + accountId]['mail:' + emailId].commandReview, true);
+    assert.equal((await tools.inbox_zero_review.execute(file, context)).isError, true);
+    // A round saved by iteration 2 keeps its original filing and recovery entry points.
+    delete finished.sources['mail:' + accountId]['mail:' + emailId].commandReview;
+    db.prepare('UPDATE decision_review_v1 SET body = ? WHERE id = 1').run(JSON.stringify(finished));
     allowed = false;
     assert.deepEqual(await agent(file), { state: 'cancelled' });
     assert.equal(filings, 0);

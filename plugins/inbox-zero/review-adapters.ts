@@ -114,6 +114,7 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
       ...(matched?.line ? { currentAction: { line: matched.line, text: matched.text } } : {}) };
   }
   const ports: ReviewPorts = {
+    commandReview: true,
     diagnose,
     inspectSubscription: ref => inspectSubscription(bb, ref, signal),
     mailFolders: () => mail('inboxZeroFolders', null, folders),
@@ -179,7 +180,7 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
       return calendarSuggestion.parse({ emailId: anchor.id, from, to, events, incomplete: Boolean(calendar && (!verified || verified.incomplete)),
         ...(reference.status === 'fulfilled' && reference.value ? { note: reference.value } : {}) });
     },
-    readOriginal:(accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original })),
+    readOriginal:(accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original, sender: z.email().optional() })),
     readSource: (accountId, emailId) => mail('inboxZeroSourceState', { accountId, emailId }, source),
     async projectDestination(area, title) {
       const { source: inventory } = await gtd('listProjects', { limit: 1, status: 'active' },

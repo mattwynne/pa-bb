@@ -12,7 +12,7 @@ export const actionInputs = { list: actionTarget, add: addAction, edit: editActi
 export const actionToolNames = ['gtd_list_actions', 'gtd_add_action', 'gtd_edit_action', 'gtd_delete_action'] as const;
 export type ActionTarget = z.infer<typeof actionTarget>;
 export type ActionChange =
-  | ({ operation: 'add' } & z.infer<typeof addAction>)
+  | ({ operation: 'add'; version?: string } & z.infer<typeof addAction>)
   | ({ operation: 'edit' } & z.infer<typeof editActionInput>)
   | ({ operation: 'delete' } & z.infer<typeof actionIdentity>);
 

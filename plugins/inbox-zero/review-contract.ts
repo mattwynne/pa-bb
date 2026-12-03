@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { commandDraft } from './command-contract.ts';
 
 const mailId = z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/);
 const uuid = z.uuid();
@@ -18,10 +19,12 @@ export const folders = z.object({
   accountId: mailId, folders: z.array(z.object({ id: mailId, path: z.string(), inbox: z.boolean() })).max(2048),
 });
 export const isPaperworkFolder = (path: string, inboxPath?: string) => path === 'Paperwork' || Boolean(inboxPath && path === inboxPath + '/Paperwork');
-export const evidence = source.extend({ messages: z.array(original.extend({ text: z.string().max(12000) })).min(1).max(5) });
+export const coverage = z.object({ total: z.number().int().positive(), incomplete: z.boolean() });
+export const evidence = source.extend({ messages: z.array(original.extend({ text: z.string().max(12000) })).max(100),
+  coverage: coverage.optional(), sender: z.email().optional() });
 export const action = z.string().trim().min(1).max(400).regex(/^[^\x00-\x1f\x7f]+$/);
 const explanation = z.string().trim().min(1).max(1200);
-const selectedSources = z.array(mailId).min(1).max(5);
+const selectedSources = z.array(mailId).min(1).max(100);
 export const subjectTerms = z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/);
 const shortHint = z.string().trim().min(1).max(240).regex(/^[^\x00-\x1f\x7f]+$/);
 const localTimeHint = z.string().refine(value => /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value) &&
@@ -36,6 +39,8 @@ export const hints = z.strictObject({
 });
 export const finding = z.strictObject({
   summary: explanation, uncertainty: explanation.optional(), action: action.optional(), sourceIds: selectedSources, hints: hints.optional(),
+  commands: z.array(commandDraft).max(8).optional(),
+  updates: uuid.optional(),
 });
 export const relatedCandidates = z.strictObject({
   matches: z.array(z.strictObject({ original, mailboxIds: z.array(mailId).max(128) })).max(10), incomplete: z.boolean(),
@@ -62,15 +67,17 @@ export const recoveryPreview = recoveryEntry.extend({
   target: destination.optional(),
   removedMailboxIds: z.array(mailId).max(25).optional(),
   currentMailboxIds: z.array(mailId).max(128).optional(),
-  originals: z.array(original).max(5),
+  originals: z.array(original).max(100),
 });
 export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
-  originals: z.array(original).max(5),
+  originals: z.array(original).max(100),
+  changes: z.object({ previous: explanation, newOriginals: z.array(original).max(100) }).optional(),
+  coverage: coverage.optional(),
   related: proactiveRelated.optional(), suggestedTarget: suggestedTarget.optional(), suggestedCalendar: calendarSuggestion.optional(), acknowledged: z.literal(true).optional(),
   destinationScout: destinationScout.optional(),
   previousCapture: destination.optional(),
-  reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(5).optional(),
+  reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(100).optional(),
   replyVerified: z.literal(true).optional(),
   calendarReferenceVerified: z.literal(true).optional(), keptAfterCalendar: z.literal(true).optional(), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
 });
@@ -80,6 +87,7 @@ const reviewMail = z.object({
   subscriptionBlocked: z.literal(true).optional(),
   archive: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
   paperwork: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
+  commandReview: z.literal(true).optional(), coverage: coverage.optional(),
 });
 export const reviewState = z.object({
   selected: scope.nullable(), offset: z.number(), batch: z.enum(['idle', 'loading', 'ready', 'unavailable', 'empty']),

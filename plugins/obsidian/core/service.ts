@@ -543,7 +543,7 @@ export class Obsidian {
     return { ...result, target, status: 'resolved' as const };
   }
 
-  async noteEvidence(input: { vaultId: string; path: string; operationId?: string }, signal?: AbortSignal) {
+  async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
     const { note, revision } = await this.note(input.vaultId, input.path);
     const parsed = this.parser.frontmatter(note.text);
@@ -551,7 +551,8 @@ export class Obsidian {
     const receipt = input.operationId ? (await this.files.receipts({ mirrorId: input.vaultId, revision,
       operationId: input.operationId, path: input.path, limit: 1 })).find(row => row.kind === 'save') : undefined;
     this.check(input.vaultId, revision);
-    return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null };
+    return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null,
+      ...(receipt && input.includeReceiptHash ? { receiptHash: receipt.hash, receiptPreviousHash: receipt.previousHash } : {}) };
   }
 
   async readPerson(input: PersonTarget & { references?: true }, signal?: AbortSignal) {

@@ -21,6 +21,7 @@ export const subscriptionOwnsSource = (entry?: Source) => Boolean(entry?.subscri
   (unresolved(entry.subscription) || (entry.subscriptionInReview && entry.subscription.status === 'discovered' && entry.subscription.candidate)));
 
 const key = (id: string) => 'mail:' + id;
+export const isAccountUpdate = (subject: string) => /\b(?:receipt|invoice|security alert|verification code|password reset|payment reminder)\b/i.test(subject);
 export function subscriptionStatusOf(receipt: SubscriptionReceipt | undefined): Subscription['status'] {
   if (!receipt) return 'discovered';
   if (receipt.status === 'confirmed' || receipt.status === 'request_sent') return receipt.status;
@@ -50,8 +51,7 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       !item.superseded && item.state !== 'settled');
     const contextualize = (entry: Subscription): RoundEntry => {
       const openDecisions = open.filter(item => item.sourceIds.includes(entry.emailId)).slice(0, 5).map(item => item.summary);
-      const accountUpdate = /\b(?:receipt|invoice|security alert|verification code|password reset|payment reminder)\b/i
-        .test(entry.original?.subject ?? '');
+      const accountUpdate = isAccountUpdate(entry.original?.subject ?? '');
       const suggestion = !entry.candidate ? 'open_original' : accountUpdate ? 'keep_account_updates' :
         openDecisions.length ? 'review_other_work' : 'consider_unsubscribe';
       return { ...entry, suggestion, openDecisions };
@@ -157,6 +157,15 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       const item = current(data, ref);
       if (item.status !== 'open' || item.candidate?.fingerprint !== ref.fingerprint)
         throw new Error('The subscription decision changed. Review its current status.');
+      const source = get(data, ref);
+      if (source?.commandReview) {
+        const current = reviewPosition(data).current;
+        if (current?.kind !== 'subscription' || current.emailId !== ref.emailId ||
+            Object.values(data.commandOperations ?? {}).some(work => work.accountId === ref.accountId &&
+              work.emailId === ref.emailId && work.plan.kind === 'route_sender' &&
+              ['pending', 'uncertain', 'confirmed'].includes(work.receipt.state)))
+          throw new Error('Review the current newsletter routing or pending request first.');
+      }
       const mailboxId = item.mailboxId ?? folder(data, ref);
       const snapshot = await ports.readOriginal(ref.accountId, ref.emailId);
       if (snapshot.accountId !== ref.accountId || snapshot.emailId !== ref.emailId ||

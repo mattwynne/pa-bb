@@ -415,9 +415,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return withWrite(async () => {
         try {
           const selection = await configured('projectsFolder', true);
-          const text = action.replace(/[\\\x60*_{}\[\]<>!~|]/g, '\\$&');
-          const initialAction = [text, ...links.map((url, index) => `[Email ${index + 1}](${url})`)].join(' ');
-          const result = await renames.withArea(input, () => backendFor(selection).createProject({ ...input, areaIds: [input.id], initialAction },
+          const text = action?.replace(/[\\\x60*_{}\[\]<>!~|]/g, '\\$&');
+          const initialAction = text && [text, ...links.map((url, index) => `[Email ${index + 1}](${url})`)].join(' ');
+          const result = await renames.withArea(input, () => backendFor(selection).createProject({ ...input, areaIds: [input.id], initialAction,
+            ...(input.status ? { initialLinks: links } : {}) },
             signal, () => currentCreationScope(selection.key, signal)));
           if (result.state === 'uncertain' || result.state === 'blocked') bb.log.warn(`GTD inbox_zero_project_create ${result.state}`);
           if (result.state === 'created' || result.state === 'uncertain') invalidate();
@@ -664,7 +665,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const backend = backendFor(selection);
         const { text, hash } = await backend.readActions(input, signal);
         const undo = input.operation === 'undoCompletion';
-        if (undo ? input.sectionVersion !== actionSectionVersion(text) : input.operation !== 'add' && input.version !== hash)
+        if (undo ? input.sectionVersion !== actionSectionVersion(text) : input.version !== undefined && input.version !== hash)
           return { outcome: 'not_saved', reason: 'changed' } as const;
         const updated = changeActions(text, undo ? { ...input, operation: 'edit', version: hash, status: input.previousStatus ?? 'todo' } : input);
         if (updated.reason) return { outcome: 'not_saved', reason: updated.reason } as const;
@@ -799,6 +800,43 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const config = await settings.get();
     return { ...config, automaticReactivation: !closing && config.automaticReactivation };
   }, reactivationClock, dependencies?.chooseEmoji);
+  const inboxZeroCaller = (context: { experimental_caller: { kind: string; pluginId?: string } }) => {
+    if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'inbox-zero')
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can use these review operations.' });
+  };
+  const projectStatusResult = z.object({ state: z.string(), planId: z.uuid().optional(), destination: z.string().optional(),
+    linkedThreads: z.number().optional(), reviewProof: z.string().optional() });
+  bb.rpc.register({
+    inboxZeroPreviewStatus: { input: prepareInput, output: projectStatusResult },
+    inboxZeroPrepareStatus: { input: prepareInput, output: projectStatusResult },
+    inboxZeroApplyStatus: { input: applyInput, output: projectStatusResult },
+    inboxZeroCheckStatus: { input: applyInput, output: projectStatusResult },
+    inboxZeroReadCorrespondence: { input: reference, output: z.object({ hash: z.string(), correspondence: rpcContract.readCorrespondence.output }) },
+  }, {
+    async inboxZeroPreviewStatus(input, context) {
+      inboxZeroCaller(context);
+      if (!input.status) throw new Error('Choose a project status.');
+      return projectStatusResult.parse(await changes.prepare(input, context.experimental_signal, undefined, undefined, false, true));
+    },
+    async inboxZeroPrepareStatus(input, context) {
+      inboxZeroCaller(context);
+      if (!input.status) throw new Error('Choose a project status.');
+      return projectStatusResult.parse(await withWrite(() => changes.prepare(input, context.experimental_signal)));
+    },
+    async inboxZeroApplyStatus(input, context) {
+      inboxZeroCaller(context);
+      try { return projectStatusResult.parse(await withWrite(() => changes.apply(input, context.experimental_signal))); }
+      finally { invalidate(); }
+    },
+    async inboxZeroCheckStatus(input, context) {
+      inboxZeroCaller(context);
+      return projectStatusResult.parse(await changes.check(input, context.experimental_signal));
+    },
+    async inboxZeroReadCorrespondence(input, context) {
+      inboxZeroCaller(context);
+      return readCorrespondenceVersion(input, context.experimental_signal);
+    },
+  }, { experimental_discoverable: false });
   const renames = areaRenames(bb, async () => {
     const {config} = await configured('projectsFolder', true);
     return { vaultId: config.vaultId, projectsFolder: config.projectsFolder, areasFolder: config.areasFolder };

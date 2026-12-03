@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, type ReactNode } from 'react';
 import { experimental_Icon as Icon, useRpc, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { subscriptionConfirmation, subscriptionRpc, type Subscription, type SubscriptionReceipt } from './subscription-contract.ts';
@@ -70,8 +70,9 @@ export function SubscriptionConfirmInteraction({ interaction, submit, cancel }: 
 
 type Issue = Round['email'][number];
 
-function SubscriptionDecision({ item, accountId, onChanged, onDiscussion }: {
+function SubscriptionDecision({ item, accountId, onChanged, onDiscussion, routing }: {
   item: Issue; accountId: string; onChanged: () => Promise<void>; onDiscussion: (emailId: string) => void;
+  routing?: ReactNode;
 }) {
   const rpc = useRpc<typeof subscriptionRpc>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
@@ -81,7 +82,7 @@ function SubscriptionDecision({ item, accountId, onChanged, onDiscussion }: {
   const active = result ?? item;
   const ref = { accountId, emailId: item.emailId };
   const open = active.status === 'open' || active.status === 'discovered';
-  const preferKeep = item.suggestion !== 'consider_unsubscribe';
+  const preferKeep = item.suggestion !== 'consider_unsubscribe' && !routing;
 
   async function change(work: () => Promise<void>) {
     setBusy(true); setError('');
@@ -96,10 +97,11 @@ function SubscriptionDecision({ item, accountId, onChanged, onDiscussion }: {
   }
   const keep = () => void change(async () => { await rpc.call('subscriptionsKeep', ref); await onChanged(); });
   return <section className="iz-card" aria-label="Subscription decision" aria-busy={busy}>
-    {open ? <p>{active.candidate && <strong>{active.candidate.listName ?? active.candidate.listId}. </strong>}{suggestionText[item.suggestion]}</p>
+    {open ? <p>{active.candidate && <strong>{active.candidate.listName ?? active.candidate.listId}. </strong>}
+      {routing ? 'Choose how to handle future issues.' : suggestionText[item.suggestion]}</p>
       : <p role="status">{statusLabel[active.status]}</p>}
     {active.original && <div className="iz-source"><OriginalLink mail={active.original} />
-      <button type="button" onClick={() => onDiscussion(item.emailId)} aria-label={'Discuss ' + (active.original.subject || 'original email')}>Discussion</button>
+      <button type="button" onClick={() => onDiscussion(item.emailId)}>Chat about this</button>
     </div>}
     {error && <p role="alert" className="iz-error">{error}</p>}
     <Receipt receipt={active.receipt} />
@@ -113,6 +115,7 @@ function SubscriptionDecision({ item, accountId, onChanged, onDiscussion }: {
           : <button type="button" disabled={busy} onClick={keep}><Icon name="Check" aria-hidden="true" />Keep subscription</button>}</div>
       </details>}
     </div>}
+    {open && !confirmation && routing}
     {needsCheck(active) && !confirmation && <div className="iz-buttons">
       <button className="iz-primary" disabled={busy} onClick={() => void change(async () => {
         const checked = await rpc.call('subscriptionsInspect', ref);
@@ -136,8 +139,9 @@ function SubscriptionDecision({ item, accountId, onChanged, onDiscussion }: {
   </section>;
 }
 
-export function ReviewSubscriptions({ emailId, refresh, onChanged, onDiscussion, showEarlier }: {
+export function ReviewSubscriptions({ emailId, refresh, onChanged, onDiscussion, showEarlier, routing }: {
   emailId?: string; refresh: string; onChanged: () => Promise<void>; onDiscussion: (emailId: string) => void; showEarlier?: boolean;
+  routing?: ReactNode;
 }) {
   const rpc = useRpc<typeof subscriptionRpc>();
   const [round, setRound] = useState<Round>();
@@ -162,7 +166,7 @@ export function ReviewSubscriptions({ emailId, refresh, onChanged, onDiscussion,
   if (!accountId || !round) return emailId ? <p role="status">Loading subscription decision…</p> : null;
   return <>
     {emailId && (item ? <SubscriptionDecision key={item.emailId + ':' + item.status} item={item} accountId={accountId}
-      onChanged={changed} onDiscussion={onDiscussion} /> : <p role="status">Refreshing subscription decision…</p>)}
+      onChanged={changed} onDiscussion={onDiscussion} routing={routing} /> : <p role="status">Refreshing subscription decision…</p>)}
     {showEarlier && round.unresolved.length > 0 && <details className="iz-card iz-other">
       <summary>Earlier subscription decisions</summary>
       <label>Original<select value={earlierItem?.emailId ?? ''} onChange={event => setEarlier(event.target.value)}>

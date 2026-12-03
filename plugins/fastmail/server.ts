@@ -1,5 +1,7 @@
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
 import { inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
+import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent } from './inbox-zero-commands.js';
+import { createConfiguredService } from './contact-groups.js';
 import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -36,6 +38,13 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   let configuration = new AbortController();
   let downloading = false;
   const activeAttachments = new Set<Promise<void>>();
+  const activeReviewWrites = new Set<Promise<unknown>>();
+  function reviewWrite<T>(work: () => Promise<T>) {
+    lifetime.signal.throwIfAborted();
+    const pending = Promise.resolve().then(work);
+    activeReviewWrites.add(pending);
+    return pending.finally(() => { activeReviewWrites.delete(pending); });
+  }
   function trackAttachment() {
     let release!: () => void;
     const done = new Promise<void>(resolve => { release = resolve; }); activeAttachments.add(done);
@@ -217,7 +226,11 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       } finally { if (reserved) downloading = false; finish(); }
     },
   });
-  bb.onDispose(async () => { lifetime.abort(); await connection.shutdown(); await Promise.allSettled([...activeAttachments]); });
+  bb.onDispose(async () => {
+    lifetime.abort();
+    await connection.shutdown();
+    await Promise.allSettled([...activeAttachments, ...activeReviewWrites]);
+  });
   // Selection is synchronous in BB 0.45; discovery registers provider schemas at
   // connection time and fresh sessions see only the current grant's catalog.
   bb.agents.configure(() => ({
@@ -279,6 +292,47 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       return { ...result, event: events.length === 1 ? events[0] : null };
     },
   }, { experimental_discoverable: false });
+  function reviewCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string }, stage: string,
+    run: (bound: { signal: AbortSignal; mail: ReturnType<typeof inboxZeroMail>;
+      call: (name: string, args: Record<string, unknown>) => Promise<unknown>; capabilities: Set<string> }) => Promise<T>) {
+    return inboxZeroAccess(context, stage, async (mail, token, signal) => {
+      const { ensureCurrent } = await verifyInboxZeroMcp(token, input, signal);
+      const capabilities = new Set<string>(connection.list().map((tool: { name: string }) => tool.name));
+      const call = async (name: string, args: Record<string, unknown>) => {
+        ensureCurrent();
+        if (!capabilities.has(name)) throw new Error('Fastmail capability is unavailable.');
+        const result = await connection.callByName(name, args, signal);
+        ensureCurrent();
+        return result;
+      };
+      return run({ signal, mail, call, capabilities });
+    });
+  }
+  function routingCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string },
+    run: (call: (name: string, args: Record<string, unknown>) => Promise<unknown>, carddav: ReturnType<typeof createConfiguredService>,
+      read: () => ReturnType<typeof inboxZeroRouting>) => Promise<T>) {
+    return reviewCommand(context, input, 'inbox_zero_routing', async ({ mail, signal, call, capabilities }) => {
+      const { carddavUsername, carddavAppPassword } = await settings.get();
+      if (!carddavUsername || !await mail.verifyLogin(input.accountId, carddavUsername))
+        throw new Error('CardDAV login could not be matched to the authenticated Fastmail account.');
+      const original = await mail.original({ accountId: input.accountId, emailId: input.emailId });
+      if (!original.sender) throw new Error('The exact original sender is unavailable.');
+      const address = original.sender;
+      const carddav = createConfiguredService({ username: carddavUsername, appPassword: carddavAppPassword },
+        { signal, fetchImplementation: carddavFetch });
+      return run(call, carddav, () => inboxZeroRouting(call, carddav, address, capabilities.has('create_contact')));
+    });
+  }
+  bb.rpc.register(inboxZeroCommands, {
+    inboxZeroRouteState: (input, context) => routingCommand(context, input, (_call, _carddav, read) => read()),
+    inboxZeroRouteWrite: (input, context) => reviewWrite(() =>
+      routingCommand(context, input, (call, carddav, read) => applyInboxZeroRouting(call, carddav, read, input))),
+    inboxZeroEventState: (input, context) => reviewCommand(context, input, 'inbox_zero_event', ({ call, capabilities }) =>
+      inboxZeroEventState(call, input, capabilities)),
+    inboxZeroEventWrite: (input, context) => reviewWrite(() =>
+      reviewCommand(context, input, 'inbox_zero_event', ({ call, capabilities }) =>
+        applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities), input, diagnose))),
+  }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroReplyContract, {
     inboxZeroReplySource: (input, context) => inboxZeroAccess(context, 'inbox_zero_reply_source', async (_mail, token, signal) => {
       const { source } = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
@@ -322,6 +376,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     inboxZeroQueue: (input, context) => inboxZeroAccess(context, 'inbox_zero_queue', mail => mail.queue(input)),
     inboxZeroOriginal: (input, context) => inboxZeroAccess(context, 'inbox_zero_original', mail => mail.original(input)),
     inboxZeroSourceState: (input, context) => inboxZeroAccess(context, 'inbox_zero_source_state', mail => mail.sourceState(input)),
+    inboxZeroArchivePreview: (input, context) => inboxZeroAccess(context, 'inbox_zero_archive_preview', mail => mail.archivePreview(input)),
     inboxZeroEvidence: (input, context) => inboxZeroAccess(context, 'inbox_zero_evidence', mail => mail.evidence(input)),
     inboxZeroStandingSource: (input, context) => inboxZeroAccess(context, 'inbox_zero_standing', async (mail, token, signal) => {
       const revision = connection.revision;

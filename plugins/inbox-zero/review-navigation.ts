@@ -32,10 +32,11 @@ export function reviewRows(data: ReviewData): Row[] {
     }
     const entry = sources?.['mail:' + emailId];
     const subscription = entry?.subscription;
-    if (subscription && (subscription.candidate || subscription.status !== 'discovered')) {
+    if (subscription && (subscription.candidate || subscription.status !== 'discovered') &&
+        !(entry?.commandReview && ['kept', 'confirmed'].includes(subscription.status))) {
       rows.push({ kind: 'subscription', key: subscriptionKey(emailId), emailId,
         pending: subscription.status !== 'kept' && subscription.status !== 'confirmed' });
-    } else if (!findings.length && entry?.archive?.status !== 'confirmed' && entry?.paperwork?.status !== 'confirmed') {
+    } else if ((!findings.length || entry?.commandReview && !!subscription) && entry?.archive?.status !== 'confirmed' && entry?.paperwork?.status !== 'confirmed') {
       rows.push({ kind: 'original', key: originalKey(emailId), emailId, pending: true });
     }
     return rows;

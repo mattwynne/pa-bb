@@ -72,7 +72,8 @@ export const actionTextLimit = 2000;
 export const actionText = z.string().trim().min(1).max(actionTextLimit).regex(/^[^\u0000-\u001f\u007f]+$/u);
 export const inboxZeroProjectRpc = {
   inboxZeroCreateProject: { input: createProjectInput.extend({ expectedId: reference.shape.id,
-    action: actionText.max(400), links: z.array(z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/)).min(1).max(5),
+    status: z.enum(['active', 'someday']).optional(),
+    action: actionText.max(400).optional(), links: z.array(z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/)).min(1).max(5),
   }), output: createProjectResult },
 };
 export const actionLine = z.number().int().min(1).max(standardTextLimit);
@@ -92,7 +93,7 @@ export const editActionInput = actionEdit.safeExtend(actionTarget.shape);
 export const areaActionInput = reference.extend({
   operationId: z.uuid(),
   change: z.discriminatedUnion('operation', [
-    z.object({ operation: z.literal('add'), text: actionText, contexts: actionContexts.optional() }).strict(),
+    z.object({ operation: z.literal('add'), text: actionText, contexts: actionContexts.optional(), version: noteHash.optional() }).strict(),
     actionEdit.safeExtend({ operation: z.literal('edit') }),
   ]),
 });
@@ -132,6 +133,7 @@ export const correspondenceAdd = reference.extend({
   url: correspondenceLink.shape.url.regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u).describe('Exact verified provider URL. Keep it unchanged.'),
   title: correspondenceLink.shape.title.trim().regex(/^[^\x00-\x1f\x7f]+$/).describe('Email subject, or (no subject).'),
   status: z.enum(['active', 'archived']).optional(),
+  expectedHash: noteHash.optional(),
   operationId: z.uuid(),
 });
 const savedConversationStatus = z.enum(['active', 'archived', 'snoozed']);

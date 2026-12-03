@@ -54,3 +54,27 @@
 .iz-destination-options { display: grid; gap: 6px; min-width: 0; }
 .iz-destination-options button { text-align: start; overflow-wrap: anywhere; }
 .iz-card input, .iz-card select, .iz-card textarea { box-sizing: border-box; }
+
+.iz-command-list { margin-top: 0.85rem; }
+.iz-command-list :is(ul, ol) { padding-inline-start: 1.25rem; }
+.iz-command-list .iz-command-options { list-style: none; padding-inline-start: 0; margin-block: 0.65rem; }
+.iz-command-options > li + li { margin-top: 0.6rem; }
+.iz-review .iz-command-option { display: flex; gap: 0.55rem; align-items: center; font-weight: 500; min-width: 0; }
+.iz-command-option span { overflow-wrap: anywhere; }
+.iz-review .iz-command-option input { width: auto; min-height: 0; flex: none; padding: 0; }
+.iz-card .iz-chat { justify-self: start; }
+.iz-command-reason { margin-block: 0.25rem; color: var(--muted-foreground); }
+.iz-command-inputs { min-inline-size: 0; margin-block: 0.5rem; border: 1px solid var(--border); border-radius: 0.4rem; }
+.iz-command-fields { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 3fr); gap: 0.3rem 0.75rem; }
+.iz-command-fields dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.iz-command-fields dd > span { display: block; }
+.iz-field-label { font-weight: 600; font-size: 0.85em; margin-inline-end: 0.2rem; }
+.iz-command-approval > li { margin-bottom: 1rem; }
+.iz-command-approval :is(a, strong) { overflow-wrap: anywhere; }
+.iz-review :is(input, select, button, summary, a):focus-visible,
+.iz-command-approval a:focus-visible { outline: 2px solid var(--ring, currentColor); outline-offset: 2px; }
+@media (max-width: 520px) {
+  .iz-command-fields { grid-template-columns: minmax(0, 1fr); }
+  .iz-command-fields dt { font-weight: 600; }
+  .iz-command-fields dd { margin-bottom: 0.3rem; }
+}

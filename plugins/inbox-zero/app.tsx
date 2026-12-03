@@ -9,6 +9,7 @@ import { PendingReplies, ReplyCaptureForm, ReplyConfirmation } from './reply-pan
 import { RelatedMailConfirmation, RelatedMailForm } from './related-panel.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import { ReviewSubscriptions, SubscriptionConfirmInteraction } from './subscription-panel.tsx';
+import { CommandConfirmInteraction, CommandPanel, CommandRecovery } from './command-panel.tsx';
 
 type State = z.infer<typeof reviewRpc.reviewState.output>;
 type Recovery = z.infer<typeof recoveryPreview>;
@@ -138,6 +139,7 @@ function ReviewPanel() {
   const navigate = useBbNavigate();
   const [repliesRefresh, setRepliesRefresh] = useState(0);
   const [calendarRefresh, setCalendarRefresh] = useState(0);
+  const [commandRefresh, setCommandRefresh] = useState(0);
   const [setup, setSetup] = useState<Setup>();
   const [state, setState] = useState<State>();
   const [folder, setFolder] = useState('');
@@ -282,6 +284,10 @@ function ReviewPanel() {
     try { setState(await rpc.call('reviewState', null)); }
     catch { setError('Could not refresh the review. Use Check again.'); }
   };
+  const reloadCommands = async () => {
+    await reloadReview();
+    setCommandRefresh(value => value + 1);
+  };
   const menuButton = (label: string, icon: React.ComponentProps<typeof Icon>['name'], onClick: () => void, disabled = busy) =>
     <button type="button" disabled={disabled} onClick={onClick}><Icon name={icon} aria-hidden="true" />{label}</button>;
   const decisionKind = active?.hints?.kind;
@@ -296,6 +302,10 @@ function ReviewPanel() {
   const dismissal = decisionKind === 'news' ? 'Acknowledge news' : decisionKind === 'quick_done' ? 'Mark handled' : 'Dismiss decision';
   const primaryIsDismissal = ['news', 'quick_done'].includes(decisionKind ?? '') || (!canCapture && !calendar && !reference);
   const sourceItems = active?.originals ?? (fallback?.original ? [fallback.original] : []);
+  const commandAnchor = active && (active.originals.find(mail => state?.mail.some(row => row.emailId === mail.id && row.commandReview))
+    ?? (active.commands ? active.originals[0] : undefined));
+  const commandFallback = fallback?.commandReview ? fallback : undefined;
+  const commandSubscription = state?.mail.find(mail => mail.commandReview && mail.emailId === activeSubscription)?.original;
   const fileable = (emailId: string) => state?.mail.some(entry => entry.emailId === emailId && entry.paperwork !== 'confirmed') &&
     setup?.catalog?.folders.some(box => isPaperworkFolder(box.path, inboxPath) && box.id !== state?.selected?.mailboxId);
   const sourceLinks = sourceItems.length ? <ul className="iz-links iz-source-list">{sourceItems.map(mail => <li className="iz-source" key={mail.id}>
@@ -326,7 +336,25 @@ function ReviewPanel() {
     {state?.batch === 'unavailable' && !scouting && <p role="alert">Could not load the next emails. Check Fastmail and retry.</p>}
     {state?.navigation?.end === 'clear' && <p role="status">The round is clear.</p>}
     {state?.navigation?.end === 'outstanding' && <p role="status">You’ve reached the end of the folder. Decisions remain open.</p>}
-    {active && <section className="iz-card" aria-label="Review decision">
+    {active && commandAnchor && <section className="iz-card" aria-label="Review conversation">
+      <p className="iz-summary">{active.summary}</p>
+      <Links messages={active.originals} />
+      {active.changes && <details className="iz-other" open>
+        <summary>What changed</summary>
+        <p>Previously reviewed: {active.changes.previous}</p>
+        {!!active.changes.newOriginals.length && <Links messages={active.changes.newOriginals} />}
+      </details>}
+      {active.uncertainty && <p role="status">{active.uncertainty}</p>}
+      {active.coverage?.incomplete && <p role="status">Conversation coverage is incomplete. Fastmail reported {active.coverage.total} messages.</p>}
+      <button className="iz-chat" type="button" disabled={busy} onClick={() => void open(commandAnchor.id)}>Chat about this</button>
+      <CommandPanel key={active.id + ':' + active.revision} commandRef={{ emailId: commandAnchor.id, id: active.id, revision: active.revision }}
+        refresh={commandRefresh} onChanged={reloadCommands} />
+      {active.related && <details className="iz-other"><summary>Possible related emails</summary>
+        <RelatedMailForm key={active.id + ':' + active.revision} decision={active} scouting={Boolean(setup?.scouting)}
+          onCancel={() => setMode(undefined)} onChanged={() => void reloadReview()} />
+      </details>}
+    </section>}
+    {active && !commandAnchor && <section className="iz-card" aria-label="Review decision">
       <p className="iz-summary">{active.summary}</p>
       {sourceLinks}
       {active.uncertainty && <p role="status">{active.uncertainty}</p>}
@@ -475,7 +503,15 @@ function ReviewPanel() {
       {mode === 'split' && <AssignSources item={active} onCancel={() => setMode(undefined)}
         onSplit={items => void change(() => rpc.call('reviewSplit', { id: active.id, revision: active.revision, items }))} />}
     </section>}
-    {fallback && <section className="iz-card" aria-label="Review original">
+    {commandFallback && <section className="iz-card" aria-label="Review original">
+      <p className="iz-summary">{fallback!.coverage?.incomplete ? 'Conversation coverage is incomplete.' :
+        fallback!.scout === 'complete' ? 'No content changes proposed.' : 'Open the original to review its contents.'}</p>
+      <Links messages={commandFallback.original ? [commandFallback.original] : []} />
+      <button className="iz-chat" type="button" disabled={busy} onClick={() => void open(commandFallback.emailId)}>Chat about this</button>
+      {commandFallback.original && <CommandPanel key={commandFallback.emailId}
+        commandRef={{ emailId: commandFallback.emailId }} refresh={commandRefresh} onChanged={reloadCommands} />}
+    </section>}
+    {fallback && !commandFallback && <section className="iz-card" aria-label="Review original">
       <p className="iz-summary">{!setup?.scouting ? 'Automatic scouting is off. Open the original and add a decision to review it here.'
         : fallback.scout === 'complete' ? 'Scouting found no decision. Review the original to check whether it needs one.'
         : 'Scouting could not finish. Review the original to decide what it needs.'}</p>
@@ -490,7 +526,9 @@ function ReviewPanel() {
       </div>}
     </section>}
     <ReviewSubscriptions emailId={activeSubscription} refresh={cursorKey + ':' + (state?.offset ?? 0)}
-      onChanged={reloadReview} onDiscussion={id => void open(id)} showEarlier />
+      onChanged={reloadReview} onDiscussion={id => void open(id)} showEarlier
+      routing={commandSubscription && <CommandPanel key={'newsletter:' + commandSubscription.id}
+        commandRef={{ emailId: commandSubscription.id }} refresh={commandRefresh} onChanged={reloadCommands} />} />
       {paperwork && <ApprovalBox busy={busy} label="File in Paperwork" onCancel={() => setPaperwork(undefined)}
         onConfirm={() => void change(() => rpc.call('reviewPaperwork', { emailId: paperwork.original.id, proof: paperwork.proof }))}>
         <PaperworkDetails preview={paperwork} />
@@ -510,6 +548,7 @@ function ReviewPanel() {
           onClick={() => void change(() => rpc.call('reviewNext', null))}>{state.batch === 'unavailable' ? 'Retry loading' : 'Next'}</button>}
     </nav>}
     </section>
+    <CommandRecovery refresh={commandRefresh + ':' + JSON.stringify(state?.navigation ?? null)} onChanged={reloadCommands} />
     {!!state?.recovery.length && <details className="iz-card iz-other">
       <summary>Awaiting verification</summary>
       {state.recovery.map(item => <div key={item.operationId} className="iz-buttons">
@@ -561,4 +600,5 @@ export default definePluginApp(app => {
   app.slots.pendingInteraction({ id: 'confirm-related-mail', component: RelatedMailConfirmation });
   app.slots.pendingInteraction({ id: 'confirm-calendar-reference', component: CalendarReferenceConfirmation });
   app.slots.pendingInteraction({ id: 'confirm-inbox-zero', component: ConfirmInteraction });
+  app.slots.pendingInteraction({ id: 'confirm-inbox-zero-commands', component: CommandConfirmInteraction });
 });

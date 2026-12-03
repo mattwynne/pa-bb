@@ -1,0 +1,135 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { inboxZeroCalendarSearch, calendarPayload, calendarWindow, calendarList } from './inbox-zero-calendar.ts';
+import type { GroupService } from './contact-groups.ts';
+
+const id = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/);
+const emailAddress = z.email().max(320);
+const proof = z.string().regex(/^[a-f0-9]{64}$/);
+const exact = z.strictObject({ accountId: z.string().regex(/^u[0-9a-f]{8}$/), emailId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/) });
+const group = z.object({ uid: id, name: id });
+const contact = z.object({ uid: id, name: id, emails: z.array(emailAddress).min(1).max(50) });
+const routeState = z.object({ email: emailAddress, contact: contact.nullable(), groups: z.array(group).max(50),
+  candidates: z.array(group).max(2), available: z.boolean(), proof });
+const routeOperation = z.strictObject({ group: z.enum(['Paperwork', 'Feed']).optional(), name: id.optional(), expected: proof });
+const participants = z.array(z.object({ email: emailAddress, name: id.optional() })).max(31);
+const calendarInput = z.strictObject({ query: id, windows: z.array(calendarWindow).min(1).max(2) });
+const event = z.object({
+  eventId: id, calendarId: id, calendarName: id, title: id, start: z.iso.datetime({ local: true }),
+  timeZone: id, duration: z.iso.duration(), attendeeCount: z.number().int().nonnegative().nullable(),
+  participants: participants.nullable().optional(),
+});
+const eventWrite = z.strictObject({ calendarId: id, eventId: id.optional(), title: id,
+  start: z.iso.datetime({ local: true }), timeZone: id, duration: z.iso.duration(), participants,
+  expected: proof,
+});
+const calendarState = z.object({ events: z.array(event).max(25), incomplete: z.boolean(), calendars: calendarList,
+  createAvailable: z.boolean(), updateAvailable: z.boolean() });
+const outcome = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']), eventId: id.optional() });
+
+export const inboxZeroCommands = {
+  inboxZeroRouteState: { input: exact, output: routeState },
+  inboxZeroRouteWrite: { input: exact.extend(routeOperation.shape), output: outcome },
+  inboxZeroEventState: { input: exact.extend(calendarInput.shape), output: calendarState },
+  inboxZeroEventWrite: { input: exact.extend(calendarInput.shape).extend(eventWrite.shape), output: outcome },
+};
+type Call = (operation: string, args: Record<string, unknown>) => Promise<unknown>;
+type RoutingState = z.infer<typeof routeState>;
+export const commandProof = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_key, row) =>
+  row && typeof row === 'object' && !Array.isArray(row)
+    ? Object.fromEntries(Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) : row)).digest('hex');
+const compare = (value: string) => value.toLowerCase();
+const searchResult = z.object({
+  results: z.array(z.object({ id, name: z.string().optional(), emails: z.array(z.union([emailAddress, z.object({ email: emailAddress })])).optional() })).max(50),
+  hasMore: z.boolean(),
+});
+async function mcpContacts(call: Call, email: string) {
+  const data = searchResult.parse(calendarPayload(await call('search_contacts', { query: email, limit: 50 })));
+  if (data.hasMore) throw new Error('Contact search was incomplete.');
+  return data.results.filter(row => row.emails?.some(address => compare(typeof address === 'string' ? address : address.email) === compare(email)));
+}
+export async function inboxZeroRouting(call: Call, carddav: GroupService, email: string, canCreate: boolean): Promise<RoutingState> {
+  const list = z.object({ groups: z.array(group), truncated: z.literal(false) }).parse(await carddav.execute({ action: 'list' }));
+  if (new Set(list.groups.map(row => row.uid)).size !== list.groups.length) throw new Error('Fastmail group identity is ambiguous.');
+  const [mcp, dav] = await Promise.all([mcpContacts(call, email), carddav.findExactContacts(email)]);
+  if (mcp.length > 1 || dav.length > 1 || mcp.length !== dav.length) throw new Error('Contact identity is ambiguous across Fastmail connections.');
+  const existing = contact.nullable().parse(dav[0] ?? null);
+  const candidates = list.groups.filter(candidate => ['Paperwork', 'Feed'].includes(candidate.name) &&
+    list.groups.filter(group => compare(group.name) === compare(candidate.name)).length === 1 &&
+    (!existing || dav[0].compatibleGroupUids.includes(candidate.uid)));
+  if (existing) {
+    const providerAddresses = mcp[0].emails!.map(address => compare(typeof address === 'string' ? address : address.email)).sort();
+    if (JSON.stringify(providerAddresses) !== JSON.stringify(existing.emails.map(compare).sort()))
+      throw new Error('The whole Fastmail contact could not be verified.');
+  }
+  const ordered = (left: { uid: string }, right: { uid: string }) => left.uid.localeCompare(right.uid);
+  const groups = existing ? list.groups.filter(candidate => dav[0].groupUids.includes(candidate.uid)).sort(ordered) : [];
+  candidates.sort(ordered);
+  const data = { email, contact: existing, groups, candidates, available: canCreate };
+  return { ...data, proof: commandProof(data) };
+}
+
+export async function applyInboxZeroRouting(call: Call, carddav: GroupService, state: () => Promise<RoutingState>,
+  input: z.infer<typeof routeOperation>) {
+  const before = await state();
+  if (before.proof !== input.expected) return { state: 'changed' } as const;
+  const selected = before.candidates.find(group => group.name === input.group);
+  if (input.group && (!selected || before.groups.some(group => ['Feed', 'Paperwork'].includes(group.name)))) return { state: 'changed' } as const;
+  if (before.contact ? !!input.name || !selected : !input.name || !before.available) return { state: 'changed' } as const;
+  let current = before;
+  if (!current.contact) {
+    calendarPayload(await call('create_contact', { name: input.name, emails: [before.email] }));
+    current = await state();
+    if (!current.contact || current.contact.emails.length !== 1 || compare(current.contact.emails[0]) !== compare(before.email) || current.groups.length)
+      return { state: 'uncertain' } as const;
+  }
+  if (!selected) return { state: 'confirmed' } as const;
+  if (!current.candidates.some(group => group.uid === selected.uid) || !current.contact) return { state: 'uncertain' } as const;
+  const result = await carddav.execute({ action: 'add', group: selected.uid, contactUid: current.contact.uid, email: current.email, apply: true,
+    expectedContact: current.contact, expectedGroups: current.groups.map(group => group.uid) });
+  if (result.verified !== true) return { state: 'uncertain' } as const;
+  const after = await state();
+  return { state: after.contact?.uid === current.contact.uid && JSON.stringify(after.contact.emails) === JSON.stringify(current.contact.emails) &&
+    after.groups.some(group => group.uid === selected.uid) &&
+    current.groups.every(group => after.groups.some(row => row.uid === group.uid)) ? 'confirmed' : 'uncertain' } as const;
+}
+
+export async function inboxZeroEventState(call: Call, input: z.infer<typeof calendarInput>, capabilities: Set<string>) {
+  const calendars = calendarList.parse(calendarPayload(await call('list_calendars', {})));
+  const calendar = await inboxZeroCalendarSearch((operation, args) => operation === 'list_calendars'
+    ? Promise.resolve({ content: [], structuredContent: { items: calendars } })
+    : call(operation, args), input.query, input.windows, undefined, true);
+  return { ...calendar, calendars, createAvailable: capabilities.has('create_event'), updateAvailable: capabilities.has('update_event') };
+}
+const localTime = (value: string) => value.length === 16 ? value + ':00' : value.replace(/\.0+$/, '');
+const sameRecipients = (actual: EventRecipients, expected: z.infer<typeof participants>) => actual != null &&
+  JSON.stringify(actual.map(row => row.email.toLowerCase()).sort()) === JSON.stringify(expected.map(row => row.email.toLowerCase()).sort());
+type EventRecipients = z.infer<typeof event>['participants'];
+export async function applyInboxZeroEvent(call: Call, state: () => Promise<z.infer<typeof calendarState>>,
+  input: z.infer<typeof eventWrite>, diagnose: (stage: string, reason: string) => void = () => {}) {
+  const seen = await state();
+  if (seen.incomplete || commandProof(seen) !== input.expected || !seen.calendars.some(calendar => calendar.id === input.calendarId))
+    return { state: 'changed' } as const;
+  const row = seen.events.find(event => event.eventId === input.eventId && event.calendarId === input.calendarId);
+  if (input.eventId ? !seen.updateAvailable || !row || row.title !== input.title || row.timeZone !== input.timeZone ||
+      row.duration !== input.duration || !sameRecipients(row.participants ?? (row.attendeeCount === 0 ? [] : null), input.participants)
+    : !seen.createAvailable || seen.events.some(event => event.calendarId === input.calendarId && event.title === input.title &&
+      localTime(event.start) === localTime(input.start) && event.timeZone === input.timeZone))
+    return { state: 'changed' } as const;
+  const value = await call(input.eventId ? 'update_event' : 'create_event', input.eventId
+    ? { id: input.eventId, start: input.start }
+    : { calendarId: input.calendarId, title: input.title, start: input.start, timeZone: input.timeZone,
+      duration: input.duration, ...(input.participants.length ? { participants: input.participants } : {}) });
+  const returned = z.object({ id }).parse(calendarPayload(value));
+  if (input.eventId && input.eventId !== returned.id) return { state: 'uncertain' } as const;
+  const after = await state().catch(() => {
+    diagnose('inbox_zero_event', 'readback_unavailable');
+    return null;
+  });
+  if (!after) return { state: 'uncertain', eventId: returned.id } as const;
+  const verified = !after.incomplete && after.events.some(event => event.eventId === returned.id && event.calendarId === input.calendarId &&
+    event.title === input.title && localTime(event.start) === localTime(input.start) && event.timeZone === input.timeZone &&
+    event.duration === input.duration && (!input.eventId && !input.participants.length && event.participants == null ||
+      sameRecipients(event.participants ?? (event.attendeeCount === 0 ? [] : null), input.participants)));
+  return { state: verified ? 'confirmed' : 'uncertain', eventId: returned.id } as const;
+}

@@ -250,7 +250,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     };
   }
   async function prepare(input: z.infer<typeof prepareInput> | (z.infer<typeof reference> & { expectedHash: string; name: string }), signal: AbortSignal,
-    s?: Awaited<ReturnType<typeof scope>>, observed?: Awaited<ReturnType<typeof inventory>>, fromPanel = false) {
+    s?: Awaited<ReturnType<typeof scope>>, observed?: Awaited<ReturnType<typeof inventory>>, fromPanel = false, previewOnly = false) {
     s ??= await scope();
     if (input.source !== s.source) refuse('Wrong project source.');
     const { e, rows } = observed ?? await inventory(s, signal);
@@ -320,6 +320,9 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       next = { tool: 'gtd_apply_project_change' as const, input: { planId: id } };
     }
     await unchanged(s.config);
+    const reviewProof = localFieldHash([p.owner, p.destination, p.status, p.project,
+      p.threads.sort(), originalAreaPaths(p), p.relativeAreaDeclaration ?? null]);
+    if (previewOnly) return { state: 'prepared', owner, destination: p.destination, linkedThreads: p.threads.length, reviewProof };
     db.prepare(`DELETE FROM project_change_plans WHERE created < ? AND (
       json_extract(plan, '$.settled') = 1 OR (move_op IS NULL AND attempted = '[]'
       AND json_extract(plan, '$.direct') = 1 AND NOT coalesce(json_extract(plan, '$.noteAttempted'),0) AND NOT coalesce(json_extract(plan, '$.folderAttempted'),0))
@@ -343,6 +346,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       previousAreas: projectAreaIds(item),
       previousDeclaration: e.owners.get(owner)?.area ?? null,
       linkedThreads: p.threads.length,
+      reviewProof,
       destination: p.destination,
       next,
       notice:

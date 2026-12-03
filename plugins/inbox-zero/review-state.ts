@@ -5,6 +5,7 @@ import type { SubscriptionRound } from './subscriptions.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import type { archiveOutcome, archivePlan, finding, original, outcome, proposal, reviewState, scope, source, approval } from './review-contract.ts';
+import type { CommandWork } from './commands.ts';
 
 export type Scope = z.infer<typeof scope>;
 export type MailSource = z.infer<typeof source>;
@@ -20,6 +21,7 @@ export type Decision = Finding & Pick<z.infer<typeof proposal>, 'id' | 'revision
   related?: z.infer<typeof proposal>['related']; suggestedTarget?: z.infer<typeof proposal>['suggestedTarget'];
   destinationScout?: z.infer<typeof proposal>['destinationScout'];
   groundedGrouping?: true;
+  changes?: z.infer<typeof proposal>['changes'];
   reviewedCandidates?: { query: string; ids: string[]; incomplete: boolean };
   suggestedCalendar?: z.infer<typeof proposal>['suggestedCalendar']; acknowledged?: true;
 };
@@ -53,11 +55,16 @@ export type Source = {
   originals?: Original[];
   mailboxId?: string;
   scoutId?: string;
+  sender?: string;
+  commandReview?: true;
+  coverage?: z.infer<typeof proposal>['coverage'];
+  conversationIds?: string[];
   archive?: Archive;
   paperwork?: Archive;
   standing?: Archive;
 };
 export type ReviewData = {
+  commandOperations?: Record<string, CommandWork>;
   replies?: Record<string, ReplyWork>;
   calendarReferences?: Record<string, CalendarReferenceGroup>;
   subscriptions?: SubscriptionRound;
