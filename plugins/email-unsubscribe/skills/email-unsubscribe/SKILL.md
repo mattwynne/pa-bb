@@ -1,12 +1,52 @@
 ---
 name: email-unsubscribe
-description: Unsubscribe from the mailing list linked to one exact Gmail or Fastmail email at the user's request.
+description: Unsubscribe from the mailing list linked to one exact Gmail or Fastmail email at the user's request, then trash that email and offer to archive the sender's other mail.
 ---
+
+When the user asks to unsubscribe from one exact email, follow these three steps in order: unsubscribe, delete the source email, then offer to archive the sender's other mail. All three steps need the exact provider message ID of the source email. Without that ID, ask which email the user means. Never act on a sender address, thread ID or subject match alone.
+
+Inside Screener triage, email triage or an Inbox Zero run, that workflow's approved disposition and routing rules govern. Use step 1 there, and skip steps 2 and 3 unless the workflow explicitly asks for them.
+
+## 1. Unsubscribe
 
 Call `email_unsubscribe` with `provider`, `account`, and the exact provider message `emailId`. For Gmail select the connected email address. For Fastmail use the authenticated JMAP account ID or login address. An MCP sending alias does not identify the JMAP account.
 
-Report the returned method and outcome. For `in_progress`, link the BB child thread using `@thread:<childThreadId>`. BB will deliver its result or blocker to the parent. `confirmed` requires an acknowledgment, and `request_sent` means the endpoint accepted RFC 8058 or the mailbox accepted a mail request. Use the original message's provider link for manual follow-up if needed. An `unverified` result can mean the request took effect. Do not retry it automatically. If `draftMayRemain` is true, the Fastmail Drafts folder may contain the request. Follow separate workflow instructions when triaging Screener.
+Report the returned method and outcome. For `in_progress`, link the BB child thread using `@thread:<childThreadId>`. BB will deliver its result or blocker to the parent. Wait for that result before step 2. `confirmed` requires an acknowledgment, and `request_sent` means the endpoint accepted RFC 8058 or the mailbox accepted a mail request. An `unverified` result can mean the request took effect. Do not retry it automatically. If `draftMayRemain` is true, the Fastmail Drafts folder may contain the request.
 
 If `diagnostics.nextStep` is `manual_confirmation`, report the HTTP status and response class when available, and suggest checking the subscription manually. These fields describe the response and cannot establish whether the subscription changed. Do not replay the request or automatically try another unsubscribe method.
 
-For `one_click_signature_unverified`, relay the receipt's guidance and stop. The signature check stopped the workflow before any unsubscribe request. Leave any further action to the user after manual review.
+For `one_click_signature_unverified`, relay the receipt's guidance. The signature check stopped the workflow before any unsubscribe request. Leave any further unsubscribe action to the user after manual review.
+
+## 2. Delete the source email
+
+Move the exact source email to Trash only when an unsubscribe request was sent or may have taken effect:
+
+| Final status | Source email |
+| --- | --- |
+| `confirmed`, `request_sent` | Move to Trash |
+| `unverified`, including `manual_confirmation` | Move to Trash |
+| `in_progress` | Wait for the child, then apply this table to its final result |
+| `needs_user` (including `one_click_signature_unverified`), `unavailable`, an error, or a blocked child | Keep it |
+
+When you keep it, say so, and explain that the user still needs it for a manual unsubscribe. Link the original message with its provider link when available. Stop there and do not make the step 3 offer.
+
+To delete:
+
+- **Fastmail:** call the Fastmail delete-email tool with only the source email ID. It moves the email to Trash, where it can still be recovered.
+- **Gmail:** call the Gmail modify-labels tool for the source message ID and add the `TRASH` label.
+
+Read the email back and confirm it is in Trash. If the move fails or its outcome is uncertain, report that and do not retry blindly.
+
+## 3. Offer to archive the sender's other mail
+
+This step is only an offer. Never archive in bulk without the user's explicit yes to the stated count and address.
+
+1. Take the exact sender address from the source email's From header. If it has no single clear address, say so and skip the offer.
+2. Search for other mail from that exact address that is still in Inbox or Screener. For Fastmail, search `from:<address> in:Inbox`, and `from:<address> in:Screener` when the account has a Screener mailbox. For Gmail, search `from:<address> in:inbox`. Follow every page cursor. Keep only results whose From address matches exactly, ignoring case, and exclude the source email.
+3. If nothing matches, say so. Otherwise ask, for example: "There are 14 other emails from no-reply@news.example.com in Inbox or Screener. Archive them all?"
+4. After a clear yes, archive only the email IDs you counted. Archiving removes mail from Inbox and Screener. It never deletes mail.
+   - **Fastmail:** preview `fastmail_update_email_labels` with `removeLabels` for the Inbox and Screener memberships each email has, then apply with `apply=true`. Use at most 50 IDs per call. If the tool refuses an email because no membership would remain, use the Fastmail archive-email tool for that ID instead.
+   - **Gmail:** call the Gmail batch-modify tool with the message IDs and `remove_label_ids: ["INBOX"]`, and keep its readback verification on.
+5. Report how many emails were archived and list any that failed or are uncertain. Do not blindly retry uncertain writes.
+
+If the user declines or does not answer, leave those emails where they are.

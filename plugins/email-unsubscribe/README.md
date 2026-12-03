@@ -42,6 +42,16 @@ rechecks each destination before connecting. It handles simple GET and POST
 forms when the controls and recipient are clear. A loaded page alone is
 insufficient evidence of confirmation.
 
+## After unsubscribing
+
+The bundled skill moves the exact source email to Trash once a request was
+sent or may have taken effect (`confirmed`, `request_sent`, `unverified`, or
+a browser child that reports one of those). It keeps the email when no request
+went out, so the user can unsubscribe manually. It then counts the sender's
+other mail still in Inbox or Screener and offers to archive it. It archives
+only after the user explicitly agrees. Triage workflows keep their own
+disposition rules.
+
 ## Browser fallback
 
 When a page needs interaction, the tool starts **Finish email unsubscribe**
