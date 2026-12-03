@@ -1,3 +1,4 @@
+import { vaultChoices } from './vaults.ts';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { calendarEvent, calendarReferenceRpc, type CalendarPreviewInput, type calendarReferenceConfirmation } from './reference-calendar-contract.ts';
@@ -32,10 +33,9 @@ export function registerCalendarReference(bb: BbPluginApi, store: ReviewStore, s
   }
   bb.rpc.register(calendarReferenceRpc, {
     calendarReferenceVaults: (_, context) => client(context, async () => {
-      const catalog = await call('obsidian', 'status', null, z.object({
-        vaults: calendarReferenceRpc.calendarReferenceVaults.output, configurationUnconfirmed: z.boolean(),
-      }));
-      return catalog.configurationUnconfirmed ? [] : catalog.vaults;
+      const { vaults, available } = await vaultChoices(bb);
+      if (!available) throw new Error('Vault discovery is incomplete');
+      return vaults;
     }),
     calendarReferenceFind: (input, context) => client(context, () => work.find(input)),
     calendarReferencePreview: (input, context) => client(context, () => work.preview(input)),

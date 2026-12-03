@@ -1,3 +1,4 @@
+import { providerPath, vaultScope } from './vaults.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
@@ -64,9 +65,11 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   }
   const noteHash = z.string().regex(/^[a-f0-9]{64}$/);
   async function matchingReference(hint: NonNullable<NonNullable<Parameters<NonNullable<ReviewPorts['suggestCalendar']>>[1]['hints']>['reference']>) {
-    const { vaultId, referenceFolder } = await referenceScope();
-    if (!vaultId || vaultId === '__none__' || !referenceFolder) return undefined;
-    const catalog = await call('obsidian', 'vaultInventory', { vaultId, root: '', folders: [referenceFolder], fields: [] },
+    const prefs = await referenceScope();
+    if (!prefs.vaultId || prefs.vaultId === '__none__' || !prefs.referenceFolder) return undefined;
+    const { vaultId, root } = vaultScope(prefs.vaultId);
+    const referenceFolder = providerPath(root, prefs.referenceFolder);
+    const catalog = await call('obsidian', 'vaultInventory', { vaultId, root, folders: [referenceFolder], fields: [] },
       z.object({ source: z.object({ vaultId: z.string() }), notes: z.array(z.object({ path: z.string(), malformed: z.boolean() })), incomplete: z.boolean() }));
     if (catalog.incomplete || catalog.source.vaultId !== vaultId) return undefined;
     const matches = catalog.notes.filter(row => !row.malformed && row.path.startsWith(referenceFolder + '/') && name(posix.basename(row.path, '.md')) === name(hint.title));
@@ -74,7 +77,7 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
     const target = { vaultId, path: matches[0].path, heading: hint.heading };
     const section = await call('obsidian', 'readNoteSection', target, z.object({ hash: noteHash, text: z.string().max(100000) }));
     if (hint.previous && section.text.split(hint.previous).length !== 2) return undefined;
-    return { ...target, text: hint.text, ...(hint.previous ? { oldText: hint.previous } : {}) };
+    return { ...target, vaultId: prefs.vaultId, text: hint.text, ...(hint.previous ? { oldText: hint.previous } : {}) };
   }
   function captureText({ action, links, correction }: Parameters<ReviewPorts['capture']>[0]) {
     const escaped = action.replace(/[\\`*_{}\[\]<>!~|]/g, '\\$&');

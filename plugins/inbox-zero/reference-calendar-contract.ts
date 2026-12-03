@@ -14,7 +14,7 @@ export const calendarEvent = z.strictObject({
 const localTime = z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?$/).refine(value =>
   z.iso.datetime({ local: true }).safeParse(value.length === 16 ? value + ':00' : value).success);
 export const noteTarget = z.strictObject({
-  vaultId: id, path: z.string().min(1).max(1024).regex(/\.md$/i), heading: id,
+  vaultId: z.string().min(1).max(1100).regex(/^[^\x00-\x1f\x7f]+$/), path: z.string().min(1).max(1024).regex(/\.md$/i), heading: id,
 });
 const targetEdit = noteTarget.extend({
   oldText: z.string().trim().min(1).max(2000).optional(),
@@ -37,7 +37,7 @@ export const calendarReferenceEntry = z.strictObject({
 const pagination = z.strictObject({ offset: z.number().int().nonnegative() });
 const entries = z.strictObject({ entries: z.array(calendarReferenceEntry).max(25), nextOffset: z.number().int().nonnegative().nullable() });
 export const calendarReferenceRpc = {
-  calendarReferenceVaults: { input: z.null(), output: z.array(z.object({ vaultId: id, name: z.string().max(240).nullable() })).max(2000) },
+  calendarReferenceVaults: { input: z.null(), output: z.array(z.object({ vaultId: z.string().min(1).max(1100).regex(/^[^\x00-\x1f\x7f]+$/), name: z.string().max(1400).nullable() })).max(2000) },
   calendarReferenceFind: { input: calendarSearch,
     output: z.strictObject({ events: z.array(calendarEvent).max(25), incomplete: z.boolean() }) },
   calendarReferencePreview: { input: calendarPreviewInput, output: calendarPreview },

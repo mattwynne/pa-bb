@@ -46,7 +46,7 @@ export const calendarSuggestion = z.object({
   events: z.array(z.object({ eventId: shortHint, calendarId: shortHint, calendarName: shortHint,
     title: shortHint, start: z.iso.datetime({ local: true }), timeZone: shortHint, duration: z.iso.duration(), attendeeCount: z.number().int().nonnegative().nullable(),
   })).max(25),
-  note: z.object({ vaultId: shortHint, path: z.string().max(1024), heading: shortHint, oldText: explanation.optional(), text: explanation }).optional(),
+  note: z.object({ vaultId: z.string().min(1).max(1100).regex(/^[^\x00-\x1f\x7f]+$/), path: z.string().max(1024), heading: shortHint, oldText: explanation.optional(), text: explanation }).optional(),
 });
 const recoveryEntry = z.object({ operationId: uuid, kind: z.enum(['capture', 'archive', 'filing']), label: z.string().max(1024) });
 const unresolvedOutcome = z.enum(['queued', 'pending', 'uncertain', 'confirmed', 'retryable', 'permanent', 'retained']);

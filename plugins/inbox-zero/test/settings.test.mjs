@@ -4,8 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import inboxZero from '../server.ts';
 
 async function settingsHarness(discover = () => ({
-  vaults: [{ vaultId: 'vault-a', name: 'My Vault' }],
-  configurationUnconfirmed: false,
+  vaults: [{ id: 'vault-a', root: '', name: 'My Vault' }],
+  incomplete: false,
 })) {
   let current;
   let fail = false;
@@ -19,11 +19,12 @@ async function settingsHarness(discover = () => ({
   await inboxZero({
     rpc: { register() {} },
     cli: { register() {} },
-    storage: { database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
+    storage: { kv: { async get() {}, async set() {} }, database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
     onDispose() {},
     background: { schedule() {} },
     sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
-      assert.deepEqual({ pluginId, method, input }, { pluginId: 'obsidian', method: 'status', input: null });
+      if (method === 'status') return outputSchema.parse({ vaults: [] });
+      assert.deepEqual({ pluginId, method, input }, { pluginId: 'obsidian', method: 'vaultLocations', input: null });
       return outputSchema.parse(discover());
     } } },
     settings: {
@@ -100,8 +101,8 @@ test('vault and rules updates preserve the saved log folder and validate each fi
 
 test('vault options use connected Obsidian names and allow clearing a selection', async () => {
   const { tools, descriptors } = await settingsHarness(() => ({
-    vaults: [{ vaultId: 'a', name: 'Notes' }, { vaultId: 'b', name: 'Notes' }],
-    configurationUnconfirmed: false,
+    vaults: [{ id: 'a', root: '', name: 'Notes' }, { id: 'b', root: '', name: 'Notes' }],
+    incomplete: false,
   }));
   assert.deepEqual(descriptors.vaultId.options, ['__none__', 'a', 'b']);
   assert.equal(descriptors.vaultId.experimental_optionLabels.b, 'Notes (b)');
@@ -118,4 +119,20 @@ test('vault discovery failures show a recovery hint and keep private details out
   assert.match(descriptors.vaultId.description, /reload Inbox Zero/);
   assert.deepEqual(JSON.parse(await tools.inbox_zero_list_vaults.execute({})), { vaults: [], available: false });
   assert.deepEqual(warnings, ['Inbox Zero vault discovery unavailable']);
+});
+
+test('nested and legacy settings keep the same provider destinations', async () => {
+  const { descriptors, tools } = await settingsHarness(() => ({ vaults: [
+    { id: 'one', root: 'Life', name: 'Life' }, { id: 'one', root: 'Team/Life', name: 'Life' },
+  ], incomplete: false }));
+  const settings = tools.inbox_zero_settings;
+  const save = async input => JSON.parse(await settings.execute(settings.parameters.parse(input)));
+  assert.deepEqual(descriptors.vaultId.options, ['__none__', 'one/Life', 'one/Team/Life', 'one']);
+  const legacy = { vaultId: 'one', logFolder: 'Life/Log', rulesFolder: 'Life/Rules', referenceFolder: 'Life/Refs' };
+  assert.deepEqual(await save(legacy), legacy);
+  const nested = { ...legacy, selection: 'one/Life', root: 'Life' };
+  assert.deepEqual(await save({ vaultId: 'one/Life' }), nested);
+  assert.deepEqual(await save({ rulesFolder: 'Rules', referenceFolder: 'Refs', logFolder: 'Log' }), nested);
+  assert.deepEqual(JSON.parse(await tools.inbox_zero_log_folder.execute({})), { logFolder: 'Life/Log' });
+  assert.equal((await save({ rulesFolder: 'Lifestyle/Rules' })).rulesFolder, 'Life/Lifestyle/Rules');
 });

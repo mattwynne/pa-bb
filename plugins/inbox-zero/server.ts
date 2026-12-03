@@ -1,3 +1,4 @@
+import { isRelativePath, legacyVaultChoices, providerPath, vaultChoices, vaultScope } from './vaults.ts';
 import { registerFolderHistory } from './history.ts';
 import { registerReview } from './review-registration.ts';
 import { scoutConsentText } from './review-contract.ts';
@@ -5,17 +6,6 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 
 const noVault = '__none__';
-const vaultCatalog = z.object({
-  vaults: z.array(z.object({
-    vaultId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/),
-    name: z.string().max(240).nullable(),
-  })).max(2000),
-  configurationUnconfirmed: z.boolean(),
-});
-const isRelativePath = (path: string) => path === path.trim()
-  && !/[:\\\\\x00-\x1f\x7f]/.test(path)
-  && path.split('/').every(part => part && part !== '.' && part !== '..');
-
 const rulesFolder = z.string().max(1024).refine(
   path => path === '' || isRelativePath(path),
   'Enter the rules folder path relative to the vault.',
@@ -26,31 +16,9 @@ const logFolder = z.string().max(1024).refine(
 );
 const referenceFolder = logFolder;
 export default async function inboxZero(bb: BbPluginApi) {
-  let vaults: Array<{ vaultId: string; name: string }> = [];
-  let available = false;
-  try {
-    const catalog = await bb.sdk.plugins.callRpc({
-      pluginId: 'obsidian',
-      method: 'status',
-      input: null,
-      outputSchema: vaultCatalog,
-      signal: AbortSignal.timeout(10000),
-    });
-    if (catalog.configurationUnconfirmed) {
-      bb.log.warn('Inbox Zero vault discovery configuration_unconfirmed');
-    } else {
-      vaults = catalog.vaults.map(vault => ({ ...vault, name: vault.name?.trim() || 'Unnamed vault' }));
-      available = true;
-    }
-  } catch {
-    bb.log.warn('Inbox Zero vault discovery unavailable');
-  }
-  const labels = Object.fromEntries(vaults.map(vault => [
-    vault.vaultId,
-    vaults.some(other => other.vaultId !== vault.vaultId && other.name === vault.name)
-      ? `${vault.name} (${vault.vaultId})`
-      : vault.name,
-  ]));
+  const { vaults, available } = await vaultChoices(bb, true);
+  const legacy = await legacyVaultChoices(bb, vaults);
+  const labels = Object.fromEntries([...vaults, ...legacy].map(v => [v.vaultId, v.name]));
   const vaultDescription = !available
     ? 'Vaults could not be loaded. Check Obsidian settings, then reload Inbox Zero.'
     : vaults.length
@@ -98,11 +66,15 @@ export default async function inboxZero(bb: BbPluginApi) {
     if (changes.vaultId === '') changes = { ...changes, vaultId: noVault };
     try {
       const current = writing ? await settings.experimental_set(changes) : await settings.get();
-      const folder = { logFolder: current.logFolder || null };
+      const selection = current.vaultId && current.vaultId !== noVault ? current.vaultId : null;
+      const scope = selection ? vaultScope(selection) : null;
+      const resolve = (path: string) => providerPath(scope?.root ?? '', path) || null;
+      const folder = { logFolder: resolve(current.logFolder) };
       return JSON.stringify(folderOnly ? folder : {
-        vaultId: current.vaultId && current.vaultId !== noVault ? current.vaultId : null,
-        rulesFolder: current.rulesFolder || null,
-        ...(current.referenceFolder ? { referenceFolder: current.referenceFolder } : {}),
+        vaultId: scope?.vaultId ?? null,
+        ...(scope?.root ? { selection, root: scope.root } : {}),
+        rulesFolder: resolve(current.rulesFolder),
+        ...(current.referenceFolder ? { referenceFolder: resolve(current.referenceFolder) } : {}),
         ...folder,
       });
     } catch {
@@ -121,12 +93,12 @@ export default async function inboxZero(bb: BbPluginApi) {
     description: 'List the connected Obsidian vaults offered in Inbox Zero Configuration.',
     parameters: z.object({}).strict(),
     async execute() {
-      return JSON.stringify({ vaults, available });
+      return JSON.stringify({ vaults, available, ...(legacy.length ? { legacy } : {}) });
     },
   });
   bb.agents.registerTool({
     name: 'inbox_zero_settings',
-    description: 'Read the Inbox Zero vault ID, rules, decision log and optional reference notes folders. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',
+    description: 'Read the Obsidian connection ID and connection-relative folder paths for Obsidian tools. Set vaultId using a selection from inbox_zero_list_vaults. Folder inputs may be relative to that selection. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',
     parameters: config.partial(),
     execute: changes => readOrSave(changes),
   });

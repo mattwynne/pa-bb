@@ -1,3 +1,4 @@
+import { providerPath, vaultScope } from './vaults.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import type { CalendarEvent, CalendarPreview, CalendarPreviewInput, CalendarReferenceEntry, CalendarSearch, NoteTarget } from './reference-calendar-contract.ts';
@@ -108,7 +109,9 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
     wallTime(current.start, current.timeZone);
     if (wallTime(current.start, current.timeZone) === wallTime(proposedStart, current.timeZone))
       throw new Error('Choose a time different from the event’s current start.');
-    const { text, oldText, ...target } = input.note;
+    const { text, oldText, path, heading } = input.note;
+    const { vaultId, root } = vaultScope(input.note.vaultId);
+    const target = { vaultId, path: providerPath(root, path), heading };
     const note = await ports.readNote(target);
     const linksMarkdown = links.map((link, index) => '[Email ' + (index + 1) + '](' + link.url + ')').join(' ');
     const line = text + ' ' + linksMarkdown;

@@ -36,7 +36,7 @@ Open **Folder history** to see observed message counts for Screener, Inbox, Feed
 
 ## Configure a run
 
-Under **BB Settings → Inbox Zero → Configuration**, choose an **Obsidian vault** and enter the **Rules folder** and **Decision log folder**. Both paths are relative to that vault. Reload Inbox Zero after connecting another vault. Agents can list vaults through `inbox_zero_list_vaults` and read or update settings through `inbox_zero_settings`.
+Under **BB Settings → Inbox Zero → Configuration**, choose an **Obsidian vault** and enter the **Rules folder** and **Decision log folder**. Choose the named vault root within its Obsidian connection. Folder paths can start inside that root. A previously saved connection selection keeps its original paths, and folders already prefixed with the selected root retain that prefix exactly once. The settings tool returns the connection ID and fully resolved folders for use with Obsidian tools. Reload Inbox Zero after connecting another vault. Agents can list vaults through `inbox_zero_list_vaults` and read or update settings through `inbox_zero_settings`.
 
 Start Inbox Zero by asking an agent to run its skill or by saving an agent automation prompt. Choose one or more exact Fastmail mailbox paths. Use preview first to review matches in the decision log. Apply requires both the run and the individual rule to be in apply mode.
 
