@@ -13,7 +13,7 @@ const addr = email => [{ email }];
 const make = (id, box, parent, from, to, kws = {}) => ({
   id, blobId: 'B' + id, threadId: 'Tsame', subject: 'Synthetic conversation', receivedAt: at, mailboxIds: { [box]: true },
   keywords: kws, messageId: [id + '@example.org'], inReplyTo: parent ? [parent + '@example.org'] : null,
-  from: addr(from), replyTo: null, to: addr(to),
+  from: addr(from), replyTo: null, to: addr(to), cc: null,
 });
 const rows = {
   Moriginal: make(original, archive, null, respondent, 'reader@example.org'),
@@ -24,7 +24,12 @@ const rows = {
   Mresponse: make('Mresponse', inbox, 'Mright', respondent, 'reader@example.org'),
   Mdraft: make('Mdraft', drafts, original, 'reader@example.org', respondent, { '$draft': true }),
 };
-function provider(url, init) {
+rows.Mright.to = addr('another-recipient@example.org');
+rows.Mright.cc = addr(respondent);
+rows.MrightCopy = { ...rows.Mright, id: 'MrightCopy', blobId: 'duplicateBlob' };
+rows.MresponseCopy = { ...rows.Mresponse, id: 'MresponseCopy' };
+rows.MrightConflict = { ...rows.Mright, id: 'MrightConflict', to: addr('different-recipient@example.org') };
+function allowProvider(conflicting = false) { return function provider(url, init) {
   assert.equal(init.headers.Authorization, 'Bearer ' + auth);
   if (url.endsWith('/session')) return Response.json({
     apiUrl: 'https://api.fastmail.com/jmap/api/', username: 'reader@example.org', primaryAccounts: { [capability]: accountId },
@@ -44,13 +49,13 @@ function provider(url, init) {
   }
   assert.equal(method, 'Email/query');
   assert.equal(input.filter.header[0], 'In-Reply-To');
-  const ids = input.filter.inMailbox === sent ? ['Mothertopic', 'Mforeign', 'Mright'] :
-    input.filter.inMailbox === drafts ? ['Mdraft'] : ['MunrelatedSender', 'Mresponse'];
+  const ids = input.filter.inMailbox === sent ? ['Mothertopic', 'Mforeign', 'MrightCopy', 'Mright', ...(conflicting ? ['MrightConflict'] : [])] :
+    input.filter.inMailbox === drafts ? ['Mdraft'] : ['MunrelatedSender', 'MresponseCopy', 'Mresponse'];
   return result({ ids, total: ids.length });
-}
+}; }
 
-test('reply traces keep exact ancestry and recipient when the original is already archived', async () => {
-  const reply = await inboxZeroReply(auth, provider, AbortSignal.timeout(3000), { accountId, emailId: original });
+test('reply traces coalesce exact copies and admit a verified reply-all after archive', async () => {
+  const reply = await inboxZeroReply(auth, allowProvider(), AbortSignal.timeout(3000), { accountId, emailId: original });
   assert.deepEqual(reply.source.mailboxIds, [archive]);
   const result = await reply.trace('2026-12-10T18:00:00Z');
   assert.deepEqual(result.sent.map(item => item.id), ['Mright']);
@@ -58,6 +63,18 @@ test('reply traces keep exact ancestry and recipient when the original is alread
   assert.deepEqual(result.drafts.map(item => item.id), ['Mdraft']);
   assert.equal(await reply.exactDraft('Mdraft'), true);
   assert.equal(await reply.exactDraft('Mright'), false);
+});
+
+test('a shared Message-ID does not coalesce conflicting recipients', async () => {
+  const reply = await inboxZeroReply(auth, allowProvider(true), AbortSignal.timeout(3000), { accountId, emailId: original });
+  const result = await reply.trace('2026-12-10T18:00:00Z');
+  assert.deepEqual(result.sent.map(item => item.id), ['Mright', 'MrightConflict']);
+  assert.equal(result.sent[0].rfcId, result.sent[1].rfcId);
+  assert.notEqual(result.sent[0].copyKey, result.sent[1].copyKey);
+  assert.deepEqual(result.responses, []);
+  const selected = await reply.trace('2026-12-10T18:00:00Z', 'Mright');
+  assert.deepEqual(selected.responses, []);
+  assert.equal(selected.incomplete, true);
 });
 
 test('draft metadata requires a single consistent provider receipt', () => {

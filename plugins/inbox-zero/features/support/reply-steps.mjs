@@ -7,33 +7,34 @@ import { fixture, accountId, folder, bulletin, target } from './fixture.mjs';
 const sender = 'teacher@example.org';
 const rfc = 'incoming@example.org';
 const sent = { id: 'Msentreply', rfcId: 'sent@example.org', receivedAt: '2026-12-08T19:00:00Z', subject: 'Concert time reply',
-  url: 'https://app.fastmail.com/mail/Archive/Tschool.Msentreply?u=10203040' };
+  copyKey: 'f'.repeat(64), url: 'https://app.fastmail.com/mail/Archive/Tschool.Msentreply?u=10203040' };
 const unrelated = { id: 'Mothertopic', rfcId: 'other@example.org', receivedAt: '2026-12-08T19:08:00Z', subject: 'Another outgoing message',
-  url: 'https://app.fastmail.com/mail/Archive/Tschool.Mothertopic?u=10203040' };
-const answer = (id, subject, rfcId) => ({ id, subject, rfcId, receivedAt: '2026-12-09T19:00:00Z',
+  copyKey: 'e'.repeat(64), url: 'https://app.fastmail.com/mail/Archive/Tschool.Mothertopic?u=10203040' };
+const answer = (id, subject, rfcId) => ({ id, subject, rfcId, copyKey: sha(rfcId), receivedAt: '2026-12-09T19:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/Tschool.' + id + '?u=10203040' });
+const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const promise = answer('Mpromise', 'I will text Wednesday', 'promise@example.org');
 const yes = answer('Mconfirmed', 'Confirmed at seven', 'confirmed@example.org');
-const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const copied = (mail, id) => ({ ...mail, id, url: mail.url.replace(mail.id, id) });
 
-Given('a captured reply whose incoming original was already archived', async function () {
+async function captureReply(sentBeforeCapture = false) {
   const fx = this.replyFixture = fixture({ durable: true });
   fx.options.findings = [{ summary: 'Reply about the concert', sourceIds: [bulletin.id] }];
   const receipts = new Map(), note = [];
-  const input = this.replyProvider = { now: Date.parse('2026-12-08T18:00:00Z'), outgoing: [], responses: [], drafts: [], draftCalls: 0 };
+  const outgoing = sentBeforeCapture ? [{ ...sent, parent: rfc, receivedAt: '2026-11-02T13:00:00Z' }] : [];
+  const input = this.replyProvider = { outgoing, responses: [], drafts: [], draftCalls: 0 };
   const identity = 'c'.repeat(64);
   const effects = [];
   const ports = {
-    now: () => input.now,
     diagnose() {},
     async source({ emailId }) {
       const item = emailId === bulletin.id ? { ...bulletin, rfcId: rfc } : input.responses.find(item => item.id === emailId);
       return { ...item, correspondent: sender, identity, mailboxIds: fx.mail.get(emailId) ?? ['Inbox'] };
     },
-    async trace({ accountId: account, emailId, sentEmailId }) {
+    async trace({ accountId: account, emailId, since }) {
       assert.deepEqual([account, emailId], [accountId, bulletin.id]);
-      if (sentEmailId) assert.ok(input.outgoing.some(item => item.id === sentEmailId && item.parent === rfc));
-      const exact = input.outgoing.filter(item => item.parent === rfc).map(({ parent, ...record }) => record);
+      assert.equal(since, bulletin.receivedAt);
+      const exact = input.outgoing.filter(item => item.parent === rfc && item.receivedAt >= since).map(({ parent, ...record }) => record);
       return { drafts: input.drafts, sent: exact, responses: exact.length ? input.responses : [], incomplete: false };
     },
     async draft({ accountId: account, emailId, body }) {
@@ -61,7 +62,8 @@ Given('a captured reply whose incoming original was already archived', async fun
       return { outcome: 'saved_locally_pending_sync' };
     },
   };
-  this.replyNote = { note, effects };
+  this.replyNote = { note, effects,
+    waitingReview: () => note.filter(action => action.status !== 'done' && action.text.endsWith('[[Contexts/Waiting For]]')) };
   this.restartReply = () => {
     this.replyReview = fx.restart();
     this.replies = replyService(fx.store, this.replyReview.withReviewLock, ports, this.replyReview.resumeCalendarReferenceArchives);
@@ -77,10 +79,12 @@ Given('a captured reply whose incoming original was already archived', async fun
   this.replyId = captured.operationId;
   assert.equal(captured.actionStatus, 'todo');
   assert.deepEqual(fx.archives, [bulletin.id]);
-});
+}
+Given('a captured reply whose incoming original was already archived', function () { return captureReply.call(this); });
+Given('I capture an incoming email that I already replied to from my own client', function () { return captureReply.call(this, true); });
 
-When('I reply from my own mail client and Fastmail also lists an unrelated outgoing email', function () {
-  this.replyProvider.outgoing = [{ ...unrelated, parent: 'other-message@example.org' }, { ...sent, parent: rfc }];
+When('I reply from my own mail client and Fastmail lists duplicate copies and an unrelated outgoing email', function () {
+  this.replyProvider.outgoing = [{ ...unrelated, parent: 'other-message@example.org' }, { ...copied(sent, 'Mzzcopy'), parent: rfc }, { ...sent, parent: rfc }];
 });
 When('Inbox Zero checks the same provider observations after restart', async function () {
   await this.replies.checkTracked();
@@ -100,20 +104,21 @@ Then('only the corresponding reply completes its action and creates one Waiting 
   assert.equal(this.replyNote.effects.filter(effect => effect.operation === 'add').length, 2);
 });
 When('I review a promise to text the time on Wednesday', async function () {
-  this.replyProvider.responses = [promise];
+  this.replyProvider.responses = [promise, copied(promise, 'Mzzpromise')];
   await this.replies.classify(this.replyId, promise.id, {
     kind: 'promise', due: '2026-12-09', summary: 'The teacher will text the time Wednesday',
   });
 });
-Then('the same Waiting For item remains open and a missed promise is visible after Wednesday', function () {
-  assert.equal(this.replies.list().entries[0].promise.missed, false);
-  this.replyProvider.now = Date.parse('2026-12-10T16:00:00Z');
+Then('Inbox Zero shows a neutral promise date and GTD Waiting For has the dated follow-up', function () {
   const entry = this.replies.list().entries[0];
   assert.equal(entry.waitingStatus, 'promise');
-  assert.equal(entry.promise.missed, true);
+  assert.equal(Object.hasOwn(entry.promise, 'missed'), false);
+  assert.equal(entry.messages.responses.length, 1);
   assert.equal(this.replyNote.note.length, 2);
-  assert.equal(this.replyNote.note[1].status, 'todo');
-  assert.match(this.replyNote.note[1].text, /Promised by 2026-12-09.*Contexts\/Waiting For/);
+  const waiting = this.replyNote.waitingReview();
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].status, 'todo');
+  assert.match(waiting[0].text, /Promised by 2026-12-09.*Contexts\/Waiting For/);
 });
 When('I review the verified reply that confirms the actual time', async function () {
   this.replyProvider.responses = [promise, yes];
@@ -126,7 +131,8 @@ Then('the same Waiting For item is complete and a separate calendar suggestion i
   const entry = this.replies.list().entries[0];
   assert.equal(entry.waitingStatus, 'fulfilled');
   assert.equal(this.replyNote.note.length, 2);
-  assert.equal(this.replyNote.note[1].status, 'done');
+  assert.deepEqual(this.replyNote.waitingReview(), []);
+  assert.ok(this.replyNote.note.every(action => action.status === 'done'));
   assert.equal(entry.confirmedTime.email.url, yes.url);
   const suggestion = this.replyFixture.store.read().decisions[entry.confirmedTime.decisionId];
   assert.deepEqual([suggestion.state, suggestion.sourceIds], ['open', [yes.id]]);
@@ -167,7 +173,7 @@ Then('the two sent candidates are visible and neither completes the action', fun
   assert.equal(this.replyNote.note.length, 1);
 });
 When('I select the corresponding verified sent reply', async function () {
-  await this.replies.selectSent(this.replyId, sent.id, sent.rfcId);
+  await this.replies.selectSent(this.replyId, sent.id, sent.copyKey);
 });
 When('the approved draft response is lost', async function () {
   this.replyProvider.draftOutcome = 'uncertain';
@@ -179,5 +185,15 @@ Then('checking the same draft after restart sends no additional draft request', 
   const item = await this.replies.check(this.replyId);
   assert.equal(item.draftStatus, 'uncertain');
   assert.equal(item.sent, undefined);
+  assert.equal(this.replyProvider.draftCalls, 1);
+});
+When('Fastmail observes the verified send {string}', async function (visibility) {
+  if (visibility === 'after the draft appears') {
+    this.replyProvider.drafts = [copied(sent, 'Mdraft')];
+    assert.equal((await this.replies.check(this.replyId)).draftStatus, 'ready');
+  }
+  this.replyProvider.drafts = [];
+  this.replyProvider.outgoing = [{ ...sent, parent: rfc }];
+  await this.replies.checkTracked();
   assert.equal(this.replyProvider.draftCalls, 1);
 });

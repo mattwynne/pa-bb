@@ -1,6 +1,6 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { replyConfirmation, replyRpc, replySource, replyTrace, type ReplyInput } from './reply-contract.ts';
+import { replyClassification, replyConfirmation, replyRpc, replySelection, replySource, replyTrace, type ReplyInput } from './reply-contract.ts';
 import { replyService } from './reply.ts';
 import type { reviewAdapters } from './review-adapters.ts';
 import type { reviewService } from './review.ts';
@@ -39,9 +39,9 @@ export function registerReply(bb: BbPluginApi, store: ReviewStore, review: Retur
         reason: z.enum(['changed', 'invalid_section', 'missing_action', 'unavailable']).optional() })),
     async contexts(source) {
       const result = await call('gtd', 'listContexts', null, z.object({
-        source: z.object({ id: z.string() }), names: z.array(z.string()), complete: z.boolean(),
+        source: z.string(), names: z.array(z.string()), complete: z.boolean(),
       }));
-      return result.source.id === source && result.complete ? result.names : [];
+      return result.source === source && result.complete ? result.names : [];
     },
     diagnose: adapters.ports.diagnose,
   }, review.resumeCalendarReferenceArchives);
@@ -70,8 +70,8 @@ export function registerReply(bb: BbPluginApi, store: ReviewStore, review: Retur
     replyList: (input, context) => client(context, () => service.list(input?.offset)),
     replyCheck: ({ operationId }, context) => client(context, () => service.check(operationId)),
     replyRetry: ({ operationId }, context) => client(context, () => service.retry(operationId)),
-    replySelectSent: ({ operationId, emailId }, context) => client(context, () => service.selectSent(operationId, emailId)),
-    replyClassify: ({ operationId, emailId, disposition }, context) => client(context, () => service.classify(operationId, emailId, disposition)),
+    replySelectSent: ({ operationId, emailId, copyKey }, context) => client(context, () => service.selectSent(operationId, emailId, copyKey)),
+    replyClassify: ({ operationId, emailId, disposition, copyKey }, context) => client(context, () => service.classify(operationId, emailId, disposition, copyKey)),
   }, { experimental_discoverable: false });
   bb.agents.registerTool({
     name: 'inbox_zero_replies',
@@ -80,8 +80,8 @@ export function registerReply(bb: BbPluginApi, store: ReviewStore, review: Retur
       z.object({ operation: z.literal('list'), offset: z.number().int().nonnegative().optional() }),
       z.object({ operation: z.enum(['check', 'retry']), id: replyRpc.replyCheck.input }),
       z.object({ operation: z.literal('start'), start: replyRpc.replyStart.input }),
-      z.object({ operation: z.literal('select_sent'), sent: replyRpc.replySelectSent.input }),
-      z.object({ operation: z.literal('respond'), response: replyRpc.replyClassify.input }),
+      z.object({ operation: z.literal('select_sent'), sent: replySelection }),
+      z.object({ operation: z.literal('respond'), response: replyClassification }),
     ]),
     description: 'Capture a linked reply action, start a personal reply or save an explicitly approved Fastmail draft. Sending stays in the mail client. Check exact provider evidence for a sent reply and Waiting For responses. Select an ambiguous sent reply or confirm a specific response before settling. Model conclusions or promises are proposals until reviewed.',
     async execute(input, context) {
@@ -115,7 +115,7 @@ export function registerReply(bb: BbPluginApi, store: ReviewStore, review: Retur
           const email = entry.messages?.sent.find(item => item.id === emailId);
           if (!email) throw new Error('Exact sent reply not found.');
           if (!await confirm({ kind: 'sent', entry, email })) return cancelled();
-          return JSON.stringify(await service.selectSent(operationId, email.id, email.rfcId));
+          return JSON.stringify(await service.selectSent(operationId, email.id, email.copyKey));
         }
         if ('response' in input) {
           const { operationId, emailId, disposition } = input.response;
@@ -123,7 +123,7 @@ export function registerReply(bb: BbPluginApi, store: ReviewStore, review: Retur
           const email = entry.messages?.responses.find(item => item.id === emailId);
           if (!email) throw new Error('Exact response not found.');
           if (!await confirm({ kind: 'respond', entry, email, disposition })) return cancelled();
-          return JSON.stringify(await service.classify(operationId, email.id, disposition, email.rfcId));
+          return JSON.stringify(await service.classify(operationId, email.id, disposition, email.copyKey));
         }
         return JSON.stringify({ status: 'unavailable' });
       } catch {

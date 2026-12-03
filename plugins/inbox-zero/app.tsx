@@ -211,12 +211,6 @@ function ReviewPanel() {
       {state?.batch === 'unavailable' && <p>The batch could not be loaded. Choose a folder and start again.</p>}
       {state?.batch === 'loading' && <p>Loading the selected folder…</p>}
     </div>
-    <PendingReplies key={'replies-' + repliesRefresh} folders={setup?.catalog?.folders ?? []}
-      onChanged={() => void rpc.call('reviewState', null).then(setState).catch(() => {})}
-      onReviewSource={(id, revision, emailId, mailboxId) => {
-        setFolder(mailboxId);
-        void change(() => rpc.call('reviewSourceStart', { id, revision, emailId, mailboxId }));
-      }} />
     <PendingCalendarReferences key={'calendar-' + calendarRefresh} onChanged={() => void rpc.call('reviewState', null).then(setState).catch(() => {})} />
     {!!state?.recovery.length && <section className="iz-card" aria-label="Operations awaiting verification">
       <h2>Awaiting verification</h2>
@@ -342,6 +336,12 @@ function ReviewPanel() {
       {mode === 'split' && <AssignSources item={active} onCancel={() => setMode(undefined)}
         onSplit={items => void change(() => rpc.call('reviewSplit', { id: active.id, revision: active.revision, items }))} />}
     </section>}
+    <PendingReplies key={'replies-' + repliesRefresh} folders={setup?.catalog?.folders ?? []}
+      onChanged={() => void rpc.call('reviewState', null).then(setState).catch(() => {})}
+      onReviewSource={(id, revision, emailId, mailboxId) => {
+        setFolder(mailboxId);
+        void change(() => rpc.call('reviewSourceStart', { id, revision, emailId, mailboxId }));
+      }} />
     {!busy && setup?.available && !setup.targets.length && <p>Check your GTD source in BB Settings to capture actions.</p>}
   </main>;
 }

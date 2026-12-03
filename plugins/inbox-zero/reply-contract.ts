@@ -13,7 +13,7 @@ const proposedReply = decisionRef.extend({
 export const replySource = original.extend({
   identity: digest, rfcId: z.string().min(1).max(998), correspondent: z.email().max(320), mailboxIds: z.array(id).max(128),
 });
-export const relatedReply = original.extend({ rfcId: z.string().min(1).max(998) });
+export const relatedReply = original.extend({ rfcId: z.string().min(1).max(998), copyKey: digest });
 export const replyTrace = z.strictObject({
   drafts: z.array(relatedReply).max(10), sent: z.array(relatedReply).max(10),
   responses: z.array(relatedReply).max(10), incomplete: z.boolean(),
@@ -36,7 +36,7 @@ export const replyEntry = z.strictObject({
   effectStatus: status.optional(), draftStatus: z.enum(['queued', 'pending', 'ready', 'uncertain', 'manual']).optional(),
   draft: relatedReply.optional(), sent: relatedReply.optional(), messages: replyTrace.optional(),
   waitingStatus: z.enum(['pending', 'open', 'promise', 'fulfilled', 'uncertain']).optional(),
-  promise: z.strictObject({ date: z.iso.date(), summary: validText, email: original, missed: z.boolean() }).optional(),
+  promise: z.strictObject({ date: z.iso.date(), summary: validText, email: original }).optional(),
   confirmedTime: z.strictObject({ time: dateTime, summary: validText, email: original, decisionId: z.uuid().optional(), revision: z.number().int().positive().optional(), mailboxIds: z.array(id).max(128).optional() }).optional(),
 });
 const replyPage = z.strictObject({ entries: z.array(replyEntry).max(25), nextOffset: z.number().int().nonnegative().nullable() });
@@ -48,9 +48,11 @@ export const replyRpc = {
   replyList: { input: z.union([z.null(), pagination]), output: replyPage },
   replyCheck: { input: item, output: replyEntry },
   replyRetry: { input: item, output: replyEntry },
-  replySelectSent: { input: select, output: replyEntry },
-  replyClassify: { input: classify, output: replyEntry },
+  replySelectSent: { input: select.extend({ copyKey: digest }), output: replyEntry },
+  replyClassify: { input: classify.extend({ copyKey: digest }), output: replyEntry },
 };
+export const replySelection = select;
+export const replyClassification = classify;
 export const replyConfirmation = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('capture'), preview: replyPreview }),
   z.strictObject({ kind: z.literal('start'), entry: replyEntry, draft: replyDraftBody.optional() }),

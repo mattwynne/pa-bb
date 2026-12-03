@@ -4,7 +4,6 @@ import type { destination, decisionRef } from './review-contract.ts';
 import type { ReplyCandidate, ReplyDisposition, ReplyEntry, ReplyInput, ReplyPreview, ReplySource, ReplyTrace } from './reply-contract.ts';
 import type { Decision, ReviewData, ReviewStore } from './review-state.ts';
 import { calendarReferenceBlocked } from './reference-calendar.ts';
-import { vancouverDate } from './vancouver.ts';
 
 type Target = z.infer<typeof destination>;
 type Ref = z.infer<typeof decisionRef>;
@@ -31,7 +30,6 @@ export type ReplyPorts = {
   changeNote(target: Target, operationId: string, change: Change): Promise<{ outcome: Receipt | 'unchanged'; reason?: 'changed' | 'invalid_section' | 'missing_action' | 'unavailable' }>;
   contexts(source: string): Promise<string[]>;
   diagnose(stage: string, category: string): void;
-  now?: () => number;
 };
 export type ReplyWork = {
   display: ReplyEntry;
@@ -53,6 +51,15 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const linkedText = (text: string, label: string, url: string) => text.replace(/[\\`*_{}\[\]<>!~|]/g, '\\$&') + ' [' + label + '](' + url + ')';
 const withWaitingContext = (text: string) => text + ' [[Contexts/Waiting For]]';
 
+function distinctCopies(rows: ReplyCandidate[], preferredId?: string) {
+  const chosen = new Map<string, ReplyCandidate>();
+  for (const row of rows) {
+    const prior = chosen.get(row.copyKey);
+    if (!prior || (prior.id !== preferredId && (row.id === preferredId || row.id < prior.id))) chosen.set(row.copyKey, row);
+  }
+  return [...chosen.values()];
+}
+
 function safeText(text: string) {
   if (text.length > 2000 || /[\x00-\x1f\x7f]/.test(text)) throw new Error('Choose shorter action wording.');
   return text;
@@ -65,7 +72,6 @@ export function replyOwnsSource(data: ReviewData, accountId: string, ids: readon
 
 export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPorts,
   afterCapture: (accountId: string, ids: string[]) => Promise<void>) {
-  const now = ports.now ?? Date.now;
   let nextTracked = 0;
   const get = (data: ReviewData, id: string) => {
     const work = data.replies?.[id];
@@ -75,16 +81,14 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
   const sourceRef = (work: ReplyWork) => ({ accountId: work.accountId, emailId: work.source.id, identity: work.source.identity });
   function display(work: ReplyWork, data: ReviewData = store.read()) {
     const reply = work.display;
-    const promise = reply.promise;
     const suggested = reply.confirmedTime;
     const decision = suggested?.decisionId ? data.decisions[suggested.decisionId] : undefined;
-    return { ...reply, ...(promise ? { promise: { ...promise, missed: promise.date < vancouverDate(now()) } } : {}),
-      ...(suggested && decision && !decision.superseded ? { confirmedTime: { ...suggested, revision: decision.revision } } : {}) };
+    return suggested && decision && !decision.superseded ? { ...reply, confirmedTime: { ...suggested, revision: decision.revision } } : reply;
   }
   function list(offset = 0) {
     const data = store.read();
     const recent = Object.values(data.replies ?? {}).reverse();
-    const finished = (work: ReplyWork) => work.display.actionStatus === 'done' && (!work.display.preview.waitFor || work.display.waitingStatus === 'fulfilled');
+    const finished = (work: ReplyWork) => work.display.actionStatus === 'done';
     const rows = [...recent.filter(work => !finished(work)), ...recent.filter(finished)];
     return { entries: rows.slice(offset, offset + 25).map(work => display(work, data)), nextOffset: rows.length > offset + 25 ? offset + 25 : null };
   }
@@ -208,15 +212,16 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
 
   function sentAvailable(data: ReviewData, work: ReplyWork, message: ReplyCandidate) {
     return !Object.values(data.replies ?? {}).some(other => other !== work && other.accountId === work.accountId &&
-      (other.display.sent?.rfcId === message.rfcId || other.display.sent?.id === message.id));
+      (other.display.sent?.copyKey === message.copyKey || other.display.sent?.id === message.id));
   }
 
   async function trackSent(data: ReviewData, work: ReplyWork, messages: ReplyTrace) {
     if (!work.display.actionStatus) return;
-    if (!messages.incomplete) {
+    if (!messages.incomplete && !work.display.sent) {
+      const unresolvedDraft = !work.draft || ['pending', 'uncertain'].includes(work.display.draftStatus ?? '');
       const matchingDraft = work.draft?.id ? messages.drafts.find(item => item.id === work.draft?.id)
-        : work.draftObserved ? messages.drafts.find(item => item.rfcId === work.draftObserved?.rfcId)
-          : messages.drafts.length === 1 && messages.sent.length === 0 && !work.draft ? messages.drafts[0] : undefined;
+        : work.draftObserved ? messages.drafts.find(item => item.copyKey === work.draftObserved?.copyKey)
+          : messages.drafts.length === 1 && messages.sent.length === 0 && unresolvedDraft ? messages.drafts[0] : undefined;
       if (matchingDraft) {
         work.display.started = true;
         work.draftObserved = matchingDraft;
@@ -227,9 +232,11 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
       const known = work.draft?.rfcId ?? work.draftObserved?.rfcId;
       const sent = (known ? messages.sent.filter(item => item.rfcId === known) : messages.sent)
         .filter(item => sentAvailable(data, work, item));
-      if (!work.display.sent && sent.length === 1 && (!work.draft || Boolean(known))) {
+      if (sent.length === 1 && (unresolvedDraft || Boolean(known))) {
         work.display.started = true;
         work.display.sent = sent[0];
+        delete work.display.draft;
+        delete work.display.draftStatus;
       }
     }
     if (!work.display.sent) {
@@ -266,8 +273,7 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
     const { classification, evidence } = response;
     work.waitingText = current.resulting;
     if (classification.kind === 'promise') {
-      work.display.promise = { date: classification.due, summary: classification.summary, email: evidence,
-        missed: classification.due < vancouverDate(now()) };
+      work.display.promise = { date: classification.due, summary: classification.summary, email: evidence };
       work.display.waitingStatus = 'promise';
     } else {
       work.display.waitingStatus = 'fulfilled';
@@ -300,16 +306,22 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
     store.save(data);
   }
 
+  async function observe(work: ReplyWork, selectedId?: string) {
+    const read = await ports.trace({ ...sourceRef(work), since: work.since, ...(selectedId ? { sentEmailId: selectedId } : {}) });
+    return { ...read, drafts: distinctCopies(read.drafts, work.draft?.id), sent: distinctCopies(read.sent, selectedId), responses: distinctCopies(read.responses) };
+  }
   async function check(data: ReviewData, work: ReplyWork) {
     await capture(data, work);
     await progress(data, work);
     if (work.effects.capture?.write !== 'verified') return display(work);
     const observed = work.display.sent;
-    let messages = await ports.trace({ ...sourceRef(work), since: work.since, ...(observed ? { sentEmailId: observed.id } : {}) });
+    let messages = await observe(work, observed?.id);
+    const survivingCopy = observed && messages.sent.find(item => item.copyKey === observed.copyKey);
+    if (survivingCopy && survivingCopy.id !== observed.id) messages = await observe(work, survivingCopy.id);
     work.display.messages = { ...messages, sent: messages.sent.filter(item => sentAvailable(data, work, item)) };
     await trackSent(data, work, messages);
     if (!observed && work.display.sent && messages.sent.length > 1) {
-      messages = await ports.trace({ ...sourceRef(work), since: work.since, sentEmailId: work.display.sent.id });
+      messages = await observe(work, work.display.sent.id);
       work.display.messages = messages;
     }
     if (work.display.sent && work.display.preview.directReplySettles && work.waitingText && !work.response &&
@@ -335,7 +347,7 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
       const id = randomUUID();
       const work: ReplyWork = {
         ref: { id: decision.id, revision: decision.revision }, accountId: decision.accountId, source,
-        since: new Date(now() - 1000).toISOString(), action: linkedText(input.label, 'Incoming email', source.url),
+        since: source.receivedAt, action: linkedText(input.label, 'Incoming email', source.url),
         display: { operationId: id, preview, started: false, actionStatus: null },
         effects: {},
       };
@@ -371,27 +383,32 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
       store.save(data);
       return check(data, work);
     }),
-    selectSent: (id: string, emailId: string, rfcId?: string) => lock(async () => {
+    selectSent: (id: string, emailId: string, copyKey?: string) => lock(async () => {
       const data = store.read(), work = get(data, id);
       if (!work.display.actionStatus || work.display.sent) throw new Error('Choose an unsent captured reply.');
-      const messages = await ports.trace({ ...sourceRef(work), since: work.since, sentEmailId: emailId });
-      const current = messages.sent.find(item => item.id === emailId && (!rfcId || item.rfcId === rfcId));
+      const messages = await observe(work, emailId);
+      const current = messages.sent.find(item => item.id === emailId && (!copyKey || item.copyKey === copyKey));
       if (!current || !sentAvailable(data, work, current))
         throw new Error('The exact sent reply is unavailable or already linked to another action.');
       work.display.started = true; work.display.sent = current; work.display.messages = messages;
+      delete work.display.draft;
+      delete work.display.draftStatus;
       store.save(data);
       await trackSent(data, work, messages);
       return display(work);
     }),
-    classify: (id: string, emailId: string, classification: ReplyDisposition, rfcId?: string) => lock(async () => {
+    classify: (id: string, emailId: string, classification: ReplyDisposition, copyKey?: string) => lock(async () => {
       const data = store.read(), work = get(data, id);
       if (!work.display.sent || !work.waitingText || !['open', 'promise'].includes(work.display.waitingStatus ?? ''))
         throw new Error('Choose an open Waiting For item.');
-      const messages = await ports.trace({ ...sourceRef(work), since: work.since, sentEmailId: work.display.sent.id });
-      const evidence = messages.responses.find(item => item.id === emailId && (!rfcId || item.rfcId === rfcId));
+      let messages = await observe(work, work.display.sent.id);
+      const survivingCopy = messages.sent.find(item => item.copyKey === work.display.sent?.copyKey);
+      if (survivingCopy && survivingCopy.id !== work.display.sent.id) messages = await observe(work, survivingCopy.id);
+      const evidence = messages.responses.find(item => item.id === emailId && (!copyKey || item.copyKey === copyKey));
       if (!evidence) throw new Error('The exact response is unavailable from Fastmail.');
       if (work.response?.evidence.id === emailId && digest(work.response.classification) === digest(classification))
         return display(work);
+      work.display.messages = messages;
       if (work.effects.response) (work.priorResponses ??= []).push(work.effects.response);
       const previous = work.waitingText;
       const next = classification.kind === 'promise' ? withWaitingContext(linkedText(

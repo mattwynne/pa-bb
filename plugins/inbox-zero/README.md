@@ -24,7 +24,7 @@ Use **Review calendar and reference** to preview a time correction on an existin
 
 Use **Capture reply action** to save the incoming link in GTD. Start a personal reply in Fastmail, or approve a draft for review. BB checks Drafts and Sent for the corresponding reply in the authenticated account. Fastmail still handles sending. If several replies could match, choose the exact sent message.
 
-To track a response, include a Waiting For action when capturing the reply. The **Waiting For** context must exist in the connected GTD source. Record a promise on that same open action. Confirm a received answer to complete it. A confirmed time can open a separate calendar review. Use `inbox_zero_replies` for the same operations.
+To track a response, include a Waiting For action when capturing the reply. The **Waiting For** context must exist in the connected GTD source. Open the reply history to record a promise on the same GTD action or confirm the answer. Review missed promises in GTD Waiting For. A confirmed time can open a separate calendar review. Use `inbox_zero_replies` for the same operations.
 
 ## Review subscriptions
 

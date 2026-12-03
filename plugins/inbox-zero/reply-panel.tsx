@@ -180,8 +180,9 @@ export function PendingReplies({ folders, onChanged, onReviewSource }: {
       const operationId = entry.operationId, waiting = entry.waitingStatus;
       const suggested = entry.confirmedTime;
       const knownFolders = folders.filter(folder => suggested?.mailboxIds?.includes(folder.id));
-      return <section key={operationId} className="iz-card" aria-label={entry.preview.label}>
-        <h2>{entry.preview.label}</h2>
+      return <details key={operationId} className="iz-card" open={entry.actionStatus === 'done' ? undefined : true}>
+        <summary>{entry.preview.label}</summary>
+      <section aria-label={entry.preview.label}>
         <p><a href={entry.preview.original.url} target="_blank" rel="noreferrer">Open incoming email</a></p>
         <p role="status">{entry.actionStatus ? actionLabel[entry.actionStatus] : 'Reply action awaiting verification'}
           {entry.draftStatus && ' · ' + draftLabel[entry.draftStatus]}</p>
@@ -198,10 +199,10 @@ export function PendingReplies({ folders, onChanged, onReviewSource }: {
           {entry.messages.sent.map(email => <li key={email.id}><a href={email.url} target="_blank" rel="noreferrer">{email.subject}</a>
             <button type="button" disabled={busy} onClick={() => setPending({ kind: 'sent', entry, email })}>Review this sent reply</button></li>)}
         </ul>}
-        {entry.promise && <p role="status">{entry.promise.missed ? 'Missed promise' : 'Open promise'} due {entry.promise.date} Vancouver time · {entry.promise.summary}{' '}
+        {entry.promise && <p role="status">Waiting For open in GTD · promised by {entry.promise.date} Vancouver time.{' '}
           <a href={entry.promise.email.url} target="_blank" rel="noreferrer">Open promise email</a></p>}
         {waiting === 'fulfilled' && <p role="status">Waiting For completed.</p>}
-        {waiting === 'open' && <p role="status">Waiting For remains open.</p>}
+        {waiting === 'open' && <p role="status">Waiting For open in GTD.</p>}
         {(waiting === 'uncertain' || waiting === 'pending') && <p role="status">Waiting For save awaiting verification.</p>}
         {suggested && <div>
           <p>Calendar suggestion · {suggested.time.replace('T', ' ')} Vancouver time. {suggested.summary}</p>
@@ -226,16 +227,16 @@ export function PendingReplies({ folders, onChanged, onReviewSource }: {
         {pending && 'entry' in pending && pending.entry.operationId === operationId && <form className="iz-card" onSubmit={event => {
           event.preventDefault();
           if (pending.kind === 'start') void update(() => rpc.call('replyStart', { operationId, ...(pending.draft ? { draft: pending.draft } : {}) }));
-          else if (pending.kind === 'sent') void update(() => rpc.call('replySelectSent', { operationId, emailId: pending.email.id }));
+          else if (pending.kind === 'sent') void update(() => rpc.call('replySelectSent', { operationId, emailId: pending.email.id, copyKey: pending.email.copyKey }));
           else if (pending.kind === 'respond') void update(() => rpc.call('replyClassify', {
-            operationId, emailId: pending.email.id, disposition: pending.disposition,
+            operationId, emailId: pending.email.id, disposition: pending.disposition, copyKey: pending.email.copyKey,
           }));
         }}>
           <ApprovalDetails approval={pending} />
           <div className="iz-buttons"><button className="iz-primary" disabled={busy}>{confirmText(pending.kind)}</button>
             <button type="button" disabled={busy} onClick={() => setPending(undefined)}>Cancel</button></div>
         </form>}
-      </section>;
+      </section></details>;
     })}
     {offset !== null && <div><button disabled={busy} onClick={() => {
       setBusy(true);
