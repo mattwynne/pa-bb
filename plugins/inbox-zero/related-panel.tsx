@@ -10,13 +10,17 @@ function Details({ payload }: { payload: Payload }) {
   return <>
     {payload.kind === 'scout'
       ? <p>Send these emails’ subjects, plain text, receipt times and temporary citations to Anthropic using Claude Code. Only these originals are included. The findings will wait for your review.</p>
-      : <p>Link these originals to the current decision. Review any separate work on each email before approving an effect.</p>}
+      : payload.kind === 'keep' ? <p>Continue with the current originals. Other possible matches remain separate.</p>
+        : <p>Use only these originals for the current decision. Review any separate work on each email before approving an effect.</p>}
     <ul className="iz-links">{payload.originals.map(mail => <li key={mail.id}>
       <a href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(no subject)'}</a>
     </li>)}</ul>
     {payload.wording && <p>{payload.wording.summary}{payload.wording.action && ' · ' + payload.wording.action}</p>}
+    {payload.kind === 'link' && payload.wording?.hints?.kind === 'news' && <p>Group these reports as one news item. Separate commitments still need a decision.</p>}
   </>;
 }
+const confirmationLabel = (kind: Payload['kind']) => kind === 'scout' ? 'Send these originals to Claude' :
+  kind === 'keep' ? 'Keep current originals' : 'Link these originals';
 
 export function RelatedMailConfirmation({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const payload = relatedConfirmation.safeParse(interaction.payload).data;
@@ -29,7 +33,7 @@ export function RelatedMailConfirmation({ interaction, submit, cancel }: PluginP
     <Details payload={payload} />
     {error && <p role="alert">Could not confirm. Check the current review.</p>}
     <div className="iz-buttons">
-      <button className="iz-primary" disabled={busy}>{payload.kind === 'scout' ? 'Send these originals to Claude' : 'Link these originals'}</button>
+      <button className="iz-primary" disabled={busy}>{confirmationLabel(payload.kind)}</button>
       <button type="button" onClick={() => void cancel()} disabled={busy}>Cancel</button>
     </div>
   </form>;
@@ -39,15 +43,15 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
   decision: z.infer<typeof proposal>; scouting: boolean; onChanged: () => void; onCancel: () => void;
 }) {
   const rpc = useRpc<typeof relatedRpc>();
-  const [query, setQuery] = useState('');
-  const [result, setResult] = useState<z.infer<typeof relatedRpc.relatedFind.output>>();
+  const [query, setQuery] = useState(decision.related?.query ?? '');
+  const [result, setResult] = useState<z.infer<typeof relatedRpc.relatedFind.output> | undefined>(decision.related);
   const [selected, setSelected] = useState<string[]>([]);
   const [findings, setFindings] = useState<z.infer<typeof finding>[]>();
   const [message, setMessage] = useState('');
   const [suggestion, setSuggestion] = useState<NonNullable<Payload['wording']>>();
   const [confirmation, setConfirmation] = useState<{
     payload: Payload; input: z.infer<typeof relatedRpc.relatedPreview.input>; proof: string;
-  }>();
+  } | { payload: Payload }>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const request = () => ({ id: decision.id, revision: decision.revision, query });
   const maximum = 5 - decision.sourceIds.length;
@@ -99,8 +103,8 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
               {!coversSelection && <p>This finding covers a subset of the originals. Review the grouping before linking.</p>}
             </div>
             {coversSelection && <button type="button" disabled={busy} onClick={() => {
-              const { summary, action, uncertainty } = finding;
-              setSuggestion({ summary, action, uncertainty });
+              const { summary, action, uncertainty, hints } = finding;
+              setSuggestion({ summary, ...(action ? { action } : {}), ...(uncertainty ? { uncertainty } : {}), ...(hints ? { hints } : {}) });
             }}>Use suggested wording</button>}
           </li>;
         })}
@@ -109,12 +113,18 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
       <div className="iz-buttons">
         {scouting && <button type="button" disabled={busy || !selected.length} onClick={() => plan('scout')}>Review Claude analysis</button>}
         <button type="button" disabled={busy || !selected.length} onClick={() => plan('link')} className="iz-primary">Review linked originals</button>
+        {decision.related && <button type="button" disabled={busy} onClick={() => setConfirmation({ payload: { kind: 'keep', originals: decision.originals } })}>Continue with current originals</button>}
         <button type="button" disabled={busy} onClick={onCancel}>Cancel</button>
       </div>
     </>}
     {confirmation && <form onSubmit={event => {
       event.preventDefault();
       void action(async () => {
+        if (!('input' in confirmation)) {
+          await rpc.call('relatedKeep', { id: decision.id, revision: decision.revision });
+          onChanged();
+          return;
+        }
         const exact = { ...confirmation.input, proof: confirmation.proof };
         if (confirmation.payload.kind === 'link') {
           await rpc.call('relatedAttach', { ...exact, ...(confirmation.payload.wording ? { wording: confirmation.payload.wording } : {}) });
@@ -129,7 +139,7 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
     }}>
       <Details payload={confirmation.payload} />
       <div className="iz-buttons">
-        <button className="iz-primary" disabled={busy}>{confirmation.payload.kind === 'link' ? 'Link these originals' : 'Send these originals to Claude'}</button>
+        <button className="iz-primary" disabled={busy}>{confirmationLabel(confirmation.payload.kind)}</button>
         <button type="button" disabled={busy} onClick={() => setConfirmation(undefined)}>Cancel</button>
       </div>
     </form>}

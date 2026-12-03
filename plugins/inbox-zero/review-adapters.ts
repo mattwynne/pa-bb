@@ -1,12 +1,16 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { analyzeWithClaude, ScoutError } from './claude-scout.ts';
-import { archiveOutcome, destination, evidence, folders, original, source, standing } from './review-contract.ts';
+import { archiveOutcome, calendarSuggestion, correctionOptions, destination, evidence, folders, original, source, standing, suggestedTarget } from './review-contract.ts';
 import { relatedMatches } from './related-contract.ts';
+import { calendarEvent } from './reference-calendar-contract.ts';
+import { addDays, vancouverMidnight } from './vancouver.ts';
 import type { CaptureOutcome } from './review-state.ts';
 import type { ReviewPorts } from './review.ts';
 
-const entries = z.array(z.object({ id: z.string(), title: z.string() }));
+const entries = z.array(z.object({ id: z.string(), title: z.string(), status: z.enum(['active', 'deferred', 'someday', 'done']).optional() }));
 const projectPage = z.object({ source: z.object({ id: z.string() }), projects: entries, nextCursor: z.string().nullable().optional(),
   coverage: z.string() });
 const areaPage = z.object({ source: z.object({ id: z.string() }), areas: entries, nextCursor: z.string().nullable().optional(),
@@ -14,11 +18,12 @@ const areaPage = z.object({ source: z.object({ id: z.string() }), areas: entries
 const saveOutcome = z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']);
 const captureResult = z.object({ outcome: z.enum([...saveOutcome.options, 'unchanged']),
   reason: z.enum(['changed', 'invalid_section', 'missing_action', 'unavailable']).optional() });
-const receiptEvidence = z.object({ hash: z.string().regex(/^[a-f0-9]{64}$/), receipt: saveOutcome.nullable() });
-const noteActions = z.object({ version: z.string().regex(/^[a-f0-9]{64}$/), actions: z.array(z.object({ text: z.string() })) });
+const receiptEvidence = z.object({ hash: z.string().regex(/^[a-f0-9]{64}$/), receipt: saveOutcome.nullable(), properties: z.record(z.string(), z.unknown()).optional() });
+const noteActions = z.object({ version: z.string().regex(/^[a-f0-9]{64}$/), actions: z.array(z.object({ text: z.string(), line: z.number().int().positive().optional() })) });
 const ids = z.object({ ids: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,256}$/)).max(5) });
 
-export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: () => Promise<{ enabled: boolean; signal: AbortSignal }>) {
+export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: () => Promise<{ enabled: boolean; signal: AbortSignal }>,
+  referenceScope: () => Promise<{ vaultId: string; referenceFolder?: string }> = async () => ({ vaultId: '' })) {
   const diagnose = (stage: string, category: string) => bb.log.warn('Inbox Zero ' + stage + ' ' + category);
   const call = <T extends z.ZodType>(pluginId: string, method: string, input: Parameters<typeof bb.sdk.plugins.callRpc>[0]['input'], outputSchema: T) =>
     bb.sdk.plugins.callRpc({ pluginId, method, input, outputSchema, signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]) })
@@ -26,16 +31,19 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   const mail = <T extends z.ZodType>(method: string, input: Parameters<typeof call>[2], output: T) => call('fastmail', method, input, output);
   const gtd = <T extends z.ZodType>(method: string, input: Parameters<typeof call>[2], output: T) => call('gtd', method, input, output);
   async function targets() {
-    const result: Array<z.infer<typeof destination> & { title: string }> = [];
+    const result: Array<z.infer<typeof destination> & { title: string; status?: 'active' | 'someday' }> = [];
     let complete = true;
     for (const kind of ['project', 'area'] as const) {
       let cursor: string | undefined;
       for (let pageNumber = 0; pageNumber < 8; pageNumber++) {
         try {
-          const params = { limit: 100, ...(kind === 'project' ? { status: 'active' } : {}), ...(cursor ? { cursor } : {}) };
+          const params = { limit: 100, ...(kind === 'project' ? { status: 'all' } : {}), ...(cursor ? { cursor } : {}) };
           const page = kind === 'project' ? await gtd('listProjects', params, projectPage) : await gtd('listAreas', params, areaPage);
           const rows = 'projects' in page ? page.projects : page.areas;
-          result.push(...rows.map(row => ({ kind, id: row.id, title: row.title, source: page.source.id })));
+          for (const row of rows) {
+            if (row.status === 'deferred' || row.status === 'done') continue;
+            result.push({ kind, id: row.id, title: row.title, source: page.source.id, ...(row.status ? { status: row.status } : {}) });
+          }
           if (page.coverage !== 'complete') complete = false;
           cursor = page.nextCursor ?? undefined;
           if (!cursor) break;
@@ -49,29 +57,115 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
     }
     return { targets: result, targetsComplete: complete };
   }
-  function captureText({ action, links }: Parameters<ReviewPorts['capture']>[0]) {
+  const name = (value: string) => value.normalize('NFKC').replace(/^\p{Extended_Pictographic}\uFE0F?\s+/u, '').trim().toLowerCase();
+  function targetSuggestion(target: Awaited<ReturnType<typeof targets>>['targets'][number], basis: z.infer<typeof suggestedTarget>['basis']) {
+    const { kind, id, source, title } = target;
+    return suggestedTarget.parse({ kind, id, source, title, basis });
+  }
+  const noteHash = z.string().regex(/^[a-f0-9]{64}$/);
+  async function matchingReference(hint: NonNullable<NonNullable<Parameters<NonNullable<ReviewPorts['suggestCalendar']>>[1]['hints']>['reference']>) {
+    const { vaultId, referenceFolder } = await referenceScope();
+    if (!vaultId || vaultId === '__none__' || !referenceFolder) return undefined;
+    const catalog = await call('obsidian', 'vaultInventory', { vaultId, root: '', folders: [referenceFolder], fields: [] },
+      z.object({ source: z.object({ vaultId: z.string() }), notes: z.array(z.object({ path: z.string(), malformed: z.boolean() })), incomplete: z.boolean() }));
+    if (catalog.incomplete || catalog.source.vaultId !== vaultId) return undefined;
+    const matches = catalog.notes.filter(row => !row.malformed && row.path.startsWith(referenceFolder + '/') && name(posix.basename(row.path, '.md')) === name(hint.title));
+    if (matches.length !== 1) return undefined;
+    const target = { vaultId, path: matches[0].path, heading: hint.heading };
+    const section = await call('obsidian', 'readNoteSection', target, z.object({ hash: noteHash, text: z.string().max(100000) }));
+    if (hint.previous && section.text.split(hint.previous).length !== 2) return undefined;
+    return { ...target, text: hint.text, ...(hint.previous ? { oldText: hint.previous } : {}) };
+  }
+  function captureText({ action, links, correction }: Parameters<ReviewPorts['capture']>[0]) {
     const escaped = action.replace(/[\\`*_{}\[\]<>!~|]/g, '\\$&');
-    return [escaped, ...links.map((url, index) => '[Email ' + (index + 1) + '](' + url + ')')].join(' ');
+    const contexts = correction?.previous.match(/(?:[ \t]+\[\[Contexts\/[^\[\]\r\n]+\]\])+$/u)?.[0] ?? '';
+    return [escaped, ...links.map((url, index) => '[Email ' + (index + 1) + '](' + url + ')')].join(' ') + contexts;
   }
   async function captureEvidence(effect: Parameters<ReviewPorts['capture']>[0], operationId: string) {
     const { target } = effect;
-    const receipt = await call('obsidian', 'noteEvidence', {
-      vaultId: target.source, path: target.id, operationId,
-    }, receiptEvidence);
+    let receipt: z.infer<typeof receiptEvidence>;
+    try {
+      receipt = await call('obsidian', 'noteEvidence', { vaultId: target.source, path: target.id, operationId }, receiptEvidence);
+    } catch (error) {
+      if (!effect.project) throw error;
+      const folder = posix.dirname(target.id);
+      const current = await call('obsidian', 'vaultInventory', { vaultId: target.source, root: '', folders: [folder], fields: [] },
+        z.object({ source: z.object({ vaultId: z.string() }), notes: z.array(z.object({ path: z.string() })), folders: z.array(z.string()), incomplete: z.boolean() }));
+      if (current.incomplete || current.source.vaultId !== target.source || !current.folders.includes(folder) || current.notes.some(row => row.path === target.id)) throw error;
+      // An exact absent path lets the user close the attempt. It does not prove a previous write did not happen.
+      return { receipt: null, noteVersion: createHash('sha256').update(JSON.stringify([target, 'absent'])).digest('hex'), actionPresent: false };
+    }
     const section = await gtd('readNoteActions', target, noteActions);
     if (section.version !== receipt.hash) throw new Error('The GTD note changed during read-back.');
-    return { receipt: receipt.receipt, noteVersion: receipt.hash, actionPresent: section.actions.some(item => item.text === captureText(effect)) };
+    return { receipt: receipt.receipt, noteVersion: receipt.hash,
+      actionPresent: (!effect.project || receipt.properties?.area === effect.project.areaId) && section.actions.some(item => item.text === captureText(effect)) };
   }
   const ports: ReviewPorts = {
     diagnose,
+    mailFolders: () => mail('inboxZeroFolders', null, folders),
     async queue(scope, offset) { return (await mail('inboxZeroQueue', { ...scope, offset }, ids)).ids; },
     async validateFolder(accountId, mailboxId) {
       const catalog = await mail('inboxZeroFolders', null, folders);
       return catalog.accountId === accountId && catalog.folders.some(folder => folder.id === mailboxId);
     },
     related: (accountId, emailId, query) => mail('inboxZeroRelated', { accountId, emailId, query }, relatedMatches),
+    async suggestTarget(item, mailSources) {
+      const hint = item.hints;
+      if (!hint || ['news', 'quick_done', 'calendar_reference', 'new_project'].includes(hint.kind ?? '')) return undefined;
+      const inventory = await targets();
+      const title = hint.projectTitle ?? hint.areaTitle;
+      const named = title ? inventory.targets.filter(row => name(row.title) === name(title)) : [];
+      const checked = inventory.targets.filter(row => row.kind === 'project' && row.status !== 'someday');
+      if (hint.kind === 'existing_project' && (named.length || checked.length <= 16)) {
+        const pool = named.length ? named.filter(row => row.kind === 'project' && row.status !== 'someday') : checked;
+        const urls = new Set(mailSources.filter(row => item.sourceIds.includes(row.id)).map(row => row.url));
+        const section = z.object({ links: z.array(z.object({ url: z.string() })), incomplete: z.boolean() });
+        const correspondences = [];
+        for (const target of pool) {
+          const { kind: _kind, status: _status, title: _title, ...ref } = target;
+          const reply = await gtd('readCorrespondence', ref, z.object({ active: section, archived: section, snoozed: section }));
+          if ([reply.active, reply.archived, reply.snoozed].some(group => group.links.some(link => urls.has(link.url)))) correspondences.push(target);
+        }
+        if (correspondences.length === 1) return targetSuggestion(correspondences[0], 'correspondence');
+        if (correspondences.length > 1) return undefined;
+      }
+      if (named.length !== 1 || !inventory.targetsComplete) return undefined;
+      const target = named[0];
+      if (hint.kind === 'someday') return target.status === 'someday' ? targetSuggestion(target, 'someday') : undefined;
+      if (target.status === 'someday') return undefined;
+      if (hint.kind === 'agenda') return targetSuggestion(target, 'agenda');
+      const containsTitle = title && mailSources.filter(row => item.sourceIds.includes(row.id))
+        .some(row => name(row.subject + '\n' + row.text).includes(name(title)));
+      if (containsTitle) return targetSuggestion(target, target.kind === 'area' ? 'named_area' : 'named_project');
+      return undefined;
+    },
+    async suggestCalendar(accountId, item, anchor) {
+      const calendar = item.hints?.calendar;
+      if (!calendar) return undefined;
+      const day = calendar.originalDate ?? calendar.proposedStart.slice(0, 10);
+      const from = addDays(day, -7), to = addDays(day, 7);
+      const window = { after: new Date(vancouverMidnight(from)).toISOString(), before: new Date(vancouverMidnight(addDays(to, 1))).toISOString() };
+      const [found, reference] = await Promise.allSettled([
+        mail('inboxZeroCalendarFind', { accountId, emailId: anchor.id, query: calendar.title, window },
+          z.object({ invitationUrl: z.string(), events: z.array(calendarEvent).max(25), incomplete: z.boolean() })),
+        item.hints?.reference ? matchingReference(item.hints.reference) : undefined,
+      ]);
+      if (found.status === 'rejected') diagnose('review_calendar_suggestion', 'unavailable');
+      if (reference.status === 'rejected') diagnose('review_reference_suggestion', 'unavailable');
+      const verified = found.status === 'fulfilled' && found.value.invitationUrl === anchor.url ? found.value : undefined;
+      const events = verified?.events.filter(row => name(row.title) === name(calendar.title) &&
+        (!calendar.originalDate || row.start.startsWith(calendar.originalDate))) ?? [];
+      return calendarSuggestion.parse({ emailId: anchor.id, from, to, events, incomplete: !verified || verified.incomplete,
+        ...(reference.status === 'fulfilled' && reference.value ? { note: reference.value } : {}) });
+    },
     readOriginal:(accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original })),
     readSource: (accountId, emailId) => mail('inboxZeroSourceState', { accountId, emailId }, source),
+    async projectDestination(area, title) {
+      const { source: inventory } = await gtd('listProjects', { limit: 1, status: 'active' },
+        z.object({ source: z.object({ id: z.string(), scope: z.string(), obsidian: z.object({ root: z.string() }) }) }));
+      if (area.kind !== 'area' || inventory.id !== area.source) throw new Error('Choose an Area in the configured project vault.');
+      return destination.parse({ kind: 'project', source: inventory.id, id: posix.join(inventory.obsidian.root, inventory.scope, title + '.md') });
+    },
     evidence: (accountId, emailId) => mail('inboxZeroEvidence', { accountId, emailId }, evidence),
     async investigate(input, request) {
       const settings = await consent();
@@ -114,9 +208,24 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
       const text = captureText(effect);
       if (text.length > 2000) return 'permanent';
       if (!reconcile) {
-        const result = await gtd('changeNoteAction', { ...effect.target, operationId, change: { operation: 'add', text } }, captureResult);
-        if (result.outcome === 'not_saved') {
-          return result.reason === 'invalid_section' || result.reason === 'missing_action' ? 'permanent' : 'retryable';
+        if (effect.project) {
+          const result = await gtd('inboxZeroCreateProject', { source: effect.target.source, id: effect.project.areaId, name: effect.project.title,
+            expectedId: effect.target.id, operationId, action: effect.action, links: effect.links },
+          z.object({ state: z.enum(['created', 'exists', 'blocked', 'uncertain']), id: z.string().optional() }));
+          if (result.state === 'exists' || result.state === 'blocked') return 'permanent';
+          if (result.state === 'uncertain' || result.id !== effect.target.id) return 'uncertain';
+        } else {
+          if (effect.correction) {
+            const current = await gtd('readNoteActions', effect.target, noteActions);
+            if (current.version !== effect.correction.version || !current.actions.some(row => row.line === effect.correction!.line && row.text === effect.correction!.previous))
+              return 'permanent';
+          }
+          const change: Record<string, string | number> = effect.correction
+            ? { operation: 'edit', text, line: effect.correction.line, version: effect.correction.version } : { operation: 'add', text };
+          const result = await gtd('changeNoteAction', { ...effect.target, operationId, change }, captureResult);
+          if (result.outcome === 'not_saved') {
+            return effect.correction || result.reason === 'invalid_section' || result.reason === 'missing_action' ? 'permanent' : 'retryable';
+          }
         }
       }
       const readback = await captureEvidence(effect, operationId);
@@ -134,6 +243,9 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   };
   return {
     ports, targets,
+    async corrections(target: z.infer<typeof destination>) {
+      return gtd('readNoteActions', target, correctionOptions);
+    },
     async setup() {
       const [catalog, destinations] = await Promise.all([
         mail('inboxZeroFolders', null, folders).catch(() => { diagnose('review_fastmail_folders', 'unavailable'); return undefined; }),

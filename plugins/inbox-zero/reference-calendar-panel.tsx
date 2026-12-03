@@ -83,24 +83,26 @@ export function CalendarReferenceForm({ decision, onSaved, onCancel }: {
   decision: z.infer<typeof proposal>; onSaved: () => void; onCancel: () => void;
 }) {
   const rpc = useRpc<typeof calendarReferenceRpc>();
-  const [emailId, setEmailId] = useState(decision.originals[0]?.id ?? '');
+  const suggestion = decision.suggestedCalendar;
+  const candidate = !suggestion?.incomplete && suggestion?.events.length === 1 ? suggestion.events[0] : undefined;
+  const [emailId, setEmailId] = useState(suggestion?.emailId ?? decision.originals[0]?.id ?? '');
   const date = vancouverDate(Date.now());
-  const [from, setFrom] = useState(date), [to, setTo] = useState(addDays(date, 13));
-  const [query, setQuery] = useState('');
-  const [available, setAvailable] = useState<{ events: CalendarEvent[]; incomplete: boolean }>();
-  const [selected, setSelected] = useState('');
-  const [proposed, setProposed] = useState('');
+  const [from, setFrom] = useState(suggestion?.from ?? date), [to, setTo] = useState(suggestion?.to ?? addDays(date, 13));
+  const [query, setQuery] = useState(decision.hints?.calendar?.title ?? '');
+  const [available, setAvailable] = useState<{ events: CalendarEvent[]; incomplete: boolean } | undefined>(suggestion);
+  const [selected, setSelected] = useState(candidate ? JSON.stringify([candidate.calendarId, candidate.eventId]) : '');
+  const [proposed, setProposed] = useState(candidate?.timeZone === 'America/Vancouver' ? decision.hints?.calendar?.proposedStart ?? '' : '');
   const [vaults, setVaults] = useState<z.infer<typeof calendarReferenceRpc.calendarReferenceVaults.output>>([]);
-  const [vaultId, setVaultId] = useState('');
-  const [path, setPath] = useState(''), [heading, setHeading] = useState('');
-  const [previous, setPrevious] = useState(''), [text, setText] = useState('');
+  const [vaultId, setVaultId] = useState(suggestion?.note?.vaultId ?? '');
+  const [path, setPath] = useState(suggestion?.note?.path ?? ''), [heading, setHeading] = useState(suggestion?.note?.heading ?? decision.hints?.reference?.heading ?? '');
+  const [previous, setPrevious] = useState(suggestion?.note?.oldText ?? ''), [text, setText] = useState(suggestion?.note?.text ?? decision.hints?.reference?.text ?? '');
   const [approval, setApproval] = useState<{ input: CalendarPreviewInput; preview: CalendarPreview }>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
 
   useEffect(() => {
     void rpc.call('calendarReferenceVaults', null).then(result => {
       setVaults(result);
-      if (result.length === 1) setVaultId(result[0].vaultId);
+      if (result.length === 1) setVaultId(current => current || result[0].vaultId);
     }).catch(() => setError('Could not load the connected Obsidian vaults. Check Obsidian settings.'));
   }, [rpc]);
 
@@ -152,7 +154,11 @@ export function CalendarReferenceForm({ decision, onSaved, onCancel }: {
           setApproval({ input, preview: await rpc.call('calendarReferencePreview', input) });
         }, 'Could not verify the event, note heading or exact text. Check the note and source links.');
       }}>
-        <label>Existing event<select required value={selected} onChange={event => { setSelected(event.target.value); setProposed(''); }}>
+        <label>Existing event<select required value={selected} onChange={event => {
+          const selectedEvent = available.events.find(item => option(item) === event.target.value);
+          setSelected(event.target.value);
+          setProposed(selectedEvent?.timeZone === 'America/Vancouver' ? decision.hints?.calendar?.proposedStart ?? '' : '');
+        }}>
           <option value="">Choose an event</option>
           {available.events.map(event => <option key={option(event)} value={option(event)}>
             {event.title} · {event.calendarName} · {dateTime(event.start)}

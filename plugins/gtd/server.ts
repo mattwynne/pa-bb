@@ -9,7 +9,7 @@ import { editRelationships, isPersonNotePath, parseRelationships } from './core/
 import { projectAreas } from './core/area-presentation.ts';
 import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from './core/correspondence.ts';
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
-import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
+import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, personAvatar, personPage, personReference } from './person-contract.ts';
@@ -19,7 +19,7 @@ import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from 
 import { Areas, compareAreas, normalizeAreaSnapshot } from './core/areas.ts';
 import { areaRenames, renameAreaInput } from './core/area-renames.ts';
 import { applyInput, browseInput, changeInput, changeNames, checkInput, deferInput, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
-import { actionTarget, areaStandardInput, createProjectNoteInput, decideThreadSuggestionInput, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, type createProjectInput } from './contract.ts';
+import { actionTarget, areaStandardInput, createProjectNoteInput, decideThreadSuggestionInput, inboxZeroProjectRpc, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, type createProjectInput } from './contract.ts';
 import { obsidianNoteHref, panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
 import { ActionChangedError, threadActions, type ProjectReference } from './core/threads.ts';
 import { threadSuggestions, type ProposeThreadLink } from './core/thread-suggestions.ts';
@@ -406,6 +406,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { state: 'blocked' } as const;
     }
   });
+  bb.rpc.register(inboxZeroProjectRpc, {
+    inboxZeroCreateProject: ({ action, links, ...input }, context) => {
+      const caller = context.experimental_caller;
+      if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
+        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can create a project from an approved email decision.' });
+      const signal = context.experimental_signal;
+      return withWrite(async () => {
+        try {
+          const selection = await configured('projectsFolder', true);
+          const text = action.replace(/[\\\x60*_{}\[\]<>!~|]/g, '\\$&');
+          const initialAction = [text, ...links.map((url, index) => `[Email ${index + 1}](${url})`)].join(' ');
+          const result = await renames.withArea(input, () => backendFor(selection).createProject({ ...input, areaIds: [input.id], initialAction },
+            signal, () => currentCreationScope(selection.key, signal)));
+          if (result.state === 'uncertain' || result.state === 'blocked') bb.log.warn(`GTD inbox_zero_project_create ${result.state}`);
+          if (result.state === 'created' || result.state === 'uncertain') invalidate();
+          return result;
+        } catch (error) {
+          diagnose('project_create', safeError(error, signal).code);
+          return { state: 'blocked' } as const;
+        }
+      });
+    },
+  }, { experimental_discoverable: false });
   const listAreas = async (input: z.infer<typeof areaListInput>, signal: AbortSignal, owner: string) => {
     try {
       const result = areaPageSchema.parse(await areas.list(input, signal, owner));

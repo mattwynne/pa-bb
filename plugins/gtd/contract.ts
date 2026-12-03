@@ -70,6 +70,11 @@ const standardText = z.string().max(standardTextLimit);
 const noteHash = z.string().regex(/^[0-9a-f]{64}$/);
 export const actionTextLimit = 2000;
 export const actionText = z.string().trim().min(1).max(actionTextLimit).regex(/^[^\u0000-\u001f\u007f]+$/u);
+export const inboxZeroProjectRpc = {
+  inboxZeroCreateProject: { input: createProjectInput.extend({ expectedId: reference.shape.id,
+    action: actionText.max(400), links: z.array(z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/)).min(1).max(5),
+  }), output: createProjectResult },
+};
 export const actionLine = z.number().int().min(1).max(standardTextLimit);
 export const actionTarget = reference.extend({ kind: z.enum(['project', 'area']) });
 const versionedAction = actionTarget.extend({ line: actionLine, version: noteHash });

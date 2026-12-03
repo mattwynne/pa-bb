@@ -24,6 +24,7 @@ const logFolder = z.string().max(1024).refine(
   path => path === '' || isRelativePath(path),
   'Enter a folder path relative to your Obsidian vault, or leave this blank.',
 );
+const referenceFolder = logFolder;
 export default async function inboxZero(bb: BbPluginApi) {
   let vaults: Array<{ vaultId: string; name: string }> = [];
   let available = false;
@@ -59,7 +60,7 @@ export default async function inboxZero(bb: BbPluginApi) {
     id => id === '' || Object.hasOwn(labels, id),
     'Choose a vault connected in Obsidian settings.',
   );
-  const config = z.object({ vaultId, rulesFolder, logFolder }).strict();
+  const config = z.object({ vaultId, rulesFolder, logFolder, referenceFolder }).strict();
   const settings = bb.settings.define({
     claudeScouting: { type: 'boolean', label: 'Scout email with Anthropic Claude Code', description: scoutConsentText, default: false },
     vaultId: {
@@ -85,6 +86,8 @@ export default async function inboxZero(bb: BbPluginApi) {
       default: '',
       experimental_schema: logFolder,
     },
+    referenceFolder: { type: 'string', label: 'Reference notes folder', default: '',
+      description: 'Optional folder in the selected vault where Inbox Zero checks for an exact note named in an email. Note content stays in BB.', experimental_schema: referenceFolder },
   });
 
   registerReview(bb, settings);
@@ -99,6 +102,7 @@ export default async function inboxZero(bb: BbPluginApi) {
       return JSON.stringify(folderOnly ? folder : {
         vaultId: current.vaultId && current.vaultId !== noVault ? current.vaultId : null,
         rulesFolder: current.rulesFolder || null,
+        ...(current.referenceFolder ? { referenceFolder: current.referenceFolder } : {}),
         ...folder,
       });
     } catch {
@@ -122,7 +126,7 @@ export default async function inboxZero(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name: 'inbox_zero_settings',
-    description: 'Read the Inbox Zero vault ID, rules folder and decision log folder from BB Settings. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',
+    description: 'Read the Inbox Zero vault ID, rules, decision log and optional reference notes folders. To make a user-requested change, supply only the fields to update. An empty string clears the selected field.',
     parameters: config.partial(),
     execute: changes => readOrSave(changes),
   });

@@ -164,14 +164,14 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   invalidate() { this.generation++; }
 
-  async createProject(input: { source: string; areaIds: string[]; name: string; operationId: string }, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
+  async createProject(input: { source: string; areaIds: string[]; name: string; operationId: string; initialAction?: string; expectedId?: string }, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
     const { vaultId, root = '', areasFolder, folder } = this.config;
     const { areaIds } = input;
     if (input.source !== vaultId || !areasFolder) throw new GtdError('invalid_source');
     const areaFolder = this.scope(areasFolder);
     const projectFolder = this.scope(folder);
     const id = `${projectFolder}/${input.name}.md`;
-    if (!relativeFolder.safeParse(id).success) throw new GtdError('invalid_source');
+    if (!relativeFolder.safeParse(id).success || (input.expectedId && id !== input.expectedId)) throw new GtdError('invalid_source');
     const generation = this.generation;
     const inventory = await readVaultInventory(this.sdk, {
       vaultId, root, folders: [...new Set([areaFolder, projectFolder])],
@@ -191,7 +191,8 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
     await beforeSave();
     this.checkGeneration(generation, signal);
-    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n`, input.operationId, signal);
+    const initialAction = input.initialAction ? `\n## TODO\n\n- [ ] ${input.initialAction}\n` : '';
+    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n${initialAction}`, input.operationId, signal);
   }
 
   async createProjectNote(input: { source: string; id: string; text: string; operationId: string }, signal: AbortSignal,

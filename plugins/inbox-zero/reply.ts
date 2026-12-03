@@ -94,7 +94,7 @@ export function replyService(store: ReviewStore, lock: Exclusive, ports: ReplyPo
   }
   function getDecision(data: ReviewData, input: ReplyInput): Decision {
     const decision = data.decisions[input.id];
-    if (!decision || decision.superseded || decision.revision !== input.revision || decision.state !== 'open' ||
+    if (!decision || decision.related || decision.superseded || decision.revision !== input.revision || decision.state !== 'open' ||
         !decision.sourceIds.includes(input.emailId) || calendarReferenceBlocked(data, decision.accountId, decision.sourceIds) || replyOwnsSource(data, decision.accountId, decision.sourceIds) ||
         Object.values(data.captures).some(effect => ['pending', 'uncertain'].includes(effect.status) &&
           data.decisions[effect.owner.id]?.accountId === decision.accountId && decision.sourceIds.some(id => Object.hasOwn(effect.versions, stored(id)))))

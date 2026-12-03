@@ -20,7 +20,7 @@ const evidence = z.object({
 });
 const observedSource = exact.extend({ mailboxIds: z.array(id).max(128), identity: hash, version: hash }).strict();
 const archivePlan = observedSource.extend({
-  expectedMailboxIds: z.array(id).min(1).max(25), filing: z.enum(['review', 'standing']),
+  expectedMailboxIds: z.array(id).min(1).max(25), filing: z.enum(['review', 'standing', 'paperwork']), destMailboxId: id.optional(),
 }).strict();
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 const thread = z.object({ id, emailIds: z.array(id).min(1).max(5) });
@@ -232,11 +232,16 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
         const expected = before.filter(box => !remove.includes(box));
         const archive = [...boxes.values()].find(box => box.role === 'archive');
         if (new Set(remove).size !== remove.length || !remove.every(box => before.includes(box))) return 'permanent';
-        if (!expected.length) {
+        if (input.filing === 'paperwork') {
+          const candidates = [...boxes.values()].filter(box => box.role === null && box.name === 'Paperwork' && (box.parentId === null || box.parentId === inbox));
+          if (candidates.length !== 1 || candidates[0].id !== input.destMailboxId || remove.length !== 1 || remove.includes(candidates[0].id)) return 'permanent';
+          if (!expected.includes(candidates[0].id)) expected.push(candidates[0].id);
+        } else if (input.destMailboxId) return 'permanent';
+        else if (!expected.length) {
           if (!archive || (input.filing === 'standing' && (remove.length !== 1 || remove[0] !== inbox))) return 'permanent';
           expected.push(archive.id);
         }
-        const readMembership = () => input.filing === 'standing' ? singleObservation(client, input) : observation(client, input, false);
+        const readMembership = () => input.filing === 'review' ? observation(client, input, false) : singleObservation(client, input);
         const actual = await readMembership();
         if (input.reconcile) return input.identity === actual.identity && same(expected, actual.mailboxIds) ? 'confirmed' : 'uncertain';
         if (!remove.every(box => actual.mailboxIds.includes(box))) return 'skipped';

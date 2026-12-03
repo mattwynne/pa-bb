@@ -12,18 +12,26 @@ test('review tools share the BB round and wait for user approval before capture'
     url: 'https://app.fastmail.com/mail/Archive/Tfixture.Mfixture?u=10203040', text: 'Consent form due Thursday' };
   const source = { accountId, emailId, mailboxIds: ['Inbox'], version: 'a'.repeat(64), identity: 'b'.repeat(64) };
   const context = { threadId: 'thr_fixture', signal: AbortSignal.timeout(5000) };
-  let fixtureWrites = 0, allowed = false, durable = false, dispose, saved;
+  let fixtureWrites = 0, filings = 0, allowed = false, durable = false, dispose, saved;
   const messages = [];
   registerReview({
     storage: { database: () => db, migrate: (db, sql) => sql.forEach(statement => db.exec(statement)) },
     sdk: { plugins: { async callRpc({ method, input }) {
       switch (method) {
-        case 'inboxZeroFolders': return { accountId, folders: [{ id: 'Inbox', path: 'Inbox', inbox: true }] };
+        case 'inboxZeroFolders': return { accountId, folders: [{ id: 'Inbox', path: 'Inbox', inbox: true }, { id: 'Paperwork', path: 'Paperwork', inbox: false }] };
         case 'inboxZeroQueue':
           assert.deepEqual(input, { accountId, mailboxId: 'Inbox', order: 'newest', offset: 0 });
           return { ids: [emailId] };
         case 'inboxZeroEvidence': return { ...source, messages: [message] };
         case 'inboxZeroSourceState': return source;
+        case 'inboxZeroOriginal': return { ...source, original: message };
+        case 'inboxZeroArchive':
+          assert.equal(input.filing, 'paperwork');
+          assert.equal(input.destMailboxId, 'Paperwork');
+          assert.deepEqual(input.expectedMailboxIds, ['Inbox']);
+          assert.equal(input.reconcile, false);
+          filings++;
+          return 'confirmed';
         case 'listProjects': return { source: { id: 'fixture' }, projects: [], coverage: 'complete' };
         case 'listAreas': return { source: { id: 'fixture' }, areas: [{ id: target.id, title: 'School' }], coverage: 'complete' };
         case 'changeNoteAction':
@@ -38,7 +46,7 @@ test('review tools share the BB round and wait for user approval before capture'
           return { hash: 'c'.repeat(64), receipt: durable ? 'saved_locally_pending_sync' : null };
         case 'readNoteActions':
           assert.deepEqual(input, target);
-          return { version: 'c'.repeat(64), actions: [{ text: saved.change.text }] };
+          return { version: 'c'.repeat(64), actions: [{ line: 1, text: saved.change.text }] };
         default: throw Error('SYNTHETIC_PRIVATE_UNEXPECTED_CALL');
       }
     } } },
@@ -51,6 +59,11 @@ test('review tools share the BB round and wait for user approval before capture'
       if (payload.kind === 'recovery') {
         assert.equal(payload.preview.operationId, saved.operationId);
         assert.equal(payload.preview.observed, durable ? 'confirmed' : 'action_present');
+        return allowed ? { outcome: 'submitted', value: true } : { outcome: 'cancelled' };
+      }
+      if (payload.kind === 'paperwork') {
+        assert.equal(payload.preview.original.url, message.url);
+        assert.deepEqual([payload.preview.from, payload.preview.to], ['Inbox', 'Paperwork']);
         return allowed ? { outcome: 'submitted', value: true } : { outcome: 'cancelled' };
       }
       assert.equal(payload.kind, 'capture');
@@ -90,6 +103,15 @@ test('review tools share the BB round and wait for user approval before capture'
     assert.equal(current.decisions[0].outcome, 'confirmed');
     assert.equal(current.mail[0].archive, undefined);
     assert.equal(fixtureWrites, 1);
+    const correct = await agent({ operation: 'corrections', target });
+    assert.deepEqual(correct.actions, [{ line: 1, text: saved.change.text }]);
+    const file = { operation: 'file_paperwork', email: { emailId } };
+    allowed = false;
+    assert.deepEqual(await agent(file), { state: 'cancelled' });
+    assert.equal(filings, 0);
+    allowed = true;
+    assert.equal((await agent(file)).mail[0].paperwork, 'confirmed');
+    assert.equal(filings, 1);
     assert.doesNotMatch(messages.join('\n'), /SYNTHETIC_PRIVATE/);
   } finally { await dispose(); db.close(); }
 });

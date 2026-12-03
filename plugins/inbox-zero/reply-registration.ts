@@ -54,7 +54,7 @@ export function registerReply(bb: BbPluginApi, store: ReviewStore, review: Retur
   bb.onDispose(async () => { stop.abort(); await active; });
   const validate = async (input: ReplyInput) => {
     const catalog = await adapters.targets();
-    if (!catalog.targets.some(target => target.source === input.target.source && target.kind === input.target.kind &&
+    if (!catalog.targets.some(target => target.status !== 'someday' && target.source === input.target.source && target.kind === input.target.kind &&
         target.id === input.target.id))
       throw new Error('Choose an available GTD destination.');
   };

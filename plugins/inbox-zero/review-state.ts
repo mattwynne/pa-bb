@@ -17,10 +17,14 @@ export type View = z.infer<typeof reviewState>;
 export type Approval = z.infer<typeof approval>;
 export type Decision = Finding & Pick<z.infer<typeof proposal>, 'id' | 'revision' | 'state'> & {
   accountId: string; parent: string; effectId?: string; superseded?: boolean;
+  related?: z.infer<typeof proposal>['related']; suggestedTarget?: z.infer<typeof proposal>['suggestedTarget'];
+  reviewedCandidates?: { query: string; ids: string[]; incomplete: boolean };
+  suggestedCalendar?: z.infer<typeof proposal>['suggestedCalendar']; acknowledged?: true;
 };
 export type Capture = {
   owner: { id: string; revision: number };
   target: Approval['target']; action: string; links: string[];
+  correction?: Approval['correction']; project?: { title: string; areaId: string };
   status: CaptureOutcome | 'pending' | 'retained';
   resolution?: string;
   attemptId?: string;
@@ -46,6 +50,7 @@ export type Source = {
   mailboxId?: string;
   scoutId?: string;
   archive?: Archive;
+  paperwork?: Archive;
   standing?: Archive;
 };
 export type ReviewData = {

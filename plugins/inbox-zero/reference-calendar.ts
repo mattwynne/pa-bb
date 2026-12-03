@@ -98,6 +98,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
   }
 
   async function prepare(data: ReviewData, input: CalendarPreviewInput) {
+    if (data.decisions[input.id]?.related) throw new Error('Review the possible related originals before approving these changes.');
     const { decision, links, anchor } = draft(data, input);
     const { event: current, invitationUrl } = await ports.event({ ...anchor, query: input.query,
       eventId: input.eventId, calendarId: input.calendarId, windows: [input.window] });

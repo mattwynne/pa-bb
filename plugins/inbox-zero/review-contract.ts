@@ -17,14 +17,38 @@ export const source = z.object({
 export const folders = z.object({
   accountId: mailId, folders: z.array(z.object({ id: mailId, path: z.string(), inbox: z.boolean() })).max(2048),
 });
+export const isPaperworkFolder = (path: string, inboxPath?: string) => path === 'Paperwork' || Boolean(inboxPath && path === inboxPath + '/Paperwork');
 export const evidence = source.extend({ messages: z.array(original.extend({ text: z.string().max(12000) })).min(1).max(5) });
 export const action = z.string().trim().min(1).max(400).regex(/^[^\x00-\x1f\x7f]+$/);
 const explanation = z.string().trim().min(1).max(1200);
 const selectedSources = z.array(mailId).min(1).max(5);
-export const finding = z.strictObject({
-  summary: explanation, uncertainty: explanation.optional(), action: action.optional(), sourceIds: selectedSources,
+export const subjectTerms = z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/);
+const shortHint = z.string().trim().min(1).max(240).regex(/^[^\x00-\x1f\x7f]+$/);
+const localTimeHint = z.string().refine(value => /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value) &&
+  z.iso.datetime({ local: true }).safeParse(value + ':00').success);
+export const hints = z.strictObject({
+  kind: z.enum(['one_off', 'existing_project', 'new_project', 'agenda', 'someday', 'defer', 'quick_done', 'news', 'calendar_reference']).optional(),
+  relatedQuery: subjectTerms.optional(), projectTitle: shortHint.optional(), areaTitle: shortHint.optional(),
+  existingAction: action.optional(), projectOutcome: shortHint.optional(),
+  calendar: z.strictObject({ title: shortHint, originalDate: z.iso.date().optional(), proposedStart: localTimeHint, invitationSourceId: mailId.optional() }).optional(),
+  reference: z.strictObject({ title: shortHint, heading: shortHint, text: explanation, previous: explanation.optional() }).optional(),
 });
-const recoveryEntry = z.object({ operationId: uuid, kind: z.enum(['capture', 'archive']), label: z.string().max(1024) });
+export const finding = z.strictObject({
+  summary: explanation, uncertainty: explanation.optional(), action: action.optional(), sourceIds: selectedSources, hints: hints.optional(),
+});
+export const relatedCandidates = z.strictObject({
+  matches: z.array(z.strictObject({ original, mailboxIds: z.array(mailId).max(128) })).max(10), incomplete: z.boolean(),
+});
+export const proactiveRelated = relatedCandidates.extend({ query: subjectTerms });
+export const suggestedTarget = destination.extend({ title: shortHint, basis: z.enum(['correspondence', 'named_project', 'named_area', 'agenda', 'someday']) });
+export const calendarSuggestion = z.object({
+  emailId: mailId, from: z.iso.date(), to: z.iso.date(), incomplete: z.boolean(),
+  events: z.array(z.object({ eventId: shortHint, calendarId: shortHint, calendarName: shortHint,
+    title: shortHint, start: z.iso.datetime({ local: true }), timeZone: shortHint, duration: z.iso.duration(), attendeeCount: z.number().int().nonnegative().nullable(),
+  })).max(25),
+  note: z.object({ vaultId: shortHint, path: z.string().max(1024), heading: shortHint, oldText: explanation.optional(), text: explanation }).optional(),
+});
+const recoveryEntry = z.object({ operationId: uuid, kind: z.enum(['capture', 'archive', 'filing']), label: z.string().max(1024) });
 const unresolvedOutcome = z.enum(['queued', 'pending', 'uncertain', 'confirmed', 'retryable', 'permanent', 'retained']);
 export const recoveryPreview = recoveryEntry.extend({
   evidence: z.string().regex(/^[a-f0-9]{64}$/),
@@ -37,6 +61,7 @@ export const recoveryPreview = recoveryEntry.extend({
 export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
   originals: z.array(original).max(5),
+  related: proactiveRelated.optional(), suggestedTarget: suggestedTarget.optional(), suggestedCalendar: calendarSuggestion.optional(), acknowledged: z.literal(true).optional(),
   reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(5).optional(),
   replyVerified: z.literal(true).optional(),
   calendarReferenceVerified: z.literal(true).optional(), keptAfterCalendar: z.literal(true).optional(), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
@@ -48,19 +73,26 @@ export const reviewState = z.object({
     scout: z.enum(['pending', 'running', 'complete', 'failed', 'unavailable']),
     subscriptionBlocked: z.literal(true).optional(),
     archive: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
+    paperwork: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
   })).max(5),
   decisions: z.array(proposal), recovery: z.array(recoveryEntry).max(8),
 });
 export const decisionRef = z.strictObject({ id: uuid, revision: z.number().int().positive() });
-export const approval = decisionRef.extend({ target: destination, action });
+export const projectOutcome = shortHint.refine(value => !value.startsWith('.') && !/[<>:"/\\|?*#\[\]]/.test(value) &&
+  new TextEncoder().encode(value).length <= 252, 'Choose a valid project title.');
+export const correction = z.strictObject({ line: z.number().int().positive().max(16000), version: z.string().regex(/^[a-f0-9]{64}$/), previous: z.string().min(1).max(2000) });
+export const approval = decisionRef.extend({ target: destination, action, correction: correction.optional(), project: projectOutcome.optional() })
+  .refine(input => !(input.project && input.correction) && (!input.project || input.target.kind === 'area'));
+export const correctionOptions = z.object({ version: correction.shape.version,
+  actions: z.array(z.object({ line: correction.shape.line, text: correction.shape.previous })).max(1000) });
 export const outcome = z.enum(['confirmed', 'retryable', 'permanent', 'uncertain']);
 export const archiveOutcome = z.enum([...outcome.options, 'skipped', 'changed']);
-export const archivePlan = source.extend({ expectedMailboxIds: z.array(mailId).min(1).max(25), filing: z.enum(['review', 'standing']) });
+export const archivePlan = source.extend({ expectedMailboxIds: z.array(mailId).min(1).max(25), filing: z.enum(['review', 'standing', 'paperwork']), destMailboxId: mailId.optional() });
 export const standing = z.strictObject({ emailId: mailId, paths: z.array(z.string().min(1).max(512)).min(1).max(25), operationId: uuid });
 export const manual = z.strictObject({ emailId: mailId, findings: z.array(finding).min(1).max(8) });
 export const discovery = z.object({
   available: z.boolean(), scouting: z.boolean(), catalog: folders.optional(),
-  targets: z.array(destination.extend({ title: z.string().max(1024) })),
+  targets: z.array(destination.extend({ title: z.string().max(1024), status: z.enum(['active', 'someday']).optional() })),
   targetsComplete: z.boolean(),
 });
 export const reviewRpc = {
@@ -75,14 +107,19 @@ export const reviewRpc = {
   reviewOpenThread: { input: z.strictObject({ emailId: mailId }), output: z.object({ threadId: z.string().nullable() }) },
   reviewRecord: { input: manual, output: reviewState },
   reviewApprove: { input: approval, output: reviewState },
+  reviewCorrectionOptions: { input: destination, output: correctionOptions },
+  reviewPaperworkPreview: { input: z.object({ emailId: mailId }), output: z.object({ original, from: z.string(), to: z.string(), proof: z.string().regex(/^[a-f0-9]{64}$/) }) },
+  reviewPaperwork: { input: z.object({ emailId: mailId, proof: z.string().regex(/^[a-f0-9]{64}$/) }), output: reviewState },
   reviewDismiss: { input: decisionRef, output: reviewState },
   reviewSplit: { input: decisionRef.extend({ items: z.array(finding).min(2).max(8) }), output: reviewState },
 };
 
 export const confirmation = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('capture'), decision: proposal, targetTitle: z.string(), action }),
+  z.object({ kind: z.literal('capture'), decision: proposal, targetTitle: z.string(), action,
+    correction: correction.optional(), project: projectOutcome.optional() }),
   z.object({ kind: z.literal('dismiss'), decision: proposal }),
   z.object({ kind: z.literal('enable') }),
   z.object({ kind: z.literal('recovery'), preview: recoveryPreview }),
+  z.object({ kind: z.literal('paperwork'), preview: reviewRpc.reviewPaperworkPreview.output }),
 ]);
 export const scoutConsentText = 'Send the subjects, plain-text message bodies, receipt times and temporary source citations for each selected email and its bounded Fastmail conversation to Anthropic using the Claude Code login on this BB server.';

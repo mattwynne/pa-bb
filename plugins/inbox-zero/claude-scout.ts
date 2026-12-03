@@ -10,6 +10,7 @@ import { evidence, finding } from './review-contract.ts';
 const exec = promisify(execFile);
 const model = 'claude-haiku-4-5-20251001';
 const resultSchema = z.strictObject({ findings: z.array(finding).max(8) });
+const stringField = { type: 'string' };
 const schema = JSON.stringify({
   type: 'object', additionalProperties: false, required: ['findings'],
   properties: { findings: { type: 'array', items: {
@@ -17,6 +18,14 @@ const schema = JSON.stringify({
     properties: {
       summary: { type: 'string' }, uncertainty: { type: 'string' }, action: { type: 'string' },
       sourceIds: { type: 'array', items: { type: 'string' } },
+      hints: { type: 'object', additionalProperties: false, properties: {
+        kind: { type: 'string', enum: ['one_off', 'existing_project', 'new_project', 'agenda', 'someday', 'defer', 'quick_done', 'news', 'calendar_reference'] },
+        relatedQuery: stringField, projectTitle: stringField, areaTitle: stringField, existingAction: stringField, projectOutcome: stringField,
+        calendar: { type: 'object', additionalProperties: false, required: ['title', 'proposedStart'],
+          properties: { title: stringField, originalDate: stringField, proposedStart: stringField, invitationSourceId: stringField } },
+        reference: { type: 'object', additionalProperties: false, required: ['title', 'heading', 'text'],
+          properties: { title: stringField, heading: stringField, text: stringField, previous: stringField } },
+      } },
     },
   } } },
 });
@@ -26,6 +35,10 @@ const instruction = [
   'Return only structured findings. Report each distinct commitment, request, useful reference or piece of news.',
   'Leave action absent for findings that do not propose a concrete GTD next action.',
   'Include uncertainty when evidence conflicts. Cite only exact supplied source IDs that support each finding.',
+  'When supported, propose one review choice in hints.kind and a short distinctive subject phrase in relatedQuery to help find corrections or duplicates. Use a shared event or deliverable phrase that can match a differently worded email subject.',
+  'Include project or Area titles only when the originals identify them. For a new project, include the outcome and initial action. Use agenda for a topic to raise with someone, and defer when the next action is deciding what to do.',
+  'If an original specifies an existing event and corrected time, give the exact title, original date if known and proposed local time (YYYY-MM-DDTHH:mm) only when the Vancouver time is established. If it identifies an existing note and heading, propose the smallest exact reference wording. Omit inputs that require guessing.',
+  'Set calendar.invitationSourceId only when one of the cited originals is the exact invitation or update email; use its supplied source ID.',
   'For the synthetic capability check, return an empty findings array.',
 ].join(' ');
 const envKeys = new Set(['HOME', 'PATH', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'TERM', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
@@ -156,11 +169,18 @@ export async function analyzeWithClaude(input: z.infer<typeof evidence> | null, 
       const status = await closed;
       deadline.throwIfAborted();
       if (status !== 0 || !output) throw new ScoutError('unavailable');
-      return output.findings.map(item => ({ ...item, sourceIds: item.sourceIds.map(id => {
+      function resolveAlias(id: string) {
         const match = aliases.find(alias => alias.id === id);
         if (!match) throw new ScoutError('invalid_output');
         return match.mailId;
-      }) }));
+      }
+      return output.findings.map(item => {
+        const invitation = item.hints?.calendar?.invitationSourceId;
+        if (invitation && !item.sourceIds.includes(invitation)) throw new ScoutError('invalid_output');
+        const converted = { ...item, sourceIds: item.sourceIds.map(resolveAlias) };
+        if (invitation && converted.hints?.calendar) converted.hints.calendar.invitationSourceId = resolveAlias(invitation);
+        return converted;
+      });
     } catch (error) {
       stop();
       await closed;

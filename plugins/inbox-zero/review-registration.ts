@@ -12,7 +12,7 @@ import { registerSubscriptions } from './subscriptions.ts';
 
 const empty = z.object({}).strict();
 export function registerReview(bb: BbPluginApi, settings: {
-  get(): Promise<{ claudeScouting?: boolean }>;
+  get(): Promise<{ claudeScouting?: boolean; vaultId?: string; referenceFolder?: string }>;
   experimental_set(input: { claudeScouting: boolean }): Promise<unknown>;
   onChange(fn: () => void): unknown;
 }) {
@@ -22,7 +22,7 @@ export function registerReview(bb: BbPluginApi, settings: {
   const adapters = reviewAdapters(bb, lifetime.signal, async () => {
     const signal = consent.signal;
     return { enabled: (await settings.get()).claudeScouting === true && !signal.aborted, signal };
-  });
+  }, async () => { const prefs = await settings.get(); return { vaultId: prefs.vaultId ?? '', referenceFolder: prefs.referenceFolder }; });
   const store = sqliteReviewStore(bb.storage);
   const service = reviewService(store, adapters.ports);
   registerSubscriptions(bb, store, service.withReviewLock, adapters.ports, service.resumeSubscriptionArchive);
@@ -41,6 +41,11 @@ export function registerReview(bb: BbPluginApi, settings: {
     const catalog = await adapters.targets();
     const target = catalog.targets.find(target => target.source === input.target.source && target.id === input.target.id && target.kind === input.target.kind);
     if (!target) throw new experimental_PluginRpcRefusal({ code: 'invalid', message: 'Choose an available GTD Area or project.' });
+    if (input.correction) {
+      const current = await adapters.corrections(input.target);
+      if (current.version !== input.correction.version || !current.actions.some(row => row.line === input.correction!.line && row.text === input.correction!.previous))
+        throw new experimental_PluginRpcRefusal({ code: 'invalid', message: 'The exact action changed. Review the current wording.' });
+    }
     return target;
   };
   bb.rpc.register(reviewRpc, {
@@ -55,6 +60,9 @@ export function registerReview(bb: BbPluginApi, settings: {
     reviewOpenThread: (input, ctx) => { requireClient(ctx); return service.openThread(input.emailId); },
     reviewRecord: (input, ctx) => { requireClient(ctx); return service.record(input); },
     reviewApprove: async (input, ctx) => { requireClient(ctx); await checkedApproval(input); return service.approve(input); },
+    reviewCorrectionOptions: (input, ctx) => { requireClient(ctx); return adapters.corrections(input); },
+    reviewPaperworkPreview: ({ emailId }, ctx) => { requireClient(ctx); return service.paperworkPreview(emailId); },
+    reviewPaperwork: ({ emailId, proof }, ctx) => { requireClient(ctx); return service.paperwork(emailId, proof); },
     reviewDismiss: (input, ctx) => { requireClient(ctx); return service.dismiss(input); },
     reviewSplit: (input, ctx) => { requireClient(ctx); return service.split(input); },
   }, { experimental_discoverable: false });
@@ -87,13 +95,14 @@ export function registerReview(bb: BbPluginApi, settings: {
     }),
   });
   bb.agents.registerTool({ name: 'inbox_zero_review', parameters: z.strictObject({
-    operation: z.enum(['read', 'start', 'start_source', 'next', 'recheck', 'open_thread', 'record', 'split', 'capture', 'dismiss', 'inspect_recovery', 'close_recovery']),
+    operation: z.enum(['read', 'start', 'start_source', 'next', 'recheck', 'open_thread', 'record', 'split', 'capture', 'dismiss', 'corrections', 'file_paperwork', 'inspect_recovery', 'close_recovery']),
     scope: reviewRpc.reviewStart.input.optional(),
     email: reviewRpc.reviewOpenThread.input.optional(),
     sourceReview: reviewRpc.reviewSourceStart.input.optional(),
     record: reviewRpc.reviewRecord.input.optional(),
     split: reviewRpc.reviewSplit.input.optional(),
     capture: reviewRpc.reviewApprove.input.optional(),
+    target: reviewRpc.reviewCorrectionOptions.input.optional(),
     dismiss: reviewRpc.reviewDismiss.input.optional(),
     recovery: reviewRpc.reviewInspectRecovery.input.optional(),
   }),
@@ -105,6 +114,13 @@ export function registerReview(bb: BbPluginApi, settings: {
       case 'start_source': return service.startSource(reviewRpc.reviewSourceStart.input.parse(input.sourceReview));
       case 'next': return service.next();
       case 'recheck': return service.recheck();
+      case 'corrections': return adapters.corrections(reviewRpc.reviewCorrectionOptions.input.parse(input.target));
+      case 'file_paperwork': {
+        const { emailId } = reviewRpc.reviewPaperworkPreview.input.parse(input.email);
+        const preview = await service.paperworkPreview(emailId);
+        if (!await confirm(context.threadId, context.signal, { kind: 'paperwork', preview })) return { state: 'cancelled' };
+        return service.paperwork(emailId, preview.proof);
+      }
       case 'open_thread': return service.openThread(reviewRpc.reviewOpenThread.input.parse(input.email).emailId);
       case 'inspect_recovery': return service.inspectRecovery(reviewRpc.reviewInspectRecovery.input.parse(input.recovery).operationId);
       case 'close_recovery': {
@@ -123,8 +139,10 @@ export function registerReview(bb: BbPluginApi, settings: {
         const decision = service.view().decisions.find(item => item.id === ref.id && item.revision === ref.revision && item.state === 'open');
         if (!decision) return { state: 'changed' };
         if (decision.recoveryBlocked) return { state: 'awaiting_verification' };
+        if (decision.related) return { state: 'review_related_originals', originals: decision.related };
         const payload = capture
-          ? { kind: 'capture' as const, decision, targetTitle: (await checkedApproval(capture)).title, action: capture.action }
+          ? { kind: 'capture' as const, decision, targetTitle: (await checkedApproval(capture)).title, action: capture.action,
+            ...(capture.correction ? { correction: capture.correction } : {}), ...(capture.project ? { project: capture.project } : {}) }
           : { kind: 'dismiss' as const, decision };
         if (!await confirm(context.threadId, context.signal, payload)) return { state: 'cancelled' };
         return capture ? service.approve(capture) : service.dismiss(ref);

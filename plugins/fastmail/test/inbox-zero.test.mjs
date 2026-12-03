@@ -10,8 +10,8 @@ const capability = 'urn:ietf:params:jmap:mail';
 const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
 const emailId = 'Mfixture';
 
-async function fixture() {
-  let mailboxIds = { inbox: true, work: true };
+async function fixture({ filing = false } = {}) {
+  let mailboxIds = filing ? { inbox: true, school: true } : { inbox: true, work: true };
   let keywords = { $flagged: true };
   let mode = 'ordinary';
   let writes = 0;
@@ -45,6 +45,7 @@ async function fixture() {
         return reply({
         list: [
           ['inbox', 'Inbox', 'inbox'], ['work', 'Paperwork', null], ['archive', 'Archive', 'archive'],
+          ...(filing ? [['school', 'School', null]] : []),
         ].map(([id, name, role]) => ({ id, name, role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true } })),
         notFound: [],
       });
@@ -76,8 +77,9 @@ async function fixture() {
         writes++;
         assert.equal(input.ifInState, state);
         if (mode === 'stale') return Response.json({ methodResponses: [['error', { type: 'stateMismatch', description: 'SYNTHETIC_PRIVATE_SERVER_ERROR' }, tag]] });
-        assert.deepEqual(input.update, { [emailId]: { 'mailboxIds/inbox': null } });
+        assert.deepEqual(input.update, { [emailId]: { 'mailboxIds/inbox': null, ...(filing ? { 'mailboxIds/work': true } : {}) } });
         delete mailboxIds.inbox;
+        if (filing) mailboxIds.work = true;
         state += '-changed';
         if (mode === 'uncertain') throw Error('SYNTHETIC_PRIVATE_SERVER_ERROR');
         return reply({ updated: { [emailId]: null } });
@@ -158,5 +160,21 @@ test('related mail search returns exact metadata in other conversations without 
       }],
     });
     assert.equal(f.writes, 0);
+  } finally { await f.close(); }
+});
+
+test('filing into verified Paperwork updates only the exact folder delta and reconciles without repeat', async () => {
+  const f = await fixture({ filing: true });
+  try {
+    const read = () => f.call('inboxZeroOriginal', { accountId, emailId });
+    const { original: _, ...before } = await read();
+    const plan = { ...before, expectedMailboxIds: ['inbox'], destMailboxId: 'work', filing: 'paperwork', operationId: randomUUID(), reconcile: false };
+    assert.equal(await f.call('inboxZeroArchive', { ...plan, destMailboxId: 'school' }), 'permanent');
+    assert.equal(f.writes, 0);
+    f.mode('uncertain');
+    assert.equal(await f.call('inboxZeroArchive', plan), 'confirmed');
+    assert.deepEqual((await read()).mailboxIds, ['school', 'work']);
+    assert.equal(await f.call('inboxZeroArchive', { ...plan, reconcile: true }), 'confirmed');
+    assert.equal(f.writes, 1);
   } finally { await f.close(); }
 });
