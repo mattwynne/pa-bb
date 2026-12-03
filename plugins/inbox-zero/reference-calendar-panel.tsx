@@ -168,7 +168,7 @@ export function CalendarReferenceForm({ decision, onSaved, onCancel }: {
         <label>Obsidian vault<select required value={vaultId} onChange={event => setVaultId(event.target.value)}>
           <option value="">Choose a vault</option>
           {suggestion?.note && !vaults.some(v => v.vaultId === suggestion.note?.vaultId) &&
-            <option value={suggestion.note.vaultId}>Saved vault ({suggestion.note.vaultId})</option>}
+            <option value={suggestion.note.vaultId}>Vault for the saved note</option>}
           {vaults.map(vault => <option key={vault.vaultId} value={vault.vaultId}>{vault.name || vault.vaultId}</option>)}
         </select></label>
         <label>Note path inside vault<input value={path} required placeholder="Reference/School.md" onChange={event => setPath(event.target.value)} /></label>

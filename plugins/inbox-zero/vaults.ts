@@ -55,17 +55,3 @@ export async function vaultChoices(bb: BbPluginApi, forSettings = false) {
   });
   return { vaults: choices, available };
 }
-
-// A legacy selection referred to the entire connection, even if it contained no
-// .obsidian marker. Keep those IDs valid in BB's select without inferring a root.
-export async function legacyVaultChoices(bb: BbPluginApi, choices: { vaultId: string }[]) {
-  const ids = new Set(choices.map(v => vaultScope(v.vaultId).vaultId));
-  try {
-    const result = await bb.sdk.plugins.callRpc({ pluginId: 'obsidian', method: 'status', input: null,
-      outputSchema: z.object({ vaults: z.array(z.object({ vaultId: connectionId })).max(2000) }),
-      signal: AbortSignal.timeout(10000) });
-    for (const v of result.vaults) ids.add(v.vaultId);
-  } catch { bb.log.warn('Inbox Zero legacy connection discovery unavailable'); }
-  const selections = new Set(choices.map(v => v.vaultId));
-  return [...ids].filter(id => !selections.has(id)).map(vaultId => ({ vaultId, name: 'Legacy connection root (' + vaultId + ')' }));
-}

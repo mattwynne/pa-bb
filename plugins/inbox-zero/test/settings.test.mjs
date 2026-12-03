@@ -6,8 +6,9 @@ import inboxZero from '../server.ts';
 async function settingsHarness(discover = () => ({
   vaults: [{ id: 'vault-a', root: '', name: 'My Vault' }],
   incomplete: false,
-})) {
+}), saved = {}, kv = new Map([['vault-picker-upgrade-v1', { vaultId: '__none__' }]])) {
   let current;
+  let listener;
   let fail = false;
   let descriptors;
   const tools = {};
@@ -19,7 +20,7 @@ async function settingsHarness(discover = () => ({
   await inboxZero({
     rpc: { register() {} },
     cli: { register() {} },
-    storage: { kv: { async get() {}, async set() {} }, database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
+    storage: { kv: { async get(key) { return kv.get(key); }, async set(key, value) { kv.set(key, value); } }, database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
     onDispose() {},
     background: { schedule() {} },
     sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
@@ -30,9 +31,12 @@ async function settingsHarness(discover = () => ({
     settings: {
       define(values) {
         descriptors = values;
-        current = Object.fromEntries(Object.entries(values).map(([key, field]) => [key, field.default]));
+        current = Object.fromEntries(Object.entries(values).map(([key, field]) => {
+          const allowed = field.type !== 'select' || field.options.includes(saved[key]);
+          return [key, allowed ? saved[key] ?? field.default : field.default];
+        }));
         return {
-          onChange() {},
+          onChange(fn) { listener = fn; },
           async get() {
             ensureAvailable();
             return current;
@@ -40,7 +44,9 @@ async function settingsHarness(discover = () => ({
           async experimental_set(value) {
             ensureAvailable();
             for (const [key, field] of Object.entries(value)) descriptors[key].experimental_schema.parse(field);
+            const prev = current;
             current = { ...current, ...value };
+            listener?.(current, prev);
             return current;
           },
         };
@@ -50,7 +56,7 @@ async function settingsHarness(discover = () => ({
     log: { warn(message) { warnings.push(message); } },
   });
   return {
-    tools, descriptors, warnings,
+    tools, descriptors, warnings, values: () => current,
     fail() { fail = true; },
   };
 }
@@ -58,7 +64,7 @@ async function settingsHarness(discover = () => ({
 test('settings and agent use the same vault-relative path validation', async () => {
   const { tools, descriptors } = await settingsHarness();
   const tool = tools.inbox_zero_log_folder;
-  const descriptor = descriptors.logFolder;
+  const descriptor = descriptors.logPath;
   for (const logFolder of ['/outside', '../outside', 'Logs/../outside', 'Logs//Subfolder', 'C:/outside', 'Logs\\Outside', 'Logs\nOutside']) {
     assert.equal(descriptor.experimental_schema.safeParse(logFolder).success, false);
     assert.equal(tool.parameters.safeParse({ logFolder }).success, false);
@@ -88,7 +94,7 @@ test('vault and rules updates preserve the saved log folder and validate each fi
   assert.deepEqual(JSON.parse(await tool.execute({})), { vaultId: null, rulesFolder: null, logFolder: null });
 
   for (const [key, invalid] of [['vaultId', 'invalid vault/path'], ['rulesFolder', '../Rules'], ['rulesFolder', '/Rules']]) {
-    assert.equal(descriptors[key].experimental_schema.safeParse(invalid).success, false);
+    assert.equal(descriptors[key === 'vaultId' ? 'vault' : 'rulesPath'].experimental_schema.safeParse(invalid).success, false);
     assert.equal(tool.parameters.safeParse({ [key]: invalid }).success, false);
   }
 
@@ -104,8 +110,8 @@ test('vault options use connected Obsidian names and allow clearing a selection'
     vaults: [{ id: 'a', root: '', name: 'Notes' }, { id: 'b', root: '', name: 'Notes' }],
     incomplete: false,
   }));
-  assert.deepEqual(descriptors.vaultId.options, ['__none__', 'a', 'b']);
-  assert.equal(descriptors.vaultId.experimental_optionLabels.b, 'Notes (b)');
+  assert.deepEqual(descriptors.vault.options, ['__none__', 'a', 'b']);
+  assert.equal(descriptors.vault.experimental_optionLabels.b, 'Notes (b)');
   assert.equal(JSON.parse(await tools.inbox_zero_list_vaults.execute({})).available, true);
   const settings = tools.inbox_zero_settings;
   assert.equal(JSON.parse(await settings.execute({ vaultId: 'b' })).vaultId, 'b');
@@ -115,24 +121,68 @@ test('vault options use connected Obsidian names and allow clearing a selection'
 
 test('vault discovery failures show a recovery hint and keep private details out of logs', async () => {
   const { descriptors, tools, warnings } = await settingsHarness(() => { throw new Error('private-vault-detail'); });
-  assert.deepEqual(descriptors.vaultId.options, ['__none__']);
-  assert.match(descriptors.vaultId.description, /reload Inbox Zero/);
+  assert.deepEqual(descriptors.vault.options, ['__none__']);
+  assert.match(descriptors.vault.description, /reload Inbox Zero/);
   assert.deepEqual(JSON.parse(await tools.inbox_zero_list_vaults.execute({})), { vaults: [], available: false });
   assert.deepEqual(warnings, ['Inbox Zero vault discovery unavailable']);
 });
 
-test('nested and legacy settings keep the same provider destinations', async () => {
-  const { descriptors, tools } = await settingsHarness(() => ({ vaults: [
-    { id: 'one', root: 'Life', name: 'Life' }, { id: 'one', root: 'Team/Life', name: 'Life' },
-  ], incomplete: false }));
-  const settings = tools.inbox_zero_settings;
-  const save = async input => JSON.parse(await settings.execute(settings.parameters.parse(input)));
-  assert.deepEqual(descriptors.vaultId.options, ['__none__', 'one/Life', 'one/Team/Life', 'one']);
-  const legacy = { vaultId: 'one', logFolder: 'Life/Log', rulesFolder: 'Life/Rules', referenceFolder: 'Life/Refs' };
-  assert.deepEqual(await save(legacy), legacy);
-  const nested = { ...legacy, selection: 'one/Life', root: 'Life' };
-  assert.deepEqual(await save({ vaultId: 'one/Life' }), nested);
-  assert.deepEqual(await save({ rulesFolder: 'Rules', referenceFolder: 'Refs', logFolder: 'Log' }), nested);
-  assert.deepEqual(JSON.parse(await tools.inbox_zero_log_folder.execute({})), { logFolder: 'Life/Log' });
-  assert.equal((await save({ rulesFolder: 'Lifestyle/Rules' })).rulesFolder, 'Life/Lifestyle/Rules');
+const nestedVaults = () => ({ vaults: [{ id: 'one', root: 'Life', name: 'Life' },
+  { id: 'one', root: 'Team/Life', name: 'Life' }], incomplete: false });
+const oldFolders = { rulesFolder: 'Life/Rules', logFolder: 'Life/Logs', referenceFolder: 'Life/Reference' };
+
+test('upgrade and restart keep provider destinations while settings show relative folders', async () => {
+  for (const vaultId of ['one', 'one/Life']) {
+    const kv = new Map([['vault-picker-upgrade-v1', { vaultId, ...oldFolders }]]);
+    const h = await settingsHarness(nestedVaults, oldFolders, kv);
+    assert.deepEqual(h.descriptors.vault.options, ['__none__', 'one/Life', 'one/Team/Life']);
+    assert.deepEqual([h.values().vault, h.values().rulesPath, h.values().logPath, h.values().referencePath],
+      ['one/Life', 'Rules', 'Logs', 'Reference']);
+    const restarted = await settingsHarness(nestedVaults, h.values(), kv);
+    const tool = restarted.tools.inbox_zero_settings;
+    const expected = { vaultId: 'one', root: 'Life', selection: 'one/Life', ...oldFolders };
+    assert.deepEqual(JSON.parse(await tool.execute({})), expected);
+    assert.deepEqual(JSON.parse(await tool.execute({ logFolder: 'Life/Logs' })), expected);
+    assert.deepEqual(JSON.parse(await tool.execute({ rulesFolder: 'Life/Life/Rules' })), { ...expected, rulesFolder: 'Life/Life/Rules' });
+    assert.equal(restarted.values().rulesPath, 'Life/Rules');
+  }
+});
+
+test('unproven destinations stay on the original connection until a vault is chosen', async () => {
+  for (const [folders, incomplete] of [[{ ...oldFolders, logFolder: 'Other/Logs' }, false],
+    [{ ...oldFolders, logFolder: 'Life' }, false], [oldFolders, true], [{ rulesFolder: '', logFolder: '', referenceFolder: '' }, false]]) {
+    const kv = new Map([['vault-picker-upgrade-v1', { vaultId: 'one', ...folders }]]);
+    const h = await settingsHarness(() => ({ ...nestedVaults(), incomplete }), folders, kv);
+    assert.equal(h.values().vault, undefined);
+    assert.deepEqual(h.descriptors.vault.options, ['__none__', 'one/Life', 'one/Team/Life']);
+    const read = JSON.parse(await h.tools.inbox_zero_settings.execute({}));
+    assert.equal(read.vaultId, 'one');
+    assert.equal(read.logFolder, folders.logFolder || null);
+    assert.equal(read.rulesFolder, folders.rulesFolder || null);
+  }
+});
+
+test('one root cannot claim unrelated paths, paths on another connection, or unrepresentable folders', async () => {
+  const { migrateFolders } = await import('../vault-upgrade.ts');
+  const choices = [{ vaultId: 'one/Life' }];
+  for (const logFolder of ['Rules', 'Elsewhere/Logs', 'Lifestyle/Logs', 'Life', 'Life/ Logs']) {
+    assert.equal(migrateFolders('one', { ...oldFolders, logFolder }, choices, true), undefined);
+  }
+  assert.equal(migrateFolders('two', oldFolders, choices, true), undefined);
+  assert.equal(migrateFolders('one', oldFolders, choices, false), undefined);
+});
+
+test('incomplete discovery preserves saved settings through restart', async () => {
+  const kv = new Map([['vault-picker-upgrade-v1', { vaultId: 'one/Life', ...oldFolders }]]);
+  const incomplete = () => ({ vaults: [], incomplete: true });
+  const pending = await settingsHarness(incomplete, oldFolders, kv);
+  const read = async h => JSON.parse(await h.tools.inbox_zero_settings.execute({}));
+  const expected = { vaultId: 'one', root: 'Life', selection: 'one/Life', ...oldFolders };
+  assert.deepEqual(await read(pending), expected);
+  const restored = await settingsHarness(nestedVaults, pending.values(), kv);
+  assert.deepEqual(await read(restored), expected);
+  kv.delete('known-vault-locations');
+  const unavailable = await settingsHarness(incomplete, restored.values(), kv);
+  assert.equal(unavailable.values().vault, 'one/Life');
+  assert.deepEqual(await read(unavailable), expected);
 });
