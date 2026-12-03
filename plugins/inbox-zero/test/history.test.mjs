@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { parseHistory, samplePeriod } from '../history-contract.ts';
 import { folderHistory, registerFolderHistory } from '../history.ts';
-import { vancouverDate, vancouverMidnight } from '../vancouver.ts';
+import { historyBounds, rangeStart, vancouverDate, vancouverMidnight } from '../vancouver.ts';
+import { chartValue, countAxis, dailyLiveSamples, nearestSample, rangeDeltas, stackSample, stackSegments } from '../history-chart.ts';
 
 const accountId = 'u10203040';
 const capturedAt = Date.parse('2026-11-01T12:00:00Z');
@@ -77,18 +78,54 @@ test('shows Vancouver offsets at historical and permanent-clock boundaries', () 
   assert.equal(vancouverDate(Date.parse('2026-12-01T07:00:00Z')), '2026-12-01');
 });
 
-test('stacked populations use cumulative bands and keep partial observations distinct', async () => {
-  const { adjacentSamples, populationStack } = await import('../history-chart.ts');
-  const partial = populationStack({ capturedAt, counts });
-  assert.equal(partial.complete, false);
-  assert.equal(partial.total, 5);
-  assert.deepEqual(partial.bands, [{ bottom: 0, top: 3 }, null, { bottom: 3, top: 5 }, { bottom: 5, top: 5 }, null]);
-  const full = populationStack({ capturedAt, counts: { Screener: 2, Inbox: 5, Feed: 8, Paperwork: 13, Archive: 21 } });
-  assert.deepEqual(full.bands, [{ bottom: 0, top: 21 }, { bottom: 21, top: 34 }, { bottom: 34, top: 42 },
-    { bottom: 42, top: 47 }, { bottom: 47, top: 49 }]);
-  assert.equal(full.complete, true);
-  assert.equal(adjacentSamples(capturedAt, capturedAt + samplePeriod), true);
-  assert.equal(adjacentSamples(capturedAt, capturedAt + 2 * samplePeriod), false);
+const chartCounts = { Archive: 20042, Paperwork: 110, Feed: 280, Inbox: 450, Screener: 25 };
+const folders = ['Archive', 'Paperwork', 'Feed', 'Inbox', 'Screener'];
+const day = 24 * 3600000;
+const chartRow = (offset, patch = {}) => ({ capturedAt: capturedAt + offset, counts: { ...chartCounts, ...patch } });
+const reconstructed = (offset, archiveEstimate) =>
+  ({ ...chartRow(offset, { Archive: null }), archiveEstimate, historical: true });
+
+test('stacks visible folders in order and rounds the minimum Archive down to a linear tick', () => {
+  const sample = chartRow(0);
+  const stack = stackSample(sample, folders);
+  assert.deepEqual(stack.bands, [{ bottom: 0, top: 20042 }, { bottom: 20042, top: 20152 },
+    { bottom: 20152, top: 20432 }, { bottom: 20432, top: 20882 }, { bottom: 20882, top: 20907 }]);
+  assert.equal(stackSample(sample, folders.slice(1)).total, 865);
+  assert.deepEqual(countAxis(20042, 20907), { min: 20000, max: 21000, ticks: [20000, 20200, 20400, 20600, 20800, 21000] });
+  assert.deepEqual(countAxis(null, 865), { min: 0, max: 1000, ticks: [0, 200, 400, 600, 800, 1000] });
+  assert.deepEqual(countAxis(20042, 20042), { min: 20042, max: 20043, ticks: [20042, 20043] });
+});
+
+test('joins daily reconstruction to live sampling and splits outages and missing visible counts', () => {
+  const points = [reconstructed(-7 * day, 20012), reconstructed(-6 * day, 20016),
+    reconstructed(-day, 20035), chartRow(0), chartRow(samplePeriod), chartRow(3 * samplePeriod),
+    chartRow(4 * samplePeriod, { Feed: null }), chartRow(5 * samplePeriod), chartRow(10 * samplePeriod)];
+  const runs = shown => stackSegments(points, shown).map(segment => segment.map(point => points.indexOf(point.sample)));
+  assert.deepEqual(runs(folders), [[0, 1], [2, 3, 4, 5], [7], [8]]);
+  assert.deepEqual(runs(folders.filter(name => name !== 'Feed')), [[0, 1], [2, 3, 4, 5, 6, 7], [8]]);
+  assert.equal(stackSample(points[2], folders).bands[0].top, 20035);
+  assert.deepEqual(stackSegments([chartRow(0), chartRow(4 * samplePeriod)], folders).map(run => run.length), [1, 1]);
+});
+
+test('keeps historical samples and the latest live sample per Vancouver day', () => {
+  const live = ['2026-12-01T06:30Z', '2026-12-01T06:45Z', '2026-12-01T07:00Z', '2026-12-01T07:15Z']
+    .map(iso => chartRow(Date.parse(iso) - capturedAt));
+  const historical = reconstructed(live[0].capturedAt - capturedAt - 1, 20000);
+  assert.deepEqual(dailyLiveSamples([historical, ...live]), [historical, live[1], live[3]]);
+  assert.deepEqual(dailyLiveSamples([]), []);
+});
+
+test('finds the nearest sample with stable ties and calculates deltas from available endpoints', () => {
+  const first = reconstructed(0, 20042);
+  const middle = chartRow(samplePeriod, { Archive: 20045, Feed: null, Inbox: 460, Paperwork: null, Screener: null });
+  const last = chartRow(2 * samplePeriod, { Archive: 20049, Feed: 282, Inbox: 446, Paperwork: null, Screener: null });
+  const samples = [first, middle, last];
+  assert.equal(nearestSample([], capturedAt), -1);
+  for (const [offset, index] of [[-1, 0], [0, 0], [samplePeriod / 2, 0], [samplePeriod / 2 + 1, 1], [samplePeriod, 1], [3 * samplePeriod, 2]]) {
+    assert.equal(nearestSample(samples, capturedAt + offset), index);
+  }
+  assert.deepEqual(rangeDeltas(samples, folders), [7, null, 2, -4, null]);
+  assert.deepEqual(rangeDeltas([], folders), folders.map(() => null));
 });
 
 test('binds existing observations once, merges collisions and pages past 10,000 timestamps', () => {
@@ -119,17 +156,18 @@ test('binds existing observations once, merges collisions and pages past 10,000 
   db.close();
 });
 
-test('trailing ranges include today and clamp at calendar boundaries', async () => {
-  const { rangeStart } = await import('../vancouver.ts');
+test('trailing ranges include today and clamp at calendar boundaries', () => {
   for (const [range, today, start] of [
-    ['Week', '2026-12-03', '2026-11-27'], ['Month', '2026-03-30', '2026-02-28'],
-    ['3 months', '2026-12-03', '2026-09-04'], ['Year', '2025-02-27', '2024-02-28'],
-    ['Month', '2024-03-30', '2024-02-29'], ['All time', '2026-12-03', '2023-04-04'],
+    ['1W', '2026-12-03', '2026-11-27'], ['1M', '2026-03-30', '2026-02-28'],
+    ['3M', '2026-12-03', '2026-09-04'], ['1Y', '2025-02-27', '2024-02-28'],
+    ['1M', '2024-03-30', '2024-02-29'], ['All', '2026-12-03', '2023-04-04'],
   ]) assert.equal(rangeStart(range, today, '2023-04-04'), start);
+  const now = Date.parse('2026-12-03T07:15:00Z');
+  assert.deepEqual(historyBounds('24h', now, now), { from: now - day, to: now + 1 });
+  assert.deepEqual(historyBounds('1W', now, now), { from: Date.parse('2026-11-27T07:00:00Z'), to: Date.parse('2026-12-04T07:00:00Z') });
 });
 
-test('calibrates distinct-email estimates across pages of the bound series, preserves measurements and rejects conflicting evidence', async () => {
-  const { populationStack } = await import('../history-chart.ts');
+test('calibrates distinct-email estimates across pages of the bound series, preserves measurements and rejects conflicting evidence', () => {
   const db = new DatabaseSync(':memory:');
   try {
     const history = folderHistory({ database: () => db });
@@ -167,8 +205,8 @@ test('calibrates distinct-email estimates across pages of the bound series, pres
     assert.deepEqual(samples.map(s => s.archiveLowerBound), [0, 1, undefined]);
     assert.deepEqual(samples.map(s => s.counts.Archive), [null, null, counts.Archive]);
     assert.deepEqual(samples.map(s => s.archiveEstimate), [2, 3, undefined]);
-    assert.equal(populationStack(samples[1]).total, 7);
-    assert.equal(populationStack(samples[1]).complete, false);
+    assert.equal(chartValue(samples[1], 'Archive'), 3);
+    assert.equal(stackSample(samples[1], folders), null);
     assert.equal(history.read({ ...range, from: times[1], limit: 1 }).samples[0].archiveLowerBound, 1);
     const raw = history.read({ ...range, source: 'imported' });
     assert.equal(raw.archiveProvenance, undefined);
