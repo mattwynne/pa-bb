@@ -41,14 +41,23 @@ export function parseHistory(text: string) {
   return rows;
 }
 
-const sample = z.strictObject({ capturedAt: z.number().int(), counts: folderCounts, historical: z.literal(true).optional() });
+export const archiveProvenance = z.strictObject({
+  method: z.literal('Current Archive members with IMAP SAVEDATE strictly later than INTERNALDATE'),
+  asOf: z.iso.datetime({ offset: true }), members: count, eligible: count, equal: count, other: count, measuredChecks: count,
+});
+export const archiveBackfill = archiveProvenance.extend({
+  source: z.string().regex(/^fastmail:[A-Za-z0-9_-]{1,256}$/),
+  observations: z.array(z.strictObject({ capturedAt: count, archiveLowerBound: count })).min(1).max(10000),
+});
+const sample = z.strictObject({ capturedAt: z.number().int(), counts: folderCounts, archiveLowerBound: count.optional(), historical: z.literal(true).optional() });
 const seriesId = z.string().regex(/^(imported|fastmail:[A-Za-z0-9_-]{1,256})$/);
 export const historyRpc = {
   historySources: { input: z.null(), output: z.array(z.strictObject({
-    id: seriesId, first: z.number().int(), last: z.number().int(),
+    id: seriesId, archiveAsOf: z.string().optional(), first: z.number().int(), last: z.number().int(),
   })) },
   historyRead: { input: z.strictObject({ source: seriesId, limit: z.number().int().min(1).max(10000).optional(), from: z.number().int(), to: z.number().int() })
-    .refine(({ from, to }) => to > from), output: z.strictObject({ samples: z.array(sample).max(10000), truncated: z.boolean() }) },
+    .refine(({ from, to }) => to > from), output: z.strictObject({ archiveProvenance: archiveProvenance.optional(), samples: z.array(sample).max(10000), truncated: z.boolean() }) },
+  applyArchiveBounds: { input: archiveBackfill, output: z.strictObject({ added: count, existing: count }) },
   historyImport: { input: z.strictObject({ ndjson: z.string().max(importLimit) }),
     output: z.strictObject({ added: z.number().int(), existing: z.number().int() }) },
 };

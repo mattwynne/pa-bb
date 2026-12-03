@@ -127,3 +127,35 @@ test('trailing ranges include today and clamp at calendar boundaries', async () 
     ['Month', '2024-03-30', '2024-02-29'], ['All time', '2026-12-03', '2023-04-04'],
   ]) assert.equal(rangeStart(range, today, '2023-04-04'), start);
 });
+
+test('overlays survivor minima only on the bound series, preserves measurements and rejects conflicting evidence', async () => {
+  const { populationStack } = await import('../history-chart.ts');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const history = folderHistory({ database: () => db });
+    const source = 'fastmail:' + accountId;
+    history.collect({ accountId, counts }, capturedAt);
+    const times = [capturedAt - 2000, capturedAt - 1000, capturedAt];
+    history.import(times.map(time => row(time, 'Inbox', 4)).join('\n'));
+    const observations = times.map((time, i) => ({ capturedAt: time, archiveLowerBound: i }));
+    const evidence = { source, method: 'Current Archive members with IMAP SAVEDATE strictly later than INTERNALDATE',
+      asOf: new Date(capturedAt).toISOString(), members: 5, eligible: 3, equal: 2, other: 0, measuredChecks: 1, observations };
+    assert.throws(() => history.applyArchiveBounds({ ...evidence, source: 'fastmail:other' }));
+    assert.throws(() => history.applyArchiveBounds({ ...evidence, observations: observations.slice(1) }));
+    assert.deepEqual(history.applyArchiveBounds(evidence), { added: 3, existing: 0 });
+    assert.deepEqual(history.applyArchiveBounds(evidence), { added: 0, existing: 3 });
+    assert.throws(() => history.applyArchiveBounds({ ...evidence, observations: observations.map(point =>
+      ({ ...point, archiveLowerBound: 0 })) }), /Conflicting/);
+    const range = { source, from: 0, to: capturedAt + 1 };
+    const { samples, archiveProvenance } = history.read(range);
+    assert.equal(archiveProvenance.asOf, evidence.asOf);
+    assert.deepEqual(samples.map(s => s.archiveLowerBound), [0, 1, undefined]);
+    assert.deepEqual(samples.map(s => s.counts.Archive), [null, null, counts.Archive]);
+    assert.equal(populationStack(samples[1]).total, 5);
+    assert.equal(populationStack(samples[1]).complete, false);
+    assert.equal(history.read({ ...range, from: times[1], limit: 1 }).samples[0].archiveLowerBound, 1);
+    const raw = history.read({ ...range, source: 'imported' });
+    assert.equal(raw.archiveProvenance, undefined);
+    assert.ok(raw.samples.every(s => s.counts.Archive === null && s.archiveLowerBound === undefined));
+  } finally { db.close(); }
+});

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { folderNames, historyRpc, samplePeriod, type Counts } from './history-contract.ts';
-import { adjacentSamples, populationStack } from './history-chart.ts';
+import { adjacentSamples, chartValue, populationStack } from './history-chart.ts';
 import { addDays, historyRanges, rangeStart, type HistoryRange, vancouverDate, vancouverMidnight, vancouverTime } from './vancouver.ts';
 
 type Samples = z.infer<typeof historyRpc.historyRead.output>['samples'];
@@ -11,8 +11,9 @@ const colors: Record<keyof Counts, string> = { Archive: '#b13864', Paperwork: '#
 const formatCount = (label: string, value: number | null) => label + ' ' + (value ?? 'missing');
 
 type Mode = 'stacked' | 'trends';
-function FolderGraph({ samples, from, to, mode, setMode }: {
-  samples: Samples; from: number; to: number; mode: Mode; setMode: (mode: Mode) => void;
+type Provenance = z.infer<typeof historyRpc.historyRead.output>['archiveProvenance'];
+function FolderGraph({ provenance, samples, from, to, mode, setMode }: {
+  provenance?: Provenance; samples: Samples; from: number; to: number; mode: Mode; setMode: (mode: Mode) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [shown, setShown] = useState<readonly (keyof Counts)[]>(folderNames);
@@ -33,7 +34,7 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
       const left = 48, right = width - 14, top = 14, bottom = height - 28;
       const stacks = mode === 'stacked' ? samples.map(populationStack) : [];
       const maximum = mode === 'stacked' ? stacks.reduce((max, stack) => Math.max(max, stack.total), 1) :
-        samples.reduce((max, row) => shown.reduce((count, name) => Math.max(count, row.counts[name] ?? 0), max), 1);
+        samples.reduce((max, row) => shown.reduce((count, name) => Math.max(count, chartValue(row, name) ?? 0), max), 1);
       const rootMax = Math.sqrt(maximum);
       const x = (time: number) => left + (right - left) * (time - from) / (to - from);
       const y = (value: number) => bottom - (bottom - top) * Math.sqrt(value) / rootMax;
@@ -73,8 +74,12 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
               ctx.closePath(); ctx.fill();
             } else if (band.top > band.bottom) {
               ctx.globalAlpha = stack.complete ? 1 : 0.55;
+              if (index === 0 && samples[i].archiveLowerBound !== undefined) ctx.globalAlpha = 0.25;
               ctx.fillRect(px - widthAtTime / 2, y(band.top), widthAtTime, y(band.bottom) - y(band.top));
               ctx.globalAlpha = 1;
+              if (index === 0 && samples[i].archiveLowerBound !== undefined) {
+                ctx.fillRect(px - widthAtTime / 2, y(band.top), widthAtTime, 2);
+              }
             }
           });
           if (!stack.complete) {
@@ -90,9 +95,15 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
           ctx.strokeStyle = colors[name]; ctx.fillStyle = colors[name]; ctx.lineWidth = 1.5;
           let prior: { time: number; value: number; historical?: true } | undefined;
           for (const sample of samples) {
-            const value = sample.counts[name];
+            const value = chartValue(sample, name);
             if (value === null) { prior = undefined; continue; }
             const time = sample.capturedAt;
+            if (name === 'Archive' && sample.archiveLowerBound !== undefined) {
+              const px = x(time), py = y(value);
+              ctx.beginPath(); ctx.moveTo(px, py - 2); ctx.lineTo(px - 2, py + 2);
+              ctx.lineTo(px + 2, py + 2); ctx.closePath(); ctx.stroke();
+              prior = undefined; continue;
+            }
             if (!sample.historical && prior && !prior.historical && adjacentSamples(prior.time, time)) {
               ctx.beginPath(); ctx.moveTo(x(prior.time), y(prior.value)); ctx.lineTo(x(time), y(value)); ctx.stroke();
             }
@@ -112,8 +123,11 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
     <label className="iz-history-mode">View<select value={mode} onChange={event => setMode(event.target.value === 'trends' ? 'trends' : 'stacked')}>
       <option value="stacked">Stacked populations</option><option value="trends">Folder trends</option>
     </select></label>
-    <p>{mode === 'stacked' ? 'Faded columns show the subtotal for folders observed.' :
+    <p>{mode === 'stacked' ? 'Faded columns show partial totals.' :
       'Dots mark observations. Lines join consecutive live samples.'} Counts use a square-root scale.</p>
+    {provenance && samples.some(row => row.archiveLowerBound !== undefined) && <p>{mode === 'stacked'
+      ? 'Pale Archive bands with capped tops show historical lower bounds.'
+      : 'Open triangles show historical Archive lower bounds.'}</p>}
     <div className="iz-history-legend" aria-label="Folder legend">
       {folderNames.map(name => <label className="iz-check" key={name}>
         {mode === 'trends' && <input type="checkbox" checked={shown.includes(name)} onChange={event => {
@@ -122,8 +136,8 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
       </label>)}
     </div>
     <canvas ref={canvas} className="iz-history-canvas" aria-label={mode === 'stacked'
-      ? 'Stacked folder populations. Use the sample inspector for exact values.'
-      : 'Individual folder trends. Use the sample inspector for exact values.'}
+      ? 'Stacked folder populations. Use the sample inspector for counts and lower bounds.'
+      : 'Individual folder trends. Use the sample inspector for counts and lower bounds.'}
       onClick={event => {
         if (!samples.length) return;
         const rect = event.currentTarget.getBoundingClientRect();
@@ -139,9 +153,12 @@ function FolderGraph({ samples, from, to, mode, setMode }: {
       <p>{vancouverTime(chosen.capturedAt)} Vancouver time</p>
       {mode === 'stacked' && (() => {
         const stack = populationStack(chosen);
-        return <p>{stack.complete ? 'All five folders ' : 'Observed folders only '}{stack.total}</p>;
+        return <p>{chosen.archiveLowerBound !== undefined ? 'Total at least ' : stack.complete ? 'All five folders ' : 'Observed folders only '}{stack.total}</p>;
       })()}
-      <ul className="iz-history-values">{folderNames.map(name => <li key={name}>{formatCount(name, chosen.counts[name])}</li>)}</ul>
+      <ul className="iz-history-values">{folderNames.map(name => <li key={name}>{name === 'Archive' && chosen.archiveLowerBound !== undefined
+        ? 'Archive at least ' + chosen.archiveLowerBound + ' (lower bound)' : formatCount(name, chosen.counts[name])}</li>)}</ul>
+      {chosen.archiveLowerBound !== undefined && provenance && <p>Based on surviving Archive members as of {vancouverTime(Date.parse(provenance.asOf))} Vancouver time.
+        Only IMAP SAVEDATE values later than INTERNALDATE qualify. Earlier departures are unknown.</p>}
     </div>}
   </>;
 }
@@ -156,7 +173,7 @@ export function HistoryPanel() {
   const [ready, setReady] = useState(false);
   const [catalogError, setCatalogError] = useState(false);
   const [readError, setReadError] = useState(false);
-  const [result, setResult] = useState<{ samples: Samples; from: number; to: number; key: string }>();
+  const [result, setResult] = useState<{ provenance?: Provenance; samples: Samples; from: number; to: number; key: string }>();
   const loaded = useRef<typeof result>(undefined);
   useEffect(() => {
     let active = true;
@@ -175,7 +192,7 @@ export function HistoryPanel() {
   const to = range === 'Custom' ? custom.to : today;
   const valid = from && to && from <= to;
   const source = series?.id, last = series?.last;
-  const key = [source, from, to].join('/');
+  const key = [source, series?.archiveAsOf, from, to].join('/');
   useEffect(() => {
     if (!source || !valid) return;
     let active = true;
@@ -184,16 +201,18 @@ export function HistoryPanel() {
       const cache = loaded.current;
       const retained = cache?.key === key ? cache.samples : [];
       let cursor = retained.length ? retained[retained.length - 1].capturedAt + 1 : after;
+      let provenance = cache?.key === key ? cache.provenance : undefined;
       const samples: Samples = [];
       while (active && cursor < before) {
         const page = await rpc.call('historyRead', { source: id, limit: 1000, from: cursor, to: before });
         if (!active) return;
+        provenance = page.archiveProvenance;
         samples.push(...page.samples);
         if (!page.truncated) break;
         cursor = page.samples[page.samples.length - 1].capturedAt + 1;
       }
       if (active) {
-        loaded.current = { samples: retained.concat(samples), from: after, to: before, key };
+        loaded.current = { provenance, samples: retained.concat(samples), from: after, to: before, key };
         setResult(loaded.current); setReadError(false);
       }
     }
@@ -218,7 +237,7 @@ export function HistoryPanel() {
     {series && valid && result?.key !== key && !readError && <p role="status">Loading observations…</p>}
     {valid && result?.key === key && (result.samples.length ? <>
       <p>{result.samples.length.toLocaleString()} observations · {from} through {to} · Vancouver time</p>
-      <FolderGraph key={key} mode={mode} setMode={setMode} samples={result.samples} from={result.from} to={result.to} />
+      <FolderGraph provenance={result.provenance} key={key} mode={mode} setMode={setMode} samples={result.samples} from={result.from} to={result.to} />
     </> : <p role="status">No observations in this range.</p>)}
   </main>;
 }

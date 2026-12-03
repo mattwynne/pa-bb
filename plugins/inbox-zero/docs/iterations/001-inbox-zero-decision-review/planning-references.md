@@ -12,7 +12,7 @@ The account-scoped JMAP probe resolved the system Archive by role, counted curre
 
 A search of the tracked count export’s revision history found no Archive field. Six messages with independent Inbox Zero archive-action receipts were checked by ID. All were found, and none was a current member of the system Archive. The receipts record removal from Inbox/Screener while retaining other labels. They cannot supply counts for the historical sample timestamps.
 
-Keep historical Archive values unknown until a dated Archive stock snapshot, a membership-event history, or validated per-mailbox entry dates become available. Counts reconstructed from dated entries of surviving members would need separate provenance and explicit lower-bound labeling. Direct live measurements retain precedence.
+A separate authenticated IMAP check matched the chart account, confirmed SAVEDATE support after login and examined the special-use Archive with a stable UID population. The aggregate counts current survivors whose SAVEDATE was at or before each observation and strictly later than INTERNALDATE. Equal dates are ambiguous because Cyrus can fall back to INTERNALDATE. Departed members are absent, and the move receipts cannot independently attest historical stock. The unified chart shows these counts as lower bounds with their snapshot time. The raw export retains unknowns and direct Archive measurements take precedence.
 
 ## Research and trial questions
 
