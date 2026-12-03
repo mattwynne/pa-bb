@@ -31,7 +31,7 @@ test('agent tool reports the signature blocker with safe guidance and no fallbac
     assert.deepEqual(calls, ['unsubscribeMessage']);
     assert.deepEqual(harness.inspection.sdk.callsTo('threads.spawn'), []);
     const logs = JSON.stringify(harness.inspection.logEntries);
-    assert.match(logs, /one_click signature_verification_unavailable/);
+    assert.match(logs, /one_click verification_unavailable/);
     for (const output of [result, logs])
       assert.doesNotMatch(output, /PRIVATE_LOOKUP_DETAIL|PRIVATE_MAIL_BODY|PRIVATE_LINK_TOKEN|example\.com/);
   } finally { await harness.lifecycle.dispose(); }
@@ -53,7 +53,7 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
   });
   plugin(bb);
   try {
-    assert.deepEqual(await harness.behavior.callRpc('status', null), { browser: 'bb_subthread' });
+    assert.deepEqual(await harness.behavior.callRpc('status', null), { browser: 'bb_subthread', reviewedMailto: true });
     const use = (account: string) => harness.behavior.callAgentTool('email_unsubscribe', { provider: 'gmail', account, emailId: 'msg1' });
     const first = await use(inbox);
     assert.match(JSON.stringify(first), /send_unverified/);
@@ -73,6 +73,81 @@ const hostId = 'host_example';
 const recipient = 'reader@example.com';
 const url = 'https://mail.example.com/leave?token=PRIVATE_LINK_TOKEN';
 const child = makeThreadResponse({ id: childId, parentThreadId: parentId, projectId, status: 'active' });
+
+test('Fastmail offers a signed mailto only for review and submits it once after exact approval', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { dkimSign } = await import('mailauth');
+  const { verifyListIdentity, verifyOneClick } = await import('../message.ts');
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const key = publicKey.export({ format: 'jwk' }).x!;
+  const publicKeyValue = Buffer.from(key, 'base64url').toString('base64');
+  const lookup = async () => [[`v=DKIM1; k=ed25519; p=${publicKeyValue}`]];
+  const unsigned = Buffer.from([
+    'From: Newsletter <offers@example.com>', `To: ${recipient}`, 'List-ID: Offers <offers.example.com>',
+    `List-Unsubscribe: <${url}>, <mailto:leave@example.com?subject=unsubscribe>`,
+    'List-Unsubscribe-Post: List-Unsubscribe=One-Click',
+    'Authentication-Results: mx1.messagingengine.com; dkim=pass header.d=example.com', 'X-ME-VSSU: SYNTHETIC',
+    '', 'SYNTHETIC_MAIL_BODY', '',
+  ].join('\r\n'));
+  async function signed(headerList: string) {
+    const { signatures } = await dkimSign(unsigned, { strict: true, headerList, signatureData: [{
+      signingDomain: 'example.com', selector: 'mail', canonicalization: 'relaxed/relaxed',
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    }] });
+    assert.ok(signatures);
+    return Buffer.concat([Buffer.from(signatures), unsigned]).toString('base64');
+  }
+  let mime = unsigned.toString('base64');
+  let sends = 0;
+  const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', sdk: { plugins: {
+    callRpc({ pluginId, input, method }) {
+      assert.equal(pluginId, 'fastmail');
+      if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: recipient, mime };
+      assert.equal(method, 'sendUnsubscribeMail');
+      assert.deepEqual(input, { account: 'u10203040', from: recipient, to: 'leave@example.com', subject: 'unsubscribe', body: '' });
+      sends++;
+      return { status: 'request_sent' };
+    },
+  } } });
+  plugin(bb, {
+    verifyList: (raw, signal, _lookup, headers) => verifyListIdentity(raw, signal, lookup, headers),
+    verify: (raw, signal, _lookup, headers) => verifyOneClick(raw, signal, lookup, headers),
+    web: async () => assert.fail('The one-click URL was contacted'),
+  });
+  const use = async (extra = {}, threadId = parentId) => {
+    const response = await harness.behavior.callAgentTool('email_unsubscribe',
+      { provider: 'fastmail', account: 'u10203040', emailId: 'Mfixture', ...extra }, { threadId, projectId });
+    assert.equal(typeof response, 'object');
+    if (typeof response === 'string' || !response.content[0] || response.content[0].type !== 'text') assert.fail();
+    return JSON.parse(response.content[0].text);
+  };
+  try {
+    const missing = await use();
+    assert.equal(missing.signatureIssue, 'no_dkim_signature');
+    assert.equal(missing.reviewedMailto, undefined);
+    mime = await signed('From:List-Unsubscribe:List-ID');
+    const preview = await use();
+    assert.equal(preview.signatureIssue, 'insufficient_header_coverage');
+    assert.deepEqual(preview.reviewedMailto, { id: preview.reviewedMailto.id, listId: 'offers.example.com', from: recipient, to: 'leave@example.com' });
+    assert.doesNotMatch(JSON.stringify(preview), /PRIVATE_LINK_TOKEN|SYNTHETIC_MAIL_BODY/);
+    const approval = { mailtoReviewId: preview.reviewedMailto.id };
+    assert.equal((await use(approval, childId)).reason, 'mailto_review_unavailable');
+    assert.equal((await use({ ...approval, emailId: 'Melsewhere' })).reason, 'mailto_review_unavailable');
+    const approvedMime = mime;
+    mime = await signed('From:List-Unsubscribe');
+    assert.equal((await use(approval)).reason, 'mailto_review_unavailable');
+    assert.equal((await use()).reviewedMailto, undefined);
+    assert.equal(sends, 0);
+    mime = approvedMime;
+    const applied = await use(approval);
+    assert.deepEqual(applied, { status: 'request_sent', method: 'mailto', reason: 'email_sent' });
+    assert.deepEqual(await use(approval), applied);
+    assert.deepEqual(await use(), applied);
+    assert.equal(sends, 1);
+    assert.deepEqual(harness.inspection.sdk.callsTo('threads.spawn'), []);
+    assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /PRIVATE_LINK_TOKEN|SYNTHETIC_MAIL_BODY|example\.com/);
+  } finally { await harness.lifecycle.dispose(); }
+});
 
 test('unexpected one-click responses keep bounded public evidence and prevent replay', async t => {
   const cases = [
@@ -104,7 +179,7 @@ test('unexpected one-click responses keep bounded public evidence and prevent re
         requests.push(String(body));
         return response;
       };
-      const ports = { web, verify: async () => true };
+      const ports = { web, verify: async () => 'verified' as const };
       const use = () => harness.behavior.callAgentTool('email_unsubscribe', { provider: 'gmail', account: recipient, emailId: 'synthetic' });
       plugin(bb, ports);
       try {
@@ -261,9 +336,9 @@ test('subscription review requires the exact authenticated source, verifies on c
   } } });
   let harness = initial.harness;
   let calls = 0;
-  const ports = {
-    verifyList: (raw: Buffer, signal: AbortSignal) => verifyListIdentity(raw, signal, lookup),
-    verify: (raw: Buffer, signal: AbortSignal) => verifyOneClick(raw, signal, lookup),
+  const ports: NonNullable<Parameters<typeof plugin>[1]> = {
+    verifyList: (raw, signal, _lookup, headers) => verifyListIdentity(raw, signal, lookup, headers),
+    verify: (raw, signal, _lookup, headers) => verifyOneClick(raw, signal, lookup, headers),
     web: async (_url: URL, _signal: AbortSignal, post?: URLSearchParams) => {
       assert.equal(String(post), 'List-Unsubscribe=One-Click');
       calls++;
@@ -278,6 +353,8 @@ test('subscription review requires the exact authenticated source, verifies on c
     await assert.rejects(harness.behavior.callRpc('unsubscribeReviewInspect', target, {
       experimental_caller: { kind: 'plugin', pluginId: 'other' },
     }), /Only Inbox Zero/);
+    assert.equal((await inspect()).candidate, null);
+    mime = await signed('From:List-ID:List-Unsubscribe');
     assert.equal((await inspect()).candidate, null);
     mime = valid;
     const { candidate } = await inspect();

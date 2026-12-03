@@ -7,6 +7,8 @@ import { httpsTarget } from './web.ts';
 
 export const mailboxAddress = z.email().max(320);
 const managedKeys = ['list-unsubscribe', 'list-unsubscribe-post'] as const;
+const identityKeys = ['from', 'list-id', 'list-unsubscribe'] as const;
+type SignedHeaders = ReadonlyMap<string, string>;
 const unsubscribeLabel = /^(?:unsubscribe|opt[ -]?out)(?: from (?:this|the) (?:list|newsletter|mailing list))?[.!]?$/i;
 const success = /^(?:you (?:have (?:successfully been|been(?: successfully)?)|are now|are already|were successfully) unsubscribed(?: from (?:this|the) (?:list|mailing list|newsletter))?|(?:successfully |already )?unsubscribed|unsubscribe successful|your subscription has been removed)[.!]?$/i;
 
@@ -37,6 +39,36 @@ function label(node: Node) {
 
 function unique<T>(items: T[]): T | undefined {
   return items.length === 1 ? items[0] : undefined;
+}
+
+// RFC 2369 allows comments between URLs and tells clients to ignore whitespace
+// within angle brackets. Stop at the first element outside that grammar.
+function listUris(value: string) {
+  let offset = 0;
+  function skipComments() {
+    let depth = 0;
+    for (; offset < value.length; offset++) {
+      const char = value[offset];
+      if (char === '(') depth++;
+      else if (depth && char === ')') depth--;
+      else if (depth && char === '\\') offset++;
+      else if (!depth && char !== ' ' && char !== '\t') break;
+    }
+  }
+  const uris: string[] = [];
+  while (offset < value.length) {
+    skipComments();
+    if (value[offset] !== '<') break;
+    const end = value.indexOf('>', ++offset);
+    if (end === -1) break;
+    const uri = value.slice(offset, end).replace(/[ \t]/g, '');
+    if (!/^[a-z][a-z\d+.-]*:[^<>]+$/i.test(uri)) break;
+    uris.push(uri);
+    offset = end + 1;
+    skipComments();
+    if (value[offset++] !== ',') break;
+  }
+  return uris;
 }
 
 export async function renderMessage(mime: string, mailbox: string) {
@@ -78,50 +110,93 @@ export async function renderMessage(mime: string, mailbox: string) {
   const recipient = deliveryHeaders.length
     ? delivered?.trim().toLowerCase() === primary ? mailbox : undefined
     : to.some(address => address?.toLowerCase() === primary) ? mailbox : undefined;
-  const oneClick = headerWeb.length === 1 && header('list-unsubscribe-post')?.trim() === 'List-Unsubscribe=One-Click';
+  const countHeader = (key: string) => message.headers.filter(item => item.key.replace(/^[ \t]+|[ \t]+$/g, '') === key).length;
+  const postCount = countHeader('list-unsubscribe-post');
+  const strictUris = listUris(listHeader ?? '');
+  const httpUris = strictUris.filter(link => /^https?:/i.test(link));
+  const httpUri = unique(httpUris);
+  const oneClickUrl = postCount === 1 && countHeader('list-unsubscribe') === 1 && httpUri &&
+    header('list-unsubscribe-post') === 'List-Unsubscribe=One-Click' ? httpsTarget(httpUri)?.href : undefined;
+  const signedHeaders = new Map<string, string>();
+  for (const key of new Set([...managedKeys, ...identityKeys])) {
+    const value = header(key);
+    if (value !== undefined) signedHeaders.set(key, value);
+  }
   // HTML and text are alternate presentations of the same message. Tracking
   // providers may wrap the same footer in different URLs in each rendition.
   const footerLinks = [...new Set(htmlLinks.length ? htmlLinks : textLinks)];
   const footer = unique(footerLinks);
-  const listWeb = unique(headerWeb);
+  const listWeb = oneClickUrl ?? unique(headerWeb);
   return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
-    footer, mail, recipient, oneClick, listId, listName, listWeb, listWebAmbiguous: headerWeb.length > 1,
-    ambiguous: headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1) };
+    footer, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
+    reviewedMail: countHeader('list-unsubscribe') === 1 && countHeader('list-id') === 1
+      ? unique(strictUris.filter(link => /^mailto:/i.test(link))) : undefined,
+    listId, listName, listWeb, listWebAmbiguous: !oneClickUrl && headerWeb.length > 1,
+    ambiguous: !oneClickUrl && (headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1)) };
 }
 
-export function verifyOneClick(raw: Buffer, signal: AbortSignal, lookupTxt?: (name: string) => Promise<string[][]>) {
-  return verifyHeaders(raw, signal, managedKeys, lookupTxt);
+export const signatureIssues = ['no_dkim_signature', 'insufficient_header_coverage', 'signature_failed',
+  'signing_policy_rejected', 'key_not_found', 'ambiguous_key_records', 'verification_unavailable'] as const;
+export type SignatureIssue = typeof signatureIssues[number];
+type Lookup = (name: string) => Promise<string[][]>;
+
+export function verifyOneClick(raw: Buffer, signal: AbortSignal, lookupTxt?: Lookup, expected?: SignedHeaders) {
+  return verifyHeaders(raw, signal, managedKeys, lookupTxt, expected);
 }
 
-export function verifyListIdentity(raw: Buffer, signal: AbortSignal, lookupTxt?: (name: string) => Promise<string[][]>) {
-  return verifyHeaders(raw, signal, ['from', 'list-id', 'list-unsubscribe'], lookupTxt);
+export async function verifyListIdentity(raw: Buffer, signal: AbortSignal, lookupTxt?: Lookup, expected?: SignedHeaders) {
+  const result = await verifyHeaders(raw, signal, identityKeys, lookupTxt, expected);
+  if (result === 'verification_unavailable' || result === 'ambiguous_key_records') throw new Error('DKIM verification unavailable');
+  return result === 'verified';
 }
 
-async function verifyHeaders(raw: Buffer, signal: AbortSignal, required: readonly string[], lookupTxt?: (name: string) => Promise<string[][]>) {
+const transientDnsErrors = new Set(['ETIMEOUT', 'ESERVFAIL', 'ECONNREFUSED', 'EAI_AGAIN']);
+const dnsError = (code: string) => Object.assign(new Error('DKIM key lookup failed'), { code });
+
+async function verifyHeaders(raw: Buffer, signal: AbortSignal, required: readonly string[], lookupTxt?: Lookup,
+  expected?: SignedHeaders): Promise<'verified' | SignatureIssue> {
   const resolver = new Resolver({ timeout: 2400, tries: 1 });
   const abort = () => resolver.cancel();
   signal.addEventListener('abort', abort, { once: true });
   let queries = 0;
+  async function lookup(name: string) {
+    signal.throwIfAborted();
+    if (++queries > 12) throw dnsError('EDKIMQUERYLIMIT');
+    return lookupTxt ? lookupTxt(name) : resolver.resolveTxt(name);
+  }
   try {
     signal.throwIfAborted();
     const results = await dkimVerify(raw, { strict: true, resolver: async (name, rrtype) => {
-      signal.throwIfAborted();
-      if (rrtype !== 'TXT' || ++queries > 12) throw new Error('DKIM query limit');
-      const records = await (lookupTxt ? lookupTxt(name) : resolver.resolveTxt(name));
+      if (rrtype !== 'TXT') throw dnsError('EDKIMQUERYTYPE');
+      const records = await lookup(name).catch(error => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code && transientDnsErrors.has(code)) return lookup(name);
+        throw error;
+      });
       // One record may contain several strings. With several records, accepting
       // the first would make authorization depend on DNS answer order.
-      if (records.length > 1) throw new Error('Ambiguous DKIM key records');
+      if (records.length > 1) throw dnsError('EAMBIGUOUSDKIMKEY');
+      if (!records.length) throw dnsError('ENODATA');
       return records;
     } });
     signal.throwIfAborted();
-    const verified = results.results.some(signature => {
-      const keys = signature.signingHeaders?.keys.toLowerCase().split(':').map(key => key.trim()) ?? [];
-      return signature.status.result === 'pass' && Boolean(signature.status.aligned) && !signature.status.testing &&
-        !signature.status.underSized && required.every(key => keys.includes(key));
-    });
-    if (!verified && results.results.some(signature => signature.status.result === 'temperror'))
-      throw new Error('DKIM verification unavailable');
-    return verified;
+    const signatures = results.results.filter(signature => signature.status.result !== 'none');
+    if (!signatures.length) return 'no_dkim_signature';
+    const covering = signatures.filter(signature => required.every(key => {
+      const signed = unique((signature.signingHeaders?.headers ?? []).filter(line => line.slice(0, line.indexOf(':')).toLowerCase() === key));
+      if (!signed) return false;
+      const value = signed.slice(signed.indexOf(':') + 1).replace(/\r?\n(?=[ \t])/g, '').replace(/^[ \t]+|[ \t]+$/g, '');
+      return !expected || expected.get(key) === value;
+    }));
+    const aligned = covering.filter(signature => signature.status.aligned);
+    if (aligned.some(({ status }) => status.result === 'pass' && !status.testing && !status.underSized)) return 'verified';
+    if (aligned.some(({ status }) => status.result === 'temperror' && status.comment !== 'DNS failure: EAMBIGUOUSDKIMKEY'))
+      return 'verification_unavailable';
+    if (aligned.some(({ status }) => status.result === 'temperror')) return 'ambiguous_key_records';
+    if (aligned.some(({ status }) => status.comment === 'no key')) return 'key_not_found';
+    if (covering.some(({ status }) => status.result === 'pass' || status.result === 'policy')) return 'signing_policy_rejected';
+    if (!covering.length && signatures.some(signature => signature.signingHeaders)) return 'insufficient_header_coverage';
+    return 'signature_failed';
   } finally { signal.removeEventListener('abort', abort); }
 }
 

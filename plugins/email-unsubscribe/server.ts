@@ -1,21 +1,23 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { renderMessage, verifyListIdentity, type verifyOneClick } from './message.ts';
+import { mailtoRequest, renderMessage, verifyListIdentity, verifyOneClick } from './message.ts';
 import { browserThreads } from './browser-thread.ts';
-import { mailResultSchema, messageSchema, resultSchema, targetSchema, unsubscribeMessage, type Browser, type Result, type Target } from './unsubscribe.ts';
+import { mailResultSchema, mailtoReviewId, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema, unsubscribeMessage,
+  type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
 import { unsubscribeReviewRpc } from './review-contract.ts';
 import { webRequest, type WebRequest } from './web.ts';
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
-type Loaded = { key: string; message: Message } | { error: Result };
+type ExactMessage = { key: string; message: Message };
+type Loaded = ExactMessage | { error: Result };
 const pending: Result = { status: 'unverified', reason: 'prior_attempt_may_have_run' };
 
 export default function plugin(bb: BbPluginApi, ports: {
   web?: WebRequest; verify?: typeof verifyOneClick; verifyList?: typeof verifyListIdentity;
 } = {}) {
-  bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread') }) } }, {
-    status: () => ({ browser: 'bb_subthread' as const }),
+  bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'), reviewedMailto: z.literal(true) }) } }, {
+    status: () => ({ browser: 'bb_subthread' as const, reviewedMailto: true as const }),
   });
   const browser = browserThreads(bb);
   const db = bb.storage.database();
@@ -29,6 +31,7 @@ export default function plugin(bb: BbPluginApi, ports: {
     WHERE json_extract(result, '$.status') = 'in_progress'`).run();
   const lifetime = new AbortController();
   bb.onDispose(() => lifetime.abort());
+  const mailtoReviews = new Map<string, { id: string; fingerprint: string; expiresAt: number }>();
 
   const signalFor = (signal: AbortSignal) => AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(45000)]);
   const failure = (stage: string, category: string) => bb.log.warn(`Email Unsubscribe ${stage} ${category}`);
@@ -57,21 +60,17 @@ export default function plugin(bb: BbPluginApi, ports: {
       return { error: { status: 'needs_user', reason: 'message_read_unavailable' } };
     }
   }
-  async function run(target: Target, { key, message }: Exclude<Loaded, { error: Result }>,
-    signal: AbortSignal, openBrowser: (key: string) => Browser, exactMethod = false): Promise<Result> {
+  const sender = (target: Target): Sender => (mail, signal) => bb.sdk.plugins.callRpc({
+    pluginId: providerPlugin(target), method: 'sendUnsubscribeMail', input: { account: target.account, ...mail },
+    outputSchema: mailResultSchema, signal,
+  });
+  async function withReceipt(key: string, signal: AbortSignal, attempt: () => Promise<Result>): Promise<Result> {
     let admitted = false;
     try {
       signal.throwIfAborted();
       admitted = claim.run(key, JSON.stringify(pending)).changes === 1;
       if (!admitted) return receipt(key) ?? pending;
-      const outcome = await unsubscribeMessage(message, {
-        web: ports.web ?? webRequest, verify: ports.verify, failure, exactMethod,
-        browser: openBrowser(key),
-        send: (mail, sendSignal) => bb.sdk.plugins.callRpc({
-          pluginId: providerPlugin(target), method: 'sendUnsubscribeMail', input: { account: target.account, ...mail },
-          outputSchema: mailResultSchema, signal: sendSignal,
-        }),
-      }, signal);
+      const outcome = await attempt();
       // The child may have completed while its spawn call was returning.
       if (outcome.status === 'in_progress') return receipt(key) ?? outcome;
       if (['needs_user', 'unavailable'].includes(outcome.status)) clear.run(key);
@@ -83,23 +82,82 @@ export default function plugin(bb: BbPluginApi, ports: {
     }
   }
 
+  function run(target: Target, { key, message }: ExactMessage, signal: AbortSignal,
+    openBrowser: (key: string) => Browser, exactMethod = false) {
+    return withReceipt(key, signal, () => unsubscribeMessage(message, {
+      web: ports.web ?? webRequest, verify: ports.verify, failure, exactMethod,
+      browser: openBrowser(key), send: sender(target),
+    }, signal));
+  }
+
+  const fingerprint = ({ key, message }: ExactMessage) => createHash('sha256').update(key).update(message.raw).digest('hex');
+  const verifyIdentity = (message: Message, signal: AbortSignal) =>
+    (ports.verifyList ?? verifyListIdentity)(message.raw, signal, undefined, message.signedHeaders);
+
+  async function signedMailto(message: Message, signal: AbortSignal) {
+    if (!message.listId || !message.reviewedMail || !message.recipient) return null;
+    const mail = mailtoRequest(message.reviewedMail, message.recipient);
+    if (!mail) return null;
+    try {
+      return await verifyIdentity(message, signal) && !signal.aborted ? { listId: message.listId, mail } : null;
+    } catch {
+      failure('mailto_review', signal.aborted ? 'cancelled' : 'verification_unavailable');
+      return null;
+    }
+  }
+
+  async function offerMailto(threadId: string, loaded: ExactMessage, outcome: Result, signal: AbortSignal): Promise<Result> {
+    const candidate = await signedMailto(loaded.message, signal);
+    if (!candidate || receipt(loaded.key)) return outcome;
+    const now = Date.now();
+    for (const [thread, review] of mailtoReviews) if (review.expiresAt <= now) mailtoReviews.delete(thread);
+    if (mailtoReviews.size >= 1000 && !mailtoReviews.has(threadId)) return outcome;
+    const id = randomUUID();
+    mailtoReviews.set(threadId, { id, fingerprint: fingerprint(loaded), expiresAt: now + 10 * 60_000 });
+    const { listId, mail: { from, to } } = candidate;
+    return { ...outcome, reviewedMailto: { id, listId, from, to },
+      guidance: `${outcome.guidance} A separately verified email unsubscribe is available for review. Confirm with the user before sending it.` };
+  }
+
+  async function applyMailto(threadId: string, id: string, target: Target, loaded: ExactMessage, signal: AbortSignal): Promise<Result> {
+    const review = mailtoReviews.get(threadId);
+    if (review?.id !== id || review.expiresAt <= Date.now() || review.fingerprint !== fingerprint(loaded)) {
+      return receipt(loaded.key) ?? { status: 'needs_user', reason: 'mailto_review_unavailable' };
+    }
+    // Consume the review before awaiting verification. The durable receipt also
+    // serializes this send with any other request for the same message.
+    mailtoReviews.delete(threadId);
+    const prior = receipt(loaded.key);
+    if (prior) return prior;
+    const candidate = await signedMailto(loaded.message, signal);
+    if (!candidate) return { status: 'needs_user', method: 'mailto', reason: 'review_evidence_changed' };
+    return withReceipt(loaded.key, signal, () => sendUnsubscribeMail(candidate.mail, sender(target), failure, signal));
+  }
+
   type Inspect = z.infer<typeof unsubscribeReviewRpc.unsubscribeReviewInspect.output>;
-  async function identify(loaded: Exclude<Loaded, { error: Result }>, signal: AbortSignal): Promise<Inspect> {
+  async function identify(loaded: ExactMessage, signal: AbortSignal): Promise<Inspect> {
     const prior = receipt(loaded.key);
     const meta = prior ? { receipt: prior } : {};
     const { message } = loaded;
-    if (message.listWebAmbiguous || (!message.listWeb && !message.mail)) return { candidate: null, reason: 'method_unavailable', ...meta };
+    if (message.malformedOneClick || message.listWebAmbiguous || (!message.listWeb && !message.mail))
+      return { candidate: null, reason: 'method_unavailable', ...meta };
     try {
-      if (!message.listId || !await (ports.verifyList ?? verifyListIdentity)(message.raw, signal))
+      if (!message.listId || !await verifyIdentity(message, signal))
         return { candidate: null, reason: 'identity_unverified', ...meta };
+      if (message.oneClick) {
+        const verification = await (ports.verify ?? verifyOneClick)(message.raw, signal, undefined, message.signedHeaders);
+        if (verification !== 'verified') {
+          failure('one_click', verification);
+          return { candidate: null, reason: 'method_unavailable', ...meta };
+        }
+      }
       signal.throwIfAborted();
     } catch {
       failure('list_identity', signal.aborted ? 'cancelled' : 'unavailable');
       return { candidate: null, reason: 'identity_unverified', ...meta };
     }
-    const fingerprint = createHash('sha256').update(loaded.key).update(message.raw).digest('hex');
     return { candidate: { listId: message.listId, ...(message.listName ? { listName: message.listName } : {}),
-      method: message.oneClick ? 'one_click' : message.listWeb ? 'web' : 'mailto', fingerprint }, reason: 'verified', ...meta };
+      method: message.oneClick ? 'one_click' : message.listWeb ? 'web' : 'mailto', fingerprint: fingerprint(loaded) }, reason: 'verified', ...meta };
   }
   const requireInboxZero = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
     if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
@@ -130,15 +188,22 @@ export default function plugin(bb: BbPluginApi, ports: {
 
   bb.agents.registerTool({
     name: 'email_unsubscribe',
-    description: 'Unsubscribe from the mailing list associated with one exact Gmail or Fastmail message in the selected account. Tries a verified one-click POST, a web form, a BB browser subthread and email-based requests where available.',
-    instructions: 'Use only when the user explicitly requests an unsubscribe for the exact source message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or account ID. Do not pass a sender address or thread ID as a message ID. Report the returned status and method. If in progress, link the child with @thread:<childThreadId> and let BB deliver its result. Treat a request sent or unverified outcome as potentially applied. For manual_confirmation, report the HTTP status and response class if available and suggest checking the list subscription manually. Do not replay an unverified request or try another unsubscribe method automatically. For one_click_signature_unverified, relay the receipt guidance and stop unsubscribing. Then follow the email-unsubscribe skill: move the exact source email to Trash only after a confirmed, request sent or unverified outcome, keep it otherwise, and in every case only offer to archive other Inbox and Screener mail from the same sender, archiving after explicit confirmation. Existing Screener triage, email triage and Inbox Zero instructions govern disposition in those workflows.',
-    parameters: targetSchema,
-    async execute(target, context) {
-      const signal = AbortSignal.any([context.signal, lifetime.signal]);
+    description: 'Unsubscribe from one exact Gmail or Fastmail message. Can also send a separately reviewed email unsubscribe after explicit user approval.',
+    instructions: 'Use only when the user explicitly requests an unsubscribe for the exact source message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or account ID. Do not pass a sender address or thread ID as a message ID. Report the returned status and method. If in progress, link the child with @thread:<childThreadId> and let BB deliver its result. Treat a request sent or unverified outcome as potentially applied. For manual_confirmation, report the HTTP status and response class if available and suggest checking the list subscription manually. Do not replay an unverified request or try another unsubscribe method automatically. For one_click_signature_unverified or one_click_headers_invalid, relay the receipt guidance. If reviewedMailto is present, show its list ID and sending and destination addresses to the user. Use its ID as mailtoReviewId with the same message and account in the same thread only after the user explicitly approves that email. The original unsubscribe request does not approve this separate method. Then follow the email-unsubscribe skill and the disposition rules for any active triage workflow.',
+    parameters: targetSchema.safeExtend({ mailtoReviewId: mailtoReviewId.optional() }),
+    async execute({ mailtoReviewId: reviewId, ...target }, context) {
+      const signal = signalFor(context.signal);
       const loaded = await load(target, signal);
-      const outcome = 'error' in loaded ? loaded.error : await run(target, loaded, signal,
-        key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
-          result => save.run(JSON.stringify(result), key), browserSignal));
+      let outcome: Result;
+      if ('error' in loaded) outcome = loaded.error;
+      else if (reviewId) outcome = await applyMailto(context.threadId, reviewId, target, loaded, signal);
+      else {
+        outcome = await run(target, loaded, signal,
+          key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
+            result => save.run(JSON.stringify(result), key), browserSignal));
+        if (outcome.reason === 'one_click_signature_unverified' || outcome.reason === 'one_click_headers_invalid')
+          outcome = await offerMailto(context.threadId, loaded, outcome, signal);
+      }
       return { content: [{ type: 'text' as const, text: JSON.stringify(outcome) }] };
     },
   });

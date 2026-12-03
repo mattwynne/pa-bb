@@ -28,9 +28,9 @@ test('one-click requires signature evidence and preserves the exact token', asyn
     calls.push(url.href, String(data));
     return { status: 204, html: '' };
   };
-  assert.equal((await unsubscribeMessage(source, { ...noBrowser, failure, web, verify: async () => false }, signal)).reason, 'one_click_signature_unverified');
+  assert.equal((await unsubscribeMessage(source, { ...noBrowser, failure, web, verify: async () => 'signature_failed' as const }, signal)).reason, 'one_click_signature_unverified');
   assert.deepEqual(calls, []);
-  assert.deepEqual(await unsubscribeMessage(source, { ...noBrowser, failure, web, verify: async () => true }, signal),
+  assert.deepEqual(await unsubscribeMessage(source, { ...noBrowser, failure, web, verify: async () => 'verified' as const }, signal),
     { status: 'request_sent', method: 'one_click', reason: 'one_click_accepted' });
   assert.deepEqual(calls, [link, 'List-Unsubscribe=One-Click']);
 });
@@ -134,7 +134,7 @@ test('verifies original MIME with folded headers and a single chunked DKIM key r
       assert.ok(rendered?.oneClick);
       assert.deepEqual(rendered.raw, mime);
       assert.equal(rendered.web, link);
-      assert.equal(await verifyOneClick(rendered.raw, signal, lookup), true);
+      assert.equal(await verifyOneClick(rendered.raw, signal, lookup, rendered.signedHeaders), 'verified');
     }
   }
 
@@ -145,19 +145,41 @@ test('verifies original MIME with folded headers and a single chunked DKIM key r
     ['News\r\n', 'Changed\r\n'],
   ]) {
     const modified = Buffer.from(signed.toString().replace(before!, after!));
-    assert.equal(await verifyOneClick(modified, signal, lookup), false);
+    assert.equal(await verifyOneClick(modified, signal, lookup), 'signature_failed');
   }
-  assert.equal(await verifyOneClick(await sign('From:List-Unsubscribe'), signal, lookup), false);
-  assert.equal(await verifyOneClick(await sign('From:List-Unsubscribe-Post'), signal, lookup), false);
-  assert.equal(await verifyOneClick(await sign(headers, 'example.org'), signal, async () => [[record]]), false);
-  assert.equal(await verifyOneClick(signed, signal, async () => [[record + '; t=y']]), false);
-  assert.equal(await verifyOneClick(signed, signal, async () => []), false);
-  await assert.rejects(verifyOneClick(signed, signal, async () => {
+  assert.equal(await verifyOneClick(await sign('From:List-Unsubscribe'), signal, lookup), 'insufficient_header_coverage');
+  assert.equal(await verifyOneClick(await sign('From:List-Unsubscribe-Post'), signal, lookup), 'insufficient_header_coverage');
+  const separate = Buffer.concat([(await sign('From:List-Unsubscribe')).subarray(0, -raw.length), await sign('From:List-Unsubscribe-Post')]);
+  assert.equal(await verifyOneClick(separate, signal, lookup), 'insufficient_header_coverage');
+  assert.equal(await verifyOneClick(await sign(headers, 'example.org'), signal, async () => [[record]]), 'signing_policy_rejected');
+  assert.equal(await verifyOneClick(signed, signal, async () => [[record + '; t=y']]), 'signing_policy_rejected');
+  assert.equal(await verifyOneClick(signed, signal, async () => []), 'key_not_found');
+  let attempts = 0;
+  let requests = 0;
+  const rendered = await renderMessage(signed.toString('base64'), mailbox);
+  assert.ok(rendered);
+  const recovery = await unsubscribeMessage(rendered, {
+    ...noBrowser, failure,
+    verify: (mime, signal, _lookup, expected) => verifyOneClick(mime, signal, async name => {
+      if (++attempts === 1) throw Object.assign(new Error('SYNTHETIC_TIMEOUT'), { code: 'ETIMEOUT' });
+      return lookup(name);
+    }, expected),
+    web: async (url, _signal, body) => {
+      requests++;
+      assert.equal(url.href, link);
+      assert.equal(String(body), 'List-Unsubscribe=One-Click');
+      return { status: 204, html: '' };
+    },
+  }, signal);
+  assert.equal(recovery.status, 'request_sent');
+  assert.equal(attempts, 2);
+  assert.equal(requests, 1);
+  assert.equal(await verifyOneClick(signed, signal, async () => {
     throw Object.assign(new Error('PRIVATE_LOOKUP_DETAIL'), { code: 'ETIMEOUT' });
-  }), { message: 'DKIM verification unavailable' });
+  }), 'verification_unavailable');
   // A usable first record must not make an ambiguous answer verifiable.
   for (const records of [[[record], ['v=DKIM1; p=']], [['v=DKIM1; p='], [record]]])
-    await assert.rejects(verifyOneClick(signed, signal, async () => records), { message: 'DKIM verification unavailable' });
+    assert.equal(await verifyOneClick(signed, signal, async () => records), 'ambiguous_key_records');
 });
 
 test('unverified or interrupted one-click verification stops before every destination', async () => {
@@ -169,9 +191,9 @@ test('unverified or interrupted one-click verification stops before every destin
     assert.equal(source.footer, footer);
     const controller = new AbortController();
     for (const [verify, category] of [
-      [undefined, 'signature_unverified'],
-      [async () => { throw new Error('PRIVATE_LOOKUP_DETAIL'); }, 'signature_verification_unavailable'],
-      [async () => { controller.abort(); return true; }, 'signature_verification_unavailable'],
+      [undefined, 'no_dkim_signature'],
+      [async () => { throw new Error('PRIVATE_LOOKUP_DETAIL'); }, 'verification_unavailable'],
+      [async () => { controller.abort(); return 'verified' as const; }, 'verification_unavailable'],
     ] as const) {
       const failures: string[][] = [];
       const result = await unsubscribeMessage(source, {
@@ -183,9 +205,29 @@ test('unverified or interrupted one-click verification stops before every destin
       assert.equal(result.status, 'needs_user');
       assert.equal(result.method, 'one_click');
       assert.equal(result.reason, 'one_click_signature_unverified');
+      assert.equal(result.signatureIssue, category);
       assert.match(result.guidance ?? '', /trusted subscription settings page/);
       assert.deepEqual(failures, [['one_click', category]]);
     }
+  }
+});
+
+test('malformed or duplicate one-click fields never fall through to a GET or another method', async () => {
+  const post = 'List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n';
+  for (const headers of [
+    `List-Unsubscribe: <${link}>, <${link}>\r\n${post}`,
+    `List-Unsubscribe: <${link}>\r\nList-Unsubscribe: <mailto:leave@example.com>\r\n${post}`,
+    `List-Unsubscribe: <${link}>\r\n${post}${post}`,
+    `List-Unsubscribe: <${link}>\r\nList-Unsubscribe-Post : List-Unsubscribe=One-Click\r\n`,
+  ]) {
+    const source = await message(headers, `<a href="${link}">Unsubscribe</a>`);
+    const result = await unsubscribeMessage(source, {
+      ...noBrowser, failure,
+      verify: async () => assert.fail('Malformed fields reached verification'),
+      web: async () => assert.fail('Malformed fields reached a destination'),
+      send: async () => assert.fail('Malformed fields reached a mail destination'),
+    }, signal);
+    assert.equal(result.reason, 'one_click_headers_invalid');
   }
 });
 
@@ -245,7 +287,7 @@ test('a plain-text footer follows a safe HTTPS redirect to a browser page', asyn
 test('a definitive one-click rejection can reach a clear GET acknowledgment', async () => {
   const source = await message(`List-Unsubscribe: <${link}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n`);
   const answer = await unsubscribeMessage(source, {
-    ...noBrowser, failure, verify: async () => true,
+    ...noBrowser, failure, verify: async () => 'verified' as const,
     web: async (_, __, body) => body ? { status: 404, html: '' } : { status: 200, html: success },
   }, signal);
   assert.deepEqual(answer, { status: 'confirmed', method: 'web_link', reason: 'sender_confirmed' });
@@ -353,7 +395,7 @@ test('an exact one-click approval does not fall back to a webpage or mailto afte
     'List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n');
   let requests = 0;
   const receipt = await unsubscribeMessage(source, {
-    ...noBrowser, failure, exactMethod: true, verify: async () => true,
+    ...noBrowser, failure, exactMethod: true, verify: async () => 'verified' as const,
     web: async (_url, _signal, body) => {
       requests++;
       assert.equal(String(body), 'List-Unsubscribe=One-Click');

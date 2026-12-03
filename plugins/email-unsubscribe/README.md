@@ -25,16 +25,51 @@ describes the HTTP response and cannot establish whether the subscription
 changed. Check the subscription manually. The tool returns the saved receipt
 on later calls for the same message instead of submitting again.
 
-For one-click requests, the tool checks the original MIME with strict DKIM
-verification. A passing signature must align with the sender and cover both
-unsubscribe headers. The tool treats multiple TXT records for a selector as
-ambiguous. A single TXT record may contain multiple strings.
+## One-click authentication
 
-If verification fails or cannot finish, the tool stops before contacting an
-unsubscribe destination. It returns `needs_user` / `one_click` /
-`one_click_signature_unverified` with guidance to review the original message
-and use trusted subscription settings for the specific list. Logs distinguish
-an unverified signature from an unavailable verification using fixed categories.
+The tool checks the original MIME with strict DKIM verification. One passing
+signature must cover the exact `List-Unsubscribe` and `List-Unsubscribe-Post`
+headers used for the request. BB also requires sender alignment and rejects
+testing keys and partial body coverage. It retries a transient DNS error once
+within the lookup budget. A TXT record may have several strings. Several TXT
+records for the same selector are ambiguous. [RFC 8058 §4](https://www.rfc-editor.org/rfc/inline-errata/rfc8058.html#section-4)
+
+When verification cannot establish coverage, the tool returns `needs_user`
+with `one_click_signature_unverified` and a `signatureIssue`. The issue
+distinguishes a missing signature in the stored copy, insufficient coverage,
+failed verification, signing-policy rejection, a missing key, ambiguous key
+records and an unavailable check. It describes what BB could establish when it
+checked the stored copy. It cannot reconstruct the message or DNS at delivery.
+Malformed or duplicate one-click headers stop the workflow with
+`one_click_headers_invalid`. Neither outcome contacts an unsubscribe destination.
+
+Fastmail documents inbound authentication and its own Unsubscribe control.
+The control's `X-ME-VSSU` marker indicates that Fastmail's filter found
+unsubscribe details. The MIME APIs provide the stored message, including
+authentication trace headers. BB needs evidence that authenticates the exact
+unsubscribe fields, so message headers such as `Authentication-Results` and
+`X-ME-VSSU` cannot authorize a POST. The `$canunsubscribe` keyword in
+RFC 9979 is advisory, and JMAP allows clients to supply keywords on import.
+The public APIs do not document provider-controlled evidence binding a DKIM
+pass to the exact fields of the selected message. [Fastmail delivery](https://www.fastmail.help/hc/en-us/articles/1500000278262-The-email-delivery-process) · [Fastmail Unsubscribe](https://www.fastmail.help/hc/en-us/articles/6905792637967-Unsubscribe) · [Gmail message format](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages) · [RFC 9979 §6.1](https://www.rfc-editor.org/rfc/rfc9979.html#section-6.1) · [JMAP import](https://www.rfc-editor.org/rfc/rfc8621.html#section-4.8)
+
+## Review an email unsubscribe
+
+If one-click stops, the agent tool can offer a separate `mailto:` request
+when an aligned, valid DKIM signature covers `From`, `List-ID` and the
+`List-Unsubscribe` header containing that address. The message must identify
+the primary mailbox as its recipient. The result shows the list ID and the
+sending and destination addresses. If the user explicitly approves sending
+that email, pass the returned `reviewedMailto.id` as `mailtoReviewId` on the
+same account and message in the same thread. The review expires after ten
+minutes or on plugin reload. BB rechecks the exact MIME and signature before
+sending and uses the same durable receipt as the original attempt. The provider
+must already support sending from that address. Inbox Zero's review keeps its
+own exact-method approval flow. [RFC 2369 §3.2](https://www.rfc-editor.org/rfc/rfc2369.html#section-3.2)
+
+If BB cannot verify an email request, use the sender's subscription settings
+through a site you already trust and check the specific list there. In Fastmail,
+the message's own Unsubscribe control may be available for manual review.
 
 For ordinary unsubscribe pages, the tool prefers the HTML footer when both
 HTML and plain text are available. It follows bounded HTTPS redirects and

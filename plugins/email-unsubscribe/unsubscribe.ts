@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { inspectPage, mailtoRequest, renderMessage, verifyOneClick } from './message.ts';
+import { inspectPage, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
 import { httpsTarget, WebFailure, type WebRequest, type WebResponse } from './web.ts';
 
 export const targetSchema = z.object({
@@ -9,6 +9,8 @@ export const targetSchema = z.object({
 }).strict().refine(target => target.provider === 'fastmail' || z.email().safeParse(target.account).success,
   { path: ['account'], message: 'Use the connected Gmail account email address.' });
 export type Target = z.infer<typeof targetSchema>;
+export const mailtoReviewId = z.uuid();
+const mailtoReviewSchema = z.object({ id: mailtoReviewId, listId: z.string().min(1).max(253), from: mailboxAddress, to: mailboxAddress });
 
 export const messageSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('ok'), mailbox: z.email().max(320), mime: z.base64().max(3 * 1024 * 1024) }),
@@ -30,11 +32,24 @@ export const resultSchema = z.object({
   draftMayRemain: z.boolean().optional(), childThreadId: z.string().regex(/^thr_[a-z0-9]+$/).optional(),
   diagnostics: z.object({ httpStatus: z.number().int().min(100).max(599).optional(),
     responseClass: z.enum([...httpResponseClasses, 'unknown']), nextStep: z.literal('manual_confirmation') }).optional(),
+  signatureIssue: z.enum(signatureIssues).optional(), reviewedMailto: mailtoReviewSchema.optional(),
   guidance: z.string().max(1024).optional(),
 });
 export type Result = {
   status: Status; method?: Method; reason: string; draftMayRemain?: boolean; childThreadId?: string;
-  diagnostics?: PostDiagnostics; guidance?: string;
+  diagnostics?: PostDiagnostics; guidance?: string; signatureIssue?: SignatureIssue;
+  reviewedMailto?: z.infer<typeof mailtoReviewSchema>;
+};
+
+const manualGuidance = 'Review the original message in your mail app. For a sender you recognize, open the sender’s trusted subscription settings page independently and confirm the specific list.';
+const signatureGuidance: Record<SignatureIssue, string> = {
+  no_dkim_signature: 'The stored message has no DKIM signature.',
+  insufficient_header_coverage: 'No checked DKIM signature covers both unsubscribe headers as read from the message.',
+  signature_failed: 'A signature could not be validated against the stored message. The signature may be malformed, expired or unsupported, or signed content may have changed in transit.',
+  signing_policy_rejected: 'The signature did not satisfy BB’s signing policy for sender alignment, key strength, testing keys or body coverage.',
+  key_not_found: 'DNS returned no DKIM public key for a candidate signature. The sender may have retired or rotated the key.',
+  ambiguous_key_records: 'DNS returned multiple records for a DKIM key, so BB could not choose a key safely.',
+  verification_unavailable: 'The signature check could not finish. A temporary DNS or verifier failure may be recoverable in a later attempt.',
 };
 
 function postDiagnostics(status: number): PostDiagnostics {
@@ -42,7 +57,8 @@ function postDiagnostics(status: number): PostDiagnostics {
   const responseClass = httpStatus === undefined ? 'unknown' : httpResponseClasses[Math.floor(httpStatus / 100) - 1]!;
   return { ...(httpStatus === undefined ? {} : { httpStatus }), responseClass, nextStep: 'manual_confirmation' };
 }
-type Sender = (mail: NonNullable<ReturnType<typeof mailtoRequest>>, signal: AbortSignal) => Promise<z.infer<typeof mailResultSchema>>;
+export type UnsubscribeMail = NonNullable<ReturnType<typeof mailtoRequest>>;
+export type Sender = (mail: UnsubscribeMail, signal: AbortSignal) => Promise<z.infer<typeof mailResultSchema>>;
 export type Browser = (url: URL, recipient: string | undefined, signal: AbortSignal) => Promise<Result>;
 type Ports = {
   web: WebRequest;
@@ -53,6 +69,18 @@ type Ports = {
   failure(stage: string, category: string): void;
 };
 
+export async function sendUnsubscribeMail(mail: UnsubscribeMail, send: Sender, failure: Ports['failure'], signal: AbortSignal): Promise<Result> {
+  const method = 'mailto';
+  signal.throwIfAborted();
+  try {
+    const { status, draftMayRemain } = await send(mail, signal);
+    return { status, method, reason: status === 'request_sent' ? 'email_sent' : status === 'needs_user' ? 'send_unavailable' : 'send_unverified', ...(draftMayRemain ? { draftMayRemain } : {}) };
+  } catch {
+    failure(method, 'send_unverified');
+    return { status: 'unverified', method, reason: 'send_unverified' };
+  }
+}
+
 export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType<typeof renderMessage>>>,
   ports: Ports, signal: AbortSignal): Promise<Result> {
   async function sendMail(): Promise<Result> {
@@ -61,15 +89,14 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
     if (!message.recipient) return { status: 'needs_user', method, reason: 'recipient_not_verified' };
     const mail = mailtoRequest(message.mail, message.recipient);
     if (!mail || !ports.send) return { status: 'needs_user', method, reason: mail ? 'send_unavailable' : 'unsupported_mailto' };
-    try {
-      const { status, draftMayRemain } = await ports.send(mail, signal);
-      return { status, method, reason: status === 'request_sent' ? 'email_sent' : status === 'needs_user' ? 'send_unavailable' : 'send_unverified', ...(draftMayRemain ? { draftMayRemain } : {}) };
-    } catch {
-      ports.failure(method, 'send_unverified');
-      return { status: 'unverified', method, reason: 'send_unverified' };
-    }
+    return sendUnsubscribeMail(mail, ports.send, ports.failure, signal);
   }
 
+  if (message.malformedOneClick) {
+    ports.failure('one_click', 'invalid_headers');
+    return { status: 'needs_user', method: 'one_click', reason: 'one_click_headers_invalid',
+      guidance: `The one-click headers are malformed or ambiguous. BB stopped before contacting a destination. ${manualGuidance}` };
+  }
   if (message.ambiguous) return { status: 'needs_user', reason: 'ambiguous_unsubscribe_links' };
   let url = message.web && httpsTarget(message.web);
   if (!url) return sendMail();
@@ -77,17 +104,17 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
   let method: Method = 'one_click';
   try {
     if (message.oneClick) {
-      let verified: boolean | undefined;
+      let verification: Awaited<ReturnType<typeof verifyOneClick>>;
       try {
-        verified = await (ports.verify ?? verifyOneClick)(message.raw, signal);
+        verification = await (ports.verify ?? verifyOneClick)(message.raw, signal, undefined, message.signedHeaders);
         signal.throwIfAborted();
       } catch {
-        verified = undefined;
+        verification = 'verification_unavailable';
       }
-      if (verified !== true) {
-        ports.failure(method, verified === false ? 'signature_unverified' : 'signature_verification_unavailable');
-        return { status: 'needs_user', method, reason: 'one_click_signature_unverified',
-          guidance: 'Automatic unsubscribe stopped before contacting a destination. Review the original message in your mail app. For a sender you recognize, use a trusted subscription settings page and confirm the specific list before making a change.' };
+      if (verification !== 'verified') {
+        ports.failure(method, verification);
+        return { status: 'needs_user', method, reason: 'one_click_signature_unverified', signatureIssue: verification,
+          guidance: `${signatureGuidance[verification]} BB stopped before contacting a destination. ${manualGuidance}` };
       }
       const response = await ports.web(url, signal, new URLSearchParams({ 'List-Unsubscribe': 'One-Click' }));
       // Partial Content is a response to a range GET. Its body cannot

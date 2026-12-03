@@ -15,7 +15,7 @@ Report the returned method and outcome. For `in_progress`, link the BB child thr
 
 If `diagnostics.nextStep` is `manual_confirmation`, report the HTTP status and response class when available, and suggest checking the subscription manually. These fields describe the response and cannot establish whether the subscription changed. Do not replay the request or automatically try another unsubscribe method.
 
-For `one_click_signature_unverified`, relay the receipt's guidance. The signature check stopped the workflow before any unsubscribe request. Leave any further unsubscribe action to the user after manual review.
+For `one_click_signature_unverified` or `one_click_headers_invalid`, tell the user why the check stopped before any unsubscribe request. If `reviewedMailto` is present, show its list ID, sending address and destination address and ask whether to send that list's email unsubscribe request. Wait for explicit approval of that email. Then call `email_unsubscribe` again in the same thread with the same provider, account and source message, using `reviewedMailto.id` as `mailtoReviewId`. The review expires after ten minutes or a reload. Apply steps 2 and 3 to the final result. If the user declines or the tool offers no reviewed request, relay its manual guidance and keep the source message.
 
 ## 2. Delete the source email
 

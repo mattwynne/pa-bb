@@ -53,7 +53,7 @@ async function dispatch(reply: Reply | 'connection_lost') {
   const failures: string[][] = [];
   const result = await unsubscribeMessage(message, {
     web,
-    verify: async () => true,
+    verify: async () => 'verified' as const,
     browser: async () => { fallbacks.push('browser'); return assert.fail('Unexpected browser fallback'); },
     send: async () => { fallbacks.push('mailto'); return assert.fail('Unexpected mailto fallback'); },
     failure: (...fields) => failures.push(fields),
