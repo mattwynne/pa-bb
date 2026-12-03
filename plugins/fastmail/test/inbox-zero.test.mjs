@@ -50,6 +50,13 @@ async function fixture() {
       });
       }
       case 'Email/query':
+        if (input.filter.operator === 'AND') {
+          assert.equal(input.limit, 10);
+          assert.equal(input.calculateTotal, true);
+          assert.ok(input.filter.conditions[1].conditions.some(item => item.subject === 'school concert'));
+          assert.ok(input.filter.conditions[1].conditions.some(item => item.header?.join(' ') === 'References anchor@example.org'));
+          return reply({ ids: [emailId, 'Mother'], total: 2 });
+        }
         assert.deepEqual(input.filter, { inMailbox: 'work' });
         assert.deepEqual(input.sort, [{ property: 'receivedAt', isAscending: false }]);
         assert.equal(input.limit, 5);
@@ -58,8 +65,9 @@ async function fixture() {
         return reply({ list: [{ id: 'Tfixture', emailIds: threadIds }], notFound: [] });
       case 'Email/get': return reply({
         state, notFound: [], list: input.ids.map(id => ({
-          id, blobId: 'B' + id, threadId: 'Tfixture', mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
+          id, blobId: 'B' + id, threadId: id === 'Mother' ? 'Tother' : 'Tfixture', mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
           ...(input.properties.includes('subject') ? { subject: 'Synthetic bulletin' } : {}),
+          ...(input.properties.includes('messageId') ? { messageId: ['anchor@example.org'], inReplyTo: null, references: null } : {}),
           ...(input.fetchTextBodyValues ? { textBody: [{ partId: '1.1', type: 'text/plain' }],
             bodyValues: { '1.1': { value: 'SYNTHETIC_PRIVATE_BODY', isTruncated: false, isEncodingProblem: false } } } : {}),
         })),
@@ -131,6 +139,24 @@ test('folder counts use exact names, system roles and read rights while preservi
     await assert.rejects(f.call('inboxZeroCounts', null, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
     assert.deepEqual(await f.call('inboxZeroCounts', null), { accountId,
       counts: { Screener: 11, Inbox: 21, Feed: 0, Paperwork: null, Archive: 153 } });
+    assert.equal(f.writes, 0);
+  } finally { await f.close(); }
+});
+
+test('related mail search returns exact metadata in other conversations without archiving', async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(f.call('inboxZeroCalendarFind', {
+      accountId, emailId, query: 'concert', window: { after: '2026-12-01T07:00:00Z', before: '2026-12-02T07:00:00Z' },
+    }, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
+    const result = await f.call('inboxZeroRelated', { accountId, emailId, query: 'school concert' });
+    assert.deepEqual(result, {
+      incomplete: false, matches: [{
+        original: { id: 'Mother', receivedAt: '2026-12-01T12:00:00Z', subject: 'Synthetic bulletin',
+          url: 'https://app.fastmail.com/mail/Archive/Tother.Mother?u=10203040' },
+        mailboxIds: ['inbox', 'work'],
+      }],
+    });
     assert.equal(f.writes, 0);
   } finally { await f.close(); }
 });

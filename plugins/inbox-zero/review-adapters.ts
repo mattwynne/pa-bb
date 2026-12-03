@@ -2,6 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { analyzeWithClaude, ScoutError } from './claude-scout.ts';
 import { archiveOutcome, destination, evidence, folders, original, source, standing } from './review-contract.ts';
+import { relatedMatches } from './related-contract.ts';
 import type { CaptureOutcome } from './review-state.ts';
 import type { ReviewPorts } from './review.ts';
 
@@ -64,7 +65,8 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   const ports: ReviewPorts = {
     diagnose,
     async queue(scope, offset) { return (await mail('inboxZeroQueue', { ...scope, offset }, ids)).ids; },
-    readOriginal: (accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original })),
+    related: (accountId, emailId, query) => mail('inboxZeroRelated', { accountId, emailId, query }, relatedMatches),
+    readOriginal:(accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original })),
     readSource: (accountId, emailId) => mail('inboxZeroSourceState', { accountId, emailId }, source),
     evidence: (accountId, emailId) => mail('inboxZeroEvidence', { accountId, emailId }, evidence),
     async investigate(input, request) {

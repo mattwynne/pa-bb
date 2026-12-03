@@ -3,6 +3,8 @@ import { definePluginApp, useBbNavigate, useRpc, type PluginPendingInteractionPr
 import type { z } from 'zod';
 import { action, confirmation, type recoveryPreview, reviewRpc, scoutConsentText } from './review-contract.ts';
 import './review.css';
+import { CalendarReferenceConfirmation, CalendarReferenceForm, PendingCalendarReferences } from './reference-calendar-panel.tsx';
+import { RelatedMailConfirmation, RelatedMailForm } from './related-panel.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import { SubscriptionConfirmInteraction, SubscriptionPanel } from './subscription-panel.tsx';
 
@@ -11,7 +13,7 @@ type Recovery = z.infer<typeof recoveryPreview>;
 type Setup = z.infer<typeof reviewRpc.reviewSetup.output>;
 type Decision = State['decisions'][number];
 type SplitItems = z.infer<typeof reviewRpc.reviewSplit.input>['items'];
-type Mode = 'capture' | 'dismiss' | 'split' | 'manual';
+type Mode = 'capture' | 'dismiss' | 'split' | 'manual' | 'calendar' | 'related';
 
 const scoutingStatus = {
   pending: 'Waiting to scout', running: 'Scouting…', complete: 'Scouted',
@@ -113,6 +115,7 @@ function AssignSources({ item, onSplit, onCancel }: { item: Decision; onSplit: (
 function ReviewPanel() {
   const rpc = useRpc<typeof reviewRpc>();
   const navigate = useBbNavigate();
+  const [calendarRefresh, setCalendarRefresh] = useState(0);
   const [setup, setSetup] = useState<Setup>();
   const [state, setState] = useState<State>();
   const [folder, setFolder] = useState('');
@@ -206,6 +209,7 @@ function ReviewPanel() {
       {state?.batch === 'unavailable' && <p>The batch could not be loaded. Choose a folder and start again.</p>}
       {state?.batch === 'loading' && <p>Loading the selected folder…</p>}
     </div>
+    <PendingCalendarReferences key={calendarRefresh} onChanged={() => void rpc.call('reviewState', null).then(setState).catch(() => {})} />
     {!!state?.recovery.length && <section className="iz-card" aria-label="Operations awaiting verification">
       <h2>Awaiting verification</h2>
       {state.recovery.map(item => <div key={item.operationId} className="iz-buttons">
@@ -256,7 +260,7 @@ function ReviewPanel() {
       {active.action && mode !== 'capture' && active.state === 'open' && <p>Suggested action: {active.action}</p>}
       {active.state === 'settled' && <p role="status">{active.outcome === 'confirmed' ? 'Linked action verified in GTD.'
         : active.outcome === 'retained' ? 'Current GTD action kept.' : 'Decision dismissed.'}</p>}
-      {active.recoveryBlocked && active.state === 'open' && <p role="status">A linked capture is awaiting verification.</p>}
+      {active.recoveryBlocked && active.state === 'open' && <p role="status">A linked effect is awaiting verification.</p>}
       {active.state === 'approved' && <p role="status">Capture {active.outcome === 'retryable' ? 'can be retried' : 'awaiting verification'}. Use Check pending results.</p>}
       {active.outcome === 'permanent' && <p role="alert">Could not save the action. Check the GTD destination.</p>}
       {active.state === 'open' && !mode && <div className="iz-buttons">
@@ -290,6 +294,17 @@ function ReviewPanel() {
         onConfirm={() => void change(() => rpc.call('reviewDismiss', { id: active.id, revision: active.revision }))}>
         <p>Settle this decision without saving an action. Eligible originals can be archived after their remaining decisions settle.</p>
       </ApprovalBox>}
+      {active.state === 'open' && active.originals.length > 0 && !active.recoveryBlocked && mode !== 'calendar' &&
+        <div><button type="button" disabled={busy} onClick={() => setMode('calendar')}>Review calendar and reference</button></div>}
+      {mode === 'calendar' && <CalendarReferenceForm key={active.id + ':' + active.revision} decision={active}
+        onCancel={() => setMode(undefined)} onSaved={() => {
+          setCalendarRefresh(value => value + 1);
+          void change(() => rpc.call('reviewState', null));
+        }} />}
+      {active.state === 'open' && active.originals.length > 0 && active.sourceIds.length < 5 && !active.recoveryBlocked && mode !== 'related' &&
+        <div><button type="button" disabled={busy} onClick={() => setMode('related')}>Find related emails</button></div>}
+      {mode === 'related' && <RelatedMailForm key={active.id + ':' + active.revision} decision={active} scouting={Boolean(setup?.scouting)}
+        onCancel={() => setMode(undefined)} onChanged={() => void change(() => rpc.call('reviewState', null))} />}
       {mode === 'split' && <AssignSources item={active} onCancel={() => setMode(undefined)}
         onSplit={items => void change(() => rpc.call('reviewSplit', { id: active.id, revision: active.revision, items }))} />}
     </section>}
@@ -302,5 +317,7 @@ export default definePluginApp(app => {
   app.slots.navPanel({ id: 'history', path: 'history', title: 'Folder history', icon: 'ChartLine', component: HistoryPanel });
   app.slots.navPanel({ id: 'subscriptions', path: 'subscriptions', title: 'Subscriptions', icon: 'MailMinus', component: SubscriptionPanel });
   app.slots.pendingInteraction({ id: 'confirm-subscription', component: SubscriptionConfirmInteraction });
+  app.slots.pendingInteraction({ id: 'confirm-related-mail', component: RelatedMailConfirmation });
+  app.slots.pendingInteraction({ id: 'confirm-calendar-reference', component: CalendarReferenceConfirmation });
   app.slots.pendingInteraction({ id: 'confirm-inbox-zero', component: ConfirmInteraction });
 });

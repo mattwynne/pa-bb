@@ -34,3 +34,7 @@
 .iz-review input[type="file"] { box-sizing: border-box; min-width: 0; width: 100%; }
 .iz-review details button { justify-self: start; }
 .iz-history-mode { width: max-content; max-width: 100%; }
+.iz-change-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; margin: 0; }
+.iz-change-fields dd { margin: 0; overflow-wrap: anywhere; }
+.iz-reference-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.iz-reference-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); }

@@ -16,6 +16,10 @@ Standing cleanup keeps its existing apply authorization and decision log. Its gu
 
 Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout. The plugin uses the existing Fastmail and Obsidian integrations. Email Unsubscribe handles separately authorized requests for exact messages. Recurring runs use BB Automations.
 
+Use **Find related emails** to check Fastmail metadata beyond the current conversation. Select which verified originals belong to a decision. Sending the selected originals to Claude requires a separate confirmation from the existing scouting setting. Suggestions wait for review.
+
+Use **Review calendar and reference** to preview a time correction on an existing Fastmail invite alongside an exact Obsidian section edit. Apply the calendar change through **Open invitation email** and check the same event in Inbox Zero. The reference save stays recorded if the calendar change still needs work. An agent can use `inbox_zero_related_mail` and `inbox_zero_calendar_reference`.
+
 ## Review subscriptions
 
 Open **Subscriptions**, then choose a Fastmail folder and order. Review the original and decide for that issue. When BB can verify the list and its authenticated unsubscribe header, it shows the exact list and request method for confirmation. Weak or ambiguous evidence leaves you a link to the original. Opening a subscription decision holds separately authorized archive work until the decision settles. Browsing leaves that work eligible. Check a sent or uncertain request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. For an agent, use `inbox_zero_subscriptions`.

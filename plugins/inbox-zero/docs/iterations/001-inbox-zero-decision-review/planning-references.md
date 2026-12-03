@@ -6,9 +6,13 @@ Use [the specification](spec.md) for behaviour and scope. Open the [historical d
 
 The [original chart](https://mattwynne.github.io/email-tools/) reads a [newline-delimited export](https://github.com/mattwynne/email-tools/blob/fe1f1ab5dec8e9303214d1d7cc797b799390851f/data/stats.ndjson). At that revision, 1,055 of 1,195 samples contain exactly Inbox, Screener, Paperwork and Feed with totals matching the sum of their counts. The prototype uses the last comparable observation on each of 1,024 Vancouver dates. For import, retain original timestamps and distinguish a missing folder or missed sample from a measured zero. The [collector](https://github.com/mattwynne/email-tools/blob/fe1f1ab5dec8e9303214d1d7cc797b799390851f/src/count.ts) sums folder memberships. Preserve that definition for historical comparisons.
 
-## Optional Archive-history investigation
+## Archive-history investigation
 
-Cyrus advertises [IMAP SAVEDATE after authentication](https://github.com/cyrusimap/cyrus-imapd/blob/d69c1749ceabfd129e9e571a0288bbb62ef53886/imap/imapd.c#L432) and implements [per-mailbox addedDates in JMAP](https://github.com/cyrusimap/cyrus-imapd/blob/d69c1749ceabfd129e9e571a0288bbb62ef53886/imap/jmap_mail.c#L9057-L9085). The implementation can [fall back to the message's internal date](https://github.com/cyrusimap/cyrus-imapd/blob/d69c1749ceabfd129e9e571a0288bbb62ef53886/imap/msgrecord.c#L260-L270). Support and timestamp quality for the intended account are unverified. A small read-only pilot could compare timestamps against independently known archive moves on older messages. Even accurate entry dates for surviving messages omit subsequent departures. Live five-folder sampling can proceed independently.
+The current Fastmail MCP tools expose receipt time and present folder membership. The supported JMAP mail reads and MsgVault label records do not expose when a particular message entered Archive. Fastmail-specific JMAP extension support is unknown. The investigation used the existing authorized interfaces and required no additional access.
+
+The pinned NDJSON export contains no Archive counts. Preserve those historical gaps. Use scheduled read-only observations for Archive stock. A difference between consecutive observations is net change, including any mail removed in the interval. Received dates describe the age of mail in Archive. They cannot date the archive moves.
+
+Four dated Inbox Zero decision notes contain independently verified BB-driven archive receipts and can serve as a small validation source for future evidence. They cover only those verified BB moves and cannot reconstruct general history.
 
 ## Research and trial questions
 

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { evidence, finding, type recoveryPreview, type reviewRpc } from './review-contract.ts';
 import type { Approval, Archive, ArchiveOutcome, ArchivePlan, Capture, CaptureOutcome, Decision, Finding, MailSource, Scope, Source, ReviewData, ReviewStore, View } from './review-state.ts';
 import { z } from 'zod';
+import type { RelatedMatches, RelatedSearch, RelatedSelection } from './related-contract.ts';
+import { calendarReferenceBlocked } from './reference-calendar.ts';
 import { subscriptionOwnsSource } from './subscriptions.ts';
 
 type Evidence = z.infer<typeof evidence>;
@@ -22,6 +24,7 @@ export type ReviewPorts = {
   }>;
   archive(plan: ArchivePlan, operationId: string, reconcile: boolean): Promise<ArchiveOutcome>;
   standing(input: Standing): Promise<MailSource & { expectedMailboxIds: string[] }>;
+  related?(accountId: string, emailId: string, query: string): Promise<RelatedMatches>;
   diagnose(stage: string, category: string): void;
 };
 
@@ -98,7 +101,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       : item.entry.originals?.find(mail => mail.id === item.archive.plan.emailId)?.subject || 'Fastmail message';
   }
   function captureBlocked(data: ReviewData, accountId: string, sourceIds: string[], decisionId?: string) {
-    return Object.values(data.captures).some(effect => awaitingEvidence(effect.status) &&
+    return calendarReferenceBlocked(data, accountId, sourceIds) || Object.values(data.captures).some(effect => awaitingEvidence(effect.status) &&
       (effect.owner.id === decisionId || (data.decisions[effect.owner.id]?.accountId === accountId &&
         sourceIds.some(id => Object.hasOwn(effect.versions, scopedKey(id))))));
   }
@@ -387,7 +390,8 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
   }
   async function dispatchArchive(data: ReviewData, entry: Source, archive: Archive, reconcile: boolean) {
-    if (!reconcile && archive.plan.filing === 'standing' && subscriptionOwnsSource(entry)) return;
+    if (!reconcile && archive.plan.filing === 'standing' &&
+        (subscriptionOwnsSource(entry) || calendarReferenceBlocked(data, archive.plan.accountId, [archive.plan.emailId]))) return;
     if (!reconcile && archive.plan.filing === 'standing' && entry.retainMail) {
       archive.status = 'retained';
       store.save(data);
@@ -432,6 +436,44 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
   }
 
+  async function findRelated(data: ReviewData, input: RelatedSearch) {
+    const item = requireDecision(data, input);
+    if (captureBlocked(data, item.accountId, item.sourceIds, item.id))
+      throw new Error('Resolve pending effects before linking another original.');
+    if (!ports.related) throw new Error('Fastmail related mail search is unavailable.');
+    const anchor = item.sourceIds.includes(item.parent) ? item.parent : item.sourceIds[0];
+    const found = await ports.related(item.accountId, anchor, input.query);
+    return { item, anchor, found: { ...found, matches: found.matches.filter(match => !item.sourceIds.includes(match.original.id)) } };
+  }
+
+  async function relatedPreview(data: ReviewData, input: RelatedSelection) {
+    const { item, anchor, found } = await findRelated(data, input);
+    if (new Set(input.emailIds).size !== input.emailIds.length || item.sourceIds.length + input.emailIds.length > 5)
+      throw new Error('Choose distinct originals within this five-source decision.');
+    const related = await Promise.all(input.emailIds.map(async emailId => {
+      const option = found.matches.find(match => match.original.id === emailId);
+      if (!option) throw new Error('A related email is no longer in the verified search results.');
+      const current = await ports.readOriginal(item.accountId, emailId);
+      if (current.accountId !== item.accountId || current.emailId !== emailId || current.original.id !== emailId ||
+          current.original.url !== option.original.url || !current.mailboxIds.length)
+        throw new Error('The exact related email could not be verified.');
+      return current;
+    }));
+    const originalLinks = originals(data, item.accountId, item.sourceIds);
+    if (originalLinks.length !== item.sourceIds.length) throw new Error('An original link is unavailable.');
+    const existing = await Promise.all(originalLinks.map(async link => {
+      const current = await ports.readOriginal(item.accountId, link.id);
+      if (current.accountId !== item.accountId || current.emailId !== link.id || current.original.url !== link.url)
+        throw new Error('An exact original could no longer be verified.');
+      return current;
+    }));
+    const sources = [...existing, ...related];
+    const proof = createHash('sha256').update(JSON.stringify([
+      item.id, item.revision, item.accountId, anchor, input.query, sources,
+    ])).digest('hex');
+    return { item, anchor, related, sources, originals: sources.map(mail => mail.original), proof };
+  }
+
   async function processSourceArchive(data: ReviewData, accountId: string, id: string, entry: Source, canCheck: () => boolean) {
     const standing = entry.standing;
     if (standing?.status === 'queued' && !(entry.archive && awaitingEvidence(entry.archive.status)))
@@ -466,6 +508,62 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   return {
     view,
     withReviewLock: exclusive,
+    findRelated: (input: RelatedSearch) => exclusive(async () => (await findRelated(store.read(), input)).found),
+    previewRelated: (input: RelatedSelection) => exclusive(async () => {
+      const { originals, proof } = await relatedPreview(store.read(), input);
+      return { originals, proof };
+    }),
+    attachRelated: ({ proof, wording, ...input }: RelatedSelection & { proof: string;
+      wording?: Pick<Finding, 'summary' | 'action' | 'uncertainty'> }) => exclusive(async () => {
+      const data = store.read();
+      const preview = await relatedPreview(data, input);
+      if (preview.proof !== proof) throw new Error('The verified sources changed. Review them again.');
+      const { item, related } = preview;
+      for (const mail of related) {
+        const entry = own(data, item.accountId, mail.emailId);
+        if (!entry.originals?.some(original => original.id === mail.emailId))
+          entry.originals = [...(entry.originals ?? []), mail.original];
+        entry.individualVersion = mail.identity;
+      }
+      item.sourceIds = [...item.sourceIds, ...related.map(mail => mail.emailId)];
+      if (wording) {
+        item.summary = wording.summary;
+        item.action = wording.action;
+        item.uncertainty = wording.uncertainty;
+      }
+      item.revision++;
+      store.save(data);
+      return { revision: item.revision };
+    }),
+    async scoutRelated({ proof, ...input }: RelatedSelection & { proof: string }, signal?: AbortSignal) {
+      const abort = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal;
+      const preview = await exclusive(async () => {
+        const current = await relatedPreview(store.read(), input);
+        if (current.proof !== proof) throw new Error('The verified sources changed. Review them again.');
+        return current;
+      });
+      const { item, anchor, originals: selected, sources } = preview;
+      const observations = await Promise.all(selected.map(mail => ports.evidence(item.accountId, mail.id)));
+      const primary = observations[selected.findIndex(mail => mail.id === anchor)];
+      const messages = observations.map((observation, index) => {
+        const expected = selected[index];
+        const exact = observation.messages.find(mail => mail.id === expected.id && mail.url === expected.url);
+        if (observation.accountId !== item.accountId || observation.emailId !== expected.id ||
+            observation.identity !== sources[index].identity || !exact)
+          throw new Error('The selected source body could not be verified.');
+        return exact;
+      });
+      const results = await ports.investigate({ ...primary, messages }, abort);
+      return { findings: results ? validateFindings(results, messages.map(mail => mail.id)) : null };
+    },
+    async resumeCalendarReferenceArchives(accountId: string, emailIds: string[]) {
+      // The calendar/reference settlement is already inside this lane.
+      const data = store.read();
+      for (const id of emailIds) {
+        const entry = record(data, accountId, id);
+        if (entry) await processSourceArchive(data, accountId, id, entry, () => false);
+      }
+    },
     async resumeSubscriptionArchive({ accountId, emailId }: { accountId: string; emailId: string }) {
       // Called only from a subscription settlement already inside this lane.
       const data = store.read();
@@ -625,7 +723,8 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         if (JSON.stringify(prior.paths) !== JSON.stringify(input.paths)) return { status: 'scope_changed' };
         if (awaitingEvidence(prior.status)) await dispatchArchive(data, entry, prior, true);
         else if (prior.status === 'queued') {
-          if (subscriptionOwnsSource(entry)) return { status: 'review_owned' };
+          if (subscriptionOwnsSource(entry) || calendarReferenceBlocked(data, prior.plan.accountId, [prior.plan.emailId]))
+            return { status: 'review_owned' };
           await dispatchArchive(data, entry, prior, false);
         }
         return { status: prior.status };

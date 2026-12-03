@@ -5,6 +5,8 @@ import { confirmation, discovery, reviewRpc, standing } from './review-contract.
 import { reviewAdapters } from './review-adapters.ts';
 import { reviewService } from './review.ts';
 import { sqliteReviewStore } from './review-state.ts';
+import { registerCalendarReference } from './reference-calendar-registration.ts';
+import { registerRelated } from './related-registration.ts';
 import { registerSubscriptions } from './subscriptions.ts';
 
 const empty = z.object({}).strict();
@@ -23,6 +25,8 @@ export function registerReview(bb: BbPluginApi, settings: {
   const store = sqliteReviewStore(bb.storage);
   const service = reviewService(store, adapters.ports);
   registerSubscriptions(bb, store, service.withReviewLock, adapters.ports, service.resumeSubscriptionArchive);
+  registerCalendarReference(bb, store, service, adapters.ports, lifetime.signal);
+  registerRelated(bb, service, lifetime.signal);
   const setup = async () => discovery.parse({
     ...await adapters.setup(), scouting: (await settings.get()).claudeScouting === true,
   });

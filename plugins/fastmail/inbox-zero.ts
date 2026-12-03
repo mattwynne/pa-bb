@@ -33,6 +33,9 @@ const rawBody = observed.extend({
 export const inboxZeroMailContract = {
   inboxZeroCounts: { input: z.null(), output: account.extend({ counts }) },
   inboxZeroFolders: { input: z.null(), output: account.extend({ folders: z.array(box).max(2048) }) },
+  inboxZeroRelated: { input: exact.extend({ query: z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/) }),
+    output: z.object({ matches: z.array(z.object({ original: evidence.omit({ text: true }), mailboxIds: z.array(id).max(128) })).max(10),
+      incomplete: z.boolean() }) },
   inboxZeroQueue: { input: account.extend({ mailboxId: id, order: z.enum(['oldest', 'newest']), offset: z.number().int().min(0).max(10000) }).strict(),
     output: z.object({ ids: z.array(id).max(5) }) },
   inboxZeroOriginal: { input: exact, output: observedSource.extend({ original: evidence.omit({ text: true }) }) },
@@ -134,6 +137,45 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       const page = z.object({ ids: z.array(id).max(5), position: z.literal(offset) }).parse(result);
       if (new Set(page.ids).size !== page.ids.length) invalid();
       return { ids: page.ids };
+    },
+    async related(input: z.infer<typeof inboxZeroMailContract.inboxZeroRelated.input>) {
+      const client = await connect(input.accountId);
+      const anchorRows = await client.call('Email/get', {
+        ids: [input.emailId], properties: [...properties, 'messageId', 'inReplyTo', 'references'],
+      }, 'inbox_zero_related_source');
+      const headerIds = z.array(z.string().min(1).max(998).regex(/^[^\x00-\x20\x7f]+$/)).max(30).nullable();
+      const [anchor] = getRows(anchorRows, observed.extend({ messageId: headerIds, inReplyTo: headerIds, references: headerIds }),
+        [input.emailId]);
+      const received = Date.parse(anchor.receivedAt);
+      const ids = [...new Set([...(anchor.messageId ?? []), ...(anchor.inReplyTo ?? []), ...(anchor.references ?? [])])].slice(0, 6);
+      const criteria = [
+        { subject: input.query },
+        ...ids.flatMap(value => ['Message-ID', 'In-Reply-To', 'References'].map(name => ({ header: [name, value] }))),
+      ];
+      const { boxes } = await client.mailboxes();
+      const result = await client.call('Email/query', { filter: { operator: 'AND', conditions: [
+        { after: new Date(received - 30 * 86400000).toISOString(), before: new Date(received + 30 * 86400000).toISOString() },
+        { operator: 'OR', conditions: criteria },
+      ] }, sort: [{ property: 'receivedAt', isAscending: false }], limit: 10, calculateTotal: true }, 'inbox_zero_related_query');
+      const page = z.object({ ids: z.array(id).max(10), total: z.number().int().nonnegative().optional() }).parse(result);
+      if (!page.ids.length) return { matches: [], incomplete: (page.total ?? 0) > 0 };
+      const raw = await client.call('Email/get', {
+        ids: page.ids, properties: [...properties, 'subject'],
+      }, 'inbox_zero_related_metadata');
+      const rows = getRows(raw, observed.extend({ subject: z.string().nullable() }), page.ids)
+        .sort((left, right) => page.ids.indexOf(left.id) - page.ids.indexOf(right.id));
+      const threadIds = new Set<string>();
+      let incomplete = page.total === undefined || page.total > page.ids.length;
+      const matches = rows.flatMap(mail => {
+        const mailboxIds = sorted(Object.keys(mail.mailboxIds));
+        if (mail.threadId === anchor.threadId || mailboxIds.length > 128 || mail.keywords.$draft || mail.keywords.$junk ||
+            mailboxIds.some(box => !boxes.has(box) || ['junk', 'trash', 'sent', 'drafts'].includes(boxes.get(box)!.role ?? ''))) return [];
+        if (!threadIds.has(mail.threadId) && threadIds.size === 3) { incomplete = true; return []; }
+        threadIds.add(mail.threadId);
+        return [{ mailboxIds, original: { id: mail.id, receivedAt: mail.receivedAt, subject: (mail.subject ?? '(no subject)').slice(0, 400),
+          url: messageWebUrl(mail.threadId, mail.id, client.accountId) } }];
+      });
+      return { matches, incomplete };
     },
     async original(input: Exact) {
       const client = await connect(input.accountId);

@@ -1,3 +1,4 @@
+import type { CalendarReferenceGroup } from './reference-calendar.ts';
 import type { Subscription } from './subscription-contract.ts';
 import type { SubscriptionRound } from './subscriptions.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -46,6 +47,7 @@ export type Source = {
   standing?: Archive;
 };
 export type ReviewData = {
+  calendarReferences?: Record<string, CalendarReferenceGroup>;
   subscriptions?: SubscriptionRound;
   selected: Scope | null; offset: number; round: string; batch: View['batch'];
   visible: string[];
