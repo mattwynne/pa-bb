@@ -134,7 +134,7 @@ function ReviewPanel() {
   const actionEnabled = row?.status === 'current' || row?.status === 'ready' && session?.phase === 'active'
     || correction && row?.status !== 'working' && row?.status !== 'queued';
   return <main className="deck">
-    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/history">Folder history</a></nav>
+    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/history">Mail flow</a></nav>
     {!state && !readError && <p role="status">Loading review…</p>}
     {readError && <p className="deck-error" role="alert">Could not read the deck. The panel will try again.</p>}
     {error && <p className="deck-error" role="alert">{error}</p>}
@@ -252,5 +252,5 @@ export default definePluginApp(app => {
     <path d="M4 4v16h16M8 15l4-5 4 2 4-6" />
   </NavigationIcon> });
   app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Review', icon: reviewIcon, component: ReviewPanel });
-  app.slots.navPanel({ id: 'history', path: 'history', title: 'Folder history', icon: historyIcon, component: HistoryPanel });
+  app.slots.navPanel({ id: 'history', path: 'history', title: 'Mail flow', icon: historyIcon, component: HistoryPanel });
 });

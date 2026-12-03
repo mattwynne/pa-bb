@@ -265,4 +265,5 @@ export function registerFolderHistory(bb: BbPluginApi) {
       }
     },
   });
+  return history;
 }

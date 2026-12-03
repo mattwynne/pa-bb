@@ -1,0 +1,35 @@
+import { z } from 'zod';
+
+const count = z.number().int().nonnegative();
+const timestamp = count.max(253402300799999);
+const endpoints = z.strictObject({ from: timestamp, to: timestamp });
+export const flowBounds = endpoints.refine(({ from, to }) => from < to);
+export type FlowBounds = z.infer<typeof flowBounds>;
+export const archiveCursor = z.strictObject({
+  mailboxId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/), state: z.string().min(1).max(1024),
+});
+const member = z.string().regex(/^[a-f0-9]{64}$/);
+export const archivePoll = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('unavailable') }),
+  z.strictObject({ status: z.literal('baseline'), cursor: archiveCursor, startedAt: timestamp, members: z.array(member).max(50_000) }),
+  z.strictObject({ status: z.literal('observed'), cursor: archiveCursor, startedAt: timestamp, checkedAt: timestamp, previousState: archiveCursor.shape.state,
+    total: count, removed: z.array(member).max(250),
+    added: z.array(z.strictObject({ member, receivedAt: timestamp.nullable() })).max(250) }),
+]);
+export const arrivalCounts = z.array(count.nullable()).max(32);
+const measure = z.strictObject({ count, coveredDays: z.number().nonnegative(), perDay: z.number().nonnegative() });
+export const flowRpc = {
+  flowRead: {
+    input: endpoints.extend({ source: z.string().regex(/^(imported|fastmail:[A-Za-z0-9_-]{1,256})$/) })
+      .refine(({ from, to }) => from < to),
+    output: z.strictObject({
+      selectedDays: z.number().positive(), arrivals: measure.nullable(),
+      arrivalStatus: z.enum(['available', 'partial', 'unavailable', 'outside']),
+      archive: measure.nullable(), observedEntries: count, survivingEntries: count,
+      observedDays: z.number().nonnegative(), survivingDays: z.number().nonnegative(),
+      cycle: z.strictObject({ paired: count, lowerMs: z.number().nonnegative(), upperMs: z.number().nonnegative() }).nullable(),
+      bins: z.array(endpoints.extend({ arrivals: count.nullable(), archive: count.nullable() })).max(32),
+    }),
+  },
+};
+export type Flow = z.infer<typeof flowRpc.flowRead.output>;

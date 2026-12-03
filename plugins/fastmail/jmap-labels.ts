@@ -119,7 +119,7 @@ export class Jmap {
     const [name, data, callId] = results[0];
     if (callId !== 'call' || !object(data)) throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned a mismatched JMAP response.');
     if (name === 'error') {
-      const rejected = new Set(['stateMismatch', 'invalidArguments', 'accountNotFound', 'accountNotSupportedByMethod', 'accountReadOnly', 'forbidden', 'unknownMethod', 'requestTooLarge']);
+      const rejected = new Set(['stateMismatch', 'invalidArguments', 'accountNotFound', 'accountNotSupportedByMethod', 'accountReadOnly', 'forbidden', 'unknownMethod', 'requestTooLarge', 'unsupportedFilter', 'cannotCalculateChanges', 'tooManyChanges']);
       const kind = typeof data.type === 'string' && rejected.has(data.type) ? data.type : 'provider_error';
       throw new JmapLabelError(stage, kind, kind === 'stateMismatch' ? 'Mailbox state changed. Preview again before retrying.' : 'Fastmail rejected the JMAP operation. Check mail access and current mailbox state.', kind !== 'provider_error');
     }
