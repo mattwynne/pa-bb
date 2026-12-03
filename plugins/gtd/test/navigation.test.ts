@@ -270,6 +270,8 @@ test('Area relationship review shares a visible, exact and recoverable start acr
     assert.deepEqual(spawn.pluginMetadata, { area, creationRequest: input.requestId });
     assert.ok(spawn.prompt.includes(JSON.stringify(area)));
     assert.match(spawn.prompt, /gtd-review-relationships skill.*Apply and verify clear, evidence-backed changes incrementally.*reconnaissance subthread/);
+    const archiveGuidance = /optional read-only MsgVault research and live citation verification/;
+    assert.match(spawn.prompt, archiveGuidance);
     const config = await active.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ pluginMetadata: spawn.pluginMetadata }));
     assert.match(config.instructions!, /Linked personal GTD Area reference/);
     assert.doesNotMatch(JSON.stringify(active.inspection.logEntries), /sentinel-private|Areas\/Learning/);
@@ -283,12 +285,14 @@ test('Area relationship review shares a visible, exact and recoverable start acr
     const readOnly = active.inspection.sdk.callsTo('threads.spawn').at(-1)![0] as any;
     assert.equal(readOnly.title, 'Review relationships · Learning');
     assert.match(readOnly.prompt, /requested a read-only review.*without writing/);
+    assert.match(readOnly.prompt, archiveGuidance);
 
     const update = { ...area, requestId: randomUUID(), apply: true };
     assert.equal((await tool(update) as any).isError, undefined);
     const writeEnabled = active.inspection.sdk.callsTo('threads.spawn').at(-1)![0] as any;
     assert.equal(writeEnabled.title, 'Update relationships · Learning');
     assert.match(writeEnabled.prompt, /Apply and verify clear, evidence-backed changes incrementally/);
+    assert.match(writeEnabled.prompt, archiveGuidance);
     const { apply: _, ...sameRequest } = update;
     assert.equal((await tool(sameRequest) as any).isError, undefined);
     assert.equal(f.spawns(), 3);

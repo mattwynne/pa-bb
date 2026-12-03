@@ -19,6 +19,12 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
   const past = { kind: 'project', source, id: 'Projects/Done/Exhibition.md' };
   const avery = 'People/Avery Example.md';
   const robin = 'People/Robin Example.md';
+  const archives = [
+    { account: 'archive-one', id: 8, sentAt: '2026-01-08', from: 'avery@example.org', subject: 'Workshop introduction',
+      body: 'I am Avery Example, the Workshop venue coordinator.' },
+    { account: 'archive-two', id: 8, sentAt: '2026-04-02', from: 'avery@studio.example', subject: 'Workshop handoff',
+      body: 'Robin Example takes over as Workshop venue coordinator on April 5.' },
+  ];
   const aliases = ['People/Library/Sam Example.md', 'People/Museum/Sam Example.md'];
   const files = new FilesFake();
   const fakeInventory = files.vaultInventory.bind(files);
@@ -35,11 +41,13 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
   put(area.id, '# Community\n');
   put('Areas/Other.md', '# Other\n');
   put(project.id, '---\narea: [Areas/Community.md, Areas/Other.md]\n---\n\n' +
-    '## relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Avery Example.md]] | Instructor |\n');
+    '## relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Avery Example.md]] | Venue coordinator |\n');
   put(past.id, '---\narea: Areas/Community.md\n---\n\n# Exhibition\n');
   put('Projects/Other.md', '---\narea: Areas/Other.md\n---\n');
   const transcript = 'Projects/Workshop/2026-04-05.md';
-  put(transcript, 'Avery Example hosted the rehearsal. Robin Example was appointed venue coordinator. Sam Example attended.\n');
+  put(transcript, 'On April 5 the Workshop approved Robin Example as venue coordinator, succeeding Avery Example. Sam Example attended.\n');
+  const contact = 'Projects/Workshop/Verified roster.md';
+  put(contact, 'Avery Example uses avery@example.org and avery@studio.example.\n');
 
   const vault = createFakePluginHost({ pluginId: 'obsidian' });
   const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source }, sdk: { plugins: {
@@ -78,7 +86,18 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
     const baselines = await Promise.all([area, project, past].map(target => review('list_relationships', target)));
     assert.equal(baselines[0].peopleFolder, 'People');
     assert.deepEqual(baselines[1].relationships.map((row) => row.person), [avery]);
-    assert.match((await notes('read_note', { path: transcript })).value.text, /Robin Example was appointed/);
+    assert.match((await notes('read_note', { path: transcript })).value.text, /approved Robin Example as venue coordinator, succeeding Avery Example/);
+
+    // The scripted reviewer uses the exact archive/ID pairs as leads. Only
+    // the corroborating vault records can be cited here because live mail is unavailable.
+    const readArchived = (account, id) => archives.find(message => message.account === account && message.id === id);
+    const introduction = readArchived('archive-one', 8);
+    const handoffEmail = readArchived('archive-two', 8);
+    assert.match(introduction.body, /I am Avery Example/);
+    assert.match(handoffEmail.body, /Robin Example takes over/);
+    assert.ok(introduction.sentAt < handoffEmail.sentAt);
+    const roster = (await notes('read_note', { path: contact })).value.text;
+    for (const { from } of [introduction, handoffEmail]) assert.ok(roster.includes(from));
 
     // Reconnaissance hands off the same Avery identity from two sources, one missing
     // note, and one ambiguous name. Provider access gaps accompany the latter decision.
@@ -112,8 +131,8 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
     assert.equal(get(robin), undefined);
     assert.equal(files.saved.length, 0, 'The draft and unresolved identity stay in review');
 
-    // The simulated reviewer approves Robin's note and Workshop role, and a project
-    // link addition for Avery. Sam's name remains unresolved.
+    // The scripted reviewer makes the corroborated handoff effective on the
+    // Workshop only. Sam's name remains unresolved.
     assert.equal((await searchForMissing()).value.results.length, 0);
     assert.equal((await notes('create_note', draft)).value.receipt.outcome, 'saved_locally_pending_sync');
     assert.equal((await notes('create_note', draft)).error, true);
@@ -125,13 +144,17 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
       append: '\n## Projects\n\n- [[Projects/Workshop.md]]\n' })).error, false);
 
     assert.equal((await update(project, baselines[1].version, robin, 'Venue coordinator')).outcome, 'saved_locally_pending_sync');
-    assert.deepEqual(await update(project, baselines[1].version, avery, 'Former instructor'),
+    assert.deepEqual(await update(project, baselines[1].version, avery, 'Former venue coordinator'),
       { outcome: 'not_saved', reason: 'changed' });
+    const afterRobin = await review('list_relationships', project);
+    assert.equal((await update(project, afterRobin.version, avery, 'Former venue coordinator')).outcome, 'saved_locally_pending_sync');
     assert.ok(get(avery)?.startsWith(oldAvery));
     assert.equal(get(robin), draft.text);
-    assert.deepEqual((await review('list_relationships', project)).relationships.map((row) => row.person), [avery, robin]);
+    assert.deepEqual((await review('list_relationships', project)).relationships.map(({ person, role }) => [person, role]),
+      [[avery, 'Former venue coordinator'], [robin, 'Venue coordinator']]);
+    assert.equal(get(area.id)?.includes('relationships'), false);
     assert.equal(get(past.id)?.includes('relationships'), false);
-    assert.equal(files.saved.length, 3);
+    assert.equal(files.saved.length, 4);
   } finally {
     await host.harness.lifecycle.dispose();
     await vault.harness.lifecycle.dispose();
