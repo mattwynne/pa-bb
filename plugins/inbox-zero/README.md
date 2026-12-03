@@ -20,6 +20,12 @@ Use **Find related emails** to check Fastmail metadata beyond the current conver
 
 Use **Review calendar and reference** to preview a time correction on an existing Fastmail invite alongside an exact Obsidian section edit. Apply the calendar change through **Open invitation email** and check the same event in Inbox Zero. The reference save stays recorded if the calendar change still needs work. An agent can use `inbox_zero_related_mail` and `inbox_zero_calendar_reference`.
 
+## Track a reply
+
+Use **Capture reply action** to save the incoming link in GTD. Start a personal reply in Fastmail, or approve a draft for review. BB checks Drafts and Sent for the corresponding reply in the authenticated account. Fastmail still handles sending. If several replies could match, choose the exact sent message.
+
+To track a response, include a Waiting For action when capturing the reply. The **Waiting For** context must exist in the connected GTD source. Record a promise on that same open action. Confirm a received answer to complete it. A confirmed time can open a separate calendar review. Use `inbox_zero_replies` for the same operations.
+
 ## Review subscriptions
 
 Open **Subscriptions**, then choose a Fastmail folder and order. Review the original and decide for that issue. When BB can verify the list and its authenticated unsubscribe header, it shows the exact list and request method for confirmation. Weak or ambiguous evidence leaves you a link to the original. Opening a subscription decision holds separately authorized archive work until the decision settles. Browsing leaves that work eligible. Check a sent or uncertain request before closing it. If Fastmail may still have a draft, check Drafts before sending another request. For an agent, use `inbox_zero_subscriptions`.

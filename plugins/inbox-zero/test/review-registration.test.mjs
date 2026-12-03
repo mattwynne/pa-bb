@@ -45,6 +45,7 @@ test('review tools share the BB round and wait for user approval before capture'
     rpc: { register: (_, handlers) => Object.assign(rpcs, handlers) },
     agents: { registerTool: value => { tools[value.name] = value; } },
     cli: { register() {} },
+    background: { schedule() {} },
     ui: { async requestInput({ rendererId, payload }) {
       assert.equal(rendererId, 'confirm-inbox-zero');
       if (payload.kind === 'recovery') {

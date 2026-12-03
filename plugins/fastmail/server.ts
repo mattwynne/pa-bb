@@ -1,5 +1,6 @@
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
 import { inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
+import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract } from './contract.js';
@@ -241,22 +242,26 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       throw new Error('Fastmail review evidence is unavailable. Check the configured mail connection and exact folder.');
     }
   }
+  async function verifyInboxZeroMcp(token: string | undefined, input: { accountId: string; emailId: string }, signal: AbortSignal) {
+    await connection.rotateIfAged();
+    const revision = connection.revision;
+    const ensureCurrent = () => {
+      signal.throwIfAborted();
+      if (!connection.ready || connection.revision !== revision)
+        throw new EmailUrlError('inbox_zero_mcp', 'connection_changed');
+    };
+    const local = new EmailUrlSources();
+    const email = await connection.callByName('read_email', { id: input.emailId }, signal);
+    local.observe('read_email', { id: input.emailId }, email, revision);
+    const verified = await resolveEmailUrl(token, { emailId: input.emailId }, local.get(input.emailId, revision),
+      { fetch: jmapFetch, signal, ensureCurrent });
+    if (verified.accountId !== input.accountId) throw new EmailUrlError('inbox_zero_mcp', 'account_mismatch');
+    return { verified, ensureCurrent };
+  }
   async function calendarBinding(context: ArchiveContext, input: { accountId: string; emailId: string },
     read: (call: Parameters<typeof inboxZeroCalendarSearch>[0]) => ReturnType<typeof inboxZeroCalendarSearch>) {
     return inboxZeroAccess(context, 'inbox_zero_calendar', async (_mail, token, signal) => {
-      await connection.rotateIfAged();
-      const revision = connection.revision;
-      const ensureCurrent = () => {
-        signal.throwIfAborted();
-        if (!connection.ready || connection.revision !== revision)
-          throw new EmailUrlError('inbox_zero_calendar', 'connection_changed');
-      };
-      const local = new EmailUrlSources();
-      const email = await connection.callByName('read_email', { id: input.emailId }, signal);
-      local.observe('read_email', { id: input.emailId }, email, revision);
-      const verified = await resolveEmailUrl(token, { emailId: input.emailId }, local.get(input.emailId, revision),
-        { fetch: jmapFetch, signal, ensureCurrent });
-      if (verified.accountId !== input.accountId) throw new EmailUrlError('inbox_zero_calendar', 'account_mismatch');
+      const { verified, ensureCurrent } = await verifyInboxZeroMcp(token, input, signal);
       const result = await read(async (operation, args) => {
         ensureCurrent();
         const reply = await connection.callByName(operation, args, signal);
@@ -273,6 +278,42 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         inboxZeroCalendarSearch(call, input.query, input.windows, { eventId: input.eventId, calendarId: input.calendarId }));
       return { ...result, event: events.length === 1 ? events[0] : null };
     },
+  }, { experimental_discoverable: false });
+  bb.rpc.register(inboxZeroReplyContract, {
+    inboxZeroReplySource: (input, context) => inboxZeroAccess(context, 'inbox_zero_reply_source', async (_mail, token, signal) => {
+      const { source } = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
+      return { ...input, source };
+    }),
+    inboxZeroReplyTrace: ({ since, identity, sentEmailId, ...input }, context) =>
+      inboxZeroAccess(context, 'inbox_zero_reply_trace', async (_mail, token, signal) => {
+        const reply = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
+        if (reply.source.identity !== identity) throw new EmailUrlError('inbox_zero_reply', 'identity_changed');
+        return reply.trace(since, sentEmailId);
+      }),
+    inboxZeroReplyDraft: ({ body, identity, ...input }, context) =>
+      inboxZeroAccess(context, 'inbox_zero_reply_draft', async (_mail, token, signal) => {
+        let dispatched = false;
+        try {
+          const reply = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
+          if (reply.source.identity !== identity) throw new EmailUrlError('inbox_zero_reply', 'identity_changed');
+          const { ensureCurrent } = await verifyInboxZeroMcp(token, input, signal);
+          const current = await reply.trace(reply.source.receivedAt);
+          if (current.drafts.length || current.sent.length || current.incomplete) {
+            return { confirmedDraftId: null, outcome: 'not_dispatched' as const };
+          }
+          ensureCurrent();
+          dispatched = true;
+          const response = await connection.callByName('draft_email', { mode: 'reply', emailId: input.emailId, body,
+            format: 'markdown', replyAll: false }, signal);
+          ensureCurrent();
+          const id = draftedEmailId(response);
+          if (id && await reply.exactDraft(id)) return { confirmedDraftId: id, outcome: 'confirmed' as const };
+        } catch (error) {
+          diagnose('inbox_zero_reply_draft', error instanceof EmailUrlError || error instanceof JmapLabelError
+            ? error.category : signal.aborted ? 'cancelled' : 'unavailable');
+        }
+        return { confirmedDraftId: null, outcome: dispatched ? 'uncertain' as const : 'not_dispatched' as const };
+      }),
   }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroMailContract, {
     inboxZeroRelated: (input, context) => inboxZeroAccess(context, 'inbox_zero_related', mail => mail.related(input)),

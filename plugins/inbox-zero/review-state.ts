@@ -1,3 +1,4 @@
+import type { ReplyWork } from './reply.ts';
 import type { CalendarReferenceGroup } from './reference-calendar.ts';
 import type { Subscription } from './subscription-contract.ts';
 import type { SubscriptionRound } from './subscriptions.ts';
@@ -48,6 +49,7 @@ export type Source = {
   standing?: Archive;
 };
 export type ReviewData = {
+  replies?: Record<string, ReplyWork>;
   calendarReferences?: Record<string, CalendarReferenceGroup>;
   subscriptions?: SubscriptionRound;
   selected: Scope | null; offset: number; round: string; batch: View['batch'];

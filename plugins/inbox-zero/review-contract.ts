@@ -38,6 +38,7 @@ export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
   originals: z.array(original).max(5),
   reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(5).optional(),
+  replyVerified: z.literal(true).optional(),
   calendarReferenceVerified: z.literal(true).optional(), keptAfterCalendar: z.literal(true).optional(), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
 });
 export const reviewState = z.object({

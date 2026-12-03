@@ -6,6 +6,7 @@ import { z } from 'zod';
 // archive/trash tools. No message bodies are requested.
 const CORE = 'urn:ietf:params:jmap:core';
 const MAIL = 'urn:ietf:params:jmap:mail';
+const SUBMISSION = 'urn:ietf:params:jmap:submission';
 const MAX_RESPONSE = 4 * 1024 * 1024;
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const label = z.string().min(1).max(512).refine(value => !/[\x00-\x1f]/.test(value));
@@ -54,6 +55,8 @@ export class Jmap {
   signal: AbortSignal;
   apiUrl = '';
   accountId = '';
+  private username?: string;
+  private submissionAvailable = false;
   constructor(token: string, fetcher: typeof fetch, signal: AbortSignal) { this.token = token; this.fetcher = fetcher; this.signal = signal; }
   async json(url: string, stage: string, payload?: Json): Promise<Json> {
     try {
@@ -103,10 +106,13 @@ export class Jmap {
       if (account.isPersonal !== true || (session.userId !== undefined && session.userId !== userId))
         fail('Fastmail primary personal account could not be verified.', 'jmap_session');
     }
+    const username = z.email().max(320).safeParse(session.username);
+    this.username = username.success ? username.data.toLowerCase() : undefined;
+    this.submissionAvailable = object(account.accountCapabilities[SUBMISSION]);
     this.accountId = accountId; this.apiUrl = safeEndpoint(session.apiUrl);
   }
-  async call(method: string, args: Json, stage: string): Promise<Json> {
-    const response = await this.json(this.apiUrl, stage, { using: [CORE, MAIL], methodCalls: [[method, { accountId: this.accountId, ...args }, 'call']] });
+  async call(method: string, args: Json, stage: string, submission = false): Promise<Json> {
+    const response = await this.json(this.apiUrl, stage, { using: [CORE, MAIL, ...(submission ? [SUBMISSION] : [])], methodCalls: [[method, { accountId: this.accountId, ...args }, 'call']] });
     const results = response.methodResponses;
     if (!Array.isArray(results) || results.length !== 1 || !Array.isArray(results[0]) || results[0].length !== 3)
       throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned an incomplete JMAP method response.');
@@ -119,6 +125,21 @@ export class Jmap {
     }
     if (name !== method || data.accountId !== this.accountId) throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned a mismatched JMAP account or method.');
     return data;
+  }
+  async verifiedSendingAddresses() {
+    const addresses = new Set(this.username ? [this.username] : []);
+    if (!this.submissionAvailable) return addresses;
+    try {
+      const result = await this.call('Identity/get', { ids: null, properties: ['email'] }, 'inbox_zero_reply_identities', true);
+      const { list } = z.object({
+        list: z.array(z.object({ email: z.email().max(320) })).max(100), notFound: z.array(z.string()).length(0),
+      }).parse(result);
+      for (const identity of list) addresses.add(identity.email.toLowerCase());
+    } catch {
+      // The authenticated session address remains known. Additional aliases
+      // are unavailable when Identity/get is outside the existing grant.
+    }
+    return addresses;
   }
   async mailboxes(includeCounts = false): Promise<{ boxes: Map<string, Mailbox>; inbox: string }> {
     const properties = ['id', 'name', 'parentId', 'role', 'myRights', ...(includeCounts ? ['totalEmails'] : [])];

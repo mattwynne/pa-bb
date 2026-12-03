@@ -3,6 +3,7 @@ import { evidence, finding, type recoveryPreview, type reviewRpc } from './revie
 import type { Approval, Archive, ArchiveOutcome, ArchivePlan, Capture, CaptureOutcome, Decision, Finding, MailSource, Scope, Source, ReviewData, ReviewStore, View } from './review-state.ts';
 import { z } from 'zod';
 import type { RelatedMatches, RelatedSearch, RelatedSelection } from './related-contract.ts';
+import { replyOwnsSource } from './reply.ts';
 import { calendarReferenceBlocked } from './reference-calendar.ts';
 import { subscriptionOwnsSource } from './subscriptions.ts';
 
@@ -102,7 +103,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       : item.entry.originals?.find(mail => mail.id === item.archive.plan.emailId)?.subject || 'Fastmail message';
   }
   function captureBlocked(data: ReviewData, accountId: string, sourceIds: string[], decisionId?: string) {
-    return calendarReferenceBlocked(data, accountId, sourceIds) || Object.values(data.captures).some(effect => awaitingEvidence(effect.status) &&
+    return replyOwnsSource(data, accountId, sourceIds) || calendarReferenceBlocked(data, accountId, sourceIds) || Object.values(data.captures).some(effect => awaitingEvidence(effect.status) &&
       (effect.owner.id === decisionId || (data.decisions[effect.owner.id]?.accountId === accountId &&
         sourceIds.some(id => Object.hasOwn(effect.versions, scopedKey(id))))));
   }
@@ -168,9 +169,13 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
           const owner = record(data, account, original.id);
           return { original, mailboxIds: owner?.candidateMailboxIds ?? (owner?.mailboxId ? [owner.mailboxId] : []) };
         }),
+        ...(Object.values(data.replies ?? {}).some(work => work.ref.id === id && work.ref.revision === revision &&
+          work.effects.capture?.write === 'verified') ? { replyVerified: true as const } : {}),
         ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
           state.preview.ref.revision === revision && state.referenceStatus === 'verified' && state.calendarStatus === 'verified' &&
           !state.closed && !state.sourceChanged && !state.referenceDrift) ? { calendarReferenceVerified: true as const } : {}),
+        ...(Object.values(data.replies ?? {}).some(work => work.ref.id === id && work.ref.revision === revision &&
+          work.effects.capture?.write === 'verified') ? { replyVerified: true as const } : {}),
         ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
           state.resolvedRevision === revision) ? { keptAfterCalendar: true as const } : {}),
         ...(captureBlocked(data, accountId, sourceIds, id) ? { recoveryBlocked: true as const } : {}),
