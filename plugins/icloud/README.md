@@ -12,24 +12,35 @@ Follow the [setup and recovery guide](docs/setup.md). No folder syncs until **En
 
 In an authenticated BB session, run `bb icloud folder list --json` to find
 the configured mirror ID. Use `bb icloud folder status --folder-id <id> --json`
-to inspect that mirror. Replace `status` with `pause`, `resume`, or `retry` when
-explicitly authorized to take that action for the selected folder. Agents can
-use `icloud_folder_control` with the same action and exact `folderId`. Mirror
-IDs distinguish even folders with identical names, including Obsidian mirrors.
+to inspect that mirror. The CLI supports `pause`, `resume`, `retry`, and
+`continue-interrupted`. Each requires the user's explicit request for the
+exact folder and action. Agents use `icloud_folder_control` with the exact
+`folderId` and the matching action (`continue_interrupted` for continuation).
+Mirror IDs distinguish even folders with identical names.
 
 Pause lets an active sync finish and stops future scheduling. Resume requires
 an initialized folder that is paused or waiting for explicit Resume after
 reconnection. Retry applies to an eligible initialized failed mirror. If an
 ordinary automatic retry is already scheduled, use Pause first to take manual
 control. Resolve capacity or configuration issues before requesting Retry.
-Initialization and rebuild blockers require their respective Settings actions.
 
-An accepted action reports the resulting phase, enablement, failure and blocker.
-A retry can finish with a failed phase, and a paused folder can still show a
-running phase while its current sync finishes. For an unconfirmed action,
-inspect status and Settings before repeating. The `folder_control/<action>`
-diagnostic records a bounded failure category. Sync failures continue to use
-the existing stage and run diagnostics.
+`bb icloud folder continue-interrupted --folder-id <id> --json` uses the same
+recovery operation as **Continue interrupted sync** in Settings. An initialized
+failed mirror with a `rebuild` blocker can enter the checks. Continuation
+requires verified saved checkpoints and conflict-copy evidence before launching
+one ordinary sync. A native resync-required abort with no saved overlay heads
+fails that evidence check and stays stopped. Scheduling retains its prior
+setting. Creating a fresh mirror, forcing resync and choosing conflict versions
+are separate from this action. Use Settings to inspect initial setup blockers.
+
+`ok: true` (CLI exit 0) means the control returned a folder status. A retry or
+continuation can return `phase: failed`, and Pause can return `phase: running`
+while an admitted sync finishes. For successful continuation, look for `ready`
+or `paused`, a clear failure and blocker, and a recorded `lastSuccess` for that
+run. A refused control returns `ok: false` with a bounded error code. If dispatch
+is uncertain, read status for the same mirror before taking further action.
+Never repeat automatically. The `folder_control/<action>` diagnostic records a
+bounded failure category. Sync failures use the existing stage and run diagnostics.
 
 ## Local-path maintenance
 

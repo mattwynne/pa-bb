@@ -45,8 +45,17 @@ maintenance-capable code loaded while the hold is active.
 
 ## Per-folder controls
 
-For a subsequent user-requested per-folder action, use `icloud_folder_control`
-or `bb icloud folder <status|pause|resume|retry> --folder-id <id> --json`.
-Resolve the exact mirror ID using `icloud_list_local_folders` or
-`bb icloud folder list --json`. Report the returned phase and any failure or
-blocker. Inspect the resulting status to determine whether sync succeeded.
+Use `icloud_folder_control` or
+`bb icloud folder <status|pause|resume|retry|continue-interrupted> --folder-id <id> --json`.
+Resolve the exact mirror ID using `icloud_list_local_folders` or `bb icloud folder list --json`.
+Every change requires the user's explicit request for the exact folder and action.
+
+The agent action `continue_interrupted` is Settings’ **Continue interrupted
+sync** for an initialized failed mirror with a `rebuild` blocker. The saved
+checkpoint and conflict-copy checks still apply. A folder with a native
+resync-required abort and no saved overlay heads stays stopped. Fresh mirrors,
+forced resync and conflict selection require separate actions.
+
+Report phase, failure, blocker and `lastSuccess`. An accepted action can return
+a failed phase. If dispatch is uncertain, read `status` for the same mirror
+before taking further action. Never automatically repeat a continuation.

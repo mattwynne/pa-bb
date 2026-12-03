@@ -13,6 +13,9 @@ const mirror = (id: string, state: Partial<Mirror> = {}): Mirror => ({
   id, folder: { id: privateData, name: 'Same folder name', ancestors: [privateData] },
   initialized: true, enabled: false, phase: 'paused', failure: null, blocker: null, lastSuccess: null, ...state,
 });
+const interrupted = (id: string, state: Partial<Mirror> = {}) => mirror(id, {
+  phase: 'failed', failure: 'recovery_required', blocker: 'rebuild', ...state,
+});
 
 async function fixture(mirrors: Mirror[], connected = true) {
   const host = createFakePluginHost({ pluginId: 'icloud' });
@@ -97,10 +100,15 @@ test('Pause returns the running phase until an admitted sync finishes', async ()
 });
 
 test('ambiguous configured IDs refuse reads and changes', async () => {
-  const f = await fixture([mirror('duplicate'), mirror('duplicate')]);
+  const f = await fixture([interrupted('duplicate'), interrupted('duplicate')]);
   try {
+    let continuations = 0;
+    Object.assign(f.provider, { continueInterrupted: async () => { continuations++; } });
     assert.equal((await f.cli('status', 'duplicate')).value.error.code, 'invalid_selection');
     assert.equal((await f.agent('resume', 'duplicate')).error.code, 'invalid_selection');
+    assert.equal((await f.agent('continue_interrupted', 'duplicate')).error.code, 'invalid_selection');
+    await assert.rejects(f.behavior.callRpc('continueInterrupted', { id: 'duplicate' }));
+    assert.equal(continuations, 0);
     assert.equal(f.provider.synced, 0);
     assert.ok(f.repository.value.mirrors.every(item => !item.enabled));
   } finally { await f.close(); }
@@ -115,8 +123,11 @@ test('folder controls respect holds, retained copies, and action eligibility', a
     mirror('critical', { phase: 'failed', failure: 'recovery_required', blocker: 'rebuild' }),
     mirror('reconnect', { phase: 'failed', failure: 'authentication', blocker: 'reconnect' }),
     mirror('scheduled', { enabled: true, phase: 'failed', failure: 'sync_failed' }),
+    interrupted('initializing', { initialized: false }),
   ]);
   try {
+    let continuations = 0;
+    Object.assign(f.provider, { continueInterrupted: async () => { continuations++; } });
     const before = structuredClone(f.repository.value.mirrors);
     for (const [action, id, code] of [
       ['pause', 'retained', 'invalid_selection'],
@@ -126,20 +137,31 @@ test('folder controls respect holds, retained copies, and action eligibility', a
       ['retry', 'critical', 'recovery_required'],
       ['retry', 'reconnect', 'recovery_required'],
       ['retry', 'scheduled', 'busy'],
+      ['continue_interrupted', 'Same folder name', 'invalid_selection'],
+      ['continue_interrupted', 'retained', 'invalid_selection'],
+      ['continue_interrupted', 'initializing', 'recovery_required'],
+      ['continue_interrupted', 'paused', 'recovery_required'],
+      ['continue_interrupted', 'reconnect', 'recovery_required'],
+      ['continue_interrupted', 'scheduled', 'recovery_required'],
     ]) {
       assert.equal((await f.agent(action, id)).error.code, code);
     }
     assert.deepEqual(f.repository.value.mirrors, before);
     assert.equal((await f.cli('resume', 'paused', AbortSignal.abort())).value.error.code, 'busy');
+    assert.equal((await f.cli('continue-interrupted', 'critical', AbortSignal.abort())).value.error.code, 'busy');
     assert.equal((await f.behavior.runCli(['maintenance', 'pause', '--run-id', runId])).exitCode, 0);
     assert.equal((await f.agent('resume', 'paused')).error.code, 'busy');
     assert.equal((await f.agent('retry', 'failed')).error.code, 'busy');
+    assert.equal((await f.agent('continue_interrupted', 'critical')).error.code, 'busy');
+    await assert.rejects(f.behavior.callRpc('continueInterrupted', { id: 'critical' }), /operation/);
     assert.equal((await f.cli('pause', 'scheduled')).value.folder.retryPending, false);
     assert.equal((await f.behavior.runCli(['maintenance', 'restore', '--run-id', runId])).exitCode, 0);
     assert.equal((await f.agent('status', 'scheduled')).folder.enabled, false);
     await f.behavior.callRpc('pause', { updateJob: runId }, updater);
     assert.equal((await f.agent('resume', 'paused')).error.code, 'busy');
     assert.equal((await f.agent('retry', 'failed')).error.code, 'busy');
+    assert.equal((await f.agent('continue_interrupted', 'critical')).error.code, 'busy');
+    await assert.rejects(f.behavior.callRpc('continueInterrupted', { id: 'critical' }), /operation/);
     await f.behavior.callRpc('enable', { updateJob: runId }, updater);
     assert.equal((await f.agent('resume', 'reconnect')).folder.phase, 'ready');
     assert.equal((await f.agent('status', 'scheduled')).folder.failure, 'sync_failed');
@@ -149,6 +171,82 @@ test('folder controls respect holds, retained copies, and action eligibility', a
     assert.equal(retried.value.folder.failure, null);
     assert.equal(f.provider.prepared, 0);
     assert.equal(f.provider.synced, 2);
+    assert.equal(continuations, 0);
+  } finally { await f.close(); }
+});
+
+test('agent, CLI and Settings dispatch the guarded continuation once per request', async () => {
+  const f = await fixture([interrupted('agent'), interrupted('cli', { enabled: true }), interrupted('settings')]);
+  let enter!: () => void, finish!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  const calls: string[] = [];
+  Object.assign(f.provider, { continueInterrupted: async (target: Mirror) => {
+    calls.push(target.id);
+    assert.equal(target.phase, 'running');
+    assert.equal(target.blocker, 'rebuild');
+    if (target.id === 'agent') { enter(); await release; }
+  } });
+  const pending = f.agent('continue_interrupted', 'agent');
+  try {
+    await Promise.race([entered, pending]);
+    const status = (await f.agent('status', 'agent')).folder;
+    assert.equal(status.phase, 'running');
+    assert.equal(status.recovering, true);
+    assert.equal(status.lastSuccess, null);
+    assert.equal((await f.cli('continue-interrupted', 'agent')).value.error.code, 'busy');
+    await assert.rejects(f.behavior.callRpc('continueInterrupted', { id: 'settings' }), /operation/);
+    finish();
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.equal(result.action, 'continue_interrupted');
+    assert.equal(result.folder.phase, 'paused');
+    assert.equal(result.folder.enabled, false);
+    assert.equal(result.folder.blocker, null);
+    assert.equal(result.folder.failure, null);
+    assert.ok(result.folder.lastSuccess);
+    assert.deepEqual((await f.agent('status', 'agent')).folder, result.folder);
+    assert.equal((await f.agent('continue_interrupted', 'agent')).error.code, 'recovery_required');
+
+    const cli = await f.cli('continue-interrupted', 'cli');
+    assert.equal(cli.code, 0);
+    assert.equal(cli.value.folder.phase, 'ready');
+    assert.equal(cli.value.folder.enabled, true);
+    const settings = await f.behavior.callRpc('continueInterrupted', { id: 'settings' }) as { mirrors: Mirror[] };
+    assert.equal(settings.mirrors.find(item => item.id === 'settings')?.phase, 'paused');
+    assert.deepEqual(calls, ['agent', 'cli', 'settings']);
+    assert.equal(f.provider.prepared, 0);
+    assert.equal(f.provider.synced, 0);
+  } finally { finish(); await pending; await f.close(); }
+});
+
+test('failed continuation reports the rebuild fence and preserves the previous success time', async () => {
+  const lastSuccess = '2025-01-01T00:00:00.000Z';
+  const f = await fixture([interrupted('critical', { lastSuccess })]);
+  try {
+    assert.equal((await f.agent('continue_interrupted', 'critical')).error.code, 'recovery_required', 'provider without continuation support');
+    let continuations = 0;
+    Object.assign(f.provider, { continueInterrupted: async () => {
+      continuations++;
+      throw Object.assign(new CloudError('recovery_required'), { message: privateData, cause: { token: privateData } });
+    } });
+    const attempted = await f.cli('continue-interrupted', 'critical');
+    assert.equal(attempted.code, 0);
+    assert.equal(attempted.value.ok, true);
+    assert.equal(attempted.value.folder.phase, 'failed');
+    assert.equal(attempted.value.folder.failure, 'recovery_required');
+    assert.equal(attempted.value.folder.blocker, 'rebuild');
+    assert.equal(attempted.value.folder.lastSuccess, lastSuccess);
+    assert.equal(attempted.value.folder.retryPending, false);
+    assert.deepEqual((await f.agent('status', 'critical')).folder, attempted.value.folder);
+    await f.behavior.runSchedule('selected-folder-sync');
+    assert.equal(continuations, 1);
+    assert.equal(f.provider.synced, 0);
+    assert.equal(f.provider.prepared, 0);
+    const logs = JSON.stringify(f.inspection.logEntries);
+    assert.match(logs, /iCloud folder_control\/continue_interrupted recovery_required/);
+    assert.match(logs, /iCloud sync\/checking recovery_required/);
+    assert.doesNotMatch(logs, new RegExp(privateData));
   } finally { await f.close(); }
 });
 
@@ -182,9 +280,10 @@ test('refusals, persistence errors, and sync failures keep diagnostics bounded',
     assert.doesNotMatch(logs, new RegExp(privateData));
   } finally { await f.close(); }
 
-  const disconnected = await fixture([mirror('paused')], false);
+  const disconnected = await fixture([mirror('paused'), interrupted('critical')], false);
   try {
     assert.equal((await disconnected.agent('resume', 'paused')).error.code, 'authentication');
+    assert.equal((await disconnected.agent('continue_interrupted', 'critical')).error.code, 'authentication');
     assert.equal((await disconnected.cli('pause', 'paused')).value.folder.phase, 'paused');
   } finally { await disconnected.close(); }
 });

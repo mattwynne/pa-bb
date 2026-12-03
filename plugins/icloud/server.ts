@@ -93,6 +93,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       updatePause.assertUserCanStartSync();
     }, manualOnly);
   });
+  const continueInterruptedFolder = (id: string) => admit(() => {
+    updatePause.assertUserCanStartSync();
+    return sync.continueInterrupted(id);
+  });
   const controlFolder: FolderControl = async ({ action, folderId }, signal) => {
     const target = (snapshot: ReturnType<ICloudSync['status']>) => {
       const matches = snapshot.mirrors.filter(mirror => mirror.id === folderId);
@@ -105,7 +109,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       if (target(before).phase === 'retained' && action !== 'status') throw new CloudError('invalid_selection');
       const snapshot = action === 'pause' ? await updatePause.userPause(folderId, signal)
         : action === 'resume' ? await updatePause.userEnable(folderId, true, signal)
-        : action === 'retry' ? await retryFolder(folderId, true) : before;
+        : action === 'retry' ? await retryFolder(folderId, true)
+        : action === 'continue_interrupted' ? await continueInterruptedFolder(folderId) : before;
       return { ok: true, action, connected: snapshot.connected,
         folder: { ...folderStatus(target(snapshot)), applicationBlocker: runtime?.applicationBlocker(folderId) ?? null } };
     } catch (error) {
@@ -343,7 +348,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       clientOnly(context); return pauseAction(() => updatePause.userEnable(input.id));
     },
     async retry({ id }, context) { clientOnly(context); return action(() => retryFolder(id)); },
-    async continueInterrupted({ id }, context) { clientOnly(context); return action(() => { updatePause.assertUserCanStartSync(); return sync.continueInterrupted(id); }); },
+    async continueInterrupted({ id }, context) { clientOnly(context); return action(() => continueInterruptedFolder(id)); },
     async completeInitialRegistration({ id }, context) { clientOnly(context); return action(() => { updatePause.assertUserCanStartSync(); return sync.completeInitialRegistration(id); }); },
     async rebuild({ id }, context) { clientOnly(context); return action(() => { updatePause.assertUserCanStartSync(); return sync.rebuild(id); }); },
     async pause(input, context) {
@@ -453,8 +458,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
   });
   bb.agents.registerTool({ name: 'icloud_list_local_folders', description: 'List initialized iCloud folders, local file availability and last cloud sync. Paused or disconnected cloud delivery does not revoke sound local access. Never ask for Apple credentials in chat.', parameters: z.object({}),
     async execute() { return { content: [{ type: 'text' as const, text: JSON.stringify(await inventory()) }] }; } });
-  bb.agents.registerTool({ name: 'icloud_folder_control', description: 'Read status or explicitly pause, resume, or retry one configured iCloud folder by exact mirror ID. Use icloud_list_local_folders to resolve initialized mirror IDs.',
-    instructions: 'Use pause, resume or retry only at the user’s explicit request for that folder. Inspect the resulting phase, failure and blocker. An accepted request alone does not establish sync success. For uncertain outcomes, inspect status before any repeat.',
+  bb.agents.registerTool({ name: 'icloud_folder_control', description: 'Read status or explicitly pause, resume, retry, or continue interrupted sync for one configured iCloud folder by exact mirror ID. Use icloud_list_local_folders to resolve initialized mirror IDs.',
+    instructions: 'Mutations require the user’s explicit request for the exact folder and action. Use continue_interrupted for Settings’ Continue interrupted sync on an initialized failed mirror with a rebuild blocker. It uses the existing evidence checks. Fresh mirrors, forced resync and conflict selection are outside this action. Inspect phase, failure, blocker and lastSuccess. An accepted request alone does not establish sync success. If dispatch is uncertain, read status for the same mirror before any further action. Never automatically repeat the request.',
     parameters: folderControlInput,
     async execute(input, { signal }) {
       const result = await controlFolder(input, signal);

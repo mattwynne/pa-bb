@@ -2,7 +2,7 @@ import { cliCommand, PluginCliError } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { Failure, MirrorStatus } from '../core/ports.ts';
 
-const actions = ['status', 'pause', 'resume', 'retry'] as const;
+const actions = ['status', 'pause', 'resume', 'retry', 'continue_interrupted'] as const;
 export const folderControlInput = z.object({
   action: z.enum(actions),
   folderId: z.string().min(1).max(128),
@@ -52,5 +52,6 @@ export function folderCommands(control: FolderControl, list: () => object) {
     'folder pause': operation('pause', 'Pause scheduling for one iCloud folder and allow any running sync to finish.'),
     'folder resume': operation('resume', 'Resume an initialized, paused or reconnected iCloud folder.'),
     'folder retry': operation('retry', 'Retry an eligible failed iCloud folder using ordinary sync checks.'),
+    'folder continue-interrupted': operation('continue_interrupted', 'Continue an initialized failed folder with a rebuild blocker. Requires an explicit request for this exact folder.'),
   };
 }

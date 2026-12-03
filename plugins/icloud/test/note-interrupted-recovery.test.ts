@@ -72,6 +72,27 @@ test('verified sole BB copy stays held and fenced until a complete pair is captu
   } finally { released.release(); await f.close(); }
 });
 
+test('a native rebuild blocker with no overlay heads refuses continuation before launching rclone', { skip: !linux }, async () => {
+  const f = await fixture();
+  try {
+    await writeFile(join(f.local, 'Note.md'), 'Existing file');
+    f.runtime.worker.run = async () => { throw new CloudError('recovery_required'); };
+    await assert.rejects(f.runtime.run(f.args), { category: 'recovery_required' });
+    f.fence();
+    assert.deepEqual(f.runtime.overlay.pending(), []);
+
+    let checks = 0, launches = 0;
+    const checkCopies = f.runtime.overlay.interruptedCopies.bind(f.runtime.overlay);
+    f.runtime.overlay.interruptedCopies = (...args) => { checks++; return checkCopies(...args); };
+    f.runtime.worker.run = async () => { launches++; return ''; };
+    await assert.rejects(f.runtime.continueInterrupted(f.args), { category: 'recovery_required' });
+    assert.equal(checks, 1);
+    assert.equal(launches, 0);
+    assert.equal(f.state.mirrors[0].blocker, 'rebuild');
+    assert.equal(await readFile(join(f.local, 'Note.md'), 'utf8'), 'Existing file');
+  } finally { await f.close(); }
+});
+
 for (const variant of ['changed_bytes', 'ambiguous_copies', 'missing_pair', 'canonical_D', 'late_canonical_D', 'journal', 'binding', 'checkpoint_history', 'marker', 'account', 'retained', 'uninitialized', 'stronger_blocker'] as const) test(`interrupted continuation rejects ${variant} without retiring any head or fabricating deletion`, { skip: !linux }, async () => {
   const f = await fixture(); let invoked = 0;
   try {
