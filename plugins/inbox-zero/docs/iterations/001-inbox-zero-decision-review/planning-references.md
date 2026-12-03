@@ -8,11 +8,11 @@ The [original chart](https://mattwynne.github.io/email-tools/) reads a [newline-
 
 ## Archive-history investigation
 
-The current Fastmail MCP tools expose receipt time and present folder membership. The supported JMAP mail reads and MsgVault label records do not expose when a particular message entered Archive. Fastmail-specific JMAP extension support is unknown. The investigation used the existing authorized interfaces and required no additional access.
+The account-scoped JMAP probe resolved the system Archive by role, counted current messages without collapsing threads, and requested per-mailbox `addedDates` for a small sample. The authenticated session did not advertise the [Cyrus mail extension](https://github.com/cyrusimap/cyrus-imapd/blob/master/imap/jmap_mail.c). The provider rejected the property with `invalidArguments`. There were no returned dates to validate against internal-date fallbacks or compare with confirmed move times. Present membership and receipt time alone do not establish past membership.
 
-The pinned NDJSON export contains no Archive counts. Preserve those historical gaps. Use scheduled read-only observations for Archive stock. A difference between consecutive observations is net change, including any mail removed in the interval. Received dates describe the age of mail in Archive. They cannot date the archive moves.
+A search of the tracked count export’s revision history found no Archive field. Six messages with independent Inbox Zero archive-action receipts were checked by ID. All were found, and none was a current member of the system Archive. The receipts record removal from Inbox/Screener while retaining other labels. They cannot supply counts for the historical sample timestamps.
 
-Four dated Inbox Zero decision notes contain independently verified BB-driven archive receipts and can serve as a small validation source for future evidence. They cover only those verified BB moves and cannot reconstruct general history.
+Keep historical Archive values unknown until a dated Archive stock snapshot, a membership-event history, or validated per-mailbox entry dates become available. Counts reconstructed from dated entries of surviving members would need separate provenance and explicit lower-bound labeling. Direct live measurements retain precedence.
 
 ## Research and trial questions
 
