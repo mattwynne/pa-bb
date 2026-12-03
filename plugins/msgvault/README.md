@@ -4,8 +4,6 @@ Archive mail from selected Google Workspace Gmail accounts and the authenticated
 
 ## Setup
 
-If BB already lists an installation with ID `email`, follow the [archive migration runbook](migration/README.md) before installing `msgvault`. The separate registration starts with its own archive directory.
-
 1. The [Docker image](../../docker/README.md) includes BB 0.50.1 and MsgVault 0.26.0. For another installation, install [MsgVault 0.26](https://github.com/kenn-io/msgvault/releases) on the BB server and use BB 0.50.1 or later. The `msgvault` executable must be on the BB service’s PATH. Existing Docker homes may still need a BB update through its native controls; replacing the image does not replace the home's installed BB. This integration is tested with MsgVault 0.26.0.
 2. Update the Google Workspace and Fastmail plugins to versions that support MsgVault archive reads. For Gmail, connect the Google account in [Google Workspace](../google-workspace/README.md) settings. For Fastmail, configure the [JMAP mail API token](../fastmail/docs/setup.md) in Fastmail Configuration. The Fastmail sending aliases and its MCP connection identify a different surface and cannot authorize this archive.
 3. Install MsgVault from the PA for BB marketplace and open its settings in BB. Choose **Index account** for each mailbox to copy. BB starts a scan and continues in the background in bounded batches. Use **Scan now** to request another pass or resume from the saved position.
@@ -29,7 +27,3 @@ Existing mail tools remain available:
 - `email_read` reads plain text from a search result using its account key and numeric message ID.
 
 BB logs fixed discovery, indexing, and MsgVault failure categories. For a provider failure, check the upstream plugin’s bounded archive diagnostic. A successful scan records the end of a provider traversal and does not establish that the live mailbox has stayed unchanged.
-
-## Installed ID migration
-
-The package is `bb-plugin-msgvault` and the marketplace and installed ID are `msgvault`. Stock BB keeps the legacy `email` registration and its provider scan state until you migrate it. The [migration runbook](migration/README.md) covers verification, rollback, and optional retirement of the legacy registration. The six agent tool names stay the same.

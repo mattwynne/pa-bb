@@ -41,7 +41,7 @@
     {
       "id": "msgvault",
       "displayName": "MsgVault",
-      "description": "Archive and search Gmail and Fastmail mail. Existing email installations need an archive migration before installing this entry.",
+      "description": "Archive and search selected Gmail and Fastmail accounts with MsgVault on the BB server.",
       "icon": "Mail",
       "tags": ["email", "gmail", "fastmail", "search", "archive"],
       "author": { "name": "Matt Wynne", "github": "mattwynne" },
