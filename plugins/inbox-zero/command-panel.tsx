@@ -224,7 +224,9 @@ export function CommandRecovery({ refresh, onChanged }: { refresh: string; onCha
   async function recover(operationId: string, proof?: string) {
     setBusy(true); setError(false);
     try {
-      const result = await rpc.call('reviewCommandRecovery', { operationId, action: proof ? 'close' : 'check', proof });
+      const result = await rpc.call('reviewCommandRecovery', proof
+        ? { operationId, action: 'close', proof }
+        : { operationId, action: 'check' });
       setChecked(result);
       setRows(await rpc.call('reviewCommandOutstanding', null));
       await onChanged();
