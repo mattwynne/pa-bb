@@ -134,7 +134,7 @@ export default function plugin(bb: BbPluginApi, ports: {
     instructions: 'Use only when the user explicitly requests an unsubscribe for the exact source message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or account ID. Do not pass a sender address or thread ID as a message ID. Report the returned status and method. If in progress, link the child with @thread:<childThreadId> and let BB deliver its result. Treat a request sent or unverified outcome as potentially applied. For manual_confirmation, report the HTTP status and response class if available and suggest checking the list subscription manually. Do not replay an unverified request or try another unsubscribe method automatically. For one_click_signature_unverified, relay the receipt guidance and stop. Existing Screener triage instructions govern use in that workflow.',
     parameters: targetSchema,
     async execute(target, context) {
-      const signal = signalFor(context.signal);
+      const signal = AbortSignal.any([context.signal, lifetime.signal]);
       const loaded = await load(target, signal);
       const outcome = 'error' in loaded ? loaded.error : await run(target, loaded, signal,
         key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
