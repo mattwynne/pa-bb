@@ -12,7 +12,8 @@
 .iz-error { color: var(--destructive); }
 .iz-history { gap: 12px; }
 .iz-history-toolbar, .iz-history-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.iz-history-status { justify-content: space-between; min-height: 1.5rem; }
+.iz-history-status { justify-content: space-between; }
+.iz-history-actions { display: flex; gap: 8px; }
 .iz-history-range {
   display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px;
   border: 1px solid var(--border); border-radius: 9px;
@@ -40,7 +41,6 @@
 .iz-history-tile-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; line-height: 1.15; }
 .iz-history-tile-value > strong { font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
 .iz-history-unavailable { font-size: 13px; font-weight: 500; }
-.iz-history-tile-value > abbr { color: var(--muted-foreground); font-size: 11px; text-decoration: none; }
 .iz-history-delta { flex-basis: 100%; }
 .iz-history-chart { display: block; width: 100%; height: 284px; touch-action: pan-y; user-select: none; cursor: crosshair; }
 .iz-history-chart:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: 6px; }

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { folderNames, historyRpc } from './history-contract.ts';
-import { brushBounds, chartValue, exactSample, nearestSample, plotHistory, stackSample, type Folder, type HistoryBounds, type Observation } from './history-chart.ts';
+import { brushBounds, chartValue, exactSample, nearestSample, plotHistory, rangeStartLabel, type Folder, type HistoryBounds } from './history-chart.ts';
 import { addDays, historyBounds, historyRanges, type HistoryRange, vancouverDate, vancouverMidnight, vancouverRepeatedOffset, vancouverTime } from './vancouver.ts';
 
 type Samples = z.infer<typeof historyRpc.historyRead.output>['samples'];
@@ -51,40 +51,14 @@ function timeTicks({ from, to }: Bounds, capacity: number): { at: number; label:
   return ticks;
 }
 
-const estimatedArchive = (sample: Observation) => sample.counts.Archive === null && sample.archiveEstimate !== undefined;
-
-function makePaths(series: ReturnType<typeof plotHistory>['series'], x: (at: number) => number, y: (value: number) => number) {
-  return series.map(({ folder, segments }) => {
-    let area = '';
-    let solid = '';
-    let estimated = '';
-    let gap = '';
-    const dots: { x: number; y: number; key: number }[] = [];
-    type Point = typeof segments[number][number];
-    let previous: Point | undefined;
-    const coordinate = (point: Point, edge: 'top' | 'bottom') => {
-      return x(point.sample.capturedAt).toFixed(2) + ',' + y(point.band[edge]).toFixed(2);
-    };
-    for (const segment of segments) {
-      const first = segment[0];
-      if (previous) gap += 'M' + coordinate(previous, 'top') + 'L' + coordinate(first, 'top');
-      if (segment.length === 1) dots.push({ x: x(first.sample.capturedAt), y: y(first.band.top), key: first.sample.capturedAt });
-      else {
-        const upper = segment.map(point => coordinate(point, 'top'));
-        const lower = segment.map(point => coordinate(point, 'bottom')).reverse();
-        area += 'M' + upper.join('L') + 'L' + lower.join('L') + 'Z';
-        let isEstimate: boolean | undefined;
-        for (let i = 1; i < segment.length; i++) {
-          const estimate = folder === 'Archive' && (estimatedArchive(segment[i - 1].sample) || estimatedArchive(segment[i].sample));
-          const edge = (estimate === isEstimate ? '' : 'M' + upper[i - 1]) + 'L' + upper[i];
-          if (estimate) estimated += edge;
-          else solid += edge;
-          isEstimate = estimate;
-        }
-      }
-      previous = segment[segment.length - 1];
-    }
-    return { folder, area, solid, estimated, gap, dots };
+function makePaths(stacks: ReturnType<typeof plotHistory>['stacks'], folders: readonly Folder[],
+  x: (at: number) => number, y: (value: number) => number) {
+  if (stacks.length < 2) return [];
+  return folders.map((folder, index) => {
+    const upper = stacks.map(({ sample, bands }) => x(sample.capturedAt).toFixed(2) + ',' + y(bands[index].top).toFixed(2));
+    const lower = stacks.map(({ sample, bands }) => x(sample.capturedAt).toFixed(2) + ',' + y(bands[index].bottom).toFixed(2)).reverse();
+    const line = 'M' + upper.join('L');
+    return { folder, line, area: line + 'L' + lower.join('L') + 'Z' };
   });
 }
 
@@ -114,14 +88,15 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
   const { from, to } = view;
   const daily = (range === '1Y' || range === 'All') && (view === bounds || to - from >= 90 * day);
   const visible = useMemo(() => samples.filter(sample => sample.capturedAt >= from && sample.capturedAt < to), [samples, from, to]);
-  const { axis, points, series, folders, archiveAvailable, deltas } = useMemo(() => plotHistory(visible, shown, daily), [visible, shown, daily]);
+  const { axis, observations, points, stacks, folders, archiveAvailable, deltas } = useMemo(() => plotHistory(visible, shown, daily), [visible, shown, daily]);
   const left = Math.max(42, count.format(axis.max).length * 7 + 12);
   const right = Math.max(left + 1, width - 14);
+  const since = rangeStartLabel(range, view, view !== bounds);
   const { paths, x, y, ticks } = useMemo(() => {
     const x = (at: number) => left + (right - left) * (at - from) / (to - from);
     const y = (value: number) => bottom - (bottom - top) * (Math.max(value, axis.min) - axis.min) / (axis.max - axis.min);
-    return { x, y, paths: makePaths(series, x, y), ticks: timeTicks({ from, to }, Math.max(2, Math.floor((right - left) / 92))) };
-  }, [axis, series, from, to, left, right]);
+    return { x, y, paths: makePaths(stacks, folders, x, y), ticks: timeTicks({ from, to }, Math.max(2, Math.floor((right - left) / 92))) };
+  }, [axis, stacks, folders, from, to, left, right]);
 
   const pinnedIndex = pinned === undefined ? -1 : exactSample(points, pinned);
   const isPinned = pinnedIndex !== -1;
@@ -135,12 +110,11 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
   const index = isPinned ? pinnedIndex : hover === undefined ? points.length - 1 : nearestSample(points, hover);
   const chosen = points[index];
   const inspecting = isPinned || hover !== undefined;
-  const selectedStack = chosen && inspecting ? stackSample(chosen, folders) : null;
+  const selectedStack = inspecting ? stacks[index] : undefined;
   const selection = brush ?? (keyboardStart !== undefined && isPinned ? { start: keyboardStart, end: chosen.capturedAt } : undefined);
-  const local = chosen && vancouverTime(chosen.capturedAt);
-  const offset = chosen && vancouverRepeatedOffset(chosen.capturedAt, local);
-  const status = chosen ? (isPinned ? 'Pinned' : inspecting ? 'Inspecting' : 'Latest') +
-    ' · ' + local + ' Vancouver' + (offset ? ' (' + offset + ')' : '') : '';
+  const local = selectedStack && vancouverTime(selectedStack.sample.capturedAt);
+  const offset = selectedStack && vancouverRepeatedOffset(selectedStack.sample.capturedAt, local);
+  const status = local ? (isPinned ? 'Pinned · ' : '') + local + ' Vancouver' + (offset ? ' (' + offset + ')' : '') : '';
 
   function toggle(folder: Folder) {
     const keepArchive = !archiveAvailable && shown.includes('Archive');
@@ -155,7 +129,7 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
   }
 
   function zoomBetween(start: number, end: number) {
-    const next = brushBounds(visible, view, start, end);
+    const next = brushBounds(observations, view, start, end);
     if (!next) return;
     setZoom(next);
     clearSelection();
@@ -169,17 +143,6 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
   }
 
   return <>
-    <div className="iz-history-status">
-      <p className="iz-history-time">{status}</p>
-      <span className="iz-history-sr" role="status">
-        {isPinned && status + folders.map(folder => {
-          const value = chartValue(chosen, folder);
-          return ', ' + folder + ' ' + (value === null ? 'unavailable' : count.format(value)) +
-            (folder === 'Archive' && estimatedArchive(chosen) ? ' estimated' : '');
-        }).join('')}
-      </span>
-      {zoom && <button className="iz-history-reset" onClick={() => { setZoom(undefined); clearSelection(); node.current?.focus(); }}>Reset zoom</button>}
-    </div>
     <div className="iz-history-tiles" role="group" aria-label="Folders">
       {folderNames.map((folder, i) => {
         const enabled = folders.includes(folder);
@@ -192,8 +155,7 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
           <span className="iz-history-folder"><span aria-hidden="true" style={{ backgroundColor: colors[folder] }} />{folder}</span>
           <span id={'iz-history-value-' + folder} className="iz-history-tile-value">
             <strong>{unavailable ? <span className="iz-history-unavailable">Unavailable</span> : value === null ? <span aria-label="Unavailable">—</span> : count.format(value)}</strong>
-            {folder === 'Archive' && chosen && estimatedArchive(chosen) && <abbr title="Estimate">est.</abbr>}
-            {delta !== null && <span className="iz-history-delta">{signed.format(delta)} in range</span>}
+            {delta !== null && <span className="iz-history-delta">{signed.format(delta).replace('-', '−')} since {since}</span>}
           </span>
         </button>;
       })}
@@ -255,12 +217,7 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
           <text className="iz-history-axis" x={left - 8} y={y(value)} textAnchor="end" dy="0.35em">{count.format(value)}</text>
         </g>)}
         {paths.map(path => <path key={path.folder} d={path.area} fill={colors[path.folder]} fillOpacity=".28" />)}
-        {paths.map(({ folder, solid, estimated, gap, dots }) => <g key={folder} stroke={colors[folder]} fill="none" strokeWidth="1.6">
-          <path d={solid} />
-          <path d={estimated} strokeDasharray="5 4" />
-          <path d={gap} strokeDasharray="2 5" opacity=".45" />
-          {dots.map(dot => <circle key={dot.key} cx={dot.x} cy={dot.y} r="2" fill={colors[folder]} stroke="none" />)}
-        </g>)}
+        {paths.map(({ folder, line }) => <path key={folder} d={line} stroke={colors[folder]} fill="none" strokeWidth="1.6" />)}
         {axis.min > 0 && <path className="iz-history-break" d={`M${left - 4} ${bottom + 3} l3 -6 l3 6 l3 -6`} />}
         {ticks.map(({ at, label, offset }) => {
           const px = x(at);
@@ -278,9 +235,17 @@ function FolderGraph({ samples, range, bounds, shown, setShown }: {
         </g>}
       </g>
     </svg>
-    {series.every(({ segments }) => !segments.length) && <p role="status" className="iz-history-note">No plottable observations for the selected folders in this range.</p>}
-    {folders.includes('Archive') && visible.some(estimatedArchive) &&
-      <p className="iz-history-note">The dashed Archive edge shows reconstructed estimates.</p>}
+    {(status || zoom) && <div className="iz-history-status">
+      {status && <p className="iz-history-time">{status}</p>}
+      <div className="iz-history-actions">
+        {isPinned && <button className="iz-history-reset" onClick={() => { clearSelection(); node.current?.focus(); }}>Unpin</button>}
+        {zoom && <button className="iz-history-reset" onClick={() => { setZoom(undefined); clearSelection(); node.current?.focus(); }}>Reset zoom</button>}
+      </div>
+    </div>}
+    <span className="iz-history-sr" role="status">
+      {isPinned && status + folders.map(folder => ', ' + folder + ' ' + count.format(chartValue(chosen, folder)!)).join('')}
+    </span>
+    {!points.length && <p role="status" className="iz-history-note">No plottable observations for the selected folders in this range.</p>}
   </>;
 }
 

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { parseHistory, samplePeriod } from '../history-contract.ts';
 import { folderHistory, registerFolderHistory } from '../history.ts';
 import { historyBounds, rangeStart, vancouverDate, vancouverMidnight, vancouverRepeatedOffset, vancouverTime } from '../vancouver.ts';
-import { brushBounds, chartValue, countAxis, exactSample, nearestSample, plotHistory, rangeDeltas, stackSample } from '../history-chart.ts';
+import { brushBounds, chartValue, countAxis, exactSample, nearestSample, plotHistory, rangeDeltas, rangeStartLabel, stackSample } from '../history-chart.ts';
 
 const accountId = 'u10203040';
 const capturedAt = Date.parse('2026-11-01T12:00:00Z');
@@ -96,19 +96,22 @@ test('stacks visible folders in order and rounds the minimum Archive down to a l
   assert.deepEqual(countAxis(20042, 20042), { min: 20042, max: 20043, ticks: [20042, 20043] });
 });
 
-test('joins daily reconstruction to live sampling while only the dependent bands split on a null', () => {
-  const points = [reconstructed(-7 * day, 20012), reconstructed(-6 * day, 20016),
-    reconstructed(-day, 20035), chartRow(0), chartRow(samplePeriod), chartRow(3 * samplePeriod),
-    chartRow(4 * samplePeriod, { Feed: null }), chartRow(5 * samplePeriod), chartRow(10 * samplePeriod)];
-  const plot = plotHistory(points, folders, false);
-  const runs = folder => plot.series.find(series => series.folder === folder)
-    .segments.map(segment => segment.map(point => points.indexOf(point.sample)));
-  for (const folder of ['Archive', 'Paperwork']) assert.deepEqual(runs(folder), [[0, 1], [2, 3, 4, 5, 6, 7], [8]]);
-  for (const folder of ['Feed', 'Inbox', 'Screener']) assert.deepEqual(runs(folder), [[0, 1], [2, 3, 4, 5], [7], [8]]);
-  assert.equal(stackSample(points[2], folders).bands[0].top, 20035);
-  assert.deepEqual(stackSample(points[6], folders).bands, [{ bottom: 0, top: 20042 }, { bottom: 20042, top: 20152 }]);
-  assert.deepEqual(plotHistory([chartRow(0), chartRow(4 * samplePeriod)], folders, false)
-    .series[0].segments.map(run => run.length), [1, 1]);
+test('skips incomplete samples and keeps complete samples across outages and estimates in one ordered stack', () => {
+  const estimated = reconstructed(-7 * day, 20012);
+  const measured = chartRow(0);
+  const missingFeed = chartRow(samplePeriod, { Feed: null });
+  const later = chartRow(2 * samplePeriod);
+  const missingArchive = chartRow(3 * samplePeriod, { Archive: null });
+  const samples = [estimated, measured, missingFeed, later, missingArchive];
+  const plot = plotHistory(samples, folders, false);
+  assert.deepEqual(plot.points, [estimated, measured, later]);
+  assert.deepEqual(plot.stacks.map(stack => stack.sample), plot.points);
+  assert.equal(plot.stacks[0].bands[0].top, 20012);
+  assert.equal(nearestSample(plot.points, missingFeed.capturedAt), 1);
+  assert.equal(exactSample(plot.points, missingFeed.capturedAt), -1);
+  assert.equal(stackSample(missingFeed, folders), null);
+  assert.deepEqual(plotHistory(samples, folders.filter(folder => folder !== 'Feed'), false).points,
+    [estimated, measured, missingFeed, later]);
 });
 
 test('uses a zero baseline when Archive is unavailable, and falls back if Archive was the only selection', () => {
@@ -118,22 +121,32 @@ test('uses a zero baseline when Archive is unavailable, and falls back if Archiv
     assert.equal(plot.archiveAvailable, false);
     assert.equal(plot.axis.min, 0);
     assert.deepEqual(plot.folders, folders.slice(1));
-    assert.deepEqual(plot.series[0].segments[0][0].band, { bottom: 0, top: 110 });
+    assert.deepEqual(plot.stacks[0].bands[0], { bottom: 0, top: 110 });
   }
   assert.ok(plotHistory([reconstructed(0, 20042)], folders, false).archiveAvailable);
 });
 
-test('keeps the most usable representative per Vancouver day and splits runs at omitted raw gaps', () => {
+test('keeps the latest complete representative per Vancouver day', () => {
   const live = ['2026-12-01T06:30Z', '2026-12-01T06:45Z', '2026-12-01T07:00Z', '2026-12-01T07:15Z',
     '2026-12-02T06:45Z', '2026-12-02T07:00Z'].map((iso, i) =>
     chartRow(Date.parse(iso) - capturedAt, i === 1 || i === 4 ? { Feed: null } : {}));
   const historical = reconstructed(live[0].capturedAt - capturedAt - 1, 20000);
   const plot = plotHistory([historical, ...live], folders, true);
   assert.deepEqual(plot.points, [historical, live[0], live[3], live[5]]);
-  const runs = folder => plot.series.find(series => series.folder === folder).segments.map(run => run.map(point => point.sample));
-  assert.deepEqual(runs('Archive'), [[historical, live[0], live[3]], [live[5]]]);
-  assert.deepEqual(runs('Feed'), [[historical, live[0]], [live[3]], [live[5]]]);
+  assert.deepEqual(plot.stacks.map(stack => stack.sample), plot.points);
+  assert.deepEqual(plot.observations, [historical, live[0], live[2], live[3], live[5]]);
   assert.deepEqual(plotHistory([], folders, true).points, []);
+});
+
+test('formats the range start in Vancouver for each preset and uses the zoomed start while zoomed', () => {
+  const from = Date.parse('2026-11-26T17:30Z');
+  const view = { from, to: from + day };
+  for (const range of ['All', '1Y']) assert.equal(rangeStartLabel(range, view, false), 'Nov 2026');
+  for (const range of ['1W', '1M', '3M']) assert.equal(rangeStartLabel(range, view, false), '26 Nov');
+  assert.equal(rangeStartLabel('24h', view, false), '10:30');
+  assert.equal(rangeStartLabel('All', { from: from + 3600000, to: view.to }, true), '11:30');
+  assert.equal(rangeStartLabel('1Y', { from, to: from + 7 * day }, true), '26 Nov');
+  assert.equal(rangeStartLabel('All', { from: Date.parse('2026-12-01T06:30Z'), to: view.to }, false), 'Nov 2026');
 });
 
 test('an exact pin survives refresh only while the same observation is visible', () => {
@@ -262,7 +275,7 @@ test('calibrates distinct-email estimates across pages of the bound series, pres
     assert.deepEqual(samples.map(s => s.counts.Archive), [null, null, counts.Archive]);
     assert.deepEqual(samples.map(s => s.archiveEstimate), [2, 3, undefined]);
     assert.equal(chartValue(samples[1], 'Archive'), 3);
-    assert.deepEqual(stackSample(samples[1], folders).bands, [{ bottom: 0, top: 3 }]);
+    assert.deepEqual(stackSample(samples[1], ['Archive']).bands, [{ bottom: 0, top: 3 }]);
     assert.equal(history.read({ ...range, from: times[1], limit: 1 }).samples[0].archiveLowerBound, 1);
     const raw = history.read({ ...range, source: 'imported' });
     assert.equal(raw.archiveProvenance, undefined);
