@@ -1,4 +1,4 @@
-.iz-review { display: grid; gap: 16px; padding: 16px; max-width: 56rem; }
+.iz-review { display: grid; grid-template-columns: minmax(0, 1fr); box-sizing: border-box; gap: 16px; padding: 16px; max-width: 56rem; }
 .iz-scope, .iz-buttons { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .iz-review label, .iz-card label { display: grid; gap: 5px; min-width: 0; }
 .iz-review label.iz-check { display: flex; align-items: center; }
@@ -24,3 +24,12 @@
 .iz-scope select { width: 100%; min-width: 0; }
 .iz-card h2 { margin: 0; font: inherit; font-weight: 600; }
 .iz-card .iz-buttons button { overflow-wrap: anywhere; }
+.iz-history-canvas { display: block; min-width: 0; width: 100%; height: 260px; color: var(--muted-foreground); }
+.iz-history-legend, .iz-history-values { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.iz-history-legend span { width: 9px; height: 9px; border-radius: 3px; }
+.iz-history-slider { width: 100%; }
+.iz-scope input { width: 100%; min-width: 0; }
+.iz-review details.iz-card { display: block; }
+.iz-review details form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 8px; }
+.iz-review input[type="file"] { box-sizing: border-box; min-width: 0; width: 100%; }
+.iz-review details button { justify-self: start; }

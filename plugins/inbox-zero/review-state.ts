@@ -1,3 +1,5 @@
+import type { Subscription } from './subscription-contract.ts';
+import type { SubscriptionRound } from './subscriptions.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import type { archiveOutcome, archivePlan, finding, original, outcome, proposal, reviewState, scope, source, approval } from './review-contract.ts';
@@ -35,6 +37,7 @@ export type Source = {
   evidence?: MailSource;
   observedVersion?: string;
   retainMail?: true;
+  subscription?: Subscription;
   individualVersion?: string;
   originals?: Original[];
   mailboxId?: string;
@@ -43,6 +46,7 @@ export type Source = {
   standing?: Archive;
 };
 export type ReviewData = {
+  subscriptions?: SubscriptionRound;
   selected: Scope | null; offset: number; round: string; batch: View['batch'];
   visible: string[];
   sources: Record<string, Record<string, Source>>;

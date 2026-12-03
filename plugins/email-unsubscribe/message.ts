@@ -45,6 +45,10 @@ export async function renderMessage(mime: string, mailbox: string) {
   const message = await PostalMime.parse(raw, { maxNestingDepth: 12, maxHeadersSize: 64 * 1024 });
   const header = (name: string) => unique(message.headers.filter(item => item.key === name).map(item => item.value));
   const listHeader = header('list-unsubscribe');
+  const list = /^(.*?)<([A-Za-z0-9][A-Za-z0-9._-]{0,250}\.[A-Za-z0-9][A-Za-z0-9.-]{0,250})>\s*$/
+    .exec(header('list-id')?.trim() ?? '');
+  const listId = list?.[2].length && list[2].length <= 253 ? list[2].toLowerCase() : undefined;
+  const listName = listId && list ? clean(list[1].replace(/[^\x20-\x7e]/g, ' ')).slice(0, 180) : undefined;
   // RFC 2369 encloses each URI in angle brackets. Commas inside URIs are data.
   const headerLinks = [...(listHeader ?? '').matchAll(/<([^<>]+)>/g)].map(match => match[1]!);
   // Some senders omit brackets. Split off a new URI only when another scheme
@@ -79,11 +83,21 @@ export async function renderMessage(mime: string, mailbox: string) {
   // providers may wrap the same footer in different URLs in each rendition.
   const footerLinks = [...new Set(htmlLinks.length ? htmlLinks : textLinks)];
   const footer = unique(footerLinks);
-  return { raw, web: unique(headerWeb) ?? (!headerWeb.length ? footer : undefined),
-    footer, mail, recipient, oneClick, ambiguous: headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1) };
+  const listWeb = unique(headerWeb);
+  return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
+    footer, mail, recipient, oneClick, listId, listName, listWeb, listWebAmbiguous: headerWeb.length > 1,
+    ambiguous: headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1) };
 }
 
-export async function verifyOneClick(raw: Buffer, signal: AbortSignal, lookupTxt?: (name: string) => Promise<string[][]>) {
+export function verifyOneClick(raw: Buffer, signal: AbortSignal, lookupTxt?: (name: string) => Promise<string[][]>) {
+  return verifyHeaders(raw, signal, managedKeys, lookupTxt);
+}
+
+export function verifyListIdentity(raw: Buffer, signal: AbortSignal, lookupTxt?: (name: string) => Promise<string[][]>) {
+  return verifyHeaders(raw, signal, ['from', 'list-id', 'list-unsubscribe'], lookupTxt);
+}
+
+async function verifyHeaders(raw: Buffer, signal: AbortSignal, required: readonly string[], lookupTxt?: (name: string) => Promise<string[][]>) {
   const resolver = new Resolver({ timeout: 2400, tries: 1 });
   const abort = () => resolver.cancel();
   signal.addEventListener('abort', abort, { once: true });
@@ -103,7 +117,7 @@ export async function verifyOneClick(raw: Buffer, signal: AbortSignal, lookupTxt
     const verified = results.results.some(signature => {
       const keys = signature.signingHeaders?.keys.toLowerCase().split(':').map(key => key.trim()) ?? [];
       return signature.status.result === 'pass' && Boolean(signature.status.aligned) && !signature.status.testing &&
-        !signature.status.underSized && managedKeys.every(key => keys.includes(key));
+        !signature.status.underSized && required.every(key => keys.includes(key));
     });
     if (!verified && results.results.some(signature => signature.status.result === 'temperror'))
       throw new Error('DKIM verification unavailable');

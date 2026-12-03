@@ -60,3 +60,11 @@ Feature: Review a Fastmail folder and capture its commitments
     Then the consent-form decision is open
     And no email has been archived
     And there was no GTD write
+
+  Scenario: An unresolved unsubscribe stays with its exact issue after restart
+    Given two scouted issues from the same verified mailing list
+    When I request unsubscribe for the first issue and its provider response is lost
+    And I check the request after a restart
+    Then the first issue has one recorded attempt and the second still needs a decision
+    When I close the first request after checking the original
+    Then the first issue stays out of automatic archive

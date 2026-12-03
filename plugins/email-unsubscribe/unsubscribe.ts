@@ -23,6 +23,15 @@ type PostDiagnostics = {
   responseClass: typeof httpResponseClasses[number] | 'unknown';
   nextStep: 'manual_confirmation';
 };
+export const resultSchema = z.object({
+  status: z.enum(['confirmed', 'request_sent', 'needs_user', 'unavailable', 'unverified', 'in_progress']),
+  method: z.enum(['one_click', 'web_link', 'web_form', 'browser', 'mailto']).optional(),
+  reason: z.string().regex(/^[a-z0-9_ ]{1,128}$/),
+  draftMayRemain: z.boolean().optional(), childThreadId: z.string().regex(/^thr_[a-z0-9]+$/).optional(),
+  diagnostics: z.object({ httpStatus: z.number().int().min(100).max(599).optional(),
+    responseClass: z.enum([...httpResponseClasses, 'unknown']), nextStep: z.literal('manual_confirmation') }).optional(),
+  guidance: z.string().max(1024).optional(),
+});
 export type Result = {
   status: Status; method?: Method; reason: string; draftMayRemain?: boolean; childThreadId?: string;
   diagnostics?: PostDiagnostics; guidance?: string;
@@ -40,6 +49,7 @@ type Ports = {
   browser: Browser;
   send?: Sender;
   verify?: typeof verifyOneClick;
+  exactMethod?: boolean;
   failure(stage: string, category: string): void;
 };
 
@@ -96,6 +106,7 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
         ports.failure(method, [reason, diagnostics.responseClass, diagnostics.httpStatus].join(' ').trimEnd());
         return { status: 'unverified', method, reason, diagnostics };
       }
+      if (ports.exactMethod) return { status: 'needs_user', method, reason: 'one_click_unavailable', diagnostics: postDiagnostics(response.status) };
     }
 
     method = 'web_link';

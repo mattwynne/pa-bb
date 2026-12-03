@@ -33,12 +33,22 @@ async function fixture() {
     assert.equal(input.accountId, accountId);
     const reply = data => Response.json({ methodResponses: [[method, { ...data, accountId }, tag]] });
     switch (method) {
-      case 'Mailbox/get': return reply({
+      case 'Mailbox/get': {
+        if (input.properties.includes('totalEmails')) return reply({ list: [
+          ['inbox', 'Localized Inbox', 'inbox', null, 21, true], ['archive', 'Localized Archive', 'archive', null, 153, true],
+          ['feed', 'Feed', null, null, 0, true], ['screener', 'Screener', null, 'inbox', 11, true],
+          ['work', 'Paperwork', null, null, 18, false], ['child', 'Paperwork', null, 'inbox', 3, true],
+          ['nested', 'Feed', null, 'work', 9, true],
+        ].map(([id, name, role, parentId, totalEmails, mayReadItems]) => ({
+          id, name, role, parentId, totalEmails, myRights: { mayReadItems },
+        })), notFound: [] });
+        return reply({
         list: [
           ['inbox', 'Inbox', 'inbox'], ['work', 'Paperwork', null], ['archive', 'Archive', 'archive'],
         ].map(([id, name, role]) => ({ id, name, role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true } })),
         notFound: [],
       });
+      }
       case 'Email/query':
         assert.deepEqual(input.filter, { inMailbox: 'work' });
         assert.deepEqual(input.sort, [{ property: 'receivedAt', isAscending: false }]);
@@ -112,5 +122,15 @@ test('conditional archive leaves external moves and new conversation evidence al
     assert.equal(f.writes, 3);
     assert.match(f.log.join('\n'), /inbox_zero_archive dispatch_uncertain/);
     assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
+  } finally { await f.close(); }
+});
+
+test('folder counts use exact names, system roles and read rights while preserving zero and missing values', async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(f.call('inboxZeroCounts', null, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
+    assert.deepEqual(await f.call('inboxZeroCounts', null), { accountId,
+      counts: { Screener: 11, Inbox: 21, Feed: 0, Paperwork: null, Archive: 153 } });
+    assert.equal(f.writes, 0);
   } finally { await f.close(); }
 });

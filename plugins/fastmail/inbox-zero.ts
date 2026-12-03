@@ -7,6 +7,8 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const account = z.object({ accountId: id });
 const exact = account.extend({ emailId: id }).strict();
+const count = z.number().int().nonnegative().nullable();
+const counts = z.object({ Screener: count, Inbox: count, Feed: count, Paperwork: count, Archive: count }).strict();
 const box = z.object({ id, path: z.string().min(1).max(512), inbox: z.boolean() });
 const observed = z.object({
   id, blobId: id, threadId: id, receivedAt: z.iso.datetime({ offset: true }),
@@ -29,6 +31,7 @@ const rawBody = observed.extend({
 });
 
 export const inboxZeroMailContract = {
+  inboxZeroCounts: { input: z.null(), output: account.extend({ counts }) },
   inboxZeroFolders: { input: z.null(), output: account.extend({ folders: z.array(box).max(2048) }) },
   inboxZeroQueue: { input: account.extend({ mailboxId: id, order: z.enum(['oldest', 'newest']), offset: z.number().int().min(0).max(10000) }).strict(),
     output: z.object({ ids: z.array(id).max(5) }) },
@@ -100,6 +103,19 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     return { state, primary, mailboxIds, identity: identityOf(primary), version, read, emailIds };
   }
   return {
+    async counts() {
+      const client = await connect();
+      const { boxes, inbox } = await client.mailboxes(true);
+      const count = (name: string, role?: string) => {
+        const matches = [...boxes.values()].filter(box => role ? box.role === role :
+          box.role === null && box.name === name && (box.parentId === null || box.parentId === inbox));
+        return matches.length === 1 && matches[0].rights.mayReadItems === true ? matches[0].totalEmails ?? null : null;
+      };
+      return { accountId: client.accountId, counts: {
+        Screener: count('Screener'), Inbox: count('Inbox', 'inbox'), Feed: count('Feed'),
+        Paperwork: count('Paperwork'), Archive: count('Archive', 'archive'),
+      } };
+    },
     async folders() {
       const client = await connect();
       const { boxes, inbox } = await client.mailboxes();

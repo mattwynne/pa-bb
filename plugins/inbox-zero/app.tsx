@@ -3,6 +3,8 @@ import { definePluginApp, useBbNavigate, useRpc, type PluginPendingInteractionPr
 import type { z } from 'zod';
 import { action, confirmation, type recoveryPreview, reviewRpc, scoutConsentText } from './review-contract.ts';
 import './review.css';
+import { HistoryPanel } from './history-panel.tsx';
+import { SubscriptionConfirmInteraction, SubscriptionPanel } from './subscription-panel.tsx';
 
 type State = z.infer<typeof reviewRpc.reviewState.output>;
 type Recovery = z.infer<typeof recoveryPreview>;
@@ -180,6 +182,7 @@ function ReviewPanel() {
   const orderedOriginals = active && [...active.originals].sort((a, b) =>
     (Date.parse(a.receivedAt) - Date.parse(b.receivedAt)) * (state?.selected?.order === 'newest' ? -1 : 1) || a.id.localeCompare(b.id));
   return <main className="iz-review" aria-busy={busy}>
+    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/subscriptions">Subscriptions</a> · <a href="/plugins/inbox-zero/history">Folder history</a></nav>
     {error && <p role="alert" className="iz-error">{error}</p>}
     {!setup && busy && <p role="status">Loading folder and GTD access…</p>}
     {!setup?.available && !busy && <>
@@ -295,5 +298,8 @@ function ReviewPanel() {
 
 export default definePluginApp(app => {
   app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Inbox Zero', icon: 'Inbox', component: ReviewPanel });
+  app.slots.navPanel({ id: 'history', path: 'history', title: 'Folder history', icon: 'ChartLine', component: HistoryPanel });
+  app.slots.navPanel({ id: 'subscriptions', path: 'subscriptions', title: 'Subscriptions', icon: 'MailMinus', component: SubscriptionPanel });
+  app.slots.pendingInteraction({ id: 'confirm-subscription', component: SubscriptionConfirmInteraction });
   app.slots.pendingInteraction({ id: 'confirm-inbox-zero', component: ConfirmInteraction });
 });

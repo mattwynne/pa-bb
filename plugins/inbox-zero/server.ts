@@ -1,3 +1,4 @@
+import { registerFolderHistory } from './history.ts';
 import { registerReview } from './review-registration.ts';
 import { scoutConsentText } from './review-contract.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -87,6 +88,7 @@ export default async function inboxZero(bb: BbPluginApi) {
   });
 
   registerReview(bb, settings);
+  registerFolderHistory(bb);
 
   async function readOrSave(changes: Partial<z.infer<typeof config>>, folderOnly = false) {
     const writing = Object.keys(changes).length > 0;

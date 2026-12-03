@@ -21,6 +21,7 @@ async function settingsHarness(discover = () => ({
     cli: { register() {} },
     storage: { database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
     onDispose() {},
+    background: { schedule() {} },
     sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
       assert.deepEqual({ pluginId, method, input }, { pluginId: 'obsidian', method: 'status', input: null });
       return outputSchema.parse(discover());

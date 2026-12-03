@@ -223,3 +223,77 @@ test('a tokenized browser job omits an unverified delivery address and records i
     assert.equal(fx.spawnCount(), 1);
   } finally { await fx.harness.lifecycle.dispose(); }
 });
+
+test('subscription review requires the exact authenticated source, verifies on confirmation and keeps the uncertain receipt', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { dkimSign } = await import('mailauth');
+  const { verifyListIdentity, verifyOneClick } = await import('../message.ts');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const key = publicKey.export({ type: 'pkcs1', format: 'der' }).toString('base64');
+  const record = 'v=DKIM1; k=rsa; p=' + key;
+  const lookup = async (name: string) => {
+    assert.equal(name, 'mail._domainkey.example.com');
+    return [[record.slice(0, 255), record.slice(255)]];
+  };
+  async function signed(headers: string) {
+    const raw = Buffer.from([
+      'From: School lists <lists@example.com>', 'To: student@example.org',
+      'List-ID: School news <news.example.com>', 'List-Unsubscribe: <https://example.com/leave?token=SYNTHETIC_TOKEN>, <mailto:leave@example.com>',
+      'List-Unsubscribe-Post: List-Unsubscribe=One-Click', '', 'SYNTHETIC_MAIL_BODY', '',
+    ].join('\r\n'));
+    const signature = await dkimSign(raw, { strict: true, headerList: headers, signatureData: [{
+      signingDomain: 'example.com', selector: 'mail', canonicalization: 'relaxed/relaxed',
+      privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    }] });
+    return Buffer.concat([Buffer.from(signature.signatures), raw]).toString('base64');
+  }
+  const valid = await signed('From:List-ID:List-Unsubscribe:List-Unsubscribe-Post');
+  let mime = await signed('From:List-Unsubscribe:List-Unsubscribe-Post');
+  const target = { account: 'u10203040', emailId: 'Mfixture' };
+  const authorized = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
+  const initial = createFakePluginHost({ pluginId: 'email-unsubscribe', sdk: { plugins: {
+    callRpc({ pluginId, input, method }) {
+      assert.equal(pluginId, 'fastmail');
+      assert.equal(method, 'unsubscribeMessage');
+      assert.deepEqual(input, target);
+      return { status: 'ok', mailbox: 'student@example.org', mime };
+    },
+  } } });
+  let harness = initial.harness;
+  let calls = 0;
+  const ports = {
+    verifyList: (raw: Buffer, signal: AbortSignal) => verifyListIdentity(raw, signal, lookup),
+    verify: (raw: Buffer, signal: AbortSignal) => verifyOneClick(raw, signal, lookup),
+    web: async (_url: URL, _signal: AbortSignal, post?: URLSearchParams) => {
+      assert.equal(String(post), 'List-Unsubscribe=One-Click');
+      calls++;
+      return { status: 403, html: 'SYNTHETIC_RESPONSE_BODY' };
+    },
+  };
+  plugin(initial.bb, ports);
+  const inspect = () => harness.behavior.callRpc('unsubscribeReviewInspect', target, authorized) as Promise<{
+    candidate: { listId: string; method: string; fingerprint: string } | null; receipt?: { status: string };
+  }>;
+  try {
+    await assert.rejects(harness.behavior.callRpc('unsubscribeReviewInspect', target, {
+      experimental_caller: { kind: 'plugin', pluginId: 'other' },
+    }), /Only Inbox Zero/);
+    assert.equal((await inspect()).candidate, null);
+    mime = valid;
+    const { candidate } = await inspect();
+    assert.ok(candidate);
+    assert.equal(candidate.listId, 'news.example.com');
+    assert.equal(candidate.method, 'one_click');
+    const apply = (fingerprint: string) => harness.behavior.callRpc('unsubscribeReviewApply', { ...target, fingerprint }, authorized);
+    assert.match(JSON.stringify(await apply('a'.repeat(64))), /review_evidence_changed/);
+    assert.equal(calls, 0);
+    const result = await apply(candidate.fingerprint);
+    assert.match(JSON.stringify(result), /unverified.*403/);
+    ({ harness } = await harness.lifecycle.reload(bb => plugin(bb, ports)));
+    assert.deepEqual(await apply(candidate.fingerprint), result);
+    assert.equal((await inspect()).receipt?.status, 'unverified');
+    assert.equal(calls, 1);
+    for (const data of [candidate, result, harness.inspection.logEntries])
+      assert.doesNotMatch(JSON.stringify(data), /SYNTHETIC_TOKEN|SYNTHETIC_RESPONSE_BODY|SYNTHETIC_MAIL_BODY|student@example/);
+  } finally { await harness.lifecycle.dispose(); }
+});

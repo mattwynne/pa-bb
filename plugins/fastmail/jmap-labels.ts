@@ -18,7 +18,7 @@ export const labelUpdateSchema = z.object({
 type Request = z.infer<typeof labelUpdateSchema>;
 type Json = Record<string, unknown>;
 type Diagnose = (stage: string, category: string) => void;
-type Mailbox = { id: string; name: string; parentId: string | null; role: string | null; path: string; rights: Json };
+type Mailbox = { id: string; name: string; parentId: string | null; role: string | null; path: string; rights: Json; totalEmails?: number };
 type Email = { id: string; blobId: string; threadId: string; mailboxIds: string[]; keywords: string[] };
 type Proposal = { emailId: string; before: string[]; after: string[]; willChange: boolean; patchKeys: string[] };
 type Plan = { patches: Record<string, Record<string, true | null>>; proposals: Proposal[]; expected: Map<string, Email> };
@@ -120,15 +120,18 @@ export class Jmap {
     if (name !== method || data.accountId !== this.accountId) throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned a mismatched JMAP account or method.');
     return data;
   }
-  async mailboxes(): Promise<{ boxes: Map<string, Mailbox>; inbox: string }> {
-    const data = await this.call('Mailbox/get', { properties: ['id', 'name', 'parentId', 'role', 'myRights'] }, 'jmap_mailboxes');
+  async mailboxes(includeCounts = false): Promise<{ boxes: Map<string, Mailbox>; inbox: string }> {
+    const properties = ['id', 'name', 'parentId', 'role', 'myRights', ...(includeCounts ? ['totalEmails'] : [])];
+    const data = await this.call('Mailbox/get', { properties }, 'jmap_mailboxes');
     if (!Array.isArray(data.list) || data.list.length > 2048 || (data.notFound !== undefined && (!Array.isArray(data.notFound) || data.notFound.length))) fail('Incomplete Fastmail mailbox list. No changes made.', 'jmap_mailboxes');
     const boxes = new Map<string, Mailbox>(); const roles = new Set<string>();
     for (const raw of data.list) {
       if (!object(raw) || !validId(raw.id) || boxes.has(raw.id) || typeof raw.name !== 'string' || !raw.name || raw.name.length > 512 ||
         (raw.parentId !== null && !validId(raw.parentId)) || (raw.role !== null && typeof raw.role !== 'string') || !object(raw.myRights)) fail('Malformed Fastmail mailbox metadata. No changes made.', 'jmap_mailboxes');
       if (raw.role !== null) { if (roles.has(raw.role)) fail('Ambiguous Fastmail system mailbox role. No changes made.', 'jmap_mailboxes'); roles.add(raw.role); }
-      boxes.set(raw.id, { id: raw.id, name: raw.name, role: raw.role, parentId: raw.parentId, path: '', rights: raw.myRights });
+      const totalEmails = typeof raw.totalEmails === 'number' && Number.isSafeInteger(raw.totalEmails) && raw.totalEmails >= 0
+        ? raw.totalEmails : undefined;
+      boxes.set(raw.id, { id: raw.id, name: raw.name, role: raw.role, parentId: raw.parentId, path: '', rights: raw.myRights, totalEmails });
     }
     for (const box of boxes.values()) {
       const names = []; const seen = new Set<string>(); let current: Mailbox | undefined = box;

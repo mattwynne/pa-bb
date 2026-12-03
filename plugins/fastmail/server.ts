@@ -241,6 +241,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     }
   }
   bb.rpc.register(inboxZeroMailContract, {
+    inboxZeroCounts: (_, context) => inboxZeroAccess(context, 'inbox_zero_counts', mail => mail.counts()),
     inboxZeroFolders: (_, context) => inboxZeroAccess(context, 'inbox_zero_folders', mail => mail.folders()),
     inboxZeroQueue: (input, context) => inboxZeroAccess(context, 'inbox_zero_queue', mail => mail.queue(input)),
     inboxZeroOriginal: (input, context) => inboxZeroAccess(context, 'inbox_zero_original', mail => mail.original(input)),

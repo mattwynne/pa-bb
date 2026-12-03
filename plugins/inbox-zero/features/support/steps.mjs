@@ -94,3 +94,53 @@ Then('the consent-form decision is open', function () {
 });
 Then('there was no GTD write', function () { assert.equal(this.fixture.captureDispatches, 0); });
 After(async function () { await this.review?.close(); this.fixture?.close(); });
+
+Given('two scouted issues from the same verified mailing list', async function () {
+  await begin(this);
+  const { subscriptionService } = await import('../../subscriptions.ts');
+  this.unsubscribeWrites = [];
+  this.alternativeReceipts = new Map();
+  this.candidate = { listId: 'school.news.example', fingerprint: 'e'.repeat(64), method: 'one_click' };
+  const ports = {
+    ...this.fixture.ports,
+    inspect: async ({ emailId }) => ({ candidate: this.candidate, reason: 'verified',
+      ...(this.alternativeReceipts.has(emailId) ? { receipt: this.alternativeReceipts.get(emailId) } : {}) }),
+    apply: async ({ emailId, fingerprint }) => {
+      assert.equal(fingerprint, this.candidate.fingerprint);
+      this.unsubscribeWrites.push(emailId);
+      this.alternativeReceipts.set(emailId, { status: 'request_sent', reason: 'one_click_accepted' });
+      throw new Error('SYNTHETIC_PRIVATE_RESPONSE_LOSS');
+    },
+  };
+  this.startSubscriptions = () => subscriptionService(this.fixture.store, this.review.withReviewLock, ports);
+  this.subscriptions = this.startSubscriptions();
+  await this.subscriptions.start({ accountId, mailboxId: folder, order: 'oldest' });
+});
+When('I request unsubscribe for the first issue and its provider response is lost', async function () {
+  this.unsubscribeRef = { accountId, emailId: bulletin.id };
+  const round = await this.subscriptions.apply({ ...this.unsubscribeRef, fingerprint: this.candidate.fingerprint });
+  assert.equal(round.email[0].status, 'unverified');
+});
+When('I check the request after a restart', async function () {
+  await this.review.close();
+  this.review = this.fixture.restart();
+  this.subscriptions = this.startSubscriptions();
+  this.inspected = await this.subscriptions.inspect(this.unsubscribeRef);
+  assert.equal(this.inspected.status, 'request_sent');
+});
+Then('the first issue has one recorded attempt and the second still needs a decision', async function () {
+  await assert.rejects(this.subscriptions.apply({ ...this.unsubscribeRef, fingerprint: this.candidate.fingerprint }), /changed/);
+  assert.deepEqual(this.unsubscribeWrites, [bulletin.id]);
+  assert.equal(this.subscriptions.view().email.find(entry => entry.emailId === correction.id).status, 'open');
+  await this.review.recheck();
+  assert.deepEqual(this.fixture.archives, []);
+});
+When('I close the first request after checking the original', async function () {
+  await this.subscriptions.close({ ...this.unsubscribeRef, proof: this.inspected.recoveryProof });
+});
+Then('the first issue stays out of automatic archive', async function () {
+  for (const item of this.review.view().decisions) await this.review.dismiss({ id: item.id, revision: item.revision });
+  await this.review.untilIdle();
+  assert.deepEqual(this.fixture.archives, []);
+  assert.equal(this.subscriptions.view().email[0].status, 'kept');
+});

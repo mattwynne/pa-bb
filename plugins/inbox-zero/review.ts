@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { evidence, finding, type recoveryPreview, type reviewRpc } from './review-contract.ts';
 import type { Approval, Archive, ArchiveOutcome, ArchivePlan, Capture, CaptureOutcome, Decision, Finding, MailSource, Scope, Source, ReviewData, ReviewStore, View } from './review-state.ts';
 import { z } from 'zod';
+import { subscriptionOwnsSource } from './subscriptions.ts';
 
 type Evidence = z.infer<typeof evidence>;
 type RecoveryPreview = z.infer<typeof recoveryPreview>;
@@ -374,7 +375,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
   }
   function dependencies(data: ReviewData, account: string, id: string, entry: Source) {
-    if (entry.retainMail || captureBlocked(data, account, [id]) || entry.scout !== 'complete' || !entry.evidence || !entry.mailboxId ||
+    if (entry.retainMail || subscriptionOwnsSource(entry) || captureBlocked(data, account, [id]) || entry.scout !== 'complete' || !entry.evidence || !entry.mailboxId ||
       !entry.evidence.mailboxIds.includes(entry.mailboxId)) return;
     const inFlight = Object.values(data.sources[scopedKey(account)] ?? {}).some(source =>
       source.scout === 'running' && source.observedVersion === entry.evidence!.version);
@@ -385,6 +386,11 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }
   }
   async function dispatchArchive(data: ReviewData, entry: Source, archive: Archive, reconcile: boolean) {
+    if (!reconcile && archive.plan.filing === 'standing' && (entry.retainMail || subscriptionOwnsSource(entry))) {
+      archive.status = 'retained';
+      store.save(data);
+      return;
+    }
     if (!reconcile) {
       archive.status = 'pending';
       store.save(data);
@@ -451,6 +457,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
 
   return {
     view,
+    withReviewLock: exclusive,
     discussion(threadId: string) {
       const data = store.read();
       for (const [account, entries] of Object.entries(data.sources)) {
@@ -609,7 +616,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       // Bind fresh MCP evidence to the authenticated JMAP account for new claims.
       const observed = await ports.standing(input);
       const existing = record(data, observed.accountId, observed.emailId);
-      if (existing?.retainMail || existing?.mailboxId || linked(data, observed.accountId, observed.emailId).length ||
+      if (existing?.retainMail || existing?.mailboxId || subscriptionOwnsSource(existing) || linked(data, observed.accountId, observed.emailId).length ||
           (data.selected?.accountId === observed.accountId && data.visible.includes(observed.emailId)))
         return { status: 'review_owned' };
       const entry = own(data, observed.accountId, observed.emailId);
