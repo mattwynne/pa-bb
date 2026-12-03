@@ -1,6 +1,6 @@
 const kinds = ['account_missing', 'configuration', 'authorization', 'authorization_transport', 'oauth_state', 'scope_required', 'identity',
   'runtime_missing', 'runtime_exit', 'runtime_timeout', 'provider_error', 'schema_unsupported', 'tool_unavailable',
-  'mcp_unavailable', 'docs_transport', 'docs_forbidden', 'docs_not_found', 'docs_rate_limited', 'docs_invalid_response'];
+  'mcp_unavailable', 'mcp_busy', 'docs_transport', 'docs_forbidden', 'docs_not_found', 'docs_rate_limited', 'docs_invalid_response'];
 export function category(error) {
   if (kinds.includes(error?.workspaceCategory)) return error.workspaceCategory;
   if (error?.status === 401 || error?.status === 403) return 'authorization';
@@ -37,6 +37,7 @@ export function message(error) {
     case 'account_missing': return 'This Workspace account is unavailable. Check connected accounts in Settings.';
     case 'tool_unavailable': return 'This Workspace tool is unavailable. Refresh tools in Workspace settings or start a fresh agent session.';
     case 'configuration': return 'Check the Web OAuth client settings and HTTPS BB address. Existing accounts may need their original client settings restored.';
+    case 'mcp_busy': return 'The Google Workspace request queue is full. Retry after the active calls finish.';
     case 'mcp_unavailable': return 'Google Workspace is temporarily unavailable. Retry a read after a short pause. Check current Google state before attempting a write again.';
     case 'authorization': case 'identity': return 'Google authorization is unavailable. Reconnect the selected account in Workspace settings.';
     case 'scope_required': return 'Google did not grant all required Workspace permissions. Reconnect and approve the requested services.';

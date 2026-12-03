@@ -141,3 +141,64 @@ test('foreground HTTP 503 reports temporary unavailability without replaying the
     assert.equal(toolPosts, 1);
   } finally { await port.close(); }
 });
+
+test('Workspace calls share a FIFO limit across accounts and queued cancellation never dispatches', { timeout: 3000 }, async () => {
+  const reachedLimit = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const observed = [];
+  let active = 0, peak = 0;
+  const http = googleRpc({ handler: async (call, token) => {
+    observed.push([call.arguments.label, token]);
+    active++;
+    peak = Math.max(peak, active);
+    if (active === 3) reachedLimit.resolve();
+    try { await release.promise; return richResult; }
+    finally { active--; }
+  } });
+  const port = createMcpAdapter({ endpoint: async () => new URL('http://127.0.0.1:8765/mcp'), fetchImpl: http.fetch });
+  const submit = (label, signal) => port.callTool(label % 2 ? 'synthetic-a' : 'synthetic-b',
+    { name: 'get_events', arguments: { label } }, { signal });
+  const controller = new AbortController();
+  const calls = [submit(1), submit(2), submit(3), submit(4, controller.signal), submit(5)];
+  try {
+    await reachedLimit.promise;
+    assert.equal(http.requests.filter(({ body }) => body.method === 'initialize').length, 3);
+    const cancelled = assert.rejects(calls[3], { name: 'AbortError' });
+    controller.abort();
+    await cancelled;
+    release.resolve();
+    await Promise.all(calls.filter((_, i) => i !== 3));
+    assert.equal(peak, 3);
+    assert.deepEqual(observed, [
+      [1, 'Bearer synthetic-a'], [2, 'Bearer synthetic-b'], [3, 'Bearer synthetic-a'], [5, 'Bearer synthetic-a'],
+    ]);
+  } finally {
+    release.resolve();
+    await port.close();
+    await Promise.allSettled(calls);
+  }
+});
+
+test('a full Workspace queue rejects before connection and shutdown clears its waiters', { timeout: 3000 }, async () => {
+  const releaseEndpoint = Promise.withResolvers();
+  let connections = 0;
+  const port = createMcpAdapter({ endpoint: () => { connections++; return releaseEndpoint.promise; } });
+  const submit = () => port.callTool('synthetic-token', { name: 'get_events', arguments: {} });
+  const pending = Promise.allSettled(Array.from({ length: 27 }, submit));
+  try {
+    await assert.rejects(submit(), error => {
+      assert.equal(diagnostic(error), 'mcp_busy');
+      assert.match(message(error), /request queue is full/);
+      return true;
+    });
+    assert.equal(connections, 3);
+    await port.close();
+    releaseEndpoint.resolve(new URL('http://127.0.0.1:8765/mcp'));
+    assert.ok((await pending).every(result => result.status === 'rejected' && result.reason.name === 'AbortError'));
+    assert.equal(connections, 3);
+  } finally {
+    releaseEndpoint.resolve(new URL('http://127.0.0.1:8765/mcp'));
+    await port.close();
+    await pending;
+  }
+});

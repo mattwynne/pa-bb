@@ -25,6 +25,8 @@ test('starts the pinned five-service backend once on loopback and closes it', as
   for (const service of ['drive', 'docs', 'sheets', 'calendar', 'gmail']) assert.ok(args.includes(service), service);
   assert.equal(opts.env.WORKSPACE_MCP_HOST, '127.0.0.1');
   assert.equal(opts.env.EXTERNAL_OAUTH21_PROVIDER, 'true');
+  assert.equal(opts.env.WORKSPACE_MCP_TOKEN_VALIDATION_WORKERS, '8');
+  assert.equal(opts.env.WORKSPACE_MCP_TOKEN_VALIDATION_CACHE_TTL, '0');
   await w.runtime.close();
   assert.deepEqual(w.signals, ['SIGTERM']);
 });

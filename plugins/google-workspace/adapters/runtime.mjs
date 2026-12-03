@@ -17,6 +17,7 @@ export function runtimeEnvironment(port, parent = process.env) {
   const env = Object.fromEntries(['PATH', 'HOME', 'LANG', 'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'].filter(k => parent[k]).map(k => [k, parent[k]]));
   return { ...env, WORKSPACE_MCP_HOST: '127.0.0.1', WORKSPACE_MCP_PORT: String(port),
     MCP_ENABLE_OAUTH21: 'true', EXTERNAL_OAUTH21_PROVIDER: 'true',
+    WORKSPACE_MCP_TOKEN_VALIDATION_WORKERS: '8', WORKSPACE_MCP_TOKEN_VALIDATION_CACHE_TTL: '0',
     GOOGLE_OAUTH_CLIENT_ID: 'bb-google-workspace', WORKSPACE_MCP_STATELESS_MODE: 'true',
     // Upstream initializes its proxy base class even in external-token mode.
     // A throwaway local key satisfies that bootstrap without sharing our Google client secret.
