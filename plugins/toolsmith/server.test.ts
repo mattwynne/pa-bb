@@ -6,19 +6,20 @@ import toolsmith from "./server.ts";
 function host({ projectId = "proj_test", callerId = undefined as string | undefined, project = { kind: "standard", sources: [{}] } as { kind: string; sources: object[] },
   list = (_: { offset: number }) => [] as { id: string; status: string; activity: object; title?: string; updatedAt?: number; queuedWork?: string }[],
   alive = new Set<string>(["thr_a", "thr_b"]), store = new Map<string, unknown>(),
-  delivery = async () => ({ status: "published", reason: "verified" }) as object } = {}) {
+  delivery = async () => ({ status: "published", reason: "verified" }) as object,
+  worktree = async () => "verified", environment = {} as Record<string, unknown> } = {}) {
   const logs: string[] = [];
   const reads: object[] = [];
   let listWork: (() => Promise<unknown>) | undefined;
   let command: Parameters<BbPluginApi["cli"]["register"]>[0] | undefined;
-  let configure: Parameters<BbPluginApi["agents"]["configure"]>[0] | undefined;
+  let contribute: Parameters<BbPluginApi["agents"]["contributeInstructions"]>[0] | undefined;
   const ready = toolsmith({
     settings: { define: () => ({ get: async () => ({ project: projectId }), onChange: () => undefined }) },
     cli: { register: (registration: typeof command) => { command = registration; } },
-    agents: { configure: (handler: typeof configure) => { configure = handler; } },
-    hosts: { experimental_client: () => ({ call: async (_: string, input: object, options: { hostId: string }) => {
+    agents: { contributeInstructions: (handler: typeof contribute) => { contribute = handler; } },
+    hosts: { experimental_client: () => ({ call: async (method: string, input: object, options: { hostId: string }) => {
       reads.push({ input, hostId: options.hostId });
-      return delivery();
+      return method === "inspectWorktree" ? worktree() : delivery();
     } }) },
     rpc: { register: (_contract: unknown, handlers: { listWork: (input: object, context: { experimental_signal: AbortSignal }) => Promise<unknown> }) => {
       listWork = () => handlers.listWork({}, { experimental_signal: new AbortController().signal });
@@ -30,6 +31,8 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
       environments: { get: async ({ environmentId }: { environmentId: string }) => ({
         path: "/synthetic/checkout", hostId: "host_synthetic",
         projectId: environmentId === "env_elsewhere" ? "proj_elsewhere" : projectId,
+        status: "ready", lifecycle: { phase: "active" }, managed: true, isGitRepo: true, isWorktree: true,
+        ...environment,
       }) },
       threads: { get: async ({ threadId }: { threadId: string }) => ({
         projectId: threadId === "thr_external" ? "proj_elsewhere" : projectId,
@@ -42,14 +45,16 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
   } as unknown as BbPluginApi);
   assert.ok(command);
   assert.ok(listWork);
-  assert.ok(configure);
+  assert.ok(contribute);
   const registered = command;
-  const configureAgent = configure;
-  const as = (threadId: string | undefined, ...args: string[]) => registered.run(args, { threadId, signal: new AbortController().signal });
+  const agentInstructions = contribute;
+  const as = (threadId: string | undefined, ...args: string[]) => registered.run(args, {
+    threadId, cwd: "/synthetic/checkout", signal: new AbortController().signal,
+  });
   return { logs, reads, alive, store, as, listWork, run: () => as(callerId, "status", "--json"),
     instructions: async (id: string) => {
       await ready;
-      return configureAgent({ project: { id } } as Parameters<typeof configureAgent>[0]).instructions;
+      return agentInstructions({ threadId: "thr_test", projectId: id });
     } };
 }
 
@@ -121,7 +126,9 @@ test("scopes delivery guidance to the configured project and checks the affected
   const { as, reads, instructions } = host({ delivery: async () => ({
     status: "pending", reason: "unmatched_commits", unmatched: [head],
   }) });
-  assert.match((await instructions("proj_elsewhere"))!, /^If .* changes the PA for BB repository/);
+  assert.match((await instructions("proj_elsewhere"))!, /another BB project.*preflight --json.*before spawning/);
+  assert.match((await instructions("proj_elsewhere"))!, /--checkout-environment/);
+  assert.match((await instructions("proj_test"))!, /preflight --json.*claim the affected plugins/);
   assert.match((await instructions("proj_test"))!, /before agent-driven archive/);
   const result = await as("thr_a", "check-delivery", "--thread", "thr_b",
     "--base", base, "--head", head, "--publication-hold", "--json");
@@ -141,6 +148,54 @@ test("scopes delivery guidance to the configured project and checks the affected
   assert.equal(crossProject.status, "pending");
   assert.equal(crossProject.threadId, "thr_external");
   assert.equal(crossProject.checkout, "/synthetic/checkout");
+});
+
+test("routes the default checkout and other projects to a worker without reading Git on their hosts", async () => {
+  const { as, reads, store } = host({ environment: { environmentProviderId: "local" } });
+  const shared = await parse(as("thr_b", "preflight", "--json"));
+  assert.equal(shared.action, "handoff");
+  assert.equal(shared.reason, "outside_worktree");
+  assert.equal(shared.paProjectId, "proj_test");
+  const other = await parse(as("thr_external", "preflight", "--json"));
+  assert.equal(other.action, "handoff");
+  assert.equal(other.reason, "other_project");
+  assert.equal(other.projectId, "proj_elsewhere");
+  assert.deepEqual(reads, []);
+  assert.equal(store.size, 0);
+});
+
+const worktreeFixture = {
+  project: { kind: "standard", sources: [{ hostId: "host_synthetic", path: "/synthetic/source" }] },
+  environment: { environmentProviderId: "git-worktree" },
+};
+
+test("uses the bound project source and verified worktree on the current environment host", async () => {
+  const { as, reads, store } = host(worktreeFixture);
+  const result = await parse(as("thr_b", "preflight", "--json"));
+  assert.equal(result.action, "implement");
+  assert.equal(result.environmentProviderId, "git-worktree");
+  assert.deepEqual(reads, [{ input: {
+    source: "/synthetic/source", checkout: "/synthetic/checkout", cwd: "/synthetic/checkout",
+  }, hostId: "host_synthetic" }]);
+  assert.equal(store.size, 0);
+});
+
+test("requires matching BB and Git project bindings and reports failures without sensitive data", async () => {
+  const wrongProject = host({ ...worktreeFixture, environment: { ...worktreeFixture.environment, projectId: "proj_elsewhere" } });
+  assert.equal((await parse(wrongProject.as("thr_b", "preflight", "--json"))).reason, "unverified_environment");
+  assert.deepEqual(wrongProject.reads, []);
+
+  const unrelatedGit = host({ ...worktreeFixture, worktree: async () => "repository_mismatch" });
+  assert.equal((await parse(unrelatedGit.as("thr_b", "preflight", "--json"))).action, "blocked");
+
+  const wrongCwd = host({ ...worktreeFixture, worktree: async () => "cwd_mismatch" });
+  assert.equal((await parse(wrongCwd.as("thr_b", "preflight", "--json"))).action, "handoff");
+
+  const unavailable = host({ ...worktreeFixture, worktree: async () => { throw new Error("PRIVATE_CONTENT SECRET_TOKEN"); } });
+  const result = await unavailable.as("thr_b", "preflight", "--json");
+  assert.equal((await parse(result)).reason, "preflight_unavailable");
+  assert.deepEqual(unavailable.logs, ["preflight host failed"]);
+  assert.doesNotMatch(JSON.stringify([result, unavailable.logs]), /PRIVATE_CONTENT|SECRET_TOKEN/);
 });
 
 test("reports unavailable scope or host without disclosing exception details", async () => {

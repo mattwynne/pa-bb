@@ -2,12 +2,12 @@
 
 Improve PA's BB plugins in response to needs encountered while using PA. This adapts [Jesse Vincent's Toolsmith](https://github.com/prime-radiant-inc/toolsmith): the durable tools here are BB plugins, and the specialist works in a visible BB thread.
 
-## Pilot workflow
+## Coding workflow
 
 1. When a capability is missing or a recurring workaround is worth removing, check existing plugins and offer one specific improvement.
-2. Wait for the user to confirm. Open a visible child thread in a fresh worktree with a focused brief and a synthetic example. Link it from the original conversation.
-3. The child builds, tests, safely loads, and verifies the improvement under PA's normal development rules. By default it commits the verified change, integrates it into `main`, and pushes to `origin/main`. Any explicit review, deployment, or push hold still applies. Versioned releases, credential changes, and live account writes require separate authorization.
-4. The child reports through BB's parent notifications. The original chat explains what's available, whether it needs a fresh session, or what's blocked. Nothing automatically replays a live account action.
+2. A direct coding request confirms the task. For an offered improvement, wait for confirmation. In any BB project, use `bb toolsmith preflight --json` before implementation edits. Continue in the current thread if the worktree is verified. From the shared checkout or another workspace, hand off once to a visible worker in a fresh PA worktree and link it from the original conversation.
+3. The implementing thread claims the affected plugins, then builds, tests, safely loads, and verifies the change. By default it commits the verified change, integrates it into `main`, and pushes to `origin/main`. Explicit holds still apply. Versioned releases, credential changes, and live account writes require separate authorization.
+4. A worker reports through BB's parent notifications. The original chat explains what's available, whether it needs a fresh session, or what's blocked.
 
 The confirmation is conversational. This pilot does not expose a privileged spawn API, fork the conversation, install upstream hooks or run background automation. Agents use BB's normal thread command and permission policy. Multiple approved tasks may have visible threads at once. Implementation is single-threaded per plugin: each worker's first decision is to run `bb toolsmith claim <plugin>...` for the plugin(s) it will change (existing or new). Claims are exclusive and all-or-nothing, recorded atomically in the plugin's storage, and dropped when the owner's thread is archived or deleted. A blocked claim queues the whole request and leaves the worker on read-only research and planning. The worker retries once the requested plugins are free. Workers on different plugins proceed in parallel. Research is always independent. All workers still serialize integration into the shared checkout and reloads of the same plugin. A claim records intent and gates cooperating workers; it does not technically prevent edits.
 
@@ -28,6 +28,8 @@ Use the result before marking the handoff complete and as evidence for Done. Che
 ## Configure and verify
 
 Use the normal PA local-path plugin workflow. Select the PA development project under Toolsmith settings, or use `bb plugin config toolsmith set project <project-id>`. A new agent session discovers the [pa-toolsmith skill](skills/pa-toolsmith/SKILL.md).
+
+`bb toolsmith preflight --json` reports `implement`, `handoff`, or `blocked`. It reads the calling thread's BB project and environment records. For a ready, managed Git Worktree environment in the configured PA project, it checks the working directory and confirms on the environment's host that the worktree is linked to that project's source Git repository. It is read-only workflow guidance and does not enforce filesystem permissions.
 
 `bb toolsmith status --json` is a read-only preflight. `ready` means it found a configured project with a checkout and completed its bounded scan. It permits a new handoff even when other work exists: `otherThreads` lists active, pending, or background workers and `claims` lists live plugin owners. This is not permission to implement concurrently on the same plugin. `unconfigured`, `invalid_project`, `incomplete`, and command errors still block handoff. The command checks hidden work too, but cannot detect plans or ownership outside BB's view. It no longer returns `busy` merely because another task exists.
 

@@ -16,6 +16,8 @@ const deliveryAdvice = {
   host_unavailable: "Check that the checkout's BB machine is reachable and the Toolsmith host entry loaded.",
 } as const;
 
+const codingGuidance = "For any request to code in the PA for BB repository, follow /pa-toolsmith even when this conversation is in another BB project. Planning and read-only inspection can stay here. Before implementation edits, run bb toolsmith preflight --json from the intended workspace. If it returns implement, use this thread, follow AGENTS.md, and claim the affected plugins at the normal point before editing. If it returns handoff, use /pa-toolsmith to send the confirmed coding task once to a visible worker in a fresh PA worktree. Check for an existing worker before spawning, and continue with that worker if one exists. If this thread was already given the task as a Toolsmith worker, verify its worktree and carry out the task here. Report any failed or blocked preflight to the parent instead of spawning another worker. Preflight is read-only workflow evidence.";
+
 // A bounded preflight, not a lock. Starting work goes through BB's normal
 // thread command and permission policy, not a privileged plugin handler.
 const pageSize = 50;
@@ -40,17 +42,11 @@ export default async function toolsmith(bb: BbPluginApi) {
     project: { type: "project", label: "PA development project" },
   });
   let selectedProject: string | undefined;
-  bb.agents.configure(({ project }) => {
-    if (!selectedProject) return { tools: [], skills: [] };
-    if (project?.id !== selectedProject) return {
-      tools: [], skills: [],
-      instructions: "If work in this thread changes the PA for BB repository, verify scoped delivery before handoff or agent-driven archive. Use bb toolsmith check-delivery with the affected thread ID and --checkout-environment for the PA development checkout where the commits were made.",
-    };
-    return {
-      tools: [],
-      skills: [],
-      instructions: "For scoped PA code changes targeting origin/main, record the parent of the first task commit and the last task commit. Verify publication before reporting a handoff complete, and again before agent-driven archive. Run bb toolsmith check-delivery --thread <affected-thread-id> --base <full-parent-hash> --head <full-last-hash> --json for each attributable linear range. Check affected children and lifecycle dependents before archiving a parent, including hidden forks. Use only commits attributable to that thread in a shared checkout. Pass --publication-hold when the user explicitly holds publication. Keep the group open while required delivery is pending or unverified. Check for scoped uncommitted changes and applicable runtime delivery separately. A missing range, squash, or later edit may require manual verification against the live destination.",
-    };
+  bb.agents.contributeInstructions(({ projectId }) => {
+    if (!selectedProject || projectId !== selectedProject) {
+      return `${codingGuidance} If work in this thread changes the PA for BB repository, verify scoped delivery before handoff or agent-driven archive. Use bb toolsmith check-delivery with the affected thread ID and --checkout-environment for the PA development checkout where the commits were made.`;
+    }
+    return `${codingGuidance} For scoped PA code changes targeting origin/main, record the parent of the first task commit and the last task commit. Verify publication before reporting a handoff complete, and again before agent-driven archive. Run bb toolsmith check-delivery --thread <affected-thread-id> --base <full-parent-hash> --head <full-last-hash> --json for each attributable linear range. Check affected children and lifecycle dependents before archiving a parent, including hidden forks. Use only commits attributable to that thread in a shared checkout. Pass --publication-hold when the user explicitly holds publication. Keep the group open while required delivery is pending or unverified. Check for scoped uncommitted changes and applicable runtime delivery separately. A missing range, squash, or later edit may require manual verification against the live destination.`;
   });
 
   let chain: Promise<unknown> = Promise.resolve();
@@ -140,6 +136,63 @@ export default async function toolsmith(bb: BbPluginApi) {
     name: "toolsmith",
     summary: "Check where to hand off a confirmed PA plugin improvement",
     commands: {
+      preflight: cliCommand({
+        summary: "Check the calling thread's PA project and worktree before coding (read-only)",
+        options: { json: { type: "boolean", description: "Emit machine-readable result" } },
+        async run(input, { threadId, cwd, signal }) {
+          let paProjectId: string | undefined;
+          let projectId: string | undefined;
+          let environmentId: string | undefined;
+          let environmentProviderId: string | null | undefined;
+          let stage = "settings";
+          const report = (action: "implement" | "handoff" | "blocked", reason: string, message: string) => {
+            const result = { action, reason, paProjectId, projectId, environmentId, environmentProviderId, message };
+            return { exitCode: 0, stdout: input.options.json ? JSON.stringify(result) : `${action}: ${message}` };
+          };
+          try {
+            paProjectId = (await settings.get()).project || undefined;
+            if (!paProjectId) return report("blocked", "unconfigured", "Select the PA development project in Toolsmith settings.");
+            stage = "project";
+            const project = await bb.sdk.projects.get({ projectId: paProjectId, signal });
+            if (project.kind !== "standard" || !project.sources.length) {
+              return report("blocked", "invalid_project", "Select a standard PA project with a source checkout in Toolsmith settings.");
+            }
+            if (!threadId) return report("blocked", "no_thread", "Run the check from a BB thread.");
+            stage = "thread";
+            const thread = await bb.sdk.threads.get({ threadId, signal });
+            projectId = thread.projectId ?? undefined;
+            environmentId = thread.environmentId ?? undefined;
+            stage = "environment";
+            const environment = environmentId ? await bb.sdk.environments.get({ environmentId, signal }) : undefined;
+            environmentProviderId = environment?.environmentProviderId;
+            const handoff = (reason: string) => report("handoff", reason,
+              "Follow /pa-toolsmith to hand off confirmed PA coding once to a visible worker in a fresh PA worktree.");
+            if (projectId !== paProjectId) return handoff("other_project");
+            if (!environment || environment.environmentProviderId !== "git-worktree") return handoff("outside_worktree");
+            const source = project.sources.find((entry) => entry.hostId === environment.hostId);
+            if (environment.projectId !== paProjectId || environment.status !== "ready" || environment.lifecycle.phase !== "active" ||
+              !environment.managed || !environment.isGitRepo || !environment.isWorktree ||
+              !environment.path || !environment.hostId || !source || !cwd) {
+              return report("blocked", "unverified_environment", "Check this thread's BB environment and run preflight from the intended worktree.");
+            }
+            stage = "host";
+            const host = bb.hosts.experimental_client({ contract: deliveryContract });
+            const evidence = await host.call("inspectWorktree", { source: source.path, checkout: environment.path, cwd }, {
+              hostId: environment.hostId, signal, timeoutMs: 12_000,
+            });
+            if (evidence === "verified") {
+              return report("implement", evidence, "Use this PA worktree and claim the affected plugins before editing.");
+            }
+            if (evidence === "cwd_mismatch") return handoff(evidence);
+            if (evidence === "git_unavailable") bb.log.warn("preflight host Git read failed");
+            return report("blocked", evidence, "Verify the current directory, project source, and Git worktree on the BB host before editing.");
+          } catch {
+            if (signal?.aborted) throw fail("Toolsmith preflight cancelled.", "cancelled");
+            bb.log.warn(`preflight ${stage} failed`);
+            return report("blocked", "preflight_unavailable", "Check the BB thread, environment, and bounded Toolsmith logs before editing.");
+          }
+        },
+      }),
       "check-delivery": cliCommand({
         summary: "Verify a thread's scoped commits against live origin/main before handoff or archive",
         options: {
