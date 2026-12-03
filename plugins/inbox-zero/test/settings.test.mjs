@@ -3,6 +3,8 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import inboxZero from '../server.ts';
 
+const reviewMigration = 'CREATE TABLE IF NOT EXISTS decision_review_v1 (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL)';
+
 async function settingsHarness(discover = () => ({
   vaults: [{ id: 'vault-a', root: '', name: 'My Vault' }],
   incomplete: false,
@@ -17,10 +19,14 @@ async function settingsHarness(discover = () => ({
     if (fail) throw new Error('synthetic-private-provider-content');
   };
   const database = new DatabaseSync(':memory:');
+  database.exec(reviewMigration);
   await inboxZero({
     rpc: { register() {} },
     cli: { register() {} },
-    storage: { kv: { async get(key) { return kv.get(key); }, async set(key, value) { kv.set(key, value); } }, database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
+    storage: { kv: { async get(key) { return kv.get(key); }, async set(key, value) { kv.set(key, value); } }, database: () => database, migrate: (db, [first, ...newMigrations]) => {
+      assert.equal(first, reviewMigration, 'the original Review migration occupies index zero');
+      newMigrations.forEach(sql => db.exec(sql));
+    } },
     onDispose() {},
     background: { schedule() {} },
     sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {

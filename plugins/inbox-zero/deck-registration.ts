@@ -19,6 +19,8 @@ export function registerDeck(bb: BbPluginApi) {
   const signal = () => AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]);
   const db = bb.storage.database();
   bb.storage.migrate(db, [
+    // Keep the original migration index and SQL for existing BB installations.
+    'CREATE TABLE IF NOT EXISTS decision_review_v1 (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS decision_deck_v1 (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS standing_archive_v1 (email_id TEXT PRIMARY KEY, body TEXT NOT NULL)',
   ]);
