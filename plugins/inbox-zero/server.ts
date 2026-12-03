@@ -1,3 +1,5 @@
+import { registerReview } from './review-registration.ts';
+import { scoutConsentText } from './review-contract.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 
@@ -58,6 +60,7 @@ export default async function inboxZero(bb: BbPluginApi) {
   );
   const config = z.object({ vaultId, rulesFolder, logFolder }).strict();
   const settings = bb.settings.define({
+    claudeScouting: { type: 'boolean', label: 'Scout email with Anthropic Claude Code', description: scoutConsentText, default: false },
     vaultId: {
       type: 'select',
       label: 'Obsidian vault',
@@ -82,6 +85,8 @@ export default async function inboxZero(bb: BbPluginApi) {
       experimental_schema: logFolder,
     },
   });
+
+  registerReview(bb, settings);
 
   async function readOrSave(changes: Partial<z.infer<typeof config>>, folderOnly = false) {
     const writing = Object.keys(changes).length > 0;

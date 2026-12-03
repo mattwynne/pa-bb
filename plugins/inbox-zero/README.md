@@ -1,6 +1,18 @@
 # Inbox Zero
 
-Inbox Zero scans newly received mail in selected Fastmail mailboxes, applies standing archive rules, and logs each decision in a private Obsidian folder.
+Use the Inbox Zero panel to review a Fastmail folder and capture GTD actions with links to their original messages. Inbox Zero also applies standing cleanup rules to newly received mail and logs those decisions in a private Obsidian folder.
+
+## Review a folder
+
+Connect existing Fastmail JMAP mail access and configure an Area or project source in GTD. In Inbox Zero Configuration, opt in to **Scout email with Anthropic Claude Code** to send the subjects, plain text, receipt times and temporary citations from each selected message and its bounded Fastmail conversation to Anthropic. The feature uses an existing personal Claude Pro or Max login on a Linux BB server. It stops if it detects managed Claude configuration or cannot verify the runtime. It is off by default. Current automatic evidence is limited to a Fastmail conversation of up to five messages with bounded plain-text content.
+
+Choose the folder and order in Inbox Zero. Review the findings and open the originals. Open a discussion to continue examining the same email in its BB thread. A linked capture adds one action to the selected GTD note. After the action is verified locally and every decision on an email is settled, Inbox Zero checks the current mail evidence and archives only the selected membership.
+
+When restricted Claude Code scouting is unavailable, open the email and add a manual finding. You can still capture a linked action. Incomplete scouting keeps the original in the selected mailbox. Use **Check pending results** to reconcile interrupted effects without repeating an uncertain write. For an agent, use `inbox_zero_review_setup`, `inbox_zero_review`, and `inbox_zero_scouting_consent`. Agent capture and dismissal open a confirmation for the user.
+
+A host can check the restricted Claude Code boundary with `bb inbox-zero scout-check`. It sends only a synthetic prompt. Unknown capabilities, external plugins, MCP servers or observed hook activity stop automatic scouting.
+
+Standing cleanup keeps its existing apply authorization and decision log. Its guarded archive step requires the configured JMAP mail token and freshly verified MCP source evidence, including for Inbox. It yields to active review ownership.
 
 Install with `bb plugin install ./plugins/inbox-zero` from a permanent checkout. The plugin uses the existing Fastmail and Obsidian integrations. Email Unsubscribe handles separately authorized requests for exact messages. Recurring runs use BB Automations.
 

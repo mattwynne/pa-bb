@@ -9,20 +9,34 @@
   },
   "bb": {
     "name": "Inbox Zero",
-    "description": "Run scheduled Fastmail cleanup against standing rules and record every decision.",
+    "description": "Review Fastmail decisions, capture GTD actions and apply standing cleanup rules.",
     "branding": {
       "icon": "Inbox"
     },
     "server": "./server.ts",
     "skills": [
       "skills"
-    ]
+    ],
+    "app": "./app.tsx"
   },
   "scripts": {
     "build": "bb plugin build",
-    "test": "node --test test/*.test.mjs"
+    "test": "cucumber-js --format progress && node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit && bb plugin types --check"
   },
   "dependencies": {
     "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cucumber/cucumber": "13.2.1",
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "22.20.5",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "hono": "4.13.13",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "typescript": "5.9.3"
   }
 }

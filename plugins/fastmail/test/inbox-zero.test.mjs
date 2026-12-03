@@ -1,0 +1,116 @@
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import plugin from '../dist/server.js';
+
+const accountId = 'u10203040';
+const token = 'SYNTHETIC_PRIVATE_TOKEN';
+const capability = 'urn:ietf:params:jmap:mail';
+const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
+const emailId = 'Mfixture';
+
+async function fixture() {
+  let mailboxIds = { inbox: true, work: true };
+  let keywords = { $flagged: true };
+  let mode = 'ordinary';
+  let writes = 0;
+  let state = '1';
+  let threadIds = [emailId];
+  const log = [];
+  const host = createFakePluginHost({
+    pluginId: 'fastmail', settings: { jmapApiToken: token },
+  });
+  const original = host.bb.log.warn;
+  host.bb.log.warn = (...args) => { log.push(args.join(' ')); original(...args); };
+  await plugin(host.bb, undefined, async (url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer ' + token);
+    if (url.endsWith('/session')) return Response.json({
+      apiUrl: 'https://api.fastmail.com/jmap/api/', primaryAccounts: { [capability]: accountId },
+      accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [capability]: {} } } },
+    });
+    const [[method, input, tag]] = JSON.parse(init.body).methodCalls;
+    assert.equal(input.accountId, accountId);
+    const reply = data => Response.json({ methodResponses: [[method, { ...data, accountId }, tag]] });
+    switch (method) {
+      case 'Mailbox/get': return reply({
+        list: [
+          ['inbox', 'Inbox', 'inbox'], ['work', 'Paperwork', null], ['archive', 'Archive', 'archive'],
+        ].map(([id, name, role]) => ({ id, name, role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true } })),
+        notFound: [],
+      });
+      case 'Email/query':
+        assert.deepEqual(input.filter, { inMailbox: 'work' });
+        assert.deepEqual(input.sort, [{ property: 'receivedAt', isAscending: false }]);
+        assert.equal(input.limit, 5);
+        return reply({ ids: [emailId], position: 0 });
+      case 'Thread/get':
+        return reply({ list: [{ id: 'Tfixture', emailIds: threadIds }], notFound: [] });
+      case 'Email/get': return reply({
+        state, notFound: [], list: input.ids.map(id => ({
+          id, blobId: 'B' + id, threadId: 'Tfixture', mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
+          ...(input.properties.includes('subject') ? { subject: 'Synthetic bulletin' } : {}),
+          ...(input.fetchTextBodyValues ? { textBody: [{ partId: '1.1', type: 'text/plain' }],
+            bodyValues: { '1.1': { value: 'SYNTHETIC_PRIVATE_BODY', isTruncated: false, isEncodingProblem: false } } } : {}),
+        })),
+      });
+      case 'Email/set': {
+        writes++;
+        assert.equal(input.ifInState, state);
+        if (mode === 'stale') return Response.json({ methodResponses: [['error', { type: 'stateMismatch', description: 'SYNTHETIC_PRIVATE_SERVER_ERROR' }, tag]] });
+        assert.deepEqual(input.update, { [emailId]: { 'mailboxIds/inbox': null } });
+        delete mailboxIds.inbox;
+        state += '-changed';
+        if (mode === 'uncertain') throw Error('SYNTHETIC_PRIVATE_SERVER_ERROR');
+        return reply({ updated: { [emailId]: null } });
+      }
+      default: throw new Error('Unexpected JMAP method');
+    }
+  });
+  const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
+  return { call, log, get writes() { return writes; }, move() { mailboxIds = { work: true }; },
+    updateConversation() { threadIds = [...threadIds, 'Mnew']; },
+    longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; }, mode: value => { mode = value; }, close: () => host.harness.lifecycle.dispose() };
+}
+
+test('review mail is caller checked, scoped in newest order and cites exact personal account evidence', async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(f.call('inboxZeroFolders', null, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
+    const { folders } = await f.call('inboxZeroFolders', null);
+    assert.deepEqual(folders.map(folder => folder.path), ['Inbox', 'Paperwork']);
+    assert.deepEqual(await f.call('inboxZeroQueue', { accountId, mailboxId: 'work', order: 'newest', offset: 0 }), { ids: [emailId] });
+    const read = await f.call('inboxZeroEvidence', { accountId, emailId });
+    assert.equal(read.messages[0].url, 'https://app.fastmail.com/mail/Archive/Tfixture.Mfixture?u=10203040');
+    f.longConversation();
+    await assert.rejects(f.call('inboxZeroEvidence', { accountId, emailId }), /review evidence is unavailable/);
+    const original = await f.call('inboxZeroOriginal', { accountId, emailId });
+    assert.equal(original.original.url, read.messages[0].url);
+    assert.equal(original.original.text, undefined);
+  } finally { await f.close(); }
+});
+
+test('conditional archive leaves external moves and new conversation evidence alone, and verifies an applied transport loss', async () => {
+  const f = await fixture();
+  try {
+    const get = () => f.call('inboxZeroSourceState', { accountId, emailId });
+    const archive = (value, operationId = randomUUID(), reconcile = false) =>
+      f.call('inboxZeroArchive', { ...value, expectedMailboxIds: ['inbox'], filing: 'review', operationId, reconcile });
+    const previous = await get();
+    f.updateConversation();
+    assert.equal(await archive(previous), 'changed');
+    assert.equal(f.writes, 0);
+    const current = await get();
+    const operationId = randomUUID();
+    f.mode('stale');
+    assert.equal(await archive(current, operationId), 'retryable');
+    f.mode('uncertain');
+    assert.equal(await archive(current, operationId), 'confirmed');
+    assert.deepEqual((await get()).mailboxIds, ['work']);
+    assert.equal(await archive(current, operationId, true), 'confirmed');
+    assert.equal(await archive(current), 'skipped');
+    assert.equal(f.writes, 3);
+    assert.match(f.log.join('\n'), /inbox_zero_archive dispatch_uncertain/);
+    assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
+  } finally { await f.close(); }
+});

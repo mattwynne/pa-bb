@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import inboxZero from '../server.ts';
 
 async function settingsHarness(discover = () => ({
@@ -14,7 +15,12 @@ async function settingsHarness(discover = () => ({
   const ensureAvailable = () => {
     if (fail) throw new Error('synthetic-private-provider-content');
   };
+  const database = new DatabaseSync(':memory:');
   await inboxZero({
+    rpc: { register() {} },
+    cli: { register() {} },
+    storage: { database: () => database, migrate: (db, statements) => statements.forEach(sql => db.exec(sql)) },
+    onDispose() {},
     sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
       assert.deepEqual({ pluginId, method, input }, { pluginId: 'obsidian', method: 'status', input: null });
       return outputSchema.parse(discover());
@@ -24,6 +30,7 @@ async function settingsHarness(discover = () => ({
         descriptors = values;
         current = Object.fromEntries(Object.entries(values).map(([key, field]) => [key, field.default]));
         return {
+          onChange() {},
           async get() {
             ensureAvailable();
             return current;

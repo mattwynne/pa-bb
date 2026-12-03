@@ -1,3 +1,4 @@
+import { fastmailWebUserId } from './email-url.ts';
 import { z } from 'zod';
 
 // Adapted from mattwynne/pa integrations/fastmail-email/email-labels.py and
@@ -47,7 +48,7 @@ function safeEndpoint(value: unknown): string {
   } catch { throw new JmapLabelError('jmap_session', 'invalid_endpoint', 'Fastmail returned an unsupported JMAP endpoint. No changes made.', true); }
 }
 
-class Jmap {
+export class Jmap {
   token: string;
   fetcher: typeof fetch;
   signal: AbortSignal;
@@ -91,12 +92,17 @@ class Jmap {
       throw new JmapLabelError(stage, this.signal.aborted ? 'cancelled' : 'transport', 'Fastmail JMAP request did not complete. A write may have completed; inspect before retrying.');
     }
   }
-  async open() {
+  async open(requirePersonal = false) {
     const session = await this.json('https://api.fastmail.com/jmap/session', 'jmap_session');
     const accountId = object(session.primaryAccounts) ? session.primaryAccounts[MAIL] : undefined;
     const account = typeof accountId === 'string' && object(session.accounts) ? session.accounts[accountId] : undefined;
     if (typeof accountId !== 'string' || !accountId || !object(account) || !object(account.accountCapabilities) || !object(account.accountCapabilities[MAIL]))
       throw new JmapLabelError('jmap_session', 'mail_access_missing', 'The JMAP token does not expose a primary mail account. Enable mail access in Fastmail.', true);
+    if (requirePersonal) {
+      const userId = fastmailWebUserId(accountId);
+      if (account.isPersonal !== true || (session.userId !== undefined && session.userId !== userId))
+        fail('Fastmail primary personal account could not be verified.', 'jmap_session');
+    }
     this.accountId = accountId; this.apiUrl = safeEndpoint(session.apiUrl);
   }
   async call(method: string, args: Json, stage: string): Promise<Json> {
