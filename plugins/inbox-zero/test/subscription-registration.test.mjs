@@ -133,3 +133,47 @@ test('settling an open subscription does not replay an uncertain archive', async
     assert.equal(fx.store.read().sources['mail:' + accountId]['mail:' + bulletin.id].archive.status, 'uncertain');
   } finally { await service.close(); fx.close(); }
 });
+
+test('Review navigates a verified list decision and preserves legacy recovery', async () => {
+  const { subscriptionService } = await import('../subscriptions.ts');
+  const { correction } = await import('../features/support/fixture.mjs');
+  const fx = fixture();
+  const candidate = { listId: 'school.news.example', method: 'one_click', fingerprint: 'a'.repeat(64) };
+  fx.options.findings = [{ summary: 'Review the bulletin', sourceIds: [bulletin.id] }];
+  fx.ports.inspectSubscription = async ({ emailId }) => emailId === bulletin.id
+    ? { candidate, reason: 'verified' } : { candidate: null, reason: 'method_unavailable' };
+  const scope = { accountId, mailboxId: folder, order: 'newest' };
+  const previous = fx.store.read();
+  previous.subscriptions = { scope, visible: ['Mlegacy'], offset: 0, next: false, unavailable: 0 };
+  previous.sources['mail:' + accountId] = { 'mail:Mlegacy': { scout: 'pending', subscription: {
+    emailId: 'Mlegacy', status: 'request_sent', reason: 'verified', candidate, mailboxId: folder,
+    receipt: { status: 'request_sent', method: 'one_click', reason: 'fixture' },
+  } } };
+  fx.store.save(previous);
+  const service = fx.restart();
+  const subscriptions = subscriptionService(fx.store, service.withReviewLock, {
+    ...fx.ports,
+    inspect: fx.ports.inspectSubscription,
+    apply: async () => assert.fail('Navigating or keeping must not send a request'),
+  }, service.resumeSubscriptionArchive);
+  try {
+    assert.deepEqual(service.view().legacyScope, scope);
+    assert.equal(subscriptions.view(true).unresolved[0].emailId, 'Mlegacy');
+    await service.start({ ...scope, order: 'oldest' });
+    await service.untilIdle();
+    const current = service.view();
+    const decision = current.decisions.find(item => item.id === current.navigation.current.id);
+    assert.ok(decision);
+    assert.deepEqual((await service.next()).navigation.current, { kind: 'subscription', emailId: bulletin.id });
+    assert.equal(subscriptions.view(true).email[0].status, 'discovered');
+    assert.equal((await service.back()).navigation.current.id, decision.id);
+    assert.deepEqual(fx.archives, []);
+    await service.dismiss({ id: decision.id, revision: decision.revision });
+    assert.deepEqual(fx.archives, []);
+    assert.deepEqual(service.view().navigation.current, { kind: 'subscription', emailId: bulletin.id });
+    await subscriptions.keep({ accountId, emailId: bulletin.id });
+    assert.deepEqual(fx.archives, [bulletin.id]);
+    assert.equal(service.view().navigation.current.mail.emailId, correction.id);
+    assert.equal(subscriptions.view(true).unresolved[0].status, 'request_sent');
+  } finally { await service.close(); }
+});

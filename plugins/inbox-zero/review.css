@@ -39,3 +39,18 @@
 .iz-change-fields dd { margin: 0; overflow-wrap: anywhere; }
 .iz-reference-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .iz-reference-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); }
+
+.iz-current { display: grid; gap: 10px; min-width: 0; }
+.iz-current:focus-visible, .iz-other summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.iz-summary { font-weight: 600; }
+.iz-source-list { list-style: none; padding: 0; }
+.iz-source { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; padding-block: 3px; }
+.iz-source button { color: var(--muted-foreground); border-color: transparent; }
+.iz-other summary { cursor: pointer; width: fit-content; max-width: 100%; }
+.iz-other[open] > summary { margin-bottom: 8px; }
+.iz-menu-actions { display: grid; justify-items: start; gap: 4px; }
+.iz-menu-actions button { display: inline-flex; align-items: center; gap: 8px; border-color: transparent; text-align: start; }
+.iz-menu-actions svg { width: 16px; height: 16px; flex: 0 0 16px; }
+.iz-destination-options { display: grid; gap: 6px; min-width: 0; }
+.iz-destination-options button { text-align: start; overflow-wrap: anywhere; }
+.iz-card input, .iz-card select, .iz-card textarea { box-sizing: border-box; }

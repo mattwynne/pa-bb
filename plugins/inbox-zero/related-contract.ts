@@ -7,16 +7,20 @@ export const relatedSearch = decisionRef.extend({
 });
 export const relatedMatches = relatedCandidates;
 export const relatedSelection = relatedSearch.extend({ emailIds: z.array(id).min(1).max(4) });
+const mergeOptions = z.array(decisionRef.extend({
+  summary: finding.shape.summary, sourceIds: finding.shape.sourceIds,
+})).max(8);
 export const relatedConfirmation = z.strictObject({
   kind: z.enum(['link', 'scout', 'keep']), originals: z.array(original).min(1).max(10),
+  combine: mergeOptions.optional(),
   wording: finding.pick({ summary: true, action: true, uncertainty: true, hints: true }).optional(),
 });
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const relatedRpc = {
   relatedFind: { input: relatedSearch, output: relatedMatches },
-  relatedPreview: { input: relatedSelection, output: z.strictObject({ originals: z.array(original).min(1).max(5), proof: digest }) },
+  relatedPreview: { input: relatedSelection, output: z.strictObject({ originals: z.array(original).min(1).max(5), proof: digest, mergeable: mergeOptions.optional() }) },
   relatedAttach: { input: relatedSelection.extend({ proof: digest,
-    wording: relatedConfirmation.shape.wording }), output: z.strictObject({ revision: z.number().int().positive() }) },
+    merge: z.array(decisionRef).max(8).optional(), wording: relatedConfirmation.shape.wording }), output: z.strictObject({ revision: z.number().int().positive() }) },
   relatedKeep: { input: decisionRef, output: z.strictObject({ revision: z.number().int().positive() }) },
   relatedScout: { input: relatedSelection.extend({ proof: digest }),
     output: z.strictObject({ findings: z.array(finding).max(8).nullable() }) },

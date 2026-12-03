@@ -1,3 +1,4 @@
+import { wallTime } from './vancouver.ts';
 import { providerPath, vaultScope } from './vaults.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
@@ -5,6 +6,7 @@ import type { CalendarEvent, CalendarPreview, CalendarPreviewInput, CalendarRefe
 import type { ReviewData, ReviewStore, Source } from './review-state.ts';
 import type { ReviewPorts } from './review.ts';
 import type { decisionRef } from './review-contract.ts';
+import { replyOwnsSource } from './reply.ts';
 
 type Ref = z.infer<typeof decisionRef>;
 type Window = CalendarSearch['window'];
@@ -28,7 +30,7 @@ export type CalendarReferenceGroup = {
   query: string;
   windows: Window[];
   sourceProofs: { emailId: string; identity: string; version?: string }[];
-  reference: { target: NoteTarget; expectedHash: string; text: string; expectedLine: string };
+  reference?: { target: NoteTarget; expectedHash: string; text: string; expectedLine: string };
 };
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -37,32 +39,17 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const sameRef = (left: Ref, right: Ref) => left.id === right.id && left.revision === right.revision;
 const normalize = (value: string) => value.length === 16 ? value + ':00' : value;
 
-export function calendarReferenceBlocked(data: ReviewData, accountId: string, sources: readonly string[]) {
-  return Object.values(data.calendarReferences ?? {}).some(group => group.accountId === accountId && !group.state.closed &&
-    !(group.state.calendarStatus === 'verified' && group.state.referenceStatus === 'verified' &&
-      !group.state.sourceChanged && !group.state.referenceDrift) &&
-    group.sourceProofs.some(source => sources.includes(source.emailId)));
+export function calendarReferenceVerified(state: CalendarReferenceEntry) {
+  return (state.referenceStatus === 'not_requested' || state.referenceStatus === 'verified') &&
+    (state.calendarStatus === 'not_requested' || state.calendarStatus === 'verified') &&
+    !state.sourceChanged && !state.referenceDrift;
 }
 
-function wallTime(value: string, timeZone: string) {
-  const local = normalize(value);
-  if (local.length !== 19 || !Number.isFinite(Date.parse(local + 'Z'))) throw new Error('Choose a timed calendar occurrence.');
-  const utc = Date.parse(local + 'Z');
-  if (timeZone === 'America/Vancouver' && value >= '2026-03-08T03:00') {
-    return utc + 7 * 3600000;
-  }
-  const formatter = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-  // Check the offsets on each side of the wall time. Reject holes and folds.
-  const instants = new Set<number>();
-  for (const sample of [utc - 86400000, utc, utc + 86400000]) {
-    const offset = Date.parse(formatter.format(sample).replace(' ', 'T') + 'Z') - sample;
-    const candidate = utc - offset;
-    if (formatter.format(candidate).replace(' ', 'T') === local) instants.add(candidate);
-  }
-  if (instants.size !== 1) throw new Error('The calendar time is ambiguous in its timezone.');
-  return [...instants][0];
+export function calendarReferenceBlocked(data: ReviewData, accountId: string, sources: readonly string[]) {
+  return Object.values(data.calendarReferences ?? {}).some(group => group.accountId === accountId && !group.state.closed &&
+    !calendarReferenceVerified(group.state) && group.sourceProofs.some(source => sources.includes(source.emailId)));
 }
+
 
 function eventWindows(window: Window, proposedStart: string, zone: string): Window[] {
   const when = wallTime(proposedStart, zone);
@@ -73,20 +60,20 @@ function eventWindows(window: Window, proposedStart: string, zone: string): Wind
 
 export function referenceCalendarService(store: ReviewStore, lock: Exclusive, ports: CalendarReferencePorts,
   afterReview: (accountId: string, ids: string[]) => Promise<void>) {
-  const list = (offset = 0) => {
-    const recent = Object.values(store.read().calendarReferences ?? {}).reverse().map(group => group.state);
+  const list = (offset = 0, decisionId?: string) => {
+    const recent = Object.values(store.read().calendarReferences ?? {}).reverse().map(group => group.state).filter(state => !decisionId || state.preview.ref.id === decisionId);
     const pending = (state: CalendarReferenceEntry) =>
-      !state.closed && (state.referenceStatus !== 'verified' || state.calendarStatus !== 'verified' || state.sourceChanged || state.referenceDrift);
+      !state.closed && !calendarReferenceVerified(state);
     const sorted = [...recent.filter(pending), ...recent.filter(state => !pending(state))];
     return { entries: sorted.slice(offset, offset + 25), nextOffset: offset + 25 < sorted.length ? offset + 25 : null };
   };
   const source = (data: ReviewData, account: string, id: string): Source | undefined =>
     data.sources[mailKey(account)]?.[mailKey(id)];
 
-  function draft(data: ReviewData, input: CalendarSearch) {
+  function draft(data: ReviewData, input: Ref & { emailId: string }) {
     const decision = data.decisions[input.id];
     if (!decision || decision.superseded || decision.state !== 'open' || decision.revision !== input.revision ||
-        !decision.sourceIds.includes(input.emailId) || calendarReferenceBlocked(data, decision.accountId, decision.sourceIds) ||
+        !decision.sourceIds.includes(input.emailId) || replyOwnsSource(data, decision.accountId, decision.sourceIds) || calendarReferenceBlocked(data, decision.accountId, decision.sourceIds) ||
         Object.values(data.captures).some(capture => ['pending', 'uncertain'].includes(capture.status) &&
           data.decisions[capture.owner.id]?.accountId === decision.accountId &&
           decision.sourceIds.some(id => Object.hasOwn(capture.versions, mailKey(id))))) {
@@ -101,28 +88,42 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
   async function prepare(data: ReviewData, input: CalendarPreviewInput) {
     if (data.decisions[input.id]?.related) throw new Error('Review the possible related originals before approving these changes.');
     const { decision, links, anchor } = draft(data, input);
-    const { event: current, invitationUrl } = await ports.event({ ...anchor, query: input.query,
-      eventId: input.eventId, calendarId: input.calendarId, windows: [input.window] });
-    if (!current || current.eventId !== input.eventId || current.calendarId !== input.calendarId ||
-        invitationUrl !== links.find(link => link.id === input.emailId)?.url) throw new Error('Fastmail could not verify the selected event and invitation.');
-    const proposedStart = normalize(input.proposedStart);
-    wallTime(current.start, current.timeZone);
-    if (wallTime(current.start, current.timeZone) === wallTime(proposedStart, current.timeZone))
-      throw new Error('Choose a time different from the event’s current start.');
-    const { text, oldText, path, heading } = input.note;
-    const { vaultId, root } = vaultScope(input.note.vaultId);
-    const target = { vaultId, path: providerPath(root, path), heading };
-    const note = await ports.readNote(target);
-    const linksMarkdown = links.map((link, index) => '[Email ' + (index + 1) + '](' + link.url + ')').join(' ');
-    const line = text + ' ' + linksMarkdown;
-    let nextText = note.text + (note.text && !note.text.endsWith('\n') ? '\n' : '') + line + '\n';
-    if (oldText) {
-      const position = note.text.indexOf(oldText);
-      if (position < 0 || note.text.indexOf(oldText, position + oldText.length) !== -1)
-        throw new Error('Select text that appears exactly once in the reference section.');
-      nextText = note.text.slice(0, position) + line + note.text.slice(position + oldText.length);
+    const invitation = links.find(link => link.id === input.emailId)!;
+    let timed: Pick<CalendarPreview, 'event' | 'proposedStart'> = {};
+    let windows: Window[] = [];
+    let query = '';
+    if ('eventId' in input) {
+      query = input.query;
+      const { event: current, invitationUrl } = await ports.event({ ...anchor, query,
+        eventId: input.eventId, calendarId: input.calendarId, windows: [input.window] });
+      if (!current || current.eventId !== input.eventId || current.calendarId !== input.calendarId ||
+          invitationUrl !== invitation.url) throw new Error('Fastmail could not verify the selected event and invitation.');
+      const proposedStart = normalize(input.proposedStart);
+      if (wallTime(current.start, current.timeZone) === wallTime(proposedStart, current.timeZone))
+        throw new Error('Choose a time different from the event’s current start.');
+      timed = { event: current, proposedStart };
+      windows = eventWindows(input.window, proposedStart, current.timeZone);
     }
-    if (note.text.includes(line)) throw new Error('The proposed linked text is already in the reference section.');
+    let reference: CalendarReferenceGroup['reference'];
+    let display: CalendarPreview['note'];
+    if (input.note) {
+      const { text, oldText, path, heading } = input.note;
+      const { vaultId, root } = vaultScope(input.note.vaultId);
+      const target = { vaultId, path: providerPath(root, path), heading };
+      const note = await ports.readNote(target);
+      const sourceLinks = links.map((link, index) => '[Email ' + (index + 1) + '](' + link.url + ')').join(' ');
+      const line = text + ' ' + sourceLinks;
+      let nextText = note.text + (note.text && !note.text.endsWith('\n') ? '\n' : '') + line + '\n';
+      if (oldText) {
+        const position = note.text.indexOf(oldText);
+        if (position < 0 || note.text.indexOf(oldText, position + oldText.length) !== -1)
+          throw new Error('Select text that appears exactly once in the reference section.');
+        nextText = note.text.slice(0, position) + line + note.text.slice(position + oldText.length);
+      }
+      if (note.text.includes(line)) throw new Error('The proposed linked text is already in the reference section.');
+      reference = { target, expectedHash: note.hash, text: nextText, expectedLine: line };
+      display = { ...target, text, ...(oldText ? { oldText } : {}), sourceLinks: links };
+    }
     const sourceProofs = await Promise.all(links.map(async link => {
       const before = source(data, decision.accountId, link.id);
       const current = before?.scout === 'complete'
@@ -133,13 +134,10 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       return { emailId: link.id, identity: current.identity, ...(before?.scout === 'complete' ? { version: current.version } : {}) };
     }));
     const ref = { id: decision.id, revision: decision.revision };
-    const reference = { target, expectedHash: note.hash, text: nextText, expectedLine: line };
-    const preview: CalendarPreview = { ref, invitation: links.find(link => link.id === input.emailId)!, event: current, proposedStart,
-      note: { ...target, text, ...(oldText ? { oldText } : {}), sourceLinks: links },
-      token: digest([ref, current, proposedStart, reference, sourceProofs, input.query, input.window]),
+    const preview: CalendarPreview = { ref, invitation, ...timed, ...(display ? { note: display } : {}),
+      token: digest([ref, timed, reference, sourceProofs, query, windows]),
     };
-    return { preview, reference, sourceProofs, accountId: decision.accountId, query: input.query,
-      windows: eventWindows(input.window, proposedStart, current.timeZone) };
+    return { preview, reference, sourceProofs, accountId: decision.accountId, query, windows };
   }
 
   async function sourceEvidenceCurrent(group: CalendarReferenceGroup) {
@@ -154,6 +152,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
 
   async function inspectNote(group: CalendarReferenceGroup) {
     const { state, reference } = group;
+    if (!reference) throw new Error('No reference was approved.');
     const receipt = await ports.noteReceipt(reference.target, state.operationId);
     const note = await ports.readNote(reference.target);
     if (receipt.hash === note.hash && receipt.receipt === 'saved_locally_pending_sync' && note.text.includes(reference.expectedLine))
@@ -166,15 +165,16 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
 
   async function inspectCalendar(group: CalendarReferenceGroup) {
     const { state } = group;
+    const before = state.preview.event;
+    if (!before) return;
     const current = await ports.event({ accountId: group.accountId, emailId: state.preview.invitation.id,
-      query: group.query, windows: group.windows, eventId: state.preview.event.eventId, calendarId: state.preview.event.calendarId });
+      query: group.query, windows: group.windows, eventId: before.eventId, calendarId: before.calendarId });
     if (!current.event || current.invitationUrl !== state.preview.invitation.url ||
-        current.event.eventId !== state.preview.event.eventId || current.event.calendarId !== state.preview.event.calendarId) {
+        current.event.eventId !== before.eventId || current.event.calendarId !== before.calendarId) {
       delete state.observed;
       state.calendarStatus = 'unavailable';
       return;
     }
-    const before = state.preview.event;
     const observed = state.observed = current.event;
     const sameFields = observed.timeZone === before.timeZone && observed.duration === before.duration;
     state.calendarStatus = sameFields && normalize(observed.start) === state.preview.proposedStart ? 'verified'
@@ -183,6 +183,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
 
   async function writeReference(data: ReviewData, group: CalendarReferenceGroup) {
     const { state, reference } = group;
+    if (!reference) return;
     const decision = data.decisions[state.preview.ref.id];
     try {
       if (!decision || decision.superseded || !sameRef(decision, state.preview.ref) || !await sourceEvidenceCurrent(group)) {
@@ -190,7 +191,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
         return;
       }
       await inspectCalendar(group);
-      if (state.calendarStatus !== 'unchanged' && state.calendarStatus !== 'verified') {
+      if (state.calendarStatus !== 'not_requested' && state.calendarStatus !== 'unchanged' && state.calendarStatus !== 'verified') {
         state.referenceStatus = 'changed';
         return;
       }
@@ -214,7 +215,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
     let noteEvidence;
     try {
       if (state.referenceStatus === 'pending' || state.referenceStatus === 'uncertain') noteEvidence = await inspectNote(group);
-      else {
+      else if (group.reference) {
         const receipt = await ports.noteReceipt(group.reference.target, state.operationId);
         const note = await ports.readNote(group.reference.target);
         if (receipt.hash === note.hash) {
@@ -222,7 +223,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
           if (state.referenceStatus === 'verified' && !note.text.includes(group.reference.expectedLine)) state.referenceDrift = true;
           else delete state.referenceDrift;
         }
-      }
+      } else noteEvidence = { reference: 'not_requested' };
     } catch { ports.diagnose('calendar_reference_receipt', 'unavailable'); }
     let calendarRead = false;
     try { await inspectCalendar(group); calendarRead = true; }
@@ -231,7 +232,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       state.calendarStatus = 'unavailable';
       delete state.observed;
     }
-    const sameSource = await sourceEvidenceCurrent(group).catch(() => false);
+    const sameSource = await sourceEvidenceCurrent(group).catch(() => { ports.diagnose('calendar_reference_source', 'unavailable'); return false; });
     const decision = data.decisions[state.preview.ref.id];
     const current = decision && !decision.superseded && sameRef(decision, state.preview.ref);
     if (!sameSource || !current) state.sourceChanged = true;
@@ -240,8 +241,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       state.operationId, noteEvidence, state.referenceStatus, state.calendarStatus, state.observed ?? null, sameSource, state.referenceDrift ?? false,
     ]);
     else delete state.recoveryProof;
-    if (state.referenceStatus === 'verified' && state.calendarStatus === 'verified' && current && sameSource &&
-        !state.referenceDrift && noteEvidence) {
+    if (calendarReferenceVerified(state) && current && sameSource && noteEvidence) {
       decision.state = 'settled';
       store.save(data);
       await afterReview(group.accountId, group.sourceProofs.map(proof => proof.emailId));
@@ -263,12 +263,14 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       const { preview, ...prepared } = await prepare(data, input);
       if (preview.token !== token) throw new Error('Calendar, reference or source evidence changed. Review again.');
       const operationId = randomUUID();
-      const state: CalendarReferenceEntry = { operationId, preview, referenceStatus: 'queued', calendarStatus: 'waiting' };
+      const state: CalendarReferenceEntry = { operationId, preview,
+        referenceStatus: preview.note ? 'queued' : 'not_requested', calendarStatus: preview.event ? 'waiting' : 'not_requested' };
       const group = { ...prepared, state };
       (data.calendarReferences ??= {})[operationId] = group;
       data.decisions[preview.ref.id].state = 'approved';
       store.save(data);
-      await writeReference(data, group);
+      if (group.reference) await writeReference(data, group);
+      if (!preview.event && state.referenceStatus === 'verified') return recheck(data, group);
       if (state.referenceStatus === 'verified' && state.calendarStatus === 'unchanged') state.calendarStatus = 'waiting';
       store.save(data);
       return state;
@@ -284,7 +286,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       if (!group?.state.closed || !group.reopenedRevision) throw new Error('Choose an exact closed attempt.');
       return group.state;
     },
-    resolveKept: (operationId: string) => lock(() => {
+    resolveKept: (operationId: string) => lock(async () => {
       const data = store.read();
       const group = data.calendarReferences?.[operationId];
       if (!group?.state.closed || !group.reopenedRevision) throw new Error('Choose an exact closed attempt.');
@@ -297,6 +299,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       decision.state = 'settled';
       group.state.resolvedRevision = decision.revision;
       store.save(data);
+      await afterReview(group.accountId, group.sourceProofs.map(proof => proof.emailId));
       return group.state;
     }),
     close: (operationId: string, recoveryProof: string) => lock(async () => {
@@ -306,8 +309,7 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
         throw new Error('Check the exact reference and event again.');
       const state = await recheck(data, group);
       if (state.recoveryProof !== recoveryProof) throw new Error('Calendar or note evidence changed. Review again.');
-      if (state.referenceStatus === 'verified' && state.calendarStatus === 'verified' &&
-          !state.sourceChanged && !state.referenceDrift) return state;
+      if (calendarReferenceVerified(state)) return state;
       state.closed = true;
       for (const proof of group.sourceProofs) {
         const mail = source(data, group.accountId, proof.emailId);

@@ -98,3 +98,62 @@ test('reference suggestions scope the inventory and use its exact returned note 
     assert.deepEqual(suggestion.note, { vaultId: selection, path, heading: hint.heading, text: hint.text });
   }
 });
+
+for (const kind of ['calendar', 'reference']) {
+  test(kind + ' can be approved and verified independently', async () => {
+    const { referenceCalendarService } = await import('../reference-calendar.ts');
+    const fx = fixture();
+    fx.options.findings = [{ summary: 'Update the school record', sourceIds: [bulletin.id] }];
+    const review = fx.restart();
+    await review.start({ accountId, mailboxId: folder, order: 'oldest' });
+    await review.untilIdle();
+    const decision = review.view().decisions[0];
+    const event = { eventId: 'concert', calendarId: 'school', calendarName: 'School', title: 'Concert',
+      start: '2026-12-10T18:00:00', timeZone: 'America/Vancouver', duration: 'PT1H', attendeeCount: 0 };
+    let start = event.start, text = 'Old time', operationId;
+    const hash = () => createHash('sha256').update(text).digest('hex');
+    const change = { id: decision.id, revision: decision.revision, emailId: bulletin.id, ...(kind === 'calendar' ? {
+      eventId: event.eventId, calendarId: event.calendarId, query: 'Concert',
+      window: { after: '2026-12-10T07:00:00Z', before: '2026-12-12T07:00:00Z' }, proposedStart: '2026-12-10T19:00',
+    } : { note: { vaultId: 'synthetic', path: 'School.md', heading: 'Concert', oldText: 'Old time', text: 'New time' } }) };
+    const service = referenceCalendarService(fx.store, review.withReviewLock, {
+      ...fx.ports,
+      async event() {
+        assert.equal(kind, 'calendar');
+        return { event: { ...event, start }, invitationUrl: bulletin.url, incomplete: false };
+      },
+      async readNote() { assert.equal(kind, 'reference'); return { hash: hash(), text }; },
+      async writeNote(input) {
+        assert.equal(kind, 'reference');
+        assert.equal(input.expectedHash, hash());
+        text = input.text;
+        operationId = input.operationId;
+        return { outcome: 'saved_locally_pending_sync', operationId };
+      },
+      async noteReceipt(_, id) {
+        assert.equal(kind, 'reference');
+        assert.equal(id, operationId);
+        return { hash: hash(), receipt: 'saved_locally_pending_sync' };
+      },
+    }, review.resumeCalendarReferenceArchives);
+    try {
+      const preview = await service.preview(change);
+      assert.equal(Boolean(preview.event), kind === 'calendar');
+      assert.equal(Boolean(preview.note), kind === 'reference');
+      assert.deepEqual(fx.archives, []);
+      const result = await service.approve({ ...change, token: preview.token });
+      if (kind === 'calendar') {
+        assert.equal(result.referenceStatus, 'not_requested');
+        assert.equal(result.calendarStatus, 'waiting');
+        assert.deepEqual(fx.archives, []);
+        start = '2026-12-10T19:00:00';
+        assert.equal((await service.check(result.operationId)).calendarStatus, 'verified');
+      } else {
+        assert.equal(result.calendarStatus, 'not_requested');
+        assert.equal(result.referenceStatus, 'verified');
+        assert.ok(text.includes(bulletin.url));
+      }
+      assert.deepEqual(fx.archives, [bulletin.id]);
+    } finally { await review.close(); }
+  });
+}

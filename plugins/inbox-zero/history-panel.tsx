@@ -202,7 +202,7 @@ export function HistoryPanel() {
   }, [rpc, source, last, from, to, valid, key]);
 
   return <main className="iz-review">
-    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/inbox-zero">Review</a> · <a href="/plugins/inbox-zero/subscriptions">Subscriptions</a></nav>
+    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/inbox-zero">Review</a></nav>
     {(catalogError || readError) && <p role="alert" className="iz-error">Could not load folder history. Refresh to try again.</p>}
     {series && <div className="iz-scope">
       <label>Range<select value={range} onChange={event => setRange(event.target.value as HistoryRange)}>

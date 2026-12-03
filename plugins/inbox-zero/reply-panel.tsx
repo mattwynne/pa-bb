@@ -173,8 +173,8 @@ export function PendingReplies({ folders, onChanged, onReviewSource }: {
     } catch { setError('Could not verify the reply outcome. Check Fastmail or the linked GTD action.'); }
     finally { setBusy(false); }
   }
-  return <section className="iz-card" aria-label="Replies and Waiting For">
-    <h2>Replies and Waiting For</h2>
+  return <details className="iz-card iz-other">
+    <summary>Replies and Waiting For</summary>
     {error && <p role="alert" className="iz-error">{error}</p>}
     {entries.map(entry => {
       const operationId = entry.operationId, waiting = entry.waitingStatus;
@@ -245,5 +245,5 @@ export function PendingReplies({ folders, onChanged, onReviewSource }: {
         setOffset(page.nextOffset);
       }).catch(() => setError('Could not load earlier replies.')).finally(() => setBusy(false));
     }}>Show earlier replies</button></div>}
-  </section>;
+  </details>;
 }

@@ -4,11 +4,13 @@ import type { Approval, Archive, ArchiveOutcome, ArchivePlan, Capture, CaptureOu
 import { z } from 'zod';
 import type { RelatedMatches, RelatedSearch, RelatedSelection } from './related-contract.ts';
 import { replyOwnsSource } from './reply.ts';
-import { calendarReferenceBlocked } from './reference-calendar.ts';
-import { subscriptionOwnsSource } from './subscriptions.ts';
+import { calendarReferenceBlocked, calendarReferenceVerified } from './reference-calendar.ts';
+import { subscriptionOwnsSource, subscriptionStatusOf } from './subscriptions.ts';
+import type { SubscriptionInspection } from './subscription-contract.ts';
+import { findingKey, originalKey, reviewPosition } from './review-navigation.ts';
 
 type Evidence = z.infer<typeof evidence>;
-type Prepared = Finding & Pick<Decision, 'related' | 'suggestedTarget' | 'suggestedCalendar'>;
+type Prepared = Finding & Pick<Decision, 'related' | 'suggestedTarget' | 'suggestedCalendar' | 'destinationScout' | 'groundedGrouping'>;
 type RecoveryPreview = z.infer<typeof recoveryPreview>;
 type Ref = { id: string; revision: number };
 type Standing = z.infer<typeof import('./review-contract.ts').standing>;
@@ -29,7 +31,8 @@ export type ReviewPorts = {
   standing(input: Standing): Promise<MailSource & { expectedMailboxIds: string[] }>;
   validateFolder?(accountId: string, mailboxId: string): Promise<boolean>;
   related?(accountId: string, emailId: string, query: string): Promise<RelatedMatches>;
-  suggestTarget?(item: Finding, mail: Evidence['messages']): Promise<Decision['suggestedTarget']>;
+  inspectSubscription?(ref: { accountId: string; emailId: string }): Promise<SubscriptionInspection>;
+  suggestTarget?(item: Finding, mail: Evidence['messages']): Promise<Decision['suggestedTarget'] | Decision['destinationScout']>;
   suggestCalendar?(accountId: string, item: Finding, mail: import('./review-state.ts').Original): Promise<Decision['suggestedCalendar']>;
   projectDestination?(area: Approval['target'], title: string): Promise<Approval['target']>;
   mailFolders?(): Promise<z.infer<typeof folders>>;
@@ -41,6 +44,7 @@ const scopedKey = (id: string) => 'mail:' + id;
 const fromKey = (key: string) => key.slice(5);
 const awaitingEvidence = (status: string) => status === 'pending' || status === 'uncertain';
 const recoveryLimit = 8;
+const groupingSubject = (text: string) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
 type Recoverable =
   | { kind: 'capture'; operationId: string; effect: Capture; owner: Decision }
   | { kind: 'archive' | 'filing'; operationId: string; archive: Archive; entry: Source };
@@ -52,14 +56,15 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   let batchLifetime = new AbortController();
   const workers = new Set<Promise<void>>();
   const investigations = new Map<string, Promise<Finding[] | null>>();
-  let preparedBatch: { scope: string; offset: number; originals: Map<string, import('./review-state.ts').Original> } | undefined;
-  const newBatch = (scope: Scope, offset: number, exactEmailId?: string) => {
+  const newBatch = (scope: Scope, offset: number, exactEmailId?: string, continuing = false) => {
     const data = store.read();
+    if (!continuing) data.navigation = { loaded: [], startOffset: offset };
     data.selected = scope;
     data.offset = offset;
     data.round = randomUUID();
     data.batch = 'loading';
-    data.visible = [];
+    if (!continuing) data.visible = [];
+    data.navigation!.scouting = true;
     store.save(data);
     batchLifetime.abort();
     batchLifetime = new AbortController();
@@ -168,29 +173,45 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       recovery.push({ operationId: item.operationId, kind: item.kind, label: recoveryLabel(item) });
       if (recovery.length === recoveryLimit) break;
     }
-    if (!selected) return { selected, offset: data.offset, batch: data.batch, mail: [], decisions: [], recovery };
+    const legacyScope = data.subscriptions ? { legacyScope: data.subscriptions.scope } : {};
+    if (!selected) return { selected, offset: data.offset, batch: data.batch, mail: [], decisions: [], recovery, ...legacyScope };
     const account = selected.accountId;
-    const sourceOrder = new Map(data.visible.map((id, index) => [id, index]));
+    const { current, before, first } = reviewPosition(data);
+    const scouting = Boolean(data.navigation?.scouting || data.batch === 'loading');
+    const canFetch = !data.navigation?.exhausted && data.batch === 'ready' && data.visible.length === 5;
+    const ids = data.navigation?.loaded ?? data.visible;
+    const index = current ? ids.indexOf(current.emailId) : -1;
+    const page = index < 0 ? data.visible : ids.slice(Math.floor(index / 5) * 5, Math.floor(index / 5) * 5 + 5);
+    const sourceOrder = new Map(page.map((id, index) => [id, index]));
     const decisions = Object.values(data.decisions).filter(item => !item.superseded && item.accountId === account &&
-      item.sourceIds.some(id => sourceOrder.has(id)));
-    const first = (item: Decision) => Math.min(...item.sourceIds.map(id => sourceOrder.get(id) ?? Infinity));
-    decisions.sort((left, right) => Number(left.state === 'settled') - Number(right.state === 'settled') || first(left) - first(right));
-    return { selected, offset: data.offset, batch: data.batch, recovery,
-      mail: data.visible.map(emailId => {
-        const value = record(data, account, emailId);
-        const original = value?.originals?.find(mail => mail.id === emailId);
-        return { emailId, scout: value?.scout ?? 'pending', ...(original ? { original } : {}),
-          ...(subscriptionOwnsSource(value) ? { subscriptionBlocked: true as const } : {}),
-          ...(value?.thread?.threadId ? { threadId: value.thread.threadId } : {}),
-          ...(value?.paperwork && value.paperwork.plan.destMailboxId !== selected.mailboxId ? { paperwork: value.paperwork.status } : {}),
-          ...(value?.archive ? { archive: value.archive.status } : value?.retainMail ? { archive: 'retained' as const } : {}) };
-      }),
-      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId, hints, related, suggestedTarget, suggestedCalendar, acknowledged }) => {
+      (item.id === (current?.kind === 'finding' ? current.decision.id : undefined) || item.sourceIds.some(id => sourceOrder.has(id))));
+    const firstSource = (item: Decision) => Math.min(...item.sourceIds.map(id => sourceOrder.get(id) ?? Infinity));
+    decisions.sort((left, right) => Number(left.state === 'settled') - Number(right.state === 'settled') || firstSource(left) - firstSource(right));
+    function mail(emailId: string): View['mail'][number] {
+      const value = record(data, account, emailId);
+      const original = value?.originals?.find(mail => mail.id === emailId);
+      return { emailId, scout: value?.scout ?? 'pending', ...(original ? { original } : {}),
+        ...(subscriptionOwnsSource(value) ? { subscriptionBlocked: true as const } : {}),
+        ...(value?.thread?.threadId ? { threadId: value.thread.threadId } : {}),
+        ...(value?.paperwork && value.paperwork.plan.destMailboxId !== selected!.mailboxId ? { paperwork: value.paperwork.status } : {}),
+        ...(value?.archive ? { archive: value.archive.status } : value?.retainMail ? { archive: 'retained' as const } : {}) };
+    }
+    return { selected, ...legacyScope, offset: data.offset, batch: data.batch, recovery, mail: page.map(mail),
+      navigation: {
+        current: scouting || !current ? null : current.kind === 'finding' ? { kind: 'finding', id: current.decision.id }
+          : current.kind === 'subscription' ? { kind: 'subscription', emailId: current.emailId } : { kind: 'original', mail: mail(current.emailId) },
+        scouting, back: !scouting && Boolean(before),
+        next: !scouting && !data.navigation?.atEnd && Boolean(current || canFetch || data.batch === 'unavailable'),
+        ...(!scouting && !current && !canFetch ? { end: data.batch === 'unavailable' ? 'incomplete' as const
+          : first ? 'outstanding' as const : 'clear' as const } : {}),
+      },
+      decisions: decisions.map(({ id, revision, state, summary, uncertainty, action, sourceIds, effectId, accountId, hints, related, suggestedTarget, destinationScout, suggestedCalendar, acknowledged }) => {
         const priorTarget = state === 'open' ? previousCapture(data, { id, revision })?.[1].target : undefined;
         return {
           id, revision, state, summary, sourceIds,
           ...(uncertainty ? { uncertainty } : {}), ...(action ? { action } : {}),
           ...(hints ? { hints } : {}), ...(related ? { related } : {}), ...(suggestedTarget ? { suggestedTarget } : {}),
+          ...(destinationScout ? { destinationScout } : {}),
           ...(priorTarget ? { previousCapture: priorTarget } : {}),
           ...(suggestedCalendar ? { suggestedCalendar } : {}),
           ...(acknowledged ? { acknowledged } : {}),
@@ -203,8 +224,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
             return { original, mailboxIds: owner?.candidateMailboxIds ?? (owner?.mailboxId ? [owner.mailboxId] : []) };
           }),
           ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
-            state.preview.ref.revision === revision && state.referenceStatus === 'verified' && state.calendarStatus === 'verified' &&
-            !state.closed && !state.sourceChanged && !state.referenceDrift) ? { calendarReferenceVerified: true as const } : {}),
+            state.preview.ref.revision === revision && !state.closed && calendarReferenceVerified(state)) ? { calendarReferenceVerified: true as const } : {}),
           ...(Object.values(data.replies ?? {}).some(work => work.ref.id === id && work.ref.revision === revision &&
             work.effects.capture?.write === 'verified') ? { replyVerified: true as const } : {}),
           ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
@@ -221,6 +241,42 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       return value ? [value] : [];
     });
   }
+  function inRound(data: ReviewData, emailId: string) {
+    return (data.navigation?.loaded ?? data.visible).includes(emailId);
+  }
+  function roundNavigation(data: ReviewData) {
+    return data.navigation ??= { loaded: [...data.visible], startOffset: data.offset,
+      ...(data.batch === 'ready' && data.visible.length === 5 ? {} : { exhausted: true }) };
+  }
+  function continueBatch(data: ReviewData) {
+    const nav = roundNavigation(data);
+    const scope = data.selected!;
+    const offset = nav.startOffset + nav.loaded.filter(id => !leftFolder(record(data, scope.accountId, id), scope.mailboxId)).length;
+    if (offset > 10000) {
+      data.batch = 'unavailable';
+      delete nav.scouting;
+      store.save(data);
+      return view();
+    }
+    store.save(data);
+    return newBatch(scope, offset, undefined, true);
+  }
+  function advanceSettled() {
+    const data = store.read();
+    const nav = data.navigation;
+    if (!nav || !data.selected || nav.scouting || nav.atEnd) return;
+    const { current, first } = reviewPosition(data);
+    if (current) {
+      nav.cursor = current.key;
+      store.save(data);
+    } else if (!nav.exhausted && data.batch !== 'unavailable') {
+      nav.advance = true;
+      continueBatch(data);
+    } else if (!first) {
+      nav.atEnd = true;
+      store.save(data);
+    }
+  }
   function requireDecision(data: ReviewData, ref: Ref) {
     const item = data.decisions[ref.id];
     if (!item || item.superseded || item.revision !== ref.revision || item.state !== 'open') {
@@ -231,6 +287,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   function addFinding(data: ReviewData, accountId: string, parent: string, item: Prepared) {
     const id = randomUUID();
     data.decisions[id] = { ...item, id, accountId, parent, revision: 1, state: 'open' };
+    return id;
   }
   function validateFindings(items: Finding[], known: string[]) {
     return findings.parse(items).map(item => {
@@ -249,6 +306,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       item.state = 'open';
       item.uncertainty = 'The email conversation changed. Review this decision again.';
       delete item.suggestedTarget;
+      delete item.destinationScout;
       delete item.suggestedCalendar;
       if (!item.effectId || !awaitingEvidence(data.captures[item.effectId]?.status ?? '')) delete item.effectId;
     }
@@ -258,12 +316,17 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     const invitation = sources.find(mail => mail.id === invitationId);
     const [target, calendar] = await Promise.allSettled([
       item.hints?.kind ? ports.suggestTarget?.(item, sources) : undefined,
-      invitation && item.hints?.calendar ? ports.suggestCalendar?.(accountId, item, invitation) : undefined,
+      invitation && (item.hints?.calendar || item.hints?.reference) ? ports.suggestCalendar?.(accountId, item, invitation) : undefined,
     ]);
     if (target.status === 'rejected') ports.diagnose('review_suggest_destination', 'unavailable');
     if (calendar.status === 'rejected') ports.diagnose('review_calendar_suggestion', 'unavailable');
+    const scouted = target.status === 'fulfilled' ? target.value : { matches: [], incomplete: true };
+    const destinationScout = scouted && 'matches' in scouted ? scouted : undefined;
+    const suggestedTarget = destinationScout ? (!destinationScout.incomplete && destinationScout.matches.length === 1 ? destinationScout.matches[0] : undefined)
+      : scouted && 'basis' in scouted ? scouted : undefined;
     return {
-      ...(target.status === 'fulfilled' && target.value ? { suggestedTarget: target.value } : {}),
+      ...(destinationScout ? { destinationScout } : {}),
+      ...(suggestedTarget ? { suggestedTarget } : {}),
       ...(calendar.status === 'fulfilled' && calendar.value ? { suggestedCalendar: calendar.value } : {}),
     };
   }
@@ -287,14 +350,46 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         const matches = candidates.matches.filter(match => !known.has(match.original.id));
         if (matches.length || (candidates.incomplete && !reviewed?.incomplete)) related = { query: terms, matches, incomplete: candidates.incomplete };
       }
-      prepared.push({ ...item, ...(related ? { related } : await suggestContext(scope.accountId, item, source.messages)) });
+      const phrase = item.hints?.grouping && groupingSubject(item.hints.grouping.subject);
+      const grounded = phrase && phrase.length >= 8 && !item.uncertainty && item.sourceIds.every(id =>
+        source.messages.some(mail => mail.id === id && groupingSubject(mail.subject + ' ' + mail.text).includes(phrase)));
+      prepared.push({ ...item, ...(grounded ? { groundedGrouping: true as const } : {}),
+        ...(related ? { related } : {}), ...await suggestContext(scope.accountId, item, source.messages) });
     }
     return prepared;
   }
+  function groupScouted(data: ReviewData, scope: Scope, ahead: string[]) {
+    const loaded = new Set([...(data.navigation?.loaded ?? data.visible), ...ahead]);
+    const candidates = Object.values(data.decisions).filter(item => item.accountId === scope.accountId &&
+      !item.superseded && item.state === 'open' && !item.effectId && item.groundedGrouping && item.hints?.grouping &&
+      !item.uncertainty && !item.reviewedCandidates && !previousCapture(data, item) &&
+      item.sourceIds.every(id => loaded.has(id) && record(data, scope.accountId, id)?.scout === 'complete') &&
+      !captureBlocked(data, item.accountId, item.sourceIds, item.id));
+    const grouped = new Map<string, Decision>();
+    const order = new Map([...loaded].map((id, index) => [id, index]));
+    candidates.sort((a, b) => order.get(a.sourceIds[0])! - order.get(b.sourceIds[0])!);
+    for (const item of candidates) {
+      const hints = item.hints!;
+      const key = JSON.stringify([hints.grouping!.purpose, groupingSubject(hints.grouping!.subject),
+        hints.kind, hints.calendar?.proposedStart, hints.projectTitle, hints.areaTitle]);
+      const earlier = grouped.get(key);
+      if (!earlier) { grouped.set(key, item); continue; }
+      const sources = [...new Set([...earlier.sourceIds, ...item.sourceIds])];
+      // Overlapping findings may represent separate work on the same email.
+      if (sources.length !== earlier.sourceIds.length + item.sourceIds.length || sources.length > 5) continue;
+      earlier.sourceIds = sources;
+      earlier.revision++;
+      item.superseded = true;
+      if (data.navigation?.cursor === findingKey(item.id)) data.navigation.cursor = findingKey(earlier.id);
+      if (earlier.related) {
+        earlier.related.matches = earlier.related.matches.filter(row => !sources.includes(row.original.id));
+        if (!earlier.related.matches.length && !earlier.related.incomplete) delete earlier.related;
+      }
+      if (!earlier.suggestedTarget && item.suggestedTarget) earlier.suggestedTarget = item.suggestedTarget;
+      if (!earlier.destinationScout && item.destinationScout) earlier.destinationScout = item.destinationScout;
+    }
+  }
   async function scoutBatch(scope: Scope, offset: number, round: string, request: AbortSignal, exactEmailId?: string) {
-    const key = JSON.stringify(scope);
-    const cached = preparedBatch?.scope === key && preparedBatch.offset === offset ? preparedBatch.originals : undefined;
-    preparedBatch = undefined;
     let ids: string[];
     try {
       ids = exactEmailId ? [exactEmailId] : await ports.queue(scope, offset);
@@ -302,7 +397,11 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       ports.diagnose('review_queue', 'unavailable');
       await exclusive(() => {
         const data = store.read();
-        if (data.round === round) { data.batch = 'unavailable'; store.save(data); }
+        if (data.round === round) {
+          data.batch = 'unavailable';
+          delete roundNavigation(data).scouting;
+          store.save(data);
+        }
       });
       return;
     }
@@ -310,14 +409,14 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const data = store.read();
       if (data.round !== round) return;
       data.visible = ids;
-      data.batch = ids.length ? 'ready' : 'empty';
-      for (const id of ids) {
-        const original = cached?.get(id);
-        if (original) {
-          const entry = own(data, scope.accountId, id);
-          if (!entry.originals?.length) entry.originals = [original];
-        }
-      }
+      const nav = roundNavigation(data);
+      const loaded = new Set(nav.loaded);
+      nav.loaded = [...new Set([...nav.loaded, ...ids])];
+      // The provider can reorder mail while a round is open. If this page
+      // made no progress, require a fresh round rather than loop or say clear.
+      if (ids.length === 5 && ids.every(id => loaded.has(id))) data.batch = 'unavailable';
+      else data.batch = ids.length ? 'ready' : 'empty';
+      if (exactEmailId || ids.length < 5) nav.exhausted = true;
       store.save(data);
     });
     // A fixed two-worker batch bounds both provider reads and model calls.
@@ -328,30 +427,61 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         await scout(scope, round, id, request);
       }
     }));
+    const ahead = !exactEmailId && ids.length === 5 && !request.aborted ? await scoutAhead(scope, round, request) : [];
     investigations.clear();
-    if (!exactEmailId && ids.length === 5 && !request.aborted) void background(async () => {
+    await exclusive(() => {
       const data = store.read();
-      if (data.round !== round) return;
-      const nextOffset = offset + ids.length - ids.filter(id => leftFolder(record(data, scope.accountId, id), scope.mailboxId)).length;
-      const following = await ports.queue(scope, nextOffset);
-      const originals = new Map<string, import('./review-state.ts').Original>();
-      for (const id of following) {
-        if (request.aborted) return;
-        const source = await ports.readOriginal(scope.accountId, id);
-        if (source.accountId === scope.accountId && source.emailId === id && source.mailboxIds.includes(scope.mailboxId)) originals.set(id, source.original);
-      }
-      if (!request.aborted && store.read().round === round) preparedBatch = { scope: key, offset: nextOffset, originals };
+      if (data.round !== round || request.aborted) return;
+      const nav = roundNavigation(data);
+      groupScouted(data, scope, ahead);
+      const position = reviewPosition(data);
+      if (position.current) nav.cursor = position.current.key;
+      else if (nav.advance && !nav.exhausted && data.batch !== 'unavailable') {
+        // A page can contain only decisions that settled earlier.
+        continueBatch(data);
+        return;
+      } else if (nav.advance && nav.exhausted) nav.atEnd = true;
+      delete nav.advance;
+      delete nav.scouting;
+      store.save(data);
     });
   }
+  async function scoutAhead(scope: Scope, round: string, request: AbortSignal) {
+    const data = store.read();
+    if (data.round !== round) return [];
+    const nav = roundNavigation(data);
+    const candidates = new Set(Object.values(data.decisions).flatMap(item =>
+      item.accountId === scope.accountId && item.state === 'open' && !item.superseded && item.groundedGrouping &&
+      item.sourceIds.some(id => data.visible.includes(id))
+        ? (item.related?.matches ?? []).filter(row => row.mailboxIds.includes(scope.mailboxId)).map(row => row.original.id) : []));
+    if (!candidates.size) return [];
+    const loaded = new Set(nav.loaded);
+    const offset = nav.startOffset + nav.loaded.filter(id => !leftFolder(record(data, scope.accountId, id), scope.mailboxId)).length;
+    if (offset > 10000) return [];
+    try {
+      // A following page in the selected folder is already in round scope.
+      // Off-folder candidates and arbitrary extra bodies still require approval.
+      const following = await ports.queue(scope, offset);
+      const ids = following.filter(id => !loaded.has(id) && candidates.has(id)).slice(0, 2);
+      await Promise.all(ids.map(id => scout(scope, round, id, request)));
+      return ids;
+    } catch {
+      if (!request.aborted) ports.diagnose('review_queue_lookahead', 'unavailable');
+      return [];
+    }
+  }
   function leftFolder(entry: Source | undefined, mailboxId: string) {
-    return ['confirmed', 'skipped'].includes(entry?.archive?.status ?? '') ||
+    return Boolean(entry?.archive?.plan.expectedMailboxIds.includes(mailboxId) &&
+      ['confirmed', 'skipped'].includes(entry.archive.status)) ||
+      Boolean(entry?.standing?.plan.expectedMailboxIds.includes(mailboxId) &&
+        ['confirmed', 'skipped'].includes(entry.standing.status)) ||
       (entry?.paperwork?.status === 'confirmed' && entry.paperwork.plan.expectedMailboxIds.includes(mailboxId));
   }
   async function scout(scope: Scope, round: string, id: string, request: AbortSignal) {
     const scoutId = randomUUID();
     const admitted = await exclusive(() => {
       const data = store.read();
-      if (data.round !== round) return false;
+      if (data.round !== round || request.aborted) return false;
       const entry = own(data, scope.accountId, id);
       if (entry.standing && (entry.standing.status === 'queued' || awaitingEvidence(entry.standing.status))) {
         entry.scout = 'failed'; store.save(data); return false;
@@ -366,6 +496,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     if (!admitted) return;
     let next: Awaited<ReturnType<typeof prepareFindings>> | null = null;
     let failure = false;
+    let subscription: SubscriptionInspection | undefined;
     try {
       const seen = await ports.evidence(scope.accountId, id);
       if (seen.accountId !== scope.accountId || seen.emailId !== id || !seen.mailboxIds.includes(scope.mailboxId) || !seen.messages.some(mail => mail.id === id))
@@ -373,7 +504,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       const proceed = await exclusive(() => {
         const data = store.read();
         const entry = record(data, scope.accountId, id);
-        if (entry?.scoutId !== scoutId || data.round !== round) return null;
+        if (entry?.scoutId !== scoutId || data.round !== round || request.aborted) return null;
         const unchanged = (admitted.previous && entry.evidence?.version === seen.version) || seen.messages.some(mail => {
           if (mail.id === id) return false;
           const related = record(data, scope.accountId, mail.id);
@@ -392,19 +523,26 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         return { unchanged, existing: unchanged ? linked(data, scope.accountId, id) : [] };
       });
       if (proceed?.unchanged) {
-        const candidates = proceed.existing.filter(item => !item.related && item.hints?.relatedQuery);
+        const candidates = proceed.existing.filter(item => !item.related &&
+          (item.hints?.relatedQuery || (item.state === 'open' && item.hints && !item.destinationScout)));
         const fresh = await prepareFindings(scope, seen, candidates, request);
         await exclusive(() => {
           const data = store.read();
           if (data.round !== round || record(data, scope.accountId, id)?.scoutId !== scoutId) return;
           for (const [index, suggestion] of fresh.entries()) {
             const before = candidates[index], item = data.decisions[before.id];
-            if (!suggestion.related || !item || item.superseded || item.revision !== before.revision) continue;
-            item.revision++;
-            item.state = 'open';
-            item.related = suggestion.related;
-            delete item.suggestedTarget;
-            delete item.suggestedCalendar;
+            if (!item || item.superseded || item.revision !== before.revision ||
+                item.state === 'approved' || captureBlocked(data, item.accountId, item.sourceIds, item.id)) continue;
+            if (suggestion.related) {
+              item.revision++;
+              item.state = 'open';
+              item.related = suggestion.related;
+            }
+            if (item.state === 'open') {
+              if (suggestion.suggestedTarget) item.suggestedTarget = suggestion.suggestedTarget;
+              if (suggestion.destinationScout) item.destinationScout = suggestion.destinationScout;
+              if (suggestion.suggestedCalendar) item.suggestedCalendar = suggestion.suggestedCalendar;
+            }
           }
           store.save(data);
         });
@@ -438,12 +576,30 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         }
       }
     }
+    if (!request.aborted && ports.inspectSubscription) {
+      const entry = record(store.read(), scope.accountId, id);
+      const exact = entry?.originals?.find(mail => mail.id === id);
+      const identity = entry?.evidence?.identity ?? entry?.individualVersion;
+      if (exact && identity && entry?.subscriptionChecked !== identity &&
+          (!entry?.subscription || entry.subscription.status === 'discovered')) {
+        try { subscription = await ports.inspectSubscription({ accountId: scope.accountId, emailId: id }); }
+        catch { ports.diagnose('review_subscription_discovery', 'unavailable'); }
+      }
+    }
     await exclusive(async () => {
       const data = store.read();
       const entry = record(data, scope.accountId, id);
       if (entry?.scoutId !== scoutId || entry.scout !== 'running') return;
       const abandoned = data.round !== round || request.aborted;
       entry.scout = abandoned || failure ? 'failed' : next ? 'complete' : 'unavailable';
+      if (!abandoned && subscription && (!entry.subscription || entry.subscription.status === 'discovered')) {
+        const status = subscriptionStatusOf(subscription.receipt);
+        const original = entry.originals?.find(mail => mail.id === id);
+        entry.subscription = { ...subscription, status, emailId: id, mailboxId: scope.mailboxId, ...(original ? { original } : {}) };
+        entry.subscriptionChecked = entry.evidence?.identity ?? entry.individualVersion;
+      }
+      if (!abandoned && entry.subscription?.candidate && entry.subscription.status === 'discovered')
+        entry.subscriptionInReview = true;
       if (entry.scout === 'complete' && next) {
         for (const item of next) {
           const duplicate = Object.values(data.decisions).some(prior =>
@@ -611,10 +767,24 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       return current;
     }));
     const sources = [...existing, ...related];
+    const mergeable = Object.values(data.decisions).filter(candidate =>
+      candidate.id !== item.id && candidate.accountId === item.accountId && candidate.state === 'open' &&
+      !candidate.superseded && !candidate.effectId && !previousCapture(data, candidate) &&
+      candidate.sourceIds.every(id => input.emailIds.includes(id)) &&
+      !captureBlocked(data, candidate.accountId, candidate.sourceIds, candidate.id)).slice(0, 8)
+      .map(({ id, revision, summary, sourceIds }) => ({ id, revision, summary, sourceIds }));
     const proof = createHash('sha256').update(JSON.stringify([
-      item.id, item.revision, item.accountId, anchor, input.query, sources,
+      item.id, item.revision, item.accountId, anchor, input.query, sources, mergeable,
     ])).digest('hex');
-    return { item, anchor, related, sources, originals: sources.map(mail => mail.original), proof };
+    return { item, anchor, related, sources, originals: sources.map(mail => mail.original), mergeable, proof };
+  }
+
+  function matchingRelatedDecisions(eligible: { id: string; revision: number; summary: string; sourceIds: string[] }[], selected: Ref[] = []) {
+    return selected.map(ref => {
+      const current = eligible.find(item => item.id === ref.id && item.revision === ref.revision);
+      if (!current) throw new Error('A decision selected for grouping changed. Review it again.');
+      return current;
+    });
   }
 
   async function processSourceArchive(data: ReviewData, accountId: string, id: string, entry: Source, canCheck: () => boolean) {
@@ -660,7 +830,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
 
   async function paperPreview(data: ReviewData, emailId: string) {
     const scope = data.selected;
-    if (!scope || !data.visible.includes(emailId) || !ports.mailFolders) throw new Error('Choose an original in the current review folder.');
+    if (!scope || !inRound(data, emailId) || !ports.mailFolders) throw new Error('Choose an original in the current review folder.');
     const entry = record(data, scope.accountId, emailId);
     if (!entry || entry.scout === 'running' || subscriptionOwnsSource(entry) || entry.retainMail || captureBlocked(data, scope.accountId, [emailId]) ||
         [entry.archive, entry.standing, entry.paperwork].some(effect => effect && (awaitingEvidence(effect.status) || effect.status === 'queued')))
@@ -692,17 +862,23 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       await dispatchArchive(data, entry, effect, false);
       return view();
     }),
+    matchingRelatedDecisions,
     findRelated: (input: RelatedSearch) => exclusive(async () => (await findRelated(store.read(), input)).found),
     previewRelated: (input: RelatedSelection) => exclusive(async () => {
-      const { originals, proof } = await relatedPreview(store.read(), input);
-      return { originals, proof };
+      const { originals, proof, mergeable } = await relatedPreview(store.read(), input);
+      return { originals, proof, ...(mergeable.length ? { mergeable } : {}) };
     }),
-    attachRelated: ({ proof, wording, ...input }: RelatedSelection & { proof: string;
+    attachRelated: ({ proof, wording, merge, ...input }: RelatedSelection & { proof: string; merge?: Ref[];
       wording?: Pick<Finding, 'summary' | 'action' | 'uncertainty' | 'hints'> }) => exclusive(async () => {
       const data = store.read();
       const preview = await relatedPreview(data, input);
       if (preview.proof !== proof) throw new Error('The verified sources changed. Review them again.');
       const { item, related } = preview;
+      const combined = matchingRelatedDecisions(preview.mergeable, merge);
+      for (const choice of combined) {
+        data.decisions[choice.id].superseded = true;
+        if (data.navigation?.cursor === findingKey(choice.id)) data.navigation.cursor = findingKey(item.id);
+      }
       const invitation = wording?.hints?.calendar?.invitationSourceId;
       if (invitation && !preview.originals.some(mail => mail.id === invitation)) throw new Error('Choose the exact invitation among the linked originals.');
       for (const mail of related) {
@@ -713,7 +889,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         entry.candidateMailboxIds = mail.mailboxIds;
       }
       item.sourceIds = [...item.sourceIds, ...related.map(mail => mail.emailId)];
-      if (item.hints?.kind === 'news' && wording?.hints?.kind === 'news') {
+      if (!merge && item.hints?.kind === 'news' && wording?.hints?.kind === 'news') {
         const candidates = new Set(related.map(mail => mail.emailId));
         // The user explicitly attached these reports under the displayed news wording.
         // A separate commitment or a differently worded news item remains open.
@@ -729,10 +905,12 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         item.action = wording.action;
         item.uncertainty = wording.uncertainty;
         item.hints = wording.hints;
+        delete item.groundedGrouping;
       }
       if (item.related) item.reviewedCandidates = { query: item.related.query, ids: item.related.matches.map(match => match.original.id), incomplete: item.related.incomplete };
       delete item.related;
       delete item.suggestedTarget;
+      delete item.destinationScout;
       delete item.suggestedCalendar;
       Object.assign(item, await suggestContext(item.accountId, item, preview.originals.map(mail => ({ ...mail, text: '' }))));
       item.revision++;
@@ -778,19 +956,21 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         const entry = record(data, accountId, id);
         if (entry) await processSourceArchive(data, accountId, id, entry, () => false);
       }
+      advanceSettled();
     },
     async resumeSubscriptionArchive({ accountId, emailId }: { accountId: string; emailId: string }) {
       // Called only from a subscription settlement already inside this lane.
       const data = store.read();
       const entry = record(data, accountId, emailId);
       if (entry) await processSourceArchive(data, accountId, emailId, entry, () => false);
+      advanceSettled();
     },
     discussion(threadId: string) {
       const data = store.read();
       for (const [account, entries] of Object.entries(data.sources)) {
         for (const [id, entry] of Object.entries(entries)) {
           if (entry.thread?.threadId !== threadId) continue;
-          return { originals: entry.originals ?? [], scout: entry.scout,
+          return { originals: entry.originals ?? (entry.subscription?.original ? [entry.subscription.original] : []), scout: entry.scout,
             findings: linked(data, fromKey(account), fromKey(id)).map(({ summary, uncertainty, action }) => ({ summary, uncertainty, action })) };
         }
       }
@@ -812,11 +992,43 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }),
     next: () => exclusive(() => {
       const data = store.read();
-      if (!data.selected || data.batch !== 'ready' || data.visible.length !== 5) return view();
-      const filed = data.visible.filter(id => leftFolder(record(data, data.selected!.accountId, id), data.selected!.mailboxId)).length;
-      return newBatch(data.selected, data.offset + data.visible.length - filed);
+      if (!data.selected) return view();
+      const nav = roundNavigation(data);
+      if (nav.scouting || nav.atEnd) return view();
+      const { current, after } = reviewPosition(data);
+      if (after) nav.cursor = after.key;
+      else if (!nav.exhausted && (data.visible.length === 5 || data.batch === 'unavailable')) {
+        if (current) nav.cursor = current.key;
+        nav.advance = true;
+        return continueBatch(data);
+      } else nav.atEnd = true;
+      store.save(data);
+      return view();
     }),
-    recheck: () => exclusive(async () => { await drain(true); return view(); }),
+    back: () => exclusive(() => {
+      const data = store.read();
+      if (!data.selected) return view();
+      const nav = roundNavigation(data);
+      const { before } = reviewPosition(data);
+      if (nav.scouting || !before) return view();
+      nav.cursor = before.key;
+      delete nav.atEnd;
+      delete nav.advance;
+      store.save(data);
+      return view();
+    }),
+    returnOutstanding: () => exclusive(() => {
+      const data = store.read();
+      if (!data.selected) return view();
+      const nav = roundNavigation(data);
+      if (nav.scouting) return view();
+      nav.cursor = reviewPosition(data).first?.key;
+      delete nav.atEnd;
+      delete nav.advance;
+      store.save(data);
+      return view();
+    }),
+    recheck: () => exclusive(async () => { await drain(true); advanceSettled(); return view(); }),
     inspectRecovery: (operationId: string) => exclusive(async () => (await inspectRecovery(store.read(), operationId)).display),
     closeRecovery: ({ operationId, evidence }: { operationId: string; evidence: string }) => exclusive(async () => {
       const data = store.read();
@@ -845,11 +1057,15 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         effect.resolution = evidence;
       }
       store.save(data);
+      advanceSettled();
       return view();
     }),
     recover: () => exclusive(async () => {
       const data = store.read();
-      if (data.batch === 'loading') data.batch = 'unavailable';
+      if (data.batch === 'loading' || data.navigation?.scouting) {
+        data.batch = 'unavailable';
+        if (data.navigation) delete data.navigation.scouting;
+      }
       for (const entries of Object.values(data.sources)) for (const entry of Object.values(entries)) {
         if (entry.scout === 'running') entry.scout = 'failed';
       }
@@ -860,8 +1076,12 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     async close() { lifetime.abort(); await Promise.allSettled([...workers, lane]); },
     openThread: (emailId: string) => exclusive(async () => {
       const data = store.read();
-      if (!data.selected || !(data.visible.includes(emailId) || view().decisions.some(item => item.sourceIds.includes(emailId)))) return { threadId: null };
-      const source = own(data, data.selected.accountId, emailId);
+      const accountId = data.selected?.accountId ?? data.subscriptions?.scope.accountId;
+      if (!accountId) return { threadId: null };
+      const prior = record(data, accountId, emailId);
+      if (!(inRound(data, emailId) || view().decisions.some(item => item.sourceIds.includes(emailId)) ||
+          (prior?.subscription?.original && subscriptionOwnsSource(prior)))) return { threadId: null };
+      const source = own(data, accountId, emailId);
       if (source.thread?.threadId) return { threadId: source.thread.threadId };
       const spawn = !source.thread;
       const link = source.thread ??= { requestId: randomUUID() };
@@ -877,10 +1097,15 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     }),
     record: ({ emailId, findings: items }: Manual) => exclusive(() => {
       const data = store.read();
-      if (!data.selected || !data.visible.includes(emailId)) throw new Error('Select this email in the current round.');
+      if (!data.selected || !inRound(data, emailId)) throw new Error('Select this email in the current round.');
       const account = data.selected.accountId;
       if (!originals(data, account, [emailId]).length) throw new Error('The original message link is unavailable.');
       for (const item of validateFindings(items, [emailId])) addFinding(data, account, emailId, item);
+      const nav = roundNavigation(data);
+      if (nav.cursor === originalKey(emailId)) {
+        const added = linked(data, account, emailId).at(-1)!;
+        nav.cursor = findingKey(added.id);
+      }
       store.save(data);
       return view();
     }),
@@ -931,6 +1156,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         await sendCapture(data, operationId, effect, item);
       }
       await drain();
+      advanceSettled();
       return view();
     }),
     dismiss: (ref: Ref) => exclusive(async () => {
@@ -943,6 +1169,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       if (item.hints?.kind === 'news') item.acknowledged = true;
       store.save(data);
       await drain();
+      advanceSettled();
       return view();
     }),
     split: (ref: Ref & { items: Finding[] }) => exclusive(() => {
@@ -953,7 +1180,8 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       if (item.sourceIds.some(id => !proposals.some(part => part.sourceIds.includes(id))))
         throw new Error('Assign every original to at least one of the resulting decisions.');
       item.superseded = true;
-      for (const part of proposals) addFinding(data, item.accountId, item.parent, part);
+      const replacements = proposals.map(part => addFinding(data, item.accountId, item.parent, part));
+      if (data.navigation?.cursor === findingKey(item.id)) data.navigation.cursor = findingKey(replacements[0]);
       store.save(data);
       return view();
     }),

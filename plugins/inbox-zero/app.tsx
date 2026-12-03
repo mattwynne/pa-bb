@@ -1,13 +1,14 @@
-import React, { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { definePluginApp, useBbNavigate, useRpc, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
+import React, { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { definePluginApp, experimental_Icon as Icon, useBbNavigate, useRpc, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { action, confirmation, isPaperworkFolder, projectOutcome, type recoveryPreview, reviewRpc, scoutConsentText } from './review-contract.ts';
+import { calendarZone } from './vancouver.ts';
 import './review.css';
 import { CalendarReferenceConfirmation, CalendarReferenceForm, PendingCalendarReferences } from './reference-calendar-panel.tsx';
 import { PendingReplies, ReplyCaptureForm, ReplyConfirmation } from './reply-panel.tsx';
 import { RelatedMailConfirmation, RelatedMailForm } from './related-panel.tsx';
 import { HistoryPanel } from './history-panel.tsx';
-import { SubscriptionConfirmInteraction, SubscriptionPanel } from './subscription-panel.tsx';
+import { ReviewSubscriptions, SubscriptionConfirmInteraction } from './subscription-panel.tsx';
 
 type State = z.infer<typeof reviewRpc.reviewState.output>;
 type Recovery = z.infer<typeof recoveryPreview>;
@@ -126,6 +127,12 @@ function AssignSources({ item, onSplit, onCancel }: { item: Decision; onSplit: (
   </form>;
 }
 
+function LegacySubscriptions() {
+  const navigate = useBbNavigate();
+  useEffect(() => navigate.toPluginPanel('inbox-zero', { replace: true }), [navigate]);
+  return <a href="/plugins/inbox-zero/inbox-zero">Open Review</a>;
+}
+
 function ReviewPanel() {
   const rpc = useRpc<typeof reviewRpc>();
   const navigate = useBbNavigate();
@@ -137,7 +144,8 @@ function ReviewPanel() {
   const [order, setOrder] = useState<'oldest' | 'newest'>('oldest');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [selected, setSelected] = useState('');
+  const focus = useRef<HTMLElement>(null);
+  const moveFocus = useRef(false);
   const [mode, setMode] = useState<Mode>();
   const [target, setTarget] = useState('');
   const [text, setText] = useState('');
@@ -158,22 +166,39 @@ function ReviewPanel() {
       const [configuration, current] = await Promise.all([rpc.call('reviewSetup', null), rpc.call('reviewState', null)]);
       setSetup(configuration);
       setState(current);
-      setFolder(current.selected?.mailboxId ?? configuration.catalog?.folders.find(folder => folder.inbox)?.id ?? configuration.catalog?.folders[0]?.id ?? '');
-      setOrder(current.selected?.order ?? 'oldest');
+      setFolder((current.selected ?? current.legacyScope)?.mailboxId ?? configuration.catalog?.folders.find(folder => folder.inbox)?.id ?? configuration.catalog?.folders[0]?.id ?? '');
+      setOrder((current.selected ?? current.legacyScope)?.order ?? 'oldest');
     } catch { setError('Could not load the review. Check Fastmail and GTD in BB Settings.'); }
     finally { setBusy(false); }
   }
   useEffect(() => { void load(); }, [rpc]);
-  const scouting = state?.batch === 'loading' || state?.mail.some(value => value.scout === 'pending' || value.scout === 'running');
+  const scouting = state?.navigation?.scouting ?? state?.batch === 'loading';
   useEffect(() => {
     if (!scouting || busy) return;
-    const timer = setInterval(() => { void rpc.call('reviewState', null).then(setState).catch(() => {
-      setError('Could not refresh Inbox Zero. Use Check again.');
-    }); }, 1500);
-    return () => clearInterval(timer);
+    let ignore = false;
+    let reading = false;
+    const timer = setInterval(() => {
+      if (reading) return;
+      reading = true;
+      void rpc.call('reviewState', null).then(value => { if (!ignore) setState(value); }).catch(() => {
+        if (!ignore) setError('Could not refresh the review. Use Check again.');
+      }).finally(() => { reading = false; });
+    }, 1500);
+    return () => { ignore = true; clearInterval(timer); };
   }, [rpc, scouting, busy]);
 
-  const active = state?.decisions.find(item => item.id === selected) ?? state?.decisions[0];
+  const cursor = state?.navigation?.current;
+  const cursorKey = cursor?.kind === 'finding' ? cursor.id : cursor?.kind === 'subscription' ? 'subscription:' + cursor.emailId
+    : cursor?.kind === 'original' ? 'original:' + cursor.mail.emailId : '';
+  const active = cursor?.kind === 'finding' ? state?.decisions.find(item => item.id === cursor.id) : undefined;
+  const fallback = cursor?.kind === 'original' ? cursor.mail : undefined;
+  const activeSubscription = cursor?.kind === 'subscription' ? cursor.emailId : undefined;
+  useEffect(() => {
+    if (moveFocus.current && !scouting && !busy) {
+      focus.current?.focus();
+      moveFocus.current = false;
+    }
+  }, [cursorKey, busy, scouting]);
   const priorId = active?.previousCapture && !active.related ? active.id : undefined;
   const priorRevision = priorId ? active?.revision : undefined;
   const checkedPrior = prior?.id === priorId && prior?.revision === priorRevision ? prior?.result : undefined;
@@ -193,6 +218,7 @@ function ReviewPanel() {
     void change(() => rpc.call('reviewStart', { accountId: setup.catalog!.accountId, mailboxId: folder, order }));
   };
   async function change(run: () => Promise<State>) {
+    moveFocus.current = true;
     setMode(undefined); setRecovery(undefined); setPaperwork(undefined); setBusy(true); setError('');
     try { setState(await run()); }
     catch {
@@ -207,11 +233,11 @@ function ReviewPanel() {
     catch { setError('Could not verify the current provider state. Check the source and inspect again.'); }
     finally { setBusy(false); }
   }
-  function review(mode: Mode, choice: typeof purpose = 'normal') {
+  function review(mode: Mode, choice: typeof purpose = 'normal', destination = active?.suggestedTarget) {
     setMode(mode); setPurpose(choice); setCorrections(undefined); setLine('');
     const wording = active?.action ?? '';
     setText(choice === 'defer' && wording ? 'Decide whether to ' + wording.charAt(0).toLowerCase() + wording.slice(1) : wording);
-    setTarget(active?.suggestedTarget ? targetKey(active.suggestedTarget) : '');
+    setTarget(destination ? targetKey(destination) : '');
   }
   function previousCorrection() {
     if (!active?.previousCapture) return;
@@ -252,73 +278,76 @@ function ReviewPanel() {
     } catch { setError('The discussion thread could not be opened.'); }
     finally { setBusy(false); }
   }
-  const orderedOriginals = active && [...active.originals].sort((a, b) =>
-    (Date.parse(a.receivedAt) - Date.parse(b.receivedAt)) * (state?.selected?.order === 'newest' ? -1 : 1) || a.id.localeCompare(b.id));
+  const reloadReview = async () => {
+    try { setState(await rpc.call('reviewState', null)); }
+    catch { setError('Could not refresh the review. Use Check again.'); }
+  };
+  const menuButton = (label: string, icon: React.ComponentProps<typeof Icon>['name'], onClick: () => void, disabled = busy) =>
+    <button type="button" disabled={disabled} onClick={onClick}><Icon name={icon} aria-hidden="true" />{label}</button>;
+  const decisionKind = active?.hints?.kind;
+  const canCapture = Boolean(setup?.targets.length);
+  const capturePurpose = decisionKind === 'agenda' ? 'agenda' : decisionKind === 'someday' ? 'someday' : 'normal';
+  const calendar = active?.hints?.calendar;
+  const reference = active?.hints?.reference;
+  const calendarChoices = active?.suggestedCalendar?.events ?? [];
+  const concreteEvent = calendarChoices.length === 1 && !active?.suggestedCalendar?.incomplete ? calendarChoices[0] : undefined;
+  const activeCalendar = active && (calendar || reference || active.state === 'approved');
+  const softBlocked = active?.state !== 'open' || Boolean(active.recoveryBlocked);
+  const dismissal = decisionKind === 'news' ? 'Acknowledge news' : decisionKind === 'quick_done' ? 'Mark handled' : 'Dismiss decision';
+  const primaryIsDismissal = ['news', 'quick_done'].includes(decisionKind ?? '') || (!canCapture && !calendar && !reference);
+  const sourceItems = active?.originals ?? (fallback?.original ? [fallback.original] : []);
+  const fileable = (emailId: string) => state?.mail.some(entry => entry.emailId === emailId && entry.paperwork !== 'confirmed') &&
+    setup?.catalog?.folders.some(box => isPaperworkFolder(box.path, inboxPath) && box.id !== state?.selected?.mailboxId);
+  const sourceLinks = sourceItems.length ? <ul className="iz-links iz-source-list">{sourceItems.map(mail => <li className="iz-source" key={mail.id}>
+    <a href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(no subject)'}</a>
+    <button type="button" disabled={busy} onClick={() => void open(mail.id)} aria-label={'Discuss ' + (mail.subject || 'original email')}>Discussion</button>
+  </li>)}</ul> : <p>Original link unavailable.</p>;
   return <main className="iz-review" aria-busy={busy}>
-    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/subscriptions">Subscriptions</a> · <a href="/plugins/inbox-zero/history">Folder history</a></nav>
-    {error && <p role="alert" className="iz-error">{error}</p>}
+    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/history">Folder history</a></nav>
+    {error && <p role="alert" className="iz-error">{error} <button type="button" onClick={() => void load()}>Check again</button></p>}
     {!setup && busy && <p role="status">Loading folder and GTD access…</p>}
-    {!setup?.available && !busy && <>
+    {setup && !setup.available && !busy && <>
       <p>Connect a Fastmail JMAP mail token in BB Settings to review a folder.</p>
       <button type="button" onClick={() => void load()}>Check again</button>
     </>}
     {setup?.available && <>
-      {!setup.scouting && <p>Automatic scouting is off. To enable it, open Inbox Zero Configuration in BB Settings.</p>}
       <form className="iz-scope" onSubmit={start}>
-        <label>Folder<select aria-label="Folder" value={folder} onChange={event => setFolder(event.target.value)}>
+        <label>Folder<select value={folder} onChange={event => setFolder(event.target.value)}>
           {setup.catalog?.folders.map(item => <option key={item.id} value={item.id}>{item.path}</option>)}
         </select></label>
         <label>Order<select value={order} onChange={event => setOrder(event.target.value === 'newest' ? 'newest' : 'oldest')}>
           <option value="oldest">Oldest first</option><option value="newest">Newest first</option>
         </select></label>
-        <button className="iz-primary" disabled={!folder || busy}>Start review</button>
+        <button className={state?.selected ? undefined : 'iz-primary'} disabled={!folder || busy}>Start review</button>
       </form>
     </>}
-    <div role="status" aria-live="polite">
-      {state?.batch === 'empty' && <p>No messages in this batch.</p>}
-      {state?.batch === 'unavailable' && <p>The batch could not be loaded. Choose a folder and start again.</p>}
-      {state?.batch === 'loading' && <p>Loading the selected folder…</p>}
-    </div>
-    <PendingCalendarReferences key={'calendar-' + calendarRefresh} onChanged={() => void rpc.call('reviewState', null).then(setState).catch(() => {})} />
-    {!!state?.recovery.length && <section className="iz-card" aria-label="Operations awaiting verification">
-      <h2>Awaiting verification</h2>
-      {state.recovery.map(item => <div key={item.operationId} className="iz-buttons">
-        <button type="button" disabled={busy} onClick={() => void inspect(item.operationId)}>
-          {item.kind === 'archive' ? 'Inspect archive' : 'Inspect capture'} · {item.label}
-        </button>
-      </div>)}
-      <button type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewRecheck', null))}>Check pending results</button>
-      {recovery && <ApprovalBox busy={busy} label="Keep current result" onCancel={() => setRecovery(undefined)}
-        onConfirm={() => void change(() => rpc.call('reviewCloseRecovery', { operationId: recovery.operationId, evidence: recovery.evidence }))}>
-        <RecoveryDetails preview={recovery} folders={setup?.catalog?.folders} />
-      </ApprovalBox>}
-    </section>}
+    <section ref={focus} className="iz-current" tabIndex={-1} aria-label="Current decision">
+    {scouting && <p role="status">Scouting the selected folder…</p>}
+    {state?.batch === 'unavailable' && !scouting && <p role="alert">Could not load the next emails. Check Fastmail and retry.</p>}
+    {state?.navigation?.end === 'clear' && <p role="status">The round is clear.</p>}
+    {state?.navigation?.end === 'outstanding' && <p role="status">You’ve reached the end of the folder. Decisions remain open.</p>}
     {active && <section className="iz-card" aria-label="Review decision">
-      {state && state.decisions.length > 1 && <label>Decision<select aria-label="Decision" value={active.id} onChange={event => { setSelected(event.target.value); setMode(undefined); }}>
-        {state?.decisions.map(decision => <option value={decision.id} key={decision.id}>{decision.summary}</option>)}
-      </select></label>}
-      <p>{active.related && 'Reported finding · '}{active.summary}</p>
+      <p className="iz-summary">{active.summary}</p>
+      {sourceLinks}
       {active.uncertainty && <p role="status">{active.uncertainty}</p>}
-      <Links messages={active.originals} />
-      {active.related && <section aria-label="Possible related originals">
-        <p>{active.related.matches.length ? 'Do these emails change this decision? Choose which originals belong before approving a change.'
-          : 'Fastmail could not complete the search for related originals. Continue with the current evidence or search again.'}</p>
-        {!!active.related.matches.length && <Links messages={active.related.matches.map(row => row.original)} />}
-        {active.related.incomplete && !!active.related.matches.length && <p>The provider returned partial coverage.</p>}
-        {mode !== 'related' && <button type="button" disabled={busy} onClick={() => setMode('related')}>Review possible originals</button>}
+      {active.related && mode !== 'related' && <p>{active.related.matches.length
+        ? 'Which of the possible related emails belong to this decision?' : 'The related mail search was incomplete. Review the current originals or search again.'}</p>}
+      {!mode && !active.related && active.suggestedTarget && <p>
+        <strong>{active.suggestedTarget.title}</strong>{active.suggestedTarget.areas?.length ? ' · ' + active.suggestedTarget.areas.join(', ') : ''}
+        {' '}· {active.suggestedTarget.basis === 'correspondence' ? 'linked in GTD correspondence'
+          : active.suggestedTarget.basis === 'named_area' ? 'the email names this Area' : 'the email names this destination'}.
+      </p>}
+      {!mode && !active.related && active.destinationScout?.incomplete && <p role="status">Destination scouting was incomplete. You can choose from the available GTD destinations.</p>}
+      {!mode && !active.related && calendar && <section aria-label="Proposed calendar change">
+        {concreteEvent ? <dl className="iz-change-fields">
+          <dt>Current time</dt><dd>{concreteEvent.start.replace('T', ' ')} {calendarZone(concreteEvent.timeZone)} · {concreteEvent.calendarName}</dd>
+          <dt>Proposed time</dt><dd>{calendar.proposedStart.replace('T', ' ')} Vancouver time</dd>
+        </dl> : <p>{calendarChoices.length > 1 ? 'Which event should move?' : 'Which existing event does this email correct?'} Proposed time {calendar.proposedStart.replace('T', ' ')} Vancouver time.</p>}
+        {reference && <p>Update {active.suggestedCalendar?.note?.path ?? reference.title} under {reference.heading}.</p>}
       </section>}
-      {!active.related && active.suggestedTarget && <p>Suggested destination · {active.suggestedTarget.title}{active.suggestedTarget.basis === 'correspondence'
-        ? ' has a verified original in its correspondence.' : ''}</p>}
-      {!active.related && mode !== 'calendar' && active.hints?.calendar && <section aria-label="Suggested calendar and reference change">
-        <p>Suggested calendar change · {active.hints.calendar.title} to {active.hints.calendar.proposedStart.replace('T', ' ')} Vancouver time.</p>
-        {active.suggestedCalendar?.events.length === 1 && !active.suggestedCalendar.incomplete
-          ? <p>Current event · {active.suggestedCalendar.events[0].calendarName}, {active.suggestedCalendar.events[0].start.replace('T', ' ')} {active.suggestedCalendar.events[0].timeZone}.</p>
-          : <p>{active.suggestedCalendar?.events.length ? 'Choose which Fastmail event the correction refers to.' : 'Verify which existing Fastmail event the correction refers to.'}</p>}
-        {active.hints.reference && <p>Suggested reference · {active.suggestedCalendar?.note?.path ?? active.hints.reference.title} under {active.hints.reference.heading}. {active.hints.reference.text}
-          {!active.suggestedCalendar?.note && ' Choose the exact Obsidian note to confirm.'}</p>}
-      </section>}
-      {!!active.reviewNeeded?.length && <section aria-label="Originals awaiting their own review">
-        <p>These emails need review in their Fastmail folders before archive.</p>
+      {!mode && !active.related && !calendar && reference && <p>Update {active.suggestedCalendar?.note?.path ?? reference.title} under {reference.heading}.</p>}
+      {!!active.reviewNeeded?.length && <details className="iz-other">
+        <summary>Originals to verify before archive</summary>
         <ul className="iz-mail">{active.reviewNeeded.map(({ original, mailboxIds }) => {
           const choices = setup?.catalog?.folders.filter(folder => mailboxIds.includes(folder.id)) ?? [];
           return <li key={original.id}>
@@ -332,41 +361,53 @@ function ReviewPanel() {
               : <small>Open the original in Fastmail to find its folder, then start a review there in BB.</small>}
           </li>;
         })}</ul>
-      </section>}
-      {active.action && !active.related && mode !== 'capture' && active.state === 'open' && active.hints?.kind !== 'new_project' && <p>Suggested action · {active.action}</p>}
-      {active.state === 'settled' && <p role="status">{active.acknowledged ? 'News acknowledged.' : active.replyVerified ? 'Linked reply action verified in GTD.'
-        : active.calendarReferenceVerified ? 'Calendar and reference changes verified.'
-        : active.keptAfterCalendar ? 'Calendar and reference decision resolved. The originals are kept.'
-        : active.outcome === 'confirmed' ? 'Linked action verified in GTD.'
-        : active.outcome === 'retained' ? 'Current GTD action kept.' : 'Decision dismissed.'}</p>}
-      {active.recoveryBlocked && active.state === 'open' && <p role="status">A linked effect is awaiting verification.</p>}
-      {active.state === 'approved' && <p role="status">Capture {active.outcome === 'retryable' ? 'can be retried' : 'awaiting verification'}. Use Check pending results.</p>}
+      </details>}
+      {active.state === 'approved' && <p role="status">This decision has a pending result. Check the operation before approving another change.</p>}
+      {active.recoveryBlocked && active.state === 'open' && <p role="status">A linked operation is awaiting verification.</p>}
       {active.outcome === 'permanent' && <p role="alert">Could not save the action. Check the GTD destination.</p>}
-      {active.state === 'open' && !active.related && !mode && <div className="iz-buttons">
-        {active.previousCapture && <div>
-          <p role="status">{checkedPrior === undefined ? 'Checking the earlier GTD capture…' : checkedPrior?.state === 'verified'
-            ? 'An earlier action for this decision was verified in GTD.' : 'Could not verify one exact earlier action. Check the current GTD actions before choosing a correction.'}</p>
-          <div className="iz-buttons">
-            <button type="button" className="iz-primary" disabled={busy || active.recoveryBlocked || checkedPrior === undefined}
-              onClick={previousCorrection}>{checkedPrior?.state === 'verified' ? 'Review previous action correction' : 'Choose an existing action'}</button>
-            <button type="button" disabled={busy || active.recoveryBlocked || !setup?.targets.length || checkedPrior === undefined}
-              onClick={() => review('capture', 'additional')}>Review an additional action</button>
-          </div>
-        </div>}
-        {!active.previousCapture && active.hints?.kind === 'new_project' && <button type="button" className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length}
-          onClick={() => review('project_offer')}>Make this a project?</button>}
-        {!active.previousCapture && active.hints?.kind !== 'news' && <button className="iz-primary" disabled={busy || active.recoveryBlocked || !setup?.targets.length}
-          onClick={() => review('capture', active.hints?.kind === 'agenda' ? 'agenda' : active.hints?.kind === 'someday' ? 'someday' : 'normal')}>
-          {active.hints?.kind === 'agenda' ? 'Capture for agenda' : active.hints?.kind === 'someday' ? 'Capture for Someday/Maybe' : active.hints?.kind === 'new_project' ? 'Capture one-off action' : 'Review GTD action'}</button>}
-        {!active.previousCapture && active.hints?.kind !== 'news' && <button disabled={busy || active.recoveryBlocked || !setup?.targets.length} onClick={() => review('capture', 'defer')}>Capture a decision for later</button>}
-        {!active.previousCapture && (active.hints?.kind !== 'someday' && active.hints?.kind !== 'news') && setup?.targets.some(row => row.status === 'someday') &&
-          <button disabled={busy || active.recoveryBlocked} onClick={() => review('capture', 'someday')}>Capture for Someday/Maybe</button>}
-        <button disabled={busy || active.recoveryBlocked} onClick={() => review('dismiss')}>
-          {active.hints?.kind === 'news' ? 'Acknowledge news' : active.hints?.kind === 'quick_done' ? 'Mark handled' : 'Dismiss'}</button>
-        <button disabled={busy} onClick={() => review('split')}>Split</button>
-        {orderedOriginals?.[0] &&
-          <button disabled={busy} onClick={() => void open(orderedOriginals[0].id)}>Open discussion</button>}
+      {!mode && active.state === 'approved' && active.outcome && <div>
+        <button className="iz-primary" type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewRecheck', null))}>Check pending results</button>
       </div>}
+      {!mode && active.related && !softBlocked && <div><button type="button" className="iz-primary" disabled={busy}
+        onClick={() => setMode('related')}>Review possible originals</button></div>}
+      {!mode && !paperwork && !active.related && !softBlocked && <>
+        {active.previousCapture ? <>
+          <p role="status">{checkedPrior === undefined ? 'Checking the earlier GTD capture…' : checkedPrior?.state === 'verified'
+            ? 'An earlier action for this decision was verified in GTD.' : 'Choose the earlier action from the current GTD actions.'}</p>
+          <div><button type="button" className="iz-primary" disabled={busy || checkedPrior === undefined}
+            onClick={previousCorrection}>{checkedPrior?.state === 'verified' ? 'Review previous action correction' : 'Choose an existing action'}</button></div>
+        </> : calendar || reference ? <div><button type="button" className="iz-primary" disabled={busy}
+          onClick={() => setMode('calendar')}>{calendar ? concreteEvent ? 'Review time correction' : 'Choose the event' : 'Review reference update'}</button></div>
+        : primaryIsDismissal ? <div><button type="button" className="iz-primary" disabled={busy}
+          onClick={() => review('dismiss')}>{dismissal}</button></div>
+        : decisionKind === 'new_project' ? <div><button type="button" className="iz-primary" disabled={busy}
+          onClick={() => review('project_offer')}>Review project proposal</button></div>
+        : (active.destinationScout?.matches.length ?? 0) > 1 ? <fieldset className="iz-destination-options">
+          <legend>Which GTD destination fits {active.action ? 'this action' : 'this decision'}?</legend>
+          {active.destinationScout?.matches.map(candidate => <button type="button" key={targetKey(candidate)} disabled={busy}
+            onClick={() => review('capture', capturePurpose, candidate)}>{candidate.title}
+            {candidate.areas?.length ? ' · ' + candidate.areas.join(', ') : ''} · {candidate.basis === 'correspondence' ? 'Linked original' : candidate.id}</button>)}
+        </fieldset> : <div><button type="button" className="iz-primary" disabled={busy}
+          onClick={() => review('capture', capturePurpose)}>{active.action ?? 'Review GTD action'}</button></div>}
+        <details className="iz-other">
+          <summary>Other actions</summary>
+          <div className="iz-menu-actions">
+            {!primaryIsDismissal && menuButton(dismissal, 'Check', () => review('dismiss'))}
+            {canCapture && !active.previousCapture && menuButton('Choose GTD action', 'ListTodo', () => review('capture', capturePurpose))}
+            {canCapture && active.previousCapture && menuButton('Review an additional action', 'Plus', () => review('capture', 'additional'), busy || checkedPrior === undefined)}
+            {canCapture && !active.previousCapture && menuButton('Capture a decision for later', 'Clock', () => review('capture', 'defer'))}
+            {!active.previousCapture && decisionKind !== 'someday' && setup?.targets.some(row => row.status === 'someday') &&
+              menuButton('Capture for Someday/Maybe', 'Clock', () => review('capture', 'someday'))}
+            {active.originals.length > 0 && !calendar && !reference && menuButton('Review calendar and reference', 'Calendar', () => setMode('calendar'))}
+            {active.originals.length > 0 && active.sourceIds.length < 5 && menuButton('Find related emails', 'Search', () => setMode('related'))}
+            {active.originals.length > 0 && canCapture && menuButton('Capture reply action', 'Reply', () => setMode('reply'))}
+            {menuButton('Split decision', 'Scissors', () => review('split'))}
+            {active.originals.filter(mail => fileable(mail.id)).map(mail => <React.Fragment key={mail.id}>
+              {menuButton('File in Paperwork' + (active.originals.length > 1 ? ' · ' + mail.subject : ''), 'Folder', () => void previewPaperwork(mail.id))}
+            </React.Fragment>)}
+          </div>
+        </details>
+      </>}
       {mode === 'project_offer' && <section className="iz-card">
         <p>Do you want a project for this outcome?</p>
         <div className="iz-buttons"><button type="button" onClick={() => {
@@ -417,19 +458,15 @@ function ReviewPanel() {
         onConfirm={() => void change(() => rpc.call('reviewDismiss', { id: active.id, revision: active.revision }))}>
         <p>{active.hints?.kind === 'news' ? 'Acknowledge this news across the linked originals.' : 'Settle this decision without saving an action.'} Eligible originals can be archived after their remaining decisions settle.</p>
       </ApprovalBox>}
-      {active.state === 'open' && !active.related && active.originals.length > 0 && !active.recoveryBlocked && !mode &&
-        <div><button type="button" disabled={busy} onClick={() => setMode('calendar')}>Review calendar and reference</button></div>}
+      {activeCalendar && !mode && <PendingCalendarReferences key={active.id + ':' + calendarRefresh}
+        decisionId={active.id} onChanged={() => void reloadReview()} />}
       {mode === 'calendar' && <CalendarReferenceForm key={active.id + ':' + active.revision} decision={active}
         onCancel={() => setMode(undefined)} onSaved={() => {
           setCalendarRefresh(value => value + 1);
           void change(() => rpc.call('reviewState', null));
         }} />}
-      {active.state === 'open' && !active.related && active.originals.length > 0 && active.sourceIds.length < 5 && !active.recoveryBlocked && !mode &&
-        <div><button type="button" disabled={busy} onClick={() => setMode('related')}>Find related emails</button></div>}
       {mode === 'related' && <RelatedMailForm key={active.id + ':' + active.revision} decision={active} scouting={Boolean(setup?.scouting)}
         onCancel={() => setMode(undefined)} onChanged={() => void change(() => rpc.call('reviewState', null))} />}
-      {active.state === 'open' && !active.related && active.originals.length > 0 && !active.recoveryBlocked && !mode &&
-        <div><button type="button" disabled={busy || !setup?.targets.length} onClick={() => setMode('reply')}>Capture reply action</button></div>}
       {mode === 'reply' && <ReplyCaptureForm key={active.id + ':' + active.revision} decision={active}
         targets={setup?.targets.filter(target => target.status !== 'someday') ?? []} onCancel={() => setMode(undefined)} onSaved={() => {
           setRepliesRefresh(value => value + 1);
@@ -438,22 +475,22 @@ function ReviewPanel() {
       {mode === 'split' && <AssignSources item={active} onCancel={() => setMode(undefined)}
         onSplit={items => void change(() => rpc.call('reviewSplit', { id: active.id, revision: active.revision, items }))} />}
     </section>}
-    {state?.mail.length ? <section aria-label="Email in this batch">
-      <ul className="iz-mail">
-        {state.mail.map(entry => <li key={entry.emailId}>
-          <div>{entry.original ? <a href={entry.original.url} target="_blank" rel="noreferrer">{entry.original.subject || '(no subject)'}</a> : 'Original link pending'}
-            <small>{scoutingStatus[entry.scout]}{entry.archive && ' · ' + archiveStatus[entry.archive]}</small>
-            {entry.paperwork && <small>{entry.paperwork === 'confirmed' ? 'Filed in Paperwork' : 'Paperwork filing · ' + archiveStatus[entry.paperwork]}</small>}
-            {entry.subscriptionBlocked && <small>Archive is waiting on a <a href="/plugins/inbox-zero/subscriptions">subscription decision</a>.</small>}</div>
-          <div className="iz-buttons">
-            <button type="button" onClick={() => void open(entry.emailId)} disabled={busy}>Open discussion</button>
-            {entry.original && <button type="button" disabled={busy}
-              onClick={() => { setManualEmail(entry.emailId); setText(''); setMode('manual'); }}>Add finding</button>}
-            {entry.original && setup?.catalog?.folders.some(candidate => isPaperworkFolder(candidate.path, inboxPath) && candidate.id !== state.selected?.mailboxId) &&
-              entry.paperwork !== 'confirmed' && <button type="button" disabled={busy || scouting} onClick={() => void previewPaperwork(entry.emailId)}>File in Paperwork for later</button>}
-          </div>
-        </li>)}
-      </ul>
+    {fallback && <section className="iz-card" aria-label="Review original">
+      <p className="iz-summary">{!setup?.scouting ? 'Automatic scouting is off. Open the original and add a decision to review it here.'
+        : fallback.scout === 'complete' ? 'Scouting found no decision. Review the original to check whether it needs one.'
+        : 'Scouting could not finish. Review the original to decide what it needs.'}</p>
+      {sourceLinks}
+      {!mode && !paperwork && fallback.original && <div className="iz-buttons">
+        <button className="iz-primary" type="button" disabled={busy} onClick={() => {
+          setManualEmail(fallback.emailId); setText(''); setMode('manual');
+        }}>Add a decision</button>
+        {fileable(fallback.emailId) && <details className="iz-other"><summary>Other actions</summary>
+          {menuButton('File in Paperwork', 'Folder', () => void previewPaperwork(fallback.emailId))}
+        </details>}
+      </div>}
+    </section>}
+    <ReviewSubscriptions emailId={activeSubscription} refresh={cursorKey + ':' + (state?.offset ?? 0)}
+      onChanged={reloadReview} onDiscussion={id => void open(id)} showEarlier />
       {paperwork && <ApprovalBox busy={busy} label="File in Paperwork" onCancel={() => setPaperwork(undefined)}
         onConfirm={() => void change(() => rpc.call('reviewPaperwork', { emailId: paperwork.original.id, proof: paperwork.proof }))}>
         <PaperworkDetails preview={paperwork} />
@@ -465,15 +502,31 @@ function ReviewPanel() {
         <label>Finding<textarea maxLength={1200} rows={3} value={text} onChange={event => setText(event.target.value)} /></label>
         <p>Incomplete scouting keeps this email in the selected folder.</p>
       </ApprovalBox>}
-      <div className="iz-buttons">
-        {!state.recovery.length && (state.mail.some(mail => ['pending', 'uncertain', 'retryable'].includes(mail.archive ?? '')) ||
-          state.decisions.some(item => item.state === 'approved')) &&
-          <button type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewRecheck', null))}>Check pending results</button>}
-        {state.mail.length === 5 && <button type="button" disabled={busy || scouting} onClick={() => void change(() => rpc.call('reviewNext', null))}>Next email batch</button>}
-      </div>
-    </section> : null}
+    {state?.selected && <nav className="iz-buttons" aria-label="Decision navigation">
+      <button type="button" disabled={busy || !state.navigation?.back} onClick={() => void change(() => rpc.call('reviewBack', null))}>Back</button>
+      {state.navigation?.end === 'outstanding'
+        ? <button type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewReturnOutstanding', null))}>Return to outstanding decisions</button>
+        : <button type="button" disabled={busy || !state.navigation?.next}
+          onClick={() => void change(() => rpc.call('reviewNext', null))}>{state.batch === 'unavailable' ? 'Retry loading' : 'Next'}</button>}
+    </nav>}
+    </section>
+    {!!state?.recovery.length && <details className="iz-card iz-other">
+      <summary>Awaiting verification</summary>
+      {state.recovery.map(item => <div key={item.operationId} className="iz-buttons">
+        <button type="button" disabled={busy} onClick={() => void inspect(item.operationId)}>
+          {item.kind === 'archive' ? 'Inspect archive' : 'Inspect capture'} · {item.label}
+        </button>
+      </div>)}
+      <button type="button" disabled={busy} onClick={() => void change(() => rpc.call('reviewRecheck', null))}>Check pending results</button>
+      {recovery && <ApprovalBox busy={busy} label="Keep current result" onCancel={() => setRecovery(undefined)}
+        onConfirm={() => void change(() => rpc.call('reviewCloseRecovery', { operationId: recovery.operationId, evidence: recovery.evidence }))}>
+        <RecoveryDetails preview={recovery} folders={setup?.catalog?.folders} />
+      </ApprovalBox>}
+    </details>}
+    <PendingCalendarReferences key={'calendar-' + calendarRefresh} excludeDecisionId={activeCalendar ? active.id : undefined}
+      onChanged={() => void reloadReview()} />
     <PendingReplies key={'replies-' + repliesRefresh} folders={setup?.catalog?.folders ?? []}
-      onChanged={() => void rpc.call('reviewState', null).then(setState).catch(() => {})}
+      onChanged={() => void reloadReview()}
       onReviewSource={(id, revision, emailId, mailboxId) => {
         setFolder(mailboxId);
         void change(() => rpc.call('reviewSourceStart', { id, revision, emailId, mailboxId }));
@@ -492,7 +545,6 @@ function NavigationIcon({ className, children }: { className?: string; children:
 export default definePluginApp(app => {
   const reviewIcon = 'inbox-zero/review';
   const historyIcon = 'inbox-zero/history';
-  const subscriptionsIcon = 'inbox-zero/subscriptions';
   app.experimental_icons.register({ name: reviewIcon, component: ({ className }) => <NavigationIcon className={className}>
     <path d="M3 13 6.5 5h11l3.5 8v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
     <path d="M3 13h5l2 3h4l2-3h5" />
@@ -500,12 +552,10 @@ export default definePluginApp(app => {
   app.experimental_icons.register({ name: historyIcon, component: ({ className }) => <NavigationIcon className={className}>
     <path d="M4 4v16h16M8 15l4-5 4 2 4-6" />
   </NavigationIcon> });
-  app.experimental_icons.register({ name: subscriptionsIcon, component: ({ className }) => <NavigationIcon className={className}>
-    <path d="M11 18H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6M4 7l8 6 8-6M14 18h7" />
-  </NavigationIcon> });
-  app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Inbox Zero', icon: reviewIcon, component: ReviewPanel });
+  app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Review', icon: reviewIcon, component: ReviewPanel });
   app.slots.navPanel({ id: 'history', path: 'history', title: 'Folder history', icon: historyIcon, component: HistoryPanel });
-  app.slots.navPanel({ id: 'subscriptions', path: 'subscriptions', title: 'Subscriptions', icon: subscriptionsIcon, component: SubscriptionPanel });
+  app.slots.navPanel({ id: 'subscriptions', path: 'subscriptions', title: 'Review', icon: reviewIcon,
+    experimental_hideFromNavigation: true, component: LegacySubscriptions });
   app.slots.pendingInteraction({ id: 'confirm-subscription', component: SubscriptionConfirmInteraction });
   app.slots.pendingInteraction({ id: 'confirm-inbox-zero-reply', component: ReplyConfirmation });
   app.slots.pendingInteraction({ id: 'confirm-related-mail', component: RelatedMailConfirmation });

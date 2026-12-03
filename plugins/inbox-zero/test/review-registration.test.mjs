@@ -85,6 +85,11 @@ test('review tools share the BB round and wait for user approval before capture'
     assert.equal(rpcs.reviewState(null, client).mail[0]?.scout, 'unavailable');
     await agent({ operation: 'record', record: { emailId, findings: [{ summary: 'Consent form', sourceIds: [emailId] }] } });
     const { id, revision } = rpcs.reviewState(null, client).decisions[0];
+    assert.equal((await rpcs.reviewNext(null, client)).navigation.end, 'outstanding');
+    assert.equal((await agent({ operation: 'back' })).navigation.current.id, id);
+    assert.equal((await agent({ operation: 'next' })).navigation.end, 'outstanding');
+    assert.equal((await rpcs.reviewReturnOutstanding(null, client)).navigation.current.id, id);
+    assert.equal(fixtureWrites + filings, 0);
     const capture = { operation: 'capture', capture: { id, revision, target, action: 'Return the consent form' } };
     assert.deepEqual(await agent(capture), { state: 'cancelled' });
     assert.equal(fixtureWrites, 0);
@@ -114,4 +119,43 @@ test('review tools share the BB round and wait for user approval before capture'
     assert.equal(filings, 1);
     assert.doesNotMatch(messages.join('\n'), /SYNTHETIC_PRIVATE/);
   } finally { await dispose(); db.close(); }
+});
+
+test('destination scout reports correspondence, Area fallback, ambiguity and incomplete reads safely', async () => {
+  const { reviewAdapters } = await import('../review-adapters.ts');
+  const school = { id: 'Areas/School.md', title: 'School' };
+  const trip = { id: 'Projects/School Trip.md', title: 'School Trip', status: 'active', areaIds: [school.id] };
+  const another = { ...trip, id: 'Projects/Other School Trip.md' };
+  const link = { id: 'Mfixture', subject: 'School Trip', text: 'School Trip permission slip is due Friday',
+    url: 'https://app.fastmail.com/mail/Archive/Tfixture.Mfixture?u=10203040', receivedAt: '2026-12-01T07:00:00Z' };
+  let projects = [trip], linked = new Set([trip.id]), error = false;
+  const logs = [];
+  const { ports, setup } = reviewAdapters({
+    log: { warn: value => logs.push(value) },
+    sdk: { plugins: { async callRpc({ method, input }) {
+      if (method === 'inboxZeroFolders') return { accountId: 'u10203040', folders: [{ id: 'Inbox', path: 'Inbox', inbox: true }] };
+      if (method === 'listProjects') return { source: { id: 'synthetic' }, projects, coverage: 'complete' };
+      if (method === 'listAreas') return { source: { id: 'synthetic' }, areas: [school], coverage: 'complete' };
+      assert.equal(method, 'readCorrespondence');
+      if (error) throw new Error('SYNTHETIC_PRIVATE_CORRESPONDENCE', { cause: 'PRIVATE_TOKEN' });
+      const empty = { incomplete: false, links: [] };
+      return { active: linked.has(input.id) ? { ...empty, links: [{ url: link.url }] } : empty, archived: empty, snoozed: empty };
+    } } },
+  }, AbortSignal.timeout(5000), async () => ({ enabled: false, signal: new AbortController().signal }));
+  const finding = { summary: 'The school sent a trip form', action: 'Return the form',
+    sourceIds: [link.id], hints: { kind: 'existing_project', areaTitle: 'School' } };
+  assert.deepEqual(await ports.suggestTarget(finding, [link]), { incomplete: false, matches: [{
+    kind: 'project', source: 'synthetic', id: trip.id, title: trip.title, areas: ['School'], basis: 'correspondence',
+  }] });
+  const configured = await setup();
+  assert.equal(configured.targets[0].title, 'School Trip');
+  assert.equal(Object.hasOwn(configured.targets[0], 'areaIds'), false);
+  linked.clear();
+  assert.deepEqual((await ports.suggestTarget(finding, [link])).matches.map(row => [row.id, row.basis]), [[school.id, 'named_area']]);
+  projects.push(another);
+  linked = new Set(projects.map(project => project.id));
+  assert.equal((await ports.suggestTarget(finding, [link])).matches.length, 2);
+  error = true;
+  assert.equal((await ports.suggestTarget(finding, [link])).incomplete, true);
+  assert.deepEqual([...new Set(logs)], ['Inbox Zero review_gtd_correspondence unavailable']);
 });

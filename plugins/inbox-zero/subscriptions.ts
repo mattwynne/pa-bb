@@ -3,6 +3,7 @@ import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-
 import { z } from 'zod';
 import { subscriptionConfirmation, subscriptionInspection, subscriptionReceipt, subscriptionRef, subscriptionRpc,
   type Subscription, type SubscriptionInspection, type SubscriptionReceipt } from './subscription-contract.ts';
+import { reviewPosition } from './review-navigation.ts';
 import type { ReviewPorts } from './review.ts';
 import type { ReviewData, ReviewStore, Scope, Source } from './review-state.ts';
 
@@ -16,10 +17,11 @@ type SubscriptionPorts = Pick<ReviewPorts, 'queue' | 'readOriginal' | 'diagnose'
 };
 const awaitingReceipt = (item: Subscription) => ['pending', 'unverified', 'request_sent', 'manual'].includes(item.status);
 const unresolved = (item: Subscription) => item.status === 'open' || awaitingReceipt(item);
-export const subscriptionOwnsSource = (entry?: Source) => Boolean(entry?.subscription && unresolved(entry.subscription));
+export const subscriptionOwnsSource = (entry?: Source) => Boolean(entry?.subscription &&
+  (unresolved(entry.subscription) || (entry.subscriptionInReview && entry.subscription.status === 'discovered' && entry.subscription.candidate)));
 
 const key = (id: string) => 'mail:' + id;
-function statusOf(receipt: SubscriptionReceipt | undefined): Subscription['status'] {
+export function subscriptionStatusOf(receipt: SubscriptionReceipt | undefined): Subscription['status'] {
   if (!receipt) return 'discovered';
   if (receipt.status === 'confirmed' || receipt.status === 'request_sent') return receipt.status;
   return receipt.status === 'unverified' || receipt.status === 'in_progress' ? 'unverified' : 'manual';
@@ -27,38 +29,48 @@ function statusOf(receipt: SubscriptionReceipt | undefined): Subscription['statu
 
 export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: SubscriptionPorts,
   reevaluate: (ref: Ref) => Promise<void> = async () => {}) {
-  const selected = (data: ReviewData, ref: Ref) => data.subscriptions?.scope.accountId === ref.accountId &&
-    data.subscriptions.visible.includes(ref.emailId);
   const get = (data: ReviewData, { accountId, emailId }: Ref) => data.sources[key(accountId)]?.[key(emailId)];
-  const view = () => {
+  const reviewSelected = (data: ReviewData, ref: Ref) => data.selected?.accountId === ref.accountId &&
+    (data.navigation?.loaded ?? data.visible).includes(ref.emailId);
+  const view = (unified = false) => {
     const data = store.read();
     const round = data.subscriptions;
-    const email = round?.visible.flatMap(emailId => {
-      const entry = get(data, { accountId: round.scope.accountId, emailId })?.subscription;
+    const scope = unified ? data.selected ?? round?.scope : round?.scope;
+    const current = unified && data.selected ? reviewPosition(data).current : undefined;
+    const visible = unified ? (current?.kind === 'subscription' ? [current.emailId] : []) : round?.visible ?? [];
+    const email = scope ? visible.flatMap(emailId => {
+      const entry = get(data, { accountId: scope.accountId, emailId })?.subscription;
       return entry ? [entry] : [];
-    }) ?? [];
-    const pending = Object.values(round ? data.sources[key(round.scope.accountId)] ?? {} : {})
-      .flatMap(entry => entry.subscription && unresolved(entry.subscription) ? [entry.subscription] : [])
-      .filter(item => !round?.visible.includes(item.emailId));
-    const open = Object.values(data.decisions).filter(item => item.accountId === round?.scope.accountId &&
+    }) : [];
+    const pending = Object.values(scope ? data.sources[key(scope.accountId)] ?? {} : {})
+      .flatMap(entry => entry.subscription && (unresolved(entry.subscription) || (unified && subscriptionOwnsSource(entry) &&
+          !reviewSelected(data, { accountId: scope!.accountId, emailId: entry.subscription.emailId }))) ? [entry.subscription] : [])
+      .filter(item => !visible.includes(item.emailId));
+    const open = Object.values(data.decisions).filter(item => item.accountId === scope?.accountId &&
       !item.superseded && item.state !== 'settled');
     const contextualize = (entry: Subscription): RoundEntry => {
       const openDecisions = open.filter(item => item.sourceIds.includes(entry.emailId)).slice(0, 5).map(item => item.summary);
-      const accountSubject = /\b(?:receipt|invoice|security alert|verification code|password reset|payment reminder)\b/i
+      const accountUpdate = /\b(?:receipt|invoice|security alert|verification code|password reset|payment reminder)\b/i
         .test(entry.original?.subject ?? '');
-      const suggestion = !entry.candidate ? 'open_original' : openDecisions.length ? 'review_other_work' :
-        accountSubject ? 'keep_account_updates' : 'consider_unsubscribe';
+      const suggestion = !entry.candidate ? 'open_original' : accountUpdate ? 'keep_account_updates' :
+        openDecisions.length ? 'review_other_work' : 'consider_unsubscribe';
       return { ...entry, suggestion, openDecisions };
     };
-    return { scope: round?.scope ?? null, offset: round?.offset ?? 0, email: email.map(contextualize),
+    return { scope: scope ?? null, offset: unified ? data.offset : round?.offset ?? 0, email: email.map(contextualize),
       unresolved: pending.slice(0, 20).map(contextualize), unresolvedCount: pending.length,
-      next: round?.next ?? false, unavailable: round?.unavailable ?? 0 };
+      next: unified ? false : round?.next ?? false, unavailable: unified ? 0 : round?.unavailable ?? 0 };
   };
   function current(data: ReviewData, ref: Ref) {
     const item = get(data, ref)?.subscription;
-    const otherUnresolved = data.subscriptions?.scope.accountId === ref.accountId && item && unresolved(item);
-    if (!item || (!selected(data, ref) && !otherUnresolved)) throw new Error('Choose the exact email in the current subscription round.');
+    const legacy = data.subscriptions?.scope.accountId === ref.accountId &&
+      (data.subscriptions.visible.includes(ref.emailId) || item && unresolved(item));
+    const earlier = data.selected?.accountId === ref.accountId && subscriptionOwnsSource(get(data, ref));
+    if (!item || (!legacy && !earlier && !reviewSelected(data, ref)))
+      throw new Error('Choose the exact email in the current review.');
     return item;
+  }
+  function folder(data: ReviewData, ref: Ref) {
+    return reviewSelected(data, ref) ? data.selected!.mailboxId : data.subscriptions?.scope.mailboxId;
   }
   async function inspectOriginal(ref: Ref, inspect = () => ports.inspect(ref)) {
     const [original, evidence] = await Promise.all([ports.readOriginal(ref.accountId, ref.emailId), inspect()]);
@@ -94,7 +106,7 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       }
       round.visible.push(emailId);
       if (entry.subscription && entry.subscription.status !== 'discovered') continue;
-      entry.subscription = { ...snapshot.evidence, emailId, original: snapshot.original.original, status: statusOf(snapshot.evidence.receipt) };
+      entry.subscription = { ...snapshot.evidence, emailId, original: snapshot.original.original, status: subscriptionStatusOf(snapshot.evidence.receipt) };
     }
     store.save(data);
     return view();
@@ -104,7 +116,7 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
     const receipt = evidence.receipt;
     // A transport failure is not a fresh read. A successful but missing
     // receipt leaves the request uncertain and still permits an explicit close.
-    const status = receipt ? statusOf(receipt) : item.status === 'pending' ? 'unverified' : item.status;
+    const status = receipt ? subscriptionStatusOf(receipt) : item.status === 'pending' ? 'unverified' : item.status;
     const recoveryProof = createHash('sha256').update(JSON.stringify([
       ref, item.operationId ?? null, original.identity, [...original.mailboxIds].sort(), evidence.candidate?.fingerprint ?? null, status,
     ])).digest('hex');
@@ -112,6 +124,7 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
   }
   return {
     view,
+    lookup: (ref: Ref) => current(store.read(), ref),
     start: (scope: Scope) => lock(() => load(scope, 0)),
     next: () => lock(async () => {
       const round = store.read().subscriptions;
@@ -122,7 +135,8 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       const item = current(data, ref);
       if (item.status === 'discovered' && item.candidate) {
         item.status = 'open';
-        item.mailboxId = data.subscriptions!.scope.mailboxId;
+        const mailboxId = folder(data, ref);
+        if (mailboxId && !item.mailboxId) item.mailboxId = mailboxId;
         store.save(data);
       }
       return view();
@@ -132,7 +146,7 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       const item = current(data, ref);
       if (item.status !== 'open' && item.status !== 'discovered')
         throw new Error('Inspect the existing request before closing this decision.');
-      const blocked = item.status === 'open';
+      const blocked = subscriptionOwnsSource(get(data, ref));
       item.status = 'kept';
       store.save(data);
       if (blocked) await reevaluate(ref);
@@ -143,10 +157,10 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       const item = current(data, ref);
       if (item.status !== 'open' || item.candidate?.fingerprint !== ref.fingerprint)
         throw new Error('The subscription decision changed. Review its current status.');
-      const mailboxId = item.mailboxId ?? data.subscriptions!.scope.mailboxId;
+      const mailboxId = item.mailboxId ?? folder(data, ref);
       const snapshot = await ports.readOriginal(ref.accountId, ref.emailId);
       if (snapshot.accountId !== ref.accountId || snapshot.emailId !== ref.emailId ||
-          !snapshot.mailboxIds.includes(mailboxId))
+          (!mailboxId || !snapshot.mailboxIds.includes(mailboxId)))
         throw new Error('This email moved. Review it from the current Fastmail folder.');
       item.status = 'pending';
       item.mailboxId = mailboxId;
@@ -154,7 +168,7 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
       store.save(data);
       try {
         item.receipt = await ports.apply(ref);
-        item.status = statusOf(item.receipt);
+        item.status = subscriptionStatusOf(item.receipt);
       } catch {
         item.status = 'unverified';
         ports.diagnose('subscriptions_apply', 'uncertain');
@@ -187,16 +201,20 @@ export function subscriptionService(store: ReviewStore, lock: Exclusive, ports: 
   };
 }
 
+export function inspectSubscription(bb: BbPluginApi, { accountId, emailId }: Ref, signal: AbortSignal) {
+  return bb.sdk.plugins.callRpc({
+    pluginId: 'email-unsubscribe', method: 'unsubscribeReviewInspect', input: { account: accountId, emailId },
+    outputSchema: subscriptionInspection, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+  }).then(raw => subscriptionInspection.parse(raw));
+}
+
 export function registerSubscriptions(bb: BbPluginApi, store: ReviewStore, lock: Exclusive, review: ReviewPorts,
   reevaluate: (ref: Ref) => Promise<void>) {
   const lifetime = new AbortController();
   bb.onDispose(() => lifetime.abort());
   const service = subscriptionService(store, lock, {
     ...review,
-    inspect: ({ accountId, emailId }) => bb.sdk.plugins.callRpc({
-      pluginId: 'email-unsubscribe', method: 'unsubscribeReviewInspect', input: { account: accountId, emailId },
-      outputSchema: subscriptionInspection, signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(30000)]),
-    }).then(raw => subscriptionInspection.parse(raw)),
+    inspect: ref => inspectSubscription(bb, ref, lifetime.signal),
     apply: ({ accountId, emailId, fingerprint }) => bb.sdk.plugins.callRpc({
       pluginId: 'email-unsubscribe', method: 'unsubscribeReviewApply', input: { account: accountId, emailId, fingerprint },
       outputSchema: subscriptionReceipt, signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(45000)]),
@@ -208,6 +226,7 @@ export function registerSubscriptions(bb: BbPluginApi, store: ReviewStore, lock:
   };
   bb.rpc.register(subscriptionRpc, {
     subscriptionsRead: (_, context) => { requireClient(context); return service.view(); },
+    reviewSubscriptionsRead: (_, context) => { requireClient(context); return service.view(true); },
     subscriptionsStart: (scope, context) => { requireClient(context); return service.start(scope); },
     subscriptionsNext: (_, context) => { requireClient(context); return service.next(); },
     subscriptionsBegin: (ref, context) => { requireClient(context); return service.begin(ref); },
@@ -220,15 +239,16 @@ export function registerSubscriptions(bb: BbPluginApi, store: ReviewStore, lock:
   bb.agents.registerTool({
     name: 'inbox_zero_subscriptions',
     parameters: z.strictObject({
-      operation: z.enum(['read', 'start', 'next', 'review', 'keep', 'unsubscribe', 'inspect', 'close']),
+      operation: z.enum(['read', 'read_review', 'start', 'next', 'review', 'keep', 'unsubscribe', 'inspect', 'close']),
       scope: subscriptionRpc.subscriptionsStart.input.optional(), email: subscriptionRef.optional(),
     }),
-    description: 'Review subscriptions in an exact Fastmail folder and order. Pass the exact account ID and email ID. Review saves an open subscription decision. Unsubscribe and close require confirmation for that one email. Settling a subscription can release an otherwise eligible archive under existing review or standing authorization.',
+    description: 'Use read_review for the current unified Review subscription decision and earlier requests. The legacy read, start, and next operations browse a subscription round in an exact Fastmail folder and order. Pass the exact account ID and email ID. Review saves an open subscription decision. Unsubscribe and close require confirmation for that one email. Settling a subscription can release an otherwise eligible archive under existing review or standing authorization.',
     async execute(input, context) {
       try {
         const output = async () => {
           switch (input.operation) {
             case 'read': return service.view();
+            case 'read_review': return service.view(true);
             case 'start': return service.start(subscriptionRpc.subscriptionsStart.input.parse(input.scope));
             case 'next': return service.next();
           }
@@ -236,11 +256,9 @@ export function registerSubscriptions(bb: BbPluginApi, store: ReviewStore, lock:
           if (input.operation === 'review') return service.begin(ref);
           if (input.operation === 'keep') return service.keep(ref);
           if (input.operation === 'inspect') return service.inspect(ref);
-          const round = service.view();
-          const opened = input.operation === 'unsubscribe' ? await service.begin(ref) : round;
-          const current = input.operation === 'close' ? await service.inspect(ref) :
-            [...opened.email, ...opened.unresolved].find(item => item.emailId === ref.emailId);
-          if (!current?.original || round.scope?.accountId !== ref.accountId) return { status: 'unavailable' };
+          if (input.operation === 'unsubscribe') await service.begin(ref);
+          const current = input.operation === 'close' ? await service.inspect(ref) : service.lookup(ref);
+          if (!current.original) return { status: 'unavailable' };
           let payload: z.infer<typeof subscriptionConfirmation>;
           if (input.operation === 'unsubscribe') {
             if (current.status !== 'open' || !current.candidate) return { status: 'unavailable' };

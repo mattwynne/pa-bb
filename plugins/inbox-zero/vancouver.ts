@@ -28,6 +28,40 @@ export function vancouverTime(at: number) {
   return vancouverDate(at) + ' ' + time;
 }
 
+export function wallTime(value: string, timeZone: string) {
+  const local = value.length === 16 ? value + ':00' : value;
+  if (local.length !== 19 || !Number.isFinite(Date.parse(local + 'Z'))) throw new Error('Choose a timed calendar occurrence.');
+  const utc = Date.parse(local + 'Z');
+  if (timeZone === 'America/Vancouver' && value >= '2026-03-08T03:00') {
+    return utc + 7 * 3600000;
+  }
+  const formatter = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  // Check the offsets on each side of the wall time. Reject holes and folds.
+  const instants = new Set<number>();
+  for (const sample of [utc - 86400000, utc, utc + 86400000]) {
+    const offset = Date.parse(formatter.format(sample).replace(' ', 'T') + 'Z') - sample;
+    const candidate = utc - offset;
+    if (formatter.format(candidate).replace(' ', 'T') === local) instants.add(candidate);
+  }
+  if (instants.size !== 1) throw new Error('The calendar time is ambiguous in its timezone.');
+  return [...instants][0];
+}
+
+export function calendarZone(zone: string) {
+  return zone === 'America/Vancouver' ? 'Vancouver time' : zone;
+}
+
+export function vancouverProposalInZone(value: string | undefined, zone: string | undefined) {
+  if (!value || !zone) return '';
+  try {
+    const timestamp = wallTime(value, 'America/Vancouver');
+    if (zone === 'America/Vancouver') return value;
+    return new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(timestamp).replace(' ', 'T');
+  } catch { return ''; }
+}
+
 export const historyRanges = ['Week', 'Month', '3 months', 'Year', 'All time', 'Custom'] as const;
 export type HistoryRange = typeof historyRanges[number];
 

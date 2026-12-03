@@ -43,6 +43,7 @@ const requested = subscriptionRef.extend({ fingerprint });
 const close = subscriptionRef.extend({ proof: fingerprint });
 export const subscriptionRpc = {
   subscriptionsRead: { input: z.null(), output: round },
+  reviewSubscriptionsRead: { input: z.null(), output: round },
   subscriptionsStart: { input: scope, output: round },
   subscriptionsNext: { input: z.null(), output: round },
   subscriptionsBegin: { input: subscriptionRef, output: round },

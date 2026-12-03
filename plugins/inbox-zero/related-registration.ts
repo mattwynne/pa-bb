@@ -35,11 +35,13 @@ export function registerRelated(bb: BbPluginApi, service: ReturnType<typeof revi
           if (approval.outcome !== 'submitted' || approval.value !== true) return JSON.stringify({ status: 'cancelled' });
           return JSON.stringify(await service.keepRelated(input.decision));
         }
-        const { wording, ...selection } = input.selection;
+        const { wording, merge, ...selection } = input.selection;
         const preview = await service.previewRelated(selection);
         if (input.operation === 'preview') return JSON.stringify(preview);
+        const combine = input.operation === 'attach' ? service.matchingRelatedDecisions(preview.mergeable ?? [], merge) : [];
         const payload: z.infer<typeof relatedConfirmation> = {
           kind: input.operation === 'scout' ? 'scout' : 'link', originals: preview.originals,
+          ...(combine.length ? { combine } : {}),
           ...(input.operation === 'attach' && wording ? { wording } : {}),
         };
         const approval = await bb.ui.requestInput({ threadId: context.threadId, rendererId: 'confirm-related-mail',
@@ -47,7 +49,7 @@ export function registerRelated(bb: BbPluginApi, service: ReturnType<typeof revi
         if (approval.outcome !== 'submitted' || approval.value !== true) return JSON.stringify({ status: 'cancelled' });
         const exact = { ...selection, proof: preview.proof };
         return JSON.stringify(input.operation === 'scout' ? await service.scoutRelated(exact, context.signal) :
-          await service.attachRelated({ ...exact, ...(wording ? { wording } : {}) }));
+          await service.attachRelated({ ...exact, ...(merge ? { merge } : {}), ...(wording ? { wording } : {}) }));
       } catch {
         bb.log.warn('Inbox Zero related_tool unavailable');
         return { isError: true, content: [{ type: 'text' as const, text: 'Could not verify the related originals. Check the current decision and exact email links.' }] };

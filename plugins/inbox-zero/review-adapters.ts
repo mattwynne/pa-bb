@@ -9,9 +9,10 @@ import { relatedMatches } from './related-contract.ts';
 import { calendarEvent } from './reference-calendar-contract.ts';
 import { addDays, vancouverMidnight } from './vancouver.ts';
 import type { CaptureOutcome } from './review-state.ts';
+import { inspectSubscription } from './subscriptions.ts';
 import type { ReviewPorts } from './review.ts';
 
-const entries = z.array(z.object({ id: z.string(), title: z.string(), status: z.enum(['active', 'deferred', 'someday', 'done']).optional() }));
+const entries = z.array(z.object({ id: z.string(), title: z.string(), areaIds: z.array(z.string()).max(8).optional(), areaId: z.string().optional(), status: z.enum(['active', 'deferred', 'someday', 'done']).optional() }));
 const projectPage = z.object({ source: z.object({ id: z.string() }), projects: entries, nextCursor: z.string().nullable().optional(),
   coverage: z.string() });
 const areaPage = z.object({ source: z.object({ id: z.string() }), areas: entries, nextCursor: z.string().nullable().optional(),
@@ -32,7 +33,7 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   const mail = <T extends z.ZodType>(method: string, input: Parameters<typeof call>[2], output: T) => call('fastmail', method, input, output);
   const gtd = <T extends z.ZodType>(method: string, input: Parameters<typeof call>[2], output: T) => call('gtd', method, input, output);
   async function targets() {
-    const result: Array<z.infer<typeof destination> & { title: string; status?: 'active' | 'someday' }> = [];
+    const result: Array<z.infer<typeof destination> & { title: string; status?: 'active' | 'someday'; areaIds?: string[] }> = [];
     let complete = true;
     for (const kind of ['project', 'area'] as const) {
       let cursor: string | undefined;
@@ -43,7 +44,8 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
           const rows = 'projects' in page ? page.projects : page.areas;
           for (const row of rows) {
             if (row.status === 'deferred' || row.status === 'done') continue;
-            result.push({ kind, id: row.id, title: row.title, source: page.source.id, ...(row.status ? { status: row.status } : {}) });
+            result.push({ kind, id: row.id, title: row.title, source: page.source.id, ...(row.status ? { status: row.status } : {}),
+              ...(kind === 'project' ? { areaIds: row.areaIds ?? (row.areaId ? [row.areaId] : []) } : {}) });
           }
           if (page.coverage !== 'complete') complete = false;
           cursor = page.nextCursor ?? undefined;
@@ -59,9 +61,14 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
     return { targets: result, targetsComplete: complete };
   }
   const name = (value: string) => value.normalize('NFKC').replace(/^\p{Extended_Pictographic}\uFE0F?\s+/u, '').trim().toLowerCase();
-  function targetSuggestion(target: Awaited<ReturnType<typeof targets>>['targets'][number], basis: z.infer<typeof suggestedTarget>['basis']) {
+  type Target = Awaited<ReturnType<typeof targets>>['targets'][number];
+  function targetSuggestion(target: Target, basis: z.infer<typeof suggestedTarget>['basis'], inventory: Target[]) {
     const { kind, id, source, title } = target;
-    return suggestedTarget.parse({ kind, id, source, title, basis });
+    const areas = (target.areaIds ?? []).flatMap(id => {
+      const area = inventory.find(row => row.kind === 'area' && row.source === source && row.id === id);
+      return area ? [area.title] : [];
+    });
+    return suggestedTarget.parse({ kind, id, source, title, basis, ...(areas.length ? { areas } : {}) });
   }
   const noteHash = z.string().regex(/^[a-f0-9]{64}$/);
   async function matchingReference(hint: NonNullable<NonNullable<Parameters<NonNullable<ReviewPorts['suggestCalendar']>>[1]['hints']>['reference']>) {
@@ -108,6 +115,7 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   }
   const ports: ReviewPorts = {
     diagnose,
+    inspectSubscription: ref => inspectSubscription(bb, ref, signal),
     mailFolders: () => mail('inboxZeroFolders', null, folders),
     async queue(scope, offset) { return (await mail('inboxZeroQueue', { ...scope, offset }, ids)).ids; },
     async validateFolder(accountId, mailboxId) {
@@ -118,50 +126,57 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
     async suggestTarget(item, mailSources) {
       const hint = item.hints;
       if (!hint || ['news', 'quick_done', 'calendar_reference', 'new_project'].includes(hint.kind ?? '')) return undefined;
-      const inventory = await targets();
-      const title = hint.projectTitle ?? hint.areaTitle;
-      const named = title ? inventory.targets.filter(row => name(row.title) === name(title)) : [];
-      const checked = inventory.targets.filter(row => row.kind === 'project' && row.status !== 'someday');
-      if (hint.kind === 'existing_project' && (named.length || checked.length <= 16)) {
-        const pool = named.length ? named.filter(row => row.kind === 'project' && row.status !== 'someday') : checked;
-        const urls = new Set(mailSources.filter(row => item.sourceIds.includes(row.id)).map(row => row.url));
+      const { targets: inventory, targetsComplete } = await targets();
+      const cited = mailSources.filter(row => item.sourceIds.includes(row.id));
+      const mentions = (title: string) => cited.some(row => name(row.subject + ' ' + row.text).includes(name(title)));
+      const named = (kind: Target['kind'], title?: string) => title && mentions(title) ? inventory.filter(row =>
+        row.kind === kind && name(row.title) === name(title) && (hint.kind === 'someday' ? row.status === 'someday' : row.status !== 'someday')) : [];
+      const projects = named('project', hint.projectTitle);
+      const areas = named('area', hint.areaTitle);
+      const result = (matches: Target[], basis: z.infer<typeof suggestedTarget>['basis'], incomplete = !targetsComplete) =>
+        ({ matches: matches.slice(0, 8).map(row => targetSuggestion(row, basis, inventory)), incomplete: incomplete || matches.length > 8 });
+      let incomplete = !targetsComplete;
+      if (hint.kind === 'existing_project' || hint.kind === 'one_off') {
+        const pool = projects.length ? projects : inventory.filter(row => row.kind === 'project' && row.status !== 'someday');
+        const urls = new Set(cited.map(row => row.url));
         const section = z.object({ links: z.array(z.object({ url: z.string() })), incomplete: z.boolean() });
-        const correspondences = [];
-        for (const target of pool) {
-          const { kind: _kind, status: _status, title: _title, ...ref } = target;
-          const reply = await gtd('readCorrespondence', ref, z.object({ active: section, archived: section, snoozed: section }));
-          if ([reply.active, reply.archived, reply.snoozed].some(group => group.links.some(link => urls.has(link.url)))) correspondences.push(target);
+        const correspondences: Target[] = [];
+        // Only an exhaustive check of the relevant pool can establish a unique correspondence.
+        for (const target of pool.slice(0, 16)) {
+          try {
+            const groups = await gtd('readCorrespondence', { source: target.source, id: target.id },
+              z.object({ active: section, archived: section, snoozed: section }));
+            const parts = [groups.active, groups.archived, groups.snoozed];
+            if (parts.some(group => group.links.some(link => urls.has(link.url)))) correspondences.push(target);
+            if (parts.some(group => group.incomplete)) incomplete = true;
+          } catch { diagnose('review_gtd_correspondence', 'unavailable'); incomplete = true; }
         }
-        if (correspondences.length === 1) return targetSuggestion(correspondences[0], 'correspondence');
-        if (correspondences.length > 1) return undefined;
+        if (correspondences.length) return result(correspondences, 'correspondence', incomplete || pool.length > 16);
+        // Named destinations can still be offered with the observed evidence.
+        incomplete ||= pool.length > 16 && !projects.length && !areas.length;
       }
-      if (named.length !== 1 || !inventory.targetsComplete) return undefined;
-      const target = named[0];
-      if (hint.kind === 'someday') return target.status === 'someday' ? targetSuggestion(target, 'someday') : undefined;
-      if (target.status === 'someday') return undefined;
-      if (hint.kind === 'agenda') return targetSuggestion(target, 'agenda');
-      const containsTitle = title && mailSources.filter(row => item.sourceIds.includes(row.id))
-        .some(row => name(row.subject + '\n' + row.text).includes(name(title)));
-      if (containsTitle) return targetSuggestion(target, target.kind === 'area' ? 'named_area' : 'named_project');
-      return undefined;
+      if (hint.kind === 'someday') return result(projects, 'someday', incomplete);
+      if (hint.kind === 'agenda') return result(projects.length ? projects : areas, 'agenda', incomplete);
+      if (projects.length) return result(projects, 'named_project', incomplete);
+      return result(areas, 'named_area', incomplete);
     },
     async suggestCalendar(accountId, item, anchor) {
       const calendar = item.hints?.calendar;
-      if (!calendar) return undefined;
-      const day = calendar.originalDate ?? calendar.proposedStart.slice(0, 10);
+      if (!calendar && !item.hints?.reference) return undefined;
+      const day = calendar?.originalDate ?? calendar?.proposedStart.slice(0, 10) ?? anchor.receivedAt.slice(0, 10);
       const from = addDays(day, -7), to = addDays(day, 7);
       const window = { after: new Date(vancouverMidnight(from)).toISOString(), before: new Date(vancouverMidnight(addDays(to, 1))).toISOString() };
       const [found, reference] = await Promise.allSettled([
-        mail('inboxZeroCalendarFind', { accountId, emailId: anchor.id, query: calendar.title, window },
-          z.object({ invitationUrl: z.string(), events: z.array(calendarEvent).max(25), incomplete: z.boolean() })),
+        calendar ? mail('inboxZeroCalendarFind', { accountId, emailId: anchor.id, query: calendar.title, window },
+          z.object({ invitationUrl: z.string(), events: z.array(calendarEvent).max(25), incomplete: z.boolean() })) : undefined,
         item.hints?.reference ? matchingReference(item.hints.reference) : undefined,
       ]);
       if (found.status === 'rejected') diagnose('review_calendar_suggestion', 'unavailable');
       if (reference.status === 'rejected') diagnose('review_reference_suggestion', 'unavailable');
-      const verified = found.status === 'fulfilled' && found.value.invitationUrl === anchor.url ? found.value : undefined;
-      const events = verified?.events.filter(row => name(row.title) === name(calendar.title) &&
-        (!calendar.originalDate || row.start.startsWith(calendar.originalDate))) ?? [];
-      return calendarSuggestion.parse({ emailId: anchor.id, from, to, events, incomplete: !verified || verified.incomplete,
+      const verified = found.status === 'fulfilled' && found.value?.invitationUrl === anchor.url ? found.value : undefined;
+      const events = (calendar ? verified?.events.filter(row => name(row.title) === name(calendar.title) &&
+        (!calendar.originalDate || row.start.startsWith(calendar.originalDate))) : undefined) ?? [];
+      return calendarSuggestion.parse({ emailId: anchor.id, from, to, events, incomplete: Boolean(calendar && (!verified || verified.incomplete)),
         ...(reference.status === 'fulfilled' && reference.value ? { note: reference.value } : {}) });
     },
     readOriginal:(accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original })),
@@ -257,7 +272,10 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
         mail('inboxZeroFolders', null, folders).catch(() => { diagnose('review_fastmail_folders', 'unavailable'); return undefined; }),
         targets(),
       ]);
-      return { available: Boolean(catalog), ...(catalog ? { catalog } : {}), ...destinations };
+      return { available: Boolean(catalog), ...(catalog ? { catalog } : {}),
+        targets: destinations.targets.map(({ areaIds: _areaIds, ...target }) => target),
+        targetsComplete: destinations.targetsComplete,
+      };
     },
   };
 }

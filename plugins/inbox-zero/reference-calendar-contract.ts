@@ -21,27 +21,29 @@ const targetEdit = noteTarget.extend({
   text: z.string().trim().min(1).max(2000),
 });
 export const calendarSearch = decisionRef.extend({ emailId: id, query, window });
-export const calendarPreviewInput = calendarSearch.extend({ eventId: id, calendarId: id, proposedStart: localTime, note: targetEdit });
+const timedChange = calendarSearch.extend({ eventId: id, calendarId: id, proposedStart: localTime, note: targetEdit.optional() });
+const referenceChange = decisionRef.extend({ emailId: id, note: targetEdit });
+export const calendarPreviewInput = z.union([timedChange, referenceChange]);
 const referenceDisplay = targetEdit.extend({
   sourceLinks: z.array(original).min(1).max(5),
 });
 export const calendarPreview = z.strictObject({
-  ref: decisionRef, token, invitation: original, event: calendarEvent, proposedStart: localTime, note: referenceDisplay,
+  ref: decisionRef, token, invitation: original, event: calendarEvent.optional(), proposedStart: localTime.optional(), note: referenceDisplay.optional(),
 });
-const referenceStatus = z.enum(['queued', 'pending', 'verified', 'changed', 'permanent', 'uncertain']);
-const calendarStatus = z.enum(['waiting', 'unchanged', 'different', 'verified', 'unavailable']);
+const referenceStatus = z.enum(['queued', 'pending', 'verified', 'changed', 'permanent', 'uncertain', 'not_requested']);
+const calendarStatus = z.enum(['waiting', 'unchanged', 'different', 'verified', 'unavailable', 'not_requested']);
 export const calendarReferenceEntry = z.strictObject({
   operationId: z.uuid(), preview: calendarPreview, referenceStatus,
   calendarStatus, resolvedRevision: z.number().int().positive().optional(), sourceChanged: z.literal(true).optional(), referenceDrift: z.literal(true).optional(), observed: calendarEvent.optional(), closed: z.literal(true).optional(), recoveryProof: token.optional(),
 });
-const pagination = z.strictObject({ offset: z.number().int().nonnegative() });
+const pagination = z.strictObject({ offset: z.number().int().nonnegative(), decisionId: z.uuid().optional() });
 const entries = z.strictObject({ entries: z.array(calendarReferenceEntry).max(25), nextOffset: z.number().int().nonnegative().nullable() });
 export const calendarReferenceRpc = {
   calendarReferenceVaults: { input: z.null(), output: z.array(z.object({ vaultId: z.string().min(1).max(1100).regex(/^[^\x00-\x1f\x7f]+$/), name: z.string().max(1400).nullable() })).max(2000) },
   calendarReferenceFind: { input: calendarSearch,
     output: z.strictObject({ events: z.array(calendarEvent).max(25), incomplete: z.boolean() }) },
   calendarReferencePreview: { input: calendarPreviewInput, output: calendarPreview },
-  calendarReferenceApprove: { input: calendarPreviewInput.extend({ token }), output: calendarReferenceEntry },
+  calendarReferenceApprove: { input: z.union([timedChange.extend({ token }), referenceChange.extend({ token })]), output: calendarReferenceEntry },
   calendarReferenceList: { input: z.union([z.null(), pagination]), output: entries },
   calendarReferenceCheck: { input: z.strictObject({ operationId: z.uuid() }), output: calendarReferenceEntry },
   calendarReferenceResolveKept: { input: z.strictObject({ operationId: z.uuid() }), output: calendarReferenceEntry },

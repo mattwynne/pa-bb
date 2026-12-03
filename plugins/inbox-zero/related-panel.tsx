@@ -16,7 +16,7 @@ function Details({ payload }: { payload: Payload }) {
       <a href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(no subject)'}</a>
     </li>)}</ul>
     {payload.wording && <p>{payload.wording.summary}{payload.wording.action && ' · ' + payload.wording.action}</p>}
-    {payload.kind === 'link' && payload.wording?.hints?.kind === 'news' && <p>Group these reports as one news item. Separate commitments still need a decision.</p>}
+    {payload.combine?.length ? <ul aria-label="Decisions to combine">{payload.combine.map(item => <li key={item.id}>{item.summary}</li>)}</ul> : null}
   </>;
 }
 const confirmationLabel = (kind: Payload['kind']) => kind === 'scout' ? 'Send these originals to Claude' :
@@ -51,6 +51,7 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
   const [suggestion, setSuggestion] = useState<NonNullable<Payload['wording']>>();
   const [confirmation, setConfirmation] = useState<{
     payload: Payload; input: z.infer<typeof relatedRpc.relatedPreview.input>; proof: string;
+    mergeable?: z.infer<typeof relatedRpc.relatedPreview.output>['mergeable'];
   } | { payload: Payload }>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const request = () => ({ id: decision.id, revision: decision.revision, query });
@@ -63,8 +64,8 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
   function plan(kind: Payload['kind']) {
     const input = { ...request(), emailIds: selected };
     void action(async () => {
-      const { originals, proof } = await rpc.call('relatedPreview', input);
-      setConfirmation({ payload: { kind, originals, ...(kind === 'link' && suggestion ? { wording: suggestion } : {}) }, input, proof });
+      const { originals, proof, mergeable } = await rpc.call('relatedPreview', input);
+      setConfirmation({ payload: { kind, originals, ...(kind === 'link' && suggestion ? { wording: suggestion } : {}) }, input, proof, ...(kind === 'link' && mergeable ? { mergeable } : {}) });
     }, 'Could not verify the selected originals. Search again.');
   }
 
@@ -127,7 +128,8 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
         }
         const exact = { ...confirmation.input, proof: confirmation.proof };
         if (confirmation.payload.kind === 'link') {
-          await rpc.call('relatedAttach', { ...exact, ...(confirmation.payload.wording ? { wording: confirmation.payload.wording } : {}) });
+          await rpc.call('relatedAttach', { ...exact, merge: confirmation.payload.combine?.map(({ id, revision }) => ({ id, revision })) ?? [],
+            ...(confirmation.payload.wording ? { wording: confirmation.payload.wording } : {}) });
           onChanged();
         } else {
           const read = await rpc.call('relatedScout', exact);
@@ -138,6 +140,16 @@ export function RelatedMailForm({ decision, scouting, onChanged, onCancel }: {
       }, 'The originals or current decision changed. Search again before continuing.');
     }}>
       <Details payload={confirmation.payload} />
+      {'mergeable' in confirmation && !!confirmation.mergeable?.length && <fieldset>
+        <legend>Which existing decisions should be combined with this one?</legend>
+        {confirmation.mergeable.map(item => <label key={item.id} className="iz-check">
+          <input type="checkbox" checked={Boolean(confirmation.payload.combine?.some(row => row.id === item.id))} onChange={event => {
+            const previous = confirmation.payload.combine ?? [];
+            const combine = event.target.checked ? [...previous, item] : previous.filter(row => row.id !== item.id);
+            setConfirmation({ ...confirmation, payload: { ...confirmation.payload, combine } });
+          }} />{item.summary}
+        </label>)}
+      </fieldset>}
       <div className="iz-buttons">
         <button className="iz-primary" disabled={busy}>{confirmationLabel(confirmation.payload.kind)}</button>
         <button type="button" disabled={busy} onClick={() => setConfirmation(undefined)}>Cancel</button>

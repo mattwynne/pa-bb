@@ -18,6 +18,8 @@ export type Approval = z.infer<typeof approval>;
 export type Decision = Finding & Pick<z.infer<typeof proposal>, 'id' | 'revision' | 'state'> & {
   accountId: string; parent: string; effectId?: string; superseded?: boolean;
   related?: z.infer<typeof proposal>['related']; suggestedTarget?: z.infer<typeof proposal>['suggestedTarget'];
+  destinationScout?: z.infer<typeof proposal>['destinationScout'];
+  groundedGrouping?: true;
   reviewedCandidates?: { query: string; ids: string[]; incomplete: boolean };
   suggestedCalendar?: z.infer<typeof proposal>['suggestedCalendar']; acknowledged?: true;
 };
@@ -45,6 +47,8 @@ export type Source = {
   candidateMailboxIds?: string[];
   retainMail?: true;
   subscription?: Subscription;
+  subscriptionChecked?: string;
+  subscriptionInReview?: true;
   individualVersion?: string;
   originals?: Original[];
   mailboxId?: string;
@@ -59,6 +63,15 @@ export type ReviewData = {
   subscriptions?: SubscriptionRound;
   selected: Scope | null; offset: number; round: string; batch: View['batch'];
   visible: string[];
+  navigation?: {
+    loaded: string[];
+    startOffset: number;
+    cursor?: string;
+    advance?: true;
+    atEnd?: true;
+    scouting?: true;
+    exhausted?: true;
+  };
   sources: Record<string, Record<string, Source>>;
   decisions: Record<string, Decision>;
   captures: Record<string, Capture>;

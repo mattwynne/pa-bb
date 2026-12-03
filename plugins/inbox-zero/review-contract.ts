@@ -29,6 +29,7 @@ const localTimeHint = z.string().refine(value => /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.t
 export const hints = z.strictObject({
   kind: z.enum(['one_off', 'existing_project', 'new_project', 'agenda', 'someday', 'defer', 'quick_done', 'news', 'calendar_reference']).optional(),
   relatedQuery: subjectTerms.optional(), projectTitle: shortHint.optional(), areaTitle: shortHint.optional(),
+  grouping: z.strictObject({ subject: subjectTerms, purpose: z.enum(['signup', 'deadline', 'event', 'news']) }).optional(),
   existingAction: action.optional(), projectOutcome: shortHint.optional(),
   calendar: z.strictObject({ title: shortHint, originalDate: z.iso.date().optional(), proposedStart: localTimeHint, invitationSourceId: mailId.optional() }).optional(),
   reference: z.strictObject({ title: shortHint, heading: shortHint, text: explanation, previous: explanation.optional() }).optional(),
@@ -40,7 +41,12 @@ export const relatedCandidates = z.strictObject({
   matches: z.array(z.strictObject({ original, mailboxIds: z.array(mailId).max(128) })).max(10), incomplete: z.boolean(),
 });
 export const proactiveRelated = relatedCandidates.extend({ query: subjectTerms });
-export const suggestedTarget = destination.extend({ title: shortHint, basis: z.enum(['correspondence', 'named_project', 'named_area', 'agenda', 'someday']) });
+export const suggestedTarget = destination.extend({ title: shortHint, areas: z.array(shortHint).max(8).optional(),
+  basis: z.enum(['correspondence', 'named_project', 'named_area', 'agenda', 'someday']) });
+export const destinationScout = z.object({
+  matches: z.array(suggestedTarget).max(8),
+  incomplete: z.boolean(),
+});
 export const calendarSuggestion = z.object({
   emailId: mailId, from: z.iso.date(), to: z.iso.date(), incomplete: z.boolean(),
   events: z.array(z.object({ eventId: shortHint, calendarId: shortHint, calendarName: shortHint,
@@ -62,21 +68,33 @@ export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
   originals: z.array(original).max(5),
   related: proactiveRelated.optional(), suggestedTarget: suggestedTarget.optional(), suggestedCalendar: calendarSuggestion.optional(), acknowledged: z.literal(true).optional(),
+  destinationScout: destinationScout.optional(),
   previousCapture: destination.optional(),
   reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(5).optional(),
   replyVerified: z.literal(true).optional(),
   calendarReferenceVerified: z.literal(true).optional(), keptAfterCalendar: z.literal(true).optional(), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
 });
+const reviewMail = z.object({
+  emailId: mailId, original: original.optional(), threadId: z.string().optional(),
+  scout: z.enum(['pending', 'running', 'complete', 'failed', 'unavailable']),
+  subscriptionBlocked: z.literal(true).optional(),
+  archive: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
+  paperwork: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
+});
 export const reviewState = z.object({
   selected: scope.nullable(), offset: z.number(), batch: z.enum(['idle', 'loading', 'ready', 'unavailable', 'empty']),
-  mail: z.array(z.object({
-    emailId: mailId, original: original.optional(), threadId: z.string().optional(),
-    scout: z.enum(['pending', 'running', 'complete', 'failed', 'unavailable']),
-    subscriptionBlocked: z.literal(true).optional(),
-    archive: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
-    paperwork: z.enum([...unresolvedOutcome.options, 'skipped', 'changed']).optional(),
-  })).max(5),
+  legacyScope: scope.optional(),
+  mail: z.array(reviewMail).max(5),
   decisions: z.array(proposal), recovery: z.array(recoveryEntry).max(8),
+  navigation: z.object({
+    current: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('finding'), id: uuid }),
+      z.object({ kind: z.literal('subscription'), emailId: mailId }),
+      z.object({ kind: z.literal('original'), mail: reviewMail }),
+    ]).nullable(),
+    scouting: z.boolean(), back: z.boolean(), next: z.boolean(),
+    end: z.enum(['outstanding', 'clear', 'incomplete']).optional(),
+  }).optional(),
 });
 export const decisionRef = z.strictObject({ id: uuid, revision: z.number().int().positive() });
 export const projectOutcome = shortHint.refine(value => !value.startsWith('.') && !/[<>:"/\\|?*#\[\]]/.test(value) &&
@@ -105,6 +123,8 @@ export const reviewRpc = {
   reviewState: { input: z.null(), output: reviewState },
   reviewStart: { input: scope, output: reviewState },
   reviewNext: { input: z.null(), output: reviewState },
+  reviewBack: { input: z.null(), output: reviewState },
+  reviewReturnOutstanding: { input: z.null(), output: reviewState },
   reviewRecheck: { input: z.null(), output: reviewState },
   reviewInspectRecovery: { input: z.strictObject({ operationId: uuid }), output: recoveryPreview },
   reviewCloseRecovery: { input: z.strictObject({ operationId: uuid, evidence: recoveryPreview.shape.evidence }), output: reviewState },

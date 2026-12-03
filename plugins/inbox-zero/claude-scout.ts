@@ -20,6 +20,8 @@ const schema = JSON.stringify({
       sourceIds: { type: 'array', items: { type: 'string' } },
       hints: { type: 'object', additionalProperties: false, properties: {
         kind: { type: 'string', enum: ['one_off', 'existing_project', 'new_project', 'agenda', 'someday', 'defer', 'quick_done', 'news', 'calendar_reference'] },
+        grouping: { type: 'object', additionalProperties: false, required: ['subject', 'purpose'],
+          properties: { subject: stringField, purpose: { type: 'string', enum: ['signup', 'deadline', 'event', 'news'] } } },
         relatedQuery: stringField, projectTitle: stringField, areaTitle: stringField, existingAction: stringField, projectOutcome: stringField,
         calendar: { type: 'object', additionalProperties: false, required: ['title', 'proposedStart'],
           properties: { title: stringField, originalDate: stringField, proposedStart: stringField, invitationSourceId: stringField } },
@@ -36,6 +38,7 @@ const instruction = [
   'Leave action absent for findings that do not propose a concrete GTD next action.',
   'Include uncertainty when evidence conflicts. Cite only exact supplied source IDs that support each finding.',
   'When supported, propose one review choice in hints.kind and a short distinctive subject phrase in relatedQuery to help find corrections or duplicates. Use a shared event or deliverable phrase that can match a differently worded email subject.',
+  'For a clear repeatable signup, deadline, event or news item, add grouping with its purpose and a distinctive verbatim shared subject phrase from the originals. Include edition, year or date in the phrase when available. Use it only when a reminder and an announcement would call for the same decision. Omit it for conflicts, uncertain identity, invoices or a separate request from the same sender.',
   'Include project or Area titles only when the originals identify them. For a new project, include the outcome and initial action. Use agenda for a topic to raise with someone, and defer when the next action is deciding what to do.',
   'If an original specifies an existing event and corrected time, give the exact title, original date if known and proposed local time (YYYY-MM-DDTHH:mm) only when the Vancouver time is established. If it identifies an existing note and heading, propose the smallest exact reference wording. Omit inputs that require guessing.',
   'Set calendar.invitationSourceId only when one of the cited originals is the exact invitation or update email; use its supplied source ID.',
