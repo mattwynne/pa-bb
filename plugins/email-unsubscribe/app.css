@@ -1,0 +1,15 @@
+.unsubscribe-page-review { display: grid; gap: .5rem; overflow-wrap: anywhere; }
+.unsubscribe-page-review p { margin: 0; }
+.unsubscribe-page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
+.unsubscribe-page-actions button {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: .375rem .625rem;
+  cursor: pointer;
+}
+.unsubscribe-page-actions .unsubscribe-page-primary {
+  color: var(--primary-foreground);
+  background: var(--primary);
+}
+.unsubscribe-page-actions button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.unsubscribe-page-actions button:disabled { opacity: .6; cursor: default; }

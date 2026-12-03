@@ -36,6 +36,13 @@ export function isPublicAddress(address: string) {
   return ipv6.range() === 'unicast' && (ipv6.parts[0]! & 0xe000) === 0x2000;
 }
 
+export const isRedirect = (status: number) => [301, 302, 303, 307, 308].includes(status);
+
+export function sameOriginRedirect(location: string | undefined, current: URL) {
+  const next = location && httpsTarget(location, current);
+  return next && next.origin === current.origin ? next : null;
+}
+
 export type WebResponse = { status: number; html: string; location?: string };
 export type WebRequest = (url: URL, signal: AbortSignal, body?: URLSearchParams) => Promise<WebResponse>;
 

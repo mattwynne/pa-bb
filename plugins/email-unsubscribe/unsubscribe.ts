@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { inspectPage, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
-import { httpsTarget, WebFailure, type WebRequest, type WebResponse } from './web.ts';
+import { httpsTarget, isRedirect, WebFailure, type WebRequest, type WebResponse } from './web.ts';
 
 export const targetSchema = z.object({
   provider: z.enum(['gmail', 'fastmail']),
@@ -17,8 +17,8 @@ export const messageSchema = z.discriminatedUnion('status', [
   z.object({ status: z.enum(['account_missing', 'missing', 'ineligible', 'too_large']) }),
 ]);
 export const mailResultSchema = z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']), draftMayRemain: z.boolean().optional() });
-export type Method = 'one_click' | 'web_link' | 'web_form' | 'browser' | 'mailto';
-export type Status = 'confirmed' | 'request_sent' | 'needs_user' | 'unavailable' | 'unverified' | 'in_progress';
+export type Method = 'one_click' | 'web_link' | 'web_form' | 'browser' | 'mailto' | 'reviewed_web';
+export type Status = 'confirmed' | 'request_sent' | 'needs_user' | 'unavailable' | 'unverified' | 'in_progress' | 'page_opened';
 const httpResponseClasses = ['informational', 'success', 'redirect', 'client_error', 'server_error'] as const;
 type PostDiagnostics = {
   httpStatus?: number;
@@ -26,8 +26,8 @@ type PostDiagnostics = {
   nextStep: 'manual_confirmation';
 };
 export const resultSchema = z.object({
-  status: z.enum(['confirmed', 'request_sent', 'needs_user', 'unavailable', 'unverified', 'in_progress']),
-  method: z.enum(['one_click', 'web_link', 'web_form', 'browser', 'mailto']).optional(),
+  status: z.enum(['confirmed', 'request_sent', 'needs_user', 'unavailable', 'unverified', 'in_progress', 'page_opened']),
+  method: z.enum(['one_click', 'web_link', 'web_form', 'browser', 'mailto', 'reviewed_web']).optional(),
   reason: z.string().regex(/^[a-z0-9_ ]{1,128}$/),
   draftMayRemain: z.boolean().optional(), childThreadId: z.string().regex(/^thr_[a-z0-9]+$/).optional(),
   diagnostics: z.object({ httpStatus: z.number().int().min(100).max(599).optional(),
@@ -41,16 +41,7 @@ export type Result = {
   reviewedMailto?: z.infer<typeof mailtoReviewSchema>;
 };
 
-const manualGuidance = 'Review the original message in your mail app. For a sender you recognize, open the sender’s trusted subscription settings page independently and confirm the specific list.';
-const signatureGuidance: Record<SignatureIssue, string> = {
-  no_dkim_signature: 'The stored message has no DKIM signature.',
-  insufficient_header_coverage: 'No checked DKIM signature covers both unsubscribe headers as read from the message.',
-  signature_failed: 'A signature could not be validated against the stored message. The signature may be malformed, expired or unsupported, or signed content may have changed in transit.',
-  signing_policy_rejected: 'The signature did not satisfy BB’s signing policy for sender alignment, key strength, testing keys or body coverage.',
-  key_not_found: 'DNS returned no DKIM public key for a candidate signature. The sender may have retired or rotated the key.',
-  ambiguous_key_records: 'DNS returned multiple records for a DKIM key, so BB could not choose a key safely.',
-  verification_unavailable: 'The signature check could not finish. A temporary DNS or verifier failure may be recoverable in a later attempt.',
-};
+export const manualGuidance = 'If you recognize the sender, go directly to a subscription settings page you already trust and check this list there.';
 
 function postDiagnostics(status: number): PostDiagnostics {
   const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
@@ -66,6 +57,7 @@ type Ports = {
   send?: Sender;
   verify?: typeof verifyOneClick;
   exactMethod?: boolean;
+  reviewUnfamiliarPage?: boolean;
   failure(stage: string, category: string): void;
 };
 
@@ -95,7 +87,7 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
   if (message.malformedOneClick) {
     ports.failure('one_click', 'invalid_headers');
     return { status: 'needs_user', method: 'one_click', reason: 'one_click_headers_invalid',
-      guidance: `The one-click headers are malformed or ambiguous. BB stopped before contacting a destination. ${manualGuidance}` };
+      guidance: `BB couldn’t check the unsubscribe link for this email. ${manualGuidance}` };
   }
   if (message.ambiguous) return { status: 'needs_user', reason: 'ambiguous_unsubscribe_links' };
   let url = message.web && httpsTarget(message.web);
@@ -114,7 +106,7 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
       if (verification !== 'verified') {
         ports.failure(method, verification);
         return { status: 'needs_user', method, reason: 'one_click_signature_unverified', signatureIssue: verification,
-          guidance: `${signatureGuidance[verification]} BB stopped before contacting a destination. ${manualGuidance}` };
+          guidance: `BB couldn’t check the unsubscribe link for this email. ${manualGuidance}` };
       }
       const response = await ports.web(url, signal, new URLSearchParams({ 'List-Unsubscribe': 'One-Click' }));
       // Partial Content is a response to a range GET. Its body cannot
@@ -137,17 +129,18 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
     }
 
     method = 'web_link';
+    if (ports.reviewUnfamiliarPage && url.hostname !== message.fromHost)
+      return { status: 'needs_user', method, reason: 'unfamiliar_web_destination', guidance: manualGuidance };
     let page = await ports.web(url, signal);
     const visited = new Set([url.href]);
-    while ([301, 302, 303, 307, 308].includes(page.status) && page.location && visited.size < 5) {
+    while (isRedirect(page.status) && page.location && visited.size < 5) {
       const next = httpsTarget(page.location, url);
       if (!next || visited.has(next.href)) return { status: 'needs_user', method, reason: 'unsubscribe_redirect_unavailable' };
       visited.add(next.href);
       url = next;
       page = await ports.web(url, signal);
     }
-    if ([301, 302, 303, 307, 308].includes(page.status))
-      return { status: 'needs_user', method, reason: 'unsubscribe_redirect_unavailable' };
+    if (isRedirect(page.status)) return { status: 'needs_user', method, reason: 'unsubscribe_redirect_unavailable' };
     if ([404, 410].includes(page.status)) {
       if (message.mail) return sendMail();
       return { status: 'unavailable', method, reason: 'unsubscribe_page_missing' };

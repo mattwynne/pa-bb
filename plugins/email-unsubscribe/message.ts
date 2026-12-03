@@ -1,7 +1,7 @@
 import { Resolver } from 'node:dns/promises';
 import { dkimVerify } from 'mailauth';
 import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
-import PostalMime from 'postal-mime';
+import PostalMime, { addressParser } from 'postal-mime';
 import { z } from 'zod';
 import { httpsTarget } from './web.ts';
 
@@ -127,8 +127,15 @@ export async function renderMessage(mime: string, mailbox: string) {
   const footerLinks = [...new Set(htmlLinks.length ? htmlLinks : textLinks)];
   const footer = unique(footerLinks);
   const listWeb = oneClickUrl ?? unique(headerWeb);
+  const fromHeader = header('from');
+  const mailboxFrom = fromHeader && countHeader('from') === 1 ? unique(addressParser(fromHeader)) : undefined;
+  const from = mailboxAddress.safeParse(mailboxFrom && 'address' in mailboxFrom ? mailboxFrom.address : undefined).data;
+  const fromHost = from ? httpsTarget(`https://${from.split('@')[1]}`)?.hostname : undefined;
   return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
-    footer, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
+    from, fromHost, footer, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
+    // Malformed one-click metadata may still name one unambiguous page for a manual GET.
+    manualListWeb: countHeader('list-unsubscribe') === 1 && httpUri && unique(headerWeb) === httpsTarget(httpUri)?.href
+      ? unique(headerWeb) : undefined,
     reviewedMail: countHeader('list-unsubscribe') === 1 && countHeader('list-id') === 1
       ? unique(strictUris.filter(link => /^mailto:/i.test(link))) : undefined,
     listId, listName, listWeb, listWebAmbiguous: !oneClickUrl && headerWeb.length > 1,
@@ -220,7 +227,7 @@ export function mailtoRequest(value: string, recipient: string) {
   } catch { return null; }
 }
 
-export function inspectPage(html: string, url: URL, recipient?: string) {
+export function inspectPage(html: string, url: URL, recipient?: string, explicitForm = false) {
   const tree = parse(html);
   const elements = visible(tree).filter(isElement);
   const text = label(tree);
@@ -233,7 +240,7 @@ export function inspectPage(html: string, url: URL, recipient?: string) {
     return { kind: 'confirmed' } as const;
   const form = unique(elements.filter(el => el.tagName === 'form'));
   const method = form ? (attr(form, 'method') ?? 'get').trim().toLowerCase() : '';
-  if (!form || /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(label(form)) ||
+  if (!form || /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(explicitForm ? text : label(form)) ||
     (method !== 'post' && method !== 'get') ||
     attr(form, 'enctype') && attr(form, 'enctype') !== 'application/x-www-form-urlencoded')
     return { kind: 'browser' } as const;
@@ -254,7 +261,7 @@ export function inspectPage(html: string, url: URL, recipient?: string) {
     if (control.attrs.some(item => /^form|^on|^disabled$/.test(item.name))) return { kind: 'browser' } as const;
     const buttonLabel = label(control) || value;
     const clearlyUnsubscribes = unsubscribeLabel.test(buttonLabel) || /^confirm unsubscribe$/i.test(buttonLabel) ||
-      (/^confirm$/i.test(buttonLabel) && /\bunsubscribe\b/i.test(text));
+      (!explicitForm && /^confirm$/i.test(buttonLabel) && /\bunsubscribe\b/i.test(text));
     if (['input', 'button'].includes(control.tagName) && type === 'submit' && clearlyUnsubscribes && !submit) submit = true;
     else if (control.tagName === 'input' && type === 'email' && name && recipient && !filled && (!value || value.toLowerCase() === recipient.toLowerCase())) {
       fields.append(name, value || recipient);

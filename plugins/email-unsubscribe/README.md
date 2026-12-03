@@ -34,14 +34,12 @@ testing keys and partial body coverage. It retries a transient DNS error once
 within the lookup budget. A TXT record may have several strings. Several TXT
 records for the same selector are ambiguous. [RFC 8058 §4](https://www.rfc-editor.org/rfc/inline-errata/rfc8058.html#section-4)
 
-When verification cannot establish coverage, the tool returns `needs_user`
-with `one_click_signature_unverified` and a `signatureIssue`. The issue
-distinguishes a missing signature in the stored copy, insufficient coverage,
-failed verification, signing-policy rejection, a missing key, ambiguous key
-records and an unavailable check. It describes what BB could establish when it
-checked the stored copy. It cannot reconstruct the message or DNS at delivery.
-Malformed or duplicate one-click headers stop the workflow with
-`one_click_headers_invalid`. Neither outcome contacts an unsubscribe destination.
+When verification cannot establish coverage, the tool reports
+`one_click_signature_unverified` and a `signatureIssue`. Its fixed categories
+describe the stored copy and the check, including whether it could find and
+validate a key and a signature covering the required headers. Invalid headers
+yield `one_click_headers_invalid`. The check stops before issuing any
+unsubscribe request. The default explanation says BB couldn't check the link.
 
 Fastmail documents inbound authentication and its own Unsubscribe control.
 The control's `X-ME-VSSU` marker indicates that Fastmail's filter found
@@ -53,7 +51,36 @@ RFC 9979 is advisory, and JMAP allows clients to supply keywords on import.
 The public APIs do not document provider-controlled evidence binding a DKIM
 pass to the exact fields of the selected message. [Fastmail delivery](https://www.fastmail.help/hc/en-us/articles/1500000278262-The-email-delivery-process) · [Fastmail Unsubscribe](https://www.fastmail.help/hc/en-us/articles/6905792637967-Unsubscribe) · [Gmail message format](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages) · [RFC 9979 §6.1](https://www.rfc-editor.org/rfc/rfc9979.html#section-6.1) · [JMAP import](https://www.rfc-editor.org/rfc/rfc8621.html#section-4.8)
 
-## Review an email unsubscribe
+## Review an unsubscribe site
+
+BB asks permission to open an eligible page when an ordinary unsubscribe link
+uses a different host from the visible sender address or BB can't establish one
+clear sender. BB can also offer a page visit when a one-click check fails and
+the message supplies one clear HTTPS destination. A passing one-click check
+still permits the existing signed POST. [RFC 8058 §3.2](https://www.rfc-editor.org/rfc/rfc8058.html#section-3.2)
+
+The BB confirmation shows the sender address from the message and the exact
+destination host. When two different hosts share a registered domain, the card
+shows that shared ending. The sender field and domain names describe what the
+message shows. Confirm with **Open page** if you recognize the site. Opening
+the page itself may unsubscribe you.
+
+BB rereads the exact message and checks the approved URL before making a
+bounded HTTPS GET. The request uses a checked public address. Redirects can
+continue within the approved origin. BB stops before contacting another site.
+Page scripts and resources stay inactive and BB uses no browser profile. If the
+page offers a simple same-origin GET form for this list, BB can ask you to
+confirm that step separately. For more complex pages, use a subscription
+settings page you already trust and check the list there.
+
+Each native confirmation is tied to its thread, account, message, destination,
+and action. It expires after ten minutes or on plugin reload. Existing receipts
+prevent repeat visits and submissions. The tool reports `page_opened` when it
+loads the page and can't confirm removal. It reports `confirmed` when the site
+acknowledges removal. The selective Inbox Zero RPC retains its existing
+exact-method flow without interactive page reviews.
+
+## Review an email unsubscribe request
 
 If one-click stops, the agent tool can offer a separate `mailto:` request
 when an aligned, valid DKIM signature covers `From`, `List-ID` and the
@@ -79,17 +106,16 @@ insufficient evidence of confirmation.
 
 ## After unsubscribing
 
-The bundled skill moves the exact source email to Trash once a request was
-sent or may have taken effect (`confirmed`, `request_sent`, `unverified`, or
-a browser child that reports one of those). It keeps the email when no request
-went out, so the user can unsubscribe manually. Either way, it then counts the
-sender's other mail still in Inbox or Screener and offers to archive it. It archives
-only after the user explicitly agrees. Triage workflows keep their own
-disposition rules.
+The bundled skill moves the source email to Trash after a confirmed removal
+or a sent request. It also moves it after an uncertain automated request or
+browser job that may have removed the subscription. It keeps the message if
+the user still needs it to check or finish a reviewed web visit. Either way,
+it counts the sender's other mail still in Inbox or Screener and offers to
+archive it. Triage workflows keep their own disposition rules.
 
 ## Browser fallback
 
-When a page needs interaction, the tool starts **Finish email unsubscribe**
+When an ordinary page outside the new site review needs interaction, the tool starts **Finish email unsubscribe**
 under the thread that requested it. The initial result is `in_progress` with
 the child thread ID. BB notifies the parent when the child finishes or gets
 stuck. Calling the tool again for the same message returns the recorded

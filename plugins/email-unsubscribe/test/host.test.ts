@@ -27,7 +27,7 @@ test('agent tool reports the signature blocker with safe guidance and no fallbac
       'email_unsubscribe', { provider: 'gmail', account: mailbox, emailId: 'fixture' },
     ));
     assert.match(result, /needs_user.*one_click.*one_click_signature_unverified/);
-    assert.match(result, /trusted subscription settings page/);
+    assert.match(result, /subscription settings page you already trust/);
     assert.deepEqual(calls, ['unsubscribeMessage']);
     assert.deepEqual(harness.inspection.sdk.callsTo('threads.spawn'), []);
     const logs = JSON.stringify(harness.inspection.logEntries);
@@ -53,7 +53,8 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
   });
   plugin(bb);
   try {
-    assert.deepEqual(await harness.behavior.callRpc('status', null), { browser: 'bb_subthread', reviewedMailto: true });
+    assert.deepEqual(await harness.behavior.callRpc('status', null),
+      { browser: 'bb_subthread', reviewedWeb: 'bounded_https_get', reviewedMailto: true });
     const use = (account: string) => harness.behavior.callAgentTool('email_unsubscribe', { provider: 'gmail', account, emailId: 'msg1' });
     const first = await use(inbox);
     assert.match(JSON.stringify(first), /send_unverified/);
@@ -204,7 +205,7 @@ function browserFixture({ spawnError = false, deliveredTo = recipient } = {}) {
   let jobId = '';
   let spawnCount = 0;
   let earlyAccess: ReturnType<typeof harness.behavior.callAgentTool> | undefined;
-  const mime = Buffer.from(`To: ${deliveredTo}\r\nList-Unsubscribe: <${url}>\r\n\r\nTest message\r\n`).toString('base64');
+  const mime = Buffer.from(`From: lists@mail.example.com\r\nTo: ${deliveredTo}\r\nList-Unsubscribe: <${url}>\r\n\r\nTest message\r\n`).toString('base64');
   harness.sdk.stub('plugins.callRpc', () => ({ status: 'ok', mailbox: recipient, mime }));
   harness.sdk.stub('threads.get', () => makeThreadResponse({ id: parentId, projectId, environmentId, providerId: 'codex', canSpawnChild: true }));
   harness.sdk.stub('environments.get', () => ({ hostId }));

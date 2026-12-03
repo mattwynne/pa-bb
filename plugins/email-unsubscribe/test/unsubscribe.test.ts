@@ -206,7 +206,7 @@ test('unverified or interrupted one-click verification stops before every destin
       assert.equal(result.method, 'one_click');
       assert.equal(result.reason, 'one_click_signature_unverified');
       assert.equal(result.signatureIssue, category);
-      assert.match(result.guidance ?? '', /trusted subscription settings page/);
+      assert.match(result.guidance ?? '', /subscription settings page you already trust/);
       assert.deepEqual(failures, [['one_click', category]]);
     }
   }
