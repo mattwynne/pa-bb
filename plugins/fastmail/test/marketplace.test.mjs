@@ -12,7 +12,7 @@ test('marketplace validates and lists only independently installable current plu
   addFormats(ajv);
   const validate = ajv.compile(schema);
   assert.ok(validate(catalog), JSON.stringify(validate.errors));
-  assert.deepEqual(catalog.plugins.map(p => p.id).sort(), ['email', 'fastmail', 'google-workspace', 'icloud', 'obsidian', 'xero']);
+  assert.deepEqual(catalog.plugins.map(p => p.id).sort(), ['fastmail', 'google-workspace', 'icloud', 'msgvault', 'obsidian', 'xero']);
   for (const entry of catalog.plugins) {
     assert.equal(entry.source.git.url, 'https://github.com/mattwynne/pa-bb.git');
     assert.equal(entry.source.git.subdir, `plugins/${entry.id}`);
@@ -21,7 +21,7 @@ test('marketplace validates and lists only independently installable current plu
     assert.equal(entry.icon, pkg.bb.branding.icon);
     assert.ok(pkg.bb.server && pkg.bb.app);
   }
-  for (const retired of ['google-calendar', 'google-drive', 'pa-updates']) {
+  for (const retired of ['email', 'google-calendar', 'google-drive', 'pa-updates']) {
     await assert.rejects(access(new URL(`../../${retired}/package.json`, import.meta.url)), { code: 'ENOENT' });
   }
 });

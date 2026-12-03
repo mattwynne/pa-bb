@@ -21,14 +21,14 @@ export function supportsHost(actual, range) {
 }
 
 async function verifyEmail() {
-  const manifest = JSON.parse(await readFile(new URL('../plugins/email/package.json', import.meta.url), 'utf8'));
+  const manifest = JSON.parse(await readFile(new URL('../plugins/msgvault/package.json', import.meta.url), 'utf8'));
   const response = await fetch('http://127.0.0.1:38886/api/v1/system/version', { signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error();
   const host = await response.json();
   if (host.installKind !== 'npm' || !supportsHost(host.currentVersion, manifest.engines.bb)) throw new Error();
 
   // Use the real adapter without connecting providers or touching existing mail.
-  const { MsgVault } = await import('../plugins/email/msgvault.ts');
+  const { MsgVault } = await import('../plugins/msgvault/msgvault.ts');
   const root = await mkdtemp(join(tmpdir(), 'pa-bb-smoke-email-'));
   let diagnosed = false;
   const vault = new MsgVault(() => { diagnosed = true; });

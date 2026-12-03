@@ -9,7 +9,7 @@ import {
 import './connection-ui.css';
 import './app.css';
 
-const guide = 'https://github.com/mattwynne/pa-bb/tree/main/plugins/email#setup';
+const guide = 'https://github.com/mattwynne/pa-bb/tree/main/plugins/msgvault#setup';
 const name: Record<ProviderId, string> = { 'google-workspace': 'Google Workspace', fastmail: 'Fastmail' };
 const statusCaption = {
   off: 'Available', paused: 'Paused', queued: 'Queued', indexing: 'Indexing',

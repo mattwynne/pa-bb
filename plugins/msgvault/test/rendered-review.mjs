@@ -43,7 +43,7 @@ async function eventually(read, condition) {
   throw new Error('Timed out waiting for the expected BB state.');
 }
 const status = async () => {
-  const value = JSON.parse(await cli('plugin', 'rpc', 'call', 'email', 'status', '--json'));
+  const value = JSON.parse(await cli('plugin', 'rpc', 'call', 'msgvault', 'status', '--json'));
   return value.result ?? value;
 };
 let browser;
@@ -67,7 +67,7 @@ try {
   const desktop = await browser.newPage({ viewport: { width: 1280, height: 880 } });
   await desktop.goto(base + '/plugins/fastmail?configure=fastmail');
   await desktop.getByRole('region', { name: 'Fastmail connection' }).waitFor({ timeout: 10_000 }).catch(async error => { console.error(desktop.url(), (await desktop.locator('body').innerText()).slice(0, 2500)); throw error; });
-  await desktop.goto(base + '/plugins/email?configure=email');
+  await desktop.goto(base + '/plugins/msgvault?configure=msgvault');
   await desktop.getByRole('heading', { name: /^MsgVault(?: Configuration)?$/i }).waitFor();
   const settings = desktop.getByRole('region', { name: 'MsgVault accounts' });
   await settings.getByRole('heading', { name: 'Set up indexing' }).waitFor();
@@ -92,7 +92,7 @@ try {
       emailArchiveMessage: { input: z.object({accountId: z.string(), messageId: z.string()}), output: z.unknown() },
     }, {
       emailArchiveAccounts: (_, ctx) => {
-        if (ctx.experimental_caller.pluginId !== 'email') throw Error('Bad caller');
+        if (ctx.experimental_caller.pluginId !== 'msgvault') throw Error('Bad caller');
         return [{id:'fixture',email:'reader@example.test'},{id:'failure',email:'error@example.test'}];
       },
       emailArchivePage: ({accountId}) => accountId === 'failure' ? { malformed: 'PRIVATE_MSGVAULT_FIXTURE' } : {ids:['msg-1'],next:null},
@@ -107,7 +107,7 @@ try {
   }
   for (const width of [1280, 390]) {
     const page = width === 1280 ? desktop : await browser.newPage({ viewport: { width, height: 880 } });
-    await page.goto(base + '/plugins/email?configure=email');
+    await page.goto(base + '/plugins/msgvault?configure=msgvault');
     const region = page.getByRole('region', { name: 'MsgVault accounts' });
     const action = region.getByRole('button', { name: 'Index account reader@example.test' });
     await action.waitFor();
@@ -128,7 +128,7 @@ try {
     await checkLayout(region);
     if (artifacts) await region.screenshot({ path: join(artifacts, 'queued-and-error.png') });
   }
-  const log = await cli('plugin', 'logs', 'email', '-n', '15');
+  const log = await cli('plugin', 'logs', 'msgvault', '-n', '15');
   assert.match(log, /MsgVault index_provider failed/);
   assert.doesNotMatch(log, /PRIVATE_MSGVAULT_FIXTURE|@example\.test/);
   assert.doesNotMatch(await readFile(join(root, 'data/logs/server.1.log'), 'utf8'), /PRIVATE_MSGVAULT_FIXTURE/);

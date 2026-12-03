@@ -79,6 +79,53 @@ async function stop() {
   assert.equal(code, 0, 'Disposable BB exit');
 }
 const install = path => cli('plugin', 'install', path, '--yes');
+async function verifyManagedUpdateRefusal() {
+  const repo = join(root, 'managed-update');
+  const legacy = join(repo, 'plugins', 'email');
+  const git = (...args) => exec('git', ['-C', repo, ...args], { env });
+  await mkdir(legacy, { recursive: true });
+  await git('init', '-q', '-b', 'main');
+  const manifest = {
+    name: 'bb-plugin-email', version: '1.0.0', type: 'module',
+    bb: { name: 'Legacy fixture', description: 'Synthetic managed update fixture', branding: { icon: 'Mail' }, server: './server.js' },
+  };
+  const writeManifest = () => writeFile(join(legacy, 'package.json'), JSON.stringify(manifest));
+  const commit = async message => {
+    await git('add', '.');
+    await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', message);
+  };
+  await writeManifest();
+  await writeFile(join(legacy, 'server.js'), 'export default bb => bb.storage.database().exec("CREATE TABLE IF NOT EXISTS retained (id INTEGER PRIMARY KEY)");\n');
+  await commit('Legacy package');
+  await cli('plugin', 'install', 'git:' + repo + '@main', '--subdirectory', 'plugins/email', '--yes');
+  const before = await cli('plugin', 'source', 'email');
+  assert.ok((await lstat(join(stateDir('email'), 'data.db'))).isFile());
+
+  manifest.name = 'bb-plugin-msgvault';
+  await writeManifest();
+  await commit('Different package identity');
+  const check = async reason => {
+    const updates = await cli('plugin', 'outdated');
+    const row = updates.find(update => update.id === 'email');
+    assert.equal(row?.outcome, 'unavailable');
+    assert.match(JSON.stringify(row), reason);
+    assert.deepEqual(await cli('plugin', 'source', 'email'), before);
+    assert.ok((await lstat(join(stateDir('email'), 'data.db'))).isFile());
+    const inventory = await cli('plugin', 'list');
+    assert.ok((inventory.plugins ?? inventory).some(plugin => plugin.id === 'email' && plugin.status === 'running'));
+    assert.ok(!(inventory.plugins ?? inventory).some(plugin => plugin.id === 'msgvault'));
+  };
+  await check(/manifest id changed/);
+
+  await git('mv', 'plugins/email', 'plugins/msgvault');
+  await mkdir(legacy);
+  await writeFile(join(legacy, 'README.md'), 'The package moved to plugins/msgvault.\n');
+  await commit('Retire the legacy source directory');
+  await check(/package\.json/);
+  await cli('plugin', 'remove', 'email');
+  await rm(stateDir('email'), { recursive: true, force: true });
+}
+
 const disable = async id => {
   const value = await cli('plugin', 'disable', id);
   assert.equal(value.plugin?.status ?? value.status, 'disabled');
@@ -165,22 +212,23 @@ function mime(word, id) {
 
 try {
   const fixture = join(root, 'provider');
-  const candidate = join(root, 'candidate');
+  const legacy = join(root, 'legacy');
   const ledger = join(root, 'provider-ledger');
   const gate = join(root, 'allow-resume');
   await mkdir(fixture);
-  await cp(packagePath, candidate, {
+  await cp(packagePath, legacy, {
     recursive: true, verbatimSymlinks: true,
     filter: source => {
       const topLevel = source.slice(packagePath.length).replace(/^\//, '').split('/')[0];
       return !['.gitignore', 'dist', 'test', 'migration'].includes(topLevel);
     },
   });
-  const manifest = JSON.parse(await readFile(join(candidate, 'package.json'), 'utf8'));
-  const lock = JSON.parse(await readFile(join(candidate, 'package-lock.json'), 'utf8'));
-  manifest.name = lock.name = lock.packages[''].name = 'bb-plugin-msgvault';
-  await writeFile(join(candidate, 'package.json'), JSON.stringify(manifest));
-  await writeFile(join(candidate, 'package-lock.json'), JSON.stringify(lock));
+  const manifest = JSON.parse(await readFile(join(legacy, 'package.json'), 'utf8'));
+  const lock = JSON.parse(await readFile(join(legacy, 'package-lock.json'), 'utf8'));
+  assert.equal(manifest.name, 'bb-plugin-msgvault');
+  manifest.name = lock.name = lock.packages[''].name = 'bb-plugin-email';
+  await writeFile(join(legacy, 'package.json'), JSON.stringify(manifest));
+  await writeFile(join(legacy, 'package-lock.json'), JSON.stringify(lock));
   await writeFile(join(fixture, 'package.json'), JSON.stringify({
     name: 'bb-plugin-google-workspace', type: 'module', version: '0.0.0',
     bb: { name: 'Synthetic Workspace', description: 'Synthetic archive provider.', branding: { icon: 'Mail' }, server: './server.ts' },
@@ -230,8 +278,9 @@ try {
   `);
   const reads = async () => (await readFile(ledger, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   await start();
+  await verifyManagedUpdateRefusal();
   await install(fixture);
-  await install(packagePath);
+  await install(legacy);
   const tools = await capabilities('email');
   assert.equal(tools.length, 6);
   await rpc('email', 'selectAccount', { key: key('paused'), selected: true });
@@ -261,7 +310,7 @@ try {
   assert.deepEqual(await inspectArchive('msgvault', identifiers), identifiers);
   await writeFile(gate, '');
   await start();
-  await install(candidate);
+  await install(packagePath);
   assert.deepEqual(await capabilities('msgvault'), tools);
   const first = await rpc('msgvault', 'status');
   assert.equal(first.accounts.find(account => account.key === key('paused')).phase, 'paused');
@@ -292,6 +341,12 @@ try {
     assert.ok(await region.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await page.close();
   }
+
+  const relocated = join(root, 'relocated');
+  await cp(packagePath, relocated, { recursive: true, verbatimSymlinks: true });
+  await install(relocated);
+  assert.deepEqual(await capabilities('msgvault'), tools);
+  assert.equal((await rpc('msgvault', 'status')).accounts.find(account => account.key === key('primary')).indexed, 2);
 
   await disable('msgvault');
   await stop();
@@ -328,7 +383,7 @@ try {
   assert.deepEqual(await readFile(join(backup, 'data.db')), backupDatabase);
   await disable('msgvault');
   assert.deepEqual(await inspectArchive('msgvault', identifiers), afterResume);
-  console.log('Stock BB rehearsal passed: transfer, incremental resume, rollback with new writes, and separate archive retention after removing email.');
+  console.log('Stock BB rehearsal passed: managed update refusal, transfer, incremental resume, same-ID source move, rollback, and archive retention after removal.');
 } finally {
   await browser?.close();
   await stop();
