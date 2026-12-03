@@ -1,18 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import { folderNames, historyRpc, importLimit, samplePeriod, type Counts } from './history-contract.ts';
+import { folderNames, historyRpc, samplePeriod, type Counts } from './history-contract.ts';
 import { adjacentSamples, populationStack } from './history-chart.ts';
-import { addDays, vancouverDate, vancouverMidnight, vancouverTime } from './vancouver.ts';
+import { addDays, historyRanges, rangeStart, type HistoryRange, vancouverDate, vancouverMidnight, vancouverTime } from './vancouver.ts';
 
 type Samples = z.infer<typeof historyRpc.historyRead.output>['samples'];
-type Sources = z.infer<typeof historyRpc.historySources.output>;
+type Series = z.infer<typeof historyRpc.historySources.output>[number];
 const colors = ['#a663df', '#327ad4', '#00885f', '#c96610', '#b13864'];
 const formatCount = (label: string, value: number | null) => label + ' ' + (value ?? 'missing');
 
-function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: number; to: number; imported: boolean }) {
+type Mode = 'stacked' | 'trends';
+function FolderGraph({ samples, from, to, mode, setMode }: {
+  samples: Samples; from: number; to: number; mode: Mode; setMode: (mode: Mode) => void;
+}) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [mode, setMode] = useState<'stacked' | 'trends'>('stacked');
   const [shown, setShown] = useState<readonly (keyof Counts)[]>(folderNames);
   const [selected, setSelected] = useState<number>();
   const chosen = samples[Math.min(selected ?? samples.length - 1, samples.length - 1)];
@@ -32,35 +34,35 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
       const stacks = mode === 'stacked' ? samples.map(populationStack) : [];
       const maximum = mode === 'stacked' ? stacks.reduce((max, stack) => Math.max(max, stack.total), 1) :
         samples.reduce((max, row) => shown.reduce((count, name) => Math.max(count, row.counts[name] ?? 0), max), 1);
-      const step = Math.max(1, Math.ceil(maximum / 4));
+      const rootMax = Math.sqrt(maximum);
       const x = (time: number) => left + (right - left) * (time - from) / (to - from);
-      const y = (value: number) => bottom - (bottom - top) * value / (step * 4);
+      const y = (value: number) => bottom - (bottom - top) * Math.sqrt(value) / rootMax;
       ctx.font = '11px sans-serif';
       ctx.strokeStyle = style.color; ctx.fillStyle = style.color;
       for (let grid = 0; grid <= 4; grid++) {
-        const value = grid * step, py = y(value);
+        const value = Math.round(maximum * (grid / 4) ** 2), py = y(value);
         ctx.globalAlpha = 0.19; ctx.beginPath(); ctx.moveTo(left, py); ctx.lineTo(right, py); ctx.stroke();
         ctx.globalAlpha = 1; ctx.fillText(String(value), 2, py + 3);
       }
-      ctx.fillText(vancouverDate(from), left, height - 8);
-      ctx.textAlign = 'right'; ctx.fillText(vancouverDate(to - 1), right, height - 8);
+      const label = (at: number) => to - from <= 25 * 3600000 ? vancouverTime(at).slice(-5) : vancouverDate(at);
+      ctx.fillText(label(from), left, height - 8);
+      ctx.textAlign = 'right'; ctx.fillText(label(to - 1), right, height - 8);
       if (chosen) {
         ctx.globalAlpha = 0.4; ctx.beginPath(); ctx.moveTo(x(chosen.capturedAt), top);
         ctx.lineTo(x(chosen.capturedAt), bottom); ctx.stroke(); ctx.globalAlpha = 1;
       }
       if (mode === 'stacked') {
-        const widthAtTime = imported ? Math.min(14, Math.max(2, (right-left) / (stacks.length * 1.5))) :
-          Math.max(1, Math.min(12, (right-left) * samplePeriod / (to-from) * 0.8));
+        const widthAtTime = Math.max(1, Math.min(12, (right-left) * samplePeriod / (to-from) * 0.8));
         // Paint areas only between two fully observed consecutive scheduled samples.
         // Partial observations are separate columns showing their known subtotal.
         let prior: ReturnType<typeof populationStack> | undefined;
-        for (const stack of stacks) {
+        for (const [i, stack] of stacks.entries()) {
           const px = x(stack.capturedAt);
           stack.bands.forEach((band, index) => {
             if (!band) return;
             const previousBand = prior?.bands[index];
             ctx.fillStyle = colors[index];
-            if (!imported && prior?.complete && stack.complete && previousBand &&
+            if (!samples[i].historical && !samples[i-1]?.historical && prior?.complete && stack.complete && previousBand &&
                 adjacentSamples(prior.capturedAt, stack.capturedAt)) {
               const previousX = x(prior.capturedAt);
               ctx.beginPath();
@@ -86,16 +88,16 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
         for (const [index, name] of folderNames.entries()) {
           if (!shown.includes(name)) continue;
           ctx.strokeStyle = colors[index]; ctx.fillStyle = colors[index]; ctx.lineWidth = 1.5;
-          let prior: { time: number; value: number } | undefined;
+          let prior: { time: number; value: number; historical?: true } | undefined;
           for (const sample of samples) {
             const value = sample.counts[name];
             if (value === null) { prior = undefined; continue; }
             const time = sample.capturedAt;
-            if (!imported && prior && adjacentSamples(prior.time, time)) {
+            if (!sample.historical && prior && !prior.historical && adjacentSamples(prior.time, time)) {
               ctx.beginPath(); ctx.moveTo(x(prior.time), y(prior.value)); ctx.lineTo(x(time), y(value)); ctx.stroke();
             }
-            ctx.beginPath(); ctx.arc(x(time), y(value), imported ? 2.4 : 1.7, 0, Math.PI * 2); ctx.fill();
-            prior = { time, value };
+            ctx.beginPath(); ctx.arc(x(time), y(value), 1.7, 0, Math.PI * 2); ctx.fill();
+            prior = { time, value, historical: sample.historical };
           }
         }
       }
@@ -104,15 +106,14 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
     const resize = new ResizeObserver(draw);
     resize.observe(node);
     return () => resize.disconnect();
-  }, [samples, from, to, imported, chosen, mode, shown]);
+  }, [samples, from, to, chosen, mode, shown]);
 
   return <>
     <label className="iz-history-mode">View<select value={mode} onChange={event => setMode(event.target.value === 'trends' ? 'trends' : 'stacked')}>
       <option value="stacked">Stacked populations</option><option value="trends">Folder trends</option>
     </select></label>
-    <p>{mode === 'stacked' ? (imported ? 'Each column is an imported observation. Faded columns show only the folders recorded for that observation.'
-      : 'The five layers show folder populations. Gaps interrupt the stack. Faded columns show only the folders with observed counts.')
-      : (imported ? 'Dots show the observations in the imported file.' : 'Lines join consecutive 15-minute samples for each folder.')}</p>
+    <p>{mode === 'stacked' ? 'Faded columns show the subtotal for folders observed.' :
+      'Dots mark observations. Lines join consecutive live samples.'} Counts use a square-root scale.</p>
     <div className="iz-history-legend" aria-label="Folder legend">
       {folderNames.map((name, index) => <label className="iz-check" key={name}>
         {mode === 'trends' && <input type="checkbox" checked={shown.includes(name)} onChange={event => {
@@ -147,80 +148,77 @@ function FolderGraph({ samples, from, to, imported }: { samples: Samples; from: 
 
 export function HistoryPanel() {
   const rpc = useRpc<typeof historyRpc>();
+  const [mode, setMode] = useState<Mode>('stacked');
   const today = vancouverDate(Date.now());
-  const [from, setFrom] = useState(addDays(today, -6));
-  const [to, setTo] = useState(today);
-  const [source, setSource] = useState('');
-  const [sources, setSources] = useState<Sources>([]);
-  const [result, setResult] = useState<{ samples: Samples; truncated: boolean; from: number; to: number; id: string }>();
-  const [busy, setBusy] = useState(true);
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
-  const [file, setFile] = useState<File>();
-
-  async function loadSources(initial: boolean) {
-    const catalog = await rpc.call('historySources', null);
-    setSources(catalog);
-    if (initial && catalog[0]) {
-      const last = vancouverDate(catalog[0].last);
-      const first = addDays(last, -6);
-      setSource(catalog[0].id); setFrom(first); setTo(last);
-      await load(catalog[0].id, first, last);
+  const [range, setRange] = useState<HistoryRange>('All time');
+  const [custom, setCustom] = useState({ from: today, to: today });
+  const [series, setSeries] = useState<Series>();
+  const [ready, setReady] = useState(false);
+  const [catalogError, setCatalogError] = useState(false);
+  const [readError, setReadError] = useState(false);
+  const [result, setResult] = useState<{ samples: Samples; from: number; to: number; key: string }>();
+  const loaded = useRef<typeof result>(undefined);
+  useEffect(() => {
+    let active = true;
+    async function refresh() {
+      try {
+        const catalog = await rpc.call('historySources', null);
+        if (active) { setSeries(catalog.find(row => row.id !== 'imported') ?? catalog[0]); setReady(true); setCatalogError(false); }
+      } catch { if (active) setCatalogError(true); }
     }
-  }
-  async function load(id: string, start: string, end: string) {
-    const after = vancouverMidnight(start), before = vancouverMidnight(addDays(end, 1));
-    if (before <= after) throw new Error('Choose an end date on or after the start date.');
-    const result = await rpc.call('historyRead', { source: id, from: after, to: before });
-    setResult({ ...result, from: after, to: before, id });
-  }
-  useEffect(() => { void loadSources(true).catch(() => setError('Could not load folder history.')).finally(() => setBusy(false)); }, [rpc]);
+    void refresh();
+    const timer = window.setInterval(refresh, 60000);
+    return () => { active = false; clearInterval(timer); };
+  }, [rpc]);
 
-  return <main className="iz-review" aria-busy={busy}>
+  const from = range === 'Custom' ? custom.from : rangeStart(range, today, series ? vancouverDate(series.first) : today);
+  const to = range === 'Custom' ? custom.to : today;
+  const valid = from && to && from <= to;
+  const source = series?.id, last = series?.last;
+  const key = [source, from, to].join('/');
+  useEffect(() => {
+    if (!source || !valid) return;
+    let active = true;
+    async function read(id: string) {
+      const after = vancouverMidnight(from), before = vancouverMidnight(addDays(to, 1));
+      const cache = loaded.current;
+      const retained = cache?.key === key ? cache.samples : [];
+      let cursor = retained.length ? retained[retained.length - 1].capturedAt + 1 : after;
+      const samples: Samples = [];
+      while (active && cursor < before) {
+        const page = await rpc.call('historyRead', { source: id, limit: 1000, from: cursor, to: before });
+        if (!active) return;
+        samples.push(...page.samples);
+        if (!page.truncated) break;
+        cursor = page.samples[page.samples.length - 1].capturedAt + 1;
+      }
+      if (active) {
+        loaded.current = { samples: retained.concat(samples), from: after, to: before, key };
+        setResult(loaded.current); setReadError(false);
+      }
+    }
+    void read(source).catch(() => { if (active) setReadError(true); });
+    return () => { active = false; };
+  }, [rpc, source, last, from, to, valid, key]);
+
+  return <main className="iz-review">
     <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/inbox-zero">Review</a> · <a href="/plugins/inbox-zero/subscriptions">Subscriptions</a></nav>
-    {error && <p role="alert" className="iz-error">{error}</p>}
-    {message && <p role="status">{message}</p>}
-    {sources.length > 0 ? <form className="iz-scope" onSubmit={event => {
-      event.preventDefault(); setError(''); setBusy(true);
-      void load(source, from, to).catch(() => setError('Could not load that range. Check the dates and try again.')).finally(() => setBusy(false));
-    }}>
-      <label>Series<select value={source} onChange={event => {
-        const series = sources.find(option => option.id === event.target.value);
-        if (!series) return;
-        const date = vancouverDate(series.last);
-        setSource(series.id); setFrom(addDays(date, -6)); setTo(date); setResult(undefined);
-      }}>
-        {sources.map(series => <option key={series.id} value={series.id}>{series.id === 'imported' ? 'Imported history' : 'Fastmail account ' + series.id.slice(9)}</option>)}
+    {(catalogError || readError) && <p role="alert" className="iz-error">Could not load folder history. Refresh to try again.</p>}
+    {series && <div className="iz-scope">
+      <label>Range<select value={range} onChange={event => setRange(event.target.value as HistoryRange)}>
+        {historyRanges.map(value => <option key={value}>{value}</option>)}
       </select></label>
-      <label>From<input required type="date" value={from} onChange={event => setFrom(event.target.value)} /></label>
-      <label>Through<input required type="date" value={to} onChange={event => setTo(event.target.value)} /></label>
-      <button className="iz-primary" disabled={busy || !source}>Show</button>
-    </form> : !busy && <p>No samples yet. BB samples every 15 minutes when Fastmail folder access is available.</p>}
-    {result && (result.samples.length ? <>
-      <FolderGraph key={result.id + result.from + result.to} samples={result.samples} from={result.from} to={result.to} imported={result.id === 'imported'} />
-      {result.truncated && <p role="status">Showing the earliest 10,000 observations. Choose a shorter date range for full coverage.</p>}
+      {range === 'Custom' && <>
+        <label>From<input required type="date" value={from} onChange={event => setCustom({ ...custom, from: event.target.value })} /></label>
+        <label>Through<input required type="date" value={to} onChange={event => setCustom({ ...custom, to: event.target.value })} /></label>
+      </>}
+    </div>}
+    {!valid && <p role="alert">Choose both dates with Through on or after From.</p>}
+    {ready && !series && <p>No samples yet. BB samples every 15 minutes when Fastmail folder access is available.</p>}
+    {series && valid && result?.key !== key && !readError && <p role="status">Loading observations…</p>}
+    {valid && result?.key === key && (result.samples.length ? <>
+      <p>{result.samples.length.toLocaleString()} observations · {from} through {to} · Vancouver time</p>
+      <FolderGraph key={key} mode={mode} setMode={setMode} samples={result.samples} from={result.from} to={result.to} />
     </> : <p role="status">No observations in this range.</p>)}
-    <details className="iz-card">
-      <summary>Import folder history</summary>
-      <form onSubmit={event => {
-        event.preventDefault();
-        if (!file) return;
-        setBusy(true); setError(''); setMessage('');
-        void (async () => {
-          const added = await rpc.call('historyImport', { ndjson: await file.text() });
-          setFile(undefined);
-          setMessage('Imported ' + added.added + ' observations. ' + added.existing + ' were already saved.');
-          if (!source) await loadSources(true); else await loadSources(false);
-        })().catch((error: unknown) => setError(error instanceof Error ? error.message : 'Could not import this file.')).finally(() => setBusy(false));
-      }}>
-        <p>Use the newline-delimited export with date, totals and mailbox counts. Import preserves gaps and original timestamps.</p>
-        <label>History file<input type="file" accept=".ndjson,.jsonl,application/x-ndjson" onChange={event => {
-          const selected = event.target.files?.[0];
-          if (selected && selected.size > importLimit) { setError('Select a history file no larger than 2 MiB.'); setFile(undefined); return; }
-          setError(''); setFile(selected);
-        }} /></label>
-        <button type="submit" disabled={!file || busy}>Import</button>
-      </form>
-    </details>
   </main>;
 }

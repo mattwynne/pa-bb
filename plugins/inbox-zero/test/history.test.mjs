@@ -90,3 +90,40 @@ test('stacked populations use cumulative bands and keep partial observations dis
   assert.equal(adjacentSamples(capturedAt, capturedAt + samplePeriod), true);
   assert.equal(adjacentSamples(capturedAt, capturedAt + 2 * samplePeriod), false);
 });
+
+test('binds existing observations once, merges collisions and pages past 10,000 timestamps', () => {
+  const db = new DatabaseSync(':memory:');
+  const storage = { database: () => db };
+  const history = folderHistory(storage);
+  const source = 'fastmail:' + accountId;
+  const at = 10001;
+  const live = { ...counts, Feed: null, Inbox: 0 };
+  history.collect({ accountId, counts: live }, at);
+  const insert = db.prepare('INSERT INTO inbox_zero_folder_history VALUES (?, ?, ?, ?)');
+  for (let time = 1; time <= at; time++)
+    insert.run('imported', time, time, JSON.stringify({ ...counts, Inbox: 4, Archive: null }));
+  const upgraded = folderHistory(storage);
+  upgraded.collect({ accountId: 'other', counts }, at + 1);
+  const reloaded = folderHistory(storage);
+  assert.deepEqual(reloaded.sources().map(s => s.id), ['fastmail:other', source]);
+  const range = { source, from: 0, to: at + 2 };
+  const page = reloaded.read(range);
+  assert.equal(page.truncated, true);
+  assert.equal(page.samples.length, 10000);
+  assert.equal(page.samples[0].historical, true);
+  assert.equal(page.samples[0].counts.Archive, null);
+  assert.deepEqual(reloaded.read({ ...range, from: page.samples.at(-1).capturedAt + 1 }),
+    { samples: [{ capturedAt: at, counts }], truncated: false });
+  assert.equal(reloaded.read({ ...range, source: 'fastmail:other' }).samples.length, 1);
+  assert.equal(reloaded.read({ ...range, source: 'imported', from: at }).samples[0].counts.Inbox, 4);
+  db.close();
+});
+
+test('trailing ranges include today and clamp at calendar boundaries', async () => {
+  const { rangeStart } = await import('../vancouver.ts');
+  for (const [range, today, start] of [
+    ['Week', '2026-12-03', '2026-11-27'], ['Month', '2026-03-30', '2026-02-28'],
+    ['3 months', '2026-12-03', '2026-09-04'], ['Year', '2025-02-27', '2024-02-28'],
+    ['Month', '2024-03-30', '2024-02-29'], ['All time', '2026-12-03', '2023-04-04'],
+  ]) assert.equal(rangeStart(range, today, '2023-04-04'), start);
+});

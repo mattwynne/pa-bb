@@ -32,7 +32,9 @@ Open **Subscriptions**, then choose a Fastmail folder and order. Review the orig
 
 ## Folder history
 
-Open **Folder history** to see observed message counts for Screener, Inbox, Feed, Paperwork and Archive. The stacked view shows the five folder populations together. BB samples Fastmail every 15 minutes independently of review. Missing observations appear as gaps. Use the date range and sample control to inspect counts in Vancouver time. **Import folder history** accepts the original [NDJSON export format](docs/iterations/001-inbox-zero-decision-review/planning-references.md#historical-data) and keeps imported samples in their own series. For an agent, use `inbox_zero_folder_history` and `inbox_zero_import_folder_history`.
+**Folder history** opens at **All time**, from the earliest saved observation through today in Vancouver. The existing one-off backfill appears alongside the bound Fastmail account’s observations. BB samples every 15 minutes while the panel is closed, and the open chart refreshes automatically. Choose **Week**, **Month**, **3 months** or **Year** for a trailing range, or **Custom** to set inclusive From and Through dates. Choose the same date for both to inspect changes within a day.
+
+Switch between **Stacked populations** and **Folder trends** in the same range. The square-root count axis keeps smaller populations visible. The inspector gives exact counts for each timestamp. Faded columns show observed subtotals, including historical observations with unknown Archive counts. Gaps preserve missed observations. At an identical timestamp a measured live value takes precedence, with historical values filling unknown folders. Agents can list account timelines and read ranges with `inbox_zero_folder_history`. When a page is truncated, continue from its last timestamp plus one millisecond. The legacy `imported` source remains directly readable.
 
 ## Configure a run
 

@@ -1,6 +1,6 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { folderCounts, historyRpc, parseHistory, samplePeriod, type Counts } from './history-contract.ts';
+import { folderCounts, historyRpc, parseHistory, folderNames, samplePeriod, type Counts } from './history-contract.ts';
 
 const importSource = 'imported';
 const countSnapshot = z.strictObject({ accountId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/), counts: folderCounts });
@@ -12,6 +12,23 @@ export function folderHistory(storage: BbPluginApi['storage']) {
     source TEXT NOT NULL, period INTEGER NOT NULL, captured_at INTEGER NOT NULL, counts TEXT NOT NULL,
     PRIMARY KEY(source, period)
   ); CREATE INDEX IF NOT EXISTS inbox_zero_folder_history_time ON inbox_zero_folder_history(source, captured_at);`);
+  db.exec(`CREATE TABLE IF NOT EXISTS inbox_zero_history_binding (
+    backfill TEXT PRIMARY KEY, account TEXT NOT NULL
+  )`);
+  // The legacy file has no account field. Bind only when the saved live history
+  // identifies one existing account. Never reassign it when another account appears.
+  function bindExisting() {
+    db.exec(`INSERT OR IGNORE INTO inbox_zero_history_binding
+      SELECT 'imported', MIN(source) FROM inbox_zero_folder_history
+      WHERE source LIKE 'fastmail:%'
+      HAVING COUNT(DISTINCT source) = 1 AND EXISTS
+        (SELECT 1 FROM inbox_zero_folder_history WHERE source = 'imported')`);
+  }
+  bindExisting();
+  function boundAccount() {
+    return (db.prepare('SELECT account FROM inbox_zero_history_binding WHERE backfill = ?')
+      .get(importSource) as { account: string } | undefined)?.account;
+  }
   function record(source: string, period: number, capturedAt: number, counts: Counts) {
     return db.prepare('INSERT OR IGNORE INTO inbox_zero_folder_history VALUES (?, ?, ?, ?)')
       .run(source, period, capturedAt, JSON.stringify(counts)).changes === 1;
@@ -20,6 +37,7 @@ export function folderHistory(storage: BbPluginApi['storage']) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const result = insertImport(rows);
+      bindExisting();
       db.exec('COMMIT');
       return result;
     } catch (error) {
@@ -39,15 +57,29 @@ export function folderHistory(storage: BbPluginApi['storage']) {
   }
   return {
     sources() {
-      return historyRpc.historySources.output.parse(db.prepare(`SELECT source AS id, MIN(captured_at) AS first, MAX(captured_at) AS last
-        FROM inbox_zero_folder_history GROUP BY source ORDER BY MAX(captured_at) DESC`).all());
+      const binding = boundAccount();
+      return historyRpc.historySources.output.parse(db.prepare(`SELECT
+        CASE WHEN source = 'imported' THEN COALESCE(?, source) ELSE source END AS id,
+        MIN(captured_at) AS first, MAX(captured_at) AS last
+        FROM inbox_zero_folder_history GROUP BY id ORDER BY MAX(captured_at) DESC, id`).all(binding ?? null));
     },
-    read({ source, from, to }: z.infer<typeof historyRpc.historyRead.input>) {
-      const rows = db.prepare(`SELECT captured_at AS capturedAt, counts FROM inbox_zero_folder_history
-        WHERE source = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at LIMIT 10001`).all(source, from, to) as
-        { capturedAt: number; counts: string }[];
-      return { samples: rows.slice(0, 10000).map(row => ({ capturedAt: row.capturedAt, counts: folderCounts.parse(JSON.parse(row.counts)) })),
-        truncated: rows.length > 10000 };
+    read({ source, from, to, limit = 10000 }: z.infer<typeof historyRpc.historyRead.input>) {
+      const combined = source === boundAccount();
+      const query = db.prepare(`SELECT captured_at AS capturedAt, counts FROM inbox_zero_folder_history
+        WHERE source = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at LIMIT ?`);
+      type Sample = { capturedAt: number; counts: Counts; historical?: true };
+      const samples = new Map<number, Sample>();
+      for (const id of combined ? [importSource, source] : [source]) {
+        for (const row of query.all(id, from, to, limit + 1) as { capturedAt: number; counts: string }[]) {
+          const counts = folderCounts.parse(JSON.parse(row.counts));
+          const prior = samples.get(row.capturedAt);
+          if (prior) for (const folder of folderNames) counts[folder] ??= prior.counts[folder];
+          samples.set(row.capturedAt, { capturedAt: row.capturedAt, counts,
+            ...(combined && id === importSource ? { historical: true as const } : {}) });
+        }
+      }
+      const sorted = [...samples.values()].sort((a, b) => a.capturedAt - b.capturedAt);
+      return { samples: sorted.slice(0, limit), truncated: sorted.length > limit };
     },
     collect(snapshot: z.infer<typeof countSnapshot>, capturedAt: number) {
       if (Object.values(snapshot.counts).every(value => value === null)) return false;
@@ -102,7 +134,7 @@ export function registerFolderHistory(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'inbox_zero_folder_history',
     parameters: z.strictObject({ range: historyRpc.historyRead.input.optional() }),
-    description: 'List saved Fastmail folder history series, or read an exact series and UTC time range in epoch milliseconds.',
+    description: 'List account timelines (latest first), or read one over [from,to) in epoch milliseconds. The bound account includes its backfill. If truncated, continue from the last capturedAt + 1 with the same to. Legacy source imported reads the original backfill.',
     execute: ({ range }) => JSON.stringify(range ? history.read(range) : history.sources()),
   });
   bb.agents.registerTool({

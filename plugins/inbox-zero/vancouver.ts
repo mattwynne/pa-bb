@@ -27,3 +27,18 @@ export function vancouverTime(at: number) {
     : new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Vancouver', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
   return vancouverDate(at) + ' ' + time;
 }
+
+export const historyRanges = ['Week', 'Month', '3 months', 'Year', 'All time', 'Custom'] as const;
+export type HistoryRange = typeof historyRanges[number];
+
+export function rangeStart(range: Exclude<HistoryRange, 'Custom'>, today: string, first: string) {
+  if (range === 'All time') return first;
+  if (range === 'Week') return addDays(today, -6);
+  // Subtract the calendar period from the exclusive end, clamping at month end.
+  const end = new Date(addDays(today, 1) + 'T00:00:00Z');
+  const months = range === 'Year' ? 12 : range === 'Month' ? 1 : 3;
+  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - months, 1));
+  const last = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
+  start.setUTCDate(Math.min(end.getUTCDate(), last.getUTCDate()));
+  return start.toISOString().slice(0, 10);
+}
