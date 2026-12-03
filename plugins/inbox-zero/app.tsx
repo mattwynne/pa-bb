@@ -482,10 +482,30 @@ function ReviewPanel() {
   </main>;
 }
 
+function NavigationIcon({ className, children }: { className?: string; children: ReactNode }) {
+  return <svg className={className} width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+    {children}
+  </svg>;
+}
+
 export default definePluginApp(app => {
-  app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Inbox Zero', icon: 'Inbox', component: ReviewPanel });
-  app.slots.navPanel({ id: 'history', path: 'history', title: 'Folder history', icon: 'ChartLine', component: HistoryPanel });
-  app.slots.navPanel({ id: 'subscriptions', path: 'subscriptions', title: 'Subscriptions', icon: 'MailMinus', component: SubscriptionPanel });
+  const reviewIcon = 'inbox-zero/review';
+  const historyIcon = 'inbox-zero/history';
+  const subscriptionsIcon = 'inbox-zero/subscriptions';
+  app.experimental_icons.register({ name: reviewIcon, component: ({ className }) => <NavigationIcon className={className}>
+    <path d="M3 13 6.5 5h11l3.5 8v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
+    <path d="M3 13h5l2 3h4l2-3h5" />
+  </NavigationIcon> });
+  app.experimental_icons.register({ name: historyIcon, component: ({ className }) => <NavigationIcon className={className}>
+    <path d="M4 4v16h16M8 15l4-5 4 2 4-6" />
+  </NavigationIcon> });
+  app.experimental_icons.register({ name: subscriptionsIcon, component: ({ className }) => <NavigationIcon className={className}>
+    <path d="M11 18H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6M4 7l8 6 8-6M14 18h7" />
+  </NavigationIcon> });
+  app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Inbox Zero', icon: reviewIcon, component: ReviewPanel });
+  app.slots.navPanel({ id: 'history', path: 'history', title: 'Folder history', icon: historyIcon, component: HistoryPanel });
+  app.slots.navPanel({ id: 'subscriptions', path: 'subscriptions', title: 'Subscriptions', icon: subscriptionsIcon, component: SubscriptionPanel });
   app.slots.pendingInteraction({ id: 'confirm-subscription', component: SubscriptionConfirmInteraction });
   app.slots.pendingInteraction({ id: 'confirm-inbox-zero-reply', component: ReplyConfirmation });
   app.slots.pendingInteraction({ id: 'confirm-related-mail', component: RelatedMailConfirmation });
