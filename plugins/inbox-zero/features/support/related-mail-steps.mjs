@@ -8,13 +8,14 @@ const query = 'consent form';
 const inbox = 'Inbox';
 const subjects = new Map([[bulletin.id, bulletin], [related.id, related]]);
 
-Given('a bulletin and a teacher correction in different Fastmail conversations and folders', async function () {
+async function startRelated(finishCorrection) {
   const fx = this.relatedFixture = fixture({ durable: true });
   fx.mail.set(related.id, [inbox, 'Schools']);
   const value = id => ({ accountId, emailId: id, mailboxIds: fx.mail.get(id),
     identity: (id === bulletin.id ? '1' : '2').repeat(64), version: fx.options.version });
   const ports = {
     ...fx.ports,
+    validateFolder: async (account, mailbox) => account === accountId && [inbox, folder].includes(mailbox),
     queue: async scope => scope.mailboxId === folder ? [bulletin.id] : [related.id],
     readOriginal: async (_, id) => ({ ...value(id), original: subjects.get(id) }),
     readSource: async (_, id) => value(id),
@@ -34,13 +35,22 @@ Given('a bulletin and a teacher correction in different Fastmail conversations a
     investigate: async seen => seen.emailId === bulletin.id
       ? [{ summary: 'Return the consent form by Friday', sourceIds: [bulletin.id] }] : [],
   };
-  this.relatedReview = reviewService(fx.store, ports);
+  this.restartRelated = () => { this.relatedReview = reviewService(fx.store, ports); };
+  this.restartRelated();
   await this.relatedReview.start({ accountId, mailboxId: folder, order: 'oldest' });
   await this.relatedReview.untilIdle();
   const { id, revision } = this.relatedReview.view().decisions[0];
   this.relatedSearch = { id, revision, query };
-  await this.relatedReview.start({ accountId, mailboxId: inbox, order: 'oldest' });
-  await this.relatedReview.untilIdle();
+  if (finishCorrection) {
+    await this.relatedReview.start({ accountId, mailboxId: inbox, order: 'oldest' });
+    await this.relatedReview.untilIdle();
+  }
+}
+Given('a bulletin and a teacher correction in different Fastmail conversations and folders', async function () {
+  await startRelated.call(this, true);
+});
+Given('a bulletin and a linked candidate whose own folder has not been reviewed', async function () {
+  await startRelated.call(this, false);
 });
 
 When('I search for the correction and confirm it belongs to the bulletin decision', async function () {
@@ -71,4 +81,31 @@ Then('each eligible original is archived from its own reviewed folder', function
 After(async function () {
   await this.relatedReview?.close();
   this.relatedFixture?.close();
+});
+
+
+When('I restart with the related original still waiting for review', async function () {
+  await this.relatedReview.close();
+  this.restartRelated();
+  await this.relatedReview.recover();
+});
+
+Then('the original has a review path to its exact Fastmail folder', async function () {
+  const { reviewNeeded } = this.relatedReview.view().decisions[0];
+  assert.deepEqual(reviewNeeded.map(item => [item.original.url, item.mailboxIds]), [[related.url, [inbox, 'Schools']]]);
+  await assert.rejects(this.relatedReview.startSource({ ...this.relatedSearch, emailId: related.id, mailboxId: folder }), /moved/);
+  assert.deepEqual(this.relatedFixture.archives, []);
+});
+
+When('I review the held original in its exact folder', async function () {
+  await this.relatedReview.startSource({ ...this.relatedSearch, emailId: related.id, mailboxId: inbox });
+  await this.relatedReview.untilIdle();
+});
+
+Then('the held original shows completed scouting in that folder', function () {
+  const result = this.relatedReview.view();
+  assert.equal(result.selected.mailboxId, inbox);
+  assert.deepEqual(result.mail.map(item => [item.emailId, item.scout]), [[related.id, 'complete']]);
+  assert.equal(result.decisions[0].reviewNeeded.length, 0);
+  assert.deepEqual(this.relatedFixture.archives, []);
 });

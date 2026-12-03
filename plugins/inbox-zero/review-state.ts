@@ -37,6 +37,7 @@ export type Source = {
   thread?: { requestId: string; threadId?: string };
   evidence?: MailSource;
   observedVersion?: string;
+  candidateMailboxIds?: string[];
   retainMail?: true;
   subscription?: Subscription;
   individualVersion?: string;

@@ -66,11 +66,14 @@ export function CalendarReferenceConfirmation({ interaction, submit, cancel }: P
     void submit(true).catch(() => { setWorking(false); setError(true); });
   }}>
     {payload.kind === 'approve' ? <Preview preview={payload.preview} /> : <>
-      <Entry entry={payload.entry} /><p>Keep the current results and leave the original mail out of automatic archive.</p>
+      <Entry entry={payload.entry} /><p>{payload.kind === 'resolve_kept'
+        ? 'Resolve the remaining decision and keep the originals. The saved reference stays in place.'
+        : 'Keep the current results and leave the original mail out of automatic archive.'}</p>
     </>}
     {error && <p role="alert">Could not confirm. Check the current review.</p>}
     <div className="iz-buttons">
-      <button type="submit" className="iz-primary" disabled={working}>{payload.kind === 'approve' ? 'Approve both changes' : 'Keep current results'}</button>
+      <button type="submit" className="iz-primary" disabled={working}>{payload.kind === 'approve' ? 'Approve both changes' :
+        payload.kind === 'resolve_kept' ? 'Resolve and keep originals' : 'Keep current results'}</button>
       <button type="button" disabled={working} onClick={() => void cancel()}>Cancel</button>
     </div>
   </form>;
@@ -176,17 +179,20 @@ export function PendingCalendarReferences({ onChanged }: { onChanged: () => void
   const [entries, setEntries] = useState<CalendarReferenceEntry[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [close, setClose] = useState('');
+  const [resolve, setResolve] = useState('');
   const [offset, setOffset] = useState<number | null>(null);
   useEffect(() => { void rpc.call('calendarReferenceList', null).then(result => { setEntries(result.entries); setOffset(result.nextOffset); })
     .catch(() => setError('Could not load pending calendar and reference changes.')); }, [rpc]);
   if (!entries.length && !error) return null;
-  async function update(entry: CalendarReferenceEntry, closing = false) {
+  async function update(entry: CalendarReferenceEntry, mode?: 'close' | 'resolve_kept') {
     setBusy(true); setError('');
     try {
-      const result = closing && entry.recoveryProof ? await rpc.call('calendarReferenceClose', { operationId: entry.operationId, recoveryProof: entry.recoveryProof })
-        : await rpc.call('calendarReferenceCheck', { operationId: entry.operationId });
+      const operationId = entry.operationId;
+      const result = mode === 'resolve_kept' ? await rpc.call('calendarReferenceResolveKept', { operationId })
+        : mode === 'close' && entry.recoveryProof ? await rpc.call('calendarReferenceClose', { operationId, recoveryProof: entry.recoveryProof })
+          : await rpc.call('calendarReferenceCheck', { operationId });
       setEntries(previous => previous.map(item => item.operationId === entry.operationId ? result : item));
-      setClose(''); onChanged();
+      setClose(''); setResolve(''); onChanged();
     } catch { setError('Could not verify the exact event and reference. Check the original and try again.'); }
     finally { setBusy(false); }
   }
@@ -195,7 +201,19 @@ export function PendingCalendarReferences({ onChanged }: { onChanged: () => void
     {error && <p role="alert" className="iz-error">{error}</p>}
     {entries.map(entry => <section className="iz-card" key={entry.operationId}>
       <Entry entry={entry} />
-      {entry.closed ? <p>Current results kept. This attempt is closed.</p> : <>
+      {entry.closed ? <>
+        <p>{entry.resolvedRevision ? 'Decision resolved. The original emails are kept.'
+          : 'This attempt is closed. The original emails stay out of automatic archive.'}</p>
+        {!entry.resolvedRevision && <div>
+          {resolve === entry.operationId ? <div className="iz-card">
+            <p>Resolve the remaining decision and keep the originals. The saved reference stays in place.</p>
+            <div className="iz-buttons">
+              <button className="iz-primary" disabled={busy} onClick={() => void update(entry, 'resolve_kept')}>Resolve and keep originals</button>
+              <button type="button" disabled={busy} onClick={() => setResolve('')}>Cancel</button>
+            </div>
+          </div> : <button disabled={busy} onClick={() => setResolve(entry.operationId)}>Review remaining decision</button>}
+        </div>}
+      </> : <>
         <div className="iz-buttons">
           <button disabled={busy} onClick={() => void update(entry)}>Check reference and event</button>
           {entry.recoveryProof && (entry.calendarStatus !== 'verified' || entry.referenceStatus !== 'verified' ||
@@ -205,7 +223,7 @@ export function PendingCalendarReferences({ onChanged }: { onChanged: () => void
         {close === entry.operationId && <div className="iz-card">
           <p>Keep the current results and leave the original mail out of automatic archive.</p>
           <div className="iz-buttons">
-            <button className="iz-primary" disabled={busy} onClick={() => void update(entry, true)}>Keep current results</button>
+            <button className="iz-primary" disabled={busy} onClick={() => void update(entry, 'close')}>Keep current results</button>
             <button type="button" disabled={busy} onClick={() => setClose('')}>Cancel</button>
           </div>
         </div>}

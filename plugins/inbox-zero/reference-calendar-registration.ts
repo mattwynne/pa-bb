@@ -42,13 +42,14 @@ export function registerCalendarReference(bb: BbPluginApi, store: ReviewStore, s
     calendarReferenceApprove: (input, context) => client(context, () => work.approve(input)),
     calendarReferenceList: (input, context) => client(context, () => work.list(input?.offset)),
     calendarReferenceCheck: (input, context) => client(context, () => work.check(input.operationId)),
+    calendarReferenceResolveKept: (input, context) => client(context, () => work.resolveKept(input.operationId)),
     calendarReferenceClose: (input, context) => client(context, () => work.close(input.operationId, input.recoveryProof)),
   }, { experimental_discoverable: false });
   const parameters = z.discriminatedUnion('operation', [
     z.object({ operation: z.literal('find'), search: calendarReferenceRpc.calendarReferenceFind.input }),
     z.object({ operation: z.enum(['preview', 'approve']), change: calendarReferenceRpc.calendarReferencePreview.input }),
     z.object({ operation: z.literal('list'), offset: z.number().int().nonnegative().optional() }),
-    z.object({ operation: z.enum(['check', 'close']), operationId: z.uuid() }),
+    z.object({ operation: z.enum(['check', 'close', 'resolve_kept']), operationId: z.uuid() }),
   ]);
   bb.agents.registerTool({
     name: 'inbox_zero_calendar_reference',
@@ -71,6 +72,11 @@ export function registerCalendarReference(bb: BbPluginApi, store: ReviewStore, s
           return JSON.stringify(await work.approve({ ...change, token: preview.token }));
         }
         if ('operationId' in input) {
+          if (input.operation === 'resolve_kept') {
+            const entry = work.closedEntry(input.operationId);
+            if (!await confirm({ kind: 'resolve_kept', entry })) return JSON.stringify({ status: 'cancelled' });
+            return JSON.stringify(await work.resolveKept(input.operationId));
+          }
           const entry = await work.check(input.operationId);
           if (input.operation === 'check' || !entry.recoveryProof)
             return JSON.stringify(entry);

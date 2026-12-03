@@ -65,6 +65,10 @@ export function reviewAdapters(bb: BbPluginApi, signal: AbortSignal, consent: ()
   const ports: ReviewPorts = {
     diagnose,
     async queue(scope, offset) { return (await mail('inboxZeroQueue', { ...scope, offset }, ids)).ids; },
+    async validateFolder(accountId, mailboxId) {
+      const catalog = await mail('inboxZeroFolders', null, folders);
+      return catalog.accountId === accountId && catalog.folders.some(folder => folder.id === mailboxId);
+    },
     related: (accountId, emailId, query) => mail('inboxZeroRelated', { accountId, emailId, query }, relatedMatches),
     readOriginal:(accountId, emailId) => mail('inboxZeroOriginal', { accountId, emailId }, source.extend({ original })),
     readSource: (accountId, emailId) => mail('inboxZeroSourceState', { accountId, emailId }, source),

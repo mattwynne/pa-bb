@@ -32,7 +32,7 @@ const referenceStatus = z.enum(['queued', 'pending', 'verified', 'changed', 'per
 const calendarStatus = z.enum(['waiting', 'unchanged', 'different', 'verified', 'unavailable']);
 export const calendarReferenceEntry = z.strictObject({
   operationId: z.uuid(), preview: calendarPreview, referenceStatus,
-  calendarStatus, sourceChanged: z.literal(true).optional(), referenceDrift: z.literal(true).optional(), observed: calendarEvent.optional(), closed: z.literal(true).optional(), recoveryProof: token.optional(),
+  calendarStatus, resolvedRevision: z.number().int().positive().optional(), sourceChanged: z.literal(true).optional(), referenceDrift: z.literal(true).optional(), observed: calendarEvent.optional(), closed: z.literal(true).optional(), recoveryProof: token.optional(),
 });
 const pagination = z.strictObject({ offset: z.number().int().nonnegative() });
 const entries = z.strictObject({ entries: z.array(calendarReferenceEntry).max(25), nextOffset: z.number().int().nonnegative().nullable() });
@@ -44,11 +44,12 @@ export const calendarReferenceRpc = {
   calendarReferenceApprove: { input: calendarPreviewInput.extend({ token }), output: calendarReferenceEntry },
   calendarReferenceList: { input: z.union([z.null(), pagination]), output: entries },
   calendarReferenceCheck: { input: z.strictObject({ operationId: z.uuid() }), output: calendarReferenceEntry },
+  calendarReferenceResolveKept: { input: z.strictObject({ operationId: z.uuid() }), output: calendarReferenceEntry },
   calendarReferenceClose: { input: z.strictObject({ operationId: z.uuid(), recoveryProof: token }), output: calendarReferenceEntry },
 };
 export const calendarReferenceConfirmation = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('approve'), preview: calendarPreview }),
-  z.strictObject({ kind: z.literal('close'), entry: calendarReferenceEntry }),
+  z.strictObject({ kind: z.enum(['close', 'resolve_kept']), entry: calendarReferenceEntry }),
 ]);
 export type CalendarPreview = z.infer<typeof calendarPreview>;
 export type CalendarPreviewInput = z.infer<typeof calendarPreviewInput>;

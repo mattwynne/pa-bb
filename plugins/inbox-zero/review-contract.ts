@@ -36,7 +36,9 @@ export const recoveryPreview = recoveryEntry.extend({
 });
 export const proposal = finding.extend({
   id: uuid, revision: z.number().int().positive(), state: z.enum(['open', 'approved', 'settled']),
-  originals: z.array(original).max(5), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
+  originals: z.array(original).max(5),
+  reviewNeeded: z.array(z.object({ original, mailboxIds: z.array(mailId).max(128) })).max(5).optional(),
+  calendarReferenceVerified: z.literal(true).optional(), keptAfterCalendar: z.literal(true).optional(), outcome: unresolvedOutcome.optional(), recoveryBlocked: z.literal(true).optional(),
 });
 export const reviewState = z.object({
   selected: scope.nullable(), offset: z.number(), batch: z.enum(['idle', 'loading', 'ready', 'unavailable', 'empty']),
@@ -68,6 +70,7 @@ export const reviewRpc = {
   reviewRecheck: { input: z.null(), output: reviewState },
   reviewInspectRecovery: { input: z.strictObject({ operationId: uuid }), output: recoveryPreview },
   reviewCloseRecovery: { input: z.strictObject({ operationId: uuid, evidence: recoveryPreview.shape.evidence }), output: reviewState },
+  reviewSourceStart: { input: decisionRef.extend({ emailId: mailId, mailboxId: mailId }), output: reviewState },
   reviewOpenThread: { input: z.strictObject({ emailId: mailId }), output: z.object({ threadId: z.string().nullable() }) },
   reviewRecord: { input: manual, output: reviewState },
   reviewApprove: { input: approval, output: reviewState },

@@ -116,3 +116,32 @@ After(async function () {
   await this.calendarReview?.close();
   this.calendarFixture?.close();
 });
+
+When('I close the partial attempt and reopen Inbox Zero', async function () {
+  const { operationId, recoveryProof } = this.approvedCalendar;
+  assert.ok(recoveryProof);
+  const closed = await this.calendar.close(operationId, recoveryProof);
+  assert.equal(closed.closed, true);
+  assert.equal(closed.referenceStatus, 'verified');
+  await this.calendarReview.close();
+  this.restartCalendar();
+  await this.calendarReview.recover();
+  assert.match(this.calendarReview.view().decisions[0].uncertainty, /kept out of automatic archive/);
+});
+
+When('I resolve the remaining decision with the original kept', async function () {
+  const pending = this.calendar.closedEntry(this.approvedCalendar.operationId);
+  assert.equal(pending.referenceStatus, 'verified');
+  const settled = await this.calendar.resolveKept(pending.operationId);
+  assert.equal(settled.referenceStatus, 'verified');
+  assert.ok(settled.resolvedRevision);
+});
+
+Then('the verified note stays saved once and the kept invitation is outside automatic archive', async function () {
+  await this.calendarReview.recheck();
+  const decision = this.calendarReview.view().decisions[0];
+  assert.equal(decision.state, 'settled');
+  assert.equal(decision.keptAfterCalendar, true);
+  assert.equal(this.noteEvidence().writes, 1);
+  assert.deepEqual(this.calendarFixture.archives, []);
+});

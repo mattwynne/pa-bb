@@ -24,6 +24,7 @@ export type ReviewPorts = {
   }>;
   archive(plan: ArchivePlan, operationId: string, reconcile: boolean): Promise<ArchiveOutcome>;
   standing(input: Standing): Promise<MailSource & { expectedMailboxIds: string[] }>;
+  validateFolder?(accountId: string, mailboxId: string): Promise<boolean>;
   related?(accountId: string, emailId: string, query: string): Promise<RelatedMatches>;
   diagnose(stage: string, category: string): void;
 };
@@ -44,7 +45,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
   let batchLifetime = new AbortController();
   const workers = new Set<Promise<void>>();
   const investigations = new Map<string, Promise<Finding[] | null>>();
-  const newBatch = (scope: Scope, offset: number) => {
+  const newBatch = (scope: Scope, offset: number, exactEmailId?: string) => {
     const data = store.read();
     data.selected = scope;
     data.offset = offset;
@@ -58,7 +59,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
     const prior = batchTask;
     batchTask = background(async () => {
       await prior;
-      if (!request.aborted) await scoutBatch(scope, offset, data.round, request);
+      if (!request.aborted) await scoutBatch(scope, offset, data.round, request, exactEmailId);
     });
     return view();
   };
@@ -160,6 +161,18 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         id, revision, state, summary, sourceIds,
         ...(uncertainty ? { uncertainty } : {}), ...(action ? { action } : {}),
         originals: originals(data, account, sourceIds),
+        reviewNeeded: originals(data, account, sourceIds.filter(sourceId => {
+          const source = record(data, account, sourceId);
+          return source?.scout !== 'complete' || !source.mailboxId;
+        })).map(original => {
+          const owner = record(data, account, original.id);
+          return { original, mailboxIds: owner?.candidateMailboxIds ?? (owner?.mailboxId ? [owner.mailboxId] : []) };
+        }),
+        ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
+          state.preview.ref.revision === revision && state.referenceStatus === 'verified' && state.calendarStatus === 'verified' &&
+          !state.closed && !state.sourceChanged && !state.referenceDrift) ? { calendarReferenceVerified: true as const } : {}),
+        ...(Object.values(data.calendarReferences ?? {}).some(({ state }) => state.preview.ref.id === id &&
+          state.resolvedRevision === revision) ? { keptAfterCalendar: true as const } : {}),
         ...(captureBlocked(data, accountId, sourceIds, id) ? { recoveryBlocked: true as const } : {}),
         ...(effectId && data.captures[effectId] ? { outcome: data.captures[effectId].status } : {}),
       })),
@@ -199,10 +212,10 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       if (!item.effectId || !awaitingEvidence(data.captures[item.effectId]?.status ?? '')) delete item.effectId;
     }
   }
-  async function scoutBatch(scope: Scope, offset: number, round: string, request: AbortSignal) {
+  async function scoutBatch(scope: Scope, offset: number, round: string, request: AbortSignal, exactEmailId?: string) {
     let ids: string[];
     try {
-      ids = await ports.queue(scope, offset);
+      ids = exactEmailId ? [exactEmailId] : await ports.queue(scope, offset);
     } catch {
       ports.diagnose('review_queue', 'unavailable');
       await exclusive(() => {
@@ -524,6 +537,7 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
         if (!entry.originals?.some(original => original.id === mail.emailId))
           entry.originals = [...(entry.originals ?? []), mail.original];
         entry.individualVersion = mail.identity;
+        entry.candidateMailboxIds = mail.mailboxIds;
       }
       item.sourceIds = [...item.sourceIds, ...related.map(mail => mail.emailId)];
       if (wording) {
@@ -582,6 +596,19 @@ export function reviewService(store: ReviewStore, ports: ReviewPorts) {
       return { status: 'unavailable' };
     },
     start: (scope: Scope) => exclusive(() => newBatch(scope, 0)),
+    startSource: (input: Ref & { emailId: string; mailboxId: string }) => exclusive(async () => {
+      const data = store.read();
+      const decision = data.decisions[input.id];
+      if (!decision || decision.superseded || decision.revision !== input.revision || !decision.sourceIds.includes(input.emailId))
+        throw new Error('Choose an original on the current decision.');
+      const valid = await ports.validateFolder?.(decision.accountId, input.mailboxId);
+      if (valid !== true) throw new Error('Choose an available Fastmail review folder.');
+      const source = await ports.readOriginal(decision.accountId, input.emailId);
+      if (source.accountId !== decision.accountId || source.emailId !== input.emailId || !source.mailboxIds.includes(input.mailboxId))
+        throw new Error('The original moved. Refresh and choose its current folder.');
+      return newBatch({ accountId: decision.accountId, mailboxId: input.mailboxId, order: data.selected?.order ?? 'oldest' },
+        0, input.emailId);
+    }),
     next: () => exclusive(() => {
       const data = store.read();
       if (!data.selected || data.batch !== 'ready' || data.visible.length !== 5) return view();

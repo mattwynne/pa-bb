@@ -257,8 +257,26 @@ function ReviewPanel() {
       <p>{active.summary}</p>
       {active.uncertainty && <p role="status">{active.uncertainty}</p>}
       <Links messages={active.originals} />
+      {!!active.reviewNeeded?.length && <section aria-label="Originals awaiting their own review">
+        <p>These emails need review in their Fastmail folders before archive.</p>
+        <ul className="iz-mail">{active.reviewNeeded.map(({ original, mailboxIds }) => {
+          const choices = setup?.catalog?.folders.filter(folder => mailboxIds.includes(folder.id)) ?? [];
+          return <li key={original.id}>
+            <a href={original.url} target="_blank" rel="noreferrer">{original.subject || '(no subject)'}</a>
+            {choices.length ? <div className="iz-buttons">{choices.map(choice =>
+              <button type="button" key={choice.id} disabled={busy} onClick={() => {
+                setFolder(choice.id);
+                void change(() => rpc.call('reviewSourceStart', { id: active.id, revision: active.revision,
+                  emailId: original.id, mailboxId: choice.id }));
+              }}>Review in {choice.path}</button>)}</div>
+              : <small>Open the original in Fastmail to find its folder, then start a review there in BB.</small>}
+          </li>;
+        })}</ul>
+      </section>}
       {active.action && mode !== 'capture' && active.state === 'open' && <p>Suggested action: {active.action}</p>}
-      {active.state === 'settled' && <p role="status">{active.outcome === 'confirmed' ? 'Linked action verified in GTD.'
+      {active.state === 'settled' && <p role="status">{active.calendarReferenceVerified ? 'Calendar and reference changes verified.'
+        : active.keptAfterCalendar ? 'Calendar and reference decision resolved. The originals are kept.'
+        : active.outcome === 'confirmed' ? 'Linked action verified in GTD.'
         : active.outcome === 'retained' ? 'Current GTD action kept.' : 'Decision dismissed.'}</p>}
       {active.recoveryBlocked && active.state === 'open' && <p role="status">A linked effect is awaiting verification.</p>}
       {active.state === 'approved' && <p role="status">Capture {active.outcome === 'retryable' ? 'can be retried' : 'awaiting verification'}. Use Check pending results.</p>}

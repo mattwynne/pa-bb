@@ -22,6 +22,7 @@ export type CalendarReferencePorts = Pick<ReviewPorts, 'readOriginal' | 'readSou
 };
 export type CalendarReferenceGroup = {
   state: CalendarReferenceEntry;
+  reopenedRevision?: number;
   accountId: string;
   query: string;
   windows: Window[];
@@ -274,6 +275,26 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       if (!group) throw new Error('Choose an existing calendar and reference review.');
       return recheck(data, group);
     }),
+    closedEntry: (operationId: string) => {
+      const group = store.read().calendarReferences?.[operationId];
+      if (!group?.state.closed || !group.reopenedRevision) throw new Error('Choose an exact closed attempt.');
+      return group.state;
+    },
+    resolveKept: (operationId: string) => lock(() => {
+      const data = store.read();
+      const group = data.calendarReferences?.[operationId];
+      if (!group?.state.closed || !group.reopenedRevision) throw new Error('Choose an exact closed attempt.');
+      const decision = data.decisions[group.state.preview.ref.id];
+      if (!decision || decision.superseded || decision.revision !== group.reopenedRevision)
+        throw new Error('The remaining decision changed. Review its current state.');
+      if (group.state.resolvedRevision === decision.revision) return group.state;
+      if (decision.state !== 'open' || group.sourceProofs.some(proof => !source(data, group.accountId, proof.emailId)?.retainMail))
+        throw new Error('Check the current state of the decision and original emails.');
+      decision.state = 'settled';
+      group.state.resolvedRevision = decision.revision;
+      store.save(data);
+      return group.state;
+    }),
     close: (operationId: string, recoveryProof: string) => lock(async () => {
       const data = store.read();
       const group = data.calendarReferences?.[operationId];
@@ -291,7 +312,9 @@ export function referenceCalendarService(store: ReviewStore, lock: Exclusive, po
       const decision = data.decisions[state.preview.ref.id];
       if (decision && !decision.superseded && sameRef(decision, state.preview.ref)) {
         decision.revision++;
+        group.reopenedRevision = decision.revision;
         decision.state = 'open';
+        decision.uncertainty = 'The earlier calendar and reference attempt is closed. The original emails are being kept out of automatic archive.';
       }
       store.save(data);
       return state;
