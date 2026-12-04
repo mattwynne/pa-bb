@@ -14,6 +14,8 @@ function sourceStatus(source: Source | null, setup: string) {
   if (setup === 'check_failed') return 'Local access unverified · check again';
   if (!source) return 'Local access unverified · check iCloud settings';
   if (!source.local.available) return `Local notes unavailable · ${source.local.reason?.replaceAll('_', ' ') ?? 'check iCloud'}`;
+  if (source.local.writeAccess === 'read_only') return 'Notes available · Edits paused';
+  if (source.local.applicationBlocker) return 'Notes available · iCloud recovery pending';
   if (source.phase === 'retained') return 'Previous mirror · connect its replacement explicitly';
   if (setup === 'apple_disconnected') return 'Local notes available · Apple disconnected; cloud delivery stopped';
   if (source.phase === 'running') return 'Local notes available · iCloud syncing';

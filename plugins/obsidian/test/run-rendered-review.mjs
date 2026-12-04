@@ -60,7 +60,7 @@ try {
   await writeFile(join(artifacts, 'assertions.log'), rendered.stdout, { mode: 0o600 });
   result.rendered = true;
   result.screenshots = (await readdir(artifacts)).filter(file => file.endsWith('.png')).length;
-  assert.equal(result.screenshots, 64);
+  assert.equal(result.screenshots, 66);
   await writeFile(join(artifacts, 'result.json'), JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
   console.log(JSON.stringify({ ...result, artifacts }));
 } finally {

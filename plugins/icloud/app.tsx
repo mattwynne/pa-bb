@@ -24,13 +24,29 @@ function mirrorStatus(mirror: Mirror, connected: boolean) {
   if (mirror.blocker === 'capacity') return 'Storage blocked';
   if (mirror.blocker === 'configuration') return 'Configuration blocked';
   if (mirror.blocker === 'initialization') return 'Setup blocked';
-  if (mirror.blocker === 'rebuild') return 'Recovery required';
+  if (mirror.blocker === 'rebuild') return mirror.recoveryPending ? 'Recovery pending' : 'Recovery required';
+  if (mirror.blocker === 'retry_exhausted') return 'Retries paused';
   return mirror.retryPending ? 'Retry pending' : 'Sync unsuccessful';
 }
 function failureMessage(mirror: Mirror, connected: boolean, issue?: string) {
   if (mirror.completingInitial) return 'Checking the existing download and baseline with an ordinary native sync. Local note access and scheduling stay paused until all checks finish.';
   if (mirror.blocker === 'reconnect' && issue === 'provider_rejected') return 'Apple returned HTTP 421. Cloud retries are held; sign-in may help, but expiry is not confirmed. Review the connection before resuming.';
-  if (mirror.phase === 'running' && mirror.blocker === 'rebuild') return 'Checking the existing mirror and continuing only verified interrupted copies. Local note access stays paused until all recovery checks pass.';
+  const notes = mirror.local?.available ? 'Your notes are available. ' : '';
+  if (mirror.recoveryHold) {
+    const checks = {
+      identity: 'the account, folder or local folder identity',
+      pending_receipts: 'the status of earlier local changes',
+      baseline: 'the previous sync listings',
+      native_lock: 'ownership of the native sync lock',
+      preview: 'the recovery preview',
+      transfer: 'the recovery transfer',
+      final_verification: 'the files after the recovery transfer',
+    } as const;
+    return `${notes}Sync is paused because BB could not verify ${checks[mirror.recoveryHold.stage]}. ${mirror.recoveryHold.dispatched
+      ? 'The transfer may have changed files. Ask the host operator to review the retained recovery record.'
+      : 'BB stopped before starting the recovery transfer.'}`;
+  }
+  if (mirror.phase === 'running' && mirror.blocker === 'rebuild' || mirror.recoveryPending) return `${notes}iCloud sync is paused while BB checks recovery.`;
   if (mirror.recovering) return 'The previous attempt did not complete. Retrying with rclone’s normal checks. The last successful sync changes only when this run finishes.';
   if (mirror.blocker === 'reconnect') return connected ? 'Apple is connected again. Choose Resume to check and sync this folder.' : 'Apple authorization needs attention. Reconnect, then choose Resume for this folder.';
   if (mirror.blocker === 'capacity') return 'Sync stopped because host storage or transfer capacity needs attention. A fresh mirror is not a capacity fix.';
@@ -38,9 +54,9 @@ function failureMessage(mirror: Mirror, connected: boolean, issue?: string) {
   if (mirror.blocker === 'initialization' && mirror.initialCompletionAttempted) return 'A setup completion was attempted. If it did not finish, preserve the downloaded files and ask the host operator to inspect diagnostics. Do not repeat an uncertain operation.';
   if (mirror.blocker === 'initialization') return 'Initial preparation did not complete. This folder will not sync until you choose a supported recovery path.';
   if (mirror.blocker === 'rebuild') return 'Sync needs recovery checks. Local notes and unsent edits are kept. Continue checks whether this mirror can safely finish; otherwise it stays stopped.';
-  if (mirror.retryPending && mirror.failure === 'interrupted') return 'Sync was interrupted. BB will retry with rclone’s normal checks on the next scheduled run.';
-  if (mirror.retryPending && mirror.failure === 'source_changed') return 'Files changed during the previous attempt. BB will retry on the next schedule.';
-  if (mirror.retryPending) return 'The last sync did not complete. BB will retry with rclone’s normal checks on the next schedule.';
+  if (mirror.blocker === 'retry_exhausted') return 'Sync stopped after several attempts. Check the Apple connection, then choose Retry sync.';
+  if (mirror.retryPending && mirror.failure === 'source_changed') return 'Files changed during the last sync. BB will retry automatically.';
+  if (mirror.retryPending) return 'The last sync did not complete. BB will retry automatically and wait longer if the problem continues.';
   return 'The last sync did not complete and automatic retries are paused. Retry uses rclone’s normal checks; it does not force resync.';
 }
 function ICloudSettings() {
@@ -155,9 +171,10 @@ function ICloudSettings() {
         <div className="pa-icloud__mirror-head"><strong className="pa-icloud__mirror-name"><Icon name="Folder" className="pa-icloud__icon" aria-hidden />{mirror.folder.name}</strong><span role="status">{mirrorStatus(mirror, state.connected)}</span></div>
         {(mirror.phase === 'running' || mirror.completingInitial) && <SyncProgressView progress={mirror.progress} folderName={mirror.folder.name} />}
         <p>Last successful host sync finished: {mirror.lastSuccess ? new Date(mirror.lastSuccess).toLocaleString(undefined, { timeZoneName: 'short' }) : 'No successful sync recorded (never synced or history unknown)'}</p>
-        {mirror.failure && mirror.phase !== 'retained' && (mirror.completingInitial || mirror.recovering || mirror.retryPending
+        {mirror.failure && mirror.phase !== 'retained' && (mirror.completingInitial || mirror.recovering || mirror.retryPending || mirror.recoveryPending || mirror.recoveryHold
           ? <p role="status">{failureMessage(mirror, state.connected, state.attention?.stage)}</p>
           : <ConnectionAlert>{failureMessage(mirror, state.connected, state.attention?.stage)}</ConnectionAlert>)}
+        {mirror.preserveConflicts && <p>Review any versions kept during recovery in Obsidian.</p>}
         {mirror.phase === 'failed' && !mirror.initialized && !mirror.enabled && mirror.failure === 'source_changed' && mirror.blocker === 'initialization' && !mirror.initialCompletionAttempted && <>
           <p>Finish setup using the already-downloaded files. BB checks the account, folder and saved baseline, then runs one ordinary two-way sync. No forced resync or fresh mirror. If all checks pass, the folder remains paused.</p>
           <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Finish downloaded setup for ${mirror.folder.name}`} onClick={() => void act(async () => {
@@ -167,17 +184,19 @@ function ICloudSettings() {
             return next;
           })}>Finish downloaded setup</ConnectionButton>
         </>}
-        {mirror.phase === 'failed' && mirror.initialized && mirror.blocker === 'rebuild' && <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Continue interrupted sync for ${mirror.folder.name}`} onClick={() => void act(async () => {
+        {mirror.phase === 'failed' && mirror.recoveryPending && <ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}>Pause</ConnectionButton>}
+        {mirror.phase === 'failed' && mirror.initialized && mirror.blocker === 'rebuild' && !mirror.recoveryPending && !mirror.recoveryHold?.dispatched && <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Continue interrupted sync for ${mirror.folder.name}`} onClick={() => void act(async () => {
           const next = await rpc.call('continueInterrupted', { id: mirror.id });
           const result = next.mirrors.find(item => item.id === mirror.id);
           const passed = result && result.initialized && result.blocker === null && result.failure === null && ['ready', 'paused'].includes(result.phase);
           setNotice(passed ? 'Continuation checks passed. Preserved conflicts still need review.' : 'Continuation did not complete. The mirror remains stopped; saved edits are unchanged.');
           return next;
         })}>Continue interrupted sync</ConnectionButton>}
+        {mirror.phase === 'failed' && mirror.blocker === 'retry_exhausted' && <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Retry ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('retry', { id: mirror.id }))}>Retry sync</ConnectionButton>}
         {mirror.phase === 'retained' ? <p>This previous local folder will not sync again. Any unsent edits remain there for review; integrations can find it in the folder inventory.</p>
           : mirror.phase === 'failed' && mirror.blocker === 'reconnect' ? <ConnectionDisclosure summary="Recovery steps"><p>{state.connected ? 'Resume uses rclone’s normal checks.' : 'Reconnect Apple in BB. After authorization succeeds, choose Resume; reconnection alone does not restart syncing.'}</p>{state.connected && <ConnectionButton tone="primary" disabled={busy} aria-label={`Resume ${mirror.folder.name}`} onClick={() => enable(mirror.id, false)}><Icon name="Play" className="pa-icloud__icon" aria-hidden />Resume</ConnectionButton>}<ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
           : mirror.phase === 'failed' && (mirror.blocker === 'capacity' || mirror.blocker === 'configuration') ? <ConnectionDisclosure summary="Recovery steps"><p>{mirror.blocker === 'capacity' ? 'Fix host storage or transfer capacity first. Ask the host operator if needed, then Retry.' : 'Fix the supported rclone and host configuration first. Ask the host operator if needed, then Retry.'}</p><ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Retry ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('retry', { id: mirror.id }))}><Icon name="ArrowReloadHorizontal" fallback="Repeat" className="pa-icloud__icon" aria-hidden />Retry sync</ConnectionButton><ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
-          : mirror.phase === 'failed' && (mirror.blocker === 'initialization' || mirror.blocker === 'rebuild') ? <ConnectionDisclosure summary="Recovery details and other options">{mirror.initialized && mirror.blocker === 'rebuild' && <><p>Continue interrupted sync verifies saved checkpoints and native conflict copies before one ordinary sync. It does not force resync or choose a winning version. If all checks pass, review preserved versions in the existing note conflict review. Scheduling resumes only if it was enabled.</p><p>If this remains stopped, preserve the files and ask the host operator to inspect recovery diagnostics. A fresh mirror is a separate option, not a repair.</p></>}<p>Create a fresh mirror only if you want a new local view downloaded from current iCloud. The previous local folder and unsent edits stay separate; this does not merge or repair them.</p><ConnectionButton tone="secondary" disabled={busy || !state.connected} onClick={() => rebuild(mirror.id)}><Icon name="FolderPlus" fallback="Folder" className="pa-icloud__icon" aria-hidden />Create fresh mirror</ConnectionButton><p>For merging unsent edits or restoring previously saved versions, ask the host operator to review them first.</p><ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
+          : mirror.phase === 'failed' && !mirror.recoveryPending && (mirror.blocker === 'initialization' || mirror.blocker === 'rebuild') ? <ConnectionDisclosure summary="Recovery details and other options">{mirror.initialized && mirror.blocker === 'rebuild' && <><p>Continue interrupted sync verifies saved checkpoints and native conflict copies before one ordinary sync. It does not force resync or choose a winning version. If all checks pass, review preserved versions in the existing note conflict review. Scheduling resumes only if it was enabled.</p><p>If this remains stopped, preserve the files and ask the host operator to inspect recovery diagnostics. A fresh mirror is a separate option, not a repair.</p></>}<p>Create a fresh mirror only if you want a new local view downloaded from current iCloud. The previous local folder and unsent edits stay separate; this does not merge or repair them.</p><ConnectionButton tone="secondary" disabled={busy || !state.connected} onClick={() => rebuild(mirror.id)}><Icon name="FolderPlus" fallback="Folder" className="pa-icloud__icon" aria-hidden />Create fresh mirror</ConnectionButton><p>For merging unsent edits or restoring previously saved versions, ask the host operator to review them first.</p><ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
           : mirror.phase === 'failed' && mirror.blocker === null ? mirror.retryPending ? <ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}><Icon name="Pause" className="pa-icloud__icon" aria-hidden />Pause</ConnectionButton> : <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Retry ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('retry', { id: mirror.id }))}><Icon name="ArrowReloadHorizontal" fallback="Repeat" className="pa-icloud__icon" aria-hidden />Retry sync</ConnectionButton>
           : mirror.phase === 'running' ? mirror.enabled
             ? <><ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}><Icon name="Pause" className="pa-icloud__icon" aria-hidden />Pause</ConnectionButton><p>Pause lets this run finish, then stops further syncs.</p></>

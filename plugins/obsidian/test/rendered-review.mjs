@@ -10,7 +10,7 @@ const browser = await chromium.launch({ headless: true, ...(process.env.BB_REVIE
 const source = id => ({ id, name: 'Launch', initialized: true, enabled: true, cloudConnected: true, phase: 'ready', lastSuccess: '2026-10-10T12:00:00Z', failure: null, local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } });
 const setups = { icloud_error: 'Open iCloud settings and check its startup status.', apple_disconnected: 'Apple is disconnected; sound local notes remain accessible but cloud delivery is stopped.', missing: 'Install iCloud from Plugins, then open its settings.', disabled: 'Enable iCloud in Plugins.', starting: 'Open iCloud settings and check its startup status.', incompatible: 'Update iCloud and Obsidian together for coordinated note access v2. No filesystem fallback is available.', host_prerequisite: 'Ask the operator to check the host requirements shown in iCloud settings.', apple_verification: 'Finish Apple verification in iCloud settings; sound local notes remain accessible.', no_folder: 'Choose a vault folder in iCloud settings.', sync_disabled: 'Enable sync for the selected folder in iCloud settings and finish initial sync.', initial_sync_running: 'Wait for initial sync to finish in iCloud settings.', initial_sync_failed: 'Inspect the initial-sync failure in iCloud settings.', check_failed: 'Could not check iCloud. Keep your settings and choose Check again.' };
 try {
-  for (const view of ['first', 'eligible', 'connected', 'multiple', 'paused', 'running', 'removed', 'recovery', 'local_blocked', 'unconfirmed', 'error', 'search_missing', 'search_unsupported', 'search_mismatch', 'search_recovered', 'installing', 'checksum_failed', 'managed_ready', ...Object.keys(setups)]) for (const width of [1280, 390]) {
+  for (const view of ['first', 'eligible', 'connected', 'multiple', 'paused', 'running', 'removed', 'recovery', 'local_blocked', 'local_read_only', 'unconfirmed', 'error', 'search_missing', 'search_unsupported', 'search_mismatch', 'search_recovered', 'installing', 'checksum_failed', 'managed_ready', ...Object.keys(setups)].filter(view => !process.env.BB_REVIEW_CHECKPOINT_ONLY || view === 'local_read_only')) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     let dialogs = 0; page.on('dialog', dialog => { dialogs++; void dialog.dismiss(); });
     const state = { search: { version: 1, available: true, reason: null }, revision: 0, conflict: null, conflictFailure: null, configurationUnconfirmed: false, setup: setups[view] ? view : 'ready', nextAction: setups[view] ?? null, vaults: [], eligible: [], receipts: [], receiptFailures: [], uncertainOperations: [], uncertainOperationCount: 0, uncertainOperationsIncomplete: false, evidenceOnly: true };
@@ -20,6 +20,10 @@ try {
     if (view === 'multiple') { state.vaults.push({ vaultId: 'two', name: 'Launch', source: source('two') }); state.eligible = []; }
     if (view === 'recovery') { state.vaults = [{ vaultId: 'one', name: 'Launch', source: source('one') }]; state.uncertainOperations = [{ operationId: '12345678-1234-7123-8123-123456789abc', vaultId: 'one', path: 'Conflict.md', at: '2026-10-10T12:00:00Z', kind: 'resolution' }]; state.uncertainOperationCount = 1; }
     if (view === 'local_blocked' || view === 'unconfirmed') { state.vaults = [{ vaultId: 'one', name: 'Launch', source: source('one') }]; if (view === 'local_blocked') state.vaults[0].source.local = { available: false, reason: 'recovery_required', pendingAgeMs: null, applicationBlocker: null }; else state.configurationUnconfirmed = true; }
+    if (view === 'local_read_only') {
+      state.vaults = [{ vaultId: 'one', name: 'Launch', source: source('one') }];
+      Object.assign(state.vaults[0].source.local, { writeAccess: 'read_only', applicationBlocker: 'native_recovery' });
+    }
     if (view === 'paused') Object.assign(state.vaults[0].source, { enabled: false, phase: 'paused' });
     if (view === 'running') { state.vaults[0].source.phase = 'running'; state.eligible[0].phase = 'running'; }
     if (view === 'removed' || view === 'check_failed') state.vaults[0].source = null;
@@ -58,6 +62,12 @@ try {
     if (view === 'removed') await section.getByText('Local access unverified · check iCloud settings', { exact: true }).waitFor();
     if (view === 'paused') await section.getByText('Local notes available · cloud paused', { exact: true }).waitFor();
     if (view === 'local_blocked') await section.getByText(/Local notes unavailable/).waitFor();
+    if (view === 'local_read_only') {
+      await section.getByText('Notes available · Edits paused', { exact: true }).waitFor();
+      const check = section.getByRole('button', { name: 'Check again', exact: true });
+      await check.focus();
+      assert.equal(await check.evaluate(button => document.activeElement === button && getComputedStyle(button).outlineStyle === 'solid'), true);
+    }
     if (view === 'unconfirmed') await section.getByText(/not been confirmed by iCloud/).waitFor();
     if (view === 'recovery') await section.getByText(/need exact receipt inspection/).waitFor();
     if (view === 'running') {
