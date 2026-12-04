@@ -19,15 +19,37 @@ export function chooseProjectEmoji(title: string, signal: AbortSignal): Promise<
     { title }, signal);
 }
 
-export function askGtdHelper(instruction: string, evidence: unknown, signal: AbortSignal): Promise<string> {
+const helperTimeoutMs = 12_000;
+export class GtdHelperTimeout extends Error {}
+
+export function askGtdHelper(instruction: string, evidence: unknown, signal: AbortSignal,
+  { distinguishTimeout = false } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let killedAtDeadline = false;
     const child = execFile('claude', [
       '--print', '--model', 'claude-haiku-4-5-20251001', '--effort', 'low',
       '--restricted', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--tools', '',
       '--no-session-persistence', '--system-prompt',
       instruction,
-    ], { cwd: tmpdir(), signal, timeout: 12_000, maxBuffer: 4096, killSignal: 'SIGKILL' },
-    (error, stdout) => error ? reject(error) : resolve(stdout));
+    ], { cwd: tmpdir(), signal, timeout: distinguishTimeout ? 0 : helperTimeoutMs, maxBuffer: 4096, killSignal: 'SIGKILL' },
+    (error, stdout) => {
+      clearTimeout(deadline);
+      if (killedAtDeadline && error?.code === null && error.signal === 'SIGKILL') {
+        reject(new GtdHelperTimeout('GTD helper timed out.'));
+      } else if (error) reject(error);
+      else resolve(stdout);
+    });
+    if (distinguishTimeout) {
+      // execFile reports its timeout as an ordinary killed child. Track this
+      // request's own kill so unrelated signals and buffer errors stay distinct.
+      deadline = setTimeout(() => {
+        try { killedAtDeadline = !signal.aborted && child.kill('SIGKILL'); }
+        catch (error) { reject(error); }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, helperTimeoutMs);
+    }
     child.stdin?.on('error', reject);
     child.stdin?.end(JSON.stringify(evidence));
   });
