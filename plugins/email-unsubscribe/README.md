@@ -55,7 +55,21 @@ pass to the exact fields of the selected message. [Fastmail delivery](https://ww
 
 BB asks permission to use an eligible page when an ordinary unsubscribe link
 goes to a different website or BB can't establish a clear match with the
-sender's website. BB can also offer a review when a one-click check fails and
+sender's website. An explicitly requested interactive unsubscribe can use a
+recognized SendGrid group link without this site review. BB requires the direct
+`/asm/unsubscribe` route on `sendgrid.net`, `eu.sendgrid.net` or the
+`u<number>.ct.sendgrid.net` account host with a matching account ID, and
+SendGrid's one-list footer label on that exact link. Click tracking and
+custom-branded domains use the usual review. The hosted form must keep the
+original token, account, and any explicit group ID. BB stops on unknown form
+fields, a choice of subscriptions, or any broader action. Twilio documents the
+group behavior and default link infrastructure. Hosted HTML coverage was
+checked with synthetic forms.
+[Group Unsubscribes](https://www.twilio.com/docs/sendgrid/ui/sending-email/group-unsubscribes) ·
+[Unsubscribe Methods](https://help.twilio.com/articles/47438004361499) ·
+[Link branding](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/how-to-set-up-link-branding)
+
+BB can also offer a review when a one-click check fails and
 the message supplies one clear HTTPS destination. A passing one-click check
 still permits the existing signed POST. [RFC 8058 §3.2](https://www.rfc-editor.org/rfc/rfc8058.html#section-3.2)
 
@@ -69,7 +83,11 @@ bounded HTTPS GET. The request uses a checked public address. Redirects can
 continue within the approved origin. BB stops before contacting another site.
 Page scripts and resources stay inactive and BB uses no browser profile. If the
 page offers a clearly identified GET or POST form for this list, BB can submit
-it once within the approved origin without entering personal details. A failed
+it once within the approved origin without entering personal details. An
+explicit list selector must be retained. A form's single list option can be
+submitted when its value matches the original link or the message's
+`List-ID`. Rejected forms record fixed diagnostic categories such as
+`list_selector_changed`, `ambiguous_submit`, and `unsafe_action`. A failed
 one-click check still blocks the automatic one-click POST. For more complex
 pages, use a subscription settings page you already trust and check the list there.
 

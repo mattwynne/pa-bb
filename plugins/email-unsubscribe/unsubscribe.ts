@@ -58,6 +58,7 @@ type Ports = {
   verify?: typeof verifyOneClick;
   exactMethod?: boolean;
   reviewUnfamiliarPage?: boolean;
+  hostedWeb?(url: URL, signal: AbortSignal): Promise<Result | undefined>;
   failure(stage: string, category: string): void;
 };
 
@@ -129,6 +130,10 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
     }
 
     method = 'web_link';
+    if (ports.hostedWeb) {
+      const hosted = await ports.hostedWeb(url, signal);
+      if (hosted) return hosted;
+    }
     if (ports.reviewUnfamiliarPage && !exactSenderSite(message.fromHost, url.hostname))
       return { status: 'needs_user', method, reason: 'unfamiliar_web_destination', guidance: manualGuidance };
     let page = await ports.web(url, signal);

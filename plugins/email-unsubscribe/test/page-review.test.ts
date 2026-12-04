@@ -12,11 +12,12 @@ const threadId = 'thr_review';
 const approvedForm = '<form action="/remove"><input type="hidden" name="key" value="SYNTHETIC_FORM_TOKEN"><button>Confirm unsubscribe</button></form>';
 const confirmation = '<h1>You have been unsubscribed.</h1>';
 
-function fixture(options: { link?: string; from?: string; post?: string; web?: WebRequest } = {}) {
+function fixture(options: { link?: string; from?: string; post?: string; html?: string; verified?: boolean; web?: WebRequest } = {}) {
   const mime = (link = options.link ?? url, from = options.from ?? 'offers@example.com') => Buffer.from([
     `From: ${from}`, `To: ${mailbox}`, `List-Unsubscribe: <${link}>`,
     ...(options.post === '' ? [] : [`List-Unsubscribe-Post: ${options.post ?? 'List-Unsubscribe=One-Click'}`]),
-    '', 'SYNTHETIC_MESSAGE_BODY',
+    ...(options.html ? ['Content-Type: text/html; charset=utf-8'] : []),
+    '', options.html ?? 'SYNTHETIC_MESSAGE_BODY',
   ].join('\r\n')).toString('base64');
   let message = mime();
   let account = mailbox;
@@ -44,7 +45,7 @@ function fixture(options: { link?: string; from?: string; post?: string; web?: W
     requests.push(destination.href);
     return options.web?.(destination, signal, body) ?? { status: 200, html: confirmation };
   };
-  const ports = { web, verify: async () => 'no_dkim_signature' as const };
+  const ports = { web, verify: async () => options.verified ? 'verified' as const : 'no_dkim_signature' as const };
   plugin(initial.bb, ports);
   const call = async (details = {}, thread = threadId) => {
     const response = await harness.behavior.callAgentTool('email_unsubscribe', { ...target, ...details }, { threadId: thread });
@@ -284,5 +285,164 @@ test('a form response can confirm on the reviewed site or stay uncertain without
     await fx.reload();
     assert.deepEqual(await fx.call(), final);
     assert.equal(fx.requests.length, follow ? 3 : 2);
+  });
+});
+
+const sendGridLink = 'https://u12345.ct.sendgrid.net/asm/unsubscribe/?user_id=12345&data=SYNTHETIC_LINK_TOKEN&group_id=12';
+const sendGridFooter = (link: string, label = 'Unsubscribe From This List') =>
+  `<a href="${link.replaceAll('&', '&amp;')}">${label}</a>`;
+const hostedForm = `<form method="post" action="/asm/unsubscribe/">
+  <input type="hidden" name="user_id" value="12345">
+  <input type="hidden" name="data" value="SYNTHETIC_LINK_TOKEN">
+  <input type="hidden" name="scope" value="group">
+  <select name="group_id"><option value="12" selected>Weekly newsletter</option></select>
+  <input type="hidden" name="csrf_token" value="SYNTHETIC_FORM_TOKEN">
+  <button>Unsubscribe from this list</button>
+</form>`;
+
+test('interactive SendGrid uses a bounded one-group form without a site review', async t => {
+  for (const link of [sendGridLink, sendGridLink.replace('u12345.ct.sendgrid.net', 'sendgrid.net'),
+    sendGridLink.replace('u12345.ct.sendgrid.net', 'eu.sendgrid.net'), sendGridLink.replace('&group_id=12', '')])
+    await t.test(new URL(link).hostname + (link.includes('group_id') ? ' with group ID' : ' with opaque group token'), async sub => {
+      const html = link.includes('group_id') ? hostedForm : hostedForm.replace(/<select.*<\/select>/, '');
+      const fx = fixture({ link, post: '', html: sendGridFooter(link), web: async (_destination, _signal, body) =>
+        ({ status: 200, html: body ? confirmation : html }) });
+      sub.after(fx.close);
+      const final = await fx.call();
+      assert.deepEqual(final, { status: 'confirmed', method: 'reviewed_web', reason: 'sender_confirmed' });
+      assert.equal(fx.reads(), 1);
+      assert.deepEqual(fx.requests, [link, new URL('/asm/unsubscribe/', link).href]);
+      assert.deepEqual(fx.posts, ['user_id=12345&data=SYNTHETIC_LINK_TOKEN&scope=group&' +
+        (link.includes('group_id') ? 'group_id=12&' : '') + 'csrf_token=SYNTHETIC_FORM_TOKEN']);
+      assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+      assert.deepEqual(fx.host().inspection.sdk.callsTo('threads.spawn'), []);
+    });
+});
+
+test('unrelated, tracking, and unproven routes still require review before contact', async t => {
+  for (const [name, link, label] of [
+    ['click tracking', sendGridLink.replace('/asm/unsubscribe/', '/ls/click'), undefined],
+    ['lookalike', sendGridLink.replace('.sendgrid.net', '.sendgrid.net.example.com'), undefined],
+    ['other tenant host', sendGridLink.replace('u12345.', 'u12346.'), undefined],
+    ['unrelated subdomain', sendGridLink.replace('u12345.ct.', 'other.'), undefined],
+    ['undeclared scope', sendGridLink, 'Unsubscribe'],
+    ['preferences route', sendGridLink.replace('/asm/unsubscribe/', '/asm/preferences/'), undefined],
+    ['unverified Drip route', 'https://www.getdrip.com/unsubscribe?key=SYNTHETIC_LINK_TOKEN', undefined],
+    ['unverified Sender route', 'https://www.sender.net/unsubscribe?key=SYNTHETIC_LINK_TOKEN', undefined],
+    ['unverified Buttondown route', 'https://buttondown.com/unsubscribe?key=SYNTHETIC_LINK_TOKEN', undefined],
+  ] as const) await t.test(name, async sub => {
+    const fx = fixture({ link, post: '', html: sendGridFooter(link, label) });
+    sub.after(fx.close);
+    const result = fx.call();
+    const review = await fx.interaction();
+    assert.deepEqual(fx.requests, []);
+    fx.host().behavior.cancelInteraction(review.id);
+    assert.equal((await result).reason, 'review_not_approved');
+  });
+
+  const fx = fixture({ link: sendGridLink, post: '', html: sendGridFooter(sendGridLink) });
+  t.after(fx.close);
+  fx.automation();
+  assert.equal((await fx.call()).reason, 'unfamiliar_web_destination');
+  assert.deepEqual(fx.requests, []);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+});
+
+test('an explicitly global link stops before visiting or opening a review', async t => {
+  const fx = fixture({ link: sendGridLink, post: '', html: sendGridFooter(sendGridLink, 'Unsubscribe From All Emails') });
+  t.after(fx.close);
+  const result = await fx.call();
+  assert.equal(result.reason, 'reviewed_page_scope_unavailable');
+  assert.match(result.guidance, /unsubscribe from all mail/);
+  assert.deepEqual(fx.requests, []);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+});
+
+test('one approval permits a single ordinary list select with the original scope', async t => {
+  const link = url + '&list_id=weekly.example.net';
+  const html = approvedForm.replace('<form ', '<form method="post" ').replace('<button>',
+    '<input type="hidden" name="scope" value="list"><select name="list_id"><option value="weekly.example.net">Weekly</option></select><button>');
+  const fx = fixture({ link, web: async (_at, _signal, body) => ({ status: 200, html: body ? confirmation : html }) });
+  t.after(fx.close);
+  const result = fx.call();
+  fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+  assert.equal((await result).status, 'confirmed');
+  assert.deepEqual(fx.posts, ['key=SYNTHETIC_FORM_TOKEN&scope=list&list_id=weekly.example.net']);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+});
+
+test('one-click verification still precedes any hosted form fallback', async t => {
+  const unverified = fixture({ link: sendGridLink, html: sendGridFooter(sendGridLink) });
+  t.after(unverified.close);
+  const pending = unverified.call();
+  const review = await unverified.interaction();
+  assert.deepEqual(unverified.requests, []);
+  unverified.host().behavior.cancelInteraction(review.id);
+  assert.equal((await pending).reason, 'review_not_approved');
+
+  const verified = fixture({ link: sendGridLink, html: sendGridFooter(sendGridLink), verified: true,
+    web: async (_url, _signal, body) => body?.has('List-Unsubscribe') ? { status: 405, html: '' } :
+      { status: 200, html: body ? confirmation : hostedForm } });
+  t.after(verified.close);
+  assert.equal((await verified.call()).status, 'confirmed');
+  assert.equal(verified.posts.length, 2);
+  assert.equal(verified.posts[0], 'List-Unsubscribe=One-Click');
+  assert.match(verified.posts[1]!, /group_id=12/);
+  assert.deepEqual(verified.host().inspection.pendingInteractions, []);
+});
+
+test('the bounded provider path rejects changed scope and logs sanitized categories', async t => {
+  for (const [category, html] of [
+    ['broad_scope', hostedForm.replace('value="group"', 'value="global"')],
+    ['broad_scope', '<p>Unsubscribe from all email</p>' + hostedForm],
+    ['unsupported_path', hostedForm.replace('/asm/unsubscribe/', '/asm/unsubscribe/all/')],
+    ['list_selector_changed', hostedForm.replace('value="12"', 'value="13"')],
+    ['list_selector_dropped', hostedForm.replace(/<select.*<\/select>/, '')],
+    ['unsafe_action', hostedForm.replace('/asm/unsubscribe/', 'https://other.example.net/unsubscribe')],
+    ['unsupported_controls', hostedForm.replace('</select>', '<option value="13">Other list</option></select>')],
+    ['ambiguous_submit', hostedForm.replace('</form>', '<button>Save changes</button></form>')],
+    ['provider_scope_changed', hostedForm.replace('SYNTHETIC_LINK_TOKEN', 'SYNTHETIC_OTHER_TOKEN')],
+    ['one_click_field', hostedForm.replace('csrf_token', 'List-Unsubscribe')],
+  ] as const) await t.test(category, async sub => {
+    const fx = fixture({ link: sendGridLink, post: '', html: sendGridFooter(sendGridLink),
+      web: async () => ({ status: 200, html }) });
+    sub.after(fx.close);
+    const final = await fx.call();
+    assert.equal(final.status, 'unverified');
+    assert.match(final.guidance, /couldn’t (?:find|tell).*just this list/);
+    assert.deepEqual(fx.requests, [sendGridLink]);
+    assert.deepEqual(fx.posts, []);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+    const logs = JSON.stringify(fx.host().inspection.logEntries);
+    assert.match(logs, new RegExp(`reviewed_(?:form_stopped|form_unavailable) ${category}`));
+    assert.doesNotMatch(JSON.stringify([logs, final]), /SYNTHETIC_|example\.(com|net)|sendgrid\.net|group_id/);
+    await fx.reload();
+    assert.deepEqual(await fx.call(), final);
+    assert.equal(fx.requests.length, 1);
+  });
+});
+
+test('the bounded provider path stops before an escape or replay', async t => {
+  for (const [name, afterDispatch, response] of [
+    ['other origin', false, { status: 302, location: 'https://other.example.net/unsubscribe', html: '' }],
+    ['different route', false, { status: 302, location: '/ls/click', html: '' }],
+    ['changed token', false, { status: 302, location: sendGridLink.replace('SYNTHETIC_LINK_TOKEN', 'SYNTHETIC_OTHER_TOKEN'), html: '' }],
+    ['uncertain POST', true, null],
+    ['redirect after POST', true, { status: 307, location: sendGridLink, html: '' }],
+    ['redirect to preferences after POST', true, { status: 303, location: '/asm/preferences/', html: '' }],
+  ] as const) await t.test(name, async sub => {
+    const fx = fixture({ link: sendGridLink, post: '', html: sendGridFooter(sendGridLink), web: async (_at, _signal, body) => {
+      if (afterDispatch && !body) return { status: 200, html: hostedForm };
+      if (!response) throw new WebFailure('transport', true);
+      return response;
+    } });
+    sub.after(fx.close);
+    const result = await fx.call();
+    assert.equal(result.status, 'unverified');
+    assert.equal(fx.requests.length, afterDispatch ? 2 : 1);
+    assert.equal(fx.posts.length, afterDispatch ? 1 : 0);
+    await fx.reload();
+    assert.deepEqual(await fx.call(), result);
+    assert.equal(fx.requests.length, afterDispatch ? 2 : 1);
   });
 });

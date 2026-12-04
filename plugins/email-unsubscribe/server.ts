@@ -7,6 +7,7 @@ import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, result
   unsubscribeMessage, type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
 import { pageReviewApproval, pageReviewRenderer, type PageReview } from './page-review-contract.ts';
 import { unsubscribeReviewRpc } from './review-contract.ts';
+import { hostedUnsubscribe } from './provider-web.ts';
 import { completeReviewedUnsubscribe, pageReview, reviewTarget } from './reviewed-web.ts';
 import { webRequest, type WebRequest } from './web.ts';
 
@@ -91,10 +92,21 @@ export default function plugin(bb: BbPluginApi, ports: {
 
   const web = ports.web ?? webRequest;
   function run(target: Target, { key, message }: ExactMessage, signal: AbortSignal,
-    openBrowser: (key: string) => Browser, exactMethod = false) {
+    openBrowser: (key: string) => Browser, exactMethod = false, context?: PluginAgentToolContext) {
     return withReceipt(key, signal, () => unsubscribeMessage(message, {
       web, verify: ports.verify, failure, exactMethod, reviewUnfamiliarPage: !exactMethod,
       browser: openBrowser(key), send: sender(target),
+      hostedWeb: context && (async (url, webSignal) => {
+        const route = hostedUnsubscribe(url, message.groupLink);
+        if (message.broaderLinks.has(url.href)) {
+          failure('reviewed_web', 'reviewed_page_scope_unavailable broad_scope');
+          return { status: 'needs_user', method: 'reviewed_web', reason: 'reviewed_page_scope_unavailable',
+            guidance: `The link offers to manage subscriptions or unsubscribe from all mail. ${manualGuidance}` };
+        }
+        if (route && await interactiveRequest(context, webSignal))
+          return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route);
+        return undefined;
+      }),
     }, signal));
   }
 
@@ -153,7 +165,8 @@ export default function plugin(bb: BbPluginApi, ports: {
         return { status: 'needs_user', method: 'reviewed_web', reason: 'review_evidence_changed',
         guidance: 'The unsubscribe details changed while you were reviewing them. Ask BB to check the message again.' };
       return await withReceipt(loaded.key, signal, () =>
-        completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal), pendingPage);
+        completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal,
+          hostedUnsubscribe(url, fresh.message.groupLink)), pendingPage);
     } finally { pageReviews.delete(reviewKey); }
   }
   const verifyIdentity = (message: Message, signal: AbortSignal) =>
@@ -266,7 +279,7 @@ export default function plugin(bb: BbPluginApi, ports: {
       else {
         outcome = await run(target, loaded, signal,
           key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
-            result => save.run(JSON.stringify(result), key), browserSignal));
+            result => save.run(JSON.stringify(result), key), browserSignal), false, context);
         const oneClickStopped = outcome.reason === 'one_click_signature_unverified' || outcome.reason === 'one_click_headers_invalid';
         if (oneClickStopped || outcome.reason === 'unfamiliar_web_destination') {
           const reviewed = await reviewPage(context, target, loaded, outcome);

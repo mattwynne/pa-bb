@@ -11,6 +11,11 @@ const managedKeys = ['list-unsubscribe', 'list-unsubscribe-post'] as const;
 const identityKeys = ['from', 'list-id', 'list-unsubscribe'] as const;
 type SignedHeaders = ReadonlyMap<string, string>;
 const unsubscribeLabel = /^(?:unsubscribe|opt[ -]?out)(?: from (?:this|the) (?:list|newsletter|mailing list))?[.!]?$/i;
+const groupUnsubscribeLabel = /^unsubscribe from this list[.!]?$/i;
+const broaderLinkLabel = /\b(?:manage (?:email |subscription )?preferences|unsubscribe preferences|unsubscribe from (?:all|everything))\b/i;
+const broaderScope = /\b(?:preferences|(?:all|every) (?:mailing )?(?:lists?|emails?|subscriptions?|newsletters?|communications?|messages?)|unsubscribe from (?:all|everything))\b/i;
+export const normalizeField = (key: string) => key.toLowerCase().replace(/[-_]/g, '');
+export const listFields = /^(?:list|mailinglist|newsletter|subscription|audience|group|asmgroup|topic|campaign)(?:id|name)?$/;
 const success = /^(?:you (?:have (?:successfully been|been(?: successfully)?)|are now|are already|were successfully) unsubscribed(?: from (?:this|the) (?:list|mailing list|newsletter))?|(?:successfully |already )?unsubscribed|unsubscribe successful|your subscription has been removed)[.!]?$/i;
 
 type Node = Tree.Node;
@@ -96,18 +101,30 @@ export async function renderMessage(mime: string, mailbox: string) {
   const headerWeb = [...new Set(headerLinks.map(link => httpsTarget(link)?.href).filter((link): link is string => Boolean(link)))];
   const mail = unique([...new Set(headerLinks.filter(link => /^mailto:/i.test(link)))]);
   const htmlLinks: string[] = [];
+  const groupLinks = new Set<string>();
+  const broaderLinks = new Set<string>();
   const textLinks: string[] = [];
   if (message.html && message.html.length <= 256 * 1024) {
     for (const link of visible(parse(message.html)).filter(isElement)) {
-      if (link.tagName !== 'a' || !unsubscribeLabel.test(label(link))) continue;
+      if (link.tagName !== 'a') continue;
       const href = httpsTarget(attr(link, 'href') ?? '');
-      if (href) htmlLinks.push(href.href);
+      if (!href) continue;
+      const text = label(link);
+      if (unsubscribeLabel.test(text)) htmlLinks.push(href.href);
+      if (groupUnsubscribeLabel.test(text)) groupLinks.add(href.href);
+      if (broaderLinkLabel.test(text)) broaderLinks.add(href.href);
     }
   }
   if (message.text && message.text.length <= 256 * 1024) {
     for (const match of message.text.matchAll(/^[ \t]*(?:unsubscribe|opt[ -]?out)[ \t]*:?[ \t]*(?:\([ \t]*(https:\/\/[^<>\s)]+)[ \t]*\)|<(https:\/\/[^<>\s]+)>|(https:\/\/[^<>\s]+))[ \t]*\r?$/gim)) {
       const href = httpsTarget((match[1] ?? match[2] ?? match[3])!);
       if (href) textLinks.push(href.href);
+    }
+    if (!message.html) {
+      for (const match of message.text.matchAll(/^[ \t]*(?:[-|][ \t]*)?(unsubscribe from this list|unsubscribe from all (?:emails?|mail)|manage email preferences)[ \t]*:?[ \t]*(?:\([ \t]*(https:\/\/[^<>\s)]+)[ \t]*\)|<(https:\/\/[^<>\s]+)>|(https:\/\/[^<>\s]+))[ \t]*\r?$/gim)) {
+        const href = httpsTarget((match[2] ?? match[3] ?? match[4])!);
+        if (href) (groupUnsubscribeLabel.test(match[1]!) ? groupLinks : broaderLinks).add(href.href);
+      }
     }
   }
   const deliveryHeaders = message.headers.filter(item => item.key === 'delivered-to');
@@ -133,13 +150,14 @@ export async function renderMessage(mime: string, mailbox: string) {
   // providers may wrap the same footer in different URLs in each rendition.
   const footerLinks = [...new Set(htmlLinks.length ? htmlLinks : textLinks)];
   const footer = unique(footerLinks);
+  const groupLink = unique([...groupLinks].filter(link => !broaderLinks.has(link)));
   const listWeb = oneClickUrl ?? unique(headerWeb);
   const fromHeader = header('from');
   const mailboxFrom = fromHeader && countHeader('from') === 1 ? unique(addressParser(fromHeader)) : undefined;
   const from = mailboxAddress.safeParse(mailboxFrom && 'address' in mailboxFrom ? mailboxFrom.address : undefined).data;
   const fromHost = from ? httpsTarget(`https://${from.split('@')[1]}`)?.hostname : undefined;
   return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
-    fromHost, footer, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
+    fromHost, footer, groupLink, broaderLinks, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
     // Malformed one-click metadata may still name one unambiguous page for a manual GET.
     manualListWeb: countHeader('list-unsubscribe') === 1 && httpUri && unique(headerWeb) === httpsTarget(httpUri)?.href
       ? unique(headerWeb) : undefined,
@@ -235,6 +253,9 @@ export function mailtoRequest(value: string, recipient: string) {
 }
 
 export function inspectPage(html: string, url: URL, recipient?: string, explicitForm = false) {
+  const unsupported = (formIssue: 'missing_form' | 'ambiguous_form' | 'broad_scope' | 'unsupported_encoding' |
+    'unsafe_action' | 'unsupported_controls' | 'ambiguous_submit' | 'active_content' | 'payload_limit') =>
+    ({ kind: 'browser', formIssue } as const);
   const tree = parse(html);
   const elements = visible(tree).filter(isElement);
   const structural = explicitForm ? visible(tree, true).filter(isElement) : elements;
@@ -245,21 +266,23 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
   if (blocked) return { kind: 'blocked' } as const;
   const shortConfirmation = elements.some(el => /^(?:p|h1|h2|h3)$/.test(el.tagName) && success.test(label(el)));
   const conflictingConfirmation = /if you (?:have|are)|(?:un)?successfully subscribed|could not|were not|failed|error/i;
-  const broaderScope = /preferences|(?:all|every) (?:mailing )?(?:lists?|emails?|subscriptions?|newsletters?|communications?|messages?)/i;
   if ((!explicitForm || (!forms.length && !broaderScope.test(text))) &&
       (success.test(text) || (shortConfirmation && !forms.length && !conflictingConfirmation.test(text))))
     return { kind: 'confirmed' } as const;
   const form = unique(forms);
   const method = form ? (attr(form, 'method') ?? 'get').trim().toLowerCase() : '';
-  if (!form || (explicitForm ? !elements.includes(form) || broaderScope.test(text) || /\bunsubscribe from all\b/i.test(text)
-    : /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(label(form))) ||
-    (method !== 'post' && method !== 'get') ||
-    attr(form, 'enctype') && attr(form, 'enctype') !== 'application/x-www-form-urlencoded')
-    return { kind: 'browser' } as const;
+  if (explicitForm ? broaderScope.test(text) : form && /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(label(form)))
+    return unsupported('broad_scope');
+  if (!forms.length) return unsupported('missing_form');
+  if (!form || (explicitForm && !elements.includes(form))) return unsupported('ambiguous_form');
+  if ((method !== 'post' && method !== 'get') || attr(form, 'enctype') && attr(form, 'enctype') !== 'application/x-www-form-urlencoded')
+    return unsupported('unsupported_encoding');
   const action = attr(form, 'action');
   const target = action ? httpsTarget(action, url) : url;
   if (!target || target.origin !== url.origin || structural.some(el => attr(el, 'form') !== undefined) || /<base\b/i.test(html))
-    return { kind: 'browser' } as const;
+    return unsupported('unsafe_action');
+  if (/<(?:script|iframe)\b|\sonsubmit\s*=/i.test(html) || (explicitForm && form.attrs.some(item => /^on/.test(item.name))))
+    return unsupported('active_content');
   const fields = new URLSearchParams();
   const descendants = visible(form, explicitForm).filter(isElement);
   const controls = descendants.filter(el => ['button', 'input', 'select', 'textarea', 'fieldset'].includes(el.tagName) ||
@@ -271,21 +294,31 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
     const name = attr(control, 'name');
     const value = attr(control, 'value') ?? '';
     if (!explicitForm && ['input', 'button'].includes(control.tagName) && type === 'button') continue;
-    if (control.attrs.some(item => /^form|^on|^disabled$/.test(item.name))) return { kind: 'browser' } as const;
+    if (control.attrs.some(item => /^form|^on|^disabled$/.test(item.name))) return unsupported('unsupported_controls');
+    if (explicitForm && control.tagName === 'select' && name && listFields.test(normalizeField(name))) {
+      const option = unique(visible(control, true).filter(item => isElement(item) && item.tagName === 'option'));
+      if (!option || !isElement(option) || attr(option, 'value') === undefined ||
+          attr(control, 'multiple') !== undefined || option.parentNode !== control ||
+          attr(option, 'disabled') !== undefined || !elements.includes(control) || !elements.includes(option))
+        return unsupported('unsupported_controls');
+      fields.append(name, attr(option, 'value')!);
+      continue;
+    }
     const buttonLabel = label(control) || value;
     const clearlyUnsubscribes = unsubscribeLabel.test(buttonLabel) || /^confirm unsubscribe$/i.test(buttonLabel) ||
       (!explicitForm && /^confirm$/i.test(buttonLabel) && /\bunsubscribe\b/i.test(text));
-    if (['input', 'button'].includes(control.tagName) && type === 'submit' && clearlyUnsubscribes && !submit &&
-        (!explicitForm || elements.includes(control))) submit = true;
+    if (['input', 'button'].includes(control.tagName) && type === 'submit') {
+      if (!clearlyUnsubscribes || submit || (explicitForm && !elements.includes(control))) return unsupported('ambiguous_submit');
+      submit = true;
+    }
     else if (control.tagName === 'input' && type === 'email' && name && recipient && !filled && (!value || value.toLowerCase() === recipient.toLowerCase())) {
       fields.append(name, value || recipient);
       filled = true;
       continue;
-    } else if (control.tagName !== 'input' || type !== 'hidden') return { kind: 'browser' } as const;
+    } else if (control.tagName !== 'input' || type !== 'hidden') return unsupported('unsupported_controls');
     if (name) fields.append(name, value);
   }
-  // A script may change the form's behavior or synthesize required fields.
-  if (!submit || fields.toString().length > 8192 || /<(?:script|iframe)\b|\sonsubmit\s*=/i.test(html))
-    return { kind: 'browser' } as const;
+  if (!submit) return unsupported('ambiguous_submit');
+  if (fields.toString().length > 8192) return unsupported('payload_limit');
   return { kind: 'form', method, target, fields } as const;
 }
