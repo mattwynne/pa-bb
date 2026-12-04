@@ -34,9 +34,14 @@ const ref = (kind, title) => {
 const area = ref('area', fixtures.area);
 const project = ref('project', fixtures.project);
 const nextProject = ref('project', fixtures.nextProject);
+const replyUrl = 'https://example.com/message';
+const excerpt = 'Can you confirm the details for our visit? [Quoted email text](https://example.com/quoted)';
 const example = index => ({
-  context: index === 2 ? 'The Area already coordinates the volunteer team. The venue still needs a project.' :
+  context: [
+    `A reply arrived. [Read the reply](${replyUrl})`,
+    'The Area already coordinates the volunteer team. The venue still needs a project.',
     'The project note confirms that volunteers arrive at 9:30 and use the loading entrance.',
+  ][index - 1],
   sender: fixtures.sender, area, ...(index === 2 ? { create: { title: nextProject.title, expectedId: nextProject.id } } : { project }),
   action: { title: ['Send the volunteer rota', 'Book a venue tour', 'Confirm the loading entrance and arrival time'][index - 1],
     destination: index === 2 ? 'area' : 'project', context: 'Email', due: '2026-12-12' },
@@ -193,7 +198,8 @@ async function agent() {
           const requestId = chat[1];
           const revise = prompt.endsWith('Add a note about the room key.');
           const approve = prompt.endsWith('I approve the checked choices and archive.');
-          text = revise ? 'I added the room key to the draft.' : approve ? 'Approved and queued.' : 'The project note says 9:30.';
+          text = revise ? 'I added the room key to the draft.' : approve ? 'Approved and queued.' :
+            'The project note says 9:30. [Read the project note](https://example.com/project)';
           const value = example(3);
           value.draft.body += ' We will collect the room key at the front desk.';
           await tool(bridge, 'inbox_review_chat_reply', { requestId, text,
@@ -328,7 +334,7 @@ export default bb => {
         const row = rowById.get(input.emailId);
         const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
         const messages = [wrap(row.emailId, row.emailId === 'Mpitch'
-          ? 'We sell generic marketing services. Would you like a demo?' : 'Can you confirm the details for our visit?')];
+          ? 'We sell generic marketing services. Would you like a demo?' : ${JSON.stringify(excerpt)})];
         if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week. ' +
           'Please confirm the shift lead and the arrival time for each team. '.repeat(8)));
         if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
@@ -464,11 +470,22 @@ export default bb => {
     await page.getByText(/1 left for review because the rule match was unclear/).waitFor();
     assert.equal(await deck.getByRole('heading', { name: 'Generic unsolicited service pitch' }).count(), 0);
     await page.getByRole('link', { name: fixtures.area }).waitFor();
+    const contextLink = deck.getByRole('link', { name: 'Read the reply', exact: true });
+    await contextLink.waitFor();
+    assert.equal(await contextLink.getAttribute('href'), replyUrl);
+    await deck.getByText('A reply arrived. Read the reply', { exact: true }).waitFor();
+    await deck.getByText(excerpt, { exact: true }).waitFor();
+    assert.equal(await deck.getByRole('link', { name: 'Quoted email text' }).count(), 0);
     assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
     assert.equal(await page.getByLabel('Chat about this').count(), 1);
     await page.getByRole('button', { name: 'Start voice input' }).waitFor();
     await page.getByRole('button', { name: 'Send', exact: true }).locator('svg').waitFor();
     await page.setViewportSize({ width: 390, height: 600 });
+    await page.context().route(replyUrl, route => route.fulfill({ body: 'Synthetic reply destination' }));
+    const [openedReply] = await Promise.all([page.context().waitForEvent('page'), contextLink.press('Enter')]);
+    await openedReply.getByText('Synthetic reply destination').waitFor();
+    assert.equal(openedReply.url(), replyUrl);
+    await openedReply.close();
     await page.getByRole('link', { name: 'Open original in Fastmail' }).focus();
     await page.keyboard.press('Tab');
     await page.getByText('2 messages in this conversation').and(page.locator(':focus')).waitFor();
@@ -513,7 +530,10 @@ export default bb => {
     const { personalProject } = await fetch(base + '/api/v1/sidebar-bootstrap').then(response => response.json());
     await cli('thread', 'spawn', '--project', personalProject.id, '--new-environment', 'personal', '--provider', 'acp-inbox-review',
       '--title', 'Synthetic owner Review tool check', '--prompt', 'Check current review and ask what time the note gives.', '--json');
-    await page.getByText('The project note says 9:30.').waitFor();
+    const chatReply = deck.getByRole('status').filter({ hasText: 'The project note says 9:30.' });
+    const noteLink = chatReply.getByRole('link', { name: 'Read the project note', exact: true });
+    await noteLink.waitFor();
+    assert.equal(await noteLink.getAttribute('href'), 'https://example.com/project');
     const chat = page.getByLabel('Chat about this');
     await chat.fill('Add a note about the room key.');
     await chat.press('Enter');

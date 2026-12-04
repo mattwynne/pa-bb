@@ -1,7 +1,7 @@
 import React, { useId, useState } from 'react';
 import {
   experimental_describePromptMention, experimental_Icon as Icon, experimental_PromptMentionIcon as PromptMentionIcon,
-  experimental_VoiceInputTextarea as VoiceInputTextarea, UrlLink,
+  experimental_VoiceInputTextarea as VoiceInputTextarea, Markdown, UrlLink,
 } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { ChoiceId, deckRpc, gtdTarget, proposal } from './deck-contract.ts';
@@ -91,7 +91,9 @@ function ChatAboutThis({ pending, reply, disabled, send }: {
         <Icon name="CornerDownLeft" aria-hidden="true" />
       </button>
     </div>
-    <div role="status" className="deck-chat-reply">{pending ? 'Waiting for a reply…' : reply}</div>
+    <div role="status" className="deck-chat-reply">
+      {pending ? 'Waiting for a reply…' : reply && <Markdown className="deck-markdown" content={reply} />}
+    </div>
   </form>;
 }
 
@@ -121,7 +123,7 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
       {area && <GtdMention target={area} />}
       {project && <GtdMention target={project} />}
     </div>}
-    <p>{proposal.context}</p>
+    <Markdown className="deck-markdown" content={proposal.context} />
     <div className="deck-checklist">
       {(create || action || draft) && <fieldset disabled={disabled} aria-label="Actions">
         {create && <ChecklistItem label="Create a GTD project" checked={projectOn} onChange={() => toggle('project')}>
