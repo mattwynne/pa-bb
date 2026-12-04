@@ -583,11 +583,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const total = session.discovery?.total ?? 0;
       if (loaded?.rules.some(rule => rule.action === 'archive') && startup.screened < total) {
         save((_live, progress) => { progress.stage = 'screening'; progress.total = total; });
-        await cleanup.screen(target, loaded, signal, startup.screened, (change, archivedId) => save((live, progress) => {
-          if (archivedId) {
-            const item = live.items.find(row => row.emailIds.includes(archivedId));
+        await cleanup.screen(target, loaded, signal, startup.screened, (change, archived) => save((live, progress) => {
+          if (archived) {
+            const item = live.items.find(row => row.emailIds.includes(archived.emailId));
             if (item) {
-              applyMembership(item, item.emailIds.filter(id => id !== archivedId), false);
+              applyMembership(item, item.emailIds.filter(id => id !== archived.emailId), false);
+              (progress.automaticArchives ??= []).push(archived);
               progress.archived++;
             }
           }

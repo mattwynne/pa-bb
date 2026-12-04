@@ -205,7 +205,7 @@ test('startup reserves only the selected account and mailbox, including across r
         return;
       }
       h.inFolder.delete('M2');
-      report({}, 'M2');
+      report({}, { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' });
       report({ screened: 116 });
     },
   });
@@ -218,11 +218,17 @@ test('startup reserves only the selected account and mailbox, including across r
   await h.restart();
   await h.until(() => h.threads.has('T1'));
   assert.equal(h.view().startup.archived, 1);
+  assert.deepEqual(h.view().startup.automaticArchives, [
+    { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' },
+  ]);
   assert.equal(h.threads.has('T2'), false);
   assert.equal(screens, 2);
   await h.prepare();
   assert.equal(h.view().current, 'T1');
   await h.until(() => h.view().startup.stage === 'done');
+  await h.restart();
+  assert.equal(h.view().startup.automaticArchives.length, 1);
+  assert.equal(h.view().current, 'T1');
   assert.ok(!h.deck.owns(scope.accountId, 'Tunknown', 'Munknown', [scope.mailboxId]));
   await h.deck.dispose();
 });

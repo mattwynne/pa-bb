@@ -14,7 +14,8 @@ const rule = { text, hash, headings: ['When it matches', 'What to do'].map(title
     'match-to': 'owner@example.test', 'match-attachment-extension': 'pdf' } };
 
 function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', prior = '', malformed = false,
-  changed = false, recipients = [{ email: 'OWNER@example.test' }], attachments = [{ name: 'Pitch.PDF' }] } = {}) {
+  changed = false, recipients = [{ email: 'OWNER@example.test' }], attachments = [{ name: 'Pitch.PDF' }],
+  recovered, membership } = {}) {
   const events = [];
   const logs = [];
   let mailReads = 0;
@@ -34,6 +35,10 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
       return schema.parse({ operationId: input.operationId, outcome: save });
     },
     mail: async (method, input, schema) => {
+      if (method === 'inboxZeroReviewMetadata') {
+        assert.deepEqual(input, { accountId: target.accountId, mailboxId: target.mailboxId, emailIds: ['Mpitch'], skim: true });
+        return schema.parse({ rows: [membership] });
+      }
       const metadataOnly = method === 'inboxZeroStandingMetadata';
       events.push(metadataOnly ? 'metadata' : 'mail');
       assert.ok(metadataOnly || method === 'inboxZeroEvidence');
@@ -54,7 +59,7 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
       events.push('archive');
       return { status: archive };
     },
-    recover: async () => undefined,
+    recover: async () => recovered,
     serialize: work => work(),
     diagnose: (...fields) => logs.push(fields),
   });
@@ -62,14 +67,16 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
   return { events, logs, async run() {
     const loaded = await cleanup.load(target, signal);
     const progress = [];
-    await cleanup.screen(target, loaded, signal, 0, (change, archivedId) => progress.push({ ...change, archivedId }));
+    await cleanup.screen(target, loaded, signal, 0, (change, archived) => progress.push({ ...change, archived }));
     return progress;
   } };
 }
 
 test('interactive preview rule applies only after confirmed pending save and a fresh exact read', async () => {
   const f = fixture({ prior: '- Mpitch · preview only' });
-  assert.ok((await f.run()).some(step => step.archivedId === 'Mpitch'));
+  assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []), [
+    { emailId: 'Mpitch', subject: 'Pitch', ruleTitle: 'Pitches' },
+  ]);
   assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', 'archive', 'outcome']);
 });
 
@@ -85,10 +92,27 @@ test('scope, missing hard-filter evidence, journal conflict, and provider uncert
     const f = fixture(options);
     const progress = await f.run();
     assert.deepEqual(f.events, events);
-    assert.ok(progress.every(step => !step.archivedId));
+    assert.ok(progress.every(step => !step.archived));
     if (count) assert.equal(progress.at(-1)[count], 1);
   }
   const malformed = fixture({ malformed: true });
   await assert.rejects(malformed.run(), /Malformed rule inventory/);
   assert.deepEqual(malformed.events, []);
+});
+
+test('recovery reports the exact archived message only after membership verification', async () => {
+  const operationId = '23bab7de-6aeb-471a-b239-d0a55d848c69';
+  const prior = '- Mpitch · ' + operationId + ' · execution pending';
+  const recovered = { status: 'confirmed', operationId, journal: { vaultId: 'synthetic', path: 'Journal/2026-12-04 Inbox Zero.md' } };
+  const membership = { emailId: 'Mpitch', conversationId: 'Tpitch', inFolder: false };
+  for (const skim of [{ subject: 'Recovered pitch' }, undefined]) {
+    const f = fixture({ prior, recovered, membership: { ...membership, skim } });
+    assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []),
+      [{ emailId: 'Mpitch', subject: skim?.subject ?? '' }]);
+    assert.deepEqual(f.events, ['outcome']);
+  }
+  const f = fixture({ prior, recovered, membership: { ...membership, inFolder: true } });
+  const progress = await f.run();
+  assert.ok(progress.every(step => !step.archived));
+  assert.equal(progress.at(-1).blocked, 1);
 });

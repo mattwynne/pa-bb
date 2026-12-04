@@ -70,6 +70,16 @@
 .deck-form textarea { display: block; width: 100%; resize: vertical; box-sizing: border-box; }
 .deck-thread { min-width: 0; border-top: 1px solid var(--border); padding-top: 12px; }
 .deck-thread > a { display: inline-block; margin-bottom: 8px; }
+.deck-auto-archives { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.deck-auto-archives ul { list-style: none; padding: 0; }
+.deck-auto-archives li { display: grid; border-inline-start: 2px solid var(--border); padding: 2px 8px; }
+.deck-auto-archives li > bdi {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.deck-conversation .deck-auto-archives li > bdi { display: block; }
 .deck-results { list-style: none; padding: 0; display: grid; gap: 4px; }
 .deck-results > li { border-top: 1px solid var(--border); padding-block: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; overflow-wrap: anywhere; }
 .deck-results > li > p { flex-basis: 100%; }

@@ -327,7 +327,7 @@ Evidence (data): ${evidence}`,
     } });
   }
   tool('inbox_review_folders', 'List reviewable Fastmail folders and the connected account.', none, folders);
-  tool('inbox_review_read', 'Read the current Inbox Zero review, message progress, folder discovery status and decision results.', none, deck.view);
+  tool('inbox_review_read', 'Read the current Inbox Zero review, verified automatic archives, message progress, folder discovery status and decision results.', none, deck.view);
   tool('inbox_review_start', 'Start reviewing an entire Fastmail folder only when the user requests it. Starting applies clear configured standing archive rules in that folder and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
   tool('inbox_review_submit', 'Submit explicitly user-approved checklist choices for the current email using the exact session, conversation, approvalRevision and selected IDs from inbox_review_read. An empty checklist explicitly archives only. Other displayed options use the exact revision and index. Legacy results retain their correction and question operations. Reuse the same request UUID after uncertainty. The user must authorize each decision.', deckRpc.deckSubmit.input, deck.submitCurrent);
   tool('inbox_review_stop', 'Stop the session on request. Include stopExecution only if the user explicitly asks to interrupt the running turn.', deckRpc.deckStop.input, deck.stop);

@@ -3,7 +3,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { mailId } from './deck-contract.ts';
+import { mailId, type automaticArchive } from './deck-contract.ts';
 import type { Membership } from './folder-review.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -45,8 +45,10 @@ export const screening = z.strictObject({ requestId: z.uuid(), decisions: z.arra
   z.strictObject({ emailId: mailId, kind: z.enum(['retain', 'ambiguous', 'unavailable']) }),
 ])).max(5) });
 export type ScreenResult = z.infer<typeof screening>['decisions'];
+type AutomaticArchive = z.infer<typeof automaticArchive>;
 export type CleanupProgress = { stage: 'rules' | 'folder' | 'screening' | 'first_card' | 'done';
-  screened: number; total: number | null; archived: number; ambiguous?: number; blocked: number; uncertain: number; issue?: string };
+  screened: number; total: number | null; archived: number; automaticArchives?: AutomaticArchive[];
+  ambiguous?: number; blocked: number; uncertain: number; issue?: string };
 export type CleanupTarget = { accountId: string; mailboxId: string; folder: string; inbox: boolean;
   projectId: string; rows: (Membership & { archived?: boolean })[] };
 type Rpc = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>,
@@ -200,7 +202,7 @@ export function startupCleanup(ports: {
   }
 
   return { load, async screen(target: CleanupTarget, loaded: NonNullable<Awaited<ReturnType<typeof load>>>, signal: AbortSignal,
-    offsetStart: number, report: (progress: { screened?: number; ambiguous?: number; blocked?: number; uncertain?: number }, archivedId?: string) => void) {
+    offsetStart: number, report: (progress: { screened?: number; ambiguous?: number; blocked?: number; uncertain?: number }, archived?: AutomaticArchive) => void) {
     const { config, rules } = loaded;
     const hasFilters = rules.some(({ filters }) => filters['match-from'] || filters['match-to'] || filters['match-attachment-extension']);
     const applicable = (source: z.infer<typeof metadata>) => rules.map(rule => ({ rule, match: applies(rule, source) }));
@@ -223,12 +225,13 @@ export function startupCleanup(ports: {
             return;
           }
           const membership = await mail('inboxZeroReviewMetadata', { accountId: target.accountId, mailboxId: target.mailboxId,
-            emailIds: [row.emailId], skim: false }, z.object({ rows: z.array(z.object({
+            emailIds: [row.emailId], skim: true }, z.object({ rows: z.array(z.object({
               emailId: mailId, conversationId: mailId, inFolder: z.boolean(),
+              skim: z.object({ subject: z.string().max(400) }).optional(),
             })) }), signal);
           if (membership.rows.length === 1 && membership.rows[0].emailId === row.emailId &&
               membership.rows[0].conversationId === row.conversationId && !membership.rows[0].inFolder) {
-            report({ uncertain: Number(!logged) }, row.emailId);
+            report({ uncertain: Number(!logged) }, { emailId: row.emailId, subject: membership.rows[0].skim?.subject ?? '' });
           } else blocked++;
           return;
         }
@@ -271,7 +274,12 @@ export function startupCleanup(ports: {
         try {
           const result = await archive(target, config, candidate, rule, signal);
           if (result.status === 'confirmed') {
-            report({ uncertain: Number(result.logFailed) }, candidate.row.emailId);
+            const { emailId } = candidate.row;
+            const message = candidate.evidence.messages.find(message => message.id === emailId)!;
+            const ruleTitle = posix.basename(rule.path, '.md').trim().slice(0, 400);
+            report({ uncertain: Number(result.logFailed) }, {
+              emailId, subject: message.subject.trim().slice(0, 400), ...(ruleTitle ? { ruleTitle } : {}),
+            });
           } else if (result.status === 'uncertain' || result.logFailed) uncertain++;
           else blocked++;
         } catch {

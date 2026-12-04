@@ -16,6 +16,26 @@ const labels: Record<Row['status'], string> = {
   queued: 'Queued', working: 'Working', done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved during review',
 };
 
+function AutomaticArchives({ startup, showResults }: { startup: NonNullable<Session['startup']>; showResults: boolean }) {
+  const outcomes = startup.automaticArchives ?? [];
+  const visible = showResults ? outcomes : outcomes.slice(-2);
+  const earlier = outcomes.length - visible.length;
+  const missing = startup.archived - outcomes.length;
+  return <section className="deck-auto-archives" aria-label="Automatic archives">
+    <p className="deck-muted" role="status">{startup.archived} archived by standing rules.
+      {earlier > 0 && <> {earlier} more in Results.</>}
+    </p>
+    {visible.length > 0 && <ul aria-live="polite" aria-relevant="additions">
+      {visible.map(({ emailId, subject, ruleTitle }) => <li key={emailId}>
+        <bdi>{subject.trim() || '(No subject)'}</bdi>
+        <small className="deck-muted">Automatically archived{ruleTitle && <> · <bdi>{ruleTitle}</bdi></>}</small>
+      </li>)}
+    </ul>}
+    {missing > 0 && (showResults || outcomes.length === 0) &&
+      <p className="deck-muted">Subject details are unavailable for {missing} {missing === 1 ? 'archive' : 'archives'}.</p>}
+  </section>;
+}
+
 function reviewActivity(session: Session, hasCurrent: boolean) {
   const { phase, startup, progress, rows, lane } = session;
   const preparing = rows.some(row => row.status === 'preparing');
@@ -249,14 +269,15 @@ function ReviewPanel() {
           {startup.uncertain > 0 && <>{startup.uncertain} {startup.uncertain === 1 ? 'archive or decision log outcome is' : 'archive or decision log outcomes are'} unconfirmed. {!startupWorking && 'Check the Obsidian decision log.'}</>}
           {startupWorking && 'Review is still getting ready.'}
         </p>}
-      {startup && (startup.archived > 0 || Boolean(startup.ambiguous)) && <p className="deck-muted">
-        {startup.archived > 0 && <>{startup.archived} archived by standing rules.</>}
-        {Boolean(startup.ambiguous) && <> {startup.ambiguous} left for review because the rule match was unclear.</>}
+      {!showResults && startup && startup.archived > 0 && <AutomaticArchives startup={startup} showResults={false} />}
+      {Boolean(startup?.ambiguous) && <p className="deck-muted">
+        {startup?.ambiguous} left for review because the rule match was unclear.
       </p>}
       {showResults && <section aria-label="Results" className="deck-conversation">
         <h3 ref={inspected ? undefined : title} tabIndex={-1}>Results</h3>
         {progress && progress.moved > 0 && <p>{session.reviewed} reviewed · {progress.moved} moved during review</p>}
-        {!session.results.length && !session.rows.some(item => item.status === 'blocked') && <p>No decision results.</p>}
+        {startup && startup.archived > 0 && <AutomaticArchives startup={startup} showResults />}
+        {!startup?.archived && !session.results.length && !session.rows.some(item => item.status === 'blocked') && <p>No decision results.</p>}
         <ul className="deck-results" aria-live="polite" aria-relevant="additions">
           {session.results.map(result => {
             const item = session.rows.find(item => item.conversationId === result.conversationId);
@@ -285,7 +306,8 @@ function ReviewPanel() {
         {!row && session.phase === 'stopped' && !background && <p>Resume when you’re ready to continue.</p>}
         {!row && session.phase !== 'stopped' && needsFollowUp && <p>Open Results to follow up on messages that need attention.</p>}
         {!row && session.phase === 'complete' && !needsFollowUp &&
-          <p>{(progress?.total ?? session.rows.length) === (startup?.archived ?? 0) ? 'No emails to review in this folder.'
+          <p>{(progress?.total ?? session.rows.length) === (startup?.archived ?? 0)
+            ? startup?.archived ? 'Standing rules archived every email in this review.' : 'No emails to review in this folder.'
             : 'Open Results for completed decisions.'}</p>}
         {row?.detail && <p role="status">{row.detail}</p>}
         {structured && <ReviewCard key={structured.row.approvalRevision} {...structured}

@@ -91,6 +91,9 @@ const row = z.object({
   mail: mailCard.optional(), approvalRevision: id.optional(),
   previousChat: z.object({ text: instruction, reply: instruction.optional(), interrupted: z.boolean() }).optional(),
 });
+export const automaticArchive = z.object({
+  emailId: mailId, subject: z.string().max(400), ruleTitle: z.string().max(400).optional(),
+});
 const view = z.object({
   revision: z.number(),
   session: z.object({
@@ -108,6 +111,7 @@ const view = z.object({
     startup: z.object({
       stage: z.enum(['rules', 'folder', 'screening', 'first_card', 'done']),
       screened: z.number(), total: z.number().nullable(), archived: z.number(), ambiguous: z.number().optional(), blocked: z.number(), uncertain: z.number(),
+      automaticArchives: z.array(automaticArchive).optional(),
       issue: z.string().optional(), settling: z.boolean(),
     }).optional(),
     results: z.array(report.extend({ requestId: id, conversationId: mailId })),

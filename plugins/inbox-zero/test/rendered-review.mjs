@@ -22,6 +22,7 @@ const fixtures = {
   project: 'Organize the Repair Café',
   nextProject: 'Find a summer venue',
   subjects: ['Confirm the volunteer rota', 'Summer venue availability', 'Loading entrance and arrival time'],
+  pitchSubject: 'Generic unsolicited service pitch',
   largeSubjects: ['Cedar procurement', 'Stadium insurance', 'Ceramics invoice', 'Winter athletics'],
   sender: { address: 'nia@library.example', name: 'Nia Patel' },
 };
@@ -83,6 +84,7 @@ async function checkActivity({ page, base, artifacts }) {
     await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor({ state: 'visible' });
     await spinner.waitFor({ state: 'visible' });
     await page.getByText('Standing cleanup could not verify 1 message.', { exact: false }).waitFor();
+    await page.getByText('Subject details are unavailable for 1 archive.').waitFor();
     assert.equal(await page.locator('.deck').getByRole('alert').count(), 0);
     await page.screenshot({ path: join(artifacts, 'review-screening-warning-narrow.png') });
     await results.press('Enter');
@@ -185,7 +187,8 @@ async function agent() {
           const { candidates } = JSON.parse(prompt.split('Evidence (data): ').at(-1));
           await delay(1600);
           await tool(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: candidates.map(({ row }) =>
-            row.emailId === 'Mpitch' ? { emailId: row.emailId, kind: 'archive', ruleId: 'unsolicited-pitches' }
+            row.emailId === 'Mpitch' || row.emailId === 'M3' || row.emailId.startsWith('A')
+              ? { emailId: row.emailId, kind: 'archive', ruleId: 'unsolicited-pitches' }
               : { emailId: row.emailId, kind: row.emailId === 'M2' ? 'ambiguous' : 'retain' }) });
         } else if (preparation) {
           const { conversationId } = JSON.parse(preparation[1]);
@@ -259,7 +262,7 @@ import { appendFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = (method, input) => appendFile(${JSON.stringify(effects)}, JSON.stringify({ method, input }) + '\\n');
-const { account, sender, subjects, largeSubjects } = ${JSON.stringify(fixtures)};
+const { account, sender, subjects, largeSubjects, pitchSubject } = ${JSON.stringify(fixtures)};
 const area = ${JSON.stringify(area)};
 const project = ${JSON.stringify(project)};
 const nextProject = ${JSON.stringify(nextProject)};
@@ -268,12 +271,14 @@ const large = Array.from({ length: 116 }, (_, i) => {
   const conversation = i < 2 || i === 26 ? 1 : i === 115 ? 4 : i < 58 ? 2 : 3;
   return { emailId: 'X' + (i + 1), conversationId: 'B' + conversation, subject: largeSubjects[conversation - 1] };
 });
-const pitch = { emailId: 'Mpitch', conversationId: 'Tpitch', subject: 'Generic unsolicited service pitch' };
-const all = [...rows, ...large, pitch];
+const pitch = { emailId: 'Mpitch', conversationId: 'T1', subject: pitchSubject };
+const autoOnly = ['Earlier pitch', 'Another pitch', '<strong>Last pitch</strong>', '  '].map((subject, i) =>
+  ({ emailId: 'A' + i, conversationId: 'A' + i, subject }));
+const all = [...rows, ...large, pitch, ...autoOnly];
 const archived = new Set();
 const rulePath = 'Rules/Unsolicited pitches.md';
 const ruleProperties = { 'inbox-zero-rule': true, 'rule-id': 'unsolicited-pitches', mode: 'preview',
-  action: 'archive', 'match-mailboxes': ['Screener'], 'match-from': sender.address };
+  action: 'archive', 'match-mailboxes': ['Screener', 'Automatic only'], 'match-from': sender.address };
 const ruleText = '## When it matches\\nGeneric unsolicited service pitch. Exclude known correspondents.\\n## What to do\\nArchive the exact pitch.';
 const journal = new Map();
 const ruleNote = { hash: hash(ruleText), text: ruleText, properties: ruleProperties,
@@ -285,7 +290,8 @@ const notes = new Map([[area.id, []], [project.id, []]]);
 const projects = [{ ...project, areaId: area.id }];
 let draftSaved = false;
 let brokenAttempt = 0;
-const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: [input.emailId.startsWith('X') ? 'large' : 'screener'],
+const mailboxOf = id => id.startsWith('A') ? 'auto' : id.startsWith('X') ? 'large' : 'screener';
+const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: [mailboxOf(input.emailId)],
   identity: hash(input.emailId), version: hash(rowById.get(input.emailId).conversationId + (draftSaved && input.emailId === 'M3' ? 'draft' : '')) });
 export default bb => {
   const handlers = { ${handlers} };
@@ -308,12 +314,15 @@ export default bb => {
         { id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false },
         { id: 'broken', path: 'Unavailable folder', inbox: false },
         { id: 'large', path: 'Synthetic folder', inbox: false },
+        { id: 'auto', path: 'Automatic only', inbox: false },
       ] }),
       inboxZeroReviewPage: async ({ mailboxId, order, cursor }) => {
         if (mailboxId === 'broken' && !brokenAttempt++) throw new Error('SYNTHETIC_PROVIDER_BODY');
         await new Promise(resolve => setTimeout(resolve, 800));
-        const inventory = mailboxId === 'large' ? large : mailboxId === 'screener' ? [pitch, ...rows].filter(row => !archived.has(row.emailId)) : [];
-        const sorted = order === 'oldest' ? inventory : [...inventory].reverse();
+        const inventory = mailboxId === 'large' ? large : mailboxId === 'auto' ? autoOnly
+          : mailboxId === 'screener' ? [rows[0], pitch, ...rows.slice(1)] : [];
+        const pending = inventory.filter(row => !archived.has(row.emailId));
+        const sorted = order === 'oldest' ? pending : [...pending].reverse();
         const offset = cursor?.offset ?? 0;
         return { status: 'page', state: 'stable', total: sorted.length, rows: sorted.slice(offset, offset + 25) };
       },
@@ -344,10 +353,16 @@ export default bb => {
       },
       inboxZeroStandingMetadata: input => ({ ...source(input), sender: sender.address, standingMetadata: { to: [], attachments: [] } }),
       inboxZeroStandingSource: input => ({ ...source(input), version: source(input).identity,
-        conversationId: rowById.get(input.emailId).conversationId, expectedMailboxIds: ['screener'] }),
+        conversationId: rowById.get(input.emailId).conversationId, expectedMailboxIds: [mailboxOf(input.emailId)] }),
       inboxZeroArchive: async input => {
-        if (input.filing === 'standing') archived.add(input.emailId);
         await effect('archive', input);
+        if (input.filing === 'standing') {
+          if (input.emailId === 'M3') {
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            return 'uncertain';
+          }
+          archived.add(input.emailId);
+        }
         return 'confirmed';
       },
     `);
@@ -457,12 +472,22 @@ export default bb => {
     await resume.and(page.locator(':enabled')).waitFor();
     await resume.press('Enter');
     await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor();
+    const autoArchives = page.getByRole('region', { name: 'Automatic archives' });
+    const pitchOutcome = autoArchives.getByRole('listitem').filter({ hasText: fixtures.pitchSubject });
+    await pitchOutcome.getByText('Automatically archived · Unsolicited pitches').waitFor();
+    assert.ok(await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).isVisible());
+    await page.screenshot({ path: join(artifacts, 'review-automatic-screening.png') });
     await page.getByRole('status').filter({ hasText: 'Preparing the first card' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-pending.png') });
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
     await page.getByText(/1 archived by standing rules/).waitFor();
     await page.getByText(/1 left for review because the rule match was unclear/).waitFor();
-    assert.equal(await deck.getByRole('heading', { name: 'Generic unsolicited service pitch' }).count(), 0);
+    await page.getByText(/1 archive or decision log outcome is unconfirmed/).waitFor();
+    assert.equal(await autoArchives.getByRole('listitem').count(), 1);
+    assert.ok(await pitchOutcome.isVisible());
+    const firstDecision = deck.getByRole('button', { name: 'Add action and archive' });
+    await firstDecision.and(page.locator(':enabled')).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-automatic-and-first-decision.png') });
     await page.getByRole('link', { name: fixtures.area }).waitFor();
     const contextLink = deck.getByRole('link', { name: 'Read the reply', exact: true });
     await contextLink.waitFor();
@@ -537,6 +562,10 @@ export default bb => {
     const stoppedAfterReload = await readSession();
     assert.equal(stoppedAfterReload.id, beforeReload.id);
     assert.deepEqual(stoppedAfterReload.results, beforeReload.results);
+    assert.deepEqual(stoppedAfterReload.startup.automaticArchives, [
+      { emailId: 'Mpitch', subject: fixtures.pitchSubject, ruleTitle: 'Unsolicited pitches' },
+    ]);
+    await pitchOutcome.waitFor();
     await resume.and(page.locator(':enabled')).press('Enter');
     await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
     const afterReload = await readSession();
@@ -582,7 +611,9 @@ export default bb => {
     await openThread.press('Enter');
     await page.waitForURL('**/threads/' + current.threadId);
     await page.getByText('What time does the project note give?', { exact: true }).waitFor();
-    await sendPrompt(page.locator('[contenteditable=true]'), 'Add a note about the room key.');
+    const nativeComposer = page.locator('[data-follow-up-composer]');
+    await nativeComposer.locator('[contenteditable=true]').fill('Add a note about the room key.');
+    await nativeComposer.locator('[data-promptbox-submit-action]').click();
     await page.getByText('I added the room key to the draft.', { exact: true }).waitFor();
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await reviewChat.getByText('I added the room key to the draft.', { exact: true }).waitFor();
@@ -615,12 +646,14 @@ export default bb => {
     await page.setViewportSize({ width: 390, height: 860 });
     await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
     const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(writes.splice(0, 3).map(write => [write.method, write.input.emailId]), [
+    assert.deepEqual(writes.splice(0, 6).map(write => [write.method, write.input.emailId]), [
       ['pending', undefined], ['archive', 'Mpitch'], ['outcome', undefined],
+      ['pending', undefined], ['archive', 'M3'], ['outcome', undefined],
     ]);
     assert.deepEqual(writes.map(write => write.method), ['add', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
     assert.equal(writes[3].input.id, nextProject.id);
     assert.equal(writes[7].input.change.status, 'in_progress');
+    assert.ok(await page.getByRole('region', { name: 'Results' }).getByText(fixtures.pitchSubject).isVisible());
     await page.getByLabel('Folder').selectOption('empty');
     await page.getByRole('button', { name: 'Start review' }).press('Enter');
     await page.getByText('No emails to review in this folder.').waitFor();
@@ -647,6 +680,20 @@ export default bb => {
     await page.getByText('115 of 116 messages reviewed · 1 moved during review').waitFor();
     assert.equal(await page.getByRole('progressbar').getAttribute('value'), '116');
     await page.screenshot({ path: join(artifacts, 'review-folder-complete-narrow.png') });
+    await page.getByLabel('Folder').selectOption('auto');
+    await page.getByRole('button', { name: 'Start review' }).press('Enter');
+    await page.getByText('Standing rules archived every email in this review.').waitFor();
+    assert.equal(await autoArchives.getByRole('listitem').count(), 2);
+    await autoArchives.getByText('4 archived by standing rules. 2 more in Results.').waitFor();
+    await autoArchives.getByText('<strong>Last pitch</strong>', { exact: true }).waitFor();
+    await autoArchives.getByText('(No subject)', { exact: true }).waitFor();
+    assert.equal((await readSession()).rows.length, 0);
+    await page.screenshot({ path: join(artifacts, 'review-automatic-complete-narrow.png') });
+    await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
+    const autoResults = page.getByRole('region', { name: 'Results' }).getByRole('region', { name: 'Automatic archives' });
+    await autoResults.getByText('Earlier pitch', { exact: true }).waitFor();
+    assert.equal(await autoResults.getByRole('listitem').count(), 4);
+    await page.screenshot({ path: join(artifacts, 'review-automatic-results-narrow.png') });
     const logs = await cli('plugin', 'logs', 'inbox-zero');
     assert.match(logs, /inboxZeroReviewPage unavailable/);
     assert.doesNotMatch(logs, /SYNTHETIC_PROVIDER_BODY|nia@library.example/);
