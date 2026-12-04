@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useBbNavigate, useRpc, type PluginNavPanelProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { folderNames, historyRpc } from './history-contract.ts';
@@ -6,7 +6,7 @@ import { FolderGraph, type FolderSamples } from './folder-graph.tsx';
 import { flowRpc, type Flow, type FlowBounds } from './flow-contract.ts';
 import { customDates, defaultSelection, exactVancouver, parseSelection, selectionPath, type Selection } from './flow-range.ts';
 import { historyBounds, historyRanges, vancouverDate } from './vancouver.ts';
-import type { Folder } from './history-chart.ts';
+import { previousPeriod, type Folder } from './history-chart.ts';
 
 const rangeKey = 'inbox-zero/history/range';
 const quantity = new Intl.NumberFormat('en-CA', { maximumFractionDigits: 1 });
@@ -129,9 +129,11 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
   const now = catalog?.now ?? Date.now();
   const bounds = selection.kind === 'custom' ? selection.bounds : historyBounds(selection.range, now, series?.first ?? now);
   const { from, to } = bounds;
+  const range = selection.kind === 'preset' ? selection.range : 'Custom';
+  const prior = useMemo(() => previousPeriod(range, { from, to }), [range, from, to]);
   const source = series?.id;
   const key = [source, from, to].join('/');
-  const history = useFolderSamples(rpc, series, currentPath, bounds, historyAttempt);
+  const history = useFolderSamples(rpc, series, currentPath, bounds, prior?.from ?? from, historyAttempt);
   useEffect(() => {
     if (!source) return;
     let active = true;
@@ -179,8 +181,8 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     </>}
     {history && !samples && <ReadError message="Could not load folder history." retry={() => setHistoryAttempt(value => value + 1)} />}
     {series && !history && <p role="status">Loading folder observations…</p>}
-    {samples && (samples.length ? <FolderGraph key={source + '/' + currentPath}
-      samples={samples} bounds={bounds} range={selection.kind === 'preset' ? selection.range : 'Custom'}
+    {samples && (samples.some(sample => sample.capturedAt >= from && sample.capturedAt < to)
+      ? <FolderGraph key={source + '/' + currentPath} samples={samples} bounds={bounds} range={range} prior={prior}
       shown={shown} setShown={setShown} select={next => {
         choose({ kind: 'custom', bounds: next });
         customButton.current?.focus();
@@ -208,40 +210,55 @@ function ReadError({ message, retry }: { message: string; retry: () => void }) {
 }
 
 function useFolderSamples(rpc: ReturnType<typeof useRpc<typeof historyRpc>>, series: Series | undefined,
-  path: string, { from, to }: FlowBounds, attempt: number) {
+  path: string, { from, to }: FlowBounds, firstNeeded: number, attempt: number) {
   const cache = useRef<{ identity: string; from: number; to: number; samples: FolderSamples }>(undefined);
   const [result, setResult] = useState<{ key: string; samples?: FolderSamples }>();
   const source = series?.id;
   const identity = [source, series?.first, series?.archiveAsOf, series?.archiveOffset].join('/');
+  const start = Math.max(firstNeeded, series?.first ?? firstNeeded);
   const end = Math.min(to, (series?.last ?? to) + 1);
+  const empty = from >= end || start >= end;
   const key = [identity, path].join('/');
   useEffect(() => {
     if (!source) return;
     let active = true;
-    async function read(id: string) {
-      const previous = cache.current;
-      const canReuse = previous?.identity === identity && previous.from <= from && previous.to > from;
-      const samples: FolderSamples = canReuse
-        ? previous.samples.filter(sample => sample.capturedAt >= from && sample.capturedAt < end) : [];
-      let cursor = canReuse ? previous.to : from;
-      while (active && cursor < end) {
-        const page = await rpc.call('historyRead', { source: id, limit: 1000, from: cursor, to: end });
-        if (!active) return;
+    async function readRange(id: string, from: number, to: number) {
+      const samples: FolderSamples = [];
+      let cursor = from;
+      while (active && cursor < to) {
+        const page = await rpc.call('historyRead', { source: id, limit: 1000, from: cursor, to });
         for (const sample of page.samples) {
           samples.push(id === 'imported' ? { ...sample, historical: true } : sample);
         }
         if (!page.truncated) break;
         cursor = page.samples[page.samples.length - 1].capturedAt + 1;
       }
-      if (active) {
-        // Keep broader coverage when a zoom can be served from the same observations.
-        if (!canReuse || previous.to < end) cache.current = { identity, from, to: end, samples };
-        setResult({ key, samples });
+      return samples;
+    }
+    async function read(id: string) {
+      if (empty) {
+        setResult({ key, samples: [] });
+        return;
       }
+      let saved = cache.current;
+      if (saved?.identity !== identity || saved.from > end || saved.to < start) {
+        saved = { identity, from: start, to: end, samples: await readRange(id, start, end) };
+      } else if (start < saved.from || end > saved.to) {
+        const earlier = await readRange(id, start, saved.from);
+        const later = await readRange(id, saved.to, end);
+        saved = { identity, from: Math.min(start, saved.from), to: Math.max(end, saved.to),
+          samples: [...earlier, ...saved.samples, ...later] };
+      }
+      if (!active) return;
+      // Keep overlapping coverage for zooms and refreshes. Publish current and prior observations together.
+      cache.current = saved;
+      const samples = saved.from === start && saved.to === end ? saved.samples
+        : saved.samples.filter(sample => sample.capturedAt >= start && sample.capturedAt < end);
+      setResult({ key, samples });
     }
     void read(source).catch(() => { if (active) setResult({ key }); });
     return () => { active = false; };
-  }, [rpc, source, identity, from, end, key, attempt]);
+  }, [rpc, source, identity, start, end, empty, key, attempt]);
   return result?.key === key ? result : undefined;
 }
 

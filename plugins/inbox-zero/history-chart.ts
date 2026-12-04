@@ -1,12 +1,10 @@
 import { folderNames, type Counts } from './history-contract.ts';
-import { vancouverDate, vancouverTime, type HistoryRange } from './vancouver.ts';
+import { vancouverDate, type HistoryRange } from './vancouver.ts';
 
 export type Folder = keyof Counts;
 export type Observation = { capturedAt: number; counts: Counts; archiveEstimate?: number; historical?: true };
 
-const hour = 3_600_000;
-const dayMonth = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
-const monthYear = new Intl.DateTimeFormat('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+const day = 86_400_000;
 
 export function chartValue(sample: Observation, folder: Folder) {
   return sample.counts[folder] ?? (folder === 'Archive' ? sample.archiveEstimate ?? null : null);
@@ -30,12 +28,11 @@ export function stackSample(sample: Observation, shown: readonly Folder[]) {
 
 export type HistoryBounds = { from: number; to: number };
 
-export function rangeStartLabel(range: HistoryRange | 'Custom', { from, to }: HistoryBounds) {
-  const span = to - from;
-  if (range === 'Custom' ? span <= 25 * hour : range === '24h') return vancouverTime(from).slice(-5);
-  const date = Date.parse(vancouverDate(from) + 'T00:00:00Z');
-  const long = range === 'Custom' ? span > 100 * 24 * hour : range === 'All' || range === '1Y' || range === '2Y';
-  return (long ? monthYear : dayMonth).format(date);
+export function previousPeriod(range: HistoryRange | 'Custom', { from, to }: HistoryBounds) {
+  if (range === 'All') return undefined;
+  // The rolling selection ends at now + 1 ms to include an observation at now.
+  const duration = range === '24h' ? day : to - from;
+  return { from: from - duration, to: from };
 }
 
 export function plotHistory(samples: readonly Observation[], shown: readonly Folder[], daily: boolean) {
@@ -56,7 +53,7 @@ export function plotHistory(samples: readonly Observation[], shown: readonly Fol
     maximum = Math.max(maximum, stack.total);
   }
   const axis = countAxis(archiveMinimum, maximum);
-  return { archiveAvailable, trashAvailable, folders, axis, observations, points, stacks, deltas: rangeDeltas(samples, folderNames) };
+  return { archiveAvailable, trashAvailable, folders, axis, observations, points, stacks };
 }
 
 function dailyRepresentatives(stacks: readonly NonNullable<ReturnType<typeof stackSample>>[]) {
@@ -109,16 +106,19 @@ export function brushBounds(samples: readonly Observation[], bounds: HistoryBoun
   return { from, to };
 }
 
-export function rangeDeltas(samples: readonly Observation[], folders: readonly Folder[]) {
-  return folders.map(folder => {
-    let first: number | undefined;
-    let last: number | undefined;
-    for (const sample of samples) {
-      const value = chartValue(sample, folder);
-      if (value === null) continue;
-      if (first === undefined) first = value;
-      else last = value;
-    }
-    return first === undefined || last === undefined ? null : last - first;
-  });
+export function previousFolderComparison(samples: readonly Observation[], period: HistoryBounds | undefined) {
+  if (!period) return () => undefined;
+  const prior = samples.slice(sampleLowerBound(samples, period.from), sampleLowerBound(samples, period.to));
+  // Each folder may have its own last usable observation. Index the prior samples once for chart inspection.
+  const byFolder = new Map(folderNames.map(folder => [folder, prior.filter(sample => chartValue(sample, folder) !== null)]));
+  const duration = period.to - period.from;
+  return (sample: Observation, folder: Folder) => {
+    const current = chartValue(sample, folder);
+    if (current === null) return undefined;
+    const readings = byFolder.get(folder)!;
+    const match = readings[sampleLowerBound(readings, sample.capturedAt - duration + 1) - 1];
+    if (!match) return undefined;
+    const count = chartValue(match, folder)!;
+    return { capturedAt: match.capturedAt, count, delta: current - count };
+  };
 }

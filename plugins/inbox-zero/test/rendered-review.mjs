@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { renderedHistory } from './rendered-history.mjs';
 
 const fixtures = {
   account: 'u12345678',
@@ -266,6 +267,11 @@ export default bb => {
     page.setDefaultTimeout(40000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
+    if (process.argv.includes('--history')) {
+      await renderedHistory({ page, base, root, artifacts, cli });
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await page.getByRole('button', { name: 'Start review' }).click();
     await page.getByRole('heading', { name: 'Loading folder' }).waitFor();

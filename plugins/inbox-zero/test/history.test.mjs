@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { parseHistory, samplePeriod } from '../history-contract.ts';
 import { folderHistory, registerFolderHistory } from '../history.ts';
 import { historyBounds, rangeStart, vancouverDate, vancouverMidnight, vancouverRepeatedOffset, vancouverTime } from '../vancouver.ts';
-import { brushBounds, chartValue, countAxis, exactSample, nearestSample, plotHistory, rangeDeltas, rangeStartLabel, stackSample } from '../history-chart.ts';
+import { brushBounds, chartValue, countAxis, exactSample, nearestSample, plotHistory, previousFolderComparison, previousPeriod, stackSample } from '../history-chart.ts';
 
 const accountId = 'u10203040';
 const capturedAt = Date.parse('2026-11-01T12:00:00Z');
@@ -138,15 +138,21 @@ test('keeps the latest complete representative per Vancouver day', () => {
   assert.deepEqual(plotHistory([], folders, true).points, []);
 });
 
-test('formats the range start in Vancouver for each preset and uses the zoomed start while zoomed', () => {
-  const from = Date.parse('2026-11-26T17:30Z');
-  const view = { from, to: from + day };
-  for (const range of ['All', '1Y']) assert.equal(rangeStartLabel(range, view), 'Nov 2026');
-  for (const range of ['1W', '1M', '3M']) assert.equal(rangeStartLabel(range, view), '26 Nov');
-  assert.equal(rangeStartLabel('24h', view), '10:30');
-  assert.equal(rangeStartLabel('Custom', { from: from + 3600000, to: view.to }), '11:30');
-  assert.equal(rangeStartLabel('Custom', { from, to: from + 7 * day }), '26 Nov');
-  assert.equal(rangeStartLabel('All', { from: Date.parse('2026-12-01T06:30Z'), to: view.to }), 'Nov 2026');
+test('compares exact equal-length intervals, using nominal 24 hours for the rolling range', () => {
+  const bounds = historyBounds('24h', capturedAt, 0);
+  assert.equal(bounds.to - bounds.from, day + 1);
+  const prior = previousPeriod('24h', bounds);
+  assert.deepEqual(prior, { from: bounds.from - day, to: bounds.from });
+  assert.deepEqual(previousPeriod('Custom', bounds), { from: bounds.from - day - 1, to: bounds.from });
+  assert.equal(previousPeriod('All', bounds), undefined);
+  const compare = previousFolderComparison([
+    chartRow(-2 * day, { Inbox: 70 }),
+    chartRow(-day - 1, { Inbox: 68 }),
+    chartRow(-day, { Inbox: 90 }),
+  ], prior);
+  assert.deepEqual(compare(chartRow(-day, { Inbox: 65 }), 'Inbox'), { capturedAt: prior.from, count: 70, delta: -5 });
+  assert.deepEqual(compare(chartRow(0, { Inbox: 52 }), 'Inbox'), { capturedAt: prior.to - 1, count: 68, delta: -16 });
+  assert.equal(previousFolderComparison([], undefined)(chartRow(0), 'Inbox'), undefined);
 });
 
 test('an exact pin survives refresh only while the same observation is visible', () => {
@@ -192,7 +198,7 @@ test('repeated Vancouver wall times carry distinct offsets before the permanent 
   }
 });
 
-test('finds the nearest sample with stable ties and calculates deltas from available endpoints', () => {
+test('finds the nearest sample with stable ties', () => {
   const first = reconstructed(0, 20042);
   const middle = chartRow(samplePeriod, { Archive: 20045, Feed: null, Inbox: 460, Paperwork: null, Screener: null });
   const last = chartRow(2 * samplePeriod, { Archive: 20049, Feed: 282, Inbox: 446, Paperwork: null, Screener: null });
@@ -201,8 +207,27 @@ test('finds the nearest sample with stable ties and calculates deltas from avail
   for (const [offset, index] of [[-1, 0], [0, 0], [samplePeriod / 2, 0], [samplePeriod / 2 + 1, 1], [samplePeriod, 1], [3 * samplePeriod, 2]]) {
     assert.equal(nearestSample(samples, capturedAt + offset), index);
   }
-  assert.deepEqual(rangeDeltas(samples, folders), [7, null, 2, -4, null]);
-  assert.deepEqual(rangeDeltas([], folders), folders.map(() => null));
+});
+
+test('matches each reading to its own earlier sample, skipping only that folder’s missing values', () => {
+  const prior = previousPeriod('Custom', { from: capturedAt, to: capturedAt + 10 * day });
+  const compare = previousFolderComparison([
+    chartRow(-11 * day, { Screener: 10 }),
+    { ...chartRow(-9 * day, { Archive: null, Screener: null }), archiveEstimate: 20_010, historical: true },
+    chartRow(-8 * day, { Archive: null, Inbox: 75, Feed: 0, Paperwork: null, Screener: null }),
+    chartRow(-3 * day, { Inbox: 68, Feed: null, Paperwork: null, Screener: null }),
+    chartRow(-2 * day, { Inbox: 90 }),
+  ], prior);
+  const pinned = chartRow(2 * day, { Archive: 20_050, Inbox: 60, Feed: 0, Paperwork: null });
+  const latest = chartRow(7 * day, { Inbox: 52, Feed: 5, Paperwork: 80 });
+  assert.deepEqual(compare(pinned, 'Inbox'), { capturedAt: capturedAt - 8 * day, count: 75, delta: -15 });
+  assert.deepEqual(compare(latest, 'Inbox'), { capturedAt: capturedAt - 3 * day, count: 68, delta: -16 });
+  assert.deepEqual(compare(pinned, 'Archive'), { capturedAt: capturedAt - 9 * day, count: 20_010, delta: 40 });
+  assert.deepEqual(compare(pinned, 'Feed'), { capturedAt: capturedAt - 8 * day, count: 0, delta: 0 });
+  assert.deepEqual(compare(latest, 'Feed'), { capturedAt: capturedAt - 8 * day, count: 0, delta: 5 });
+  assert.equal(compare(latest, 'Screener'), undefined);
+  assert.equal(compare(pinned, 'Paperwork'), undefined);
+  assert.equal(compare(chartRow(0), 'Inbox'), undefined);
 });
 
 test('binds existing observations once, merges collisions and pages past 10,000 timestamps', () => {
