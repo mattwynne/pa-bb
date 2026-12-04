@@ -687,7 +687,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       }
     }),
   };
-  registerActionTools(bb, actionPorts);
+  registerActionTools(bb, actionPorts, (...args) => suggestions.observeAction(...args));
   const readNoteActions = async (input: ActionTarget, signal: AbortSignal) => {
     try {
       return await actionPorts.list(input, signal);
@@ -841,15 +841,36 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const {config} = await configured('projectsFolder', true);
     return { vaultId: config.vaultId, projectsFolder: config.projectsFolder, areasFolder: config.areasFolder };
   });
-  const suggestions = threadSuggestions(bb, select, selectAreas, dependencies?.proposeThreadLink);
   const linkChanges = new Map<string, Promise<unknown>>();
-  const changeLink = <T>(threadId: string, action: () => Promise<T>) => withWrite(async () => {
+  const explicitLinkChanges = new Map<string, number>();
+  const changeLink = <T>(threadId: string, action: () => Promise<T>, automatic = false) => withWrite(async () => {
+    if (!automatic) explicitLinkChanges.set(threadId, (explicitLinkChanges.get(threadId) ?? 0) + 1);
     const previous = linkChanges.get(threadId);
     const task = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => renames.withThread(threadId, action));
     linkChanges.set(threadId, task);
     try { return await task; }
-    finally { if (linkChanges.get(threadId) === task) linkChanges.delete(threadId); }
+    finally {
+      if (linkChanges.get(threadId) === task) linkChanges.delete(threadId);
+      if (!automatic) {
+        const remaining = explicitLinkChanges.get(threadId)! - 1;
+        if (remaining) explicitLinkChanges.set(threadId, remaining);
+        else explicitLinkChanges.delete(threadId);
+      }
+    }
   });
+  const suggestions = threadSuggestions(bb, select, selectAreas, async (threadId, target, signal, eligible) => {
+    await changeLink(threadId, async () => {
+      if (explicitLinkChanges.has(threadId) || signal.aborted) return;
+      try {
+        await threads.associate(threadId, target, signal, async () => {
+          if (!await eligible() || explicitLinkChanges.has(threadId)) return false;
+          signal.throwIfAborted();
+          suggestions.suppress(threadId);
+          return true;
+        }, true);
+      } catch { /* The shared association path logs unconfirmed results. */ }
+    }, true);
+  }, dependencies?.proposeThreadLink);
   const associate = ({ threadId, project }: { threadId: string; project: ProjectReference | null }, signal: AbortSignal) =>
     changeLink(threadId, () => threads.associate(threadId, project && { ...project, kind: 'project' }, signal, () => suggestions.suppress(threadId)));
   const readSuggestion = async (threadId: string, signal: AbortSignal) => {
@@ -1207,6 +1228,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   function registerActionWorkflow<T>(name: string, parameters: z.ZodType<T>, description: string,
     run: (input: T, signal: AbortSignal) => Promise<unknown>) {
     bb.agents.registerTool({ name, description, parameters, async execute(input, context) {
+      if (name !== actionWorkflowNames[1]) suggestions.observeAction(context, name);
       try { return { content: [{ type: 'text', text: JSON.stringify(await run(input, context.signal)) }] }; }
       catch { return { isError: true, content: [{ type: 'text', text: 'Action workflow did not complete. Check the current state before retrying.' }] }; }
     } });
@@ -1271,6 +1293,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { projects, areas };
     },
     associate: (input, context) => associate(input, context.experimental_signal),
+    async readThreadLinks({ threadIds }, context) {
+      const links = Object.fromEntries(threadIds.map(id => [id, {}]));
+      for (let i = 0; i < threadIds.length; i += 200) {
+        const batch = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: threadIds.slice(i, i + 200), signal: context.experimental_signal });
+        for (const { threadId, metadata } of batch.threads) {
+          const { project, area } = metadata;
+          links[threadId] = { ...(project !== undefined && { project }), ...(area !== undefined && { area }) };
+        }
+      }
+      return links;
+    },
     readThreadSuggestion: (input, context) => readSuggestion(input.threadId, context.experimental_signal),
     decideThreadSuggestion: (input, context) => decideSuggestion(input, context.experimental_signal),
     newThread: (input, context) => withWrite(() => threads.newThread(input, context.experimental_signal)),

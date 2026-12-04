@@ -37,9 +37,9 @@ function setup(mode = 'normal', newThread = async () => ({ threadId: 'created' }
       readAreaMailStatus: async () => [{ id: ref.id, state: 'clear' }],
       readAreaStandard: async () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
       readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, text: 'Check the supplies', status: 'todo', complete: false }] }),
+      readThreadLinks: async input => Object.fromEntries((input as { threadIds: string[] }).threadIds.map(id => [id, { project: ref }])),
       newThread,
     },
-    sdk: { threads: { experimental_listPluginMetadata: async () => ({ threads: [{ threadId: 't1', metadata: { project: ref } }, { threadId: 't2', metadata: { project: ref } }] }) } },
     sidebarThreads: { status: 'ready', threads: ['t1', 't2'].map((id, i) => ({ id, projectId: 'personal', href: '/threads/' + id, displayTitle: 'Woodwork thread ' + i, title: 'Woodwork thread ' + i, titleFallback: '', indicator: 'idle', indicatorLabel: 'Idle', environment: null, isHidden: false, isArchived: false, isUnread: false, activity: {}, status: 'idle' })) as any },
   }); return list;
 }

@@ -152,6 +152,18 @@ try {
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390 });
     page.setDefaultTimeout(12000);
+    if (mode === 'composer-project') await page.addInitScript(() => {
+      const OriginalSocket = window.WebSocket;
+      window.WebSocket = class extends OriginalSocket {
+        send(message) {
+          super.send(message);
+          if (typeof message !== 'string') return;
+          const { type, target, targets } = JSON.parse(message);
+          if (type === 'subscribe' && (targets ?? [target]).some(item => item?.kind === 'plugin' && item.pluginId === 'gtd'))
+            window.gtdFixtureSocket = this;
+        }
+      };
+    });
     let avatarSearches = 0, bioSearches = 0;
     let directoryState = 'error', relationshipFailure = true;
     const jo = { source: 'one', id: 'People/Jo Example.md' };
@@ -268,26 +280,24 @@ try {
       } }));
     associations.set('fixture3', ref);
     associations.set('fixture4', ref);
-    await page.route('**/api/v1/threads/plugin-metadata', route => route.fulfill({
-      json: { threads: route.request().postDataJSON().threadIds.map(threadId => {
-        if (mode === 'composer-project') {
-          if (threadId === 'unlinked' && acceptedArea) return { threadId, metadata: { area: acceptedArea } };
-          if (threadId === 'area1') return { threadId, metadata: { area: composerAreaRef } };
-          if (threadId === 'fixture1' || threadId === 'fixture2') return { threadId, metadata: { project: ref, area: composerAreaRef } };
-        }
-        if (mode === 'area-relationship-review' && threadId === 'fixture1' && reviewCreations.length > 1) {
-          const { source, id, requestId } = reviewCreations[1];
-          return { threadId, metadata: { area: { source, id }, creationRequest: requestId } };
-        }
-        const metadata = ['area1', 'area2'].includes(threadId)
-          ? { area: { source: 'one', id: 'Areas/Learning.md' } }
-          : associations.has(threadId) ? { project: associations.get(threadId) } : {};
-        return { threadId, metadata };
-      }) },
-    }));
+    const threadLink = threadId => {
+      if (mode === 'composer-project') {
+        if (threadId === 'unlinked' && acceptedArea) return { area: acceptedArea };
+        if (threadId === 'area1') return { area: composerAreaRef };
+        if (threadId === 'fixture1' || threadId === 'fixture2') return { project: ref, area: composerAreaRef };
+      }
+      if (mode === 'area-relationship-review' && threadId === 'fixture1' && reviewCreations.length > 1) {
+        const { source, id } = reviewCreations[1];
+        return { area: { source, id } };
+      }
+      return ['area1', 'area2'].includes(threadId) ? { area: { source: 'one', id: 'Areas/Learning.md' } }
+        : associations.has(threadId) ? { project: associations.get(threadId) } : {};
+    };
     await page.route('**/api/v1/plugins/gtd/rpc/**', async route => {
-      if (native) return route.continue();
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
+      if (method === 'readThreadLinks') return route.fulfill({ json: { ok: true,
+        result: Object.fromEntries(input.threadIds.map(id => [id, threadLink(id)])) } });
+      if (native) return route.continue();
       if (mode === 'person-avatar' && ['readPerson', 'readPersonPortrait', 'savePersonAvatar'].includes(method)) return route.continue();
       const portrait = { mime: 'image/gif', base64: previewPhoto([48, 120, 104]) };
       const readError = () => route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
@@ -715,8 +725,29 @@ try {
         await openThread('fixture2', 'Practice joints');
         await composerContext.getByRole('link', { name: 'Choose tools' }).waitFor();
         assert.equal(await gtdLink.count(), 0);
+        const unlinkedRead = page.waitForResponse(response => response.url().endsWith('/readThreadLinks') &&
+          response.request().postDataJSON().threadIds.includes('unlinked'));
         await openThread('unlinked', 'Unlinked thread');
+        await (await unlinkedRead).finished();
         assert.equal(await gtdLink.count(), 0);
+        await page.waitForFunction(() => window.gtdFixtureSocket?.readyState === WebSocket.OPEN);
+        associations.set('unlinked', ref);
+        const linkedRead = page.waitForResponse(response => response.url().endsWith('/readThreadLinks') &&
+          response.request().postDataJSON().threadIds.includes('unlinked'));
+        await page.evaluate(() => window.gtdFixtureSocket.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ type: 'changed', entity: 'plugin', pluginId: 'gtd', tags: ['thread-link:unlinked'] }),
+        })));
+        assert.deepEqual((await (await linkedRead).json()).result.unlinked, { project: ref });
+        const linked = composerContext.getByRole('link', { name: title, exact: true });
+        await linked.waitFor();
+        await linked.focus();
+        assert.equal(await linked.evaluate(element => element.matches(':focus')), true);
+        await page.screenshot({ path: join(artifacts, `gtd-automatic-link-${width}.png`) });
+        await page.getByTestId('app-page-header-content-row').getByRole('button', { name: 'Thread actions' }).press('Enter');
+        await page.getByRole('menuitem', { name: /GTD project/ }).click();
+        await page.getByRole('menuitem', { name: 'No GTD project', exact: true }).press('Enter');
+        await linked.waitFor({ state: 'hidden' });
+        assert.equal(associations.has('unlinked'), false);
         suggestion = { kind: 'project', ...ref, title: 'Learn woodworking' };
         await page.reload();
         const proposal = composerContext.getByRole('group', { name: 'GTD suggestion' });

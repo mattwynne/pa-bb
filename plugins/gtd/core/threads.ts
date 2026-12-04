@@ -36,20 +36,21 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
     resolveTarget: (target: ThreadTarget, signal: AbortSignal) =>
       target.kind === 'area' ? resolveArea(target, signal) : resolve(target, signal, true),
     async associate(threadId: string, target: ThreadTarget | null, signal: AbortSignal,
-      beforeWrite: () => void | Promise<void>, suggestion = false) {
+      beforeWrite: () => void | boolean | Promise<void | boolean>, suggestion = false) {
       try {
         if (target) {
           if (target.kind === 'area') await resolveArea(target, signal);
           else await resolve(target, signal, suggestion);
         }
         signal.throwIfAborted();
-        await beforeWrite();
+        if (await beforeWrite() === false) return null;
         signal.throwIfAborted();
         await bb.sdk.threads.updatePluginMetadata({ threadId, ...(target
           ? { set: { [target.kind]: { source: target.source, id: target.id } }, remove: [target.kind === 'project' ? 'area' : 'project'] }
           : { remove: ['project', 'area'] }) });
-        return null;
       } catch { bb.log.warn('GTD association unconfirmed'); throw new Error('Association was not confirmed. Refresh the thread before another change. Its coding environment was not moved.'); }
+      bb.rpc.experimental_invalidate([`thread-link:${threadId}`]);
+      return null;
     },
     async newThread(input: z.infer<typeof newThreadInput>, signal: AbortSignal, workflow: ThreadWorkflow = { kind: 'project' }) {
       try {

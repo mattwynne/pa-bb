@@ -232,6 +232,11 @@ export const rpcContract = defineRpcContract({
   listAreas: { input: areaListInput, output: areaPageSchema },
   createProject: { input: createProjectInput, output: createProjectResult },
   associate: { input: z.object({ threadId: z.string().min(1).max(128), project: reference.nullable() }).strict(), output: z.null() },
+  readThreadLinks: {
+    input: z.object({ threadIds: z.array(threadSuggestionInput.shape.threadId).max(10_000) }).strict(),
+    output: z.record(z.string(), z.object({ project: z.unknown().optional(), area: z.unknown().optional() })),
+    tags: ({ threadIds }) => threadIds.map(id => `thread-link:${id}`),
+  },
   readThreadSuggestion: { input: threadSuggestionInput, output: threadSuggestion.nullable(),
     tags: ({ threadId }) => [`thread-suggestion:${threadId}`] },
   decideThreadSuggestion: { input: decideThreadSuggestionInput, output: z.null() },

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { setImmediate } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { plugin } from '../server.ts';
 import { chooseSuggestion, earlyPrompts, type ProposeThreadLink } from '../core/thread-suggestions.ts';
 import { chooseProjectEmoji } from '../core/project-emoji.ts';
@@ -18,6 +20,8 @@ const area = { id: 'Areas/Studio operations.md', title: 'Studio operations' };
 const ref = { kind: 'project', source: 'one', id: project.id };
 const areaRef = { kind: 'area', source: 'one', id: area.id };
 const threadId = 'thr_000test123';
+const personalId = 'personal';
+const sectionHash = 'a'.repeat(64);
 const text = (text: string) => ({ type: 'text' as const, text, mentions: [] });
 const request = (n: number, value: string, data?: Partial<Request['data']>): Request => ({
   id: `event-${n}`, seq: n, createdAt: n, type: 'client/turn/requested', threadId, scope: { kind: 'thread' },
@@ -42,25 +46,37 @@ const turn = (prompt: Request, items: Item[], options: { status?: 'completed' | 
 };
 
 async function fixture(answer: ProposeThreadLink | null = async () => '1') {
-  let thread = makeThreadResponse({ id: threadId, createdAt: Date.now() });
+  let thread = makeThreadResponse({ id: threadId, projectId: personalId, createdAt: Date.now() });
   let metadata: Record<string, unknown> = {};
   let historyFailure = false;
   let replyHistoryFailure = false;
   let eligibilityFailure = false;
+  let uncertainSave = false;
+  let uncertainLink = false;
+  let linkWrites = 0;
+  let beforeProjectRead = async () => {};
   let projectInventory: ProjectSnapshot = { source, projects: [project], complete: true, warnings: [] };
   const areaInventory: AreaSnapshot = { source, areas: [area], complete: true, warnings: [] };
   const requests = [request(1, 'I want to renew our studio lease.'), request(2, 'Help me plan the studio lease renewal.')];
   const replyEvents: Event[] = [];
   let replyReads = 0;
   const classifications: Parameters<ProposeThreadLink>[] = [];
-  const { harness, bb } = createFakePluginHost({ pluginId: 'gtd', sdk: {
-    plugins: { callRpc: async () => ({ vaults: [], incomplete: false }) },
+  const { harness, bb } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one' }, sdk: {
+    projects: { list: async () => [{ id: personalId, kind: 'personal' }] as Awaited<ReturnType<BbPluginApi['sdk']['projects']['list']>> },
+    plugins: { callRpc: async ({ method, input }) => {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'Synthetic' }], incomplete: false };
+      if (method === 'readNoteSection') return { hash: sectionHash, text: '- [ ] Review notes' };
+      assert.equal(method, 'writeNoteSection');
+      if (uncertainSave) throw new Error('PRIVATE-SAVE-FAILURE');
+      return { operationId: (input as { operationId: string }).operationId, outcome: 'saved_locally_pending_sync' };
+    } },
     threads: {
       get: async () => {
         if (eligibilityFailure) throw new Error('PRIVATE-ELIGIBILITY-FAILURE');
         return thread;
       },
       getPluginMetadata: async () => metadata,
+      experimental_listPluginMetadata: async () => ({ threads: [{ threadId, metadata }] }),
       events: { list: async ({ types, order, limit, afterSeq }) => {
         if (historyFailure) throw new Error('PRIVATE-HISTORY-FAILURE');
         assert.equal(order, 'asc');
@@ -76,6 +92,8 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
         return replyEvents.filter(event => types.includes(event.type) && event.seq > Number(afterSeq)).slice(0, Number(limit));
       } },
       updatePluginMetadata: async ({ set, remove }) => {
+        linkWrites++;
+        if (uncertainLink) throw new Error('PRIVATE-ASSOCIATION-FAILURE');
         metadata = { ...metadata, ...set };
         for (const key of remove ?? []) delete metadata[key];
         return metadata;
@@ -83,7 +101,7 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
     },
   } });
   const dependencies = {
-    select: async () => ({ key: 'test', backend: { readProjects: async () => projectInventory, checkAccess: async () => {} } }),
+    select: async () => ({ key: 'test', backend: { readProjects: async () => { await beforeProjectRead(); return projectInventory; }, checkAccess: async () => {} } }),
     selectAreas: async () => ({ key: 'test', backend: { readAreas: async () => areaInventory, checkAccess: async () => {} } }),
     proposeThreadLink: answer ? (...args: Parameters<ProposeThreadLink>) => { classifications.push(args); return answer(...args); } : undefined,
   };
@@ -91,7 +109,14 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
   return {
     harness, dependencies, requests, classifications, replyEvents, replyReads: () => replyReads,
     created: () => harness.behavior.emitThreadEvent('thread.created', { thread }),
-    idle: () => harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: 'PRIVATE-ASSISTANT-OUTPUT' }),
+    active: () => {
+      thread = { ...thread, status: 'active' };
+      return harness.behavior.emitThreadEvent('thread.active', { thread });
+    },
+    idle: () => {
+      thread = { ...thread, status: 'idle' };
+      return harness.behavior.emitThreadEvent('thread.idle', { thread, lastAssistantText: 'PRIVATE-ASSISTANT-OUTPUT' });
+    },
     archive: () => {
       thread = { ...thread, archivedAt: Date.now() };
       return harness.behavior.emitThreadEvent('thread.archived', { thread });
@@ -103,6 +128,19 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
     failHistory: () => { historyFailure = true; },
     failReplyHistory: () => { replyHistoryFailure = true; },
     failEligibility: () => { eligibilityFailure = true; },
+    failSave: () => { uncertainSave = true; },
+    failLink: () => { uncertainLink = true; },
+    linkWrites: () => linkWrites,
+    beforeProjectRead: (callback: () => Promise<void>) => { beforeProjectRead = callback; },
+    action: async (target = ref, operation: 'add' | 'edit' | 'delete' = 'add') => {
+      const tool = `gtd_${operation}_action`;
+      const input = { ...target, ...(operation === 'add' ? {} : { line: 1, version: sectionHash }),
+        ...(operation === 'delete' ? {} : { text: 'Draft the follow-up from the notes' }) };
+      const value = await harness.behavior.callAgentTool(tool, input, { threadId, projectId: thread.projectId });
+      assert.ok(typeof value !== 'string' && !value.isError, JSON.stringify(value));
+      const result = (value.content[0] as { text: string }).text;
+      return { type: 'toolCall', id: `call-${JSON.parse(result).operationId}`, tool, server: 'bb', status: 'completed', result } as const;
+    },
     read: () => harness.behavior.callRpc('readThreadSuggestion', { threadId }),
     decide: (decision: 'accept' | 'dismiss', target = ref) =>
       harness.behavior.callRpc('decideThreadSuggestion', { threadId, target, decision }),
@@ -158,6 +196,154 @@ test('new thread evaluates at two, deduplicates, and links only after explicit a
 const coaching = { id: 'Projects/Coaching.md', title: 'Career coaching with Elena Vale', status: 'active' as const };
 const coachingTarget = { ...ref, id: coaching.id };
 const coachingPrompts = ['Can you find my notes from the session with Elena?', 'Let’s turn the notes into actions for my GTD project.'];
+
+async function startCoaching(f: Awaited<ReturnType<typeof fixture>>) {
+  f.projects({ projects: [coaching, project] });
+  const first = request(1, coachingPrompts[0]!);
+  const second = request(20, coachingPrompts[1]!);
+  f.requests.splice(0, 2, first);
+  f.replyEvents.push(...turn(first, [assistant(`I found the notes under ${coaching.title}.`)]));
+  await f.created(); await f.idle();
+  f.requests.push(second);
+  await f.active();
+  return second;
+}
+
+test('Elena notes followed by confirmed native action saves link the exact project without a classifier', async () => {
+  const f = await fixture(async () => assert.fail('classifier called for a confirmed link'));
+  try {
+    const second = await startCoaching(f);
+    const add = await f.action(coachingTarget);
+    const edit = await f.action(coachingTarget, 'edit');
+    assert.deepEqual(f.metadata(), {});
+    f.replyEvents.push(...turn(second, [add, edit, assistant('Saved the requested actions.')]));
+    await f.idle(); await f.idle();
+    assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+    assert.deepEqual(await f.harness.behavior.callRpc('readThreadLinks', { threadIds: [threadId] }), { [threadId]: f.metadata() });
+    assert.equal(await f.read(), null);
+    assert.equal(f.linkWrites(), 1);
+    assert.ok(f.harness.experimental_rpcInvalidations.some(tags => tags?.includes(`thread-link:${threadId}`)));
+    assert.equal(f.classifications.length, 0);
+    diagnostics(f, []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('insufficient action evidence retains the suggestion and requires an explicit acceptance', async () => {
+  for (const scenario of ['private text only', 'uncertain save', 'multiple projects', 'project and Area', 'missing receipt',
+    'foreign tool', 'nested tool', 'failed turn', 'inactive project', 'delete only', 'standard thread'] as const) {
+    const f = await fixture();
+    try {
+      if (scenario === 'standard thread') f.setThread({ projectId: 'standard' });
+      const second = await startCoaching(f);
+      const items = [assistant('Saved the actions in Career coaching with Elena Vale.')];
+      if (scenario === 'uncertain save') f.failSave();
+      if (scenario !== 'private text only') {
+        let action = await f.action(coachingTarget, scenario === 'delete only' ? 'delete' : 'add');
+        if (scenario === 'missing receipt') action = { ...action, result: '{"outcome":"saved_locally_pending_sync"}' };
+        if (scenario === 'foreign tool') items.push({ ...action, server: 'external' });
+        else if (scenario === 'nested tool') items.push({ ...action, parentToolCallId: 'subtask' });
+        else items.push(action);
+      }
+      if (scenario === 'multiple projects') items.push(await f.action(ref));
+      if (scenario === 'project and Area') items.push(await f.action(areaRef));
+      if (scenario === 'inactive project') f.projects({ projects: [{ ...coaching, status: 'done' }, project] });
+      f.replyEvents.push(...turn(second, items, { status: scenario === 'failed turn' ? 'failed' : 'completed' }));
+      await f.idle();
+      assert.deepEqual(f.metadata(), {}, scenario);
+      assert.equal(f.linkWrites(), 0, scenario);
+      if (scenario === 'inactive project') assert.equal(await f.read(), null);
+      else assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title }, scenario);
+      if (scenario === 'private text only') {
+        await f.decide('accept', coachingTarget);
+        assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+      }
+      assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /PRIVATE|SECRET/);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('a new confirmed action can link while an older fallback classifier is still running', async () => {
+  let began!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { began = resolve; });
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  const f = await fixture(async () => { began(); await wait; return '1'; });
+  try {
+    await startCoaching(f);
+    const evaluating = f.idle();
+    await started;
+    const third = request(40, 'Please add the follow-up action.');
+    f.requests.push(third);
+    await f.active();
+    f.replyEvents.push(...turn(third, [await f.action(coachingTarget)]));
+    await f.idle();
+    assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+    finish(); await evaluating;
+    assert.equal(await f.read(), null);
+  } finally { finish(); await f.harness.lifecycle.dispose(); }
+});
+
+test('manual links, unlinks and dismissals win during automatic revalidation', async () => {
+  for (const decision of ['link', 'unlink', 'dismiss'] as const) {
+    let began!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const f = await fixture();
+    try {
+      await startCoaching(f);
+      await f.idle();
+      assert.ok(await f.read());
+      const third = request(40, 'Please add the follow-up action.');
+      f.requests.push(third);
+      await f.active();
+      f.replyEvents.push(...turn(third, [await f.action(coachingTarget)]));
+      f.beforeProjectRead(async () => { began(); await wait; });
+      const linking = f.idle();
+      await started;
+      const manual = decision === 'dismiss' ? f.decide('dismiss', coachingTarget) :
+        f.harness.behavior.callRpc('associate', { threadId, project: decision === 'link' ? { source: 'one', id: project.id } : null });
+      await setImmediate();
+      finish(); await Promise.all([linking, manual]);
+      assert.deepEqual(f.metadata(), decision === 'link' ? { project: { source: 'one', id: project.id } } : {});
+      assert.equal(f.linkWrites(), decision === 'dismiss' ? 0 : 1);
+      assert.equal(await f.read(), null);
+    } finally { finish(); await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('an unconfirmed metadata update is consumed once and does not imply an association', async () => {
+  const f = await fixture();
+  try {
+    const second = await startCoaching(f);
+    f.replyEvents.push(...turn(second, [await f.action(coachingTarget)]));
+    f.failLink();
+    await f.idle(); await f.idle();
+    assert.equal(await f.read(), null);
+    assert.equal(f.linkWrites(), 1);
+    assert.deepEqual(f.metadata(), {});
+    assert.equal(f.classifications.length, 0);
+    assert.ok(f.harness.inspection.logEntries.some(entry => entry.message === 'GTD association unconfirmed'));
+    diagnostics(f, []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('an existing suggestion cannot turn a plugin dispatch into automatic link evidence', async () => {
+  const f = await fixture();
+  try {
+    await startCoaching(f);
+    await f.idle();
+    assert.ok(await f.read());
+    const third = request(40, 'Add the follow-up action.');
+    f.requests.push(third);
+    await f.harness.behavior.emitThreadEvent('message.dispatched', { entry: makeQueueEntry({ threadId, originPluginId: 'automation' }) });
+    await f.active();
+    f.replyEvents.push(...turn(third, [await f.action(coachingTarget)]));
+    await f.idle();
+    assert.equal(f.linkWrites(), 0);
+    assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title });
+    await f.decide('dismiss', coachingTarget);
+    assert.equal(await f.read(), null);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
 
 test('the first completed reply supports the second prompt and only sends a candidate marker to the helper', async t => {
   const bin = await mkdtemp(join(tmpdir(), 'gtd-test-reply-helper-'));

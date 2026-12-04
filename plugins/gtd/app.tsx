@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { definePluginApp, Markdown, useRpc, useSdk, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, Markdown, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
@@ -178,43 +178,21 @@ function useAutomaticInventoryRefresh(busy: boolean, fetching: boolean) {
   return { watchError, retryWatch };
 }
 
-let linkRevision = 0;
 function linksChanged() {
-  ++linkRevision;
   window.dispatchEvent(new Event('gtd:changed'));
 }
-type ThreadLinks = { project?: unknown; area?: unknown };
-const pendingLinks = new Map<string, Pending<Record<string, ThreadLinks>>>();
 function useLinks(ids: Iterable<string>) {
-  const sdk = useSdk();
-  const client = useRef(sdk);
-  client.current = sdk;
-  const [state, set] = useState<{ links: Record<string, ThreadLinks>; error: boolean; signature: string; revision: number }>({ links: {}, error: false, signature: '', revision: -1 });
-  const [revision, revise] = useState(() => linkRevision);
-  const signature = JSON.stringify([...new Set(ids)].sort());
-  useEffect(() => { const fn = () => revise(linkRevision); window.addEventListener('gtd:changed', fn); return () => window.removeEventListener('gtd:changed', fn); }, []);
+  const threadIds = [...new Set(ids)].sort();
+  const enabled = threadIds.length > 0;
+  const { data: links, error, isLoading, refetch } = useRpcQuery({ contract: rpcContract, method: 'readThreadLinks', input: { threadIds }, enabled });
   useEffect(() => {
-    let alive = true;
-    const key = JSON.stringify([signature, revision]);
-    const { promise, release } = subscribe(pendingLinks, key, async () => {
-      const roster: string[] = JSON.parse(signature);
-      const sdk = client.current;
-      const links: Record<string, ThreadLinks> = Object.create(null);
-      for (let i = 0; i < roster.length; i += 200) {
-        const batch = await sdk.threads.experimental_listPluginMetadata({ threadIds: roster.slice(i, i + 200) });
-        for (const value of batch.threads) links[value.threadId] = { project: value.metadata.project, area: value.metadata.area };
-      }
-      return links;
-    });
-    void promise.then(
-      links => { if (alive) set({ links, error: false, signature, revision }); },
-      () => { if (alive) set({ links: {}, error: true, signature, revision }); },
-    );
-    return () => { alive = false; release(); };
-  }, [signature, revision]);
-  const loading = signature !== state.signature || revision !== state.revision;
-  return { links: state.links, error: !loading && state.error, loading,
-    hasCurrentRoster: signature === state.signature && !state.error };
+    if (!enabled) return;
+    const refresh = () => { void refetch(); };
+    window.addEventListener('gtd:changed', refresh);
+    return () => window.removeEventListener('gtd:changed', refresh);
+  }, [enabled, refetch]);
+  const hasCurrentRoster = !error && threadIds.every(id => Object.hasOwn(links ?? {}, id));
+  return { links: links ?? {}, error: Boolean(error), loading: isLoading, hasCurrentRoster };
 }
 type ProjectChange = z.infer<typeof projectActionInput>['change'];
 function CreateProjectDialog({ area, source, onClose }: {

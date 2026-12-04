@@ -1,4 +1,4 @@
-import { cliCommand, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
+import { cliCommand, PluginCliError, type BbPluginApi, type PluginAgentToolContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { actionInputs, actionMarkers, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
 import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
@@ -125,26 +125,39 @@ const messages = {
 const readError = 'Could not read the TODO section. Check the GTD reference and the note in Obsidian.';
 const writeError = 'Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.';
 
-export function registerActionTools(bb: BbPluginApi, ports: Ports) {
+export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (context: PluginAgentToolContext,
+  tool: string, target: ActionTarget) => ((receipt?: string, uncertain?: boolean) => void) | undefined) {
   function register<T>(name: string, parameters: z.ZodType<T>, description: string,
-    execute: (input: T, signal: AbortSignal) => Promise<unknown>, failure: string) {
+    execute: (input: T, context: PluginAgentToolContext) => Promise<unknown>, failure: string) {
     bb.agents.registerTool({ name, parameters, description, async execute(input, context) {
       try {
-        return { content: [{ type: 'text', text: JSON.stringify(await execute(input, context.signal)) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(await execute(input, context)) }] };
       } catch {
         return { isError: true, content: [{ type: 'text', text: failure }] };
       }
     } });
   }
+  const write = async (change: ActionChange, context: PluginAgentToolContext) => {
+    const { kind, source, id, operation } = change;
+    const finish = observe(context, `gtd_${operation}_action`, { kind, source, id });
+    let result: WriteResult | undefined;
+    try {
+      result = await ports.change(change, context.signal);
+      return result;
+    } finally {
+      finish?.(operation !== 'delete' && result?.outcome === 'saved_locally_pending_sync' ? result.operationId : undefined,
+        !result || result.outcome === 'uncertain');
+    }
+  };
   const target = 'Use the kind and exact source and note ID returned by GTD inventory.';
   const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Inspect the returned operation ID before retrying an uncertain save.';
-  register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) in a project or Area’s Obsidian TODO section. ${target}`, ports.list, readError);
+  register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) in a project or Area’s Obsidian TODO section. ${target}`, (input, context) => ports.list(input, context.signal), readError);
   register(actionToolNames[1], actionInputs.add, `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Inspect the returned operation ID before retrying an uncertain save.`,
-    (input, signal) => ports.change({ ...input, operation: 'add' }, signal), writeError);
+    (input, context) => write({ ...input, operation: 'add' }, context), writeError);
   register(actionToolNames[2], actionInputs.edit, `On request, edit an action’s text, contexts or state (todo, in_progress, done). Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
-    (input, signal) => ports.change({ ...input, operation: 'edit' }, signal), writeError);
+    (input, context) => write({ ...input, operation: 'edit' }, context), writeError);
   register(actionToolNames[3], actionInputs.delete, `Delete one explicitly requested checkbox action from a project or Area’s Obsidian TODO section. ${target} ${version}`,
-    (input, signal) => ports.change({ ...input, operation: 'delete' }, signal), writeError);
+    (input, context) => write({ ...input, operation: 'delete' }, context), writeError);
 }
 
 export function actionCommands(ports: Ports) {
