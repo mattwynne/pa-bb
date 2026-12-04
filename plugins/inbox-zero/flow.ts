@@ -1,8 +1,10 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { archiveCursor, archivePoll, arrivalCounts, flowRpc, type Flow, type FlowBounds } from './flow-contract.ts';
+import { archiveCursor, archivePoll, arrivalCounts, archiveCycleEvidence, cycleBackfillRpc, flowRpc,
+  type Flow, type FlowBounds } from './flow-contract.ts';
 import { calendarDays, flowBins } from './flow-range.ts';
 import { samplePeriod, type historyRpc } from './history-contract.ts';
+import { cycleBackfillStore } from './cycle-backfill.ts';
 
 type Poll = z.infer<typeof archivePoll>;
 type Cursor = z.infer<typeof archiveCursor>;
@@ -23,6 +25,7 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
   ); CREATE TABLE IF NOT EXISTS inbox_zero_flow_archive_exact (
     source TEXT NOT NULL, saved_at INTEGER NOT NULL, duration_ms INTEGER NOT NULL
   ); CREATE INDEX IF NOT EXISTS inbox_zero_flow_archive_exact_range ON inbox_zero_flow_archive_exact(source, saved_at);`);
+  const backfill = cycleBackfillStore(db);
 
   function cursor(source: string) {
     return db.prepare('SELECT mailbox AS mailboxId, state, started FROM inbox_zero_flow_archive_cursor WHERE source = ?')
@@ -92,8 +95,7 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
     const exact = db.prepare(`SELECT COUNT(*) AS paired, COALESCE(SUM(duration_ms), 0) AS duration
       FROM inbox_zero_flow_archive_exact WHERE source = ? AND saved_at >= ? AND saved_at < ?`)
       .get(source, bounds.from, bounds.to) as { paired: number; duration: number };
-    const { firstLive } = db.prepare('SELECT MIN(previous_started) AS firstLive FROM inbox_zero_flow_archive_windows WHERE source = ?')
-      .get(source) as { firstLive: number | null };
+    const firstLive = backfill.firstLive(source);
     const cutoff = Math.min(bounds.to, firstLive ?? bounds.to);
     const historical = db.prepare(`SELECT captured_at AS at, emails FROM inbox_zero_archive_distinct
       WHERE source = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at`)
@@ -107,10 +109,10 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
       survivors[index].entries += after.emails - before.emails;
       survivors[index].days += calendarDays({ from: before.at, to: after.at });
     }
-    return { live, survivors, exact };
+    return { live, survivors, exact, backfilled: backfill.totals(source, bounds, firstLive) };
   }
 
-  return { cursor, save, read };
+  return { cursor, save, read, backfill };
 }
 
 export function summarizeFlow(bounds: FlowBounds, bins: FlowBounds[], queried: FlowBounds[], arrivals: (number | null)[],
@@ -124,16 +126,18 @@ export function summarizeFlow(bounds: FlowBounds, bins: FlowBounds[], queried: F
   const survivingEntries = sum(evidence.survivors.map(bin => bin.entries));
   const archiveDays = observedDays + survivingDays;
   const archiveTotal = observedEntries + survivingEntries;
-  const exact = evidence.exact;
-  const paired = sum(evidence.live.map(bin => bin.paired)) + exact.paired;
+  const backfilled = evidence.backfilled.paired;
+  const exact = evidence.exact.paired + backfilled;
+  const duration = evidence.exact.duration + evidence.backfilled.duration;
+  const paired = sum(evidence.live.map(bin => bin.paired)) + exact;
   return {
     selectedDays: calendarDays(bounds),
     arrivals: arrivalsDays ? { count: arrivalTotal, coveredDays: arrivalsDays, perDay: arrivalTotal / arrivalsDays } : null,
     arrivalStatus: !queried.length ? 'outside' : !arrivalsDays ? 'unavailable' : arrivals.includes(null) ? 'partial' : 'available',
     archive: archiveDays ? { count: archiveTotal, coveredDays: archiveDays, perDay: archiveTotal / archiveDays } : null,
     observedDays, survivingDays, observedEntries, survivingEntries,
-    cycle: paired ? { paired, exact: exact.paired, lowerMs: (sum(evidence.live.map(bin => bin.lower)) + exact.duration) / paired,
-      upperMs: (sum(evidence.live.map(bin => bin.upper)) + exact.duration) / paired } : null,
+    cycle: paired ? { paired, exact, backfilled, lowerMs: (sum(evidence.live.map(bin => bin.lower)) + duration) / paired,
+      upperMs: (sum(evidence.live.map(bin => bin.upper)) + duration) / paired } : null,
     bins: bins.map((bin, i) => {
       const live = evidence.live[i], historical = evidence.survivors[i];
       return { ...bin, arrivals: arrivals[i] ?? null, archive: live.days || historical.days ? live.entries + historical.entries : null };
@@ -145,6 +149,7 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
   const store = archiveFlow(bb.storage);
   const lifetime = new AbortController();
   let collecting: Promise<void> | undefined;
+  let backfilling: Promise<z.infer<typeof cycleBackfillRpc.flowBackfillCycles.output>> | undefined;
   const cached = new Map<string, { count: number; expires: number }>();
   const pending = new Map<string, Promise<(number | null)[]>>();
   const cacheLimit = 256;
@@ -175,7 +180,7 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
   void collect();
   bb.onDispose(async () => {
     lifetime.abort();
-    await Promise.all([collecting, ...pending.values()]);
+    await Promise.allSettled([collecting, backfilling, ...pending.values()]);
   });
 
   async function receive(source: string, ranges: FlowBounds[]) {
@@ -220,9 +225,7 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
   }
 
   async function read({ source, from, to }: z.infer<typeof flowRpc.flowRead.input>) {
-    if (!sources().some(row => row.id === source)) {
-      throw new experimental_PluginRpcRefusal({ code: 'not_found', message: 'This Inbox Zero history source is unavailable.' });
-    }
+    requireSource(source);
     const bounds = { from, to };
     const bins = flowBins(bounds);
     // Do not represent time after the read as observed. Stable completed bins can be reused across ranges.
@@ -232,18 +235,66 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
     return summarizeFlow(bounds, bins, queried, arrivals, store.read(source, bounds, bins));
   }
 
-  bb.rpc.register(flowRpc, {
+  function requireSource(source: string) {
+    if (!sources().some(row => row.id === source)) {
+      throw new experimental_PluginRpcRefusal({ code: 'not_found', message: 'This Inbox Zero history source is unavailable.' });
+    }
+  }
+  type BackfillResult = z.infer<typeof cycleBackfillRpc.flowBackfillCycles.output>;
+  async function applyBackfill(source: string, requested: FlowBounds, range: FlowBounds, signal: AbortSignal): Promise<BackfillResult> {
+    const inspect = () => store.backfill.inspect(source, requested);
+    let result: z.infer<typeof archiveCycleEvidence>;
+    try {
+      result = await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method: 'inboxZeroArchiveCycleRead',
+        input: { accountId: source.slice('fastmail:'.length), ...range }, outputSchema: archiveCycleEvidence, signal });
+      signal.throwIfAborted();
+    } catch {
+      if (!signal.aborted) bb.log.warn('Inbox Zero archive_cycle_backfill provider_read_failed');
+      return { ...inspect(), status: 'unavailable', reason: 'read_failed' };
+    }
+    if (result.status === 'unavailable') return { ...inspect(), ...result };
+    if (result.pairs.length > result.candidates || result.candidates > result.searched) {
+      bb.log.warn('Inbox Zero archive_cycle_backfill invalid_provider_counts');
+      return { ...inspect(), status: 'unavailable', reason: 'read_failed' };
+    }
+    try {
+      if (!store.backfill.save(source, requested, range, result.pairs, Date.now())) {
+        return { ...inspect(), status: 'unavailable', reason: 'changed' };
+      }
+    } catch {
+      bb.log.warn('Inbox Zero archive_cycle_backfill storage_failed');
+      return { ...inspect(), status: 'unavailable', reason: 'storage_unavailable' };
+    }
+    return { ...inspect(), status: result.pairs.length ? 'saved' : 'empty', searched: result.searched, candidates: result.candidates };
+  }
+
+  bb.rpc.register({ ...flowRpc, ...cycleBackfillRpc }, {
     flowRead: (input, context) => {
       if (context.experimental_caller.kind !== 'client') {
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use the Inbox Zero mail flow tool.' });
       }
       return read(input);
     },
+    async flowBackfillCycles({ source, from, to, apply }, context): Promise<BackfillResult> {
+      if (context.experimental_caller.kind !== 'client') {
+        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use the Inbox Zero cycle backfill RPC from BB.' });
+      }
+      requireSource(source);
+      const requested = { from, to };
+      const plan = store.backfill.inspect(source, requested);
+      if (!apply) return { ...plan, status: 'preview' };
+      if (!plan.eligible) return { ...plan, status: 'no_range' };
+      if (backfilling) return { ...plan, status: 'unavailable', reason: 'busy' };
+      const signal = AbortSignal.any([lifetime.signal, context.experimental_signal ?? lifetime.signal]);
+      if (signal.aborted) return { ...plan, status: 'unavailable', reason: 'read_failed' };
+      backfilling = applyBackfill(source, requested, plan.eligible, signal).finally(() => { backfilling = undefined; });
+      return backfilling;
+    },
   }, { experimental_discoverable: false });
   bb.agents.registerTool({
     name: 'inbox_zero_mail_flow',
     parameters: flowRpc.flowRead.input,
-    description: 'Read the Inbox Zero mail flow chart metrics and bins for a source from inbox_zero_folder_history and an exact [from,to) range in epoch milliseconds. Arrivals count distinct surviving Fastmail emails by receivedAt, excluding current Sent and Drafts and the draft keyword. Archive counts are lower bounds from new system Archive memberships against a verified baseline between polls and historical surviving Archive memberships. Rates use covered Vancouver calendar days, including fractions. Cycle reports mean duration bounds in milliseconds. Of paired entries, exact counts validated Fastmail save dates within the range. Other pairs and Archive throughput retain poll-window attribution. Null means unavailable.',
+    description: 'Read the Inbox Zero mail flow chart metrics and bins for a source from inbox_zero_folder_history and an exact [from,to) range in epoch milliseconds. Arrivals count distinct surviving Fastmail emails by receivedAt, excluding current Sent and Drafts and the draft keyword. Archive counts are lower bounds from new system Archive memberships against a verified baseline between polls and historical surviving Archive memberships. Rates use covered Vancouver calendar days, including fractions. Cycle reports mean duration bounds in milliseconds. Exact counts validated Fastmail save dates within the range, including the backfilled subset reconstructed from surviving Archive messages. Other pairs and Archive throughput retain poll-window attribution. Null means unavailable.',
     execute: async input => JSON.stringify(await read(input)),
   });
 }

@@ -21,10 +21,11 @@ test('a two-day selection uses shared bins, counts, coverage and only paired cyc
       { entries: 3, days: 1, paired: 2, lower: 4 * hour, upper: 5 * hour }],
     survivors: [{ entries: 0, days: 0 }, { entries: 0, days: 0 }],
     exact: { paired: 0, duration: 0 },
+    backfilled: { paired: 0, duration: 0 },
   });
   assert.deepEqual(flow.arrivals, { count: 12, coveredDays: 2, perDay: 6 });
   assert.deepEqual(flow.archive, { count: 8, coveredDays: 2, perDay: 4 });
-  assert.deepEqual(flow.cycle, { paired: 5, exact: 0, lowerMs: 2 * hour, upperMs: 12 * hour / 5 });
+  assert.deepEqual(flow.cycle, { paired: 5, exact: 0, backfilled: 0, lowerMs: 2 * hour, upperMs: 12 * hour / 5 });
   assert.deepEqual(flow.bins.map(({ arrivals, archive }) => [arrivals, archive]), [[7, 5], [5, 3]]);
 });
 
@@ -61,9 +62,9 @@ test('validated save dates tighten cycle time without changing membership counts
     }
     const exact = read({ from: after, to: bounds.to });
     assert.equal(exact.archive.count, 1);
-    assert.deepEqual(exact.cycle, { paired: 1, exact: 1, lowerMs: 52 * minute, upperMs: 52 * minute });
+    assert.deepEqual(exact.cycle, { paired: 1, exact: 1, backfilled: 0, lowerMs: 52 * minute, upperMs: 52 * minute });
     assert.deepEqual(read(bounds).cycle, {
-      paired: 2, exact: 1, lowerMs: (45 + 52) * minute / 2, upperMs: (60 + 52) * minute / 2,
+      paired: 2, exact: 1, backfilled: 0, lowerMs: (45 + 52) * minute / 2, upperMs: (60 + 52) * minute / 2,
     });
     const savedAt = receivedAt + 52 * minute;
     const narrow = read({ from: savedAt, to: savedAt + 1 });
@@ -102,6 +103,91 @@ test('membership evidence counts a simultaneous remove and add only if absent fr
     assert.equal(diverged, false);
     assert.equal(store.cursor(source), undefined);
     assert.equal(store.read(source, bounds, [bounds]).live[0].entries, 2);
+  } finally { db.close(); }
+});
+
+test('reconstructed pairs use exact range attribution and keep live coverage and throughput separate', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const storage = { database: () => db };
+    folderHistory(storage);
+    const store = archiveFlow(storage);
+    const minute = 60_000;
+    const { from } = bounds;
+    const liveStart = from + hour;
+    const liveCheck = liveStart + 15 * minute;
+    store.save(source, { status: 'baseline', startedAt: liveStart, cursor: cursor('baseline'), members: [] });
+    store.save(source, { status: 'observed', startedAt: liveCheck, checkedAt: liveCheck,
+      cursor: cursor('observed'), previousState: 'baseline', total: 2, removed: [], added: [
+        { member, receivedAt: liveStart - 40 * minute, savedAt: liveStart + 12 * minute },
+        { member: fingerprint(2), receivedAt: liveStart - 20 * minute },
+      ] });
+    const requested = { from, to: liveCheck + 10 * minute };
+    const plan = store.backfill.inspect(source, requested);
+    assert.deepEqual(plan.eligible, { from, to: liveStart });
+    assert.equal(plan.liveObservedMs, 15 * minute + 1);
+    assert.equal(plan.remainderGapMs, 10 * minute - 1);
+    assert.equal(plan.liveExactPairs, 1);
+    assert.equal(plan.pollBoundedPairs, 1);
+    const savedAt = from + minute;
+    const pairs = [{ savedAt, durationMs: 56 * minute }, { savedAt, durationMs: 60 * minute }];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal(store.backfill.save(source, requested, plan.eligible, pairs, requested.to), true);
+    }
+    assert.throws(() => store.backfill.save(source, requested, plan.eligible, [{ savedAt: liveStart, durationMs: hour }], requested.to));
+    assert.equal(store.backfill.inspect(source, requested).backfilledPairs, 2);
+    const series = [requested];
+    const flow = summarizeFlow(requested, series, [], [], store.read(source, requested, series));
+    assert.equal(flow.archive.count, 2);
+    assert.deepEqual(flow.cycle, { paired: 4, exact: 3, backfilled: 2,
+      lowerMs: (56 + 60 + 52 + 20) * minute / 4, upperMs: (56 + 60 + 52 + 35) * minute / 4 });
+    const narrow = { from: savedAt, to: savedAt + 1 };
+    assert.equal(store.read(source, narrow, [narrow]).backfilled.paired, 2);
+    assert.equal(store.read(source, { from, to: savedAt }, [{ from, to: savedAt }]).backfilled.paired, 0);
+    assert.equal(store.backfill.inspect(source, requested).lastCompleted.checkedAt, requested.to);
+  } finally { db.close(); }
+});
+
+test('the backfill RPC previews locally, limits the provider range, and preserves the prior save after refusal', async () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const storage = { database: () => db };
+    folderHistory(storage);
+    const store = archiveFlow(storage);
+    const { from } = bounds;
+    const input = { source, from, to: from + 2 * hour };
+    const cutoff = from + hour;
+    const savedAt = from + second;
+    store.save(source, { status: 'baseline', startedAt: cutoff, cursor: cursor('baseline'), members: [] });
+    const caller = { experimental_caller: { kind: 'client' } };
+    let handler, dispose, reads = 0, mode = 'verified';
+    registerMailFlow({
+      storage, background: { schedule() {} }, onDispose: callback => { dispose = callback; },
+      rpc: { register: (_, operations) => { handler = operations.flowBackfillCycles; } },
+      log: { warn() {} }, agents: { registerTool() {} },
+      sdk: { plugins: { async callRpc({ method, input: request }) {
+        if (method === 'inboxZeroArchivePoll') throw new Error('Inactive synthetic poll');
+        assert.equal(method, 'inboxZeroArchiveCycleRead');
+        assert.deepEqual(request, { accountId: 'u10203040', from, to: cutoff });
+        reads++;
+        if (mode === 'unavailable') return { status: 'unavailable', reason: 'changed' };
+        return { status: 'verified', searched: 1, candidates: 1, pairs: mode === 'empty' ? [] : [{ savedAt, durationMs: 42 * second }] };
+      } } },
+    }, () => [{ id: source, first: from, last: input.to }]);
+    assert.equal((await handler(input, caller)).status, 'preview');
+    assert.equal(reads, 0);
+    assert.equal((await handler({ ...input, apply: true }, caller)).status, 'saved');
+    mode = 'unavailable';
+    const failed = await handler({ ...input, apply: true }, caller);
+    assert.equal(failed.status, 'unavailable');
+    assert.equal(failed.reason, 'changed');
+    assert.equal(failed.backfilledPairs, 1);
+    mode = 'empty';
+    const empty = await handler({ ...input, apply: true }, caller);
+    assert.equal(empty.status, 'empty');
+    assert.equal(empty.backfilledPairs, 0);
+    assert.ok(empty.lastCompleted);
+    await dispose();
   } finally { db.close(); }
 });
 

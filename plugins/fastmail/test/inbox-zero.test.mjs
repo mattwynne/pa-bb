@@ -10,6 +10,48 @@ const capability = 'urn:ietf:params:jmap:mail';
 const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
 const emailId = 'Mfixture';
 
+test('the cycle backfill RPC admits only the bound Inbox Zero account and returns only durations', async () => {
+  const username = 'Login@example.test';
+  const password = 'SYNTHETIC_IMAP_SECRET';
+  const receivedAt = '2026-11-29T10:00:00Z';
+  const received = Date.parse(receivedAt);
+  const input = { accountId, from: received, to: received + 86_400_000 };
+  const saved = received + 52 * 60_000;
+  const host = createFakePluginHost({ pluginId: 'fastmail', agentSkillIds: ['fastmail-jmap'],
+    settings: { jmapApiToken: token, imapUsername: username, imapAppPassword: password } });
+  let scans = 0;
+  try {
+    await plugin(host.bb, undefined, async (url, init) => {
+      if (url.endsWith('/session')) return Response.json({ username, apiUrl: 'https://api.fastmail.com/jmap/api/',
+        primaryAccounts: { [capability]: accountId },
+        accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [capability]: {} } } },
+      });
+      const [[method, args, tag]] = JSON.parse(init.body).methodCalls;
+      assert.equal(args.accountId, accountId);
+      const result = method === 'Mailbox/get' ? { list: ['archive', 'inbox'].map(role => ({
+        id: role, name: role, role, parentId: null, myRights: { mayReadItems: true },
+      })) } : method === 'Email/query' ? { queryState: 'stable' }
+        : { list: [{ id: emailId, mailboxIds: { archive: true }, receivedAt }], notFound: [] };
+      return Response.json({ methodResponses: [[method, { ...result, accountId }, tag]] });
+    }, undefined, undefined, async settings => {
+      scans++;
+      assert.equal(settings.username, username);
+      assert.equal(settings.password, password);
+      assert.equal(settings.from, input.from);
+      assert.equal(settings.to, input.to);
+      assert.equal(settings.mailboxId, 'archive');
+      return { searched: 1, candidates: 1, dates: new Map([[emailId, { saved, internal: received }]]) };
+    });
+    const read = (args, context = caller) => host.harness.behavior.callRpc('inboxZeroArchiveCycleRead', args, context);
+    await assert.rejects(read(input, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
+    assert.deepEqual(await read({ ...input, accountId: 'u9876543' }), { status: 'unavailable', reason: 'identity' });
+    assert.equal(scans, 0);
+    const result = await read(input);
+    assert.deepEqual(result, { status: 'verified', searched: 1, candidates: 1, pairs: [{ savedAt: saved, durationMs: saved - received }] });
+    assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC_|Mfixture|example\.test/);
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
 test('Archive polling uses the dedicated opt-in, checks the JMAP login and rechecks the Archive state', async () => {
   const login = 'login@example.test';
   const password = 'SYNTHETIC_IMAP_SECRET';

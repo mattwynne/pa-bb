@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { archivePoll, arrivalCounts } from '../inbox-zero-flow.ts';
+import { archivePoll, arrivalCounts, readArchiveCycles } from '../inbox-zero-flow.ts';
 
 const boxes = new Map([
   ['b1', { id: 'b1', role: 'archive', rights: { mayReadItems: true } }],
@@ -26,6 +26,47 @@ test('receipt totals use an exact half-open receivedAt filter and report failed 
     ] },
   }]);
   assert.deepEqual(logs, [['inbox_zero_arrivals_query', 'invalid_response']]);
+});
+
+test('historical pairs require the exact login, live membership and a corroborated receipt', async () => {
+  const internal = Date.parse('2026-12-01T10:00:00Z');
+  const saved = internal + 52 * 60_000;
+  let log = [], queries = 0, scans = 0, changed = false, incomplete = false;
+  const client = {
+    matchesLogin(username, exact) { return exact && username === 'Login@example.test'; },
+    async mailboxes() { return { boxes }; },
+    async call(method, args) {
+      if (method === 'Email/query') {
+        assert.deepEqual(args, { filter: { inMailbox: 'b1' }, collapseThreads: false, limit: 0 });
+        return { queryState: changed && ++queries > 1 ? 'changed' : 'verified' };
+      }
+      assert.equal(method, 'Email/get');
+      assert.deepEqual(args.properties, ['id', 'mailboxIds', 'receivedAt']);
+      return { list: [
+        { id: 'Mpaired', mailboxIds: { b1: true }, receivedAt: new Date(internal).toISOString() },
+        { id: 'MwrongDate', mailboxIds: { b1: true }, receivedAt: new Date(internal - 3600_000).toISOString() },
+        { id: 'Mremoved', mailboxIds: { b2: true }, receivedAt: new Date(internal).toISOString() },
+      ], notFound: incomplete ? [] : ['Mmissing'] };
+    },
+  };
+  const scan = async mailbox => {
+    scans++;
+    assert.equal(mailbox, 'b1');
+    return { searched: 5, candidates: 4, dates: new Map(['Mpaired', 'MwrongDate', 'Mremoved', 'Mmissing']
+      .map(id => [id, { saved, internal }])) };
+  };
+  const read = login => readArchiveCycles(client, login, scan, (...args) => log.push(args));
+  assert.deepEqual(await read('login@example.test'), { status: 'unavailable', reason: 'identity' });
+  assert.equal(scans, 0);
+  const verified = await read('Login@example.test');
+  assert.deepEqual(verified, { status: 'verified', searched: 5, candidates: 4,
+    pairs: [{ savedAt: saved, durationMs: 52 * 60_000 }] });
+  changed = true;
+  assert.deepEqual(await read('Login@example.test'), { status: 'unavailable', reason: 'changed' });
+  changed = false;
+  incomplete = true;
+  await assert.rejects(read('Login@example.test'), /Archive cycle evidence could not be verified/);
+  assert.doesNotMatch(JSON.stringify({ log, verified }), /Mpaired|Mremoved|example\.test/);
 });
 
 test('Archive checks a paged baseline and preserves overlap for membership comparison without exporting message IDs', async () => {

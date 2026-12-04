@@ -8,11 +8,17 @@ const objectId = /^[A-Za-z0-9_-]{1,255}$/;
 const printable = /^[\x20-\x7e]+$/;
 const maxResponse = 64 * 1024;
 const maxCopiesPerBatch = 100;
+const day = 86_400_000;
+export const archiveScanLimit = 2500;
 
 export const imapUsername = z.email().max(320).regex(printable);
 export const imapAppPassword = z.string().min(1).max(256).regex(printable);
 export type ArchiveCandidate = { id: string; receivedAt: number };
 export type ArchiveWindow = { after: number; checkedAt: number };
+type ArchiveAccess = { username: string; password: string; mailboxId: string; signal: AbortSignal };
+type DateRange = { from: number; to: number };
+type CopyDate = { saved: number; internal: number };
+const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 class ImapError extends Error {
   readonly status: ArchiveDateStatus;
@@ -50,7 +56,7 @@ function imapDate(value: string | undefined) {
   const match = /^"([ 0-3]\d)-([A-Za-z]{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)"$/.exec(value ?? '');
   if (!match) return undefined;
   const [, day, month, year, hour, minute, second, sign, zoneHour, zoneMinute] = match;
-  const monthIndex = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(month.toLowerCase());
+  const monthIndex = months.findIndex(value => value.toLowerCase() === month.toLowerCase());
   if (monthIndex < 0 || +year < 1970 || +day < 1 || +hour > 23 || +minute > 59 || +second > 59 ||
       +zoneHour > 23 || +zoneMinute > 59) return undefined;
   const date = new Date(Date.UTC(+year, monthIndex, +day, +hour, +minute, +second));
@@ -64,7 +70,7 @@ function readCopy(line: string) {
   const attributes = new Map<string, string>();
   let rest = response[1];
   while (rest) {
-    const item = /^(UID|EMAILID|SAVEDATE|INTERNALDATE) (\d+|\([A-Za-z0-9_-]{1,255}\)|"[^"]*"|NIL)(?: |$)/i.exec(rest);
+    const item = /^(UID|EMAILID|SAVEDATE|INTERNALDATE|FLAGS) (\d+|\([^()]*\)|"[^"]*"|NIL)(?: |$)/i.exec(rest);
     if (!item || attributes.has(item[1].toUpperCase())) throw malformed();
     attributes.set(item[1].toUpperCase(), item[2]);
     rest = rest.slice(item[0].length);
@@ -74,22 +80,26 @@ function readCopy(line: string) {
   if (!uid || !/^[1-9]\d{0,9}$/.test(uid) || +uid > 0xffffffff || !email) throw malformed();
   const saved = imapDate(attributes.get('SAVEDATE'));
   const internal = imapDate(attributes.get('INTERNALDATE'));
-  return { uid, email, saved: saved !== undefined && internal !== undefined && saved > internal ? saved : null };
+  const flags = /^\(([^()]*)\)$/.exec(attributes.get('FLAGS') ?? '')?.[1];
+  return {
+    uid, email, date: saved !== undefined && internal !== undefined && saved > internal ? { saved, internal } : null,
+    deleted: flags === undefined ? undefined : flags.toUpperCase().split(' ').includes('\\DELETED'),
+  };
 }
 
-export async function archiveSaveDates(options: {
-  username: string; password: string; mailboxId: string; candidates: ArchiveCandidate[];
-  window: ArchiveWindow; signal: AbortSignal;
-}, open = connect) {
-  const { username, password, mailboxId, window } = options;
+type ArchiveReader = {
+  search: (keys: string, limit?: number) => Promise<string[]>;
+  readCopies: (uids: string[], requireUndeleted?: boolean) => Promise<ReturnType<typeof readCopy>[]>;
+};
+
+async function examineArchive<T>(options: ArchiveAccess, timeout: number, open: typeof connect,
+  read: (reader: ArchiveReader) => Promise<T>) {
+  const { username, password, mailboxId } = options;
   if (!imapUsername.safeParse(username).success || !imapAppPassword.safeParse(password).success) {
     throw new ImapError('incomplete', 'archive_imap_settings', 'invalid_configuration');
   }
   if (!objectId.test(mailboxId)) throw new ImapError('archive_unverified', 'archive_imap_examine', 'mailbox_mismatch');
-  const candidates = options.candidates.filter(row => objectId.test(row.id));
-  const dates = new Map<string, number>();
-  if (!candidates.length) return dates;
-  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(8_000)]);
+  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(timeout)]);
   signal.throwIfAborted();
   let stage = 'archive_imap_connect';
   const socket = open({ host, port: 993, servername: host, rejectUnauthorized: true, minVersion: 'TLSv1.2' });
@@ -143,39 +153,39 @@ export async function archiveSaveDates(options: {
       throw new ImapError('archive_unverified', stage, 'mailbox_mismatch');
     }
 
-    for (let offset = 0; offset < candidates.length; offset += 20) {
-      const batch = new Map(candidates.slice(offset, offset + 20).map(row => [row.id, row.receivedAt]));
-      const key = [...batch.keys()].map(id => 'EMAILID ' + id).join(' ');
+    const reader: ArchiveReader = { async search(keys, limit = maxCopiesPerBatch) {
       stage = 'archive_imap_search';
-      const search = await command('UID SEARCH ' + 'OR '.repeat(batch.size - 1) + key);
+      const search = await command('UID SEARCH ' + keys);
       const found = search.untagged.filter(line => /^\* SEARCH(?: |$)/i.test(line));
       if (found.length !== 1 || !/^\* SEARCH(?: [1-9]\d{0,9})*$/i.test(found[0])) throw malformed();
       const uids = found[0].split(' ').slice(2);
-      const remaining = new Set(uids);
-      if (uids.length > maxCopiesPerBatch || remaining.size !== uids.length || uids.some(uid => +uid > 0xffffffff)) {
+      if (uids.length > limit) throw new ImapError('read_failed', stage, 'coverage_limit');
+      if (new Set(uids).size !== uids.length || uids.some(uid => +uid > 0xffffffff)) {
         throw new ImapError('read_failed', stage, 'uid_limit_or_mismatch');
       }
-      if (!uids.length) continue;
+      return uids;
+    }, async readCopies(uids, requireUndeleted = false) {
+      if (!uids.length) return [];
       stage = 'archive_imap_fetch';
-      const fetched = await command('UID FETCH ' + uids.join(',') + ' (UID EMAILID SAVEDATE INTERNALDATE)');
-      const copies = new Map<string, number | null>();
+      const remaining = new Set(uids);
+      const fetched = await command('UID FETCH ' + uids.join(',') +
+        (requireUndeleted ? ' (UID EMAILID SAVEDATE INTERNALDATE FLAGS)' : ' (UID EMAILID SAVEDATE INTERNALDATE)'));
+      const copies: ReturnType<typeof readCopy>[] = [];
       for (const line of fetched.untagged) {
         if (!/^\* \d+ FETCH\b/i.test(line)) continue;
-        const { uid, email, saved } = readCopy(line);
-        if (!remaining.delete(uid) || !batch.has(email)) throw malformed();
-        const earliest = copies.get(email);
-        copies.set(email, saved === null || earliest === null ? null : Math.min(saved, earliest ?? saved));
+        const copy = readCopy(line);
+        if (!remaining.delete(copy.uid)) throw malformed();
+        if (requireUndeleted && copy.deleted !== false) {
+          throw new ImapError('read_failed', stage, 'undeleted_unverified');
+        }
+        copies.push(copy);
       }
       if (remaining.size) throw new ImapError('read_failed', stage, 'incomplete_fetch');
-      for (const [email, saved] of copies) {
-        // IMAP dates are whole seconds. Require the full second to fit the observation.
-        if (saved !== null && saved > batch.get(email)! && saved > window.after && saved + 1000 <= window.checkedAt) {
-          dates.set(email, saved);
-        }
-      }
-    }
+      return copies;
+    } };
+    const result = await read(reader);
     signal.throwIfAborted();
-    return dates;
+    return result;
   } catch (error) {
     if (error instanceof ImapError) throw error;
     throw new ImapError('read_failed', stage, signal.aborted ? 'cancelled_or_timed_out' : 'transport');
@@ -183,6 +193,72 @@ export async function archiveSaveDates(options: {
     abort[Symbol.dispose]();
     socket.destroy();
   }
+}
+
+async function earliestCopies(reader: ArchiveReader, ids: string[], undeleted = false, requiredUids?: Set<string>) {
+  const dates = new Map<string, CopyDate | null>();
+  for (let offset = 0; offset < ids.length; offset += 20) {
+    const batch = new Set(ids.slice(offset, offset + 20));
+    const key = [...batch].map(id => 'EMAILID ' + id).join(' ');
+    const uids = await reader.search((undeleted ? 'UNDELETED ' : '') + 'OR '.repeat(batch.size - 1) + key);
+    for (const { uid, email, date } of await reader.readCopies(uids, undeleted)) {
+      if (!batch.has(email)) throw malformed();
+      requiredUids?.delete(uid);
+      const first = dates.get(email);
+      if (date === null || first === null) dates.set(email, null);
+      else if (!first || date.saved < first.saved) dates.set(email, date);
+      else if (date.saved === first.saved && date.internal !== first.internal) dates.set(email, null);
+    }
+  }
+  if (requiredUids?.size) throw new ImapError('read_failed', 'archive_imap_fetch', 'archive_changed');
+  return dates;
+}
+
+export async function archiveSaveDates(options: ArchiveAccess & { candidates: ArchiveCandidate[]; window: ArchiveWindow }, open = connect) {
+  const candidates = options.candidates.filter(row => objectId.test(row.id));
+  const dates = new Map<string, number>();
+  if (!candidates.length) return dates;
+  return examineArchive(options, 8_000, open, async reader => {
+    const copies = await earliestCopies(reader, candidates.map(row => row.id));
+    for (const { id, receivedAt } of candidates) {
+      const date = copies.get(id);
+      // IMAP dates are whole seconds. Require the full second to fit the observation.
+      if (date && date.saved > receivedAt && date.saved > options.window.after && date.saved + 1000 <= options.window.checkedAt) {
+        dates.set(id, date.saved);
+      }
+    }
+    return dates;
+  });
+}
+
+function searchDay(ms: number) {
+  const date = new Date(ms);
+  return `${date.getUTCDate()}-${months[date.getUTCMonth()]}-${date.getUTCFullYear()}`;
+}
+
+export async function scanArchiveSaveDates(options: ArchiveAccess & DateRange, open = connect) {
+  const { from, to } = options;
+  const inRange = (date: CopyDate) => date.saved >= from && date.saved < to;
+  return examineArchive(options, 24_000, open, async reader => {
+    // RFC 8514 search keys use calendar dates. Pad for server zone offsets and
+    // check the exact instant before pairing or retaining any observation.
+    const uids = await reader.search(`UNDELETED SAVEDSINCE ${searchDay(from - day)} SAVEDBEFORE ${searchDay(to + 2 * day)}`, archiveScanLimit);
+    const ids = new Set<string>();
+    const required = new Set<string>();
+    for (let offset = 0; offset < uids.length; offset += maxCopiesPerBatch) {
+      for (const { uid, email, date } of await reader.readCopies(uids.slice(offset, offset + maxCopiesPerBatch), true)) {
+        if (date && inRange(date)) {
+          ids.add(email);
+          required.add(uid);
+        }
+      }
+    }
+    // A newer copy in the target week cannot date entry into a membership
+    // that an older surviving copy already occupied.
+    const dates = await earliestCopies(reader, [...ids], true, required);
+    return { searched: uids.length, candidates: ids.size,
+      dates: new Map([...dates].flatMap(([id, date]) => date && inRange(date) ? [[id, date] as const] : [])) };
+  });
 }
 
 export function archiveDateFailure(error: unknown) {

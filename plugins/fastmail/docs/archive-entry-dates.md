@@ -6,7 +6,13 @@ Inbox Zero can use IMAP SAVEDATE for new system Archive entries when the owner e
 
 The read verifies the login against the authenticated primary personal JMAP account. After TLS login, it requires SAVEDATE, OBJECTID and SPECIAL-USE, uses EXAMINE on the unique special-use Archive, and requires its MAILBOXID to match the JMAP system Archive. It searches the exact JMAP Email IDs as IMAP EMAILIDs and checks UID and EMAILID on the metadata fetch. The lookup is bounded and checks that the JMAP Archive query state still matches the observed one after any usable IMAP result. [RFC 8474](https://www.rfc-editor.org/rfc/rfc8474) · [RFC 8514](https://www.rfc-editor.org/rfc/rfc8514)
 
-For copies of a message, BB uses the earliest surviving save when every retrieved copy has a usable date. It requires SAVEDATE to be strictly after INTERNALDATE and JMAP receipt, and requires the save second to fit between the membership checks. A stale earliest copy, missing or equal date, changed query state or unverified identity leaves the poll bounds in place. Imports can preserve older receipt and internal dates. Only current surviving copies are visible to this check. Historical aggregates have no message-level receipt/save pairs, so this feature starts collecting provider times with new observations.
+For copies of a message, BB uses the earliest surviving save when every retrieved copy has a usable date. It requires SAVEDATE to be strictly after INTERNALDATE and JMAP receipt, and requires the save second to fit between the membership checks. A stale earliest copy, missing or equal date, changed query state or unverified identity leaves the poll bounds in place. Imports can preserve older receipt and internal dates. Only current surviving copies are visible to this check.
+
+## Historical cycle reconstruction
+
+An explicit Inbox Zero backfill uses the same login, system Archive identity and read-only TLS path. It matches the JMAP login case-sensitively, searches undeleted Archive UIDs using IMAP save-date calendar filters, then checks the requested half-open range against the returned instants. It looks up all undeleted copies by exact EMAILID, including older copies that may place the earliest surviving entry before the range. It verifies current JMAP Archive membership and agreement between JMAP receipt and the chosen copy's INTERNALDATE to the second. Missing, equal or inconsistent dates and departed memberships cannot contribute pairs. A changed Archive query state or a read that exceeds the metadata cap prevents a partial save.
+
+Only the save instant and aggregated cycle duration and count are retained. Existing historical folder exports contain counts. [Inbox Zero backfill command](../../inbox-zero/README.md#backfill-archive-cycle-time)
 
 ## Historical investigation
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
 import { test } from 'node:test';
-import { archiveDateFailure, archiveSaveDates } from '../archive-savedate.ts';
+import { archiveDateFailure, archiveSaveDates, scanArchiveSaveDates } from '../archive-savedate.ts';
 
 const at = time => Date.parse('2026-12-03T' + time + 'Z');
 const options = {
@@ -36,7 +36,8 @@ function transport(replace = {}) {
         };
         const key = command === 'UID' ? 'UID ' + args[0] : command;
         assert.ok(Object.hasOwn(defaults, key));
-        const lines = replace[key] ?? defaults[key];
+        const override = replace[key];
+        const lines = typeof override === 'function' ? override(wire) : override ?? defaults[key];
         if (lines === 'pause') { done(); return; }
         const ending = typeof lines === 'string' ? lines : key === 'EXAMINE' ? 'OK [READ-ONLY]' : 'OK';
         const reply = [...(Array.isArray(lines) ? lines : []), tag + ' ' + ending].join('\r\n') + '\r\n';
@@ -61,6 +62,48 @@ test('examines the matching special-use mailbox and keeps the earliest validated
     'UID FETCH 21,22 (UID EMAILID SAVEDATE INTERNALDATE)',
   ]);
   assert.equal(fixture.socket.destroyed, true);
+});
+
+const historical = { ...options, from: at('10:45:00'), to: at('11:00:00') };
+const flagged = (uid, date, email, flags = '\\Seen') => copy(uid, date, email).slice(0, -1) + ` FLAGS (${flags}))`;
+
+test('the historical scan checks both date limits and exact older copies of candidate EMAILIDs', async () => {
+  const rows = [
+    flagged(21, saved('10:52:00'), 'Mfirst'),
+    flagged(22, saved('10:55:00'), 'Mfirst'),
+    flagged(23, saved('11:00:00'), 'Mexclusive'),
+    flagged(24, saved('10:57:00'), 'Mstale'),
+    flagged(25, saved('10:00:00'), 'Mequal'),
+    flagged(26, 'NIL', 'Mmissing'),
+  ];
+  const fixture = transport({
+    'UID SEARCH': wire => wire.includes('SAVEDSINCE') ? ['* SEARCH 21 22 23 24 25 26'] : ['* SEARCH 15 21 22 24'],
+    'UID FETCH': wire => wire.includes('15,') ? [flagged(15, saved('10:44:00'), 'Mstale'), rows[0], rows[1], rows[3]] : rows,
+  });
+  const result = await scanArchiveSaveDates({ ...historical, signal: new AbortController().signal }, fixture.open);
+  assert.deepEqual(result, { searched: 6, candidates: 2, dates: new Map([['Mfirst', {
+    saved: at('10:52:00'), internal: at('10:00:00'),
+  }]]) });
+  assert.ok(fixture.commands.includes('UID SEARCH UNDELETED SAVEDSINCE 2-Dec-2026 SAVEDBEFORE 5-Dec-2026'));
+  assert.ok(fixture.commands.includes('UID SEARCH UNDELETED OR EMAILID Mfirst EMAILID Mstale'));
+});
+
+test('empty reconstruction differs from a changed or over-limit Archive scan', async () => {
+  const input = { ...historical, signal: new AbortController().signal };
+  const empty = transport({ 'UID SEARCH': ['* SEARCH'] });
+  assert.deepEqual(await scanArchiveSaveDates(input, empty.open), { searched: 0, candidates: 0, dates: new Map() });
+  assert.equal(empty.commands.some(command => command.startsWith('UID FETCH')), false);
+  for (const [changes, category] of [
+    [{ 'UID SEARCH': ['* SEARCH ' + Array.from({ length: 2501 }, (_, index) => index + 1).join(' ')] }, 'coverage_limit'],
+    [{ 'UID SEARCH': ['* SEARCH 21'], 'UID FETCH': [flagged(21, saved('10:52:00'), 'Mfirst', '\\Deleted')] }, 'undeleted_unverified'],
+    [{
+      'UID SEARCH': wire => wire.includes('SAVEDSINCE') ? ['* SEARCH 21'] : ['* SEARCH'],
+      'UID FETCH': [flagged(21, saved('10:52:00'), 'Mfirst')],
+    }, 'archive_changed'],
+  ]) {
+    await assert.rejects(scanArchiveSaveDates(input, transport(changes).open), error =>
+      archiveDateFailure(error).category === category);
+  }
 });
 
 test('stale copies, missing dates, fallback dates and dates outside the observed window stay bounded', async () => {

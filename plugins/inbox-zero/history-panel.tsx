@@ -62,12 +62,15 @@ function Metrics({ flow }: { flow: Flow }) {
         ? cycle.exact === cycle.paired ? duration(cycle.lowerMs) : `${duration(cycle.lowerMs)}–${duration(cycle.upperMs)}`
         : unavailable}</strong></dd>
       <dd className="iz-history-note">{cycle
-        ? `${quantity.format(cycle.paired)} observed entries paired with receipt times`
+        ? `${quantity.format(cycle.paired)} entries paired with receipt times`
         : 'Needs a receipt time paired with an observed Archive entry.'}</dd>
       {cycle && <dd className="iz-history-note">
         {cycle.exact > 0 && `${quantity.format(cycle.exact)} with verified Fastmail save dates`}
         {cycle.exact > 0 && cycle.exact < cycle.paired && ' · '}
         {cycle.exact < cycle.paired && `${quantity.format(cycle.paired - cycle.exact)} with entry times bounded by polls`}
+      </dd>}
+      {!!cycle?.backfilled && <dd className="iz-history-note">
+        {quantity.format(cycle.backfilled)} reconstructed from surviving Archive mail
       </dd>}
     </div>
   </dl>;
@@ -180,7 +183,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
       <summary>How these figures are measured</summary>
       <p>Estimated arrivals use Fastmail receipt times for distinct messages still in the account, excluding current Sent and Drafts and messages marked as drafts. Deleted mail can be missing and imports can be included.</p>
       <p>Archive throughput uses entries to the system Archive. BB compares membership every 15 minutes when available and can miss messages that enter and leave between checks. Historical throughput covers surviving, deduplicated Archive memberships between saved cutoffs.</p>
-      <p>Cycle time includes verified save dates in the selected range. Entries timed by polls use the same observation windows as Archive throughput.</p>
+      <p>Cycle time includes verified save dates in the selected range. Historical pairs come from surviving Archive mail before live poll coverage. Entries timed by polls use the same observation windows as Archive throughput.</p>
       <p>Each rate uses the Vancouver calendar days its evidence covers. The stacked chart shows folder populations at saved observations, including calibrated historical Archive estimates where available. The end of the selected range is exclusive.</p>
     </details>}
   </main>;

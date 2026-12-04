@@ -107,7 +107,7 @@ export class Jmap {
         fail('Fastmail primary personal account could not be verified.', 'jmap_session');
     }
     const username = z.email().max(320).safeParse(session.username);
-    this.username = username.success ? username.data.toLowerCase() : undefined;
+    this.username = username.success ? username.data : undefined;
     this.submissionAvailable = object(account.accountCapabilities[SUBMISSION]);
     this.accountId = accountId; this.apiUrl = safeEndpoint(session.apiUrl);
   }
@@ -127,7 +127,7 @@ export class Jmap {
     return data;
   }
   async verifiedSendingAddresses() {
-    const addresses = new Set(this.username ? [this.username] : []);
+    const addresses = new Set(this.username ? [this.username.toLowerCase()] : []);
     if (!this.submissionAvailable) return addresses;
     try {
       const result = await this.call('Identity/get', { ids: null, properties: ['email'] }, 'inbox_zero_reply_identities', true);
@@ -141,7 +141,9 @@ export class Jmap {
     }
     return addresses;
   }
-  matchesLogin(username: string) { return this.username !== undefined && this.username === username.trim().toLowerCase(); }
+  matchesLogin(username: string, exact = false) {
+    return exact ? this.username === username : this.username?.toLowerCase() === username.trim().toLowerCase();
+  }
   async mailboxes(includeCounts = false): Promise<{ boxes: Map<string, Mailbox>; inbox: string }> {
     const properties = ['id', 'name', 'parentId', 'role', 'myRights', ...(includeCounts ? ['totalEmails'] : [])];
     const data = await this.call('Mailbox/get', { properties }, 'jmap_mailboxes');

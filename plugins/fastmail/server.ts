@@ -16,11 +16,11 @@ import { contactGroupSchema, runContactGroups } from './contact-groups-tool.js';
 import { EmailUrlError, EmailUrlSources, emailUrlSchema, resolveEmailUrl } from './email-url.js';
 import { fastmailCorrespondence, fastmailCorrespondenceContract } from './correspondence.js';
 import { AttachmentError, attachmentFail, attachmentDownloadSchema, attachmentStatus, downloadAttachment, MAX_ATTACHMENT_BYTES } from './attachment-download.js';
-import { archiveDateFailure, archiveSaveDates, imapAppPassword, imapUsername } from './archive-savedate.js';
+import { archiveDateFailure, archiveSaveDates, imapAppPassword, imapUsername, scanArchiveSaveDates } from './archive-savedate.js';
 
 // Optional fake transport keeps host-level tests off the real Fastmail endpoint.
 export async function plugin(bb: BbPluginApi, connect?: () => { client: any; transport: any }, jmapFetch?: typeof fetch,
-  carddavFetch?: typeof fetch, readArchiveSaveDates = archiveSaveDates) {
+  carddavFetch?: typeof fetch, readArchiveSaveDates = archiveSaveDates, scanArchiveDates = scanArchiveSaveDates) {
   const settings = bb.settings.define({
     jmapApiToken: { type: 'string', label: 'JMAP API token (optional)', secret: true,
       experimental_schema: z.string().max(8192).regex(/^[^\x00-\x20\x7f]*$/, 'Use a single token without spaces or line breaks.'),
@@ -426,6 +426,25 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         }
       });
     }),
+    inboxZeroArchiveCycleRead: ({ accountId, ...range }, context) =>
+      inboxZeroAccess(context, 'archive_cycle_read', async (mail, token, signal, values) => {
+        const { imapUsername: username, imapAppPassword: password } = values;
+        if (!token || !username || !password) return { status: 'unavailable', reason: 'settings' } as const;
+        try {
+          const result = await mail.archiveCycleRead(accountId, username, mailboxId =>
+            scanArchiveDates({ ...range, username, password, mailboxId, signal }));
+          signal.throwIfAborted();
+          return result;
+        } catch (error) {
+          const failure = error instanceof JmapLabelError ? error : archiveDateFailure(error);
+          diagnose(failure.stage, failure.category);
+          const reason = failure.category === 'account_mismatch' ? 'identity'
+            : 'status' in failure && failure.status === 'archive_unverified' ? 'archive'
+            : failure.category === 'coverage_limit' ? 'coverage_limit'
+              : failure.category === 'archive_changed' ? 'changed' : 'read_failed';
+          return { status: 'unavailable', reason } as const;
+        }
+      }),
     inboxZeroCounts: (_, context) => inboxZeroAccess(context, 'inbox_zero_counts', mail => mail.counts()),
     inboxZeroFolders: (_, context) => inboxZeroAccess(context, 'inbox_zero_folders', mail => mail.folders()),
     inboxZeroQueue: (input, context) => inboxZeroAccess(context, 'inbox_zero_queue', mail => mail.queue(input)),
