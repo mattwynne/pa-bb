@@ -1232,7 +1232,7 @@ try {
       await link('Empty Area').waitFor();
     } else if (mode === 'normal') {
       await openLearning();
-      assert.equal(await nav.getByLabel('Actions for area Learning').count(), 0);
+      await nav.getByLabel('Actions for Area Learning', { exact: true }).waitFor();
       const areaThreads = nav.getByRole('region', { name: 'Threads', exact: true });
       const newAreaThread = areaThreads.getByRole('button', { name: 'New thread for Area Learning' });
       await newAreaThread.focus();
