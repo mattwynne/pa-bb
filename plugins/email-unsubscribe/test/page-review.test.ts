@@ -608,13 +608,13 @@ test('Ghost does not follow redirects or repeat an uncertain POST', async t => {
 
 const legacyStopped = { status: 'unverified', method: 'reviewed_web', reason: 'reviewed_form_stopped' };
 
-test('an exact legacy receipt stays readable until one approved recovery reserves and archives it', async t => {
+test('a legacy stop with a DKIM header needs fresh website approval and archives the receipt without replaying one-click', async t => {
   const recipientForm = `<form method="post" action="/remove">
     <input type="hidden" name="key" value="SYNTHETIC_LINK_TOKEN">
     <input type="email" name="email" value="${mailbox}"><button>Unsubscribe</button></form>`;
   let finish!: () => void;
   const waiting = new Promise<void>(resolve => { finish = resolve; });
-  const fx = fixture({ web: async (_at, _signal, body) => {
+  const fx = fixture({ dkim: true, verified: true, web: async (_at, _signal, body) => {
     if (!body) return { status: 200, html: recipientForm };
     await waiting;
     return { status: 200, html: confirmation };
@@ -624,12 +624,15 @@ test('an exact legacy receipt stays readable until one approved recovery reserve
   await fx.reload();
   const inspection = await fx.call({ receiptOnly: true });
   assert.deepEqual(inspection.receipt, legacyStopped);
-  assert.equal(inspection.preflight.recovery, 'eligible');
+  assert.equal(inspection.preflight.recovery, 'legacy_approval_required');
+  assert.match(inspection.preflight.recoveryGuidance, /approve|choose Visit again and unsubscribe/);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  assert.deepEqual(fx.requests, []);
 
   const skipped = fx.call({}, 'thr_skip');
   const skipReview = await fx.interaction();
   assert.equal(skipReview.threadId, 'thr_skip');
-  assert.deepEqual((skipReview.payload as { step: unknown }).step, { kind: 'recovery' });
+  assert.deepEqual((skipReview.payload as { step: unknown }).step, { kind: 'recovery', legacy: true });
   assert.deepEqual(await fx.call(), legacyStopped);
   assert.deepEqual(fx.saved(), [legacyStopped]);
   fx.host().behavior.cancelInteraction(skipReview.id);
@@ -690,7 +693,7 @@ test('current stopped-form evidence survives reload and can be inspected across 
 
 test('recovery approval must match the exact card, fresh message and unchanged receipt', async t => {
   for (const stale of ['approval', 'message', 'mailbox', 'receipt', 'reload'] as const) await t.test(stale, async sub => {
-    const fx = fixture();
+    const fx = fixture({ dkim: true });
     sub.after(fx.close);
     fx.seed(legacyStopped);
     const pending = fx.call();
@@ -709,15 +712,19 @@ test('recovery approval must match the exact card, fresh message and unchanged r
   });
 });
 
-test('no recovery for prior dispatch, uncertain GET, or an indistinguishable legacy signed attempt', async t => {
-  for (const previous of [legacyStopped, ...['transport', 'reviewed_page_redirect_stopped', 'reviewed_form_confirmation_missing',
-    'prior_attempt_may_have_run', 'reviewed_form_stopped_other'].map(reason => ({ ...legacyStopped, reason }))]) {
-    const fx = fixture({ dkim: previous === legacyStopped });
+test('uncertain and accepted requests cannot open a recovery card', async t => {
+  for (const previous of [
+    ...['transport', 'reviewed_page_redirect_stopped', 'reviewed_form_confirmation_missing',
+      'prior_attempt_may_have_run', 'reviewed_form_stopped_other'].map(reason => ({ ...legacyStopped, reason })),
+    ...['transport', 'unexpected_post_response'].map(reason => ({ status: 'unverified', method: 'one_click', reason })),
+    { status: 'request_sent', method: 'one_click', reason: 'one_click_accepted' },
+  ]) {
+    const fx = fixture({ dkim: true });
     t.after(fx.close);
     fx.seed(previous);
     assert.deepEqual(await fx.call({}, 'thr_other'), previous);
     const inspection = await fx.call({ receiptOnly: true });
-    assert.equal(inspection.preflight.recovery, previous === legacyStopped ? 'prior_submission_possible' : 'no_stopped_form');
+    assert.equal(inspection.preflight.recovery, 'no_stopped_form');
     assert.deepEqual(fx.requests, []);
     assert.deepEqual(fx.host().inspection.pendingInteractions, []);
   }
@@ -733,6 +740,26 @@ test('no recovery for prior dispatch, uncertain GET, or an indistinguishable leg
   assert.deepEqual(await fx.call({}, 'thr_other'), stopped);
   assert.equal((await fx.call({ receiptOnly: true })).preflight.recovery, 'prior_submission_possible');
   assert.deepEqual(fx.requests, [url, url]);
+});
+
+test('amended legacy receipts and changed or broader links cannot authorize recovery', async t => {
+  for (const [previous, options] of [
+    [{ ...legacyStopped, stopped: null }, {}],
+    [{ ...legacyStopped, reservationId: 'synthetic' }, {}],
+    [{ ...legacyStopped, diagnostics: { httpStatus: 503, responseClass: 'server_error', nextStep: 'manual_confirmation' } }, {}],
+    [{ ...legacyStopped, stopped: { fingerprint: 'a'.repeat(64), oneClickAttempted: false, recordedAt: 1,
+      revision: '00000000-0000-4000-8000-000000000000' } }, {}],
+    [legacyStopped, { html: `<a href="${url}">Unsubscribe from all email</a>` }],
+  ] as const) {
+    const fx = fixture({ dkim: true, ...options });
+    t.after(fx.close);
+    fx.seed(previous);
+    assert.equal((await fx.call({ receiptOnly: true })).preflight.recovery, 'evidence_changed');
+    assert.equal((await fx.call()).reason, legacyStopped.reason);
+    assert.deepEqual(fx.saved(), [previous]);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+    assert.deepEqual(fx.requests, []);
+  }
 });
 
 test('BB offers one exact list option and submits the saved form only after that choice', async t => {
@@ -786,6 +813,9 @@ test('receipt inspection distinguishes direct, unverified and tracking routes wi
     [sendGridLink, 'sendgrid_group', true],
     [sendGridLink.replace('/asm/unsubscribe/', '/ls/click'), 'sendgrid_tracking', false],
     [sendGridLink.replace('u12345.', 'u12346.'), 'sendgrid_unverified_direct', false],
+    ['https://u12345.ct.sendgrid.net/wf/unsubscribe?data=SYNTHETIC_LINK_TOKEN', 'sendgrid_wf_unsubscribe', false],
+    ['https://u12345.ct.sendgrid.net/wf/unsubscribe/?data=SYNTHETIC_LINK_TOKEN', 'unrecognized', false],
+    ['https://ct.sendgrid.net/wf/unsubscribe?data=SYNTHETIC_LINK_TOKEN', 'unrecognized', false],
   ] as const) {
     const fx = fixture({ link, post: '', html: sendGridFooter(link) });
     t.after(fx.close);
@@ -798,4 +828,21 @@ test('receipt inspection distinguishes direct, unverified and tracking routes wi
     assert.deepEqual(fx.requests, []);
     assert.deepEqual(fx.host().inspection.pendingInteractions, []);
   }
+});
+
+test('the SendGrid web form diagnostic still needs a site review and preserves form scope checks', async t => {
+  const link = 'https://u12345.ct.sendgrid.net/wf/unsubscribe?data=SYNTHETIC_LINK_TOKEN';
+  const html = approvedForm.replace('<button>', '<input type="hidden" name="all" value="1"><button>');
+  const fx = fixture({ link, post: '', html: sendGridFooter(link), web: async () => ({ status: 200, html }) });
+  t.after(fx.close);
+  const pending = fx.call();
+  const review = await fx.interaction();
+  assert.deepEqual(fx.requests, []);
+  fx.host().behavior.submitInteraction(review.id, 'unsubscribe');
+  const outcome = await pending;
+  assert.equal(outcome.formDiagnostics.route, 'sendgrid_wf_unsubscribe');
+  assert.equal(outcome.formDiagnostics.rule, 'broad_scope');
+  assert.equal((await fx.call({ receiptOnly: true })).preflight.recovery, 'scope_unavailable');
+  assert.deepEqual(fx.requests, [link]);
+  assert.deepEqual(fx.posts, []);
 });

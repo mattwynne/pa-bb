@@ -55,7 +55,8 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
   try {
     assert.deepEqual(await harness.behavior.callRpc('status', null),
       { browser: 'bb_subthread', reviewedWeb: 'bounded_https_form', reviewedMailto: true,
-        stoppedFormRecovery: true, activeAttempts: 0, pendingPageReviews: 0, pendingMailtoReviews: 0, pendingBrowserJobs: 0 });
+        stoppedFormRecovery: true, legacyStoppedFormRecovery: 'website_approval',
+        activeAttempts: 0, pendingPageReviews: 0, pendingMailtoReviews: 0, pendingBrowserJobs: 0 });
     const use = (account: string) => harness.behavior.callAgentTool('email_unsubscribe', { provider: 'gmail', account, emailId: 'msg1' });
     const first = await use(inbox);
     assert.match(JSON.stringify(first), /send_unverified/);

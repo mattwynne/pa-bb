@@ -14,7 +14,8 @@ const tokenFields = /^(?:key|token|code|data|hash|unsubscribetoken|optouttoken)$
 const categories = ['list_selector', 'scope', 'token', 'recipient', 'csrf', 'operation', 'provider_account', 'other'] as const;
 const matches = z.enum(['matched', 'different', 'missing', 'unverified', 'absent']);
 export const formDiagnosticsSchema = z.strictObject({
-  route: z.enum(['generic', 'sendgrid_group', 'mailchimp_audience', 'ghost_newsletter', 'sendgrid_tracking', 'sendgrid_unverified_direct']),
+  route: z.enum(['generic', 'sendgrid_group', 'mailchimp_audience', 'ghost_newsletter',
+    'sendgrid_tracking', 'sendgrid_wf_unsubscribe', 'sendgrid_unverified_direct']),
   rule: z.enum(formRules),
   formMethod: z.enum(['get', 'post', 'unknown']),
   sameSite: z.enum(['same_origin', 'different_origin', 'unknown']),

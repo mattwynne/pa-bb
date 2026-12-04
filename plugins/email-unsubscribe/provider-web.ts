@@ -66,8 +66,10 @@ export function linkCategory(url: URL | null) {
   if (!url) return 'unavailable' as const;
   const hosted = hostedUnsubscribe(url);
   if (hosted) return hosted;
-  if (sendGridAccountHost.test(url.hostname) && /^\/(?:ls|wf)\/click\/?$/.test(url.pathname)) return 'sendgrid_tracking' as const;
-  if ((sendGridAccountHost.test(url.hostname) || sendGridHosts.has(url.hostname)) && asmUnsubscribe.test(url.pathname))
+  const numberedSendGridHost = sendGridAccountHost.test(url.hostname);
+  if (numberedSendGridHost && /^\/(?:ls|wf)\/click\/?$/.test(url.pathname)) return 'sendgrid_tracking' as const;
+  if (numberedSendGridHost && url.pathname === '/wf/unsubscribe') return 'sendgrid_wf_unsubscribe' as const;
+  if ((numberedSendGridHost || sendGridHosts.has(url.hostname)) && asmUnsubscribe.test(url.pathname))
     return 'sendgrid_unverified_direct' as const;
   return 'unrecognized' as const;
 }

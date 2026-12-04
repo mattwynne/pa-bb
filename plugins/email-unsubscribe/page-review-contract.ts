@@ -12,7 +12,7 @@ export const pageReviewPayload = z.strictObject({
   senderSite: host.max(48).nullable(),
   destinationSite: host.max(48).nullable(),
   step: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('recovery') }),
+    z.strictObject({ kind: z.literal('recovery'), legacy: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('list_choice'), label: z.string().max(100), position: z.number().int().positive() }),
   ]).optional(),
 });

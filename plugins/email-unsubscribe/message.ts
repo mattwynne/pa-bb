@@ -156,7 +156,7 @@ export async function renderMessage(mime: string, mailbox: string) {
   const mailboxFrom = fromHeader && countHeader('from') === 1 ? unique(addressParser(fromHeader)) : undefined;
   const from = mailboxAddress.safeParse(mailboxFrom && 'address' in mailboxFrom ? mailboxFrom.address : undefined).data;
   const fromHost = from ? httpsTarget(`https://${from.split('@')[1]}`)?.hostname : undefined;
-  return { raw, hasDkimSignature: countHeader('dkim-signature') > 0, web: listWeb ?? (!headerWeb.length ? footer : undefined),
+  return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
     fromHost, footer, groupLink, broaderLinks, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
     // Malformed one-click metadata may still name one unambiguous page for a manual GET.
     manualListWeb: countHeader('list-unsubscribe') === 1 && httpUri && unique(headerWeb) === httpsTarget(httpUri)?.href

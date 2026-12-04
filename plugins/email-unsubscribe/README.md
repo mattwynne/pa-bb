@@ -87,7 +87,12 @@ pages, use a subscription settings page you already trust and check the list the
 
 Each native confirmation is tied to its thread, account, message, destination,
 and action. It expires after ten minutes or on plugin reload. Existing receipts
-prevent repeat visits and submissions. The tool reports `confirmed` when the
+prevent repeat visits and submissions. An exact saved stop before form
+submission can permit a separately approved website visit. An older
+`reviewed_form_stopped` receipt records the stop but cannot distinguish
+skipped one-click from an explicit rejection by the site. A recovery visits
+the website under the current form checks and preserves the earlier receipt.
+The tool reports `confirmed` when the
 site acknowledges removal. If the site doesn't confirm or BB has to stop, it
 reports what happened. The selective Inbox Zero RPC retains its existing
 exact-method flow without interactive page reviews.

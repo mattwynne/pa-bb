@@ -5,7 +5,7 @@ import './app.css';
 
 function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const review = pageReviewPayload.safeParse(interaction.payload).data;
-  const recovery = review?.step?.kind === 'recovery';
+  const recovery = review?.step?.kind === 'recovery' ? review.step : undefined;
   const choice = review?.step?.kind === 'list_choice' ? review.step : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -24,8 +24,9 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
 
   return <div className="unsubscribe-page-review">
     {review ? <>
-      {recovery ? <p>BB visited this website and stopped before sending the form. The visit itself may have changed your subscription.
-        Do you want BB to visit again and unsubscribe from this list if it can?</p>
+      {recovery ? <p>BB visited this website and stopped before sending the form.
+        {recovery.legacy ? ' The older record can’t tell whether BB skipped one-click or the website rejected it.' : ''}
+        {' '}The previous visit may have changed your subscription. Do you want BB to visit again and unsubscribe from this list if it can?</p>
         : choice ? <p>The site asks you to choose a list. BB matched this email to option {choice.position}
           {choice.label ? <> <strong>“{choice.label}”</strong></> : null}. Unsubscribe from that list?</p>
         : <p>{review.relationship === 'different' ? 'This email’s unsubscribe link goes to a different website.'

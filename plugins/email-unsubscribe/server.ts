@@ -20,13 +20,25 @@ const reviewPending: Result = { status: 'needs_user', method: 'reviewed_web', re
 const reviewTtlMs = 10 * 60_000;
 const stoppedEvidence = z.strictObject({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/), oneClickAttempted: z.boolean(),
   recordedAt: z.number().int(), revision: z.uuid() });
-type Receipt = { raw: string; outcome: Result; stopped?: z.infer<typeof stoppedEvidence> };
+const legacyStoppedReceipt = z.strictObject({
+  status: z.literal('unverified'), method: z.literal('reviewed_web'), reason: z.literal('reviewed_form_stopped'),
+  guidance: resultSchema.shape.guidance,
+});
+type Receipt = { raw: string; outcome: Result; stopped?: z.infer<typeof stoppedEvidence>; legacyStopped: boolean };
 type AttemptEvidence = { oneClickAttempted: boolean };
 const stoppedBeforeForm = (outcome: Result) => outcome.status === 'unverified' && outcome.method === 'reviewed_web' &&
   (outcome.reason === 'reviewed_form_stopped' || outcome.reason === 'reviewed_form_choice_skipped' ||
     (outcome.reason === 'reviewed_form_unavailable' && outcome.formDiagnostics?.formMethod !== 'unknown' && Boolean(outcome.formDiagnostics)));
 const unsafeFormRules = new Set(['broad_scope', 'one_click_field', 'unsupported_path', 'unsafe_action',
   'duplicate_scope', 'ambiguous_scope', 'list_selector_changed', 'list_path_changed']);
+const recoveryGuidance = {
+  eligible: 'Ask again for this exact message and approve the new website visit in BB.',
+  legacy_approval_required: 'The earlier receipt records a stop before form submission. Ask again for this exact message and choose Visit again and unsubscribe in BB to authorize a website-only continuation.',
+  no_stopped_form: 'This outcome does not establish a stop before form submission.',
+  evidence_changed: 'BB could not match the saved recovery evidence to this message and link.',
+  prior_submission_possible: 'BB recorded an earlier one-click attempt. Check the subscription directly.',
+  scope_unavailable: 'BB could not keep the unsubscribe limited to this recipient and list.',
+};
 
 export default function plugin(bb: BbPluginApi, ports: {
   web?: WebRequest; verify?: typeof verifyOneClick; verifyList?: typeof verifyListIdentity;
@@ -56,10 +68,12 @@ export default function plugin(bb: BbPluginApi, ports: {
   let activeAttempts = 0;
   bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
     reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true), stoppedFormRecovery: z.literal(true),
+    legacyStoppedFormRecovery: z.literal('website_approval'),
     activeAttempts: z.number().int(), pendingPageReviews: z.number().int(), pendingMailtoReviews: z.number().int(),
     pendingBrowserJobs: z.number().int() }) } }, {
     status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const,
-      stoppedFormRecovery: true as const, activeAttempts, pendingPageReviews: pageReviews.size,
+      stoppedFormRecovery: true as const, legacyStoppedFormRecovery: 'website_approval' as const,
+      activeAttempts, pendingPageReviews: pageReviews.size,
       pendingMailtoReviews: [...mailtoReviews.values()].filter(review => review.expiresAt > Date.now()).length,
       pendingBrowserJobs: browser.activeJobs() }),
   });
@@ -72,23 +86,25 @@ export default function plugin(bb: BbPluginApi, ports: {
     if (!row) return;
     const stored = JSON.parse(row.result);
     const outcome = resultSchema.parse(stored);
-    // Only a row with no recovery metadata at all qualifies for legacy interpretation.
-    const stopped = Object.hasOwn(stored, 'stopped') ? stoppedEvidence.parse(stored.stopped) : undefined;
-    return { raw: row.result, outcome, stopped };
+    return { raw: row.result, outcome, stopped: stoppedEvidence.safeParse(stored.stopped).data,
+      legacyStopped: legacyStoppedReceipt.safeParse(stored).success };
   }
   const receipt = (key: string) => readReceipt(key)?.outcome;
   const fingerprint = ({ key, message }: ExactMessage) => createHash('sha256').update(key).update(message.raw).digest('hex');
 
-  function recoveryReason(loaded: ExactMessage, prior: Receipt | undefined) {
-    if (!prior || !stoppedBeforeForm(prior.outcome) || (!prior.stopped && prior.outcome.reason !== 'reviewed_form_stopped'))
-      return 'no_stopped_form';
-    if (!reviewTarget(loaded.message) || (prior.stopped && prior.stopped.fingerprint !== fingerprint(loaded))) return 'evidence_changed';
-    if (prior.stopped ? prior.stopped.oneClickAttempted : loaded.message.oneClick && loaded.message.hasDkimSignature)
-      return 'prior_submission_possible';
+  function recoveryReason(loaded: ExactMessage, prior: Receipt | undefined): keyof typeof recoveryGuidance {
+    if (!prior || !stoppedBeforeForm(prior.outcome)) return 'no_stopped_form';
+    if ((!prior.stopped && !prior.legacyStopped) || !reviewTarget(loaded.message) ||
+        (prior.stopped && prior.stopped.fingerprint !== fingerprint(loaded))) return 'evidence_changed';
+    if (prior.stopped?.oneClickAttempted) return 'prior_submission_possible';
     const form = prior.outcome.formDiagnostics;
     if (form && (unsafeFormRules.has(form.rule) || form.recipientMatch === 'different' ||
       (form.rule === 'provider_scope_changed' && (form.tokenMatch === 'different' || form.listMatch === 'different')))) return 'scope_unavailable';
-    return 'eligible';
+    // The old implementation wrote this exact receipt before form submission.
+    // An accepted or uncertain one-click POST returned its own outcome. Only
+    // verification/marker refusal or explicit fallback responses (404, 405,
+    // 410, 415) could lead here for mail advertising one-click.
+    return prior.legacyStopped ? 'legacy_approval_required' : 'eligible';
   }
 
   function inspectReceipt(loaded: ExactMessage, prior?: Receipt) {
@@ -97,12 +113,13 @@ export default function plugin(bb: BbPluginApi, ports: {
     const url = selected ? httpsTarget(selected) : null;
     const route = url ? hostedUnsubscribe(url) : undefined;
     const outcome = prior?.outcome;
+    const recovery = recoveryReason(loaded, prior);
     return { receipt: outcome ? { status: outcome.status, method: outcome.method, reason: outcome.reason,
       formDiagnostics: outcome.formDiagnostics } : null, preflight: {
       route: linkCategory(url), hostedScopeAnchored: Boolean(route && (route === 'sendgrid_group'
         ? message.groupLink === url?.href : message.recipient && message.footer === url?.href)),
       broaderLink: Boolean(url && message.broaderLinks.has(url.href)), ambiguousLink: message.ambiguous,
-      verifiedRecipient: Boolean(message.recipient), recovery: recoveryReason(loaded, prior),
+      verifiedRecipient: Boolean(message.recipient), recovery, recoveryGuidance: recoveryGuidance[recovery],
     } };
   }
   async function load(target: Target, signal: AbortSignal): Promise<Loaded> {
@@ -246,7 +263,8 @@ export default function plugin(bb: BbPluginApi, ports: {
     try {
       // Only the host's response to this specific form can enter this
       // continuation. No agent tool accepts an approval ID or a URL.
-      if (!await askPage(context, pageReview(loaded.message, url, recovering ? { kind: 'recovery' } : undefined)))
+      const step = recovering ? { kind: 'recovery' as const, ...(recovering.legacyStopped ? { legacy: true as const } : {}) } : undefined;
+      if (!await askPage(context, pageReview(loaded.message, url, step)))
         return { status: 'needs_user', method: 'reviewed_web', reason: 'review_not_approved',
           guidance: recovering ? 'BB kept the earlier outcome and skipped the new visit.'
             : 'The unsubscribe didn’t go ahead because the website review was skipped or closed.' };
@@ -383,7 +401,8 @@ export default function plugin(bb: BbPluginApi, ports: {
         const evidence: AttemptEvidence = { oneClickAttempted: false };
         const prior = readReceipt(loaded.key);
         if (prior) {
-          outcome = recoveryReason(loaded, prior) === 'eligible'
+          const recovery = recoveryReason(loaded, prior);
+          outcome = recovery === 'eligible' || recovery === 'legacy_approval_required'
             ? await reviewPage(context, target, loaded, prior.outcome, evidence, prior) : prior.outcome;
         } else {
           outcome = await run(target, loaded, signal,
