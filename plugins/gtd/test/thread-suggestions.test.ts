@@ -126,8 +126,8 @@ test('counts genuine groups only and bounds user-visible text', () => {
     request(4, 'PRIVATE RETRY', { retryAttempt: 2, retryOfRequestId: first.data.requestId }),
     request(5, 'ignored flat input', { inputGroups: [[text('studio terms')], [text('x'.repeat(1500))]] }),
   ];
-  assert.deepEqual(earlyPrompts(entries).map(prompt => prompt.text), ['renew studio lease', 'studio terms', 'x'.repeat(1200)]);
-  assert.deepEqual(earlyPrompts([request(1, 'agent seed', { initiator: 'agent' }), ...entries.slice(1)]), []);
+  assert.deepEqual(earlyPrompts(entries).prompts, ['renew studio lease', 'studio terms', 'x'.repeat(1200)]);
+  assert.deepEqual(earlyPrompts([request(1, 'agent seed', { initiator: 'agent' }), ...entries.slice(1)]).prompts, []);
 });
 
 test('new thread evaluates at two, deduplicates, and links only after explicit acceptance through agent parity', async () => {
