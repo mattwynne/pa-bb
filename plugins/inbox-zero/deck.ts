@@ -119,6 +119,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       ...(session.startup ? { startup: { ...session.startup, settling: Boolean(cleanupRun && session.phase === 'stopped') } } : {}),
       ...(discovery ? {
         progress: { total: discovery.total, moved: session.items.reduce((sum, item) => sum + (item.moved ?? 0), 0),
+          ...(scan && session.phase === 'stopped' ? { settling: true as const } : {}),
           discovery: discovery.total !== null ? 'verified' : discovery.loadingError ? 'retrying' : 'loading',
           skim: session.phase === 'complete' && discovery.skimOffset !== discovery.total ? 'partial'
             : discovery.total === null || discovery.skimOffset < discovery.total ? 'scanning'

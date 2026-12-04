@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
 import { renderedHistoryLoading } from './rendered-history-loading.mjs';
 import { renderedHistoryTouch } from './rendered-history-touch.mjs';
+import { deckRpc } from '../deck-contract.ts';
 
 const fixtures = {
   account: 'u12345678',
@@ -43,6 +44,95 @@ const example = index => ({
     body: 'Hi Nia, we will arrive at 9:30 and use the loading entrance.' } } : {}),
   defaults: index === 3 ? ['action', 'draft'] : ['action'], options: [],
 });
+
+async function checkActivity({ page, base, artifacts }) {
+  const rpc = method => '**/api/v1/plugins/inbox-zero/rpc/' + method;
+  const activity = page.locator('.deck-activity');
+  const spinner = activity.locator('.deck-spinner');
+  const results = page.getByRole('button', { name: 'Results', exact: true });
+  const exampleRow = { conversationId: 'T1', subject: 'Synthetic current card', questionPending: false };
+  const current = { ...exampleRow, status: 'current', card: {
+    summary: 'Synthetic summary', recommendation: 'Synthetic recommendation', links: [],
+    options: [{ label: 'Choose this', instruction: 'Choose this' }, { label: 'Choose another', instruction: 'Choose another' }],
+  } };
+  const session = {
+    id: randomUUID(), scope: { accountId: fixtures.account, mailboxId: 'screener', order: 'oldest', lookAhead: 2 },
+    phase: 'active', folder: 'Synthetic screening', current: null, reviewed: 0, lane: null, rows: [], results: [],
+    startup: { stage: 'screening', screened: 4, total: 8, archived: 1, blocked: 1, uncertain: 1, settling: false },
+  };
+  let revision = 0;
+  let snapshot = session;
+  const respond = (route, value) => route.fulfill({
+    json: { ok: true, result: deckRpc.deckRead.output.parse({ revision: ++revision, session: value }) },
+  });
+  const submission = Promise.withResolvers();
+  const endpoint = base + '/plugins/inbox-zero/inbox-zero';
+  await page.route(rpc('deckRead'), route => respond(route, snapshot));
+  await page.route(rpc('deckSubmit'), async route => {
+    await submission.promise;
+    await respond(route, snapshot);
+  });
+  try {
+    await page.setViewportSize({ width: 390, height: 740 });
+    await page.goto(endpoint);
+    await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor({ state: 'visible' });
+    await spinner.waitFor({ state: 'visible' });
+    await page.getByText('Standing cleanup could not verify 1 message.', { exact: false }).waitFor();
+    assert.equal(await page.locator('.deck').getByRole('alert').count(), 0);
+    await page.screenshot({ path: join(artifacts, 'review-screening-warning-narrow.png') });
+    await results.press('Enter');
+    await page.getByRole('heading', { name: 'Results' }).waitFor();
+    assert.ok(await spinner.isVisible());
+    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
+    snapshot = { ...session, startup: undefined, current: current.conversationId, rows: [current,
+      { ...exampleRow, conversationId: 'T2', subject: 'Next card', status: 'preparing' }] };
+    await activity.filter({ hasText: 'Preparing upcoming cards' }).waitFor();
+    await activity.getByText('Ready for your decision.').waitFor();
+    const choose = page.getByRole('button', { name: 'Choose this', exact: true });
+    assert.ok(await choose.isEnabled());
+    await page.screenshot({ path: join(artifacts, 'review-look-ahead-narrow.png') });
+    snapshot = { ...snapshot, rows: [current, { ...exampleRow, conversationId: 'T3', status: 'waiting' }] };
+    await spinner.waitFor({ state: 'detached' });
+    await choose.press('Enter');
+    await activity.filter({ hasText: 'Submitting your request' }).waitFor();
+    assert.ok(await spinner.isVisible());
+    await results.press('Enter');
+    assert.ok(await spinner.isVisible());
+    snapshot = { ...session, startup: undefined, lane: { conversationId: 'T1', kind: 'decision' }, rows: [
+      { ...exampleRow, status: 'working' }, { ...exampleRow, conversationId: 'T2', status: 'queued', questionPending: true },
+    ] };
+    submission.resolve();
+    await activity.filter({ hasText: 'Applying decisions · Waiting for a reply' }).waitFor();
+    assert.ok(await spinner.isVisible());
+    snapshot = { ...session, phase: 'stopped', startup: { ...session.startup, settling: true } };
+    await activity.filter({ hasText: 'Waiting for running work to settle.' }).waitFor();
+    assert.ok(await spinner.isVisible());
+    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
+    snapshot = { ...snapshot, startup: undefined,
+      progress: { total: 8, moved: 0, discovery: 'verified', skim: 'scanning', settling: true } };
+    await page.getByRole('progressbar', { name: 'Starting messages accounted for' }).waitFor();
+    assert.ok(await spinner.isVisible());
+    snapshot = { ...snapshot, progress: undefined };
+    await page.getByText('Resume when you’re ready to continue.').waitFor();
+    assert.equal(await spinner.count(), 0);
+    snapshot = { ...session, startup: { ...session.startup, stage: 'first_card' },
+      rows: [{ ...exampleRow, status: 'blocked', detail: 'Preparation ended without a card.' }] };
+    await page.getByText('Open Results to follow up on messages that need attention.').waitFor();
+    assert.equal(await spinner.count(), 0);
+    assert.equal(await page.getByText('The next email will appear here.').count(), 0);
+    await results.press('Enter');
+    await page.getByText('Preparation ended without a card.', { exact: true }).waitFor();
+    snapshot = { ...snapshot, phase: 'complete', startup: undefined };
+    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
+    await page.getByRole('heading', { name: 'Batch complete' }).waitFor();
+    assert.equal(await spinner.count(), 0);
+  } finally {
+    submission.resolve();
+    await page.unroute(rpc('deckRead'));
+    await page.unroute(rpc('deckSubmit'));
+    await page.setViewportSize({ width: 1280, height: 960 });
+  }
+}
 
 async function tool(bridge, name, args) {
   const child = spawn(bridge.command, bridge.args, { env: { ...process.env,
@@ -352,12 +442,13 @@ export default bb => {
       assert.deepEqual(errors, []);
       return;
     }
+    await checkActivity({ page, base, artifacts });
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await page.getByRole('button', { name: 'Start review' }).click();
     await page.getByRole('status').filter({ hasText: 'Loading standing rules' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-loading.png') });
     await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor();
-    assert.equal(await deck.getByRole('status').count(), 1);
+    await deck.locator('.deck-spinner').waitFor({ state: 'visible' });
     await page.screenshot({ path: join(artifacts, 'review-screening.png') });
     await page.getByRole('button', { name: 'Stop', exact: true }).focus();
     await page.keyboard.press('Enter');

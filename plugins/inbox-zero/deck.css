@@ -82,9 +82,10 @@
   .deck { padding: 12px; }
 }
 
-.deck-startup { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
-.deck-startup p { margin: 0; }
+.deck-activity { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.deck-activity:empty { position: absolute; }
 .deck-spinner {
+  flex: none;
   width: 1em;
   height: 1em;
   border: 2px solid currentColor;

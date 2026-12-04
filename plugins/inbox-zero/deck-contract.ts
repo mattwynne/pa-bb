@@ -107,6 +107,7 @@ const view = z.object({
       moved: z.number().int().nonnegative(),
       discovery: z.enum(['loading', 'retrying', 'verified']),
       skim: z.enum(['scanning', 'complete', 'partial']),
+      settling: z.literal(true).optional(),
     }).optional(),
     startup: z.object({
       stage: z.enum(['rules', 'folder', 'screening', 'first_card', 'done']),

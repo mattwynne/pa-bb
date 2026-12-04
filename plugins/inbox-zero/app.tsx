@@ -16,6 +16,30 @@ const labels: Record<Row['status'], string> = {
   queued: 'Queued', working: 'Working', done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved during review',
 };
 
+function reviewActivity(session: Session, hasCurrent: boolean) {
+  const { phase, startup, progress, rows, lane } = session;
+  const preparing = rows.some(row => row.status === 'preparing');
+  const deciding = lane?.kind === 'decision' || rows.some(row => row.status === 'queued' || row.status === 'working');
+  const answering = lane?.kind === 'question' || rows.some(row => row.questionPending || row.chat?.pending);
+  if (phase === 'stopped' && (startup?.settling || progress?.settling || preparing || deciding || answering))
+    return 'Waiting for running work to settle.';
+  if (phase === 'active' && startup?.stage === 'rules') return 'Loading standing rules. Please wait.';
+  if (phase === 'active' && (startup?.stage === 'folder' || progress?.total === null))
+    return progress?.discovery === 'retrying' ? 'Could not read the folder. Retrying…' : 'Checking which messages are in the folder. Please wait.';
+  if (phase === 'active' && startup?.stage === 'screening') {
+    const count = startup.total === null ? '' : ` · ${startup.screened} of ${startup.total}`;
+    return `Screening messages${count}. Please wait.`;
+  }
+  const work = [
+    deciding && 'Applying decisions',
+    answering && 'Waiting for a reply',
+    (preparing || phase === 'active' && !hasCurrent && rows.some(row => row.status === 'waiting')) &&
+      (hasCurrent ? 'Preparing upcoming cards' : startup?.stage === 'first_card' ? 'Preparing the first card' : 'Preparing the next card'),
+    phase === 'active' && progress?.skim === 'scanning' && 'Checking folder messages',
+  ].filter(Boolean);
+  return work.length ? work.join(' · ') + (phase === 'active' && !hasCurrent ? '. Please wait.' : '.') : undefined;
+}
+
 function DecisionForm({ row, submit, enabled, busy, correction }: {
   row: Row; submit: (choice: Choice) => Promise<boolean>; enabled: boolean; busy: boolean; correction: boolean;
 }) {
@@ -51,7 +75,8 @@ function ReviewPanel() {
   const [catalog, setCatalog] = useState<Catalog>();
   const [folder, setFolder] = useState('');
   const [order, setOrder] = useState<'oldest' | 'newest'>('oldest');
-  const [busy, setBusy] = useState(false);
+  const [requestActivity, setRequestActivity] = useState<string>();
+  const busy = Boolean(requestActivity);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState(false);
   const [folderError, setFolderError] = useState(false);
@@ -65,18 +90,20 @@ function ReviewPanel() {
   const session = state?.session;
   const progress = session?.progress;
   const startup = session?.startup;
-  const starting = session?.phase === 'active' && startup?.stage !== 'done' && startup && !session.current;
-  const startupLabel = starting && {
-    rules: 'Loading standing rules',
-    folder: progress?.discovery === 'retrying' ? 'Could not read the folder. Retrying' : 'Checking which messages are in the folder',
-    screening: `Screening messages · ${startup.screened} of ${startup.total}`,
-    first_card: 'Preparing the first card',
-    done: '',
-  }[startup.stage];
+  const screening = session?.phase === 'active' && startup?.stage === 'screening';
+  const starting = session?.phase === 'active' && !session.current && startup?.stage !== 'done' && Boolean(startup);
   const current = session?.rows.find(row => row.conversationId === session.current);
   const inspected = showResults ? session?.rows.find(row => row.conversationId === selected) : undefined;
   const row = showResults ? inspected : current;
-  const canStart = !session || (session.phase !== 'active' && !startup?.settling && !session.lane && !session.rows.some(row => ['queued', 'preparing'].includes(row.status) || row.questionPending));
+  const canStart = !session || (session.phase !== 'active' && !startup?.settling && !progress?.settling && !session.lane &&
+    !session.rows.some(row => row.status === 'queued' || row.status === 'preparing' || row.questionPending || row.chat?.pending));
+  const background = session && reviewActivity(session, Boolean(current));
+  const startupWorking = starting && Boolean(background);
+  const activity = requestActivity ?? background ?? (!state && !readError ? 'Loading review…'
+    : state && canStart && !catalog && !folderError ? 'Loading Fastmail folders…' : undefined);
+  const needsFollowUp = session?.rows.some(item => item.status === 'blocked' || item.status === 'needs_you') ||
+    session?.results.some(result => result.status === 'blocked' || result.status === 'needs_you');
+  const canDecide = current && !current.chat?.pending && !readError && !busy;
 
   function accept(next: State) {
     setState(current => !current || next.revision >= current.revision ? next : current);
@@ -121,10 +148,10 @@ function ReviewPanel() {
     }
   }, [row?.conversationId, showResults]);
 
-  async function perform(work: () => Promise<State>, failure: string, accepted?: () => void) {
+  async function perform(activity: string, work: () => Promise<State>, failure: string, accepted?: () => void) {
     if (running.current) return false;
     running.current = true;
-    setBusy(true);
+    setRequestActivity(activity);
     setError('');
     try {
       const next = await work();
@@ -132,7 +159,7 @@ function ReviewPanel() {
       accept(next);
       return true;
     } catch { setError(failure); return false; }
-    finally { running.current = false; setBusy(false); }
+    finally { running.current = false; setRequestActivity(undefined); }
   }
 
   function send(choice: Choice) {
@@ -140,7 +167,7 @@ function ReviewPanel() {
     const key = JSON.stringify([session.id, row.conversationId, choice]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
-    return perform(() => rpc.call('deckSubmit', {
+    return perform('Submitting your request…', () => rpc.call('deckSubmit', {
       ...choice, sessionId: session.id, conversationId: row.conversationId, requestId,
     }), 'Submission could not be confirmed. Check this conversation’s status before trying again.', () => {
       requests.current.delete(key);
@@ -154,17 +181,19 @@ function ReviewPanel() {
   const structured = !showResults && row?.mail && row.approvalRevision && row.card && 'defaults' in row.card
     ? { row: { ...row, mail: row.mail, approvalRevision: row.approvalRevision }, proposal: row.card } : undefined;
   return <main className="deck">
-    {!state && !readError && <p role="status">Loading review…</p>}
+    <div className="deck-activity" role="status">
+      {activity && <><span className="deck-spinner" aria-hidden="true" />{activity}</>}
+      {!showResults && canDecide && <span>Ready for your decision.</span>}
+    </div>
     {readError && <p className="deck-error" role="alert">Could not read the deck. The panel will try again.</p>}
     {error && <p className="deck-error" role="alert">{error}</p>}
     {canStart && Boolean(state) && <div>
       {folderError && <div className="deck-controls"><p role="alert">Could not load Fastmail folders. Check the Fastmail connection.</p>
         <button onClick={() => void loadFolders()}>Retry</button></div>}
-      {!catalog && !folderError && <p role="status">Loading Fastmail folders…</p>}
       {catalog && !catalog.folders.length && <p>No Fastmail folders are available for review.</p>}
       {catalog && catalog.folders.length > 0 && <form className="deck-controls" onSubmit={event => {
         event.preventDefault();
-        void perform(() => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: folder, order, lookAhead: 2 }),
+        void perform('Starting review…', () => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: folder, order, lookAhead: 2 }),
           'Could not start review. Check the Fastmail connection and the current session.', () => {
             setSelected(undefined);
             setShowResults(false);
@@ -183,12 +212,9 @@ function ReviewPanel() {
       <header className="deck-controls deck-session">
         <div>
           <h2>{session.folder}</h2>
-          {starting ? <div className="deck-startup">
-            <p role="status">{startupLabel}</p>
-            {startup.stage === 'screening' && startup.total ? <progress className="deck-progress"
-              aria-label="Messages screened for standing rules" value={startup.screened} max={startup.total} />
-              : <span className="deck-spinner" aria-hidden="true" />}
-          </div> : progress ? <>
+          {screening ? startup.total !== null && startup.total > 0 && <progress className="deck-progress"
+            aria-label="Messages screened for standing rules" value={startup.screened} max={startup.total} />
+          : progress ? <>
             {progress.total !== null && <p className="deck-muted" role="status">
               {session.reviewed} of {progress.total - (startup?.archived ?? 0)} messages reviewed
               {progress.moved > 0 && <> · {progress.moved} moved during review</>}
@@ -204,18 +230,23 @@ function ReviewPanel() {
             setSelected(undefined);
           }}>{showResults ? 'Back to review' : 'Results'}</button>
           {session.phase === 'active' && <button disabled={busy} onClick={() => void perform(
+            'Stopping review…',
             () => rpc.call('deckStop', { sessionId: session.id }), 'Could not confirm that the session stopped.')}>Stop</button>}
           {session.phase === 'stopped' && session.lane && <button disabled={busy} onClick={() => void perform(
+            'Interrupting the running turn…',
             () => rpc.call('deckStop', { sessionId: session.id, stopExecution: true }),
             'Could not confirm the interruption. Check the conversation before sending another decision.')}>Interrupt running turn</button>}
           {session.phase === 'stopped' && <button disabled={!canStart || busy} onClick={() => void perform(
+            'Resuming review…',
             () => rpc.call('deckResume', { sessionId: session.id }), 'The session could not resume. Check the remaining work.', () => setSelected(undefined))}>Resume</button>}
         </div>
       </header>
       {startup && (startup.issue || startup.blocked > 0 || startup.uncertain > 0) &&
-        <p className="deck-error" role="alert">{startup.issue}
-          {startup.blocked > 0 && <> {startup.blocked} {startup.blocked === 1 ? 'message needs' : 'messages need'} review because standing cleanup could not be verified.</>}
-          {startup.uncertain > 0 && <> {startup.uncertain} {startup.uncertain === 1 ? 'archive or decision log outcome is' : 'archive or decision log outcomes are'} unconfirmed. Check the Obsidian decision log.</>}
+        <p className={startupWorking ? 'deck-muted' : 'deck-error'}>
+          {startup.issue && (startupWorking ? 'Some standing cleanup checks could not finish. ' : startup.issue + ' ')}
+          {startup.blocked > 0 && <>Standing cleanup could not verify {startup.blocked} {startup.blocked === 1 ? 'message' : 'messages'}. </>}
+          {startup.uncertain > 0 && <>{startup.uncertain} {startup.uncertain === 1 ? 'archive or decision log outcome is' : 'archive or decision log outcomes are'} unconfirmed. {!startupWorking && 'Check the Obsidian decision log.'}</>}
+          {startupWorking && 'Review is still getting ready.'}
         </p>}
       {startup && (startup.archived > 0 || Boolean(startup.ambiguous)) && <p className="deck-muted">
         {startup.archived > 0 && <>{startup.archived} archived by standing rules.</>}
@@ -224,7 +255,7 @@ function ReviewPanel() {
       {showResults && <section aria-label="Results" className="deck-conversation">
         <h3 ref={inspected ? undefined : title} tabIndex={-1}>Results</h3>
         {progress && progress.moved > 0 && <p>{session.reviewed} reviewed · {progress.moved} moved during review</p>}
-        {!session.results.length && !session.rows.some(item => item.status === 'blocked') && <p>Decision results will appear here.</p>}
+        {!session.results.length && !session.rows.some(item => item.status === 'blocked') && <p>No decision results.</p>}
         <ul className="deck-results" aria-live="polite" aria-relevant="additions">
           {session.results.map(result => {
             const item = session.rows.find(item => item.conversationId === result.conversationId);
@@ -246,16 +277,15 @@ function ReviewPanel() {
           </li>)}
         </ul>
       </section>}
-      {(!showResults || inspected) && (!starting || row) && <section aria-label="Conversation" className="deck-conversation deck-card">
+      {(!showResults || inspected) && (!starting || row || needsFollowUp && !background) && <section aria-label="Conversation" className="deck-conversation deck-card">
         <h3 ref={title} tabIndex={-1}>{row ? row.subject || '(No subject)' : session.phase === 'stopped'
           ? 'Review stopped' : session.phase === 'complete' ? progress ? 'Folder review complete' : 'Batch complete'
-          : progress?.total === null ? 'Loading folder' : 'Preparing the next email'}</h3>
-        {!row && (session.phase === 'active' && progress?.discovery === 'retrying'
-          ? <p className="deck-error" role="alert">Could not read the folder. Review will try again.</p>
-          : <p role="status">{session.phase === 'stopped' ? session.lane || startup?.settling ? 'The running work is settling.' : 'Resume when you’re ready to continue.'
-            : progress?.total === null ? 'Checking which messages are in the folder.'
-              : (progress?.total ?? session.rows.length) === (startup?.archived ?? 0) ? 'No emails to review in this folder.'
-                : session.phase === 'active' ? 'The next email will appear here.' : 'Open Results for completed decisions and follow-up.'}</p>)}
+          : 'No card ready'}</h3>
+        {!row && session.phase === 'stopped' && !background && <p>Resume when you’re ready to continue.</p>}
+        {!row && session.phase !== 'stopped' && needsFollowUp && <p>Open Results to follow up on messages that need attention.</p>}
+        {!row && session.phase === 'complete' && !needsFollowUp &&
+          <p>{(progress?.total ?? session.rows.length) === (startup?.archived ?? 0) ? 'No emails to review in this folder.'
+            : 'Open Results for completed decisions.'}</p>}
         {row?.detail && <p role="status">{row.detail}</p>}
         {structured && <ReviewCard key={structured.row.approvalRevision} {...structured}
           selected={selection && selection.revision === structured.row.approvalRevision ? selection.choices : structured.proposal.defaults}
