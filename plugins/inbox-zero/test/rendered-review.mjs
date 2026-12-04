@@ -219,7 +219,8 @@ export default bb => {
         const row = rowById.get(input.emailId);
         const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
         const messages = [wrap(row.emailId, 'Can you confirm the details for our visit?')];
-        if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week.'));
+        if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week. ' +
+          'Please confirm the shift lead and the arrival time for each team. '.repeat(8)));
         if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
         return { ...source(input), messages, coverage: { total: messages.length, incomplete: false }, sender: sender.address };
       },
@@ -265,6 +266,23 @@ export default bb => {
       args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
     const page = await browser.newPage({ viewport: { width: 1280, height: 960 }, permissions: ['microphone'] });
     page.setDefaultTimeout(40000);
+    const deck = page.locator('.deck');
+    async function wheelToBottom(target) {
+      const panel = await page.getByTestId('plugin-panel-body').boundingBox();
+      const before = await target.boundingBox();
+      assert.ok(panel && before && before.y + before.height > panel.y + panel.height,
+        'The bottom of the fixture starts below the visible BB panel');
+      const scrollTop = await deck.evaluate(node => node.scrollTop);
+      await page.mouse.move(panel.x + 8, panel.y + panel.height / 2);
+      await page.mouse.wheel(0, 4000);
+      await page.waitForFunction(start => {
+        const node = document.querySelector('.deck');
+        return node.scrollTop > start && node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+      }, scrollTop, { timeout: 5000 });
+      const after = await target.boundingBox();
+      assert.ok(after && after.y >= panel.y && after.y + after.height <= panel.y + panel.height,
+        'Wheel scrolling reveals the bottom of the fixture inside the BB panel');
+    }
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     if (process.argv.includes('--history')) {
@@ -284,8 +302,15 @@ export default bb => {
     assert.equal(await page.getByLabel('Chat about this').count(), 1);
     await page.getByRole('button', { name: 'Start voice input' }).waitFor();
     await page.getByRole('button', { name: 'Send', exact: true }).locator('svg').waitFor();
-    await page.getByText('2 messages in this conversation').press('Enter');
+    await page.setViewportSize({ width: 390, height: 600 });
+    await page.getByRole('link', { name: 'Open original in Fastmail' }).focus();
+    await page.keyboard.press('Tab');
+    await page.getByText('2 messages in this conversation').and(page.locator(':focus')).waitFor();
+    await page.keyboard.press('Enter');
     await page.getByText('Volunteers requested a rota last week.').waitFor();
+    await wheelToBottom(page.getByText('Conversation transcript', { exact: true }));
+    await page.screenshot({ path: join(artifacts, 'review-scrolled-narrow.png') });
+    await page.setViewportSize({ width: 1280, height: 960 });
     await page.screenshot({ path: join(artifacts, 'review-project-desktop.png') });
     await page.getByRole('button', { name: 'Stop', exact: true }).press('Enter');
     await page.getByText('Review stopped').waitFor();
@@ -337,8 +362,18 @@ export default bb => {
     await page.getByRole('button', { name: 'Send', exact: true }).press('Enter');
     await page.getByText('3 of 3 messages reviewed').waitFor();
     await page.getByRole('heading', { name: 'Folder review complete' }).waitFor();
+    await page.setViewportSize({ width: 390, height: 490 });
     await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
     await page.getByText(/marked the action In progress/).waitFor();
+    const results = page.getByRole('region', { name: 'Results' });
+    await results.getByRole('heading', { name: 'Results' }).and(page.locator(':focus')).waitFor();
+    await wheelToBottom(results.locator('li').last());
+    await page.screenshot({ path: join(artifacts, 'review-results-scrolled-narrow.png') });
+    for (const subject of fixtures.subjects) {
+      await page.keyboard.press('Tab');
+      await results.getByRole('button', { name: subject }).and(page.locator(':focus')).waitFor();
+    }
+    await page.setViewportSize({ width: 390, height: 860 });
     await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
     const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(writes.map(write => write.method), ['add', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);

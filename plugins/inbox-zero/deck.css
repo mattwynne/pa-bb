@@ -1,4 +1,16 @@
-.deck { display: grid; gap: 16px; padding: 16px; max-width: 48rem; margin-inline: auto; }
+.deck {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 48rem;
+  margin-inline: auto;
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  padding: 16px;
+}
 .deck :is(h2,h3,p,ul,blockquote,fieldset) { margin: 0; }
 .deck :is(h2,h3) { color: var(--foreground); font-weight: 600; }
 .deck h2 { font-size: 1.125rem; }
