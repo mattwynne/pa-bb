@@ -177,12 +177,16 @@ function deckFixture(f) {
   const store = { read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } };
   const threads = new Map();
   const prompts = [];
+  const rows = [
+    { conversationId: 'T1', emailId: 'M1', subject: 'Loading entrance' },
+    { conversationId: 'T2', emailId: 'M2', subject: 'Next email' },
+  ];
   const ports = {
     review: f.review, diagnose: (...fields) => f.diagnostics.push(fields),
-    batch: async () => ({ folder: 'Screener', projectId: 'personal', rows: [
-      { conversationId: 'T1', emailId: 'M1', subject: 'Loading entrance' },
-      { conversationId: 'T2', emailId: 'M2', subject: 'Next email' },
-    ] }),
+    folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
+    page: async () => ({ status: 'page', state: 'fixture', total: rows.length, rows }),
+    skim: async () => ({ rows: [] }),
+    membership: async (_scope, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
     find: async (_project, _session, conversation) => threads.has(conversation) ? conversation : undefined,
     spawn: async (_project, _session, conversation) => { threads.set(conversation, false); return conversation; },
     matches: async (thread, _session, conversation) => thread === conversation && threads.has(thread),
@@ -195,6 +199,7 @@ function deckFixture(f) {
   const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
   async function ready(values = [card(), card()]) {
     await deck.start(scope);
+    await deck.wake();
     await deck.wake();
     for (const [index, value] of values.entries()) await deck.publish('T' + (index + 1), value);
     await deck.wake();

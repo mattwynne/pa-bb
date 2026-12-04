@@ -47,6 +47,16 @@ function excerpt(text: string) {
 }
 
 export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string, reason: string) => void) {
+  async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }) {
+    const { emailId, conversationId } = candidate;
+    const detail = await mail('inboxZeroEvidence', { accountId, emailId }, evidence);
+    const message = detail.messages.find(row => row.id === emailId);
+    if (detail.accountId !== accountId || detail.emailId !== emailId || !message ||
+        new URL(message.url).pathname.split('/').at(-1)?.split('.')[0] !== conversationId)
+      throw new Error('Related original could not be verified');
+    return { ...message, sender: detail.sender ?? null };
+  }
+
   async function readMail(target: MailTarget): Promise<MailSnapshot> {
     const { accountId, mailboxId, emailIds } = target;
     const anchor = { accountId, emailId: target.anchorId };
@@ -124,7 +134,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     return after;
   }
 
-  async function execute(target: MailTarget, approved: Approval, signal: AbortSignal) {
+  async function execute(target: MailTarget, approved: Approval, signal: AbortSignal, evidenceCurrent = () => true) {
     const { proposal: value, selected, source: before } = approved;
     let stage = 'preflight';
     let savedProject = false, savedAction = false, savedDraft = false, inProgress = false, archived = 0;
@@ -145,6 +155,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         const trace = await mail('inboxZeroReplyTrace', { ...replyAnchor, identity, since: reply.receivedAt }, replyTrace);
         if (trace.incomplete || trace.sent.length || trace.drafts.length) return { report: noWrite };
       }
+      if (!evidenceCurrent()) return { changed: true } as const;
       if (create) {
         stage = 'project';
         signal.throwIfAborted();
@@ -216,6 +227,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           throw new Error('Capture changed before archiving');
       }
       for (const row of archiveSource.sources) {
+        if (!archived && !savedProject && !savedAction && !evidenceCurrent()) return { changed: true } as const;
         signal.throwIfAborted();
         const outcome = await mail('inboxZeroArchive', { ...row, expectedMailboxIds: [target.mailboxId],
           filing: 'review', operationId: randomUUID(), reconcile: false }, archiveResult);
@@ -235,5 +247,5 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     }
   }
 
-  return { readMail, checkTargets, execute };
+  return { readMail, readRelated, checkTargets, execute };
 }

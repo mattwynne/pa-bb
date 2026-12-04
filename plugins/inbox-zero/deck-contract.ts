@@ -91,7 +91,7 @@ export const chatReply = z.discriminatedUnion('kind', [
 ]);
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), threadId: z.string().optional(),
-  status: z.enum(['waiting', 'preparing', 'ready', 'current', 'queued', 'working', 'done', 'needs_you', 'blocked']),
+  status: z.enum(['waiting', 'preparing', 'ready', 'current', 'queued', 'working', 'done', 'needs_you', 'blocked', 'moved']),
   card: card.optional(), detail: z.string().optional(), questionPending: z.boolean(),
   mail: mailCard.optional(), approvalRevision: id.optional(),
   chat: z.object({ pending: z.boolean(), text: instruction.optional() }).optional(),
@@ -102,6 +102,12 @@ const view = z.object({
     id, scope, folder: z.string(), phase: z.enum(['active', 'stopped', 'complete']),
     current: mailId.nullable(), rows: z.array(row), lane: z.object({ conversationId: mailId, kind: z.enum(['decision', 'question']) }).nullable(),
     reviewed: z.number().int().nonnegative(),
+    progress: z.object({
+      total: z.number().int().nonnegative().nullable(),
+      moved: z.number().int().nonnegative(),
+      discovery: z.enum(['loading', 'retrying', 'verified']),
+      skim: z.enum(['scanning', 'complete', 'partial']),
+    }).optional(),
     results: z.array(report.extend({ requestId: id, conversationId: mailId })),
   }).nullable(),
 });

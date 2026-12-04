@@ -32,7 +32,10 @@ function setup(world) {
         receivedAt: '2026-12-03T12:00:00Z', excerpt: 'Synthetic email.' },
       total: 1, context: [], incomplete: false,
     } }) },
-    batch: async () => ({ projectId: 'personal', folder: 'Screener', rows }),
+    folder: async () => ({ projectId: 'personal', folder: 'Screener' }),
+    page: async () => ({ status: 'page', state: 'fixture', total: rows.length, rows }),
+    skim: async () => ({ rows: [] }),
+    membership: async (_scope, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
     find: async (projectId, sessionId, key) => {
       assert.equal(projectId, 'personal');
       const thread = world.threads.get(key);
@@ -74,6 +77,11 @@ async function ready(world, ...ids) {
   }
   await world.deck.wake();
 }
+async function start(world, requested = scope) {
+  await world.deck.start(requested);
+  await world.deck.wake();
+  await world.deck.wake();
+}
 const session = world => world.deck.view().session;
 function submit(world, conversationId, fields) {
   const requestId = randomUUID();
@@ -81,14 +89,13 @@ function submit(world, conversationId, fields) {
   return { requestId, view: world.deck.submit(input) };
 }
 
-Given('the Screener batch contains the race receipt, club newsletter and school reply', function () { setup(this); });
+Given('the Screener folder contains the race receipt, club newsletter and school reply', function () { setup(this); });
 Given('a ready decision deck', async function () {
   setup(this);
-  await this.deck.start(scope);
-  await this.deck.wake();
+  await start(this);
   await ready(this, 'Treceipt', 'Tnewsletter');
 });
-When('I start the deck', async function () { await this.deck.start(scope); await this.deck.wake(); });
+When('I start the deck', async function () { await start(this); });
 Then('exactly three email threads have started preparing', function () {
   assert.deepEqual([...this.threads.keys()], ['Treceipt', 'Tnewsletter', 'Tschool']);
   assert.equal(session(this).rows.length, 3);
@@ -170,8 +177,7 @@ Then('the receipt execution remains running', function () {
 Then('school preparation is stopped', function () { assert.deepEqual(this.stopped, ['thread-Tschool']); });
 When('thread creation succeeds but its reply is lost', async function () {
   this.loseSpawn = true;
-  await this.deck.start(scope);
-  await this.deck.wake();
+  await start(this);
   assert.equal(session(this).rows[0].threadId, undefined);
   this.loseSpawn = false;
 });
@@ -186,21 +192,20 @@ Then('the prepared threads are recovered by metadata without duplicates', functi
   assert.doesNotMatch(JSON.stringify(this.warnings), /synthetic-secret/);
 });
 When('I start the deck with only one card ahead', async function () {
-  await this.deck.start({ ...scope, lookAhead: 1 });
-  await this.deck.wake();
+  await start(this, { ...scope, lookAhead: 1 });
 });
 Then('only the receipt and newsletter are preparing', function () {
   assert.deepEqual([...this.threads.keys()], ['Treceipt', 'Tnewsletter']);
 });
 When('the newsletter preparation finishes before the receipt', async function () {
   await ready(this, 'Tnewsletter');
-  assert.equal(session(this).current, 'Tnewsletter');
+  assert.equal(session(this).current, null);
 });
-Then('the club newsletter stays current when the receipt becomes ready', async function () {
+Then('the receipt is shown once it is ready', async function () {
   await ready(this, 'Treceipt');
-  assert.equal(session(this).current, 'Tnewsletter');
-});
-Then('the receipt becomes current and school preparation can start', function () {
   assert.equal(session(this).current, 'Treceipt');
+});
+Then('the newsletter becomes current and school preparation can start', function () {
+  assert.equal(session(this).current, 'Tnewsletter');
   assert.ok(this.threads.get('Tschool')?.busy);
 });

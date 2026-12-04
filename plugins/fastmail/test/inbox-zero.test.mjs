@@ -10,6 +10,75 @@ const capability = 'urn:ietf:params:jmap:mail';
 const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
 const emailId = 'Mfixture';
 
+test('Review pages verify one query state and bounded skim reports removed membership', async () => {
+  const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: token } });
+  const mail = Array.from({ length: 116 }, (_, i) => ({
+    id: 'M' + (i + 1), threadId: i === 26 ? 'T1' : 'T' + (i + 1), subject: 'Synthetic ' + i,
+    receivedAt: '2026-11-29T10:00:00Z', mailboxIds: { inbox: true },
+    from: [{ email: 'supplier@example.test' }], preview: 'x'.repeat(500),
+  }));
+  const before = '2026-12-01T00:00:00Z';
+  let state = 'start';
+  let changeDuringRead = false;
+  const logs = [];
+  host.bb.log.warn = (...fields) => logs.push(fields.join(' '));
+  try {
+    await plugin(host.bb, undefined, async (url, init) => {
+      if (url.endsWith('/session')) return Response.json({
+        apiUrl: 'https://api.fastmail.com/jmap/api/', primaryAccounts: { [capability]: accountId },
+        accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [capability]: {} } } },
+      });
+      const [[method, input, tag]] = JSON.parse(init.body).methodCalls;
+      assert.equal(input.accountId, accountId);
+      const reply = data => Response.json({ methodResponses: [[method, { ...data, accountId }, tag]] });
+      if (method === 'Mailbox/get') return reply({ list: [{ id: 'inbox', role: 'inbox', name: 'Inbox', parentId: null,
+        myRights: { mayReadItems: true } }] });
+      if (method === 'Email/query') {
+        assert.deepEqual(input.filter, { inMailbox: 'inbox', before });
+        assert.ok(input.limit <= 25);
+        const eligible = mail.filter(row => row.mailboxIds.inbox && row.receivedAt < input.filter.before);
+        if (!input.sort[0].isAscending) eligible.reverse();
+        const position = input.position ?? 0;
+        return reply({ position, total: eligible.length, queryState: state, ids: eligible.slice(position, position + input.limit).map(row => row.id) });
+      }
+      assert.equal(method, 'Email/get');
+      assert.ok(input.ids.length <= 25);
+      assert.ok(!input.properties.includes('bodyValues'));
+      if (changeDuringRead) {
+        changeDuringRead = false;
+        mail[5].mailboxIds = { archive: true };
+        mail.push({ ...mail[0], id: 'Mnew', receivedAt: '2026-12-01T00:00:01Z' });
+        state = 'changed';
+      }
+      const list = mail.filter(row => input.ids.includes(row.id)).reverse();
+      return reply({ list, notFound: input.ids.filter(id => !list.some(row => row.id === id)) });
+    });
+    const read = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
+    const pageInput = { accountId, mailboxId: 'inbox', order: 'oldest', before };
+    const first = await read('inboxZeroReviewPage', pageInput);
+    assert.equal(first.total, 116);
+    assert.equal(first.rows[0].emailId, 'M1');
+    assert.equal(first.rows.at(-1).emailId, 'M25');
+    assert.equal(first.rows[0].preview, undefined);
+    changeDuringRead = true;
+    const cursor = { state: first.state, offset: 25 };
+    assert.deepEqual(await read('inboxZeroReviewPage', { ...pageInput, cursor }), { status: 'changed' });
+    assert.deepEqual(await read('inboxZeroReviewPage', { ...pageInput, cursor }), { status: 'changed' });
+    const newest = await read('inboxZeroReviewPage', { ...pageInput, order: 'newest' });
+    assert.equal(newest.total, 115);
+    assert.equal(newest.rows[0].emailId, 'M116');
+    const metadata = { accountId, mailboxId: 'inbox', emailIds: ['M1', 'M6', 'Mmissing'], skim: true };
+    const { rows } = await read('inboxZeroReviewMetadata', metadata);
+    assert.equal(rows.length, 2);
+    assert.equal(rows.find(row => row.emailId === 'M6').inFolder, false);
+    assert.equal(rows.find(row => row.emailId === 'M1').skim.preview.length, 256);
+    await assert.rejects(read('inboxZeroReviewPage', { ...pageInput, accountId: 'u123456789' }), /review evidence is unavailable/);
+    await assert.rejects(read('inboxZeroReviewMetadata', { ...metadata, mailboxId: 'unknown' }), /review evidence is unavailable/);
+    await assert.rejects(read('inboxZeroReviewPage', pageInput, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
+    assert.deepEqual(logs, ['Fastmail inbox_zero_review_page account_mismatch', 'Fastmail inbox_zero_review_metadata mailbox_unavailable']);
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
 test('the cycle backfill RPC admits only the bound Inbox Zero account and returns only durations', async () => {
   const username = 'Login@example.test';
   const password = 'SYNTHETIC_IMAP_SECRET';

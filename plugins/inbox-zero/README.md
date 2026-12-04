@@ -2,15 +2,17 @@
 
 ## Review Fastmail
 
-Open **Review**, choose a Fastmail folder such as Screener or Inbox, and select **Start review**. Review takes a batch of up to 25 messages, groups them by conversation, and prepares the current card and up to two ahead. Each conversation runs in its own hidden Personal thread with the normal BB provider and tools. Starting a batch lets those threads read the selected mail and consult the relevant triage skill and policy notes.
+Open **Review**, choose a Fastmail folder such as Screener or Inbox, and select **Start review**. Review verifies the starting folder membership, groups messages by conversation, and prepares the current card and up to two ahead. Progress counts the starting messages covered by accepted decisions. If any of those messages leave the folder outside Review, they appear separately in the count. Mail received after starting is eligible for the next session. Sessions started before whole-folder Review continue with their original batch.
+
+Each conversation runs in its own hidden Personal thread with the normal BB provider and tools. Review skims the folder in the background, so preparation can verify relevant originals from other conversations alongside the triage skill and policy notes.
 
 Review the GTD destinations, check the actions you want, and select the archive button. The next ready email appears as soon as Review accepts your decision. If you select a project and an action together, the action goes in that project. If you also select a reply draft, Review verifies the Fastmail draft and marks the GTD action **In progress** before archiving.
 
 Use **Chat about this** to ask a question, change the proposal, or approve the displayed selection. Questions and revisions stay with the current email. Decisions run one at a time. Review asks for a fresh decision if the conversation changes before execution. **Results** shows each completed decision and any follow-up it needs. It also opens the conversation for questions or a correction.
 
-**Stop** cancels unsent decisions, stops preparation and lets the running turn finish. **Resume** continues the stopped batch. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
+**Stop** cancels unsent decisions, stops preparation and skimming, and lets the running turn finish. **Resume** continues the stopped review. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
 
-Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_stop` and `inbox_review_resume` for the same operations. Only start a live batch or queue a decision at the user's request.
+Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_stop` and `inbox_review_resume` for the same operations. Only start a live review or queue a decision at the user's request.
 
 See the [iteration 004 spec](docs/iterations/004-one-email-at-a-time/spec.md) for the approval and recovery behavior. After building Inbox Zero, `node test/rendered-review.mjs` exercises synthetic data in disposable BB. Make Playwright available to Node and set `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` to the installed BB app and Chrome executable.
 

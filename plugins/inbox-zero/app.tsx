@@ -13,7 +13,7 @@ type Row = Session['rows'][number];
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
 const labels: Record<Row['status'], string> = {
   waiting: 'Waiting', preparing: 'Preparing', ready: 'Ready', current: 'Current',
-  queued: 'Queued', working: 'Working', done: 'Done', needs_you: 'Needs you', blocked: 'Blocked',
+  queued: 'Queued', working: 'Working', done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved during review',
 };
 
 function DecisionForm({ row, submit, enabled, busy, correction }: {
@@ -63,6 +63,7 @@ function ReviewPanel() {
   const title = useRef<HTMLHeadingElement>(null);
   const focusAfterDecision = useRef(false);
   const session = state?.session;
+  const progress = session?.progress;
   const current = session?.rows.find(row => row.conversationId === session.current);
   const inspected = showResults ? session?.rows.find(row => row.conversationId === selected) : undefined;
   const row = showResults ? inspected : current;
@@ -155,7 +156,10 @@ function ReviewPanel() {
       {catalog && catalog.folders.length > 0 && <form className="deck-controls" onSubmit={event => {
         event.preventDefault();
         void perform(() => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: folder, order, lookAhead: 2 }),
-          'Could not start review. Check the Fastmail connection and the current session.', () => setSelected(undefined));
+          'Could not start review. Check the Fastmail connection and the current session.', () => {
+            setSelected(undefined);
+            setShowResults(false);
+          });
       }}>
         <label>Folder<select value={folder} onChange={event => setFolder(event.target.value)}>
           {catalog.folders.map(item => <option value={item.id} key={item.id}>{item.path}</option>)}
@@ -163,14 +167,21 @@ function ReviewPanel() {
         <label>Order<select value={order} onChange={event => setOrder(event.target.value === 'newest' ? 'newest' : 'oldest')}>
           <option value="oldest">Oldest first</option><option value="newest">Newest first</option>
         </select></label>
-        <button className="deck-primary" type="submit" disabled={!folder || busy}>{busy ? 'Working…' : session ? 'Start another batch' : 'Start review'}</button>
+        <button className="deck-primary" type="submit" disabled={!folder || busy}>{busy ? 'Working…' : 'Start review'}</button>
       </form>}
     </div>}
     {session && <>
       <header className="deck-controls deck-session">
         <div>
           <h2>{session.folder}</h2>
-          <p className="deck-muted" role="status">{session.reviewed} of {session.rows.length} reviewed</p>
+          {progress ? <>
+            {progress.total !== null && <p className="deck-muted" role="status">
+              {session.reviewed} of {progress.total} messages reviewed
+              {progress.moved > 0 && <> · {progress.moved} moved during review</>}
+            </p>}
+            {progress.total !== null && progress.total > 0 && <progress className="deck-progress"
+              aria-label="Starting messages accounted for" value={session.reviewed + progress.moved} max={progress.total} />}
+          </> : <p className="deck-muted" role="status">{session.reviewed} of {session.rows.length} reviewed</p>}
         </div>
         <div className="deck-controls deck-session-actions">
           <button aria-pressed={showResults} onClick={() => {
@@ -189,6 +200,7 @@ function ReviewPanel() {
       </header>
       {showResults && <section aria-label="Results" className="deck-conversation">
         <h3 ref={inspected ? undefined : title} tabIndex={-1}>Results</h3>
+        {progress && progress.moved > 0 && <p>{session.reviewed} reviewed · {progress.moved} moved during review</p>}
         {!session.results.length && !session.rows.some(item => item.status === 'blocked') && <p>Decision results will appear here.</p>}
         <ul className="deck-results" aria-live="polite" aria-relevant="additions">
           {session.results.map(result => {
@@ -213,10 +225,14 @@ function ReviewPanel() {
       </section>}
       {(!showResults || inspected) && <section aria-label="Conversation" className="deck-conversation deck-card">
         <h3 ref={title} tabIndex={-1}>{row ? row.subject || '(No subject)' : session.phase === 'stopped'
-          ? 'Review stopped' : session.phase === 'complete' ? 'Batch complete' : 'Preparing the next email'}</h3>
-        {!row && <p role="status">{!session.rows.length ? 'No emails to review in this batch.'
-          : session.phase === 'stopped' ? session.lane ? 'The running turn is settling.' : 'Resume when you’re ready to continue.'
-          : session.phase === 'active' ? 'The next email will appear here.' : 'Open Results for completed decisions and follow-up.'}</p>}
+          ? 'Review stopped' : session.phase === 'complete' ? progress ? 'Folder review complete' : 'Batch complete'
+          : progress?.total === null ? 'Loading folder' : 'Preparing the next email'}</h3>
+        {!row && (session.phase === 'active' && progress?.discovery === 'retrying'
+          ? <p className="deck-error" role="alert">Could not read the folder. Review will try again.</p>
+          : <p role="status">{session.phase === 'stopped' ? session.lane ? 'The running turn is settling.' : 'Resume when you’re ready to continue.'
+            : progress?.total === null ? 'Checking which messages are in the folder.'
+              : (progress?.total ?? session.rows.length) === 0 ? 'No emails to review in this folder.'
+                : session.phase === 'active' ? 'The next email will appear here.' : 'Open Results for completed decisions and follow-up.'}</p>)}
         {row?.detail && <p role="status">{row.detail}</p>}
         {structured && <ReviewCard key={structured.row.approvalRevision} {...structured}
           selected={selection && selection.revision === structured.row.approvalRevision ? selection.choices : structured.proposal.defaults}

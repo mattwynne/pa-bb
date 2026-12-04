@@ -1,6 +1,6 @@
 Feature: Inbox Zero decision deck
   Scenario: Decisions advance while the next two conversations prepare
-    Given the Screener batch contains the race receipt, club newsletter and school reply
+    Given the Screener folder contains the race receipt, club newsletter and school reply
     When I start the deck
     Then exactly three email threads have started preparing
     When the race receipt and club newsletter cards are ready
@@ -35,7 +35,7 @@ Feature: Inbox Zero decision deck
     And school preparation is stopped
 
   Scenario: Restarts attach to existing preparation and never resend a decision
-    Given the Screener batch contains the race receipt, club newsletter and school reply
+    Given the Screener folder contains the race receipt, club newsletter and school reply
     When thread creation succeeds but its reply is lost
     And I restart the plugin
     Then the prepared threads are recovered by metadata without duplicates
@@ -46,11 +46,11 @@ Feature: Inbox Zero decision deck
     When the receipt thread finishes without a report
     Then the receipt result needs verification
 
-  Scenario: An earlier preparation finishing late does not switch the current card
-    Given the Screener batch contains the race receipt, club newsletter and school reply
+  Scenario: Cards follow the selected folder order even when preparation finishes out of order
+    Given the Screener folder contains the race receipt, club newsletter and school reply
     When I start the deck with only one card ahead
     Then only the receipt and newsletter are preparing
     When the newsletter preparation finishes before the receipt
-    Then the club newsletter stays current when the receipt becomes ready
-    When I submit a free-text decision for the club newsletter
-    Then the receipt becomes current and school preparation can start
+    Then the receipt is shown once it is ready
+    When I choose Record receipt on project and archive
+    Then the newsletter becomes current and school preparation can start

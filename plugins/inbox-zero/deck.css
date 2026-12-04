@@ -9,6 +9,19 @@
 .deck-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .deck-session { align-items: center; justify-content: space-between; }
 .deck-session-actions { align-items: center; }
+.deck-progress {
+  appearance: none;
+  display: block;
+  width: min(100%, 18rem);
+  height: 0.5rem;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: var(--muted);
+}
+.deck-progress::-webkit-progress-bar { background: var(--muted); }
+.deck-progress::-webkit-progress-value { background: var(--primary); }
+.deck-progress::-moz-progress-bar { background: var(--primary); }
 .deck-controls label, .deck-form label { display: grid; gap: 4px; min-width: 0; }
 .deck :is(label > select,label > textarea,.deck-controls > button,.deck-options button,.deck-results button,.deck-archive,.deck-chat-send) {
   background: var(--background); color: var(--foreground); border: 1px solid var(--border);

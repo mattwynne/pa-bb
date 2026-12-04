@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import { availableChoices, type card, type chatReply, type deckRpc, type report, type scope, type submission } from './deck-contract.ts';
 import { chatPrompt, preparePrompt, taskPrompt } from './deck-prompts.ts';
+import { pageSize, relatedCandidates, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { Approval, MailSnapshot, reviewExecution } from './review-execution.ts';
 
 type Scope = z.infer<typeof scope>;
@@ -12,12 +13,15 @@ type Submit = z.infer<typeof submission>;
 type View = z.output<typeof deckRpc.deckRead.output>;
 type Result = Report & { requestId: string; conversationId: string };
 type Task = { id: string; conversationId: string; kind: 'question' | 'decision'; text: string; approval?: Approval; source?: MailSnapshot };
-type Lane = Task & { began?: true; report?: Report; cancelQueued?: true; cancelled?: true; stopTurn?: true };
-type Phase = 'waiting' | 'preparing' | 'ready' | 'blocked';
+type Lane = Task & { began?: true; report?: Report; cancelQueued?: true; cancelled?: true; stopTurn?: true; stale?: true };
+type Phase = 'waiting' | 'preparing' | 'ready' | 'blocked' | 'moved';
 type Item = {
   conversationId: string; subject: string; emailIds: string[];
   phase: Phase; threadId?: string; card?: Card; detail?: string; preparationStopped?: true;
   source?: MailSnapshot; approvalRevision?: string;
+  moved?: number;
+  startingIds?: string[];
+  candidateIds?: string[];
   chat?: { input: Extract<Submit, { kind: 'chat' }>; dispatched?: true; text?: string; pending: boolean };
 };
 type Session = {
@@ -25,11 +29,15 @@ type Session = {
   phase: 'active' | 'stopped' | 'complete'; items: Item[]; current?: string;
   queue: Task[]; lane?: Lane; results: Result[]; accepted: string[];
   bindings?: Record<string, string>;
+  discovery?: Discovery;
 };
 export type DeckState = { revision: number; session: Session | null };
 type ThreadState = { busy: boolean; pending: string[]; owned: string[]; failed?: boolean };
 export type DeckPorts = {
-  batch(scope: Scope): Promise<{ folder: string; projectId: string; rows: Array<{ conversationId: string; subject: string; emailId: string }> }>;
+  folder(scope: Scope): Promise<{ folder: string; projectId: string }>;
+  page(scope: Scope, before: string, cursor: { state: string; offset: number } | undefined, signal: AbortSignal): Promise<z.output<typeof page>>;
+  skim(scope: Scope, emailIds: string[], signal: AbortSignal): Promise<z.output<typeof reviewMetadata>>;
+  membership(scope: Scope, emailIds: string[]): Promise<z.output<typeof reviewMetadata>['rows']>;
   find(projectId: string, sessionId: string, conversationId: string): Promise<string | undefined>;
   spawn(projectId: string, sessionId: string, conversationId: string, prompt: string): Promise<string>;
   state(threadId: string): Promise<ThreadState>;
@@ -42,18 +50,36 @@ export type DeckPorts = {
 };
 export class DeckError extends Error {}
 
+function group(rows: Membership[]) {
+  const grouped = new Map<string, Item>();
+  for (const { conversationId, subject, emailId } of rows) {
+    const item = grouped.get(conversationId);
+    if (!item) grouped.set(conversationId, { conversationId, subject, emailIds: [emailId], phase: 'waiting' });
+    else item.emailIds.push(emailId);
+  }
+  return [...grouped.values()];
+}
+
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState): void }, ports: DeckPorts) {
   let disposed = false;
   let working: Promise<void> | undefined;
   let starting = false;
+  let scan: { controller: AbortController; done: Promise<void> } | undefined;
+  let retryScanAt = 0;
   const inFlightSpawns = new Set<string>();
   let execution: { controller: AbortController; done: Promise<void> } | undefined;
   const lookup = (session: Session, conversationId: string) => session.items.find(item => item.conversationId === conversationId);
   const latest = (session: Session, id: string) => session.results.filter(result => result.conversationId === id).at(-1);
   const hasDecision = (session: Session, id: string) =>
     [session.lane, ...session.queue].some(task => task?.conversationId === id && task.kind === 'decision');
+  const actionable = (session: Session, item: Item) => item.phase !== 'moved' &&
+    !hasDecision(session, item.conversationId) && !latest(session, item.conversationId);
   function currentOf(session: Session) {
     if (session.phase !== 'active') return;
+    if (session.discovery) {
+      const first = session.items.find(item => item.phase !== 'blocked' && actionable(session, item));
+      return first?.phase === 'ready' ? first.conversationId : undefined;
+    }
     const eligible = session.items.filter(item => item.phase === 'ready' &&
       !hasDecision(session, item.conversationId) && !latest(session, item.conversationId));
     return (eligible.find(item => item.conversationId === session.current) ?? eligible[0])?.conversationId;
@@ -77,11 +103,22 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return latest(session, item.conversationId)?.status ?? item.phase;
     };
     const current = currentOf(session) ?? null;
+    const decided = new Set([...session.results.map(result => result.conversationId),
+      ...[session.lane, ...session.queue].flatMap(task => task?.kind === 'decision' ? [task.conversationId] : [])]);
+    const reviewed = session.items.filter(item => decided.has(item.conversationId));
+    const discovery = session.discovery;
     return { revision, session: {
       id: session.id, scope: session.scope, folder: session.folder, current, phase: session.phase,
-      reviewed: session.items.filter(item => hasDecision(session, item.conversationId) || latest(session, item.conversationId)).length,
+      reviewed: discovery ? reviewed.reduce((sum, item) => sum + item.emailIds.length, 0) : reviewed.length,
+      ...(discovery ? {
+        progress: { total: discovery.total, moved: session.items.reduce((sum, item) => sum + (item.moved ?? 0), 0),
+          discovery: discovery.total !== null ? 'verified' : discovery.loadingError ? 'retrying' : 'loading',
+          skim: session.phase === 'complete' && discovery.skimOffset !== discovery.total ? 'partial'
+            : discovery.total === null || discovery.skimOffset < discovery.total ? 'scanning'
+              : discovery.skimIncomplete ? 'partial' : 'complete' },
+      } : {}),
       lane: session.lane ? { conversationId: session.lane.conversationId, kind: session.lane.kind } : null,
-      rows: session.items.map(item => ({
+      rows: session.items.filter(item => !discovery || !['waiting', 'moved'].includes(item.phase) || item.detail).map(item => ({
         conversationId: item.conversationId, subject: item.subject,
         ...(item.threadId ? { threadId: item.threadId } : {}),
         ...(item.card ? { card: item.card } : {}),
@@ -108,6 +145,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     delete item.chat;
   }
 
+  function candidates(session: Session, item: Item) {
+    const source = item.source?.mail;
+    return session.discovery && source ? relatedCandidates(session.discovery.skim, item.conversationId, source.message.subject,
+      source.message.excerpt, source.sender) : [];
+  }
+
+  function newCandidates(session: Session, item: Item) {
+    return candidates(session, item).some(candidate => !item.candidateIds?.includes(candidate.emailId));
+  }
+
   function approvalFor(session: Session, item: Item, input: Extract<Submit, { kind: 'checklist' | 'chat' }>): Approval {
     const { card, source } = item;
     if (currentOf(session) !== item.conversationId || input.approvalRevision !== item.approvalRevision ||
@@ -130,19 +177,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (starting || prior?.phase === 'active' || prior?.lane || prior?.queue.length || prior?.items.some(item => item.phase === 'preparing'))
       throw new DeckError('Finish or stop the current session before starting another.');
     starting = true;
+    const before = new Date().toISOString();
     try {
-      const { folder, projectId, rows } = await ports.batch(input);
+      const { folder, projectId } = await ports.folder(input);
       if (disposed) throw new DeckError('Inbox Zero is reloading. Open Review again.');
-      const grouped = new Map<string, Item>();
-      for (const { conversationId, subject, emailId } of rows) {
-        const item = grouped.get(conversationId);
-        if (!item) grouped.set(conversationId, { conversationId, subject, emailIds: [emailId], phase: 'waiting' });
-        else if (!item.emailIds.includes(emailId)) item.emailIds.push(emailId);
-      }
+      retryScanAt = 0;
       update(state => { state.session = {
         id: randomUUID(), scope: input, folder, projectId,
         skill: folder.split('/').at(-1) === 'Screener' ? 'screener-triage' : 'inbox-capture-triage',
-        phase: grouped.size ? 'active' : 'complete', items: [...grouped.values()], queue: [], results: [], accepted: [],
+        phase: 'active', items: [], queue: [], results: [], accepted: [],
+        discovery: { before, total: null, skimOffset: 0, skim: [] },
       }; });
       wake();
       return view();
@@ -161,7 +205,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const item = lookup(session, input.conversationId);
       if (!item?.threadId || item.phase !== 'ready') throw new DeckError('This conversation is not ready.');
       const previous = latest(session, item.conversationId);
-      if (session.accepted.length >= 500) throw new DeckError('This session has reached its decision limit.');
+      if (!session.discovery && session.accepted.length >= 500) throw new DeckError('This session has reached its decision limit.');
       if (input.kind === 'checklist' || input.kind === 'chat') {
         const approval = approvalFor(session, item, input);
         if (item.chat?.pending) throw new DeckError('Wait for the current chat reply.');
@@ -194,6 +238,34 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return view();
   }
 
+  async function reconcileCurrent(session: Session, item: Item) {
+    let emailIds: string[];
+    try { emailIds = await members(session, item); }
+    catch { throw new DeckError('Could not verify which messages are still in this folder. Try again.'); }
+    const live = checked(store.read(), session.id);
+    const current = lookup(live, item.conversationId);
+    if (disposed || currentOf(live) !== item.conversationId || current?.approvalRevision !== item.approvalRevision)
+      throw new DeckError('This card changed. Review the current choices before sending them again.');
+    if (emailIds.length === item.emailIds.length && !newCandidates(live, item)) return true;
+    update(state => {
+      const changed = lookup(checked(state, session.id), item.conversationId)!;
+      refreshCard(changed);
+      if (emailIds.length !== item.emailIds.length) applyMembership(changed, emailIds);
+    });
+    wake();
+    return false;
+  }
+
+  async function submitCurrent(input: Submit) {
+    const session = checked(store.read(), input.sessionId);
+    const item = lookup(session, input.conversationId);
+    if (session.discovery && item && !session.accepted.includes(input.requestId) &&
+        (input.kind === 'checklist' || input.kind === 'option') && currentOf(session) === input.conversationId &&
+        input.approvalRevision === item.approvalRevision && !await reconcileCurrent(session, item))
+      return view();
+    return submit(input);
+  }
+
   function stop(input: { sessionId: string; stopExecution?: true }) {
     update(state => {
       const session = checked(state, input.sessionId);
@@ -207,6 +279,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (input.stopExecution) session.lane.stopTurn = true;
       }
     });
+    scan?.controller.abort();
     if (input.stopExecution) execution?.controller.abort();
     wake();
     return view();
@@ -233,8 +306,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const session = store.read().session;
     if (session?.scope.accountId !== accountId) return false;
     const item = session.items.find(item => item.conversationId === conversationId || item.emailIds.includes(emailId));
-    return Boolean(item && (session.phase === 'active' || session.lane?.conversationId === item.conversationId ||
-      item.phase === 'preparing' || session.queue.some(task => task.conversationId === item.conversationId)));
+    return Boolean(item && (session.lane?.conversationId === item.conversationId || item.phase === 'preparing' ||
+      session.queue.some(task => task.conversationId === item.conversationId) ||
+      (session.phase === 'active' && (!session.discovery || item.phase === 'ready' && actionable(session, item)))));
   }
 
   async function publish(threadId: string, value: Card, identity?: { inboxReviewSession: string; inboxReviewConversation: string }) {
@@ -262,6 +336,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function respond(threadId: string, reply: z.infer<typeof chatReply>) {
     if (reply.kind === 'revise') await ports.review.checkTargets(reply.proposal);
+    if (reply.kind === 'approve') {
+      const session = store.read().session;
+      const item = session?.items.find(row => row.threadId === threadId);
+      if (session?.discovery && item?.chat?.pending && item.chat.dispatched && item.chat.input.requestId === reply.requestId &&
+          !await reconcileCurrent(session, item))
+        throw new DeckError('Fastmail evidence changed. Review the updated choices.');
+    }
     const result = update(state => {
       const session = state.session;
       const item = session?.items.find(row => row.threadId === threadId);
@@ -286,15 +367,32 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   function grant(threadId: string, requestId: string) {
-    return update(state => {
+    const granted = update(state => {
       const session = state.session;
       const lane = session?.lane;
+      const item = session && lane ? lookup(session, lane.conversationId) : undefined;
       if (!session || !lane || lane.kind !== 'decision' || lane.id !== requestId ||
-          lookup(session, lane.conversationId)?.threadId !== threadId || lane.approval || lane.began || lane.cancelQueued)
+          !item || item.threadId !== threadId || lane.approval || lane.began || lane.cancelQueued)
         throw new DeckError('This thread has no unused authorization for that decision.');
+      if (lane.stale || !latest(session, lane.conversationId) && newCandidates(session, item)) {
+        lane.stale = true;
+        return false;
+      }
       lane.began = true;
-      return { authorized: true };
+      return true;
     });
+    if (!granted) throw new DeckError('Related Fastmail evidence changed. Review the updated choices.');
+    return { authorized: true };
+  }
+
+  async function relatedOriginal(threadId: string, sessionId: string, conversationId: string, emailId: string) {
+    const session = checked(store.read(), sessionId);
+    const item = lookup(session, conversationId);
+    const candidate = session.discovery?.skim.find(row => row.emailId === emailId);
+    if (!candidate || session.phase !== 'active' || !item?.candidateIds?.includes(emailId) ||
+        !await ports.matches(threadId, sessionId, conversationId))
+      throw new DeckError('This original is outside the current card’s related evidence.');
+    return ports.review.readRelated(session.scope.accountId, candidate);
   }
 
   function finish(threadId: string, requestId: string, value: Report) {
@@ -308,7 +406,99 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     });
   }
 
-  async function spawn(session: Session, item: Item) {
+  async function scanPage(session: Session, signal: AbortSignal) {
+    const discovery = session.discovery!;
+    const save = (change: (current: Session, scanned: Discovery) => void) => {
+      if (signal.aborted || disposed || store.read().session?.phase !== 'active') return;
+      update(state => {
+        const current = checked(state, session.id);
+        change(current, current.discovery!);
+      });
+    };
+    try {
+      if (discovery.total === null) {
+        const previous = discovery.inventory;
+        const next = await ports.page(session.scope, discovery.before, previous && { state: previous.state, offset: previous.rows.length }, signal);
+        if (next.status === 'changed') {
+          save((_current, scanned) => { delete scanned.inventory; });
+          return;
+        }
+        const rows = [...(previous?.rows ?? []), ...next.rows];
+        if (previous && (previous.state !== next.state || previous.total !== next.total) ||
+            new Set(rows.map(row => row.emailId)).size !== rows.length || rows.length > next.total ||
+            (!next.rows.length && rows.length !== next.total)) {
+          save((_current, scanned) => { delete scanned.inventory; });
+          ports.diagnose('review_inventory', 'inconsistent');
+          throw new DeckError('The folder inventory changed.');
+        }
+        save((current, scanned) => {
+          delete scanned.loadingError;
+          if (rows.length === next.total) {
+            current.items = group(rows);
+            scanned.total = rows.length;
+            delete scanned.inventory;
+          } else scanned.inventory = { state: next.state, total: next.total, rows };
+        });
+        return;
+      }
+      // Traverse the original slots even if a card has since reconciled removed members.
+      const slots = session.items.flatMap(item => item.startingIds ?? item.emailIds);
+      const emailIds = slots.slice(discovery.skimOffset, discovery.skimOffset + pageSize);
+      const { rows } = emailIds.length ? await ports.skim(session.scope, emailIds, signal) : { rows: [] };
+      const byId = new Map(rows.map(row => [row.emailId, row]));
+      save((_current, scanned) => {
+        for (const emailId of emailIds) {
+          const row = byId.get(emailId);
+          if (row?.skim) scanned.skim.push({ emailId, conversationId: row.conversationId, ...row.skim });
+          else scanned.skimIncomplete = true;
+        }
+        scanned.skimOffset = Math.min(discovery.skimOffset + pageSize, discovery.total!);
+      });
+    } catch {
+      if (signal.aborted) return;
+      retryScanAt = Date.now() + 3000;
+      if (discovery.total === null) save((_current, scanned) => { scanned.loadingError = true; });
+    }
+  }
+
+  function scanFolder(session: Session) {
+    const discovery = session.discovery;
+    if (!discovery || session.phase !== 'active' || scan || Date.now() < retryScanAt ||
+        discovery.total !== null && discovery.skimOffset >= discovery.total) return;
+    const controller = new AbortController();
+    const done = scanPage(session, controller.signal).finally(() => {
+      if (scan?.controller === controller) scan = undefined;
+    });
+    scan = { controller, done };
+  }
+
+  async function members(session: Session, item: Item) {
+    if (!session.discovery || !item.emailIds.length) return item.emailIds;
+    const eligible = new Set<string>();
+    for (let offset = 0; offset < item.emailIds.length; offset += pageSize) {
+      const rows = await ports.membership(session.scope, item.emailIds.slice(offset, offset + pageSize));
+      for (const row of rows) {
+        if (!row.inFolder) continue;
+        if (row.conversationId !== item.conversationId) throw new DeckError('Fastmail changed the conversation grouping.');
+        eligible.add(row.emailId);
+      }
+    }
+    return item.emailIds.filter(id => eligible.has(id));
+  }
+
+  function applyMembership(item: Item, emailIds: string[]) {
+    item.startingIds ??= item.emailIds;
+    item.moved = (item.moved ?? 0) + item.emailIds.length - emailIds.length;
+    item.emailIds = emailIds;
+    if (!emailIds.length) {
+      item.phase = 'moved';
+      delete item.detail;
+      delete item.source;
+    }
+  }
+
+  async function spawn(session: Session, initial: Item) {
+    let item = initial;
     inFlightSpawns.add(item.conversationId);
     update(state => { lookup(checked(state, session.id), item.conversationId)!.phase = 'preparing'; });
     try {
@@ -324,29 +514,57 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return;
       }
       let source: MailSnapshot;
-      try { source = await ports.review.readMail(mailTarget(session, item)); }
+      try {
+        const emailIds = await members(session, item);
+        if (emailIds.length !== item.emailIds.length) {
+          item = update(state => {
+            const current = lookup(checked(state, session.id), item.conversationId)!;
+            applyMembership(current, emailIds);
+            return current;
+          });
+        }
+        if (!emailIds.length) return;
+        try {
+          source = await ports.review.readMail(mailTarget(session, item));
+        } catch (error) {
+          if (disposed || store.read().session?.phase !== 'active' || !session.discovery) throw error;
+          // A message can leave after the membership read but before the original is read.
+          const remaining = await members(session, item);
+          if (remaining.length === item.emailIds.length) throw error;
+          update(state => {
+            const current = lookup(checked(state, session.id), item.conversationId)!;
+            current.phase = 'waiting';
+            applyMembership(current, remaining);
+          });
+          return;
+        }
+      }
       catch {
         update(state => {
           const current = lookup(checked(state, session.id), item.conversationId)!;
-          current.phase = 'blocked';
-          current.detail = 'Could not verify the original Fastmail messages.';
+          current.phase = disposed || state.session?.phase === 'stopped' ? 'waiting' : 'blocked';
+          if (current.phase === 'blocked') current.detail = 'Could not verify the original Fastmail messages.';
         });
-        ports.diagnose('prepare_source', 'unavailable');
+        if (!disposed) ports.diagnose('prepare_source', 'unavailable');
         return;
       }
       if (disposed || store.read().session?.phase !== 'active') {
         update(state => { lookup(checked(state, session.id), item.conversationId)!.phase = 'waiting'; });
         return;
       }
-      update(state => {
-        const preparing = lookup(checked(state, session.id), item.conversationId)!;
+      const related = update(state => {
+        const current = checked(state, session.id);
+        const preparing = lookup(current, item.conversationId)!;
         preparing.source = source;
         preparing.subject = source.mail.message.subject;
+        const related = candidates(current, preparing);
+        preparing.candidateIds = related.map(row => row.emailId);
+        return related;
       });
-      const prompt = preparePrompt(session.skill, session.scope.accountId, session.folder, item.conversationId, item.emailIds);
+      const prompt = preparePrompt(session.skill, session.scope.accountId, session.folder, item.conversationId, item.emailIds, related);
       const threadId = found ?? await ports.spawn(session.projectId, session.id, item.conversationId, prompt);
       update(state => { lookup(checked(state, session.id), item.conversationId)!.threadId = threadId; });
-      if (item.threadId) {
+      if (found) {
         if (!await ports.matches(threadId, session.id, item.conversationId)) throw new Error('Preparation thread changed');
         if (store.read().session?.phase === 'active' && !disposed) await ports.send(threadId, prompt);
       }
@@ -405,6 +623,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (host.failed) lookup(current, task.conversationId)!.detail = 'The question turn ended with an error. Open the transcript for details.';
         return;
       }
+      if (task.stale) {
+        refreshCard(lookup(current, task.conversationId)!);
+        return;
+      }
       if (task.cancelled && !task.began) return;
       const result = task.report ?? {
         status: 'needs_you',
@@ -422,7 +644,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const host = matches ? await ports.state(threadId) : undefined;
     if (host?.busy || host?.pending.length) return;
     let sourceStatus: 'changed' | 'unavailable' | undefined;
-    if (matches && !host?.failed && task.source) {
+    let emailIds = item.emailIds;
+    if (matches && !host?.failed && task.kind === 'decision' && !latest(session, task.conversationId)) {
+      try {
+        emailIds = await members(session, item);
+        if (emailIds.length !== item.emailIds.length) sourceStatus = 'changed';
+      } catch { sourceStatus = 'unavailable'; }
+    }
+    if (!sourceStatus && matches && !host?.failed && task.source) {
       try {
         const source = await ports.review.readMail(mailTarget(session, item));
         if (!isDeepStrictEqual(task.source.sources, source.sources)) sourceStatus = 'changed';
@@ -430,10 +659,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
     const current = store.read().session;
     if (disposed || current?.id !== session.id || current.queue[0]?.id !== task.id) return;
+    if (!sourceStatus && task.kind === 'decision' && !latest(current, task.conversationId) && newCandidates(current, item))
+      sourceStatus = 'changed';
     update(state => {
       const next = checked(state, session.id);
       next.queue.shift();
-      if (sourceStatus === 'changed') refreshCard(lookup(next, task.conversationId)!);
+      if (sourceStatus === 'changed') {
+        const changed = lookup(next, task.conversationId)!;
+        refreshCard(changed);
+        if (emailIds.length !== item.emailIds.length) applyMembership(changed, emailIds);
+      }
       else if (sourceStatus === 'unavailable') next.results.push({
         status: 'needs_you', sentence: 'Could not verify the original Fastmail messages.',
         requestId: task.id, conversationId: task.conversationId,
@@ -447,7 +682,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (!matches || host?.failed || sourceStatus) return;
     if (task.approval) {
       const controller = new AbortController();
-      const done = ports.review.execute(mailTarget(session, item), task.approval, controller.signal).then(outcome => {
+      const done = ports.review.execute(mailTarget(session, item), task.approval, controller.signal, () => {
+        const live = store.read().session;
+        return live?.id === session.id && !newCandidates(live, item);
+      }).then(outcome => {
         update(state => {
           const next = checked(state, session.id);
           if (next.lane?.id !== task.id) return;
@@ -495,10 +733,28 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     await Promise.all(tasks);
     const session = store.read().session;
     if (!session || disposed) return;
-    const open = session.items.filter(item => !latest(session, item.conversationId) && !hasDecision(session, item.conversationId));
+    scanFolder(session);
+    if (session.discovery?.total === null) return;
+    if (session.phase === 'active' && session.discovery) {
+      const changed = session.items.filter(item => item.phase === 'ready' && !item.chat?.pending &&
+        actionable(session, item) && newCandidates(session, item));
+      if (changed.length) {
+        update(state => {
+          const live = checked(state, session.id);
+          for (const item of changed) refreshCard(lookup(live, item.conversationId)!);
+        });
+        return;
+      }
+    }
+    const open = session.items.filter(item => item.phase !== 'blocked' && actionable(session, item));
     const ready = open.filter(item => item.phase === 'ready' || item.phase === 'preparing').length;
-    if (session.phase === 'active' && !session.queue.length && !session.lane && open.every(item => item.phase === 'blocked')) {
-      update(state => { checked(state, session.id).phase = 'complete'; });
+    if (session.phase === 'active' && !session.queue.length && !session.lane && !open.length) {
+      update(state => {
+        const current = checked(state, session.id);
+        current.phase = 'complete';
+        if (current.discovery) current.discovery.skim = [];
+      });
+      scan?.controller.abort();
       return;
     }
     const launches = session.phase === 'active' ? open.filter(item => item.phase === 'waiting')
@@ -516,6 +772,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return working;
   }
 
-  return { view, start, stop, resume, submit, publish, respond, grant, finish, owns, wake,
-    async dispose() { disposed = true; execution?.controller.abort(); await Promise.all([working, execution?.done]); } };
+  return { view, start, stop, resume, submit, submitCurrent, publish, respond, grant, finish, owns, wake, relatedOriginal,
+    async dispose() {
+      disposed = true;
+      scan?.controller.abort();
+      execution?.controller.abort();
+      await Promise.all([working, scan?.done, execution?.done]);
+    } };
 }

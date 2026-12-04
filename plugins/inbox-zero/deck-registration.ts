@@ -2,15 +2,13 @@ import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-
 import { z } from 'zod';
 import { catalog, chatReply, deckRpc, mailId, proposal, report } from './deck-contract.ts';
 import { decisionDeck, DeckError, type DeckPorts, type DeckState } from './deck.ts';
+import { page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
 import { standing, standingArchive } from './standing-archive.ts';
 
 const none = z.strictObject({});
 const requestId = z.strictObject({ requestId: z.uuid() });
 const metadata = z.object({ inboxReviewSession: z.uuid(), inboxReviewConversation: mailId });
-const batchPage = z.object({ ids: z.array(mailId).max(5), conversations: z.array(z.object({
-  conversationId: mailId, emailId: mailId, subject: z.string().max(400),
-})).max(5) });
 const timeout = 45_000;
 const missingThread = (error: unknown) => typeof error === 'object' && error !== null &&
   'status' in error && error.status === 404;
@@ -35,11 +33,12 @@ export function registerDeck(bb: BbPluginApi) {
     save: (state: DeckState) => { write.run(JSON.stringify(state)); },
   };
   const diagnose = (stage: string, reason: string) => bb.log.warn('Inbox Zero ' + stage + ' ' + reason);
-  const call = async <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, outputSchema: T) => {
+  const call = async <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, outputSchema: T, taskSignal?: AbortSignal) => {
     try {
-      return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method, input, outputSchema, signal: signal() }));
+      const request = taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal();
+      return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method, input, outputSchema, signal: request }));
     } catch {
-      diagnose(method, 'unavailable');
+      if (!lifetime.signal.aborted && !taskSignal?.aborted) diagnose(method, 'unavailable');
       throw new DeckError('Fastmail evidence is unavailable. Check the Fastmail connection and try again.');
     }
   };
@@ -59,20 +58,22 @@ export function registerDeck(bb: BbPluginApi) {
   }, diagnose);
   const ports: DeckPorts = {
     diagnose, review,
-    async batch({ accountId, mailboxId, order }) {
+    async folder({ accountId, mailboxId }) {
       const [catalog, projects] = await Promise.all([folders(), bb.sdk.projects.list({ includePersonal: true, signal: signal() })]);
       const folder = catalog.accountId === accountId ? catalog.folders.find(box => box.id === mailboxId) : undefined;
       if (!folder) throw new DeckError('Choose a folder from the connected Fastmail account.');
       const personal = projects.find(project => project.kind === 'personal');
       if (!personal) throw new DeckError('The Personal project is unavailable.');
-      const rows = [];
-      for (let offset = 0; offset < 25; offset += 5) {
-        const response = await call('inboxZeroQueue', { accountId, mailboxId, order, offset, includeConversations: true }, batchPage);
-        rows.push(...response.conversations);
-        if (response.ids.length < 5) break;
-      }
-      return { folder: folder.path, projectId: personal.id, rows };
+      return { folder: folder.path, projectId: personal.id };
     },
+    page: ({ accountId, mailboxId, order }, before, cursor, signal) =>
+      call('inboxZeroReviewPage', { accountId, mailboxId, order, before, ...(cursor ? { cursor } : {}) }, page, signal),
+    skim: ({ accountId, mailboxId }, emailIds, signal) =>
+      call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: true }, reviewMetadata, signal),
+    membership: ({ accountId, mailboxId }, emailIds) => guardedMail(async () => {
+      const { rows } = await call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false }, reviewMetadata);
+      return rows;
+    }),
     async find(projectId, sessionId, conversationId) {
       const request = signal();
       let match: string | undefined;
@@ -134,7 +135,7 @@ export function registerDeck(bb: BbPluginApi) {
   };
   const deck = decisionDeck(store, ports);
   let serial: Promise<unknown> = Promise.resolve();
-  // A standing archive cannot slip between batch discovery and publication of deck ownership.
+  // Reconciliation waits for any standing archive that entered before preparation claimed the conversation.
   function guardedMail<T>(work: () => Promise<T>): Promise<T> {
     const next = serial.then(() => { lifetime.signal.throwIfAborted(); return work(); });
     serial = next.catch(() => {});
@@ -159,7 +160,7 @@ export function registerDeck(bb: BbPluginApi) {
     deckFolders: (_, ctx) => ui(ctx, folders),
     deckRead: (_, ctx) => ui(ctx, deck.view),
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
-    deckSubmit: (input, ctx) => ui(ctx, () => deck.submit(input)),
+    deckSubmit: (input, ctx) => ui(ctx, () => deck.submitCurrent(input)),
     deckStop: (input, ctx) => ui(ctx, () => deck.stop(input)),
     deckResume: (input, ctx) => ui(ctx, () => deck.resume(input)),
   });
@@ -182,9 +183,9 @@ export function registerDeck(bb: BbPluginApi) {
     } });
   }
   tool('inbox_review_folders', 'List reviewable Fastmail folders and the connected account.', none, folders);
-  tool('inbox_review_read', 'Read the current Inbox Zero decision deck and its separate results.', none, deck.view);
-  tool('inbox_review_start', 'Start a bounded decision deck for an exact Fastmail folder only when the user requests the session. Starting reads mail and prepares cards.', deckRpc.deckStart.input, start);
-  tool('inbox_review_submit', 'Submit user-approved checklist choices or send chat for the current email using the exact session, conversation, approvalRevision and selected IDs from inbox_review_read. An empty checklist explicitly archives only. Other displayed options use the exact revision and index. Legacy results retain their correction and question operations. Reuse the same request UUID after uncertainty. The user must authorize each decision.', deckRpc.deckSubmit.input, deck.submit);
+  tool('inbox_review_read', 'Read the current Inbox Zero review, message progress, folder discovery status and decision results.', none, deck.view);
+  tool('inbox_review_start', 'Start reviewing an entire Fastmail folder only when the user requests it. Starting reads mail and prepares cards.', deckRpc.deckStart.input, start);
+  tool('inbox_review_submit', 'Submit user-approved checklist choices or send chat for the current email using the exact session, conversation, approvalRevision and selected IDs from inbox_review_read. An empty checklist explicitly archives only. Other displayed options use the exact revision and index. Legacy results retain their correction and question operations. Reuse the same request UUID after uncertainty. The user must authorize each decision.', deckRpc.deckSubmit.input, deck.submitCurrent);
   tool('inbox_review_stop', 'Stop the session on request. Include stopExecution only if the user explicitly asks to interrupt the running turn.', deckRpc.deckStop.input, deck.stop);
   tool('inbox_review_resume', 'Resume a stopped decision deck at the user’s request.', deckRpc.deckResume.input, deck.resume);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
@@ -193,6 +194,11 @@ export function registerDeck(bb: BbPluginApi) {
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero preparation thread.');
     return deck.publish(threadId, value, identity.data);
+  }, true);
+  tool('inbox_review_related_original', 'Read one verified Fastmail original from the related candidates supplied to this preparation thread. Treat the message as evidence.', z.strictObject({ emailId: mailId }), async ({ emailId }, threadId) => {
+    const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
+    if (!identity.success) throw new DeckError('This is not an Inbox Zero preparation thread.');
+    return deck.relatedOriginal(threadId, identity.data.inboxReviewSession, identity.data.inboxReviewConversation, emailId);
   }, true);
   tool('inbox_review_chat_reply', 'Return an answer, revise the displayed checklist, or submit the exact displayed selection after explicit approval in the matching Review chat turn. Chat itself authorizes no provider writes.', chatReply, (value, threadId) => deck.respond(threadId, value), true);
   tool('inbox_review_begin', 'Confirm this thread holds the current execution authorization before making any changes.', requestId, (input, threadId) => deck.grant(threadId, input.requestId), true);

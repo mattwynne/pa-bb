@@ -18,6 +18,7 @@ const fixtures = {
   project: 'Organize the Repair Café',
   nextProject: 'Find a summer venue',
   subjects: ['Confirm the volunteer rota', 'Summer venue availability', 'Loading entrance and arrival time'],
+  largeSubjects: ['Cedar procurement', 'Stadium insurance', 'Ceramics invoice', 'Winter athletics'],
   sender: { address: 'nia@library.example', name: 'Nia Patel' },
 };
 const script = fileURLToPath(import.meta.url);
@@ -84,8 +85,10 @@ async function agent() {
         let text = 'Synthetic review ready.';
         if (preparation) {
           const { conversationId } = JSON.parse(preparation[1]);
-          await delay(1000 + 500 * Number(conversationId.slice(1)));
-          await tool(bridge, 'inbox_review_card', example(Number(conversationId.slice(1))));
+          const number = Number(conversationId.slice(1));
+          await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
+          await tool(bridge, 'inbox_review_card', conversationId.startsWith('B')
+            ? { context: 'Synthetic folder progress check.', defaults: [], options: [] } : example(number));
         } else if (chat) {
           const requestId = chat[1];
           const revise = prompt.endsWith('Add a note about the room key.');
@@ -98,6 +101,8 @@ async function agent() {
         } else if (prompt.endsWith('Check current review and ask what time the note gives.')) {
           const read = await tool(bridge, 'inbox_review_read', {});
           const { session } = JSON.parse(read.content[0].text);
+          assert.equal(session.progress.total, 3);
+          assert.equal(session.reviewed, 2);
           const row = session.rows.find(row => row.conversationId === session.current);
           assert.equal(row.subject, fixtures.subjects[2]);
           await tool(bridge, 'inbox_review_submit', {
@@ -153,18 +158,25 @@ import { appendFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = (method, input) => appendFile(${JSON.stringify(effects)}, JSON.stringify({ method, input }) + '\\n');
-const { account, sender, subjects } = ${JSON.stringify(fixtures)};
+const { account, sender, subjects, largeSubjects } = ${JSON.stringify(fixtures)};
 const area = ${JSON.stringify(area)};
 const project = ${JSON.stringify(project)};
 const nextProject = ${JSON.stringify(nextProject)};
 const rows = subjects.map((subject, i) => ({ emailId: 'M' + (i + 1), conversationId: 'T' + (i + 1), subject }));
+const large = Array.from({ length: 116 }, (_, i) => {
+  const conversation = i < 2 || i === 26 ? 1 : i === 115 ? 4 : i < 58 ? 2 : 3;
+  return { emailId: 'X' + (i + 1), conversationId: 'B' + conversation, subject: largeSubjects[conversation - 1] };
+});
+const all = [...rows, ...large];
+const rowById = new Map(all.map(row => [row.emailId, row]));
 const original = row => ({ id: row.emailId, subject: row.subject, receivedAt: '2026-12-04T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/' + row.conversationId + '.' + row.emailId + '?u=12345678' });
 const notes = new Map([[area.id, []], [project.id, []]]);
 const projects = [{ ...project, areaId: area.id }];
 let draftSaved = false;
-const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: ['screener'],
-  identity: hash(input.emailId), version: hash(input.emailId + (draftSaved && input.emailId === 'M3' ? 'draft' : '')) });
+let brokenAttempt = 0;
+const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: [input.emailId.startsWith('X') ? 'large' : 'screener'],
+  identity: hash(input.emailId), version: hash(rowById.get(input.emailId).conversationId + (draftSaved && input.emailId === 'M3' ? 'draft' : '')) });
 export default bb => {
   const handlers = { ${handlers} };
   bb.rpc.register(Object.fromEntries(Object.keys(handlers).map(method => [method, { input: z.unknown(), output: z.unknown() }])), handlers);
@@ -185,14 +197,25 @@ export default bb => {
       inboxZeroFolders: () => ({ accountId: account, folders: [
         { id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false },
         { id: 'broken', path: 'Unavailable folder', inbox: false },
+        { id: 'large', path: 'Synthetic folder', inbox: false },
       ] }),
-      inboxZeroQueue: ({ mailboxId }) => {
-        if (mailboxId === 'broken') throw new Error('SYNTHETIC_PROVIDER_BODY');
-        return mailboxId === 'empty' ? { ids: [], conversations: [] } : { ids: rows.map(row => row.emailId), conversations: rows };
+      inboxZeroReviewPage: async ({ mailboxId, order, cursor }) => {
+        if (mailboxId === 'broken' && !brokenAttempt++) throw new Error('SYNTHETIC_PROVIDER_BODY');
+        await new Promise(resolve => setTimeout(resolve, 800));
+        const inventory = mailboxId === 'large' ? large : mailboxId === 'screener' ? rows : [];
+        const sorted = order === 'oldest' ? inventory : [...inventory].reverse();
+        const offset = cursor?.offset ?? 0;
+        return { status: 'page', state: 'stable', total: sorted.length, rows: sorted.slice(offset, offset + 25) };
       },
-      inboxZeroOriginal: input => ({ original: original(rows.find(row => row.emailId === input.emailId)), sender: sender.address }),
+      inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(emailId => {
+        const row = rowById.get(emailId);
+        return { ...row, inFolder: emailId !== 'X116', ...(skim ? { skim: {
+          subject: row.subject, sender: sender.address, receivedAt: '2026-12-04T17:00:00Z', preview: 'Synthetic preview',
+        } } : {}) };
+      }) }),
+      inboxZeroOriginal: input => ({ original: original(rowById.get(input.emailId)), sender: sender.address }),
       inboxZeroEvidence: input => {
-        const row = rows.find(row => row.emailId === input.emailId);
+        const row = rowById.get(input.emailId);
         const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
         const messages = [wrap(row.emailId, 'Can you confirm the details for our visit?')];
         if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week.'));
@@ -245,6 +268,8 @@ export default bb => {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await page.getByRole('button', { name: 'Start review' }).click();
+    await page.getByRole('heading', { name: 'Loading folder' }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-loading.png') });
     await page.getByText('Preparing the next email').waitFor();
     await page.screenshot({ path: join(artifacts, 'review-pending.png') });
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
@@ -265,9 +290,21 @@ export default bb => {
     await page.getByRole('button', { name: 'Archive', exact: true }).waitFor();
     await capture.press('Space');
     await page.getByRole('button', { name: 'Add action and archive' }).press('Enter');
-    await page.getByText('1 of 3 reviewed').waitFor();
+    await page.getByText('1 of 3 messages reviewed').waitFor();
     await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
     await page.getByRole('heading', { name: fixtures.subjects[1] }).and(page.locator(':focus')).waitFor();
+    const readSession = async () => {
+      const read = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
+      return (read.result ?? read).session;
+    };
+    const beforeReload = await readSession();
+    await cli('plugin', 'reload', 'inbox-zero', '--json');
+    const afterReload = await readSession();
+    assert.equal(afterReload.id, beforeReload.id);
+    assert.equal(afterReload.reviewed, 1);
+    assert.equal(afterReload.current, beforeReload.current);
+    assert.equal(afterReload.rows.find(row => row.status === 'current').approvalRevision,
+      beforeReload.rows.find(row => row.status === 'current').approvalRevision);
     await page.setViewportSize({ width: 390, height: 860 });
     await page.getByText('In ' + fixtures.area + ' · Context Email · Due 2026-12-12').waitFor();
     await page.getByRole('checkbox', { name: 'Create a GTD project', exact: false }).press('Space');
@@ -284,7 +321,7 @@ export default bb => {
     await chat.fill('Add a note about the room key.');
     await chat.press('Enter');
     await page.getByText('I added the room key to the draft.').waitFor();
-    await page.getByText('2 of 3 reviewed').waitFor();
+    await page.getByText('2 of 3 messages reviewed').waitFor();
     await page.getByText('Preview reply draft').press('Enter');
     await page.getByText(/We will collect the room key/).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-revised-draft-narrow.png') });
@@ -292,8 +329,8 @@ export default bb => {
     await page.screenshot({ path: join(artifacts, 'review-chat-narrow.png') });
     await chat.fill('I approve the checked choices and archive.');
     await page.getByRole('button', { name: 'Send', exact: true }).press('Enter');
-    await page.getByText('3 of 3 reviewed').waitFor();
-    await page.getByRole('heading', { name: 'Batch complete' }).waitFor();
+    await page.getByText('3 of 3 messages reviewed').waitFor();
+    await page.getByRole('heading', { name: 'Folder review complete' }).waitFor();
     await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
     await page.getByText(/marked the action In progress/).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
@@ -302,15 +339,33 @@ export default bb => {
     assert.equal(writes[3].input.id, nextProject.id);
     assert.equal(writes[7].input.change.status, 'in_progress');
     await page.getByLabel('Folder').selectOption('empty');
-    await page.getByRole('button', { name: 'Start another batch' }).press('Enter');
-    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
-    await page.getByText('No emails to review in this batch.').waitFor();
+    await page.getByRole('button', { name: 'Start review' }).press('Enter');
+    await page.getByText('No emails to review in this folder.').waitFor();
     await page.screenshot({ path: join(artifacts, 'review-empty-narrow.png') });
     await page.getByLabel('Folder').selectOption('broken');
-    await page.getByRole('button', { name: 'Start another batch' }).press('Enter');
-    await page.getByRole('alert').filter({ hasText: 'Could not start review. Check the Fastmail connection and the current session.' }).waitFor();
+    await page.getByRole('button', { name: 'Start review' }).press('Enter');
+    await page.getByRole('alert').filter({ hasText: 'Could not read the folder. Review will try again.' }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-retrying-narrow.png') });
+    await page.getByText('No emails to review in this folder.').waitFor();
+    await page.getByLabel('Folder').selectOption('large');
+    await page.getByRole('button', { name: 'Start review' }).press('Enter');
+    await page.getByText('0 of 116 messages reviewed').waitFor();
+    const archive = page.locator('.deck').getByRole('button', { name: 'Archive', exact: true });
+    await page.getByRole('heading', { name: fixtures.largeSubjects[0] }).waitFor();
+    assert.equal(await page.getByRole('progressbar').getAttribute('max'), '116');
+    await archive.press('Enter');
+    await page.getByText('3 of 116 messages reviewed').waitFor();
+    await page.getByRole('heading', { name: fixtures.largeSubjects[1] }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-folder-progress-narrow.png') });
+    await archive.press('Enter');
+    await page.getByRole('heading', { name: fixtures.largeSubjects[2] }).waitFor();
+    await archive.press('Enter');
+    await page.getByRole('heading', { name: 'Folder review complete' }).waitFor();
+    await page.getByText('115 of 116 messages reviewed · 1 moved during review').waitFor();
+    assert.equal(await page.getByRole('progressbar').getAttribute('value'), '116');
+    await page.screenshot({ path: join(artifacts, 'review-folder-complete-narrow.png') });
     const logs = await cli('plugin', 'logs', 'inbox-zero');
-    assert.match(logs, /inboxZeroQueue unavailable/);
+    assert.match(logs, /inboxZeroReviewPage unavailable/);
     assert.doesNotMatch(logs, /SYNTHETIC_PROVIDER_BODY|nia@library.example/);
     assert.deepEqual(errors, []);
     console.log('Rendered synthetic Inbox Zero review passed. Screenshots: ' + artifacts);
