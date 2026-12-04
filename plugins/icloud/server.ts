@@ -45,9 +45,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     if (process.root !== root) throw new CloudError('unavailable');
     const files = new FileStore(join(root, 'note-operations'));
     // Runtime state is read only after sync.start; construction is side-effect free.
-    runtime = dependencies?.runtime ?? new MirrorRuntime(root, database as Database.Database, process, files, () => sync.status(), undefined, diagnose);
+    runtime = dependencies?.runtime ?? new MirrorRuntime(root, database as Database.Database, process, files, () => sync.status(), undefined, diagnose,
+      mirrorId => bb.sdk.plugins.callRpc({ pluginId: 'obsidian', method: 'mirrorCloudWriteReady', input: { mirrorId },
+        outputSchema: z.boolean(), signal: AbortSignal.timeout(30_000) }));
     if (runtime.root !== root || runtime.worker !== process) throw new CloudError('unavailable');
-    provider = new RcloneCloudProvider(root, (method, body) => runtime!.call(method, body), (args, capture, report) => runtime!.run(args, capture, report), () => process.checkAvailability(), () => runtime!.stop(), undefined, undefined, mirror => runtime!.registerMirror(mirror), operation => runtime!.idleFiles(operation), () => runtime!.requestStop(), (args, capture, report) => runtime!.continueInterrupted(args, capture, report), (mirror, args, capture, report) => runtime!.completeInitialRegistration(mirror, args, capture, report));
+    provider = new RcloneCloudProvider(root, (method, body) => runtime!.call(method, body), (args, capture, report) => runtime!.run(args, capture, report), () => process.checkAvailability(), () => runtime!.stop(), undefined, undefined, mirror => runtime!.registerMirror(mirror), operation => runtime!.idleFiles(operation), () => runtime!.requestStop(), (args, capture, report) => runtime!.continueInterrupted(args, capture, report), (mirror, args, capture, report) => runtime!.completeInitialRegistration(mirror, args, capture, report), (args, capture, report) => runtime!.recoverCheckpoint(args, capture, report));
   }
   const sync: ICloudSync = new ICloudSync(provider, dependencies?.repository ?? bbState(bb), () => new Date().toISOString(), randomUUID, diagnose, dependencies?.history ?? bbRunHistory(bb));
   // Send a completion notification to the authorized local mirror consumer.
@@ -73,7 +75,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
   sync.restoreConnection();
   let available = false;
   try { await sync.checkAvailability(); available = true; } catch (error) { diagnose('prerequisite', category(error), { evidence: evidence(error) }); }
-  const local = async (id: string) => ({ ...(runtime ? await runtime.availability(id) : { available: false, reason: 'ownership' as const }), pendingAgeMs: runtime?.pendingAgeMs(id) ?? null, applicationBlocker: runtime?.applicationBlocker(id) ?? null });
+  const local = async (id: string) => {
+    const canonical = await runtime?.availability(id, { requireBinding: true });
+    const access = runtime ? await runtime.readAvailability(id, canonical) : { available: false, reason: 'ownership' as const };
+    const filesystem = runtime?.filesystemStatus(id, access.available, canonical?.available) ?? 'unavailable' as const;
+    const writeAccess = filesystem === 'unavailable' ? 'unavailable' as const : filesystem === 'read_only' ? 'read_only' as const : filesystem === 'ready' ? 'ready' as const : 'guarded' as const;
+    return { filesystem, access: { ...access, writeAccess, pendingAgeMs: runtime?.pendingAgeMs(id) ?? null, applicationBlocker: runtime?.applicationBlocker(id) ?? null } };
+  };
   let photoPrimitives: PhotoPrimitives | null = null;
   const maintenanceActivity = () => {
     const service = sync.activity();
@@ -112,7 +120,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
         : action === 'retry' ? await retryFolder(folderId, true)
         : action === 'continue_interrupted' ? await continueInterruptedFolder(folderId) : before;
       return { ok: true, action, connected: snapshot.connected,
-        folder: { ...folderStatus(target(snapshot)), applicationBlocker: runtime?.applicationBlocker(folderId) ?? null } };
+        folder: { ...folderStatus(target(snapshot)), ...((await local(folderId)).access), ...(runtime?.lastPush(folderId) ? { lastPush: runtime.lastPush(folderId) } : {}) } };
     } catch (error) {
       const failure = category(error);
       diagnose(`folder_control/${action}`, failure);
@@ -199,25 +207,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     } catch (error) { return { ok: false as const, error: photoFailure(stage, error) }; }
   };
   // Push BB's own changes now; the scheduled scan pulls iCloud changes and repairs the rest.
-  const pushes = runtime && worker ? new DirectPush((method, body) => runtime!.push(method, body), worker.root, id => {
+  const pushes = runtime && worker ? new DirectPush(worker.call.bind(worker), worker.run.bind(worker), worker.root,
+    (id, action) => runtime!.push(id, action), id => {
     const snapshot = sync.status(), mirror = snapshot.mirrors.find(m => m.id === id);
     return mirror && snapshot.connected && !sync.maintenanceHeld && !updatePause.held && mirror.initialized && mirror.enabled &&
       (mirror.phase === 'ready' || mirror.phase === 'running') && mirror.blocker === null && mirror.failure === null &&
       runtime!.canRestoreScheduling(id) ? mirror : null;
-  }, (outcome, kind, elapsedMs) => {
+  }, (outcome, kind, elapsedMs, id, receipt) => {
+    if (receipt) {
+      try { runtime!.recordPush(id, receipt); } catch { diagnose('direct_push', 'unavailable'); }
+    }
     if (outcome === 'sent') bb.log.info(`iCloud direct_push sent kind=${kind} elapsedMs=${elapsedMs}`);
     else diagnose('direct_push', outcome);
-  }) : undefined;
+  }, (id, receipt) => runtime!.recordPush(id, receipt)) : undefined;
   const status = async () => {
     const snapshot = sync.status();
     const mirrors = await Promise.all(snapshot.mirrors.map(async mirror => {
-      const access = await local(mirror.id);
-      return { ...mirror, local: access, filesystem: runtime?.filesystemStatus(mirror.id, access.available) ?? 'unavailable' as const };
+      const { access, filesystem } = await local(mirror.id);
+      return { ...mirror, local: access, filesystem };
     }));
     const maintenance = maintenanceActivity();
     return { ...snapshot, ...(runtime ? { orphanedConflictAccessVersion: 1 as const } : {}), maintenance, updatePause: updatePause.status(), mirrors, mirrorFileAccessVersion: runtime ? 1 as const : null, mirrorAccessVersion: runtime ? 3 as const : null, available, prerequisite: available ? null : 'The Linux host needs stock rclone v1.75.2, util-linux flock, mounted procfs, persistent writable storage and private Unix sockets. Ask the host operator to check setup.' };
   };
-  const inventory = async () => Promise.all(sync.inventory().map(async item => ({ ...item, local: await local(item.id) })));
+  const inventory = async () => Promise.all(sync.inventory().map(async item => ({ ...item, local: (await local(item.id)).access })));
   const clientOnly = (context: { experimental_caller: { kind: string } }) => {
     if (context.experimental_caller.kind !== 'client') throw new Error('Use iCloud settings for this action.');
   };
@@ -306,6 +318,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     mirrorDirectoryCapabilities(_input, context) { assertMirrorCaller(context); return runtime ? { mirrorDirectoryGrantVersion: 1 as const } : {}; },
     mirrorDirectory({ mirrorId, revision }, context) { return mirrorAccess('mirror_directory', context, owner => owner.mirrorDirectory(mirrorId, revision)); },
     mirrorDirectoryGrant({ mirrorId, revision }, context) { return mirrorAccess('mirror_directory_grant', context, owner => owner.mirrorDirectoryGrant(mirrorId, revision)); },
+    mirrorWriteCheck({ mirrorId, revision }, context) { assertMirrorCaller(context); return fileAction('file_write_check', () => runtime!.writeCheck(mirrorId, revision)); },
     mirrorConfigure(input, context) { assertMirrorCaller(context); return fileAction('mirror_configure', async () => { if (!runtime) throw new FileError('unavailable'); return runtime.configure(input.revision, input.mirrorIds); }); },
     mirrorFindDirectories(input, context) { assertMirrorCaller(context); return fileAction('mirror_list', async () => { const result = await runtime!.directories(input, context.experimental_signal); if (result.incomplete) diagnose('mirror_list', 'unavailable'); return result; }); },
     mirrorChildren(input, context) { assertMirrorCaller(context); return fileAction('mirror_list', async () => { const result = await runtime!.children(input, context.experimental_signal); if (result.incomplete) diagnose('mirror_list', 'unavailable'); return result; }); },

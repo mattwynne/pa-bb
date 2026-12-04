@@ -6,7 +6,7 @@ import { isAbsolute, normalize } from 'node:path';
 const searchCapabilitySchema = z.object({ version: z.literal(1), available: z.boolean(), reason: z.enum(['missing_executable', 'unsupported_version', 'unavailable']).nullable() }).strict();
 import { linkReturnDate } from './core/section-links.ts';
 import { avatarReceipt, imageBase64, sourcePage } from './core/person-contract.ts';
-const source = z.object({ id: z.string(), name: z.string(), initialized: z.boolean(), enabled: z.boolean(), cloudConnected: z.boolean(), phase: z.string(), lastSuccess: z.string().nullable(), failure: z.string().nullable(), local: z.object({ available: z.boolean(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict() }).strict();
+const source = z.object({ id: z.string(), name: z.string(), initialized: z.boolean(), enabled: z.boolean(), cloudConnected: z.boolean(), phase: z.string(), lastSuccess: z.string().nullable(), failure: z.string().nullable(), preserveConflicts: z.literal(true).optional(), local: z.object({ available: z.boolean(), writeAccess: z.enum(['ready', 'guarded', 'read_only', 'unavailable']).optional(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict() }).strict();
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const receipt = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('save'), operationId: z.string().uuid(), mirrorId: z.string(), path: z.string(), at: z.string(), outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']), hash, previousHash: hash.nullable() }).strict(),
@@ -50,6 +50,7 @@ export const rpcContract = defineRpcContract({
     base64: imageBase64, source: sourcePage.optional() }),
     output: avatarReceipt.extend({ attachmentOperationId: operationId, attachmentPath: consumerFolder.optional() }) },
   mirrorScanFinished: { input: z.object({ mirrorId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/) }).strict(), output: z.null() },
+  mirrorCloudWriteReady: { input: z.object({ mirrorId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/) }).strict(), output: z.boolean() },
   inventoryRevision: {
     input: vault.extend({ folders: z.array(consumerFolder).min(1).max(2) }),
     output: z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable(),

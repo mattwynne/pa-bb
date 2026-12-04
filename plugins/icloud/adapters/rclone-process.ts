@@ -237,7 +237,7 @@ export class RcloneProcess {
     this.fileWork = { controller, task };
     try { return await task; } finally { this.fileWork = null; }
   }
-  async run(args: string[], capture = false, report?: (stats: TransferProgress) => void) {
+  async run(args: string[], capture = false, report?: (stats: TransferProgress) => void, onCommand?: (id: string) => void) {
     await this.ensure();
     if (this.fileWork || this.stopping) throw new CloudError('busy');
     const command = args[0];
@@ -245,15 +245,16 @@ export class RcloneProcess {
     const timeout = command === 'bisync' ? args.includes('--resync') ? COMMAND_TIMEOUTS.initialBisync : COMMAND_TIMEOUTS.bisync : command === 'lsjson' ? COMMAND_TIMEOUTS.listing : COMMAND_TIMEOUTS.transfer;
     // Four checkers measurably shorten ordinary scans; a first full transfer stays conservative.
     const checkers = command === 'bisync' && !args.includes('--resync') ? 4 : 2;
-    return this.execute(this.binary!, [...args, ...this.flags(checkers), ...stats], capture, timeout, report, command === 'bisync' ? 'bisync' : 'generic', checkers);
+    return this.execute(this.binary!, [...args, ...this.flags(checkers), ...stats], capture, timeout, report, command === 'bisync' ? 'bisync' : 'generic', checkers, onCommand);
   }
-  private execute(binary: string, args: string[], capture: boolean, timeout: number | null, report?: (stats: TransferProgress) => void, context: 'bisync' | 'generic' = 'generic', checkers?: 2 | 4): Promise<string> {
+  private execute(binary: string, args: string[], capture: boolean, timeout: number | null, report?: (stats: TransferProgress) => void, context: 'bisync' | 'generic' = 'generic', checkers?: 2 | 4, onCommand?: (id: string) => void): Promise<string> {
     if (this.stopping) return Promise.reject(new CloudError('interrupted', { kind: 'command_stopped' }));
     return new Promise((resolve, reject) => {
       const observer = context === 'bisync' ? new RcloneBisyncObservation() : null;
       const commandId = randomUUID(), started = performance.now();
+      onCommand?.(commandId);
       const elapsed = () => Math.max(0, Math.round(performance.now() - started));
-      const trace = (entry: Parameters<RcloneTrace['append']>[0]) => { if (observer) this.trace.append(entry); };
+      const trace = (entry: Parameters<RcloneTrace['append']>[0]) => { if (observer || onCommand) this.trace.append(entry); };
       trace({ at: new Date().toISOString(), commandId, elapsedMs: 0, event: 'command_start', ...(timeout === null ? {} : { timeoutMs: timeout }), ...(context === 'bisync' && checkers ? { checkers } : {}) });
       const stdio: any[] = ['ignore', capture ? 'pipe' : 'ignore', report || observer ? 'pipe' : 'ignore'];
       if (this.lock) stdio.push(this.lock.fd);
@@ -280,7 +281,7 @@ export class RcloneProcess {
       child.on('error', () => {
         settled = true; cleanup();
         trace({ at: new Date().toISOString(), commandId, elapsedMs: elapsed(), event: 'command_end', outcome: 'failed', evidence: 'command_start' });
-        void this.trace.flush().then(() => reject(new CloudError('unavailable', { kind: 'command_start' })));
+        void this.trace.flush().then(() => reject(new CloudError('unavailable', { kind: 'command_start' }, commandId)));
       });
       child.on('close', (code, signal) => {
         stats?.end(); cleanup();
@@ -292,7 +293,8 @@ export class RcloneProcess {
         }
         else {
           const native = context === 'bisync' && code === 7 && !this.stopping && !overflow && !timedOut && !signal ? observer?.decision() : undefined;
-          const proof = this.stopping ? { kind: 'command_stopped' as const } : overflow ? { kind: 'command_output_limit' as const } : timedOut ? { kind: 'command_timeout' as const } : signal ? { kind: 'command_signal' as const } : { kind: 'command_exit' as const, exitCode: code, ...(native ? { native, ...(observer?.reason() ? { reason: observer.reason() } : {}) } : {}) };
+          const actionable = observer?.actionable();
+          const proof = this.stopping ? { kind: 'command_stopped' as const } : overflow ? { kind: 'command_output_limit' as const } : timedOut ? { kind: 'command_timeout' as const } : signal ? { kind: 'command_signal' as const } : { kind: 'command_exit' as const, exitCode: code, ...(native ? { native, ...(observer?.reason() ? { reason: observer.reason() } : {}) } : {}), ...(actionable ? { actionable } : {}) };
           let failure: 'interrupted' | 'recovery_required' | 'configuration' | 'capacity' | 'sync_failed';
           if (this.stopping || timedOut || signal) failure = 'interrupted';
           else if (context === 'bisync' && code === 7) failure = native === 'retryable_abort' ? 'sync_failed' : 'recovery_required';
@@ -302,7 +304,7 @@ export class RcloneProcess {
           else if (context === 'generic' && code === 7) failure = 'recovery_required';
           else failure = 'sync_failed';
           trace({ at: new Date().toISOString(), commandId, elapsedMs: elapsed(), event: 'command_end', outcome: 'failed', evidence: proof.kind, exitCode: code !== null && code >= 0 && code <= 10 ? code : null });
-          void this.trace.flush().then(() => reject(new CloudError(failure, proof)));
+          void this.trace.flush().then(() => reject(new CloudError(failure, proof, commandId)));
         }
       });
     });

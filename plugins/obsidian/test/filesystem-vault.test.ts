@@ -45,6 +45,13 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
         case 'mirrorConfigure':
           if (signal) controls.afterAreaConfigure?.();
           return outputSchema.parse({ ok: true, value: { revision: input.revision } });
+        case 'mirrorWriteCheck':
+          assert.deepEqual(input, { version: 1, mirrorId: 'one', revision: 7 });
+          return outputSchema.parse({ ok: true, value: null });
+        case 'mirrorFindDirectories':
+          return outputSchema.parse({ ok: true, value: { directories: [''], incomplete: false } });
+        case 'mirrorChildren':
+          return outputSchema.parse({ ok: true, value: { entries: [{ name: 'Example.md', kind: 'file' }], incomplete: false } });
         case 'mirrorDirectoryCapabilities':
           assert.equal(input, null);
           if (controls.capabilityError) throw controls.capabilityError;
@@ -97,6 +104,19 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
   return { ...host, tool, calls, controls, state, owner, directory, legacyReceipts };
 }
 const target = { vaultId: 'one', path: 'Notes/Agenda: July.md' };
+
+test('a verified read-only vault keeps its ID, supports guarded search and refuses save proof', async t => {
+  const f = await fixture(t, 'read_only');
+  const read = await f.tool('read_note', { vaultId: 'one', path: 'Example.md' });
+  assert.equal(read.text, 'legacy');
+  assert.equal(read.complete, true);
+  assert.equal(read.editReady, false);
+  const found = await f.tool('search_notes', { vaultId: 'one', text: 'legacy' });
+  assert.deepEqual(found.results.map((row: { vaultId: string; path: string }) => [row.vaultId, row.path]), [['one', 'Example.md']]);
+  assert.equal(found.coverage.state, 'partial');
+  await f.tool('create_note', { vaultId: 'one', path: 'New.md', text: 'synthetic' }, 'source_unavailable');
+  assert.ok(f.calls.every(call => !['fileCommit', 'mirrorWriteCheck', 'mirrorDirectory', 'mirrorDirectoryGrant'].includes(call.method)));
+});
 
 for (const form of ['NFC', 'NFD'] as const) {
   test(`versioned tools save an NFC Desktop path backed by a unique ${form} filename`, async t => {

@@ -7,11 +7,15 @@ export type HistoricalMove = {
 };
 export type PendingOperation = { operationId: string; vaultId: string; path: string; at: string; kind?: 'save' | 'resolution' };
 export type Configuration = { moves?: HistoricalMove[]; revision: number; vaultIds: string[]; names?: Record<string, string>; pending?: PendingOperation[]; unconfirmedRevision?: number };
-export type LocalCapability = { available: boolean; reason: 'ownership' | 'recovery_required' | 'source_changed' | null; pendingAgeMs: number | null; applicationBlocker: 'application_uncertain' | 'native_recovery' | null };
-export type Source = { id: string; name: string; initialized: boolean; enabled: boolean; cloudConnected: boolean; phase: string; lastSuccess: string | null; failure: string | null; local: LocalCapability };
+export type LocalCapability = { available: boolean; writeAccess?: 'ready' | 'guarded' | 'read_only' | 'unavailable'; reason: 'ownership' | 'recovery_required' | 'source_changed' | null; pendingAgeMs: number | null; applicationBlocker: 'application_uncertain' | 'native_recovery' | null };
+export type Source = { id: string; name: string; initialized: boolean; enabled: boolean; cloudConnected: boolean; phase: string; lastSuccess: string | null; failure: string | null; preserveConflicts?: true; local: LocalCapability };
 export type SearchCapability = { version: 1; available: boolean; reason: 'missing_executable' | 'unsupported_version' | 'unavailable' | null };
 export type SearchQuery = { vaultId?: string; text?: string; tag?: string; pathGlob?: string; folders?: string[]; excludeFolders?: string[]; properties?: Array<{ key: string; equals: string | number | boolean | null }>; mode?: 'results' | 'count'; selectProperties?: string[]; cursor?: string; limit?: number };
-export type Catalog = { orphanedConflictAccessVersion?: 1; mirrorDirectoryGrantVersion?: 1; mirrorDirectoryGrantUnconfirmed?: true; filesystem?: Record<string, 'ready' | 'legacy_pending' | 'legacy_conflict' | 'unavailable'>; search?: SearchCapability; setup: string; nextAction: string | null; sources: Source[]; connected: boolean; compatible: boolean };
+export type Catalog = { orphanedConflictAccessVersion?: 1; mirrorDirectoryGrantVersion?: 1; mirrorDirectoryGrantUnconfirmed?: true; filesystem?: Record<string, 'ready' | 'legacy_pending' | 'legacy_conflict' | 'read_only' | 'guarded' | 'unavailable'>; search?: SearchCapability; setup: string; nextAction: string | null; sources: Source[]; connected: boolean; compatible: boolean };
+export function usesGuardedFiles(catalog: Catalog, vaultId: string) {
+  const mode = catalog.filesystem?.[vaultId];
+  return mode === 'read_only' || mode === 'guarded' || mode === 'legacy_pending' || mode === 'legacy_conflict';
+}
 export interface MirrorCatalog {
   snapshot(options?: { fresh: true; signal?: AbortSignal }): Promise<Catalog>;
   desktopSnapshot?(signal?: AbortSignal): Promise<Catalog>;
@@ -37,8 +41,8 @@ export type DesktopLinkOperation =
   | { kind: 'tasks'; path?: string }
   | { kind: 'move'; path: string; destination: string };
 export type DesktopLinkResult = { kind: 'start' } | { kind: Exclude<DesktopLinkOperation['kind'], 'start'>; value: unknown };
-export type InventoryInput = { vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; tags?: boolean };
-export type Inventory = { notes: { path: string; properties: Record<string, unknown>; malformed: boolean; tags?: string[] }[]; folders: string[]; incomplete: boolean };
+export type InventoryInput = { vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; tags?: boolean; text?: string };
+export type Inventory = { notes: { path: string; properties: Record<string, unknown>; malformed: boolean; tags?: string[]; match?: { line: number; text: string } }[]; folders: string[]; incomplete: boolean };
 export type PathMove = { vaultId: string; path: string; destination: string; operationId: string; expectedHash?: string; kind: 'note' | 'folder' };
 export type PathMoveReceipt = Pick<PathMove, 'vaultId' | 'path' | 'destination' | 'operationId'> & {
   outcome: 'moved_locally_pending_sync' | 'not_moved' | 'uncertain';

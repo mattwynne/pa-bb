@@ -1,3 +1,5 @@
+import type { NativeError } from '../core/ports.ts';
+
 // Verified stock rclone v1.75.2 and v1.76.0 native log sites. JSON's `source` is set by rclone's
 // slog handler from the caller, not taken from a backend's message/object.
 // Never retain msg, object, cause, paths, or any other provider-supplied field.
@@ -6,6 +8,20 @@ export type BisyncReason = 'listing_failure';
 const retrySites = ['bisync/operations.go:201', 'bisync/operations.go:217'];
 const resyncSites = ['bisync/operations.go:210', 'bisync/operations.go:226'];
 const listingSites = ['bisync/operations.go:313', 'bisync/operations.go:329'];
+// v1 is deliberately restricted to these audited source sites and native
+// wrappers. Match the fixed template prefix and discard all interpolated data.
+const criticalSites = ['bisync/operations.go:200', 'bisync/operations.go:209', 'bisync/operations.go:216', 'bisync/operations.go:225'];
+function actionableV1(value: Record<string, unknown>): NativeError | undefined {
+  if (value.level !== 'error' || typeof value.msg !== 'string' || value.msg.length > 64 * 1024 ||
+      typeof value.source !== 'string' || !criticalSites.includes(value.source) ||
+      Object.keys(value).some(key => !['time', 'level', 'msg', 'source'].includes(key)) ||
+      typeof value.time !== 'string' || value.time.length > 40 || !Number.isFinite(Date.parse(value.time))) return;
+  const message = value.msg.replace(/^\x1b\[31m|\x1b\[0m$/g, '');
+  if (message === 'Bisync critical error: path1 and path2 are out of sync, run --resync to recover') return 'final_listing_mismatch';
+  if (message.startsWith('Bisync critical error: cannot find prior Path1 or Path2 listings, likely due to critical error on prior run \n')) return 'prior_listing_missing';
+  if (/^Bisync critical error: cannot read prior listing of Path[12]: /.test(message)) return 'listing_unreadable';
+  if (/^Bisync critical error: (?:Get|Post|Put|Delete) "[^"\n]*": (?:dial tcp .+: (?:i\/o timeout|connect: connection refused)|context deadline exceeded)$/.test(message)) return 'connection_interrupted';
+}
 const native = (record: unknown, sources: readonly string[], message: string, color?: string): boolean => {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
   const value = record as Record<string, unknown>;
@@ -19,6 +35,7 @@ export class RcloneBisyncObservation {
   private resync = false;
   private listing = false;
   private uncertain = false;
+  private firstActionable?: NativeError;
   observe(record: unknown | null) {
     if (record === null || typeof record !== 'object' || Array.isArray(record)) { this.uncertain = true; return; }
     const retry = native(record, retrySites, 'Bisync aborted. Error is retryable without --resync due to --resilient mode.', '33');
@@ -29,9 +46,11 @@ export class RcloneBisyncObservation {
     // A forged native marker with unexpected attributes is not proof; reject
     // rather than treating a separate valid marker as permission to retry.
     const value = record as Record<string, unknown>;
+    this.firstActionable ??= actionableV1(value);
     if (typeof value.source === 'string' && [...retrySites, ...resyncSites].includes(value.source) &&
       !retry && !resync) this.uncertain = true;
   }
   decision(): BisyncDecision { return !this.uncertain && this.retry && !this.resync ? 'retryable_abort' : !this.uncertain && this.resync && !this.retry ? 'resync_required_abort' : 'unknown_fatal'; }
   reason(): BisyncReason | undefined { return !this.uncertain && this.listing ? 'listing_failure' : undefined; }
+  actionable(): NativeError | undefined { return this.uncertain ? undefined : this.firstActionable; }
 }

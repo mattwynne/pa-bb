@@ -21,7 +21,7 @@ Then('I can follow {string} within vault {string}', async function(this: World, 
 Then('one unfinished task is returned for {string}', async function(this: World, path: string) { const result = await this.service.tasks({ vaultId: 'one', path, complete: false }); assert.equal(result.results.length, 1); assert.equal(result.results[0].lineStart, 2); });
 When('I append a decision to that version', async function(this: World) { this.result = await this.service.edit({ vaultId: 'one', path: 'Launch.md', expectedHash: this.version, append: 'Decision\r\n' }); });
 Then('the original bytes precede the decision', function(this: World) { assert.equal(this.files.notes.get('one/Launch.md'), this.before + 'Decision\r\n'); });
-Then('the save says saved locally pending sync', function(this: World) { assert.equal(this.result.receipt.outcome, 'saved_locally_pending_sync'); assert.match(this.result.message, /does not verify delivery/); });
+Then('the save says saved locally pending sync', function(this: World) { assert.equal(this.result.receipt.outcome, 'saved_locally_pending_sync'); assert.equal(this.result.message, 'Saved locally · Waiting for iCloud'); });
 When('the source changes before I append', async function(this: World) { this.files.notes.set('one/Launch.md', 'Concurrent change\r\n'); try { await this.service.edit({ vaultId: 'one', path: 'Launch.md', expectedHash: this.version, append: 'stale' }); } catch (e) { this.error = e; } });
 Then('the stale edit is rejected without replacing the change', function(this: World) { assert.equal(this.error.category, 'conflict'); assert.equal(this.files.notes.get('one/Launch.md'), 'Concurrent change\r\n'); });
 When('I remove vault {string}', async function(this: World, id: string) { await this.service.remove(id); });

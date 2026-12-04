@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { FAILURES, failureEvidence } from './ports.ts';
+import { CHECKPOINT_STAGES, FAILURES, NATIVE_ERRORS, failureEvidence } from './ports.ts';
 import type { Diagnose, Failure, FailureEvidence, SyncProgress, SyncStage } from './ports.ts';
 export const HISTORY_LIMIT = 20; // Default page size, not a retention limit.
 export const HISTORY_DAYS = 7;
@@ -9,13 +9,17 @@ const integer = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const stages = z.enum(['checking', 'backing_up_cloud', 'backing_up_local', 'saving_recovery', 'transferring', 'verifying']);
 const timestamp = z.iso.datetime().max(40).refine(value => Number.isFinite(Date.parse(value)));
 const commandEvidenceSchema = z.union([
-  z.object({ kind: z.literal('command_exit'), exitCode: z.number().int().min(1).max(10).nullable(), native: z.enum(['retryable_abort', 'resync_required_abort', 'unknown_fatal']).optional(), reason: z.literal('listing_failure').optional() }).strict(),
+  z.object({ kind: z.literal('command_exit'), exitCode: z.number().int().min(1).max(10).nullable(), native: z.enum(['retryable_abort', 'resync_required_abort', 'unknown_fatal']).optional(), reason: z.literal('listing_failure').optional(), actionable: z.enum(NATIVE_ERRORS).optional() }).strict(),
   z.object({ kind: z.enum(['command_timeout', 'command_output_limit', 'command_signal', 'command_start', 'command_stopped']) }).strict(),
 ]);
 const evidenceSchema = z.union([
   commandEvidenceSchema,
   z.object({ kind: z.literal('post_run_reconcile'), reason: z.enum(['uncertain', 'unavailable']), command: commandEvidenceSchema.nullable() }).strict(),
+  z.object({ kind: z.literal('checkpoint_recovery'), stage: z.enum(CHECKPOINT_STAGES), dispatched: z.boolean(), command: commandEvidenceSchema.nullable() }).strict(),
 ]);
+export const syncFailureSummarySchema = z.object({
+  failure: z.enum(FAILURES), run: integer.positive().nullable(), commandId: z.uuid().nullable(), evidence: evidenceSchema.nullable(),
+}).strict();
 const stageSchema = z.object({ stage: stages, durationMs: integer, bytes: integer, totalBytes: integer.positive().nullable(), files: integer, totalFiles: integer.positive().nullable(), reusedFiles: integer.nullable() }).strict();
 export const pendingRunSchema = z.object({ sequence: integer.positive(), kind: z.enum(['initial', 'sync']), startedAt: timestamp }).strict();
 export const runSchema = pendingRunSchema.extend({ finishedAt: timestamp, durationMs: integer.nullable(), outcome: z.enum(['succeeded', 'failed', 'interrupted']), failure: z.enum(FAILURES).nullable(), failureStage: stages.nullable(), evidence: evidenceSchema.nullable(), stages: z.array(stageSchema).max(6).refine(values => new Set(values.map(v => v.stage)).size === values.length) }).strict().refine(value => value.outcome === 'succeeded' ? value.failure === null && value.failureStage === null && value.evidence === null : value.failure !== null);

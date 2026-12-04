@@ -14,7 +14,11 @@ export class FileMoves {
     return (this.db.prepare('SELECT * FROM icloud_note_moves WHERE mirror_id=? ORDER BY at DESC').all(id) as any[]).filter(r => !operationId || r.operation_id === operationId).slice(0, 128).map(r => this.receipt(r));
   }
   has(operationId: string) { return !!this.db.prepare('SELECT 1 FROM icloud_note_moves WHERE operation_id=?').get(operationId); }
-  blocked(id: string) { return !!this.db.prepare("SELECT 1 FROM icloud_note_moves WHERE mirror_id=? AND outcome='uncertain'").get(id); }
+  blocked(id: string, path?: string) {
+    return !!(path === undefined
+      ? this.db.prepare("SELECT 1 FROM icloud_note_moves WHERE mirror_id=? AND outcome='uncertain'").get(id)
+      : this.db.prepare("SELECT 1 FROM icloud_note_moves WHERE mirror_id=? AND outcome='uncertain' AND (path=? OR destination=?)").get(id, path, path));
+  }
   // Read-only reconciliation of evidence; never retry link/unlink after a crash.
   async inspect(root: string, id: string) {
     for (const row of this.db.prepare("SELECT * FROM icloud_note_moves WHERE mirror_id=? AND outcome='uncertain'").all(id) as any[]) {

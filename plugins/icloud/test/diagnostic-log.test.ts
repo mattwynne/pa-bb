@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { RcloneBisyncObservation } from '../adapters/rclone-bisync-observation.ts';
 import { diagnosticMessage } from '../adapters/diagnostic-log.ts';
 import { CloudError, category, evidence } from '../core/ports.ts';
 test('v2 ownership, startup, application, maintenance and conflict failures name their fixed boundaries', () => {
@@ -33,4 +34,17 @@ test('post-run reconciliation evidence keeps only fixed reasons and validated na
   const unsafe = new CloudError('recovery_required', { kind: 'post_run_reconcile', reason: 'PRIVATE_SENTINEL', command: { kind: 'PRIVATE_SENTINEL', message: 'PRIVATE_SENTINEL' } } as any);
   assert.deepEqual(evidence(unsafe), { kind: 'post_run_reconcile', reason: 'unavailable', command: null });
   assert.doesNotMatch(JSON.stringify(error) + JSON.stringify(unsafe), /PRIVATE_SENTINEL/);
+});
+test('first actionable native template is fixed and omits the interpolated listing data', () => {
+  const observation = new RcloneBisyncObservation();
+  observation.observe({ time: '2026-01-01T00:00:00Z', level: 'error', source: 'bisync/operations.go:209',
+    msg: 'Bisync critical error: cannot read prior listing of Path1: synthetic-private-provider-path' });
+  observation.observe({ time: '2026-01-01T00:00:01Z', level: 'error', source: 'bisync/operations.go:209',
+    msg: 'Bisync critical error: path1 and path2 are out of sync, run --resync to recover' });
+  assert.equal(observation.actionable(), 'listing_unreadable');
+  const logged = diagnosticMessage('sync/verifying', 'recovery_required', { run: 1,
+    commandId: '12345678-1234-4123-8123-123456789abc',
+    evidence: { kind: 'command_exit', exitCode: 7, native: 'resync_required_abort', actionable: observation.actionable() } });
+  assert.match(logged, /command_id=12345678-1234-4123-8123-123456789abc.*first_error=listing_unreadable/);
+  assert.doesNotMatch(logged, /synthetic-private/);
 });

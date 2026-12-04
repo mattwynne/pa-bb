@@ -10,18 +10,18 @@ import { mirrorFileContract } from './icloud-mirror-contract.ts';
 import type { ManagedDesktop } from './desktop-install.ts';
 import { DesktopLinks, type DesktopConfiguration } from './desktop-links.ts';
 import { inventoryWatchProbe } from './desktop-inventory-watch.ts';
-import { MAX_NOTE_BYTES, VaultError } from '../core/ports.ts';
+import { MAX_NOTE_BYTES, VaultError, usesGuardedFiles } from '../core/ports.ts';
 import type { DesktopStatus, MirrorCatalog, VaultFiles, Diagnose, Catalog, Configuration, DesktopLinkOperation, InventoryInput, Inventory, NoteParser, PathMove, OrphanAction } from '../core/ports.ts';
 import { validateRelativePath, validateNotePath } from './local-notes.ts';
 import { MarkdownNotes } from './markdown-notes.ts';
 
-const local = z.object({ available: z.boolean(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict();
-const filesystemMode = z.enum(['ready', 'legacy_pending', 'legacy_conflict', 'unavailable']);
+const local = z.object({ available: z.boolean(), writeAccess: z.enum(['ready', 'guarded', 'read_only', 'unavailable']).optional(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict();
+const filesystemMode = z.enum(['ready', 'legacy_pending', 'legacy_conflict', 'read_only', 'guarded', 'unavailable']);
 const absoluteDirectory = z.string().min(1).max(4096).refine(p => isAbsolute(p) && p !== '/' && normalize(p) === p && !/[\x00-\x1f\x7f]/.test(p));
 const directoryResult = mirrorFileContract.mirrorDirectory.output.extend({ directory: absoluteDirectory });
 const directoryGrantResult = mirrorFileContract.mirrorDirectoryGrant.output.extend({ directory: absoluteDirectory,
   rootDev: mirrorFileContract.mirrorDirectoryGrant.output.shape.rootDev.max(20), rootIno: mirrorFileContract.mirrorDirectoryGrant.output.shape.rootIno.max(20) });
-const mirror = z.object({ id: z.string(), folder: z.object({ name: z.string() }), initialized: z.boolean(), enabled: z.boolean(), phase: z.enum(['paused', 'ready', 'running', 'failed', 'retained']), lastSuccess: z.string().nullable(), failure: z.string().nullable(), local: local.optional(), filesystem: filesystemMode.optional() });
+const mirror = z.object({ id: z.string(), folder: z.object({ name: z.string() }), initialized: z.boolean(), enabled: z.boolean(), phase: z.enum(['paused', 'ready', 'running', 'failed', 'retained']), lastSuccess: z.string().nullable(), failure: z.string().nullable(), local: local.optional(), filesystem: filesystemMode.optional(), preserveConflicts: z.literal(true).optional() });
 const status = z.object({ orphanedConflictAccessVersion: z.literal(1).optional(), mirrorAccessVersion: z.number().int().nullish(), mirrorFileAccessVersion: z.number().int().nullish(), available: z.boolean(), connected: z.boolean(), challenge: z.string().nullable(), mirrors: z.array(mirror) });
 const unavailable = (setup: string, nextAction: string): Catalog => ({ setup, nextAction, sources: [], connected: false, compatible: false });
 type FileMethod = Exclude<keyof typeof mirrorFileContract, 'mirrorDirectory' | 'mirrorDirectoryCapabilities' | 'mirrorDirectoryGrant'>;
@@ -48,18 +48,25 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     private parser: NoteParser = new MarkdownNotes(), private setup?: DesktopConfiguration, private managed?: ManagedDesktop) {
     if (ledger) {
       this.localReceiptWrites = true;
-      this.filesystem = new FilesystemVault(this.directory.bind(this), this.directoryGrant.bind(this), ledger, diagnose, row => this.push(row));
+      this.filesystem = new FilesystemVault(this.directory.bind(this), this.directoryGrant.bind(this), ledger, diagnose,
+        row => this.push(row), (id, revision) => this.request('mirrorWriteCheck', { mirrorId: id, revision }, false));
       const binaries = setup?.binaries ?? managed?.binaries;
       if (binaries) this.desktopRunner = new DesktopLinks(binaries, diagnose, !!managed);
     }
+  }
+  cloudWriteReady(mirrorId: string) { return this.filesystem?.cloudWriteReady(mirrorId) ?? false; }
+  async sweepPermitted(mirrorId: string) {
+    const catalog = await this.snapshot();
+    const source = catalog.sources.find(source => source.id === mirrorId);
+    return source?.local.available && catalog.filesystem?.[mirrorId] === 'ready' && !source.preserveConflicts;
   }
 
   // Tell iCloud which path changed so it can send it now. Not awaited: if
   // iCloud is busy or the call fails, the next sync scan sends the change.
   private push(row: LocalReceipt) {
-    const change = row.kind === 'move'
-      ? { kind: 'move' as const, path: row.path, destination: row.destination, ...(row.directory ? { directory: true as const } : {}) }
-      : { kind: 'write' as const, path: row.kind === 'save' ? row.physicalPath ?? row.path : row.path };
+    if (row.kind !== 'save') return; // Bisync assesses renames and conflict resolutions together.
+    const change = { kind: 'write' as const, path: row.physicalPath ?? row.path, hash: row.hash,
+      baseHash: row.previousHash, operationId: row.operationId };
     void this.sdk.plugins.callRpc({ pluginId: 'icloud', method: 'pushChange', input: { mirrorId: row.mirrorId, change },
       outputSchema: z.null(), signal: AbortSignal.timeout(5000) }).catch(() => {});
   }
@@ -262,6 +269,8 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   }
 
   async inventoryRevision(vaultId: string, folders: string[], revision: number, signal?: AbortSignal) {
+    const catalog = await this.snapshot();
+    if (usesGuardedFiles(catalog, vaultId)) return null;
     const { relative, run } = await this.desktopAccess(vaultId, revision, signal);
     const scope = [...new Set(folders.map(relative))].sort();
     const value = await run({ kind: 'eval', code: inventoryWatchProbe(scope, randomUUID()) });
@@ -269,6 +278,8 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   }
 
   async vaultInventory(input: InventoryInput, revision: number, signal?: AbortSignal): Promise<Inventory> {
+    const catalog = await this.snapshot();
+    if (usesGuardedFiles(catalog, input.vaultId)) return this.guardedInventory(input, revision, signal);
     const { relative, inMirror, root, run } = await this.desktopAccess(input.vaultId, revision, signal);
     const prefix = input.root === root.prefix ? '' : input.root ? relative(input.root) : '';
     const folders = input.folders?.map(folder => folder === root.prefix ? '' : relative(folder));
@@ -369,6 +380,61 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     };
   }
 
+  private async guardedInventory(input: InventoryInput, revision: number, signal?: AbortSignal): Promise<Inventory> {
+    const { vaultId, fields, tags, text } = input;
+    const { roots, incomplete: rootsIncomplete } = await this.vaultRoots(vaultId, revision);
+    const selected = this.setup?.root ?? this.roots.get(vaultId)?.prefix ?? (roots.length === 1 ? roots[0] : undefined);
+    if (selected === undefined || !roots.includes(selected)) return { notes: [], folders: [], incomplete: true };
+    const within = (path: string, parent: string) => !parent || path === parent || path.startsWith(parent + '/');
+    const root = input.root || selected;
+    if (!within(root, selected)) return { notes: [], folders: [], incomplete: true };
+    const result: Inventory = { notes: [], folders: [], incomplete: rootsIncomplete };
+    const queue = [root];
+    const started = Date.now();
+    let total = 0;
+    while (queue.length) {
+      if (signal?.aborted) throw new VaultError('cancelled');
+      if (total >= 10_000 || Date.now() - started > 10_000) { result.incomplete = true; break; }
+      const folder = queue.shift()!;
+      if (input.folders && !input.folders.some(scope => within(folder, scope) || within(scope, folder))) continue;
+      const { entries, incomplete } = await this.children(vaultId, revision, folder);
+      total += entries.length + 1;
+      if (!input.folders || input.folders.some(scope => within(folder, scope))) result.folders.push(folder);
+      result.incomplete ||= incomplete;
+      for (const entry of entries) {
+        if (signal?.aborted) throw new VaultError('cancelled');
+        if (entry.name.startsWith('.')) { result.incomplete = true; continue; }
+        const path = folder ? folder + '/' + entry.name : entry.name;
+        if (entry.kind === 'directory') { queue.push(path); continue; }
+        if (input.folders && !input.folders.some(scope => within(path, scope))) continue;
+        const metadata = (input.metadataFolders ?? [root]).some(scope => within(path, scope) &&
+          (input.metadataDepth === undefined || path.slice(scope ? scope.length + 1 : 0).split('/').length <= input.metadataDepth));
+        const row: Inventory['notes'][number] = { path, properties: {}, malformed: false };
+        if (text || metadata && (fields.length || tags)) {
+          if (Date.now() - started > 10_000) { result.incomplete = true; break; }
+          try {
+            const note = await this.read(vaultId, revision, path);
+            if (metadata && (fields.length || tags)) {
+              const parsed = this.parser.parse(note.text);
+              row.properties = Object.fromEntries(fields.filter(key => Object.hasOwn(parsed.properties, key)).map(key => [key, parsed.properties[key]]));
+              row.malformed = parsed.warnings.includes('properties_unsupported');
+              if (tags) row.tags = [...parsed.tags.map(tag => tag.tag), ...(Array.isArray(parsed.properties.tags) ? parsed.properties.tags.filter(tag => typeof tag === 'string') : [])];
+            }
+            if (text) {
+              const lines = note.text.split('\n');
+              const index = lines.findIndex(line => line.includes(text));
+              if (index >= 0) row.match = { line: index + 1, text: lines[index]!.slice(0, 240) };
+            }
+          } catch { result.incomplete = true; continue; }
+        }
+        result.notes.push(row);
+      }
+    }
+    // Traversal uses separately checked reads while the filesystem can change.
+    // GTD and search must not treat this fallback as a stable full inventory.
+    return { ...result, incomplete: true };
+  }
+
   async desktopCommit(input: Parameters<VaultFiles['commit']>[0], previous: string, signal?: AbortSignal) {
     // Task and single-property changes are contiguous. Keep unchanged text out of argv.
     const updated = input.text;
@@ -443,8 +509,9 @@ export class ICloud implements MirrorCatalog, VaultFiles {
       if (signal?.aborted) throw new VaultError('cancelled');
       const filesystem = state.mirrorAccessVersion === 3 ? Object.fromEntries(state.mirrors.map(m => [m.id, m.filesystem ?? 'unavailable'])) : undefined;
       const catalog: Catalog = { orphanedConflictAccessVersion: state.orphanedConflictAccessVersion, filesystem, search: { version: 1, available: !!this.desktopRunner?.running, reason: this.desktopRunner?.running ? null : 'unavailable' }, setup: 'ready', nextAction: null, connected: state.connected, compatible: state.mirrorFileAccessVersion === 1,
-        sources: state.mirrors.map(m => ({ id: m.id, name: m.folder.name, initialized: m.initialized, enabled: m.enabled, cloudConnected: state.connected, phase: m.phase, lastSuccess: m.lastSuccess, failure: m.failure, local: {
+        sources: state.mirrors.map(m => ({ id: m.id, name: m.folder.name, initialized: m.initialized, enabled: m.enabled, cloudConnected: state.connected, phase: m.phase, lastSuccess: m.lastSuccess, failure: m.failure, ...(m.preserveConflicts ? { preserveConflicts: m.preserveConflicts } : {}), local: {
           available: !!m.local?.available && filesystem?.[m.id] !== 'unavailable',
+          ...(m.local?.writeAccess ? { writeAccess: m.local.writeAccess } : {}),
           reason: m.local?.reason ?? (!m.local || filesystem?.[m.id] === 'unavailable' ? 'source_changed' : null),
           pendingAgeMs: m.local?.pendingAgeMs ?? null,
           applicationBlocker: m.local?.applicationBlocker ?? null,
@@ -573,7 +640,7 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   }
   children(mirrorId: string, revision: number, folder: string) {
     return this.route(mirrorId, files => files.children(mirrorId, revision, folder), async () => {
-      const result = await this.request('mirrorChildren', { mirrorId, revision, folder: validateRelativePath(folder) }, false);
+      const result = await this.request('mirrorChildren', { mirrorId, revision, folder: folder ? validateRelativePath(folder) : '' }, false);
       return {
         entries: result.entries.filter(entry => entry.kind === 'directory' || entry.name.endsWith('.md'))
           .map(entry => ({ name: entry.name, kind: entry.kind === 'directory' ? 'directory' as const : 'markdown' as const })),
@@ -597,7 +664,9 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   async read(mirrorId: string, revision: number, path: string) {
     validateNotePath(path);
     return this.route(mirrorId, files => files.read(mirrorId, revision, path), async () => {
+      this.filesystem?.assertSettledPath(mirrorId, path);
       const note = await this.readFile(mirrorId, revision, path);
+      this.filesystem?.assertSettledPath(mirrorId, path);
       if ('absent' in note && note.absent) throw new VaultError('unavailable');
       return note;
     });

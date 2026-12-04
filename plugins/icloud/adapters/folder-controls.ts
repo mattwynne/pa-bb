@@ -10,8 +10,9 @@ export const folderControlInput = z.object({
 type Input = z.infer<typeof folderControlInput>;
 
 export function folderStatus(mirror: MirrorStatus) {
-  const { id, initialized, enabled, phase, failure, blocker, retryPending, recovering, lastSuccess } = mirror;
-  return { id, initialized, enabled, phase, failure, blocker, retryPending, recovering, lastSuccess };
+  const { id, initialized, enabled, phase, failure, blocker, retryPending, retry, recovering, recoveryPending, recoveryHold, lastFault, lastSuccess } = mirror;
+  return { id, initialized, enabled, phase, failure, blocker, retryPending, ...(retry ? { retry } : {}),
+    recovering, ...(recoveryPending ? { recoveryPending } : {}), ...(recoveryHold ? { recoveryHold } : {}), ...(lastFault ? { lastFault } : {}), lastSuccess };
 }
 
 export function folderControlError(failure: Failure) {

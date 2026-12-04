@@ -53,8 +53,11 @@ Every change requires the user's explicit request for the exact folder and actio
 The agent action `continue_interrupted` is Settings’ **Continue interrupted
 sync** for an initialized failed mirror with a `rebuild` blocker. The saved
 checkpoint and conflict-copy checks still apply. A folder with a native
-resync-required abort and no saved overlay heads stays stopped. Fresh mirrors,
-forced resync and conflict selection require separate actions.
+lockout can also recover automatically while scheduling is enabled. BB checks
+the bound source, earlier receipts and the matching prior native listing pair.
+If a recovery transfer remains unconfirmed, inspect folder status and its
+retained failure details. Fresh mirrors, forced resync and conflict selection
+require separate actions.
 
 Report phase, failure, blocker and `lastSuccess`. An accepted action can return
 a failed phase. If dispatch is uncertain, read `status` for the same mirror

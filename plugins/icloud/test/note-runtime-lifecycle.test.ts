@@ -181,7 +181,7 @@ for (const method of ['mirrorDirectoryGrant', 'mirrorDirectory'] as const) test(
       (f.runtime.moves as any).files.options.fault = (stage: string) => { if (stage === 'after_move_link') throw new Error('synthetic crash'); };
       const outcome = await f.runtime.move(1, { mirrorId: 'one', path: 'Move.md', destination: 'Other.md', expectedHash: createHash('sha256').update('generated').digest('hex'), operationId: randomUUID() });
       assert.equal(outcome.outcome, 'uncertain');
-      assert.equal(f.runtime.filesystemStatus('one', true), 'unavailable');
+      assert.equal(f.runtime.filesystemStatus('one', true), 'read_only');
     } finally { release.resolve(); await refused; }
     assert.deepEqual(f.db.prepare('SELECT mirror_id FROM icloud_note_direct').all(), []);
   } finally { await f.close(); }
@@ -283,6 +283,7 @@ test('native failure plus failed post-run reconciliation preserves both safe bou
       throw new CloudError('interrupted', { kind: 'command_timeout', message: 'PRIVATE_SENTINEL' } as any);
     };
     const repository = new MemoryState(); repository.value = f.state;
+    for (const side of [1, 2]) await writeFile(join(f.root, `baselines/one/generated.path${side}.lst`), 'fixture native listing');
     const provider = new RcloneCloudProvider(f.root, f.runtime.call.bind(f.runtime), f.runtime.run.bind(f.runtime), async () => {}, () => f.runtime.stop());
     const logs: string[] = [];
     const sync: ICloudSync = new ICloudSync(provider, repository, () => new Date().toISOString(), () => 'unused', (stage, failure, details) => logs.push(diagnosticMessage(stage, failure, details)));

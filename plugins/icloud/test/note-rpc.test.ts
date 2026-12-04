@@ -2,11 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defineRpcContract, experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { plugin } from '../server.ts';
 import { FakeCloudProvider, MemoryState } from './fakes.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
@@ -230,6 +229,12 @@ test('fake-host grant stays additive and authorizes only the current validated b
 const binary = process.env.RCLONE_TEST_BINARY;
 test('wired direct mirror pushes an Obsidian change at once, scans on schedule and keeps staging out of the replica', { skip: !binary, timeout: 20000 }, async () => {
   const host = createFakePluginHost({ pluginId: 'icloud' });
+  let checking: () => void = () => {};
+  host.harness.sdk.stub('plugins.callRpc', async (request: { method: string }) => {
+    if (request.method !== 'mirrorCloudWriteReady') return null;
+    checking();
+    return true;
+  });
   const root = join(dirname(host.bb.storage.database().name), 'sync');
   const generated = await mkdtemp('/tmp/icloud-direct-rpc-');
   const remote = join(generated, 'generated');
@@ -242,7 +247,14 @@ test('wired direct mirror pushes an Obsidian change at once, scans on schedule a
   repository.value.mirrors.push({ id: 'one', folder: { id: 'Z2VuZXJhdGVk', name: 'Generated', ancestors: [] }, initialized: true, enabled: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null });
   let runs = 0;
   const run = worker.run.bind(worker);
-  worker.run = async (...args) => { runs++; return run(...args); };
+  let confirm!: () => void, verificationStarted!: () => void;
+  const verify = new Promise<void>(resolve => { confirm = resolve; });
+  const verifying = new Promise<void>(resolve => { verificationStarted = resolve; });
+  worker.run = async (...args) => {
+    if (args[0][0] === 'bisync') runs++;
+    if (args[0][0] === 'hashsum') { verificationStarted(); await verify; }
+    return run(...args);
+  };
   try {
     await mkdir(remote);
     await writeFile(join(remote, 'Existing.md'), 'existing');
@@ -259,7 +271,7 @@ test('wired direct mirror pushes an Obsidian change at once, scans on schedule a
     assert.equal(initial.mirrorFileAccessVersion, 1);
     assert.equal(initial.mirrorAccessVersion, 3);
     assert.equal(initial.mirrors[0].filesystem, 'ready');
-    assert.deepEqual(Object.keys(initial.mirrors[0].local).sort(), ['applicationBlocker', 'available', 'pendingAgeMs', 'reason']);
+    assert.deepEqual(Object.keys(initial.mirrors[0].local).sort(), ['applicationBlocker', 'available', 'pendingAgeMs', 'reason', 'writeAccess']);
     const target = { mirrorId: 'one', revision: 1 };
     await assert.rejects(behavior.callRpc('mirrorDirectory', target, caller), /connected folder selection/);
     await behavior.callRpc('mirrorConfigure', { version: 1, revision: 1, mirrorIds: ['one'] }, caller);
@@ -267,18 +279,21 @@ test('wired direct mirror pushes an Obsidian change at once, scans on schedule a
     const stages = ['.bb-mirror-', '.obsidian-bb-'].map(prefix => prefix + '12345678-1234-7123-8123-123456789abc.tmp');
     for (const stage of stages) await writeFile(join(directory, stage), 'temporary bytes');
     await writeFile(join(directory, 'Published.md'), 'direct local edit');
-    const push = { mirrorId: 'one', change: { kind: 'write', path: 'Published.md' } };
+    const push = { mirrorId: 'one', change: { kind: 'write', path: 'Published.md', hash: createHash('sha256').update('direct local edit').digest('hex'), baseHash: null } };
     await assert.rejects(behavior.callRpc('pushChange', push, { experimental_caller: { kind: 'client' as const } }), /host-verified Obsidian/);
     assert.equal(await behavior.callRpc('pushChange', push, caller), null);
-    for (let attempt = 0; attempt < 100; attempt++) {
-      if (await readFile(join(remote, 'Published.md'), 'utf8').catch(() => null)) break;
-      await delay(50);
-    }
-    assert.equal(await readFile(join(remote, 'Published.md'), 'utf8'), 'direct local edit');
-    assert.equal(runs, 0, 'a push does not start a scan');
-    assert.ok(host.harness.inspection.logEntries.some(entry => /iCloud direct_push sent kind=write elapsedMs=\d+/.test(JSON.stringify(entry))));
+    await verifying;
     await writeFile(join(remote, 'Inbound.md'), 'cloud-only edit');
-    await behavior.runSchedule('selected-folder-sync');
+    const entered = new Promise<void>(resolve => { checking = resolve; });
+    const scan = behavior.runSchedule('selected-folder-sync');
+    assert.equal(runs, 0, 'bisync waits for push verification');
+    const during = await behavior.callRpc('fileRead', { ...target, version: 1, path: 'Existing.md' }, caller) as { ok: boolean };
+    assert.equal(during.ok, true, 'local reads stay responsive');
+    confirm();
+    await entered;
+    assert.equal(await readFile(join(remote, 'Published.md'), 'utf8'), 'direct local edit');
+    assert.ok(host.harness.inspection.logEntries.some(entry => /iCloud direct_push sent kind=write elapsedMs=\d+/.test(JSON.stringify(entry))));
+    await scan;
     assert.equal(runs, 1);
     assert.equal(await readFile(join(directory, 'Inbound.md'), 'utf8'), 'cloud-only edit');
     for (const stage of stages) await assert.rejects(readFile(join(remote, stage)), { code: 'ENOENT' });
@@ -287,6 +302,7 @@ test('wired direct mirror pushes an Obsidian change at once, scans on schedule a
     assert.ok(!publicData.includes(directory));
     assert.doesNotMatch(publicData, /temporary bytes|direct local edit|cloud-only edit/);
   } finally {
+    confirm();
     await host.harness.lifecycle.dispose();
     await worker.stop();
     await prepare.stop();

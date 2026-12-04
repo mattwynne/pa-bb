@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { attentionSnapshot, emptyAttention, loadAttention, verifiedDate, DAY } from './attention.ts';
-import { CloudError, category, evidence, emptyState, activity } from './ports.ts';
+import { CloudError, category, evidence, failureEvidence, emptyState, activity } from './ports.ts';
 import type { CloudProvider, StateRepository, State, CloudFolder, Mirror, SyncProgress, ProgressReporter, Diagnose, Failure, FailureEvidence, Blocker } from './ports.ts';
 import { progressSnapshot } from './progress.ts';
-import { SyncDiagnostics } from './diagnostics.ts';
+import { SyncDiagnostics, syncFailureSummarySchema } from './diagnostics.ts';
 import type { RunHistoryRepository, HistoryInput } from './diagnostics.ts';
 import { maintenanceRecord } from './maintenance.ts';
 import type { MaintenanceRecord } from './maintenance.ts';
@@ -11,6 +11,8 @@ import type { MaintenanceRecord } from './maintenance.ts';
 class RunStartError extends CloudError {
   constructor() { super('unavailable'); }
 }
+const MAX_RETRY_ATTEMPTS = 8;
+const MAX_RETRY_DELAY = 30 * 60_000;
 
 export class ICloudSync {
   private state: State = emptyState();
@@ -55,6 +57,26 @@ export class ICloudSync {
       // The field is deliberately additive: old records are accepted without a
       // migration framework, but their prior failure is never silently cleared.
       if ((mirror as Partial<Mirror>).blocker === undefined) mirror.blocker = this.blockerFor(mirror.failure, !mirror.initialized);
+      if (mirror.lastFault) {
+        const parsed = syncFailureSummarySchema.safeParse(mirror.lastFault);
+        if (parsed.success) mirror.lastFault = parsed.data;
+        else delete mirror.lastFault;
+      }
+      if (mirror.recoveryHold) {
+        const proof = failureEvidence(mirror.recoveryHold);
+        mirror.recoveryHold = proof?.kind === 'checkpoint_recovery' ? proof : { kind: 'checkpoint_recovery', stage: 'identity', dispatched: true, command: null };
+      }
+      if (mirror.retry) {
+        const { attempts, after } = mirror.retry;
+        if (!Number.isInteger(attempts) || attempts < 1 || attempts > MAX_RETRY_ATTEMPTS ||
+            !Number.isSafeInteger(after) || after < 0) {
+          delete mirror.retry;
+          if (mirror.initialized && mirror.blocker === null) mirror.blocker = 'retry_exhausted';
+        } else if (after > Date.parse(this.clock()) + MAX_RETRY_DELAY) {
+          // A backwards wall-clock adjustment cannot defer work indefinitely.
+          mirror.retry.after = Date.parse(this.clock()) + MAX_RETRY_DELAY;
+        }
+      }
       if (mirror.phase === 'running') {
         mirror.phase = 'failed'; if (mirror.blocker !== 'rebuild' || mirror.failure === null) mirror.failure = 'interrupted';
         mirror.blocker = mirror.initialized ? mirror.blocker : 'initialization';
@@ -81,7 +103,7 @@ export class ICloudSync {
       }).catch(error => this.diagnose('restore_connection', category(error), { evidence: evidence(error) }));
     });
   }
-  status() { return { connected: this.state.connected, challenge: this.state.challenge, connectionCheck: this.connectionCheck, lastSignInCompletedAt: verifiedDate(this.state.lastSignInCompletedAt, Date.parse(this.clock())), attention: this.attention(), mirrors: this.state.mirrors.map(mirror => ({ ...structuredClone(mirror), completingInitial: this.completingInitial === mirror.id, retryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.phase === 'failed' && mirror.blocker === null, recovering: mirror.phase === 'running' && mirror.failure !== null, progress: mirror.phase === 'running' || this.completingInitial === mirror.id ? structuredClone(this.progress.get(mirror.id) ?? activity('checking')) : null })) }; }
+  status() { return { connected: this.state.connected, challenge: this.state.challenge, connectionCheck: this.connectionCheck, lastSignInCompletedAt: verifiedDate(this.state.lastSignInCompletedAt, Date.parse(this.clock())), attention: this.attention(), mirrors: this.state.mirrors.map(mirror => ({ ...structuredClone(mirror), completingInitial: this.completingInitial === mirror.id, recoveryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.blocker === 'rebuild' && !mirror.recoveryHold && !!this.provider.recoverCheckpoint, retryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.phase === 'failed' && mirror.blocker === null, recovering: mirror.phase === 'running' && mirror.failure !== null, progress: mirror.phase === 'running' || this.completingInitial === mirror.id ? structuredClone(this.progress.get(mirror.id) ?? activity('checking')) : null })) }; }
   activity() { return { busy: this.stopped || this.busy || this.controlsPending > 0 || this.maintenanceWriting || this.connectionRestorePending, admissionPaused: this.maintenanceHeld || this.state.mirrors.every(m => !m.enabled || m.phase === 'retained') }; }
   get maintenanceHeld() { return this.maintenanceWriting || this.maintenanceUncertain || !!this.state.maintenance?.hold; }
   maintenanceStatus() {
@@ -166,6 +188,22 @@ export class ICloudSync {
       if (mirror.blocker !== 'reconnect') mirror.phase = 'running';
     });
     this.saving = task; return task;
+  }
+  private saveRecovered(mirror: Mirror) {
+    const task = this.saving.catch(() => {}).then(async () => {
+      if (this.maintenanceUncertain || this.stopped) throw new CloudError('unavailable');
+      const snapshot = structuredClone(this.state);
+      const next = snapshot.mirrors.find(item => item.id === mirror.id)!;
+      next.lastSuccess = this.clock(); next.failure = null; next.blocker = null;
+      next.phase = next.enabled ? 'ready' : 'paused'; next.preserveConflicts = true;
+      delete next.retry; delete next.recoveryHold;
+      await this.repository.save(snapshot);
+      const enabled = mirror.enabled;
+      Object.assign(mirror, next, { enabled, phase: enabled ? 'ready' : 'paused' });
+      delete mirror.retry; delete mirror.recoveryHold;
+    });
+    this.saving = task;
+    return task;
   }
   private attention() {
     const now = Date.parse(this.clock());
@@ -308,6 +346,7 @@ export class ICloudSync {
       const mirror = target();
       if (this.progress.has(id)) throw new CloudError('recovery_required');
       mirror.enabled = true; mirror.blocker = null;
+      delete mirror.retry;
       if (mirror.failure === null) mirror.phase = 'ready';
       await this.save(); return this.status();
     });
@@ -319,7 +358,7 @@ export class ICloudSync {
         await this.run(mirror, true);
       }
       else {
-        mirror.enabled = true; mirror.blocker = null; await this.save();
+        mirror.enabled = true; mirror.blocker = null; delete mirror.retry; await this.save();
         if (mirror.failure !== null) await this.run(mirror, false);
         else { mirror.phase = 'ready'; await this.save(); }
       }
@@ -331,7 +370,7 @@ export class ICloudSync {
       if (!this.state.connected) throw new CloudError('authentication');
       const mirror = this.folder(id);
       if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
-      if (!mirror.initialized || mirror.phase !== 'failed' || ![null, 'capacity', 'configuration'].includes(mirror.blocker)) throw new CloudError('recovery_required');
+      if (!mirror.initialized || mirror.phase !== 'failed' || ![null, 'capacity', 'configuration', 'retry_exhausted'].includes(mirror.blocker)) throw new CloudError('recovery_required');
       if (manualOnly && mirror.enabled && mirror.blocker === null) throw new CloudError('busy');
       return mirror;
     };
@@ -341,7 +380,7 @@ export class ICloudSync {
       // Explicit retry is also the conservative upgrade path for a legacy
       // failed initialized mirror. It always takes the ordinary native
       // bisync path; it never resyncs or clears the old outcome in advance.
-      mirror.enabled = true; mirror.blocker = null; await this.save();
+      mirror.enabled = true; mirror.blocker = null; delete mirror.retry; await this.save();
       await this.run(mirror, false);
       return this.status();
     }, true);
@@ -351,6 +390,7 @@ export class ICloudSync {
       if (!this.state.connected) throw new CloudError('authentication');
       const mirror = this.folder(id);
       if (!mirror.initialized || mirror.phase !== 'failed' || mirror.blocker !== 'rebuild' || !this.provider.continueInterrupted) throw new CloudError('recovery_required');
+      if (mirror.recoveryHold?.dispatched) throw new CloudError('recovery_required');
       // Keep enabled exactly as the user left it. This is not Resume, Retry,
       // conflict resolution or permission to clear the durable recovery fence.
       await this.run(mirror, false, true);
@@ -412,6 +452,10 @@ export class ICloudSync {
       const previous = this.folder(id);
       if (previous.phase !== 'failed' || this.state.mirrors.length >= 20) throw new CloudError('recovery_required');
       const next: Mirror = { ...structuredClone(previous), id: this.id(), initialized: false, enabled: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null };
+      delete next.retry;
+      delete next.recoveryHold;
+      delete next.preserveConflicts;
+      delete next.lastFault;
       previous.phase = 'retained'; previous.enabled = false;
       this.state.mirrors.push(next); await this.save();
       await this.run(next, true);
@@ -431,8 +475,11 @@ export class ICloudSync {
         if (!this.state.connected || this.stopped || !admitted()) break;
         if (targets && !targets.has(mirror.id)) continue;
         if (targets && (!mirror.initialized || mirror.phase !== 'ready')) continue;
-        if (mirror.enabled && mirror.blocker === null && (mirror.phase === 'ready' || mirror.phase === 'failed')) {
-          try { await this.run(mirror, !mirror.initialized); }
+        if (mirror.retry && Date.parse(this.clock()) < mirror.retry.after) continue;
+        const checkpoint = mirror.initialized && mirror.phase === 'failed' && mirror.blocker === 'rebuild' &&
+          !mirror.recoveryHold && !!this.provider.recoverCheckpoint;
+        if (mirror.enabled && (checkpoint || mirror.blocker === null && (mirror.phase === 'ready' || mirror.phase === 'failed'))) {
+          try { await this.run(mirror, !mirror.initialized, false, checkpoint); }
           catch (error) { if (!(error instanceof RunStartError)) throw error; }
         }
       }
@@ -451,7 +498,8 @@ export class ICloudSync {
   private assertRunConnection(mirror: Mirror) {
     if (mirror.blocker === 'reconnect') throw new CloudError(mirror.failure ?? 'authentication');
   }
-  private async run(mirror: Mirror, initial: boolean, interrupted = false) {
+  private async run(mirror: Mirror, initial: boolean, interrupted = false, checkpoint = false) {
+    const prior = structuredClone(mirror);
     try { await this.saveRunStart(mirror); }
     catch (error) {
       this.diagnose(`${initial ? 'prepare' : 'sync'}/persist_start`, category(error));
@@ -468,7 +516,8 @@ export class ICloudSync {
       try {
         if (this.stopped) throw new CloudError('interrupted');
         this.assertRunConnection(mirror);
-        if (interrupted) await this.provider.continueInterrupted!(structuredClone(mirror), report);
+        if (checkpoint) await this.provider.recoverCheckpoint!(structuredClone(mirror), report);
+        else if (interrupted) await this.provider.continueInterrupted!(structuredClone(mirror), report);
         else if (initial) await this.provider.prepareMirror(structuredClone(mirror), report);
         else await this.provider.synchronize(structuredClone(mirror), report);
         if (this.stopped) throw new CloudError('interrupted');
@@ -476,16 +525,51 @@ export class ICloudSync {
         // invalid. A finishing child cannot silently clear that stronger stop.
         this.assertRunConnection(mirror);
         // Recorded after the provider operation returns, not proof of delivery to another device.
-        mirror.initialized = true; mirror.lastSuccess = this.clock(); mirror.failure = null; mirror.blocker = null; mirror.phase = mirror.enabled ? 'ready' : 'paused';
-        if (!initial && !interrupted) { try { this.onSynced(mirror.id); } catch { /* A consumer cannot fail the scan. */ } }
+        if (!checkpoint) {
+          mirror.initialized = true; mirror.lastSuccess = this.clock(); mirror.failure = null; mirror.blocker = null; mirror.phase = mirror.enabled ? 'ready' : 'paused';
+          delete mirror.retry;
+          delete mirror.recoveryHold;
+        }
       } catch (error) {
-        mirror.phase = 'failed'; mirror.failure = category(error); mirror.blocker = interrupted ? 'rebuild' : this.blockerFor(mirror.failure, initial); failure = mirror.failure; proof = evidence(error);
+        mirror.phase = 'failed'; mirror.failure = category(error); mirror.blocker = interrupted || checkpoint ? 'rebuild' : this.blockerFor(mirror.failure, initial); failure = mirror.failure; proof = evidence(error);
+        const checkpointRetryable = checkpoint && proof?.kind === 'checkpoint_recovery' && !proof.dispatched &&
+          ['sync_failed', 'authentication', 'provider_rejected'].includes(failure);
+        if (checkpoint && failure !== 'busy' && !checkpointRetryable && !this.stopped) {
+          mirror.recoveryHold = proof?.kind === 'checkpoint_recovery' ? proof : { kind: 'checkpoint_recovery', stage: 'pending_receipts', dispatched: false, command: null };
+        }
+        if (!initial && mirror.enabled && (mirror.blocker === null || checkpointRetryable && failure === 'sync_failed') && !this.stopped && failure !== 'busy') {
+          const attempts = (mirror.retry?.attempts ?? 0) + 1;
+          // The regular one-minute poll supplies the first delay. Increase the
+          // interval after a repeated failure, preserving it across restarts.
+          const delay = attempts === 1 ? 0 : Math.min(MAX_RETRY_DELAY, 2 ** (attempts - 1) * 60_000);
+          mirror.retry = { attempts, after: Date.parse(this.clock()) + delay };
+          if (attempts >= MAX_RETRY_ATTEMPTS) {
+            if (checkpoint && proof?.kind === 'checkpoint_recovery') mirror.recoveryHold = proof;
+            else mirror.blocker = 'retry_exhausted';
+          }
+        } else if (mirror.blocker !== null && failure !== 'busy') delete mirror.retry;
         if (initial) mirror.enabled = false;
         this.connectionFailure(mirror.failure);
-        this.diagnose(`${initial ? 'prepare' : 'sync'}/${this.progress.get(mirror.id)?.stage ?? 'checking'}`, mirror.failure, this.history.context(proof));
+        const detail = this.history.context(proof);
+        const commandId = error instanceof CloudError ? error.commandId : null;
+        mirror.lastFault = { failure, run: detail.run ?? null, commandId, evidence: proof };
+        this.diagnose(`${initial ? 'prepare' : 'sync'}/${this.progress.get(mirror.id)?.stage ?? 'checking'}`, mirror.failure,
+          commandId ? { ...detail, commandId } : detail);
       }
-      await this.save(); completed = true;
-    } catch (error) { failure = category(error); proof = evidence(error); throw error; }
+      if (checkpoint && failure === null) await this.saveRecovered(mirror);
+      else await this.save();
+      completed = true;
+      if (!failure && !initial && !interrupted && !mirror.preserveConflicts) {
+        try { this.onSynced(mirror.id); } catch { /* A consumer cannot fail the scan. */ }
+      }
+    } catch (error) {
+      if (checkpoint && failure === null) {
+        // Keep scheduling fenced if the recovery receipt was verified but the
+        // service failed to durably publish that it may resume.
+        mirror.phase = prior.phase;
+      }
+      failure = category(error); proof = evidence(error); throw error;
+    }
     finally {
       reporting = false;
       const failed = !completed || failure !== null;

@@ -1,5 +1,6 @@
 import { mkdir, readdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { CloudError, activity } from '../core/ports.ts';
 import type { CloudProvider, CloudFolder, Connection, Mirror, ProgressReporter } from '../core/ports.ts';
 import type { CommandRunner, RcCall } from './rclone-process.ts';
@@ -11,6 +12,12 @@ function decode(id: string): string {
   return path;
 }
 export const selectedRemote = (mirror: Mirror): `icloud:${string}` => `icloud:${decode(mirror.folder.id)}`;
+export function providerFolderIdentity(value: unknown) {
+  // The pinned iCloud backend appends the mutable ETag to its Drive item ID.
+  if (typeof value !== 'string' || !value || value.length > 2048) return undefined;
+  const stable = value.split('#', 1)[0];
+  return stable ? createHash('sha256').update(stable).digest('hex') : undefined;
+}
 export function syncArguments(remote: string, local: string, baseline: string, initial: boolean): string[] {
   return ['bisync', remote, local, '--workdir', baseline, '--conflict-resolve', 'none', '--conflict-loser', 'num',
     '--conflict-suffix', 'icloud-conflict,bb-conflict', '--compare', 'size,modtime', '--max-delete', '50',
@@ -28,7 +35,11 @@ export class RcloneCloudProvider implements CloudProvider {
     private readonly idleFiles?: <T>(action: () => Promise<T>) => Promise<T>,
     private readonly interrupt?: () => void,
     private readonly continueRun?: CommandRunner,
-    private readonly completeInitialRun?: (mirror: Mirror, args: string[], capture?: boolean, report?: Parameters<CommandRunner>[2]) => Promise<string>) {}
+    private readonly completeInitialRun?: (mirror: Mirror, args: string[], capture?: boolean, report?: Parameters<CommandRunner>[2]) => Promise<string>,
+    private readonly recoverCheckpointRun?: CommandRunner) {
+    if (recoverCheckpointRun) this.recoverCheckpoint = (mirror, report) => this.bisync(mirror, false, report, recoverCheckpointRun);
+  }
+  readonly recoverCheckpoint?: CloudProvider['recoverCheckpoint'];
   async withMirrorFiles<T>(mirror: Mirror, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (!this.files) throw new CloudError('unavailable');
     return this.files(async signal => {
@@ -83,7 +94,8 @@ export class RcloneCloudProvider implements CloudProvider {
     return result.list.map((item: any) => {
       if (!item.IsDir || typeof item.Name !== 'string' || !item.Name || /[\x00-\x1f\x7f/]/.test(item.Name) || item.Name === '.' || item.Name === '..') throw new CloudError('invalid_selection');
       const full = path ? `${path}/${item.Name}` : item.Name;
-      return { id: encode(full), name: item.Name, ancestors: path ? path.split('/').map((_, i, all) => encode(all.slice(0, i + 1).join('/'))) : [] };
+      const identity = providerFolderIdentity(item.ID);
+      return { id: encode(full), name: item.Name, ancestors: path ? path.split('/').map((_, i, all) => encode(all.slice(0, i + 1).join('/'))) : [], ...(identity ? { identity } : {}) };
     });
   }
   localFolder(mirror: Mirror) {
@@ -133,7 +145,7 @@ export class RcloneCloudProvider implements CloudProvider {
       if (error instanceof CloudError && error.category === 'sync_failed') {
         try { await this.verifyConnection(); }
         catch (check) {
-          if (check instanceof CloudError && ['authentication', 'provider_rejected'].includes(check.category)) throw new CloudError(check.category, error.evidence ?? undefined);
+          if (check instanceof CloudError && ['authentication', 'provider_rejected'].includes(check.category)) throw new CloudError(check.category, error.evidence ?? undefined, error.commandId);
         }
       }
       throw error;

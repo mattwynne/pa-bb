@@ -2,7 +2,7 @@ import { addNoteSectionLink, editDatedNoteSectionLinks, firstSectionTask, moveNo
 import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { provenance } from './provenance.js';
-import { MAX_NOTE_BYTES, VaultError } from './ports.ts';
+import { MAX_NOTE_BYTES, VaultError, usesGuardedFiles } from './ports.ts';
 import { taskStatus, type TaskStatus } from './task-status.ts';
 import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
@@ -308,14 +308,17 @@ export class Obsidian {
       if (session) throw new VaultError('conflict', 'The incoming version changed. Inspect the conflict again.');
       return { ...this.provenance(context.source, new Date(this.clock()).toISOString()), path: input.path, selector: 'incoming', absent: true as const, complete: false as const, editReady: false, hash: null, text: undefined, nextCursor: null, warnings: [] as string[], evidenceOnly: true as const };
     }
-    const note = selected ?? await this.desktopRead(input.vaultId, context.revision, input.path, signal);
+    const guarded = usesGuardedFiles(context.catalog, input.vaultId);
+    const note = selected ?? await (guarded
+      ? this.files.read(input.vaultId, context.revision, input.path)
+      : this.desktopRead(input.vaultId, context.revision, input.path, signal));
     const { source, revision } = context;
     this.check(input.vaultId, revision); cancelled();
     const totalBytes = Buffer.byteLength(note.text);
     if (!note.complete || totalBytes > READ_LIMITS.bytes || createHash('sha256').update(note.text).digest('hex') !== note.hash) throw new VaultError('unsupported', 'The source did not return a bounded, complete, hash-verified note.');
     // Desktop reads already recheck the exact directory grant before releasing
     // content. Incoming reads use the retained iCloud path.
-    const catalog = !input.selector && this.files.desktopNoteReauthorizes ? context.catalog : await this.catalog.snapshot();
+    const catalog = !guarded && !input.selector && this.files.desktopNoteReauthorizes ? context.catalog : await this.catalog.snapshot();
     this.check(input.vaultId, revision); cancelled();
     const fingerprint = this.fingerprint(catalog);
     if (fingerprint !== this.fingerprint(context.catalog) || (session && (session.hash !== note.hash || session.source !== fingerprint))) throw new VaultError('conflict', 'The note or local source changed. Start a fresh whole-note read.');
@@ -341,7 +344,7 @@ export class Obsidian {
     const resultAt = (at: number, nextCursor: string | null) => {
       // Paged reads require one final empty acknowledgement after all content.
       const complete = !section && (session ? start === note.text.length : at === note.text.length && nextCursor === null);
-      return { ...this.provenance(source, note.readAt), path: input.path, ...(selector ? { selector: selector.version, absent: false } : {}), lineStart: note.text.slice(0, start).split('\n').length, lineEnd: Math.max(note.text.slice(0, start).split('\n').length, note.text.slice(0, at).replace(/\r?\n$/, '').split('\n').length), offset: start, nextOffset: at, totalChars: note.text.length, totalBytes, text: note.text.slice(start, at), hash: note.hash, complete, editReady: complete && !input.selector && !warnings.includes('parser_limit'), warnings: at < end ? [...warnings, 'output_limit'] : warnings, evidenceOnly: true, nextCursor };
+      return { ...this.provenance(source, note.readAt), path: input.path, ...(selector ? { selector: selector.version, absent: false } : {}), lineStart: note.text.slice(0, start).split('\n').length, lineEnd: Math.max(note.text.slice(0, start).split('\n').length, note.text.slice(0, at).replace(/\r?\n$/, '').split('\n').length), offset: start, nextOffset: at, totalChars: note.text.length, totalBytes, text: note.text.slice(start, at), hash: note.hash, complete, editReady: complete && !input.selector && catalog.filesystem?.[input.vaultId] !== 'read_only' && !warnings.includes('parser_limit'), warnings: at < end ? [...warnings, 'output_limit'] : warnings, evidenceOnly: true, nextCursor };
     };
     // Budget the actual JSON escaping AND provenance before issuing a cursor/proof.
     // Reserve cursor space even when a candidate might fit in a single response.
@@ -412,7 +415,7 @@ export class Obsidian {
     if (state) for (const vaultId of new Set(state.rows.map(row => row.vaultId as string))) {
       try {
         const context = await this.source(vaultId);
-        await this.desktop(vaultId, context.revision, { kind: 'start' });
+        if (!usesGuardedFiles(context.catalog, vaultId)) await this.desktop(vaultId, context.revision, { kind: 'start' });
       } catch (error) {
         if (error instanceof VaultError && error.category === 'source_unavailable')
           throw new VaultError('cursor_expired', 'Local access changed. Start the query again.', error.diagnosticReported);
@@ -470,11 +473,12 @@ export class Obsidian {
     const matcher = input.pathGlob ? compilePathGlob(input.pathGlob) : undefined;
     const within = (path: string, folder: string) => path === folder || path.startsWith(folder + '/');
     const result = await this.pageRows({ ...input, ...(input.mode === 'count' ? { limit: 1 } : {}) }, 'search',
-      () => this.selected(input, async (vaultId, { source, revision }) => {
+      () => this.selected(input, async (vaultId, { source, revision, catalog }) => {
         if (!this.files.vaultInventory) throw new VaultError('desktop_setup');
-        const files = await this.files.vaultInventory({ vaultId, root: '', folders: input.folders, fields: (input.properties ?? []).map(p => p.key), tags: !!input.tag }, revision, signal);
-        const searched = input.text ? await this.desktop(vaultId, revision, { kind: 'search', query: JSON.stringify(input.text) }, signal) as Array<{ file: string; matches: { line: number; text: string }[] }> : undefined;
-        const matches = searched && new Map(searched.map(row => [row.file, row.matches[0]]));
+        const guarded = usesGuardedFiles(catalog, vaultId);
+        const files = await this.files.vaultInventory({ vaultId, root: '', folders: input.folders, fields: (input.properties ?? []).map(p => p.key), tags: !!input.tag, ...(guarded && input.text ? { text: input.text } : {}) }, revision, signal);
+        const searched = input.text && !guarded ? await this.desktop(vaultId, revision, { kind: 'search', query: JSON.stringify(input.text) }, signal) as Array<{ file: string; matches: { line: number; text: string }[] }> : undefined;
+        const matches = input.text ? new Map(guarded ? files.notes.flatMap(row => row.match ? [[row.path, row.match] as const] : []) : searched!.map(row => [row.file, row.matches[0]] as const)) : undefined;
         const tag = input.tag?.replace(/^#/, '').toLocaleLowerCase('und');
         const scoped = files.notes.filter(row => (!input.excludeFolders?.some(folder => within(row.path, folder))) && (!matcher || matcher(row.path)) &&
           (!matches || matches.has(row.path)) && (!tag || row.tags?.some(t => {
@@ -494,7 +498,7 @@ export class Obsidian {
       coverage: {
         state: result.incomplete ? 'partial' : 'complete', failedSources: result.failures.length,
         startedAt: result.startedAt, observedAt: new Date(this.clock()).toISOString(),
-        consistency: 'Desktop-visible notes in each selected vault. Desktop can omit hidden notes.',
+        consistency: 'Visible local notes in each selected vault. Hidden notes may be omitted.',
       },
       totalMatches: result.incomplete || result.nextCursor && input.mode !== 'count' ? null : result.matchedNotesSoFar };
   }
@@ -711,6 +715,7 @@ export class Obsidian {
     let started = false;
     try {
       const version = await this.note(vaultId, path);
+      if (version.catalog.filesystem?.[vaultId] === 'read_only') return { operationId, outcome: 'not_saved' as const };
       if (version.note.hash !== expectedHash) return { operationId, outcome: 'not_saved' as const, reason: 'changed' as const };
       // Recheck the version in write() and in the adapter commit.
       started = true;
@@ -800,6 +805,8 @@ export class Obsidian {
   private async write(vaultId: string, path: string, expectedHash: string | null, prepare: (text: string) => string, create = false, signal?: AbortSignal, reader = '', requestedOperationId?: string, native = false, checkedRevision?: number) {
     if (signal?.aborted) throw new VaultError('cancelled');
     validPath(path); const { revision, source, catalog } = await this.source(vaultId);
+    if (catalog.filesystem?.[vaultId] === 'read_only') throw new VaultError('source_unavailable', 'Your notes are available. Local changes are paused while BB checks iCloud recovery.');
+    if (usesGuardedFiles(catalog, vaultId)) native = false;
     let text = '';
     if (!create) {
       const proof = this.proofs.get(this.key(vaultId, path));
@@ -825,7 +832,7 @@ export class Obsidian {
       const receipt = native ? await this.files.desktopCommit!(input, text, signal) : await this.files.commit(input);
       if (!local && receipt.outcome !== 'uncertain') await this.clearPending(operationId);
       this.proofs.delete(this.key(vaultId, path)); this.check(vaultId, revision);
-      return { ...this.provenance(source, receipt.at), path, lineStart: 1, lineEnd: lines(next), operationId, receipt: { ...receipt, kind: 'save' as const }, change: { previousHash: expectedHash, hash: receipt.hash, beforeBytes: Buffer.byteLength(text), afterBytes: Buffer.byteLength(next), removedPropertyTags }, message: receipt.outcome === 'saved_locally_pending_sync' ? 'Saved locally, pending iCloud sync. This does not verify delivery to iCloud or a phone.' : 'The outcome is not a confirmed save. Inspect receipts; do not repeat the edit.' };
+      return { ...this.provenance(source, receipt.at), path, lineStart: 1, lineEnd: lines(next), operationId, receipt: { ...receipt, kind: 'save' as const }, change: { previousHash: expectedHash, hash: receipt.hash, beforeBytes: Buffer.byteLength(text), afterBytes: Buffer.byteLength(next), removedPropertyTags }, message: receipt.outcome === 'saved_locally_pending_sync' ? 'Saved locally · Waiting for iCloud' : 'Inspect the operation receipt before trying the edit again.' };
     } catch (e) {
       if (!local && e instanceof VaultError && ['busy', 'conflict', 'capacity', 'cancelled', 'invalid_path', 'unsupported', 'not_connected', 'source_unavailable', 'operation_reused', 'incompatible', 'desktop_setup'].includes(e.category)) await this.clearPending(operationId);
       throw e;

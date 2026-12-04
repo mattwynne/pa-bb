@@ -44,7 +44,13 @@ export class FilesystemVault {
   private evidenceTokens = new Map<string, EvidenceToken>();
   private tokens = new Map<string, Token>();
   constructor(private directory: DirectoryLookup, private grant: (id: string, revision: number, signal?: AbortSignal) => Promise<DirectoryGrant>,
-    private ledger: LocalReceipts, private diagnose: Diagnose, private applied: (row: LocalReceipt) => void = () => {}) {}
+    private ledger: LocalReceipts, private diagnose: Diagnose, private applied: (row: LocalReceipt) => void = () => {},
+    private writeCheck: (id: string, revision: number) => Promise<unknown> = async () => {}) {}
+
+  cloudWriteReady(mirrorId: string) {
+    return this.ledger.run(async () => this.ledger.outstanding([mirrorId], 1).length === 0);
+  }
+  assertSettledPath(mirrorId: string, path: string) { this.ledger.assertFree(mirrorId, [path]); }
 
   async desktopRoot(id: string, revision: number, requested: string | undefined, signal: AbortSignal) {
     const grant = await this.grant(id, revision, signal);
@@ -307,6 +313,7 @@ export class FilesystemVault {
   // For files that aren't notes, keep the newest version, as iCloud does.
   keepNewest(mirrorId: string, revision: number, path: string) {
     return this.ledger.run(() => this.access(mirrorId, revision, async root => {
+      await this.writeCheck(mirrorId, revision);
       validateRelativePath(path);
       const copies = await this.files.conflictCopies(root, path);
       if (!copies.length) return 'gone' as const;
@@ -337,6 +344,7 @@ export class FilesystemVault {
 
   private mutate<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true }, plan: (root: string, mutation: Mutation<T>) => Promise<T>) {
     return this.ledger.run(async () => {
+      await this.writeCheck(target.mirrorId, target.revision);
       const root = await this.directory(target.mirrorId, target.revision);
       let intent: T | undefined, changed = false;
       try {

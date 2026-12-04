@@ -1,11 +1,14 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { category } from '../core/ports.ts';
 import type { Mirror } from '../core/ports.ts';
 import type { PushChange } from '../core/push-change.ts';
+import { FileStore } from './file-store.ts';
+import type { RcloneProcess } from './rclone-process.ts';
 import { selectedRemote } from './rclone-cloud-provider.ts';
 
 export type PushOutcome = 'sent' | 'skipped' | string;
+export type PushReceipt = { operationId: string; commandId: string | null; outcome: 'sent' | 'unconfirmed' };
 type Version = { size: number; modTime: number; dir: boolean };
 type Rc = (method: string, body: Record<string, unknown>) => Promise<any>;
 
@@ -17,64 +20,75 @@ const listingTime = (value: string) => {
   return match ? Date.parse(`${match[1]}.${(match[2] ?? '').padEnd(3, '0').slice(0, 3)}${match[3]}:${match[4]}`) : NaN;
 };
 
-// BB knows each change it makes, so it copies that change to iCloud with stock
-// rclone straight away. The next bisync scan sees identical bytes on both sides
-// and moves on. If iCloud changed since BB last saw it, the push is skipped and
-// the scan keeps both versions as a conflict. A failed push also waits for the scan.
+// A queued push may outlive the name associated with its save receipt. Only
+// upload a private snapshot with the receipt's exact hash. Renames and changed
+// cloud paths stay with bisync, which compares both sides of the baseline.
 export class DirectPush {
-  private queues = new Map<string, Promise<void>>();
+  private pending = 0;
   private sent = new Map<string, Version>();
-  constructor(private rc: Rc, private root: string, private eligible: (id: string) => Mirror | null,
-    private report: (outcome: PushOutcome, kind: string, elapsedMs: number) => void) {}
-
-  push(mirrorId: string, change: PushChange) {
-    const kind = change.kind === 'move' && change.directory ? 'folder_move' : change.kind;
-    const next = (this.queues.get(mirrorId) ?? Promise.resolve()).then(async () => {
-      const started = performance.now();
-      const outcome = await this.apply(mirrorId, change).catch(error => category(error));
-      this.report(outcome, kind, Math.round(performance.now() - started));
-    });
-    this.queues.set(mirrorId, next);
-    void next.finally(() => { if (this.queues.get(mirrorId) === next) this.queues.delete(mirrorId); });
-    return next;
+  private files: FileStore;
+  constructor(private rc: Rc, private run: RcloneProcess['run'], private root: string,
+    private turn: <T>(id: string, action: (root: string) => Promise<T>) => Promise<T>,
+    private eligible: (id: string) => Mirror | null,
+    private report: (outcome: PushOutcome, kind: string, elapsedMs: number, mirrorId: string, receipt?: PushReceipt) => void,
+    private recordDispatch?: (mirrorId: string, receipt: PushReceipt) => void) {
+    this.files = new FileStore(join(root, 'note-operations'));
   }
 
-  drain() { return Promise.allSettled([...this.queues.values()]); }
+  async push(mirrorId: string, change: PushChange) {
+    const kind = change.kind === 'move' && change.directory ? 'folder_move' : change.kind;
+    if (change.kind !== 'write' || !change.hash || change.baseHash === undefined || this.pending >= 8) return;
+    const started = performance.now();
+    let commandId: string | null = null;
+    this.pending++;
+    try {
+      const outcome = await this.turn(mirrorId, root => this.apply(mirrorId, root, change, id => {
+        if (change.operationId) this.recordDispatch?.(mirrorId, { operationId: change.operationId, commandId: id, outcome: 'unconfirmed' });
+        commandId = id;
+      }))
+        .catch(error => category(error));
+      const receipt = change.operationId && commandId && (outcome === 'sent' || outcome === 'unconfirmed')
+        ? { operationId: change.operationId, commandId, outcome } as const : undefined;
+      this.report(outcome, kind, Math.round(performance.now() - started), mirrorId, receipt);
+    } finally { this.pending--; }
+  }
 
-  private async apply(id: string, change: PushChange): Promise<PushOutcome> {
+  private async apply(id: string, root: string, change: Extract<PushChange, { kind: 'write' }>, onDispatch: (id: string) => void): Promise<PushOutcome> {
     const mirror = this.eligible(id);
     if (!mirror) return 'unavailable';
     const remote = selectedRemote(mirror);
-    const key = (path: string) => `${id}\0${path}`;
-    // Only overwrite or move what BB last saw in iCloud: its last push or the last scan.
-    const unchanged = async (path: string, now: Version) => same(now, this.sent.get(key(path))) || same(now, await this.listed(id, path));
-    const record = async (path: string) => {
-      const now = await this.stat(remote, path);
+    const key = `${id}\0${change.path}`;
+    const listed = await this.listed(id, change.path);
+    const previous = this.sent.get(key);
+    const now = await this.stat(remote, change.path);
+    if (now ? now.dir || !(same(now, previous) || same(now, listed)) : !!(previous || listed)) return 'skipped';
+    const destination = `${remote}/${change.path}`;
+    const remoteHash = () => this.run(['hashsum', 'SHA-256', destination, '--download', '--retries', '1', '--low-level-retries', '1'], true)
+      .then(out => /^[a-f0-9]{64} {2}[^\r\n]+\r?\n?$/.test(out) ? out.slice(0, 64) : null);
+    if (now && (!change.baseHash || await remoteHash() !== change.baseHash)) return 'skipped';
+    if (!now && change.baseHash !== null) return 'skipped';
+    const source = await this.files.observe(root, change.path);
+    if (!source || source.hash !== change.hash) return 'skipped';
+    const staging = await mkdtemp(join(this.root, 'push-'));
+    try {
+      const snapshot = join(staging, 'content');
+      await writeFile(snapshot, source.bytes, { mode: 0o600, flag: 'wx' });
+      const mtime = source.info.mtimeMs / 1000;
+      await utimes(snapshot, mtime, mtime);
+      if (!this.eligible(id)) return 'skipped';
+      // Wait for the native process to exit before releasing the turn. An RC
+      // HTTP timeout alone cannot establish that a copy has stopped.
+      let confirmed;
+      try {
+        await this.run(['copyto', snapshot, destination, '--ignore-times', '--retries', '1', '--low-level-retries', '1'], false, undefined, onDispatch);
+        if (await remoteHash() !== source.hash) return 'unconfirmed';
+        confirmed = await this.stat(remote, change.path);
+        if (!confirmed || confirmed.dir || !same(confirmed, { size: source.info.size, modTime: source.info.mtimeMs, dir: false })) return 'unconfirmed';
+      } catch { return 'unconfirmed'; }
       if (this.sent.size >= 4096) this.sent.clear();
-      if (now) this.sent.set(key(path), now);
-    };
-
-    if (change.kind === 'write') {
-      const now = await this.stat(remote, change.path);
-      if (now && (now.dir || !await unchanged(change.path, now))) return 'skipped';
-      await this.rc('operations/copyfile', { srcFs: join(this.root, 'mirrors', id), srcRemote: change.path, dstFs: remote, dstRemote: change.path });
-      await record(change.path);
+      this.sent.set(key, confirmed);
       return 'sent';
-    }
-    const caseOnly = change.path.toLowerCase() === change.destination.toLowerCase();
-    const source = await this.stat(remote, change.path);
-    if (!source || source.dir !== !!change.directory || (!caseOnly && await this.stat(remote, change.destination))) return 'skipped';
-    if (change.directory) {
-      // Same remote, no filters: rclone uses iCloud's server-side folder move.
-      await this.rc('sync/move', { srcFs: `${remote}/${change.path}`, dstFs: `${remote}/${change.destination}`, deleteEmptySrcDirs: true });
-      for (const stored of this.sent.keys()) if (stored.startsWith(key(change.path + '/'))) this.sent.delete(stored);
-      return 'sent';
-    }
-    if (!await unchanged(change.path, source)) return 'skipped';
-    await this.rc('operations/movefile', { srcFs: remote, srcRemote: change.path, dstFs: remote, dstRemote: change.destination });
-    this.sent.delete(key(change.path));
-    await record(change.destination);
-    return 'sent';
+    } finally { await rm(staging, { recursive: true, force: true }); }
   }
 
   private async stat(remote: string, path: string): Promise<Version | null> {
@@ -86,10 +100,10 @@ export class DirectPush {
   // The scan's cloud-side listing (path1) records what iCloud held when bisync last finished.
   private async listed(id: string, path: string): Promise<Version | undefined> {
     const directory = join(this.root, 'baselines', id);
-    const name = (await readdir(directory)).find(file => file.endsWith('.path1.lst'));
-    if (!name) return undefined;
+    const names = (await readdir(directory)).filter(file => file.endsWith('.path1.lst'));
+    if (names.length !== 1) throw new Error('baseline unavailable');
     const suffix = ' ' + JSON.stringify(path);
-    for (const line of (await readFile(join(directory, name), 'utf8')).split('\n')) {
+    for (const line of (await readFile(join(directory, names[0]), 'utf8')).split('\n')) {
       if (!line.startsWith('- ') || !line.endsWith(suffix)) continue;
       const [, size, , , time] = line.slice(0, -suffix.length).trim().split(/\s+/);
       return { size: Number(size), modTime: listingTime(time ?? ''), dir: false };

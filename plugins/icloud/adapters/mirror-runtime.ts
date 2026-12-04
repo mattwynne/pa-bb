@@ -15,33 +15,31 @@ import type { Resolution } from './file-overlay.ts';
 import { RcloneProcess } from './rclone-process.ts';
 import { FileMoves, type MoveInput } from './file-move.ts';
 import { OrphanedCopies } from './orphaned-copy.ts';
-import { selectedRemote } from './rclone-cloud-provider.ts';
+import { providerFolderIdentity, selectedRemote, syncArguments } from './rclone-cloud-provider.ts';
+import { CheckpointRecovery } from './checkpoint-recovery.ts';
+import type { PushReceipt } from './direct-push.ts';
 
 const MAX_SAFE_BINDING_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const stageId = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 // Retain the previous staging exclusion for files left by interrupted saves.
 const stageExcludes = ['.bb-mirror-', '.obsidian-bb-'].flatMap(prefix =>
   ['--exclude', `${prefix}{{${stageId}}}.tmp`]);
-const pushMethods = new Set(['operations/stat', 'operations/copyfile', 'operations/movefile', 'sync/move']);
-
 // The flock, not a JS timer/lease, owns the generation. All native commands,
 // config calls and mirror mutations enter the same turn. Directory-only cloud
-// listings and direct pushes may share an active native command; the next
-// scan reconciles a push.
+// listings may share an active native command.
 // Overlay publications
 // have a separate admission fence and can proceed during this generation's child.
 export class MirrorRuntime {
   readonly moves: FileMoves;
   private moving = false;
   readonly overlay: FileOverlay;
-  private readonly context = new AsyncLocalStorage<{ revision: number; mirrorId: string }>();
+  private readonly context = new AsyncLocalStorage<{ revision: number; mirrorId: string; localOnly?: true; staging?: boolean }>();
   private queue: Promise<void> = Promise.resolve();
   private turnsPending = 0;
   private nativeRunning = false;
   private directoryReads = new Set<Promise<unknown>>();
-  private pushes = new Set<Promise<unknown>>();
-  private checkingOrphan = false;
   private orphanedCopies: OrphanedCopies;
+  private checkpoints: CheckpointRecovery;
   private entered = new Set<Promise<unknown>>();
   private closed = false;
   private stopped: Promise<void> | null = null;
@@ -56,14 +54,18 @@ export class MirrorRuntime {
   private nativeBlocked = new Map<string, 'uncertain' | 'native_failure'>();
   private lastMirror: string | null = null;
   private accountHash: string | null = null;
+  private accountType: 'iclouddrive' | 'alias' | null = null;
   private direct = new Set<string>();
+  private canonicalHeld = new Set<string>();
+  private offlineAuthorized = new Set<string>();
   private legacyWrites = new Map<string, number>();
   constructor(readonly root: string, private db: Database.Database, readonly worker: RcloneProcess,
     private legacy: FileStore, private state: () => State, private clock = () => Date.now(),
-    private diagnose: Diagnose = () => {}) {
+    private diagnose: Diagnose = () => {}, private drainConsumer?: (id: string) => Promise<boolean>) {
     this.moves = new FileMoves(db, legacy, id => this.guard(id));
     this.overlay = new FileOverlay(join(root, 'overlay'), db, legacy, clock, undefined, id => this.guard(id));
     this.orphanedCopies = new OrphanedCopies(root, legacy, (args, capture) => worker.run(args, capture), clock);
+    this.checkpoints = new CheckpointRecovery(db, root, clock);
   }
   async start() {
     // No overlay migration or durable admission before actual inherited-flock ownership.
@@ -79,10 +81,13 @@ export class MirrorRuntime {
       this.db.exec(`CREATE TABLE IF NOT EXISTS icloud_note_admission (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, members TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS icloud_note_bindings (mirror_id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, root_dev INTEGER NOT NULL, root_ino INTEGER NOT NULL, baseline_dev INTEGER NOT NULL, baseline_ino INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS icloud_note_account (id INTEGER PRIMARY KEY CHECK(id=1), fingerprint TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS icloud_note_direct (mirror_id TEXT PRIMARY KEY);`);
+        CREATE TABLE IF NOT EXISTS icloud_note_direct (mirror_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS icloud_folder_witness (mirror_id TEXT PRIMARY KEY, identity TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS icloud_direct_push_receipt (mirror_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL, command_id TEXT, outcome TEXT NOT NULL);`);
       this.direct = new Set((this.db.prepare('SELECT mirror_id FROM icloud_note_direct').all() as { mirror_id: string }[]).map(row => row.mirror_id));
       if (this.state().mirrors.some(m => m.initialized)) await this.bindAccount();
       this.moves.start();
+      this.checkpoints.start();
       await this.overlay.start();
       const config = this.db.prepare('SELECT revision, members FROM icloud_note_admission WHERE id=1').get() as { revision: number; members: string } | undefined;
       if (config) {
@@ -93,10 +98,14 @@ export class MirrorRuntime {
       }
       for (const mirror of this.state().mirrors.filter(m => m.initialized && m.phase !== 'retained')) {
         try {
-          const directory = await this.local(mirror);
+          const bound = this.db.prepare('SELECT 1 FROM icloud_note_bindings WHERE mirror_id=?').get(mirror.id) !== undefined;
+          const directory = await this.local(mirror, { boundRootOnly: bound });
           await this.overlay.indexLegacy(mirror.id, directory);
         }
-        catch (error) { this.blocked.add(mirror.id); if (error instanceof FileError && error.category === 'uncertain') throw error; }
+        catch (error) {
+          this.blocked.add(mirror.id);
+          if (error instanceof FileError && error.category === 'uncertain') throw error;
+        }
       }
       // A disabled interrupted mirror is an operator-held recovery, not an
       // invitation to apply queued edits merely because the plugin restarted.
@@ -116,19 +125,33 @@ export class MirrorRuntime {
     // Only a digest of the account binding is persisted in the scoped index.
     let config: Record<string, unknown>;
     try { config = await this.worker.call('config/get', { name: 'icloud' }); }
-    catch { throw new CloudError('source_changed'); }
+    catch { this.accountHash = null; throw new CloudError('source_changed'); }
     const type = config.type;
     const key = type === 'iclouddrive' ? config.apple_id : type === 'alias' ? config.remote : null;
-    if (typeof key !== 'string' || !key || typeof type !== 'string') throw new CloudError('source_changed');
+    if (typeof key !== 'string' || !key || typeof type !== 'string') { this.accountHash = null; throw new CloudError('source_changed'); }
     const hash = createHash('sha256').update(JSON.stringify([type, type === 'iclouddrive' ? key.toLowerCase() : key])).digest('hex');
     const bound = this.db.prepare('SELECT fingerprint FROM icloud_note_account WHERE id=1').get() as { fingerprint: string } | undefined;
-    if (bound && bound.fingerprint !== hash) throw new CloudError('source_changed');
+    if (bound && bound.fingerprint !== hash) { this.accountHash = null; throw new CloudError('source_changed'); }
     if (!bound) this.db.prepare('INSERT INTO icloud_note_account(id, fingerprint) VALUES (1, ?)').run(hash);
     this.accountHash = hash;
+    this.accountType = type as 'iclouddrive' | 'alias';
+  }
+  private folderWitness(mirror: Mirror) {
+    return mirror.folder.identity ??
+      (this.db.prepare('SELECT identity FROM icloud_folder_witness WHERE mirror_id=?').get(mirror.id) as { identity: string } | undefined)?.identity;
+  }
+  private async remoteFolderWitness(mirror: Mirror) {
+    const result = await this.worker.call('operations/stat', { fs: 'icloud:', remote: selectedRemote(mirror).slice('icloud:'.length), opt: {} });
+    if (!result?.item?.IsDir) throw new CloudError('source_changed');
+    return providerFolderIdentity(result.item.ID);
   }
   private mirror(id: string) { return this.state().mirrors.find(m => m.id === id); }
   private localPath(mirror: Mirror) { return join(this.root, 'mirrors', mirror.id); }
-  private async local(mirror: Mirror, { interrupted = false, requireBinding = false } = {}) {
+  private async local(mirror: Mirror, { interrupted = false, requireBinding = false, boundRootOnly = false } = {}) {
+    if (boundRootOnly) {
+      this.verifyBoundRoot(mirror);
+      return this.localPath(mirror);
+    }
     if (!mirror.initialized || mirror.phase === 'retained' || (interrupted ? mirror.blocker !== 'rebuild' : ['rebuild', 'initialization', 'configuration'].includes(mirror.blocker ?? ''))) throw new CloudError('source_changed');
     const bound = this.db.prepare('SELECT * FROM icloud_note_bindings WHERE mirror_id=?').get(mirror.id) as { folder_id: string; root_dev: number; root_ino: number; baseline_dev: number; baseline_ino: number } | undefined;
     if (bound ? bound.folder_id !== mirror.folder.id : interrupted || requireBinding) throw new CloudError('source_changed');
@@ -145,6 +168,14 @@ export class MirrorRuntime {
     finally { await marker?.close(); }
     if (!bound) this.db.prepare('INSERT INTO icloud_note_bindings(mirror_id, folder_id, root_dev, root_ino, baseline_dev, baseline_ino) VALUES (?, ?, ?, ?, ?, ?)').run(mirror.id, mirror.folder.id, rootInfo!.dev, rootInfo!.ino, baselineInfo!.dev, baselineInfo!.ino);
     return root;
+  }
+  private verifyBoundRoot(mirror: Mirror) {
+    if (!this.accountHash || !mirror.initialized || mirror.phase === 'retained') throw new CloudError('source_changed');
+    const bound = this.db.prepare('SELECT folder_id, root_dev, root_ino FROM icloud_note_bindings WHERE mirror_id=?').safeIntegers().get(mirror.id) as
+      { folder_id: string; root_dev: bigint; root_ino: bigint } | undefined;
+    if (!bound || bound.folder_id !== mirror.folder.id || [bound.root_dev, bound.root_ino].some(value => typeof value !== 'bigint' || value < 0n || value > MAX_SAFE_BINDING_ID)) throw new CloudError('source_changed');
+    const root = lstatSync(this.localPath(mirror), { bigint: true, throwIfNoEntry: false });
+    if (!root?.isDirectory() || root.uid !== BigInt(process.getuid!()) || root.dev !== bound.root_dev || root.ino !== bound.root_ino) throw new CloudError('source_changed');
   }
   // Initial resync creates a previously uninitialized mirror. Only after its
   // marker is written may a native-idle turn bind and index it for local RPCs.
@@ -219,12 +250,18 @@ export class MirrorRuntime {
   }
   private guard(id: string, exactIdentity = false) {
     const active = this.context.getStore();
-    if (this.storageBlocked || this.blocked.has(id) || this.nativeBlocked.get(id) === 'uncertain' || ['rebuild', 'initialization', 'configuration'].includes(this.mirror(id)?.blocker ?? '')) throw new CloudError('recovery_required');
     if (!this.ready || this.closed || !active || active.mirrorId !== id || active.revision !== this.revision || !this.members.has(id)) throw new CloudError('invalid_selection');
     const mirror = this.mirror(id);
+    if (!mirror) throw new CloudError('source_changed');
+    if (active.localOnly && !exactIdentity) {
+      this.verifyBoundRoot(mirror);
+      if (active.staging && !this.canStage(id)) throw new FileError('busy');
+      return;
+    }
+    if (this.storageBlocked || this.blocked.has(id) || this.nativeBlocked.get(id) === 'uncertain' || ['rebuild', 'initialization', 'configuration'].includes(mirror.blocker ?? '')) throw new CloudError('recovery_required');
     const binding = this.db.prepare('SELECT * FROM icloud_note_bindings WHERE mirror_id=?');
     const bound = (exactIdentity ? binding.safeIntegers() : binding).get(id) as { folder_id: string; root_dev: number | bigint; root_ino: number | bigint; baseline_dev: number | bigint; baseline_ino: number | bigint } | undefined;
-    if (!mirror || !bound || bound.folder_id !== mirror.folder.id || mirror.phase === 'retained') throw new CloudError('source_changed');
+    if (!bound || bound.folder_id !== mirror.folder.id || mirror.phase === 'retained') throw new CloudError('source_changed');
     // The existing binding was recorded from Number stats. An unsafe stored
     // value may already be rounded, so even an exact match to today's stat
     // cannot prove provenance. Reject it and any non-INTEGER SQLite value.
@@ -260,9 +297,59 @@ export class MirrorRuntime {
     if (this.blocked.has(id) || this.nativeBlocked.get(id) === 'uncertain' || this.mirror(id)?.blocker === 'rebuild') throw new CloudError('recovery_required');
     if (this.closed || this.revision !== revision || !this.members.has(id)) throw new CloudError('invalid_selection');
   }
-  filesystemStatus(id: string, available: boolean) {
-    if (!available || this.moves.blocked(id)) return 'unavailable' as const;
+  async readAvailability(id: string, available?: Awaited<ReturnType<MirrorRuntime['availability']>>) {
+    available ??= await this.availability(id, { requireBinding: true });
+    if (available.reason === 'ownership') return available;
+    try {
+      const mirror = this.mirror(id);
+      if (!mirror) throw new CloudError('source_changed');
+      this.verifyBoundRoot(mirror);
+      return { available: true, reason: null };
+    } catch { return { available: false, reason: 'source_changed' as const }; }
+  }
+  private async localAccess<T>(id: string, revision: number, action: (root: string) => Promise<T>, staging = false) {
+    if (!this.ready || this.closed || this.revision !== revision || !this.members.has(id)) throw new CloudError('invalid_selection');
+    const mirror = this.mirror(id);
+    if (!mirror) throw new CloudError('source_changed');
+    this.verifyBoundRoot(mirror);
+    const task = this.context.run({ revision, mirrorId: id, localOnly: true, staging }, async () => {
+      const result = await action(this.localPath(mirror));
+      if (!staging) this.guard(id);
+      return result;
+    });
+    this.entered.add(task);
+    try { return await task; } finally { this.entered.delete(task); }
+  }
+  filesystemStatus(id: string, available: boolean, canonical = available) {
+    if (!available) return 'unavailable' as const;
+    if (!canonical || this.moves.blocked(id) || this.storageBlocked || this.blocked.has(id) || this.nativeBlocked.has(id) ||
+        ['rebuild', 'initialization', 'configuration'].includes(this.mirror(id)?.blocker ?? '')) {
+      return this.canStage(id) ? 'guarded' as const : 'read_only' as const;
+    }
     return this.overlay.filesystemGate(id);
+  }
+  private canStage(id: string) {
+    return (!this.direct.has(id) || this.offlineAuthorized.has(id)) && !this.moves.blocked(id) && !this.storageBlocked && !this.blocked.has(id) &&
+      this.nativeBlocked.get(id) !== 'uncertain' && this.mirror(id)?.blocker === 'rebuild';
+  }
+  async writeCheck(id: string, revision: number) {
+    return this.access(id, revision, async () => {
+      this.guard(id);
+      if (this.canonicalHeld.has(id)) throw new FileError('busy');
+      return null;
+    }, { requireBinding: true });
+  }
+  private async withCanonicalFence<T>(mirror: Mirror, action: () => Promise<T>) {
+    if (this.canonicalHeld.has(mirror.id)) return action();
+    this.canonicalHeld.add(mirror.id);
+    try {
+      if (this.direct.has(mirror.id) && this.drainConsumer) {
+        const ready = await this.drainConsumer(mirror.id).catch(() => { throw new CloudError('busy'); });
+        if (!ready) throw new CloudError('recovery_required');
+        if (mirror.blocker === 'rebuild') this.offlineAuthorized.add(mirror.id);
+      }
+      return await action();
+    } finally { this.canonicalHeld.delete(mirror.id); }
   }
   async mirrorDirectory(id: string, revision: number) {
     return this.handoffDirectory(id, revision, directory => {
@@ -272,7 +359,7 @@ export class MirrorRuntime {
   }
   async mirrorDirectoryGrant(id: string, revision: number) {
     return this.handoffDirectory(id, revision, directory => {
-      const { root_dev, root_ino } = this.guard(id, true);
+      const { root_dev, root_ino } = this.guard(id, true)!;
       return { directory, rootDev: root_dev.toString(), rootIno: root_ino.toString() };
     }, { requireBinding: true });
   }
@@ -293,8 +380,8 @@ export class MirrorRuntime {
       return authorized;
     }, options);
   }
-  private async legacyWrite<T>(id: string, action: () => Promise<T>): Promise<T> {
-    if (this.direct.has(id)) throw new FileError('unsupported');
+  private async legacyWrite<T>(id: string, action: () => Promise<T>, staging = false): Promise<T> {
+    if (this.direct.has(id) && !(staging && this.canStage(id))) throw new FileError('unsupported');
     this.legacyWrites.set(id, (this.legacyWrites.get(id) ?? 0) + 1);
     try { return await action(); }
     finally {
@@ -304,20 +391,32 @@ export class MirrorRuntime {
     }
   }
   async children(input: { mirrorId: string; revision: number; folder: string }, signal?: AbortSignal) {
-    return this.access(input.mirrorId, input.revision, async root => {
+    return this.localAccess(input.mirrorId, input.revision, async root => {
       const result = await mirrorChildren(root, input.folder, signal);
-      this.guard(input.mirrorId); return result;
+      if (!result.incomplete) {
+        const names = new Set(result.entries.map(entry => entry.name));
+        for (const name of this.overlay.children(input.mirrorId, input.folder)) {
+          if (names.has(name)) continue;
+          if (result.entries.length >= 5000) { result.incomplete = true; break; }
+          result.entries.push({ name, kind: 'file' });
+        }
+        result.entries.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+      }
+      return result;
     });
   }
   async directories(input: { mirrorId: string; revision: number; markerName: string; exclude: string[] }, signal?: AbortSignal) {
-    return this.access(input.mirrorId, input.revision, async root => {
+    return this.localAccess(input.mirrorId, input.revision, async root => {
       const result = await findDirectories(root, input.markerName, input.exclude, signal);
-      this.guard(input.mirrorId); return result;
+      return result;
     });
   }
   async read(id: string, revision: number, path: string, incomingToken?: string) {
-    return this.access(id, revision, async root => {
-      if (incomingToken === undefined) return this.overlay.read(root, id, path);
+    return this.localAccess(id, revision, async root => {
+      if (this.moving) throw new FileError('busy');
+      if (this.moves.blocked(id, path) || this.overlay.readUncertain(id, path) ||
+          (this.nativeBlocked.get(id) === 'uncertain' && this.overlay.hasHead(id, path))) throw new FileError('uncertain');
+      if (incomingToken === undefined) return this.overlay.read(root, id, path, this.mirror(id)?.blocker === 'rebuild');
       const bytes = await this.overlay.readIncoming(id, path, incomingToken);
       if (bytes === null) return { absent: true as const };
       return { absent: false as const, bytes, hash: createHash('sha256').update(bytes).digest('hex'), readAt: new Date(this.clock()).toISOString(), complete: true as const };
@@ -369,7 +468,13 @@ export class MirrorRuntime {
   }
   async commit(revision: number, input: CommitInput) {
     if (this.moves.has(input.operationId)) throw new FileError('operation_reused');
-    const result = await this.legacyWrite(input.mirrorId, () => this.access(input.mirrorId, revision, root => this.overlay.commit(root, input)));
+    const id = input.mirrorId;
+    const result = await this.legacyWrite(id, () => this.canStage(id)
+      ? this.localAccess(id, revision, root => {
+        if (this.moving || this.overlay.beforeRun(id).some(head => head.path === input.path)) throw new FileError('busy');
+        return this.overlay.commit(root, input);
+      }, true)
+      : this.access(id, revision, root => this.overlay.commit(root, input)), true);
     this.wake(); return result;
   }
   async resolve(id: string, revision: number, path: string, input: Resolution) {
@@ -391,11 +496,8 @@ export class MirrorRuntime {
 
   orphanAction(input: { mirrorId: string; revision: number; path: string; token: string; action: 'cleanup' | 'verify' }, signal: AbortSignal) {
     const { mirrorId, revision, token, action } = input;
-    return this.turn(async () => {
-      this.checkingOrphan = true;
-      try {
-        await Promise.allSettled([...this.pushes]);
-        return await this.access(mirrorId, revision, async root => {
+    return this.turn(() =>
+        this.access(mirrorId, revision, async root => {
           const mirror = this.mirror(mirrorId)!;
           const check = () => {
             this.guard(mirrorId, true);
@@ -416,9 +518,7 @@ export class MirrorRuntime {
             check();
             if (!canSync()) throw new FileError('busy');
           }, report);
-        }, { requireBinding: true });
-      } finally { this.checkingOrphan = false; }
-    });
+        }, { requireBinding: true }));
   }
   // A turn holds native exclusivity from beforeRun through post-run inspection.
   // The bounded application quantum follows every command, even failed commands.
@@ -433,14 +533,24 @@ export class MirrorRuntime {
     this.queue = task.then(() => {}, () => {});
     return task;
   }
-  // A push only stats, copies or moves within the selected cloud folder. It
-  // does not wait for a scan; a stopping generation drains it before the daemon exits.
-  push(method: string, body: Record<string, unknown>) {
-    if (this.closed || this.checkingOrphan || !pushMethods.has(method)) return Promise.reject(new CloudError('busy'));
-    if (this.pushes.size >= 8) return Promise.reject(new CloudError('busy'));
-    const task = this.worker.call(method, body);
-    this.pushes.add(task);
-    return task.finally(() => { this.pushes.delete(task); });
+  // The entire push, including the last provider stat, owns one native turn.
+  push<T>(id: string, action: (root: string) => Promise<T>) {
+    return this.turn(async () => {
+      const mirror = this.mirror(id);
+      if (!mirror || !this.canRestoreScheduling(id) || !this.members.has(id) || this.revision === null) throw new CloudError('unavailable');
+      return this.access(id, this.revision, async root => {
+        this.guard(id);
+        return action(root);
+      }, { requireBinding: true });
+    });
+  }
+  recordPush(id: string, { operationId, commandId, outcome }: PushReceipt) {
+    this.db.prepare(`INSERT INTO icloud_direct_push_receipt VALUES (?, ?, ?, ?) ON CONFLICT(mirror_id)
+      DO UPDATE SET operation_id=excluded.operation_id, command_id=excluded.command_id, outcome=excluded.outcome`).run(id, operationId, commandId, outcome);
+  }
+  lastPush(id: string) {
+    return this.db.prepare('SELECT operation_id AS operationId, command_id AS commandId, outcome FROM icloud_direct_push_receipt WHERE mirror_id=?')
+      .get(id) as PushReceipt | undefined;
   }
   call(method: string, body: Record<string, unknown>) {
     // The existing owned daemon can list remote directories while its CLI syncs.
@@ -467,18 +577,30 @@ export class MirrorRuntime {
   private async nativeCommand(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2]) {
     for (const mirror of this.state().mirrors) if (mirror.initialized && args.includes(this.localPath(mirror)) && this.moves.blocked(mirror.id)) throw new FileError('uncertain');
     const direct = args[0] === 'bisync' ? this.state().mirrors.find(m => this.direct.has(m.id) && this.localPath(m) === args[2]) : undefined;
-    if (direct) await this.local(direct, { interrupted: direct.blocker === 'rebuild' });
-    this.nativeRunning = true;
-    try { return await this.worker.run(direct ? [...args, ...stageExcludes] : args, capture, report); }
-    finally {
-      this.nativeRunning = false;
-      await Promise.allSettled([...this.directoryReads]);
-    }
+    const run = async () => {
+      if (direct) await this.local(direct, { interrupted: direct.blocker === 'rebuild' });
+      this.nativeRunning = true;
+      try { return await this.worker.run(direct ? [...args, ...stageExcludes] : args, capture, report); }
+      finally {
+        this.nativeRunning = false;
+        await Promise.allSettled([...this.directoryReads]);
+      }
+    };
+    return direct ? this.withCanonicalFence(direct, run) : run();
   }
   run(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2]) {
     return this.turn(async () => {
       const id = args[0] === 'bisync' ? this.state().mirrors.find(m => m.initialized && this.localPath(m) === args[2])?.id : undefined;
       if (id && this.moves.blocked(id)) throw new FileError('uncertain');
+      const baseline = id && args.includes('--workdir') ? join(this.root, 'baselines', id) : null;
+      if (id && baseline && args[args.indexOf('--workdir') + 1] === baseline && !args.includes('--resync')) {
+        const current = this.mirror(id)!;
+        this.verifyBoundRoot(current);
+        if (await this.checkpoints.needsRecovery(id, baseline)) throw new CloudError('recovery_required', {
+          kind: 'checkpoint_recovery', stage: 'baseline', dispatched: false, command: null,
+        });
+        await this.local(current, { requireBinding: true });
+      }
       if (id && !args.includes('--resync')) {
         if (this.nativeBlocked.get(id) === 'native_failure' && this.mirror(id)?.blocker === null) this.nativeBlocked.delete(id); // explicit Retry cleared the prior blocker
         await this.quantum();
@@ -487,9 +609,27 @@ export class MirrorRuntime {
       const eligible = id && !args.includes('--resync') ? this.overlay.beforeRun(id) : [];
       let succeeded = false;
       let commandEvidence: ReturnType<typeof evidence> = null;
-      try { const output = await this.nativeCommand(args, capture, report); succeeded = true; return output; }
+      let commandId: string | null = null;
+      try {
+        const output = await this.nativeCommand(args, capture, report);
+        if (id && baseline) {
+          this.checkpoints.clearVerified(id);
+          this.offlineAuthorized.delete(id);
+          const current = this.mirror(id)!;
+          if (this.accountType === 'iclouddrive' && !this.folderWitness(current)) {
+            // Bind legacy healthy folders only after an ordinary successful scan.
+            // A missing checkpoint may never adopt a replacement provider folder.
+            try {
+              const identity = await this.remoteFolderWitness(current);
+              if (identity) this.db.prepare('INSERT OR IGNORE INTO icloud_folder_witness VALUES (?, ?)').run(id, identity);
+            } catch { this.diagnose('folder_identity_probe', 'unavailable'); }
+          }
+        }
+        succeeded = true; return output;
+      }
       catch (error) {
         commandEvidence = evidence(error);
+        commandId = error instanceof CloudError ? error.commandId : null;
         if (id && error instanceof CloudError && ['recovery_required', 'capacity', 'configuration', 'invalid_selection'].includes(error.category)) this.nativeBlocked.set(id, 'native_failure');
         throw error;
       } finally {
@@ -499,11 +639,46 @@ export class MirrorRuntime {
             this.nativeBlocked.set(id, 'uncertain');
             throw new CloudError('recovery_required', {
               kind: 'post_run_reconcile', reason: error instanceof FileError && error.category === 'uncertain' ? 'uncertain' : 'unavailable',
-              command: commandEvidence?.kind === 'post_run_reconcile' ? commandEvidence.command : commandEvidence,
-            });
+              command: commandEvidence?.kind === 'post_run_reconcile' || commandEvidence?.kind === 'checkpoint_recovery' ? commandEvidence.command : commandEvidence,
+            }, commandId);
           }
         }
       }
+    });
+  }
+  recoverCheckpoint(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2]) {
+    return this.turn(async () => {
+      const mirror = this.state().mirrors.find(m => this.localPath(m) === args[2]);
+      if (!mirror || !mirror.initialized || mirror.blocker !== 'rebuild' || mirror.phase !== 'running' ||
+          JSON.stringify(args) !== JSON.stringify(syncArguments(selectedRemote(mirror), this.localPath(mirror), join(this.root, 'baselines', mirror.id), false))) throw new CloudError('recovery_required');
+      const pending = () => {
+        if (!this.ready || this.storageBlocked || this.blocked.has(mirror.id) || this.nativeBlocked.get(mirror.id) === 'uncertain' ||
+            this.moving || this.moves.blocked(mirror.id) || this.overlay.filesystemGate(mirror.id) === 'legacy_conflict' ||
+            this.overlay.beforeRun(mirror.id).length)
+          throw new CloudError('recovery_required', { kind: 'checkpoint_recovery', stage: 'pending_receipts', dispatched: false, command: null });
+      };
+      pending();
+      await this.withCanonicalFence(mirror, async () => {
+        const validate = async (afterDispatch = false) => {
+          pending();
+          const current = this.mirror(mirror.id);
+          if (!current || !afterDispatch && !current.enabled || current.folder.id !== mirror.folder.id || !this.state().connected) throw new CloudError('busy');
+          await this.bindAccount();
+          await this.local(current, { interrupted: true, requireBinding: true });
+          const expected = this.folderWitness(mirror);
+          const observed = await this.remoteFolderWitness(mirror);
+          if (this.accountType === 'iclouddrive' && (!expected || observed !== expected)) throw new CloudError('source_changed');
+        };
+        try {
+          await this.checkpoints.recover(mirror.id, args, (command, output, stats) => this.nativeCommand(command, output ?? capture, stats ?? report), validate);
+          this.nativeBlocked.delete(mirror.id);
+        } catch (error) {
+          if (evidence(error)?.kind === 'checkpoint_recovery' && this.checkpoints.status(mirror.id)?.phase === 'blocked')
+            this.nativeBlocked.set(mirror.id, 'uncertain');
+          throw error;
+        }
+      });
+      return '';
     });
   }
   continueInterrupted(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2]) {
@@ -627,7 +802,7 @@ export class MirrorRuntime {
       !this.nativeBlocked.has(id) && !this.moves.blocked(id) && !this.overlay.hasUnresolvedJournals(id);
   }
   pendingAgeMs(id: string) { return this.overlay.pendingAgeMs(id); }
-  applicationBlocker(id: string) { return this.mirror(id)?.blocker === 'rebuild' || this.nativeBlocked.get(id) === 'uncertain' ? 'application_uncertain' as const : this.nativeBlocked.has(id) ? 'native_recovery' as const : null; }
+  applicationBlocker(id: string) { return this.nativeBlocked.get(id) === 'uncertain' ? 'application_uncertain' as const : this.mirror(id)?.blocker === 'rebuild' || this.nativeBlocked.has(id) ? 'native_recovery' as const : null; }
   requestStop() {
     this.closed = true; this.ready = false;
     this.worker.requestStop();
@@ -635,7 +810,7 @@ export class MirrorRuntime {
   stop(): Promise<void> {
     this.requestStop();
     return this.stopped ??= (async () => {
-      await Promise.allSettled([...this.entered, ...this.pushes]);
+      await Promise.allSettled([...this.entered]);
       await this.queue;
       await this.maintenance;
       await this.worker.stop();

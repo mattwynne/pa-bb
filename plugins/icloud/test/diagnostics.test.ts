@@ -73,6 +73,29 @@ test('native abort decision and reason survive reload, preserve a safe log, and 
   assert.deepEqual((await reloaded.diagnostics()).runs.at(-1)!.evidence, { kind: 'command_exit', exitCode: 7, native: 'resync_required_abort' });
   assert.doesNotMatch(JSON.stringify(f.logs) + JSON.stringify(f.stored()), /sentinel-private-body/);
 });
+test('repeated failures back off across restart and stop at the retry budget', async () => {
+  const f = fixture(); await f.setup();
+  let attempts = 0;
+  f.provider.synchronize = async () => { attempts++; throw new CloudError('sync_failed', { kind: 'command_exit', exitCode: 5 }); };
+  await f.sync.tick(); await f.sync.tick();
+  const id = f.sync.status().mirrors[0].id;
+  assert.equal(f.sync.status().mirrors[0].retry?.attempts, 2);
+  const reloaded = f.service(); await reloaded.start();
+  await reloaded.tick(); f.advance(119_999); await reloaded.tick();
+  assert.equal(attempts, 2);
+  f.advance(1); await reloaded.tick();
+  assert.equal(attempts, 3);
+  for (let remaining = 5; remaining > 0; remaining--) { f.advance(30 * 60_000); await reloaded.tick(); }
+  assert.equal(reloaded.status().mirrors[0].blocker, 'retry_exhausted');
+  assert.equal(reloaded.status().mirrors[0].retryPending, false);
+  f.advance(60 * 60_000); await reloaded.tick();
+  assert.equal(attempts, 8);
+  f.provider.synchronize = async () => { attempts++; };
+  await reloaded.retry(id);
+  assert.equal(attempts, 9);
+  assert.equal(reloaded.status().mirrors[0].phase, 'ready');
+  assert.equal(reloaded.status().mirrors[0].retry, undefined);
+});
 test('latest-20 is a page rather than a retention limit, and expiry does not reset sequence', async () => {
   const f = fixture(); await f.setup();
   for (let i = 0; i < 25; i++) { f.advance(60_000); await f.sync.tick(); }

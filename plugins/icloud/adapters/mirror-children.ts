@@ -8,11 +8,11 @@ export async function mirrorChildren(root: string, folder: string, signal?: Abor
   let incomplete = false, seen = 0, bytes = 0;
   const started = Date.now(), handles: FileHandle[] = [];
   const cancelled = () => { if (signal?.aborted) throw new Error('cancelled'); };
-  if (!folder || folder.length > 1024 || /[\\\x00-\x1f\x7f]/.test(folder) || folder.split('/').some(p => !p || p === '.' || p === '..')) throw new Error('invalid_path');
+  if (folder.length > 1024 || /[\\\x00-\x1f\x7f]/.test(folder) || folder && folder.split('/').some(p => !p || p === '.' || p === '..')) throw new Error('invalid_path');
   try {
     cancelled();
     let path = root;
-    for (const part of ['', ...folder.split('/')]) {
+    for (const part of ['', ...(folder ? folder.split('/') : [])]) {
       const handle = await open(part ? join(path, part) : path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       handles.push(handle); path = `/proc/self/fd/${handle.fd}`; cancelled();
     }

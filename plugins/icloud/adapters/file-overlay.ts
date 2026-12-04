@@ -490,13 +490,18 @@ export class FileOverlay {
     const old = this.db.prepare('SELECT receipt FROM icloud_note_overlay_legacy WHERE operation_id = ?').get(id) as { receipt: string } | undefined;
     return old ? parse(old.receipt, receiptSchema) : null;
   }
-  async read(root: string, id: string, path: string) {
+  async read(root: string, id: string, path: string, checkpointHeld = false) {
     validateFilePath(path); if (!validId(id)) throw new FileError('invalid_path');
     // A retirement/resolution/GC turn must not remove the captured head's
     // immutable bytes between lookup and opening the blob.
     return this.locked(id, path, async () => {
       const row = this.head(id, path);
       if (!row) return this.mirror.read(root, path);
+      if (checkpointHeld && row.applied && !row.conflict) {
+        const checkpoint = parse(row.applied, appliedSchema);
+        if (!same(proof(await this.mirror.observe(root, path)), { hash: checkpoint.hash, info: checkpoint.info }))
+          throw new FileError('uncertain');
+      }
       return { bytes: await this.loadBlob(row.hash), hash: row.hash, readAt: new Date(this.clock()).toISOString(), complete: true as const };
     });
   }
@@ -736,6 +741,16 @@ export class FileOverlay {
   }
   hasUnresolvedJournals(id: string) {
     return !!this.db.prepare('SELECT 1 FROM icloud_note_overlay_heads WHERE mirror_id = ? AND journal IS NOT NULL LIMIT 1').get(id);
+  }
+  hasHead(id: string, path: string) { return !!this.head(id, path); }
+  children(id: string, folder: string) {
+    const prefix = folder ? folder + '/' : '';
+    return (this.db.prepare('SELECT path FROM icloud_note_overlay_heads WHERE mirror_id=? AND substr(path,1,?)=? LIMIT 256')
+      .all(id, Array.from(prefix).length, prefix) as Array<{ path: string }>).map(row => row.path.slice(prefix.length))
+      .filter(name => name.length > 0 && !name.includes('/'));
+  }
+  readUncertain(id: string, path: string) {
+    return !!this.db.prepare('SELECT 1 FROM icloud_note_overlay_legacy WHERE mirror_id=? AND path=? AND uncertain=1').get(id, path);
   }
   filesystemGate(id: string) {
     if (this.db.prepare('SELECT 1 FROM icloud_note_overlay_heads WHERE mirror_id = ? AND (conflict IS NOT NULL OR journal IS NOT NULL) LIMIT 1').get(id) ||

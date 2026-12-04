@@ -39,7 +39,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
   // Sync conflicts resolve themselves: notes are merged, other files keep their newest version.
   const sweepStop = new AbortController();
   const sweeper = new ConflictSweeper({
-    conflictPaths: (...args) => icloud.conflictAccess().vault!.conflictPaths(...args),
+    conflictPaths: async (...args) => await icloud.sweepPermitted(args[0]) ? icloud.conflictAccess().vault!.conflictPaths(...args) : [],
     conflictVersions: (...args) => icloud.conflictAccess().vault!.conflictVersions(...args),
     keepNewest: (...args) => icloud.conflictAccess().vault!.keepNewest(...args),
     resolve: input => icloud.conflictAccess().vault!.resolve(input),
@@ -85,6 +85,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only the iCloud plugin reports finished scans.' });
       if (!sweepStop.signal.aborted && icloud.conflictAccess().targets.some(target => target.mirrorId === mirrorId)) void sweeps.request();
       return null;
+    },
+    mirrorCloudWriteReady({ mirrorId }, { experimental_caller: caller }) {
+      if (caller.kind !== 'plugin' || caller.pluginId !== 'icloud')
+        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only iCloud can check pending local writes before sync.' });
+      return admission.run(() => Promise.resolve(icloud.cloudWriteReady(mirrorId)));
     },
     inventoryRevision(input, context) {
       const caller = context.experimental_caller;

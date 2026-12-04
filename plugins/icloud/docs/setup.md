@@ -39,11 +39,11 @@ For a failed initial setup with `source_changed`, **Finish downloaded setup** ch
 This is a single explicit attempt, not a general repair. Missing or unsafe markers, mismatched bindings, other failure categories and native failures stay stopped. An attempted or uncertain completion cannot be repeated through the control, including after restart; preserve the files and ask the host operator to inspect diagnostics. The original failure history remains. Client-only RPC: `completeInitialRegistration` with `{ "id": "<mirror-id>" }`.
 
 
-Legacy recovery archives, including incomplete or ambiguous staging, are preserved without being inspected or changed by sync. They are no longer a precondition for an ordinary attempt. An already saved capacity or critical blocker is not cleared automatically; review its cause separately rather than assuming it came from the retired backup layer.
+Legacy recovery archives, including incomplete or ambiguous staging, are preserved without being inspected or changed by sync. They are no longer a precondition for an ordinary attempt. Legacy archives do not clear a capacity or sync blocker.
 
-A temporary failure or interruption remains visible and retains the last successful timestamp. If the folder is still enabled, BB retries on its ordinary schedule. Choose **Pause** to cancel future attempts while keeping the failure visible. Pending and active retries use calm status messages; stopped conditions needing action use error messages.
+A temporary failure or interruption remains visible and retains the last successful timestamp. If the folder is still enabled, BB retries automatically, with longer delays after repeated failures. A folder that exhausts its retry budget shows Retry sync. Choose **Pause** to cancel future attempts while keeping the failure visible. Pending and active retries use calm status messages; stopped conditions needing action use error messages.
 
-An interrupted initialized bisync may already have changed either side. Rclone's normal `--resilient --recover` path decides what it can continue; BB never claims rollback, bypasses deletion checks or adds `--resync`. A pinned native retryable-abort marker on exit 7 now leaves an initialized mirror eligible for the ordinary scheduled retry; a native resync-required marker, ambiguous output, or exit 7 alone remains blocked. This does not clear an already saved blocker. While that next run is active the UI says **Retrying**, and it advances the last-success time only after full completion.
+An interrupted initialized bisync may already have changed either side. Rclone's normal `--resilient --recover` path decides what it can continue; BB never claims rollback, bypasses deletion checks or adds `--resync`. A pinned native retryable-abort marker on exit 7 now leaves an initialized mirror eligible for the ordinary scheduled retry; a native resync-required marker or uncertain native output closes ordinary delivery. BB can assess an eligible older checkpoint while that hold remains in place. While that next run is active the UI says **Retrying**, and it advances the last-success time only after full completion.
 
 1. If Apple authorization needs attention, use **Reconnect**, finish authorization, then choose **Resume** separately for each recoverable folder you want to sync. Reconnect alone does not revive explicitly paused, disconnected or retained mirrors. The plugin recognizes stock rclone's exact native trust-token-expiry error through a harmless private control-socket read; an HTTP 500 or an arbitrary provider message alone is not proof of expired authorization.
 2. If an initialized failed mirror is paused and has no safety blocker, choose **Retry sync**. This is the supported path for eligible legacy failures too; it performs native bisync safety checks without taking whole-folder recovery copies.
@@ -116,3 +116,19 @@ The first upgrade imports the available old KV summaries once and leaves that bo
 `active` contains only a pending-run marker, not persisted live progress. After an unclean restart, its summary is `interrupted` with unknown duration/stage; it is not proof that sync writes were rolled back or never applied. `persistent: false` means history could not be read or saved, or is in memory only. After a storage failure, reads use a partial temporary cache of up to 20 successes and 20 errors, kept separately; those counts do not establish full disk coverage. The plugin logs a fixed `history_read`/`history_write unavailable` warning, does not overwrite an invalid legacy value or malformed row encountered on read, and does not retry or fail a provider operation merely to repair diagnostics. Failed runs still require the normal recovery review.
 
 An unrecognized error is `unknown`; raw provider messages, bodies, account addresses, filenames, tokens and exception stacks are excluded from both logs and history. Use protected settings and safe diagnostics, not raw provider logs in chat. A progress stage is display and diagnostic context, not proof that a failed command made no writes.
+## Local access during sync recovery
+
+An initialized folder can keep its local notes available while iCloud is
+unreachable or while the last sync is under review. Settings and folder
+status report local read and write availability separately. Obsidian can
+confirm a save once it has a durable local receipt. Cloud delivery follows
+the folder's next successful sync or a verified direct push.
+
+When ordinary sync loses its current listings, BB can assess the previous
+native pair without replacing the mirror. It verifies the account, folder,
+local root and saved operations, then runs a native preview. If it can
+continue, native bisync keeps its usual deletion limit and conflict copies.
+BB checks the resulting listings and contents before restarting delivery.
+Any interrupted dispatch without confirmed results stays held for review.
+For a legacy folder, the production iCloud folder identity is recorded
+after an ordinary successful scan.
