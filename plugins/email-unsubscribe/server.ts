@@ -8,7 +8,7 @@ import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, result
 import { pageReviewApproval, pageReviewRenderer, type PageReview } from './page-review-contract.ts';
 import { unsubscribeReviewRpc } from './review-contract.ts';
 import { hostedUnsubscribe } from './provider-web.ts';
-import { completeReviewedUnsubscribe, pageReview, reviewTarget } from './reviewed-web.ts';
+import { completeGhostUnsubscribe, completeReviewedUnsubscribe, pageReview, reviewTarget } from './reviewed-web.ts';
 import { webRequest, type WebRequest } from './web.ts';
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
@@ -97,13 +97,21 @@ export default function plugin(bb: BbPluginApi, ports: {
       web, verify: ports.verify, failure, exactMethod, reviewUnfamiliarPage: !exactMethod,
       browser: openBrowser(key), send: sender(target),
       hostedWeb: context && (async (url, webSignal) => {
-        const route = hostedUnsubscribe(url, message.groupLink);
+        const route = hostedUnsubscribe(url);
         const broader = message.broaderLinks.has(url.href);
-        if ((!route && !broader) || !await interactiveRequest(context, webSignal)) return undefined;
+        const anchored = route === 'sendgrid_group' ? message.groupLink === url.href
+          : route && message.recipient && message.footer === url.href;
+        if ((!anchored && !broader) || !await interactiveRequest(context, webSignal)) return undefined;
         if (broader) {
           failure('reviewed_web', 'reviewed_page_scope_unavailable broad_scope');
           return { status: 'needs_user', method: 'reviewed_web', reason: 'reviewed_page_scope_unavailable',
             guidance: `The link offers to manage subscriptions or unsubscribe from all mail. ${manualGuidance}` };
+        }
+        if (route === 'ghost_newsletter') {
+          // A legacy footer can authorize this route. RFC 8058 messages are
+          // handled by the signed path, including when that path is rejected.
+          if (message.oneClick) return undefined;
+          return completeGhostUnsubscribe(url, web, failure, webSignal);
         }
         return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route);
       }),
@@ -164,9 +172,10 @@ export default function plugin(bb: BbPluginApi, ports: {
       if ('error' in fresh || fingerprint(fresh) !== version || reviewTarget(fresh.message)?.href !== url.href)
         return { status: 'needs_user', method: 'reviewed_web', reason: 'review_evidence_changed',
         guidance: 'The unsubscribe details changed while you were reviewing them. Ask BB to check the message again.' };
+      const route = hostedUnsubscribe(url);
+      const reviewedRoute = route === 'sendgrid_group' && fresh.message.groupLink !== url.href ? undefined : route;
       return await withReceipt(loaded.key, signal, () =>
-        completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal,
-          hostedUnsubscribe(url, fresh.message.groupLink)), pendingPage);
+        completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal, reviewedRoute), pendingPage);
     } finally { pageReviews.delete(reviewKey); }
   }
   const verifyIdentity = (message: Message, signal: AbortSignal) =>

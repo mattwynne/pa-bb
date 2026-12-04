@@ -55,8 +55,8 @@ function listScopeIssue(params: URLSearchParams, initial: URL, listId?: string, 
     selector = field;
   }
   if (scope !== null) {
-    const group = hosted || (selector && /^(?:asm)?group/.test(selector));
-    if (scope !== (group ? 'group' : 'list') || (!hosted && !selector)) return 'unproven_scope';
+    const group = hosted === 'sendgrid_group' || (selector && /^(?:asm)?group/.test(selector));
+    if (scope !== (group ? 'group' : 'list') || (!group && !selector)) return 'unproven_scope';
   }
   return undefined;
 }
@@ -95,7 +95,7 @@ function formRequest(form: Form, initial: URL, current: URL, listId?: string, ho
   const originalList = listPath.exec(decodeURIComponent(initial.pathname))?.[1];
   if (originalList && listPath.exec(decodeURIComponent(action.pathname))?.[1] !== originalList)
     return 'list_path_dropped';
-  if (hosted && (!keepsHostedPath(hosted, initial, action) || !keepsHostedFields(hosted, initial, submitted)))
+  if (hosted && (!keepsHostedPath(hosted, initial, action, form.method) || !keepsHostedFields(hosted, initial, submitted)))
     return 'provider_scope_changed';
   // A browser replaces the action query for a GET form.
   if (!isPost) action.search = submitted.toString();
@@ -130,7 +130,7 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
       const next = sameOriginRedirect(page.location, url);
       if (!next || visited.has(next.href) || visited.size >= 5 || pathScopeIssue(next, initial, listId) ||
           listScopeIssue(next.searchParams, initial, listId, hosted) || !preservedSelectors(initial.searchParams, next.searchParams) ||
-          (hosted && (!keepsHostedPath(hosted, initial, next) || next.search !== url.search || next.pathname === url.pathname)))
+          (hosted && (!keepsHostedPath(hosted, initial, next, 'redirect') || next.search !== url.search || next.pathname === url.pathname)))
         return stopped('reviewed_page_redirect_stopped', 'The page tried to send BB somewhere it couldn’t use. BB couldn’t confirm the unsubscribe.');
       visited.add(next.href);
       url = next;
@@ -175,4 +175,22 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
     return stopped(reason, submitting ? 'BB couldn’t reach the site to submit the form.' : 'BB couldn’t open the unsubscribe page.',
       !opened && notSent ? 'needs_user' : 'unverified');
   }
+}
+
+// Ghost exposes a newsletter-specific POST on the same fixed route as its
+// footer. The controller's empty 201 only acknowledges the request.
+export async function completeGhostUnsubscribe(url: URL, web: WebRequest, failure: Failure, signal: AbortSignal): Promise<Result> {
+  try {
+    const page = await web(url, signal, new URLSearchParams());
+    if (page.status === 201 && !page.html && !page.location)
+      return { status: 'request_sent', method, reason: 'hosted_unsubscribe_accepted' };
+  } catch (error) {
+    if (error instanceof WebFailure && !error.sent) {
+      failure(method, error.reason);
+      return { status: 'needs_user', method, reason: error.reason, guidance: manualGuidance };
+    }
+  }
+  failure(method, 'hosted_unsubscribe_unverified');
+  return { status: 'unverified', method, reason: 'hosted_unsubscribe_unverified',
+    guidance: `BB couldn’t confirm whether the site processed the unsubscribe. ${manualGuidance}` };
 }

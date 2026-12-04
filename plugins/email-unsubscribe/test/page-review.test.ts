@@ -12,9 +12,11 @@ const threadId = 'thr_review';
 const approvedForm = '<form action="/remove"><input type="hidden" name="key" value="SYNTHETIC_FORM_TOKEN"><button>Confirm unsubscribe</button></form>';
 const confirmation = '<h1>You have been unsubscribed.</h1>';
 
-function fixture(options: { link?: string; from?: string; post?: string; html?: string; verified?: boolean; web?: WebRequest } = {}) {
+function fixture(options: { link?: string; footerOnly?: boolean; from?: string; to?: string; post?: string; html?: string;
+  verified?: boolean; web?: WebRequest } = {}) {
   const mime = (link = options.link ?? url, from = options.from ?? 'offers@example.com') => Buffer.from([
-    `From: ${from}`, `To: ${mailbox}`, `List-Unsubscribe: <${link}>`,
+    `From: ${from}`, `To: ${options.to ?? mailbox}`,
+    ...(options.footerOnly ? [] : [`List-Unsubscribe: <${link}>`]),
     ...(options.post === '' ? [] : [`List-Unsubscribe-Post: ${options.post ?? 'List-Unsubscribe=One-Click'}`]),
     ...(options.html ? ['Content-Type: text/html; charset=utf-8'] : []),
     '', options.html ?? 'SYNTHETIC_MESSAGE_BODY',
@@ -447,5 +449,143 @@ test('the bounded provider path stops before an escape or replay', async t => {
     await fx.reload();
     assert.deepEqual(await fx.call(), result);
     assert.equal(fx.requests.length, afterDispatch ? 2 : 1);
+  });
+});
+
+const audienceQuery = 'u=123456789abcdef0123456789&id=1234567890&e=abcdef1234&c=1234abcdef&t=b';
+const mailchimpLink = `https://tenant.us8.list-manage.com/unsubscribe?${audienceQuery}`;
+const mailchimpForm = `<form method="post" action="/unsubscribe/post?${audienceQuery.replaceAll('&', '&amp;')}">
+  <button>Confirm unsubscribe</button></form>`;
+const ghostLink = 'https://publication.ghost.io/unsubscribe/?uuid=11111111-2222-4333-8444-555555555555' +
+  `&key=${'a'.repeat(64)}&newsletter=66666666-7777-4888-8999-000000000000`;
+const unsubscribeFooter = (link: string, label = 'Unsubscribe') => sendGridFooter(link, label);
+
+test('Mailchimp completes a bounded audience form with no mismatch review', async t => {
+  const page = `/unsub_confirm.html?${audienceQuery}`;
+  const fx = fixture({ from: 'news@offers.example', link: mailchimpLink, post: '',
+    html: unsubscribeFooter(mailchimpLink, 'Unsubscribe'), web: async (at, _signal, body) => {
+      if (at.href === mailchimpLink) return { status: 302, location: page, html: '' };
+      if (body) return { status: 200, html: confirmation };
+      return { status: 200, html: mailchimpForm };
+    } });
+  t.after(fx.close);
+  assert.deepEqual(await fx.call(), { status: 'confirmed', method: 'reviewed_web', reason: 'sender_confirmed' });
+  assert.deepEqual(fx.requests, [mailchimpLink, new URL(page, mailchimpLink).href,
+    new URL(`/unsubscribe/post?${audienceQuery}`, mailchimpLink).href]);
+  assert.deepEqual(fx.posts, ['']);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+});
+
+test('Ghost accepts one legacy body unsubscribe without impersonating signed one-click', async t => {
+  const fx = fixture({ from: 'news@offers.example', footerOnly: true, post: '',
+    html: unsubscribeFooter(ghostLink, 'Unsubscribe'), web: async () => ({ status: 201, html: '' }) });
+  t.after(fx.close);
+  const result = await fx.call();
+  assert.deepEqual(result, { status: 'request_sent', method: 'reviewed_web', reason: 'hosted_unsubscribe_accepted' });
+  assert.deepEqual(fx.requests, [ghostLink]);
+  assert.deepEqual(fx.posts, ['']);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  await fx.reload();
+  assert.deepEqual(await fx.call(), result);
+  assert.deepEqual(fx.requests, [ghostLink]);
+});
+
+test('a signed Ghost request goes through the existing RFC 8058 path', async t => {
+  const fx = fixture({ link: ghostLink, html: unsubscribeFooter(ghostLink), verified: true,
+    web: async () => ({ status: 201, html: '' }) });
+  t.after(fx.close);
+  assert.deepEqual(await fx.call(), { status: 'request_sent', method: 'one_click', reason: 'one_click_accepted' });
+  assert.deepEqual(fx.requests, [ghostLink]);
+  assert.deepEqual(fx.posts, ['List-Unsubscribe=One-Click']);
+});
+
+test('new provider routes still require independent message evidence and reject variants', async t => {
+  for (const [name, link, footer, to] of [
+    ['Mailchimp lookalike', mailchimpLink.replace('.com/', '.com.example.net/')],
+    ['Mailchimp tracking', mailchimpLink.replace('/unsubscribe?', '/track/click?')],
+    ['Mailchimp generic public form', mailchimpLink.replace('&e=abcdef1234', '')],
+    ['Mailchimp RFC marker', mailchimpLink.replace('t=b', 't=h')],
+    ['Mailchimp duplicate audience', mailchimpLink + '&id=9876543210'],
+    ['Mailchimp profile', mailchimpLink.replace('/unsubscribe?', '/profile?')],
+    ['Mailchimp attacker-controlled redirect option', mailchimpLink + '&url=https://example.org'],
+    ['Ghost nested host', ghostLink.replace('publication.', 'other.publication.')],
+    ['Ghost custom host', ghostLink.replace('publication.ghost.io', 'ghost-host.example.net')],
+    ['Ghost global', ghostLink.split('&newsletter=')[0]!],
+    ['Ghost notifications', ghostLink + '&comments=1'],
+    ['Ghost duplicate scope', ghostLink + '&newsletter=66666666-7777-4888-8999-111111111111'],
+    ['Ghost control route', ghostLink.replace('/unsubscribe/', '/settings/')],
+    ['footer names a different link', mailchimpLink, mailchimpLink.replace('id=1234567890', 'id=9876543210')],
+    ['different recipient', ghostLink, ghostLink, 'different@example.org'],
+  ] as const) await t.test(name, async sub => {
+    const fx = fixture({ link, to, post: '', html: unsubscribeFooter(footer ?? link) });
+    sub.after(fx.close);
+    const result = fx.call();
+    const review = await fx.interaction();
+    assert.deepEqual(fx.requests, []);
+    fx.host().behavior.cancelInteraction(review.id);
+    assert.equal((await result).reason, 'review_not_approved');
+  });
+});
+
+test('Mailchimp stops before contacting a different audience, route, or origin', async t => {
+  for (const [name, response, category] of [
+    ['scope lost on redirect', { status: 302, location: '/unsub_confirm.html', html: '' }, 'reviewed_page_redirect_stopped'],
+    ['tracking redirect', { status: 302, location: `/track/click?${audienceQuery}`, html: '' }, 'reviewed_page_redirect_stopped'],
+    ['tenant redirect', { status: 302, location: mailchimpLink.replace('tenant.', 'other.'), html: '' }, 'reviewed_page_redirect_stopped'],
+    ['changed audience', { status: 200, html: mailchimpForm.replace('id=1234567890', 'id=9876543210') }, 'reviewed_form_stopped'],
+    ['broad form', { status: 200, html: mailchimpForm.replace('<button>', '<input type="hidden" name="all" value="1"><button>') }, 'reviewed_form_stopped'],
+    ['scripted form', { status: 200, html: mailchimpForm + '<script src="https://example.org"></script>' }, 'reviewed_form_unavailable'],
+    ['alternate POST', { status: 200, html: mailchimpForm.replace('/unsubscribe/post?', '/unsubscribe?') }, 'reviewed_form_stopped'],
+  ] as const) await t.test(name, async sub => {
+    const fx = fixture({ link: mailchimpLink, post: '', html: unsubscribeFooter(mailchimpLink), web: async () => response });
+    sub.after(fx.close);
+    const result = await fx.call();
+    assert.equal(result.reason, category);
+    assert.deepEqual(fx.requests, [mailchimpLink]);
+    assert.deepEqual(fx.posts, []);
+    assert.doesNotMatch(JSON.stringify([result, fx.host().inspection.logEntries]), /1234567890|abcdef1234|list-manage/);
+  });
+});
+
+test('provider recognition leaves broad, unsigned, and automated decisions gated', async t => {
+  for (const link of [mailchimpLink, ghostLink]) await t.test(new URL(link).hostname, async sub => {
+    const html = unsubscribeFooter(link);
+    const unattended = fixture({ link, post: '', html });
+    sub.after(unattended.close);
+    unattended.automation();
+    assert.equal((await unattended.call()).reason, 'unfamiliar_web_destination');
+    assert.deepEqual(unattended.requests, []);
+
+    const broad = fixture({ link, post: '', html: html + unsubscribeFooter(link, 'Unsubscribe from all emails') });
+    sub.after(broad.close);
+    assert.equal((await broad.call()).reason, 'reviewed_page_scope_unavailable');
+    assert.deepEqual(broad.requests, []);
+
+    for (const post of ['List-Unsubscribe=One-Click', 'malformed']) {
+      const rejected = fixture({ link, post, html, web: async () => ({ status: 200, html:
+        `<form action="${link.replaceAll('&', '&amp;')}" method="post"><button>Unsubscribe</button></form>` }) });
+      sub.after(rejected.close);
+      const pending = rejected.call();
+      const review = await rejected.interaction();
+      assert.deepEqual(rejected.requests, []);
+      rejected.host().behavior.submitInteraction(review.id, 'unsubscribe');
+      assert.equal((await pending).reason, 'reviewed_form_stopped');
+      assert.deepEqual(rejected.requests, [link]);
+      assert.deepEqual(rejected.posts, []);
+    }
+  });
+});
+
+test('Ghost does not follow redirects or repeat an uncertain POST', async t => {
+  for (const location of ['/unsubscribe/', 'https://other.ghost.io/']) await t.test(location, async sub => {
+    const fx = fixture({ link: ghostLink, post: '', html: unsubscribeFooter(ghostLink), web: async () =>
+      ({ status: 307, html: '', location }) });
+    sub.after(fx.close);
+    const result = await fx.call();
+    assert.equal(result.status, 'unverified');
+    assert.deepEqual(fx.posts, ['']);
+    await fx.reload();
+    assert.deepEqual(await fx.call(), result);
+    assert.deepEqual(fx.requests, [ghostLink]);
   });
 });

@@ -55,19 +55,13 @@ pass to the exact fields of the selected message. [Fastmail delivery](https://ww
 
 BB asks permission to use an eligible page when an ordinary unsubscribe link
 goes to a different website or BB can't establish a clear match with the
-sender's website. An explicitly requested interactive unsubscribe can use a
-recognized SendGrid group link without this site review. BB requires the direct
-`/asm/unsubscribe` route on `sendgrid.net`, `eu.sendgrid.net` or the
-`u<number>.ct.sendgrid.net` account host with a matching account ID, and
-SendGrid's one-list footer label on that exact link. Click tracking and
-custom-branded domains use the usual review. The hosted form must keep the
-original token, account, and any explicit group ID. BB stops on unknown form
-fields, a choice of subscriptions, or any broader action. Twilio documents the
-group behavior and default link infrastructure. Hosted HTML coverage was
-checked with synthetic forms.
-[Group Unsubscribes](https://www.twilio.com/docs/sendgrid/ui/sending-email/group-unsubscribes) ·
-[Unsubscribe Methods](https://help.twilio.com/articles/47438004361499) ·
-[Link branding](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/how-to-set-up-link-branding)
+sender's website. An explicitly requested interactive unsubscribe can skip
+the website review for a bounded SendGrid group, Mailchimp audience, or legacy
+Ghost(Pro) newsletter link when the exact message also supplies the required
+footer evidence. BB validates the selected form or newsletter action and
+preserves the original recipient and scope. The usual review remains available
+for other eligible URLs. See the [provider coverage inventory](provider-coverage.md)
+for the exact supported routes, sources, and exclusions.
 
 BB can also offer a review when a one-click check fails and
 the message supplies one clear HTTPS destination. A passing one-click check
