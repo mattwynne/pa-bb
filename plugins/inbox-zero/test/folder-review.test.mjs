@@ -77,6 +77,7 @@ function harness(cleanup) {
     find: async (_project, _session, id) => threads.has(id) ? id : undefined,
     matches: async (thread, _session, id) => thread === id && threads.has(id),
     parent: async () => 'review-parent',
+    parentArchiveTime: async () => null,
     promote: async () => true,
     archive: async () => 'archived',
     unarchive: async () => true,

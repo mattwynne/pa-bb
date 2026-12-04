@@ -10,7 +10,7 @@ Review the GTD destinations, check the actions you want, and select the archive 
 
 Use the conversation below the checklist for questions and follow-ups, or select **Open in BB** to continue in the same Personal thread. Ask for proposal changes there, then approve the current choices with the checklist button. Review asks for fresh approval if the email changes before execution. The session thread groups the email conversations. Review archives a conversation after its decision completes and keeps unresolved conversations available in **Results**.
 
-**Stop** stops screening, preparation, and skimming, cancels unsent decisions, and lets any in-flight archive or running decision settle. **Resume** continues the stopped review. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
+**Stop** stops screening, preparation, and skimming, cancels unsent decisions, and lets any in-flight archive or running decision settle. Archiving the active **Inbox Zero Review** parent in BB also stops the review. BB may interrupt agent turns when it archives their threads. Select **Resume** to continue the same review and reopen its parent and pending email threads as needed. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
 
 Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_stop` and `inbox_review_resume` for the same operations. Only start a live review or queue a decision at the user's request.
 

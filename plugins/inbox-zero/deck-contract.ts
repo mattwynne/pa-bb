@@ -95,7 +95,7 @@ const view = z.object({
   revision: z.number(),
   session: z.object({
     id, scope, folder: z.string(), phase: z.enum(['active', 'stopped', 'complete']),
-    parentThreadId: z.string().optional(), archivePending: z.literal(true).optional(),
+    parentThreadId: z.string().optional(), archivePending: z.literal(true).optional(), stoppedByArchive: z.literal(true).optional(),
     current: mailId.nullable(), rows: z.array(row), lane: z.object({ conversationId: mailId, kind: z.enum(['decision', 'question']) }).nullable(),
     reviewed: z.number().int().nonnegative(),
     progress: z.object({

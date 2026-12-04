@@ -35,6 +35,7 @@ type Session = {
   queue: Task[]; lane?: Lane; results: Result[]; accepted: string[];
   bindings?: Record<string, string>;
   parentThreadId?: string | null;
+  parentArchive?: { at: number; stopped?: true };
   discovery?: Discovery;
   startup?: CleanupProgress;
   inbox?: boolean;
@@ -49,6 +50,7 @@ export type DeckPorts = {
   membership(scope: Scope, emailIds: string[]): Promise<z.output<typeof reviewMetadata>['rows']>;
   find(projectId: string, sessionId: string, conversationId: string): Promise<string | undefined>;
   parent(projectId: string, sessionId: string, launch: boolean): Promise<string | undefined>;
+  parentArchiveTime(threadId: string): Promise<number | null>;
   spawn(projectId: string, sessionId: string, conversationId: string, prompt: string, subject: string, parentThreadId?: string): Promise<string>;
   promote(threadId: string, sessionId: string, conversationId: string, parentThreadId?: string, chatRequestId?: string): Promise<boolean>;
   archive(threadId: string, sessionId: string, conversationId: string): Promise<'archived' | 'busy' | 'dependent' | 'unconfirmed'>;
@@ -77,6 +79,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   let disposed = false;
   let working: Promise<void> | undefined;
   let starting = false;
+  let resuming: AbortController | undefined;
+  let parentReadFailed = false;
   let unavailableParent: string | undefined;
   let scan: { controller: AbortController; done: Promise<void> } | undefined;
   let retryScanAt = 0;
@@ -126,6 +130,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return { revision, session: {
       id: session.id, scope: session.scope, folder: session.folder, current, phase: session.phase,
       ...(session.parentThreadId ? { parentThreadId: session.parentThreadId } : {}),
+      ...(session.parentArchive?.stopped ? { stoppedByArchive: true as const } : {}),
       ...(session.items.some(item => item.archivePending) ? { archivePending: true as const } : {}),
       reviewed: discovery ? reviewed.reduce((sum, item) => sum + item.emailIds.length, 0) : reviewed.length,
       ...(session.startup ? { startup: { ...session.startup, settling: Boolean(cleanupRun && session.phase === 'stopped') } } : {}),
@@ -193,7 +198,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function start(input: Scope) {
     const prior = store.read().session;
-    if (starting || cleanupRun || prior?.phase === 'active' || prior?.lane || prior?.queue.length || prior?.items.some(item => item.phase === 'preparing' || item.archivePending))
+    if (starting || resuming || cleanupRun || prior?.phase === 'active' || prior?.lane || prior?.queue.length || prior?.items.some(item => item.phase === 'preparing' || item.archivePending))
       throw new DeckError('Finish or stop the current session before starting another.');
     starting = true;
     const before = new Date().toISOString();
@@ -222,6 +227,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           throw new DeckError('This request belongs to a different submission.');
         return;
       }
+      if (session.parentArchive?.stopped) throw new DeckError('Resume the session before submitting another decision or question.');
       const item = lookup(session, input.conversationId);
       if (!item?.threadId || item.phase !== 'ready') throw new DeckError('This conversation is not ready.');
       const previous = latest(session, item.conversationId);
@@ -284,43 +290,105 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return submit(input);
   }
 
-  function stop(input: { sessionId: string; stopExecution?: true }) {
-    update(state => {
-      const session = checked(state, input.sessionId);
-      session.phase = 'stopped';
-      session.queue = [];
-      if (session.lane) {
-        session.lane.cancelQueued = true;
-        if (input.stopExecution) {
-          session.lane.stopTurn = true;
-          session.lane.interrupted = true;
-        }
-      }
-    });
+  function markStopped(session: Session, interrupt?: true) {
+    session.phase = 'stopped';
+    session.queue = [];
+    if (!session.lane) return;
+    session.lane.cancelQueued = true;
+    if (interrupt) {
+      session.lane.stopTurn = true;
+      session.lane.interrupted = true;
+    }
+  }
+
+  function drain(interrupt?: true) {
+    resuming?.abort();
     scan?.controller.abort();
     cleanupRun?.controller.abort();
-    if (input.stopExecution) execution?.controller.abort();
+    if (interrupt) execution?.controller.abort();
     wake();
+  }
+
+  function stop(input: { sessionId: string; stopExecution?: true }) {
+    update(state => markStopped(checked(state, input.sessionId), input.stopExecution));
+    drain(input.stopExecution);
     return view();
   }
 
-  function resume({ sessionId }: { sessionId: string }) {
+  function parentArchived(threadId: string, at: number) {
+    const session = store.read().session;
+    if (disposed || session?.parentThreadId !== threadId || session.phase === 'complete' ||
+        (session.parentArchive && session.parentArchive.at >= at)) return;
     update(state => {
-      const session = checked(state, sessionId);
-      if (session.phase !== 'stopped' || cleanupRun || session.lane || session.items.some(item => item.phase === 'preparing'))
-        throw new DeckError('Wait for stopped or running work to settle before resuming.');
-      session.phase = 'active';
-      if (session.startup && ['rules', 'folder', 'screening'].includes(session.startup.stage)) {
-        rules = undefined;
-        session.startup.stage = 'rules';
-      }
-      for (const item of session.items) {
-        if (!item.preparationStopped) continue;
-        item.phase = 'waiting';
-        delete item.preparationStopped;
-        delete item.detail;
-      }
+      const current = checked(state, session.id);
+      current.parentArchive = { at, stopped: true };
+      markStopped(current);
     });
+    drain();
+  }
+
+  async function reconcileParent(session: Session, attempt?: AbortController) {
+    if (!session.parentThreadId || session.phase === 'complete') return;
+    const at = await ports.parentArchiveTime(session.parentThreadId);
+    if (at !== null && resuming === attempt) parentArchived(session.parentThreadId, at);
+    return at;
+  }
+
+  async function resume({ sessionId }: { sessionId: string }) {
+    let session = checked(store.read(), sessionId);
+    if (starting || resuming || session.phase !== 'stopped' || scan || cleanupRun || session.lane ||
+        session.items.some(item => item.phase === 'preparing'))
+      throw new DeckError('Wait for stopped or running work to settle before resuming.');
+    const attempt = new AbortController();
+    resuming = attempt;
+    const checkResume = () => {
+      if (disposed || attempt.signal.aborted) throw new DeckError('The review stopped while reopening. Refresh it before trying again.');
+    };
+    try {
+      if (session.parentThreadId === null) session = await ensureParent(session);
+      if (session.parentThreadId) {
+        const parent = session.parentThreadId;
+        const at = await ports.parentArchiveTime(parent);
+        checkResume();
+        if (at !== null) {
+          // This archive may have happened before the event listener was loaded.
+          if (!session.parentArchive || session.parentArchive.at < at) {
+            update(state => { checked(state, sessionId).parentArchive = { at, stopped: true }; });
+            session = checked(store.read(), sessionId);
+          }
+          if (!await ports.unarchive(parent)) throw new DeckError('Could not reopen the Inbox Zero Review thread. Try Resume again.');
+        }
+        if (session.parentArchive?.stopped) {
+          // BB cascades archive to descendants. Reopen only verified threads with work left.
+          for (const item of session.items) {
+            checkResume();
+            if (!item.threadId || !actionable(session, item) || item.phase === 'blocked' && !item.preparationStopped) continue;
+            if (await ports.matches(item.threadId, sessionId, item.conversationId) &&
+                (await ports.state(item.threadId)).archived) {
+              checkResume();
+              if (!await ports.unarchive(item.threadId)) throw new DeckError('Could not reopen a pending email thread. Try Resume again.');
+            }
+          }
+          if (await reconcileParent(session, attempt) != null) throw new DeckError('The Inbox Zero Review thread was archived again. Try Resume again.');
+        }
+      }
+      checkResume();
+      update(state => {
+        const current = checked(state, sessionId);
+        current.phase = 'active';
+        if (current.parentArchive) delete current.parentArchive.stopped;
+        if (current.startup && ['rules', 'folder', 'screening'].includes(current.startup.stage)) {
+          rules = undefined;
+          current.startup.stage = 'rules';
+        }
+        for (const item of current.items) {
+          if (!item.preparationStopped) continue;
+          item.phase = 'waiting';
+          delete item.preparationStopped;
+          delete item.detail;
+        }
+      });
+    } finally { resuming = undefined; }
     wake();
     return view();
   }
@@ -672,7 +740,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (host?.busy || host?.owned.length) return;
     update(state => {
       const current = lookup(checked(state, session.id), item.conversationId)!;
-      if (current.card && !host?.failed) current.phase = 'ready';
+      if (current.card && (!host?.failed || host.archived && state.session?.parentArchive?.stopped)) current.phase = 'ready';
       else {
         current.phase = 'blocked';
         if (threadId && state.session?.phase === 'stopped') current.preparationStopped = true;
@@ -712,7 +780,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         refreshCard(lookup(current, task.conversationId)!);
         return;
       }
-      if (task.cancelled && !task.began) return;
+      if (!task.began && (task.cancelled || current.parentArchive?.stopped)) return;
       const result = task.report ?? {
         status: 'needs_you',
         sentence: 'The thread ended without a report. Check its effects before sending another decision.',
@@ -841,14 +909,28 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   async function tick() {
-    const snapshot = store.read().session;
+    let snapshot = store.read().session;
+    if (!snapshot || disposed) return;
+    if (!resuming && snapshot.parentThreadId === null) snapshot = await ensureParent(snapshot);
+    let parentVerified = true;
+    if (!resuming) {
+      try {
+        await reconcileParent(snapshot);
+        parentReadFailed = false;
+      } catch {
+        if (!parentReadFailed && !disposed) ports.diagnose('review_parent_archive_state', 'unavailable');
+        parentReadFailed = true;
+        parentVerified = false;
+      }
+    }
+    snapshot = store.read().session;
     if (!snapshot || disposed) return;
     const tasks = snapshot.items.filter(item => item.phase === 'preparing')
       .map(item => settlePreparation(snapshot, item).catch(() => ports.diagnose('prepare_reconcile', 'unavailable')));
     if (snapshot.lane) tasks.push(settleLane(snapshot, snapshot.lane).catch(() => ports.diagnose('execution_reconcile', 'unavailable')));
     await Promise.all(tasks);
     const readySession = store.read().session;
-    if (!readySession || disposed) return;
+    if (!readySession || disposed || !parentVerified) return;
     if (cleanBeforeCards(readySession)) return;
     scanFolder(readySession);
     if (readySession.startup?.stage === 'first_card' && currentOf(readySession))
@@ -856,6 +938,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (readySession.discovery?.total === null) return;
     const hasThreads = readySession.items.some(item => item.threadId || readySession.phase === 'active' && actionable(readySession, item));
     const grouped = hasThreads && readySession.phase !== 'complete' ? await ensureParent(readySession) : readySession;
+    if (!readySession.parentThreadId && !resuming) await reconcileParent(grouped);
     if (disposed || store.read().session?.id !== grouped.id) return;
     await Promise.all(grouped.items.filter(item => item.threadId && !item.visible && item.phase !== 'preparing')
       .map(item => promoteThread(grouped, item).catch(() => ports.diagnose('review_thread_promote', 'unavailable'))));
@@ -900,7 +983,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return working;
   }
 
-  return { view, start, stop, resume, submit, submitCurrent, publish, revise, grant, finish, owns, wake, relatedOriginal,
+  return { view, start, stop, parentArchived, resume, submit, submitCurrent, publish, revise, grant, finish, owns, wake, relatedOriginal,
     async dispose() {
       disposed = true;
       scan?.controller.abort();

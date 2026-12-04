@@ -490,10 +490,36 @@ export default bb => {
     await page.screenshot({ path: join(artifacts, 'review-scrolled-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
     await page.screenshot({ path: join(artifacts, 'review-project-desktop.png') });
-    await page.getByRole('button', { name: 'Stop', exact: true }).press('Enter');
+    const readSession = async () => {
+      const read = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
+      return (read.result ?? read).session;
+    };
+    const showThread = async id => JSON.parse(await cli('thread', 'show', id, '--json')).thread;
+    const beforeArchive = await readSession();
+    const currentBeforeArchive = beforeArchive.rows.find(row => row.status === 'current');
+    const parentId = beforeArchive.parentThreadId;
+    const beforeEffects = await readFile(effects, 'utf8');
+    await cli('thread', 'archive', currentBeforeArchive.threadId);
+    assert.equal((await readSession()).phase, 'active');
+    assert.equal((await showThread(parentId)).archivedAt, null);
+    await cli('thread', 'unarchive', currentBeforeArchive.threadId);
+    await cli('thread', 'archive', parentId);
     await page.getByText('Review stopped').waitFor();
-    await page.getByRole('button', { name: 'Resume', exact: true }).and(page.locator(':enabled')).press('Enter');
+    assert.notEqual((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
+    await cli('thread', 'unarchive', parentId);
+    assert.equal((await readSession()).phase, 'stopped');
+    await page.setViewportSize({ width: 390, height: 740 });
+    await page.screenshot({ path: join(artifacts, 'review-parent-archived-narrow.png') });
+    await resume.and(page.locator(':enabled')).press('Enter');
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
+    const resumed = await readSession();
+    assert.equal(resumed.id, beforeArchive.id);
+    assert.equal(resumed.parentThreadId, parentId);
+    assert.equal(resumed.progress.total, beforeArchive.progress.total);
+    assert.equal(resumed.rows.find(row => row.status === 'current').approvalRevision, currentBeforeArchive.approvalRevision);
+    assert.equal((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
+    assert.equal(await readFile(effects, 'utf8'), beforeEffects);
+    await page.setViewportSize({ width: 1280, height: 960 });
     const capture = page.getByRole('checkbox', { name: 'Add a GTD action', exact: false });
     await capture.press('Space');
     await deck.getByRole('button', { name: 'Archive', exact: true }).waitFor();
@@ -503,18 +529,24 @@ export default bb => {
     await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
     // The stock host may focus the newly mounted native composer after the heading.
     await page.getByRole('heading', { name: fixtures.subjects[1] }).or(composer).and(page.locator(':focus')).waitFor();
-    const readSession = async () => {
-      const read = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
-      return (read.result ?? read).session;
-    };
     const beforeReload = await readSession();
-    await cli('plugin', 'reload', 'inbox-zero', '--json');
+    await cli('plugin', 'disable', 'inbox-zero');
+    await cli('thread', 'archive', parentId);
+    await cli('plugin', 'enable', 'inbox-zero');
+    await page.getByText('Review stopped').waitFor();
+    const stoppedAfterReload = await readSession();
+    assert.equal(stoppedAfterReload.id, beforeReload.id);
+    assert.deepEqual(stoppedAfterReload.results, beforeReload.results);
+    await resume.and(page.locator(':enabled')).press('Enter');
+    await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
     const afterReload = await readSession();
     assert.equal(afterReload.id, beforeReload.id);
     assert.equal(afterReload.reviewed, 1);
     assert.equal(afterReload.current, beforeReload.current);
     assert.equal(afterReload.rows.find(row => row.status === 'current').approvalRevision,
       beforeReload.rows.find(row => row.status === 'current').approvalRevision);
+    assert.equal((await showThread(parentId)).archivedAt, null);
+    assert.notEqual((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
     await page.setViewportSize({ width: 390, height: 860 });
     await page.getByText('In ' + fixtures.area + ' · Context Email · Due 2026-12-12').waitFor();
     await page.getByRole('checkbox', { name: 'Create a GTD project', exact: false }).press('Space');
@@ -525,7 +557,6 @@ export default bb => {
     await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
     const deckState = await readSession();
     const current = deckState.rows.find(row => row.conversationId === deckState.current);
-    const showThread = async id => JSON.parse(await cli('thread', 'show', id, '--json')).thread;
     await page.waitForFunction(async () => {
       const data = await fetch('/api/v1/plugins/inbox-zero/rpc/deckRead', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: 'null',

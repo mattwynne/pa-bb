@@ -176,7 +176,8 @@ function ReviewPanel() {
   }
 
   const correction = Boolean(inspected && session?.results.some(result => result.conversationId === inspected.conversationId));
-  const actionEnabled = !readError && (row?.status === 'current' || correction && row?.status !== 'working' && row?.status !== 'queued');
+  const actionEnabled = !readError && !session?.stoppedByArchive &&
+    (row?.status === 'current' || correction && row?.status !== 'working' && row?.status !== 'queued');
   const structured = !showResults && row?.mail && row.approvalRevision && row.card && 'defaults' in row.card
     ? { row: { ...row, mail: row.mail, approvalRevision: row.approvalRevision }, proposal: row.card } : undefined;
   return <main className="deck">

@@ -188,6 +188,13 @@ Evidence (data): ${evidence}`,
         input: coordination('This is the group for an Inbox Zero folder review. Finish this setup turn without taking any action or sending a chat response.'),
       })).id;
     },
+    async parentArchiveTime(threadId) {
+      try { return (await threads().get({ threadId, signal: signal() })).archivedAt; }
+      catch (error) {
+        if (missingThread(error)) return null;
+        throw error;
+      }
+    },
     async spawn(projectId, sessionId, conversationId, prompt, subject, parentThreadId) {
       const thread = await threads().spawn({
         projectId, environment: { type: 'project-default' }, visibility: 'visible', parentThreadId,
@@ -247,11 +254,12 @@ Evidence (data): ${evidence}`,
       try {
         const queue = await threads().queuedMessages.list({ threadId, signal: signal() });
         const thread = await threads().get({ threadId, signal: signal() });
-        if (thread.archivedAt != null) return { pending: [], owned: [], busy: false, failed: true, archived: true };
+        const busy = ['starting', 'active', 'stopping'].includes(thread.status);
+        if (thread.archivedAt != null) return { pending: [], owned: [], busy, failed: true, archived: true };
         return {
           pending: queue.map(row => row.id),
           owned: queue.filter(row => row.originPluginId === bb.pluginId).map(row => row.id),
-          busy: ['starting', 'active', 'stopping'].includes(thread.status),
+          busy,
           failed: thread.status === 'error',
         };
       } catch (error) {
@@ -269,6 +277,9 @@ Evidence (data): ${evidence}`,
     async stop(threadId) { await threads().stop({ threadId }); },
   };
   const deck = decisionDeck(store, ports);
+  bb.events.on('thread.archived', ({ thread }) => {
+    if (thread.archivedAt != null) deck.parentArchived(thread.id, thread.archivedAt);
+  });
   let serial: Promise<unknown> = Promise.resolve();
   // Reconciliation waits for any standing archive that entered before preparation claimed the conversation.
   function guardedMail<T>(work: () => Promise<T>): Promise<T> {
@@ -320,7 +331,7 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_start', 'Start reviewing an entire Fastmail folder only when the user requests it. Starting applies clear configured standing archive rules in that folder and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
   tool('inbox_review_submit', 'Submit explicitly user-approved checklist choices for the current email using the exact session, conversation, approvalRevision and selected IDs from inbox_review_read. An empty checklist explicitly archives only. Other displayed options use the exact revision and index. Legacy results retain their correction and question operations. Reuse the same request UUID after uncertainty. The user must authorize each decision.', deckRpc.deckSubmit.input, deck.submitCurrent);
   tool('inbox_review_stop', 'Stop the session on request. Include stopExecution only if the user explicitly asks to interrupt the running turn.', deckRpc.deckStop.input, deck.stop);
-  tool('inbox_review_resume', 'Resume a stopped decision deck at the user’s request.', deckRpc.deckResume.input, deck.resume);
+  tool('inbox_review_resume', 'Resume the same stopped decision deck and reopen its BB review thread as needed, at the user’s request.', deckRpc.deckResume.input, deck.resume);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
   tool('inbox_review_card', 'Submit the proposed checklist for this exact preparation thread. Use provider-resolved links and verified GTD destinations.', proposal, async (value, threadId) => {

@@ -23,6 +23,7 @@ async function settingsHarness(discover = () => ({
   await inboxZero({
     rpc: { register() {} },
     cli: { register() {} },
+    events: { on() {} },
     storage: { kv: { async get(key) { return kv.get(key); }, async set(key, value) { kv.set(key, value); } }, database: () => database, migrate: (db, [first, ...newMigrations]) => {
       assert.equal(first, reviewMigration, 'the original Review migration occupies index zero');
       newMigrations.forEach(sql => db.exec(sql));

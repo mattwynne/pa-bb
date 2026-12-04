@@ -43,6 +43,7 @@ function setup(world) {
       return thread?.id;
     },
     parent: async () => 'review-parent',
+    parentArchiveTime: async () => null,
     promote: async () => true,
     archive: async () => 'archived',
     unarchive: async () => true,

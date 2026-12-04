@@ -176,6 +176,7 @@ function deckFixture(f) {
   let saved = { revision: 0, session: null };
   const store = { read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } };
   const threads = new Map();
+  const archivedThreads = new Map();
   const prompts = [];
   const archives = [];
   const promotions = [];
@@ -191,12 +192,14 @@ function deckFixture(f) {
     membership: async (_scope, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
     find: async (_project, _session, conversation) => threads.has(conversation) ? conversation : undefined,
     parent: async () => 'review-parent',
+    parentArchiveTime: async thread => archivedThreads.get(thread) ?? null,
     promote: async (...arguments_) => { promotions.push(arguments_); return true; },
     archive: async (...arguments_) => { archives.push(arguments_); return 'archived'; },
-    unarchive: async () => true,
+    unarchive: async thread => { archivedThreads.delete(thread); return true; },
     spawn: async (_project, _session, conversation) => { threads.set(conversation, false); return conversation; },
     matches: async (thread, _session, conversation) => thread === conversation && threads.has(thread),
-    state: async thread => ({ busy: threads.get(thread), pending: [], owned: [] }),
+    state: async thread => ({ busy: threads.get(thread), pending: [], owned: [],
+      ...(archivedThreads.has(thread) ? { archived: true, failed: true } : {}) }),
     send: async (thread, prompt) => { prompts.push({ thread, prompt }); threads.set(thread, true); },
     cancel: async () => assert.fail('Unexpected cancellation'),
     stop: async thread => { threads.set(thread, false); },
@@ -216,8 +219,97 @@ function deckFixture(f) {
     return submission.parse({ sessionId: session.id, conversationId: row.conversationId,
       approvalRevision: row.approvalRevision, requestId: randomUUID(), selected: ['action'], ...fields, ...overrides });
   };
-  return { deck, ready, view, input, threads, prompts, store, archives, promotions };
+  return { deck, ready, view, input, threads, prompts, store, archives, promotions, archivedThreads, ports };
 }
+
+test('archive stops only the bound parent and allows an authorized checklist to drain', async () => {
+  const f = fixture();
+  const { deck, ready, input, view, store, archivedThreads } = deckFixture(f);
+  await ready();
+  const before = view();
+  deck.parentArchived('old-parent', 1);
+  deck.parentArchived('T1', 2);
+  assert.equal(view().phase, 'active');
+  const capture = Promise.withResolvers();
+  f.outcomes.waitAtCapture = capture.promise;
+  const approved = input({ kind: 'checklist' });
+  await deck.submitCurrent(approved);
+  await deck.wake();
+  await setImmediate();
+  assert.deepEqual(operationNames(f), ['changeNoteAction']);
+  const pending = input({ kind: 'checklist' });
+  deck.submit(pending);
+  archivedThreads.set(before.parentThreadId, 3);
+  archivedThreads.set('T2', 3);
+  deck.parentArchived(before.parentThreadId, 3);
+  assert.equal(view().phase, 'stopped');
+  assert.equal(view().stoppedByArchive, true);
+  assert.equal(view().lane.conversationId, 'T1');
+  assert.equal(store.read().session.queue.length, 0);
+  assert.throws(() => deck.submit({ ...pending, requestId: randomUUID() }), /Resume the session/);
+  await assert.rejects(deck.resume({ sessionId: before.id }), /settle before resuming/);
+  capture.resolve();
+  await setImmediate();
+  await deck.wake();
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'inboxZeroArchive']);
+  assert.equal(f.operations.at(-1)[1].emailId, 'M1');
+  assert.equal(view().results[0].requestId, approved.requestId);
+  assert.equal(view().results[0].status, 'done');
+  const stopped = store.read();
+  deck.parentArchived(before.parentThreadId, 3);
+  assert.deepEqual(store.read(), stopped);
+  await deck.resume({ sessionId: before.id });
+  deck.parentArchived(before.parentThreadId, 3);
+  assert.equal(view().phase, 'active');
+  assert.equal(view().current, 'T2');
+  assert.equal(archivedThreads.size, 0);
+  assert.equal(view().rows[1].approvalRevision, pending.approvalRevision);
+  await deck.dispose();
+});
+
+test('a new archive during Resume keeps the same review stopped', async () => {
+  const f = fixture();
+  const { deck, ready, view, ports, archivedThreads } = deckFixture(f);
+  await ready();
+  const { id, parentThreadId } = view();
+  archivedThreads.set(parentThreadId, 1);
+  await deck.wake(); // Recover a host archive that supplied no event.
+  assert.equal(view().phase, 'stopped');
+  const unarchive = ports.unarchive;
+  ports.unarchive = async thread => {
+    await unarchive(thread);
+    archivedThreads.set(thread, 2);
+    deck.parentArchived(thread, 2);
+    return true;
+  };
+  await assert.rejects(deck.resume({ sessionId: id }), /archived again|stopped while reopening/);
+  assert.equal(view().phase, 'stopped');
+  ports.unarchive = unarchive;
+  await deck.resume({ sessionId: id });
+  assert.equal(view().current, 'T1');
+  assert.deepEqual(f.operations, []);
+  await deck.dispose();
+});
+
+test('unavailable parent state defers dispatch and logs a bounded diagnostic', async () => {
+  const f = fixture();
+  const { deck, ready, input, view, ports, archivedThreads } = deckFixture(f);
+  await ready();
+  const parentArchiveTime = ports.parentArchiveTime;
+  ports.parentArchiveTime = async () => { throw new Error('synthetic private thread content'); };
+  deck.submit(input({ kind: 'checklist' }));
+  await deck.wake();
+  await deck.wake();
+  assert.deepEqual(f.operations, []);
+  assert.deepEqual(f.diagnostics, [['review_parent_archive_state', 'unavailable']]);
+  archivedThreads.set(view().parentThreadId, 1);
+  ports.parentArchiveTime = parentArchiveTime;
+  await deck.wake();
+  assert.equal(view().phase, 'stopped');
+  assert.equal(view().current, null);
+  assert.deepEqual(f.operations, []);
+  await deck.dispose();
+});
 
 test('native proposal edits keep the card current and invalidate its old approval', async () => {
   const f = fixture();
