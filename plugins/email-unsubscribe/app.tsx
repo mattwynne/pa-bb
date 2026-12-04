@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { definePluginApp, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
-import { pageReviewApproval, pageReviewPayload, pageReviewRenderer } from './page-review-contract.ts';
+import { listChoiceApproval, pageReviewApproval, pageReviewPayload, pageReviewRenderer, recoveryApproval } from './page-review-contract.ts';
 import './app.css';
 
 function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const review = pageReviewPayload.safeParse(interaction.payload).data;
+  const recovery = review?.step?.kind === 'recovery';
+  const choice = review?.step?.kind === 'list_choice' ? review.step : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   async function respond(accept: boolean) {
@@ -12,7 +14,7 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
     setBusy(true);
     setError(false);
     try {
-      if (accept) await submit(pageReviewApproval);
+      if (accept && review) await submit(choice ? listChoiceApproval : recovery ? recoveryApproval : pageReviewApproval);
       else await cancel();
     } catch {
       setError(true);
@@ -22,8 +24,12 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
 
   return <div className="unsubscribe-page-review">
     {review ? <>
-      <p>{review.relationship === 'different' ? 'This email’s unsubscribe link goes to a different website.'
-        : 'BB couldn’t verify this email’s unsubscribe link.'} Do you want BB to use it to unsubscribe you?</p>
+      {recovery ? <p>BB visited this website and stopped before sending the form. The visit itself may have changed your subscription.
+        Do you want BB to visit again and unsubscribe from this list if it can?</p>
+        : choice ? <p>The site asks you to choose a list. BB matched this email to option {choice.position}
+          {choice.label ? <> <strong>“{choice.label}”</strong></> : null}. Unsubscribe from that list?</p>
+        : <p>{review.relationship === 'different' ? 'This email’s unsubscribe link goes to a different website.'
+          : 'BB couldn’t verify this email’s unsubscribe link.'} Do you want BB to use it to unsubscribe you?</p>}
       {(review.senderSite || review.destinationSite) && <dl className="unsubscribe-page-sites">
         {review.senderSite && review.senderSite !== review.destinationSite && <div><dt>Sender’s site</dt><dd>{review.senderSite}</dd></div>}
         {review.destinationSite && <div><dt>Unsubscribe site</dt><dd>{review.destinationSite}</dd></div>}
@@ -39,7 +45,7 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
     <div className="unsubscribe-page-actions">
       <button type="button" disabled={busy} onClick={() => void respond(false)}>Skip</button>
       {review && <button type="button" className="unsubscribe-page-primary" disabled={busy}
-        onClick={() => void respond(true)}>Unsubscribe</button>}
+        onClick={() => void respond(true)}>{choice ? 'Unsubscribe from this list' : recovery ? 'Visit again and unsubscribe' : 'Unsubscribe'}</button>}
     </div>
     {error && <p role="alert">BB couldn’t submit your choice. Check whether this review is still open before trying again.</p>}
   </div>;

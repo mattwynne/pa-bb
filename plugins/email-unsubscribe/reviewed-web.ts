@@ -1,4 +1,5 @@
 import { getDomain } from 'tldts';
+import { formDiagnostics, recipientFields, type FormDiagnostics } from './form-diagnostics.ts';
 import { exactSenderSite, inspectPage, listFields, normalizeField, type renderMessage } from './message.ts';
 import type { PageReview } from './page-review-contract.ts';
 import { keepsHostedFields, keepsHostedPath, type HostedRoute } from './provider-web.ts';
@@ -15,7 +16,7 @@ export function reviewTarget(message: Message) {
   return link && !message.broaderLinks.has(link) ? httpsTarget(link) : null;
 }
 
-export function pageReview(message: Message, url: URL): PageReview {
+export function pageReview(message: Message, url: URL, step: PageReview['step']): PageReview {
   const senderHost = message.fromHost ?? null;
   const destinationHost = url.hostname;
   const relationship = senderHost && senderHost !== destinationHost ? 'different'
@@ -25,7 +26,7 @@ export function pageReview(message: Message, url: URL): PageReview {
   const destinationDomain = domain(destinationHost);
   const sharedDomain = relationship === 'different' && senderDomain === destinationDomain;
   const short = (host: string | null) => host && host.length <= 48 && !/(?:^|\.)xn--/.test(host) ? host : null;
-  return { relationship, senderHost, destinationHost,
+  return { relationship, senderHost, destinationHost, ...(step ? { step } : {}),
     senderSite: short(sharedDomain ? senderHost : senderDomain ?? senderHost),
     destinationSite: short(sharedDomain ? destinationHost : destinationDomain ?? destinationHost) };
 }
@@ -81,12 +82,18 @@ function preservedSelectors(expected: URLSearchParams, actual: URLSearchParams) 
     (key !== 'scope' && !listFields.test(normalizeField(key))) || actual.get(key) === value);
 }
 
-function formRequest(form: Form, initial: URL, current: URL, listId?: string, hosted?: HostedRoute) {
+function formRequest(form: Form, initial: URL, current: URL, listId?: string, hosted?: HostedRoute, recipient?: string) {
   const action = new URL(form.target);
   const fields = [...form.fields];
   const isPost = form.method === 'post';
-  if (fields.some(([key]) => personalFields.test(normalizeField(key)))) return 'personal_fields';
   const submitted = new URLSearchParams(isPost ? [...action.searchParams, ...fields] : fields);
+  const personal = [...action.searchParams, ...fields].filter(([key]) => personalFields.test(normalizeField(key)));
+  if (personal.length) {
+    const [key, value] = personal[0]!;
+    const evidence = formDiagnostics('personal_fields', initial, submitted, form.method, action, listId, recipient, hosted);
+    if (personal.length !== 1 || !isPost || action.searchParams.has(key) || !recipientFields.test(normalizeField(key)) || !value ||
+        evidence.recipientMatch !== 'matched' || evidence.tokenMatch !== 'matched') return 'personal_fields';
+  }
   const issue = pathScopeIssue(action, initial, listId) ?? listScopeIssue(submitted, initial, listId, hosted) ??
     (!isPost && listScopeIssue(action.searchParams, initial, listId, hosted));
   if (issue) return issue;
@@ -109,16 +116,19 @@ function confirmsRemoval(page: WebResponse, inspected: ReturnType<typeof inspect
 }
 
 export async function completeReviewedUnsubscribe(initial: URL, listId: string | undefined,
-  web: WebRequest, failure: Failure, signal: AbortSignal, hosted?: HostedRoute): Promise<Result> {
+  web: WebRequest, failure: Failure, signal: AbortSignal, hosted?: HostedRoute, review?: {
+    recipient?: string; chooseList?: (choice: NonNullable<Form['choice']>) => Promise<AbortSignal | undefined>;
+  }): Promise<Result> {
   let url = initial;
   const visited = new Set([url.href]);
   let opened = false;
   let submitting = false;
   let submittedRequest = false;
   const confirmed: Result = { status: 'confirmed', method, reason: 'sender_confirmed' };
-  function stopped(reason: string, explanation: string, status: Result['status'] = 'unverified', detail?: string): Result {
+  function stopped(reason: string, explanation: string, status: Result['status'] = 'unverified', detail?: string,
+    evidence?: FormDiagnostics): Result {
     failure(method, detail ? `${reason} ${detail}` : reason);
-    return { status, method, reason, guidance: `${explanation} ${manualGuidance}` };
+    return { status, method, reason, guidance: `${explanation} ${manualGuidance}`, ...(evidence ? { formDiagnostics: evidence } : {}) };
   }
   try {
     const issue = pathScopeIssue(initial, initial, listId) ?? listScopeIssue(initial.searchParams, initial, listId, hosted);
@@ -140,18 +150,34 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
       return stopped('reviewed_page_blocked', 'The site requires a sign-in or a security check that BB couldn’t complete.');
     if (page.status < 200 || page.status >= 300)
       return stopped('reviewed_page_unavailable', 'The site didn’t return an unsubscribe page.');
-    const inspected = inspectPage(page.html, url, undefined, true);
+    const inspected = inspectPage(page.html, url, undefined, true, review && {
+      recipient: review.chooseList ? review.recipient : undefined, listId, initial, chooseList: Boolean(review.chooseList),
+    });
     if (confirmsRemoval(page, inspected)) return confirmed;
     if (inspected.kind === 'blocked')
       return stopped('reviewed_page_blocked', 'The site requires a sign-in or a security check that BB couldn’t complete.');
-    if (inspected.kind !== 'form' || page.status !== 200)
-      return stopped('reviewed_form_unavailable', 'BB couldn’t find a clear way to unsubscribe from just this list on the page.',
-        'unverified', page.status === 200 && inspected.kind === 'browser' ? inspected.formIssue : 'unexpected_page');
-    const form = formRequest(inspected, initial, url, listId, hosted);
-    if (typeof form === 'string' || (form.body === undefined && visited.has(form.url.href)))
+    if (inspected.kind !== 'form' || page.status !== 200) {
+      const rule = page.status === 200 && inspected.kind === 'browser' ? inspected.formIssue : 'unexpected_page';
+      const evidence = inspected.kind === 'browser' ? inspected.evidence : inspected.kind === 'form' ? inspected : undefined;
+      const explanation = 'BB couldn’t find a clear way to unsubscribe from just this list on the page.';
+      return stopped('reviewed_form_unavailable', rule === 'active_content' ?
+        `${explanation} The page uses active content, and BB couldn’t keep a browser visit limited to this list.` : explanation,
+        'unverified', rule, evidenceFor(rule, evidence));
+    }
+    const form = formRequest(inspected, initial, url, listId, hosted, review?.chooseList ? review.recipient : undefined);
+    if (typeof form === 'string' || (form.body === undefined && visited.has(form.url.href))) {
+      const rule = typeof form === 'string' ? form : 'repeated_get';
       return stopped('reviewed_form_stopped', 'BB couldn’t tell whether the form would unsubscribe you from just this list on this website.',
-        'unverified', typeof form === 'string' ? form : 'repeated_get');
+        'unverified', rule, evidenceFor(rule, inspected));
+    }
 
+    if (inspected.choice) {
+      const approved = await review?.chooseList?.(inspected.choice);
+      if (!approved) return stopped('reviewed_form_choice_skipped', 'BB stopped before submitting the form for that list.');
+      signal = approved;
+    }
+
+    signal.throwIfAborted();
     submitting = true;
     const submitted = await web(form.url, signal, form.body);
     submittedRequest = true;
@@ -174,6 +200,12 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
       return stopped(reason, 'BB couldn’t tell whether the site received the unsubscribe request.');
     return stopped(reason, submitting ? 'BB couldn’t reach the site to submit the form.' : 'BB couldn’t open the unsubscribe page.',
       !opened && notSent ? 'needs_user' : 'unverified');
+  }
+
+  function evidenceFor(rule: FormDiagnostics['rule'], form?: { method: string; target: URL | null; fields: URLSearchParams }) {
+    const fields = new URLSearchParams(form?.method === 'post' ?
+      [...(form.target?.searchParams ?? []), ...form.fields] : form?.fields);
+    return formDiagnostics(rule, initial, fields, form?.method, form?.target, listId, review?.recipient, hosted);
   }
 }
 

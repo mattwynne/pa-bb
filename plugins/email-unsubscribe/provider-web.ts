@@ -62,6 +62,16 @@ export function hostedUnsubscribe(url: URL): HostedRoute | undefined {
   return undefined;
 }
 
+export function linkCategory(url: URL | null) {
+  if (!url) return 'unavailable' as const;
+  const hosted = hostedUnsubscribe(url);
+  if (hosted) return hosted;
+  if (sendGridAccountHost.test(url.hostname) && /^\/(?:ls|wf)\/click\/?$/.test(url.pathname)) return 'sendgrid_tracking' as const;
+  if ((sendGridAccountHost.test(url.hostname) || sendGridHosts.has(url.hostname)) && asmUnsubscribe.test(url.pathname))
+    return 'sendgrid_unverified_direct' as const;
+  return 'unrecognized' as const;
+}
+
 export function keepsHostedPath(route: HostedRoute, initial: URL, next: URL, step: 'redirect' | 'post' | 'get') {
   if (next.origin !== initial.origin) return false;
   if (route === 'sendgrid_group') return asmUnsubscribe.test(next.pathname);

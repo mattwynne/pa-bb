@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
@@ -13,9 +14,10 @@ const approvedForm = '<form action="/remove"><input type="hidden" name="key" val
 const confirmation = '<h1>You have been unsubscribed.</h1>';
 
 function fixture(options: { link?: string; footerOnly?: boolean; from?: string; to?: string; post?: string; html?: string;
-  verified?: boolean; web?: WebRequest } = {}) {
+  verified?: boolean; dkim?: boolean; web?: WebRequest } = {}) {
   const mime = (link = options.link ?? url, from = options.from ?? 'offers@example.com') => Buffer.from([
     `From: ${from}`, `To: ${options.to ?? mailbox}`,
+    ...(options.dkim ? ['DKIM-Signature: v=1; d=example.com; s=synthetic'] : []),
     ...(options.footerOnly ? [] : [`List-Unsubscribe: <${link}>`]),
     ...(options.post === '' ? [] : [`List-Unsubscribe-Post: ${options.post ?? 'List-Unsubscribe=One-Click'}`]),
     ...(options.html ? ['Content-Type: text/html; charset=utf-8'] : []),
@@ -23,17 +25,20 @@ function fixture(options: { link?: string; footerOnly?: boolean; from?: string; 
   ].join('\r\n')).toString('base64');
   let message = mime();
   let account = mailbox;
-  let automation = false;
+  let dispatch: 'user' | 'automation' | 'delegated' | 'unknown' | 'plugin' | 'retry' = 'user';
+  let requestedAt = Date.now();
   let reads = 0;
   const requests: string[] = [];
   const posts: string[] = [];
   const initial = createFakePluginHost({ pluginId: 'email-unsubscribe' });
   let harness = initial.harness;
+  let db = initial.bb.storage.database();
   function stubHost() {
-    harness.sdk.stub('threads.events.list', () => [{
-      type: 'client/turn/requested',
-      data: { initiator: 'user', senderThreadId: null, input: [{ type: 'text',
-        text: automation ? '[bb automation due:synthetic]\n\nUnsubscribe' : 'Unsubscribe from this message' }] },
+    harness.sdk.stub('threads.events.list', () => dispatch === 'unknown' ? [] : [{
+      type: 'client/turn/requested', createdAt: requestedAt,
+      data: { initiator: 'user', senderThreadId: dispatch === 'delegated' ? 'thr_sender' : null,
+        originPluginId: dispatch === 'plugin' ? 'fixture' : undefined, retryOfRequestId: dispatch === 'retry' ? 'old' : undefined,
+        input: [{ type: 'text', text: dispatch === 'automation' ? '[bb automation due:synthetic]\n\nUnsubscribe' : 'Unsubscribe from this message' }] },
     }]);
     harness.sdk.stub('plugins.callRpc', ({ method }) => {
       assert.equal(method, 'unsubscribeMessage');
@@ -66,10 +71,21 @@ function fixture(options: { link?: string; footerOnly?: boolean; from?: string; 
     call, interaction, requests, posts, reads: () => reads, host: () => harness,
     changeMessage: (link: string) => { message = mime(link); },
     changeAccount: () => { account = 'other@example.org'; },
-    automation: () => { automation = true; },
+    automation: () => { dispatch = 'automation'; },
+    newRequest: (source: typeof dispatch = 'user') => { dispatch = source; requestedAt = Date.now() + 1; },
+    seed: (result: object) => {
+      const key = createHash('sha256').update(JSON.stringify([target.provider, mailbox, target.emailId])).digest('hex');
+      db.prepare('INSERT OR REPLACE INTO unsubscribe_receipts (target, result) VALUES (?, ?)').run(key, JSON.stringify(result));
+    },
+    saved: () => db.prepare('SELECT result FROM unsubscribe_receipts').all().map((row: { result: string }) => JSON.parse(row.result)),
+    history: () => db.prepare('SELECT previous_result FROM unsubscribe_recovery_history').all()
+      .map((row: { previous_result: string }) => JSON.parse(row.previous_result)),
     close: () => harness.lifecycle.dispose(),
     reload: async () => {
-      ({ harness } = await harness.lifecycle.reload(bb => plugin(bb, ports)));
+      ({ harness } = await harness.lifecycle.reload(bb => {
+        db = bb.storage.database();
+        plugin(bb, ports);
+      }));
       stubHost();
     },
   };
@@ -588,4 +604,198 @@ test('Ghost does not follow redirects or repeat an uncertain POST', async t => {
     assert.deepEqual(await fx.call(), result);
     assert.deepEqual(fx.requests, [ghostLink]);
   });
+});
+
+const legacyStopped = { status: 'unverified', method: 'reviewed_web', reason: 'reviewed_form_stopped' };
+
+test('an exact legacy receipt stays readable until one approved recovery reserves and archives it', async t => {
+  const recipientForm = `<form method="post" action="/remove">
+    <input type="hidden" name="key" value="SYNTHETIC_LINK_TOKEN">
+    <input type="email" name="email" value="${mailbox}"><button>Unsubscribe</button></form>`;
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  const fx = fixture({ web: async (_at, _signal, body) => {
+    if (!body) return { status: 200, html: recipientForm };
+    await waiting;
+    return { status: 200, html: confirmation };
+  } });
+  t.after(() => { finish(); fx.close(); });
+  fx.seed(legacyStopped);
+  await fx.reload();
+  const inspection = await fx.call({ receiptOnly: true });
+  assert.deepEqual(inspection.receipt, legacyStopped);
+  assert.equal(inspection.preflight.recovery, 'eligible');
+
+  const skipped = fx.call({}, 'thr_skip');
+  const skipReview = await fx.interaction();
+  assert.equal(skipReview.threadId, 'thr_skip');
+  assert.deepEqual((skipReview.payload as { step: unknown }).step, { kind: 'recovery' });
+  assert.deepEqual(await fx.call(), legacyStopped);
+  assert.deepEqual(fx.saved(), [legacyStopped]);
+  fx.host().behavior.cancelInteraction(skipReview.id);
+  assert.equal((await skipped).reason, 'review_not_approved');
+  assert.deepEqual(fx.history(), []);
+  assert.deepEqual(fx.requests, []);
+
+  fx.newRequest();
+  const resumed = fx.call({ account: mailbox }, 'thr_recover');
+  const review = await fx.interaction();
+  fx.host().behavior.submitInteraction(review.id, 'revisit_unsubscribe_site');
+  for (let i = 0; i < 50 && fx.posts.length < 1; i++) await setImmediate();
+  assert.deepEqual(fx.history(), [legacyStopped]);
+  assert.equal((await fx.call({}, 'thr_race')).reason, 'prior_attempt_may_have_run');
+  assert.equal((await fx.host().behavior.callRpc('status', null) as { activeAttempts: number }).activeAttempts, 1);
+  finish();
+  assert.equal((await resumed).status, 'confirmed');
+  assert.deepEqual(fx.requests, [url, 'https://email.example.net/remove']);
+  assert.deepEqual(fx.posts, ['key=SYNTHETIC_LINK_TOKEN&email=reader%40example.org']);
+  await fx.reload();
+  assert.equal((await fx.call()).status, 'confirmed');
+  assert.equal(fx.requests.length, 2);
+});
+
+test('current stopped-form evidence survives reload and can be inspected across threads', async t => {
+  const link = url + '&list_id=weekly.example.net';
+  const html = `<form method="post" action="/remove"><input type="hidden" name="key" value="SYNTHETIC_LINK_TOKEN">
+    <input type="hidden" name="email" value="${mailbox}"><input type="hidden" name="private_field_123" value="SYNTHETIC_OTHER">
+    <button>Confirm unsubscribe</button></form>`;
+  const fx = fixture({ link, web: async () => ({ status: 200, html }) });
+  t.after(fx.close);
+  const first = fx.call();
+  fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+  const stopped = await first;
+  assert.equal(stopped.reason, 'reviewed_form_stopped');
+  assert.deepEqual(stopped.formDiagnostics, { route: 'generic', rule: 'list_selector_dropped', formMethod: 'post',
+    sameSite: 'same_origin', fieldCategories: ['token', 'recipient', 'other'], listMatch: 'missing', tokenMatch: 'matched', recipientMatch: 'matched' });
+  await fx.reload();
+  assert.deepEqual(await fx.call({}, 'thr_other'), stopped);
+  for (const source of ['unknown', 'delegated', 'automation', 'plugin', 'retry'] as const) {
+    fx.newRequest(source);
+    assert.deepEqual(await fx.call({}, 'thr_other'), stopped);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  }
+  const inspection = await fx.call({ receiptOnly: true }, 'thr_follow_up');
+  assert.deepEqual(inspection.receipt.formDiagnostics, stopped.formDiagnostics);
+  assert.equal(inspection.preflight.recovery, 'eligible');
+  fx.newRequest();
+  const retry = fx.call({}, 'thr_retry');
+  fx.host().behavior.submitInteraction((await fx.interaction()).id, 'revisit_unsubscribe_site');
+  assert.deepEqual(await retry, stopped);
+  assert.equal(fx.history().length, 1);
+  assert.notEqual(fx.history()[0].stopped.revision, fx.saved()[0].stopped.revision);
+  assert.equal(fx.requests.length, 2);
+  assert.deepEqual(fx.posts, []);
+  assert.doesNotMatch(JSON.stringify([stopped, inspection, fx.host().inspection.logEntries]), /SYNTHETIC_|weekly\.example|reader@|private_field_123|https:/);
+});
+
+test('recovery approval must match the exact card, fresh message and unchanged receipt', async t => {
+  for (const stale of ['approval', 'message', 'mailbox', 'receipt', 'reload'] as const) await t.test(stale, async sub => {
+    const fx = fixture();
+    sub.after(fx.close);
+    fx.seed(legacyStopped);
+    const pending = fx.call();
+    const review = await fx.interaction();
+    if (stale === 'message') fx.changeMessage(url + '2');
+    if (stale === 'mailbox') fx.changeAccount();
+    const newerReceipt = { status: 'unverified', method: 'reviewed_web', reason: 'reviewed_form_confirmation_missing' };
+    if (stale === 'receipt') fx.seed(newerReceipt);
+    if (stale === 'reload') await fx.reload();
+    else fx.host().behavior.submitInteraction(review.id, stale === 'approval' ? 'unsubscribe' : 'revisit_unsubscribe_site');
+    assert.equal((await pending).reason, stale === 'receipt' ? newerReceipt.reason :
+      stale === 'message' || stale === 'mailbox' ? 'review_evidence_changed' : 'review_not_approved');
+    assert.deepEqual(fx.saved(), [stale === 'receipt' ? newerReceipt : legacyStopped]);
+    assert.deepEqual(fx.history(), []);
+    assert.deepEqual(fx.requests, []);
+  });
+});
+
+test('no recovery for prior dispatch, uncertain GET, or an indistinguishable legacy signed attempt', async t => {
+  for (const previous of [legacyStopped, ...['transport', 'reviewed_page_redirect_stopped', 'reviewed_form_confirmation_missing',
+    'prior_attempt_may_have_run', 'reviewed_form_stopped_other'].map(reason => ({ ...legacyStopped, reason }))]) {
+    const fx = fixture({ dkim: previous === legacyStopped });
+    t.after(fx.close);
+    fx.seed(previous);
+    assert.deepEqual(await fx.call({}, 'thr_other'), previous);
+    const inspection = await fx.call({ receiptOnly: true });
+    assert.equal(inspection.preflight.recovery, previous === legacyStopped ? 'prior_submission_possible' : 'no_stopped_form');
+    assert.deepEqual(fx.requests, []);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  }
+
+  const fx = fixture({ verified: true, web: async (_at, _signal, body) => body?.has('List-Unsubscribe')
+    ? { status: 405, html: '' } : { status: 200, html: approvedForm.replace('name="key"', 'name="email"') } });
+  t.after(fx.close);
+  const pending = fx.call();
+  fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+  const stopped = await pending;
+  assert.equal(stopped.reason, 'reviewed_form_stopped');
+  fx.newRequest();
+  assert.deepEqual(await fx.call({}, 'thr_other'), stopped);
+  assert.equal((await fx.call({ receiptOnly: true })).preflight.recovery, 'prior_submission_possible');
+  assert.deepEqual(fx.requests, [url, url]);
+});
+
+test('BB offers one exact list option and submits the saved form only after that choice', async t => {
+  for (const decision of ['approve', 'skip', 'stale', 'wrong approval'] as const) await t.test(decision, async sub => {
+    const link = url + '&list_id=weekly.example.net';
+    const html = `<form method="post" action="/remove"><input type="hidden" name="key" value="SYNTHETIC_LINK_TOKEN">
+      <select name="list_id"><option value="other.example.net" selected>Other newsletter</option>
+      <option value="weekly.example.net">Weekly newsletter</option></select><button>Confirm unsubscribe</button></form>`;
+    const fx = fixture({ link, web: async (_at, _signal, body) => ({ status: 200, html: body ? confirmation : html }) });
+    sub.after(fx.close);
+    fx.seed(legacyStopped);
+    const pending = fx.call();
+    fx.host().behavior.submitInteraction((await fx.interaction()).id, 'revisit_unsubscribe_site');
+    const choice = await fx.interaction();
+    assert.deepEqual((choice.payload as { step: unknown }).step, { kind: 'list_choice', label: 'Weekly newsletter', position: 2 });
+    assert.doesNotMatch(JSON.stringify(choice), /other\.example|weekly\.example|SYNTHETIC_LINK_TOKEN/);
+    assert.deepEqual(fx.requests, [link]);
+    if (decision === 'stale') fx.changeMessage(url);
+    if (decision === 'skip') fx.host().behavior.cancelInteraction(choice.id);
+    else fx.host().behavior.submitInteraction(choice.id, decision === 'wrong approval' ? 'revisit_unsubscribe_site' : 'unsubscribe_selected_list');
+    assert.equal((await pending).reason, decision === 'approve' ? 'sender_confirmed' : 'reviewed_form_choice_skipped');
+    assert.deepEqual(fx.posts, decision === 'approve' ? ['key=SYNTHETIC_LINK_TOKEN&list_id=weekly.example.net'] : []);
+  });
+});
+
+test('a reviewed recipient field needs a matching prefilled address and preserved link token', async t => {
+  for (const [name, recipient, token, method, tokenMatch, recipientMatch] of [
+    ['other recipient', 'other@example.org', 'SYNTHETIC_LINK_TOKEN', 'post', 'matched', 'different'],
+    ['other token', mailbox, 'SYNTHETIC_CHANGED_TOKEN', 'post', 'different', 'matched'],
+    ['GET exposes recipient', mailbox, 'SYNTHETIC_LINK_TOKEN', 'get', 'matched', 'matched'],
+  ] as const) await t.test(name, async sub => {
+    const html = `<form method="${method}" action="/remove"><input type="hidden" name="key" value="${token}">
+      <input type="hidden" name="email" value="${recipient}"><button>Confirm unsubscribe</button></form>`;
+    const fx = fixture({ web: async () => ({ status: 200, html }) });
+    sub.after(fx.close);
+    fx.seed(legacyStopped);
+    const attempt = fx.call();
+    fx.host().behavior.submitInteraction((await fx.interaction()).id, 'revisit_unsubscribe_site');
+    const stopped = await attempt;
+    assert.equal(stopped.formDiagnostics.rule, 'personal_fields');
+    assert.equal(stopped.formDiagnostics.tokenMatch, tokenMatch);
+    assert.equal(stopped.formDiagnostics.recipientMatch, recipientMatch);
+    assert.deepEqual(fx.requests, [url]);
+    assert.deepEqual(fx.posts, []);
+    assert.doesNotMatch(JSON.stringify([stopped, fx.host().inspection.logEntries]), /SYNTHETIC_|example\.org|https:/);
+  });
+});
+
+test('receipt inspection distinguishes direct, unverified and tracking routes without visiting any link', async t => {
+  for (const [link, route, anchored] of [
+    [sendGridLink, 'sendgrid_group', true],
+    [sendGridLink.replace('/asm/unsubscribe/', '/ls/click'), 'sendgrid_tracking', false],
+    [sendGridLink.replace('u12345.', 'u12346.'), 'sendgrid_unverified_direct', false],
+  ] as const) {
+    const fx = fixture({ link, post: '', html: sendGridFooter(link) });
+    t.after(fx.close);
+    fx.seed(legacyStopped);
+    const inspection = await fx.call({ receiptOnly: true });
+    assert.deepEqual(inspection.receipt, legacyStopped);
+    assert.equal(inspection.preflight.route, route);
+    assert.equal(inspection.preflight.hostedScopeAnchored, anchored);
+    assert.doesNotMatch(JSON.stringify(inspection), /12345|group_id|SYNTHETIC_|sendgrid\.net/);
+    assert.deepEqual(fx.requests, []);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  }
 });

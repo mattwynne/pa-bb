@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { formDiagnosticsSchema, type FormDiagnostics } from './form-diagnostics.ts';
 import { exactSenderSite, inspectPage, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
 import { httpsTarget, isRedirect, WebFailure, type WebRequest, type WebResponse } from './web.ts';
 
@@ -33,11 +34,13 @@ export const resultSchema = z.object({
   diagnostics: z.object({ httpStatus: z.number().int().min(100).max(599).optional(),
     responseClass: z.enum([...httpResponseClasses, 'unknown']), nextStep: z.literal('manual_confirmation') }).optional(),
   signatureIssue: z.enum(signatureIssues).optional(), reviewedMailto: mailtoReviewSchema.optional(),
+  formDiagnostics: formDiagnosticsSchema.optional(),
   guidance: z.string().max(1024).optional(),
 });
 export type Result = {
   status: Status; method?: Method; reason: string; draftMayRemain?: boolean; childThreadId?: string;
   diagnostics?: PostDiagnostics; guidance?: string; signatureIssue?: SignatureIssue;
+  formDiagnostics?: FormDiagnostics;
   reviewedMailto?: z.infer<typeof mailtoReviewSchema>;
 };
 

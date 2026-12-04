@@ -156,7 +156,7 @@ export async function renderMessage(mime: string, mailbox: string) {
   const mailboxFrom = fromHeader && countHeader('from') === 1 ? unique(addressParser(fromHeader)) : undefined;
   const from = mailboxAddress.safeParse(mailboxFrom && 'address' in mailboxFrom ? mailboxFrom.address : undefined).data;
   const fromHost = from ? httpsTarget(`https://${from.split('@')[1]}`)?.hostname : undefined;
-  return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
+  return { raw, hasDkimSignature: countHeader('dkim-signature') > 0, web: listWeb ?? (!headerWeb.length ? footer : undefined),
     fromHost, footer, groupLink, broaderLinks, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
     // Malformed one-click metadata may still name one unambiguous page for a manual GET.
     manualListWeb: countHeader('list-unsubscribe') === 1 && httpUri && unique(headerWeb) === httpsTarget(httpUri)?.href
@@ -252,10 +252,9 @@ export function mailtoRequest(value: string, recipient: string) {
   } catch { return null; }
 }
 
-export function inspectPage(html: string, url: URL, recipient?: string, explicitForm = false) {
-  const unsupported = (formIssue: 'missing_form' | 'ambiguous_form' | 'broad_scope' | 'unsupported_encoding' |
-    'unsafe_action' | 'unsupported_controls' | 'ambiguous_submit' | 'active_content' | 'payload_limit') =>
-    ({ kind: 'browser', formIssue } as const);
+type ReviewedFormOptions = { recipient?: string; listId?: string; initial: URL; chooseList: boolean };
+
+export function inspectPage(html: string, url: URL, recipient?: string, explicitForm = false, reviewed?: ReviewedFormOptions) {
   const tree = parse(html);
   const elements = visible(tree).filter(isElement);
   const structural = explicitForm ? visible(tree, true).filter(isElement) : elements;
@@ -271,14 +270,27 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
     return { kind: 'confirmed' } as const;
   const form = unique(forms);
   const method = form ? (attr(form, 'method') ?? 'get').trim().toLowerCase() : '';
+  const formAction = form && attr(form, 'action');
+  const target = formAction ? httpsTarget(formAction, url) : url;
+  const unsupported = (formIssue: 'missing_form' | 'ambiguous_form' | 'broad_scope' | 'unsupported_encoding' |
+    'unsafe_action' | 'unsupported_controls' | 'ambiguous_submit' | 'active_content' | 'payload_limit') => {
+    // This evidence stays inside the plugin. The caller reduces it to closed
+    // categories before returning anything to the agent or saving a receipt.
+    const evidence = explicitForm && form ? {
+      method, target, fields: new URLSearchParams(visible(form, true).filter(isElement).flatMap(control => {
+        const name = attr(control, 'name');
+        return name && ['input', 'select', 'button', 'textarea'].includes(control.tagName)
+          ? [[name, attr(control, 'value') ?? '']] : [];
+      })),
+    } : undefined;
+    return { kind: 'browser', formIssue, evidence } as const;
+  };
   if (explicitForm ? broaderScope.test(text) : form && /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(label(form)))
     return unsupported('broad_scope');
   if (!forms.length) return unsupported('missing_form');
   if (!form || (explicitForm && !elements.includes(form))) return unsupported('ambiguous_form');
   if ((method !== 'post' && method !== 'get') || attr(form, 'enctype') && attr(form, 'enctype') !== 'application/x-www-form-urlencoded')
     return unsupported('unsupported_encoding');
-  const action = attr(form, 'action');
-  const target = action ? httpsTarget(action, url) : url;
   if (!target || target.origin !== url.origin || structural.some(el => attr(el, 'form') !== undefined) || /<base\b/i.test(html))
     return unsupported('unsafe_action');
   if (/<(?:script|iframe)\b|\sonsubmit\s*=/i.test(html) || (explicitForm && form.attrs.some(item => /^on/.test(item.name))))
@@ -289,6 +301,7 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
     (explicitForm && el.tagName === 'object'));
   let submit = false;
   let filled = false;
+  let choice: { label: string; position: number } | undefined;
   for (const control of controls) {
     const type = attr(control, 'type')?.toLowerCase() ?? (control.tagName === 'button' ? 'submit' : 'text');
     const name = attr(control, 'name');
@@ -296,8 +309,19 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
     if (!explicitForm && ['input', 'button'].includes(control.tagName) && type === 'button') continue;
     if (control.attrs.some(item => /^form|^on|^disabled$/.test(item.name))) return unsupported('unsupported_controls');
     if (explicitForm && control.tagName === 'select' && name && listFields.test(normalizeField(name))) {
-      const option = unique(visible(control, true).filter(item => isElement(item) && item.tagName === 'option'));
-      if (!option || !isElement(option) || attr(option, 'value') === undefined ||
+      const options = visible(control, true).filter(isElement).filter(item => item.tagName === 'option');
+      let option = unique(options);
+      if (!option && reviewed?.chooseList && !choice) {
+        const expected = reviewed.initial.searchParams.getAll(name);
+        const matches = options.filter(item => {
+          const value = attr(item, 'value');
+          return value && (expected.length === 1 && value === expected[0] ||
+            expected.length === 0 && normalizeField(name) === 'listid' && value.toLowerCase() === reviewed.listId);
+        });
+        option = unique(matches);
+        if (option) choice = { label: label(option).replace(/[\p{C}]/gu, '').slice(0, 100), position: options.indexOf(option) + 1 };
+      }
+      if (!option || attr(option, 'value') === undefined ||
           attr(control, 'multiple') !== undefined || option.parentNode !== control ||
           attr(option, 'disabled') !== undefined || !elements.includes(control) || !elements.includes(option))
         return unsupported('unsupported_controls');
@@ -311,7 +335,12 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
       if (!clearlyUnsubscribes || submit || (explicitForm && !elements.includes(control))) return unsupported('ambiguous_submit');
       submit = true;
     }
-    else if (control.tagName === 'input' && type === 'email' && name && recipient && !filled && (!value || value.toLowerCase() === recipient.toLowerCase())) {
+    else if (explicitForm && control.tagName === 'input' && type === 'email' && name && value &&
+        reviewed?.recipient && value.toLowerCase() === reviewed.recipient.toLowerCase() &&
+        /^(?:email(?:address)?|recipient)$/.test(normalizeField(name))) {
+      fields.append(name, value);
+      continue;
+    } else if (!explicitForm && control.tagName === 'input' && type === 'email' && name && recipient && !filled && (!value || value.toLowerCase() === recipient.toLowerCase())) {
       fields.append(name, value || recipient);
       filled = true;
       continue;
@@ -320,5 +349,5 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
   }
   if (!submit) return unsupported('ambiguous_submit');
   if (fields.toString().length > 8192) return unsupported('payload_limit');
-  return { kind: 'form', method, target, fields } as const;
+  return { kind: 'form', method, target, fields, choice } as const;
 }

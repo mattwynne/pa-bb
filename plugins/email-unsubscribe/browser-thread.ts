@@ -113,6 +113,7 @@ export function browserThreads(bb: BbPluginApi) {
   });
 
   return {
+    activeJobs: () => jobs.size,
     isChild(threadId: string, parentId: string | null, metadata: unknown) {
       if (typeof metadata !== 'string') return false;
       const job = jobs.get(metadata);

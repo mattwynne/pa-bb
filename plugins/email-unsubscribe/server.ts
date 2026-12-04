@@ -5,11 +5,11 @@ import { mailtoRequest, renderMessage, verifyListIdentity, verifyOneClick } from
 import { browserThreads } from './browser-thread.ts';
 import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema,
   unsubscribeMessage, type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
-import { pageReviewApproval, pageReviewRenderer, type PageReview } from './page-review-contract.ts';
+import { listChoiceApproval, pageReviewApproval, pageReviewRenderer, recoveryApproval, type PageReview } from './page-review-contract.ts';
 import { unsubscribeReviewRpc } from './review-contract.ts';
-import { hostedUnsubscribe } from './provider-web.ts';
+import { hostedUnsubscribe, linkCategory } from './provider-web.ts';
 import { completeGhostUnsubscribe, completeReviewedUnsubscribe, pageReview, reviewTarget } from './reviewed-web.ts';
-import { webRequest, type WebRequest } from './web.ts';
+import { httpsTarget, webRequest, type WebRequest } from './web.ts';
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
 type ExactMessage = { key: string; message: Message };
@@ -18,20 +18,33 @@ const pending: Result = { status: 'unverified', reason: 'prior_attempt_may_have_
 const pendingPage: Result = { ...pending, method: 'reviewed_web', guidance: manualGuidance };
 const reviewPending: Result = { status: 'needs_user', method: 'reviewed_web', reason: 'page_review_pending' };
 const reviewTtlMs = 10 * 60_000;
+const stoppedEvidence = z.strictObject({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/), oneClickAttempted: z.boolean(),
+  recordedAt: z.number().int(), revision: z.uuid() });
+type Receipt = { raw: string; outcome: Result; stopped?: z.infer<typeof stoppedEvidence> };
+type AttemptEvidence = { oneClickAttempted: boolean };
+const stoppedBeforeForm = (outcome: Result) => outcome.status === 'unverified' && outcome.method === 'reviewed_web' &&
+  (outcome.reason === 'reviewed_form_stopped' || outcome.reason === 'reviewed_form_choice_skipped' ||
+    (outcome.reason === 'reviewed_form_unavailable' && outcome.formDiagnostics?.formMethod !== 'unknown' && Boolean(outcome.formDiagnostics)));
+const unsafeFormRules = new Set(['broad_scope', 'one_click_field', 'unsupported_path', 'unsafe_action',
+  'duplicate_scope', 'ambiguous_scope', 'list_selector_changed', 'list_path_changed']);
 
 export default function plugin(bb: BbPluginApi, ports: {
   web?: WebRequest; verify?: typeof verifyOneClick; verifyList?: typeof verifyListIdentity;
 } = {}) {
-  bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
-    reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true) }) } }, {
-    status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const }),
-  });
   const browser = browserThreads(bb);
   const db = bb.storage.database();
-  bb.storage.migrate(db, ['CREATE TABLE IF NOT EXISTS unsubscribe_receipts (target TEXT PRIMARY KEY, result TEXT NOT NULL)']);
+  bb.storage.migrate(db, ['CREATE TABLE IF NOT EXISTS unsubscribe_receipts (target TEXT PRIMARY KEY, result TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS unsubscribe_recovery_history (recovery TEXT PRIMARY KEY, target TEXT NOT NULL, previous_result TEXT NOT NULL)']);
   const get = db.prepare('SELECT result FROM unsubscribe_receipts WHERE target = ?');
   const claim = db.prepare('INSERT OR IGNORE INTO unsubscribe_receipts (target, result) VALUES (?, ?)');
   const save = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ?');
+  const replace = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ? AND result = ?');
+  const archive = db.prepare('INSERT INTO unsubscribe_recovery_history (recovery, target, previous_result) VALUES (?, ?, ?)');
+  const reserveRecovery = db.transaction((key: string, prior: string, reserved: string, id: string) => {
+    if (replace.run(reserved, key, prior).changes !== 1) return false;
+    archive.run(id, key, prior);
+    return true;
+  });
   const clear = db.prepare('DELETE FROM unsubscribe_receipts WHERE target = ?');
   db.prepare(`UPDATE unsubscribe_receipts
     SET result = json_set(result, '$.status', 'unverified', '$.reason', 'browser_interrupted_by_reload')
@@ -40,13 +53,57 @@ export default function plugin(bb: BbPluginApi, ports: {
   bb.onDispose(() => lifetime.abort());
   const mailtoReviews = new Map<string, { id: string; fingerprint: string; expiresAt: number }>();
   const pageReviews = new Set<string>();
+  let activeAttempts = 0;
+  bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
+    reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true), stoppedFormRecovery: z.literal(true),
+    activeAttempts: z.number().int(), pendingPageReviews: z.number().int(), pendingMailtoReviews: z.number().int(),
+    pendingBrowserJobs: z.number().int() }) } }, {
+    status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const,
+      stoppedFormRecovery: true as const, activeAttempts, pendingPageReviews: pageReviews.size,
+      pendingMailtoReviews: [...mailtoReviews.values()].filter(review => review.expiresAt > Date.now()).length,
+      pendingBrowserJobs: browser.activeJobs() }),
+  });
 
   const signalFor = (signal: AbortSignal) => AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(45000)]);
   const failure = (stage: string, category: string) => bb.log.warn(`Email Unsubscribe ${stage} ${category}`);
   const providerPlugin = (target: Target) => target.provider === 'gmail' ? 'google-workspace' : 'fastmail';
-  function receipt(key: string) {
+  function readReceipt(key: string): Receipt | undefined {
     const row = get.get(key) as { result: string } | undefined;
-    return row ? resultSchema.parse(JSON.parse(row.result)) : undefined;
+    if (!row) return;
+    const stored = JSON.parse(row.result);
+    const outcome = resultSchema.parse(stored);
+    // Only a row with no recovery metadata at all qualifies for legacy interpretation.
+    const stopped = Object.hasOwn(stored, 'stopped') ? stoppedEvidence.parse(stored.stopped) : undefined;
+    return { raw: row.result, outcome, stopped };
+  }
+  const receipt = (key: string) => readReceipt(key)?.outcome;
+  const fingerprint = ({ key, message }: ExactMessage) => createHash('sha256').update(key).update(message.raw).digest('hex');
+
+  function recoveryReason(loaded: ExactMessage, prior: Receipt | undefined) {
+    if (!prior || !stoppedBeforeForm(prior.outcome) || (!prior.stopped && prior.outcome.reason !== 'reviewed_form_stopped'))
+      return 'no_stopped_form';
+    if (!reviewTarget(loaded.message) || (prior.stopped && prior.stopped.fingerprint !== fingerprint(loaded))) return 'evidence_changed';
+    if (prior.stopped ? prior.stopped.oneClickAttempted : loaded.message.oneClick && loaded.message.hasDkimSignature)
+      return 'prior_submission_possible';
+    const form = prior.outcome.formDiagnostics;
+    if (form && (unsafeFormRules.has(form.rule) || form.recipientMatch === 'different' ||
+      (form.rule === 'provider_scope_changed' && (form.tokenMatch === 'different' || form.listMatch === 'different')))) return 'scope_unavailable';
+    return 'eligible';
+  }
+
+  function inspectReceipt(loaded: ExactMessage, prior?: Receipt) {
+    const { message } = loaded;
+    const selected = message.malformedOneClick ? message.manualListWeb : message.web;
+    const url = selected ? httpsTarget(selected) : null;
+    const route = url ? hostedUnsubscribe(url) : undefined;
+    const outcome = prior?.outcome;
+    return { receipt: outcome ? { status: outcome.status, method: outcome.method, reason: outcome.reason,
+      formDiagnostics: outcome.formDiagnostics } : null, preflight: {
+      route: linkCategory(url), hostedScopeAnchored: Boolean(route && (route === 'sendgrid_group'
+        ? message.groupLink === url?.href : message.recipient && message.footer === url?.href)),
+      broaderLink: Boolean(url && message.broaderLinks.has(url.href)), ambiguousLink: message.ambiguous,
+      verifiedRecipient: Boolean(message.recipient), recovery: recoveryReason(loaded, prior),
+    } };
   }
   async function load(target: Target, signal: AbortSignal): Promise<Loaded> {
     try {
@@ -72,29 +129,47 @@ export default function plugin(bb: BbPluginApi, ports: {
     pluginId: providerPlugin(target), method: 'sendUnsubscribeMail', input: { account: target.account, ...mail },
     outputSchema: mailResultSchema, signal,
   });
-  async function withReceipt(key: string, signal: AbortSignal, attempt: () => Promise<Result>, reservation = pending): Promise<Result> {
+  async function withReceipt(loaded: ExactMessage, signal: AbortSignal, attempt: (stillReserved: () => boolean) => Promise<Result>, options: {
+    prior?: Receipt; page?: boolean; evidence?: AttemptEvidence;
+  } = {}): Promise<Result> {
+    const { key } = loaded;
+    const reservation = options.page ? pendingPage : pending;
+    const id = randomUUID();
+    const reserved = JSON.stringify({ ...reservation, reservationId: id });
     let admitted = false;
+    activeAttempts++;
     try {
       signal.throwIfAborted();
-      admitted = claim.run(key, JSON.stringify(reservation)).changes === 1;
+      admitted = options.prior ? reserveRecovery(key, options.prior.raw, reserved, id) : claim.run(key, reserved).changes === 1;
       if (!admitted) return receipt(key) ?? reservation;
-      const outcome = await attempt();
+      const outcome = await attempt(() => readReceipt(key)?.raw === reserved);
       // The existing browser child may complete while its spawn call returns.
       if (outcome.status === 'in_progress') return receipt(key) ?? outcome;
-      if (['needs_user', 'unavailable'].includes(outcome.status)) clear.run(key);
-      else save.run(JSON.stringify(outcome), key);
+      const stopped = options.evidence && stoppedBeforeForm(outcome) ? { fingerprint: fingerprint(loaded),
+        oneClickAttempted: options.evidence.oneClickAttempted, recordedAt: Date.now(), revision: id } : undefined;
+      const saved = JSON.stringify({ ...outcome, stopped });
+      if (options.prior) {
+        // Preserve the replacement and history even if the new visit stopped early.
+        if (replace.run(saved, key, reserved).changes !== 1) return receipt(key) ?? reservation;
+      } else if (['needs_user', 'unavailable'].includes(outcome.status)) clear.run(key);
+      else save.run(saved, key);
       return outcome;
     } catch {
       failure('receipt', admitted ? 'write_unverified' : 'unavailable');
       return admitted ? reservation : { status: 'needs_user', reason: 'receipt_store_unavailable' };
-    }
+    } finally { activeAttempts--; }
   }
 
   const web = ports.web ?? webRequest;
-  function run(target: Target, { key, message }: ExactMessage, signal: AbortSignal,
-    openBrowser: (key: string) => Browser, exactMethod = false, context?: PluginAgentToolContext) {
-    return withReceipt(key, signal, () => unsubscribeMessage(message, {
-      web, verify: ports.verify, failure, exactMethod, reviewUnfamiliarPage: !exactMethod,
+  function run(target: Target, loaded: ExactMessage, signal: AbortSignal,
+    openBrowser: (key: string) => Browser, exactMethod = false, context?: PluginAgentToolContext, evidence?: AttemptEvidence) {
+    const { key, message } = loaded;
+    return withReceipt(loaded, signal, () => unsubscribeMessage(message, {
+      web: async (url, webSignal, body) => {
+        if (evidence && body?.has('List-Unsubscribe')) evidence.oneClickAttempted = true;
+        return web(url, webSignal, body);
+      },
+      verify: ports.verify, failure, exactMethod, reviewUnfamiliarPage: !exactMethod,
       browser: openBrowser(key), send: sender(target),
       hostedWeb: context && (async (url, webSignal) => {
         const route = hostedUnsubscribe(url);
@@ -113,12 +188,10 @@ export default function plugin(bb: BbPluginApi, ports: {
           if (message.oneClick) return undefined;
           return completeGhostUnsubscribe(url, web, failure, webSignal);
         }
-        return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route);
+        return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route, { recipient: message.recipient });
       }),
-    }, signal));
+    }, signal), { evidence });
   }
-
-  const fingerprint = ({ key, message }: ExactMessage) => createHash('sha256').update(key).update(message.raw).digest('hex');
 
   async function interactiveRequest(context: PluginAgentToolContext, signal: AbortSignal) {
     try {
@@ -127,46 +200,56 @@ export default function plugin(bb: BbPluginApi, ports: {
       const [latest] = await bb.sdk.threads.events.list({
         threadId: context.threadId, types: ['client/turn/requested'], order: 'desc', limit: '1', signal,
       });
-      return latest?.type === 'client/turn/requested' && latest.data.initiator === 'user' &&
-        latest.data.senderThreadId === null && !latest.data.input.some(part =>
-          part.type === 'text' && part.text.startsWith('[bb automation due:'));
+      if (latest?.type === 'client/turn/requested' && latest.data.initiator === 'user' &&
+        latest.data.senderThreadId === null &&
+        !latest.data.input.some(part => part.type === 'text' && part.text.startsWith('[bb automation due:'))) return latest;
     } catch {
       failure('page_review', 'dispatch_unavailable');
-      return false;
+      return undefined;
     }
   }
 
   async function askPage(context: PluginAgentToolContext, payload: PageReview) {
     const expiresAt = Date.now() + reviewTtlMs;
+    const kind = payload.step?.kind;
+    const approval = kind === 'recovery' ? recoveryApproval : kind === 'list_choice' ? listChoiceApproval : pageReviewApproval;
+    const title = kind === 'recovery' ? 'Visit unsubscribe site again' : kind === 'list_choice' ? 'Confirm the list to unsubscribe from' : 'Review unsubscribe site';
     try {
       const result = await bb.ui.requestInput({
         threadId: context.threadId, rendererId: pageReviewRenderer,
-        title: 'Review unsubscribe site',
+        title,
         payload, timeoutMs: reviewTtlMs,
-        presentation: { label: { pending: 'Review unsubscribe site', completed: 'Approved unsubscribe' } },
+        presentation: { label: { pending: title, completed: kind === 'recovery' ? 'Approved another visit' : 'Approved unsubscribe' } },
       }, { signal: context.signal });
       return !context.signal.aborted && !lifetime.signal.aborted && Date.now() < expiresAt &&
-        result.outcome === 'submitted' && result.value === pageReviewApproval;
+        result.outcome === 'submitted' && result.value === approval;
     } catch {
       failure('page_review', 'interaction_unavailable');
       return false;
     }
   }
 
-  async function reviewPage(context: PluginAgentToolContext, target: Target, loaded: ExactMessage, outcome: Result): Promise<Result> {
+  async function reviewPage(context: PluginAgentToolContext, target: Target, loaded: ExactMessage, outcome: Result,
+    evidence: AttemptEvidence, recovering?: Receipt): Promise<Result> {
     const url = reviewTarget(loaded.message);
-    if (!url || !await interactiveRequest(context, signalFor(context.signal))) return outcome;
+    if (!url) return outcome;
+    const requested = await interactiveRequest(context, signalFor(context.signal));
+    if (!requested || (recovering && (requested.data.originPluginId || requested.data.retryOfRequestId ||
+        !Number.isFinite(requested.createdAt) || requested.createdAt <= (recovering.stopped?.recordedAt ?? 0))))
+      return outcome;
     const reviewKey = loaded.key;
-    const prior = receipt(loaded.key);
-    if (prior) return prior;
+    const prior = readReceipt(reviewKey);
+    if (prior?.raw !== recovering?.raw) return prior?.outcome ?? reviewPending;
     if (pageReviews.has(reviewKey)) return reviewPending;
     pageReviews.add(reviewKey);
     const version = fingerprint(loaded);
     try {
       // Only the host's response to this specific form can enter this
       // continuation. No agent tool accepts an approval ID or a URL.
-      if (!await askPage(context, pageReview(loaded.message, url))) return { status: 'needs_user', method: 'reviewed_web',
-        reason: 'review_not_approved', guidance: 'The unsubscribe didn’t go ahead because the website review was skipped or closed.' };
+      if (!await askPage(context, pageReview(loaded.message, url, recovering ? { kind: 'recovery' } : undefined)))
+        return { status: 'needs_user', method: 'reviewed_web', reason: 'review_not_approved',
+          guidance: recovering ? 'BB kept the earlier outcome and skipped the new visit.'
+            : 'The unsubscribe didn’t go ahead because the website review was skipped or closed.' };
       const signal = signalFor(context.signal);
       const fresh = await load(target, signal);
       if ('error' in fresh || fingerprint(fresh) !== version || reviewTarget(fresh.message)?.href !== url.href)
@@ -174,8 +257,16 @@ export default function plugin(bb: BbPluginApi, ports: {
         guidance: 'The unsubscribe details changed while you were reviewing them. Ask BB to check the message again.' };
       const route = hostedUnsubscribe(url);
       const reviewedRoute = route === 'sendgrid_group' && fresh.message.groupLink !== url.href ? undefined : route;
-      return await withReceipt(loaded.key, signal, () =>
-        completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal, reviewedRoute), pendingPage);
+      return await withReceipt(fresh, signal, stillReserved => completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal,
+        reviewedRoute, {
+          recipient: fresh.message.recipient,
+          chooseList: async choice => {
+            if (!await askPage(context, pageReview(fresh.message, url, { kind: 'list_choice', ...choice }))) return;
+            const choiceSignal = signalFor(context.signal);
+            const current = await load(target, choiceSignal);
+            if (!('error' in current) && fingerprint(current) === version && stillReserved()) return choiceSignal;
+          },
+        }), { page: true, prior: recovering, evidence });
     } finally { pageReviews.delete(reviewKey); }
   }
   const verifyIdentity = (message: Message, signal: AbortSignal) =>
@@ -218,7 +309,7 @@ export default function plugin(bb: BbPluginApi, ports: {
     if (prior) return prior;
     const candidate = await signedMailto(loaded.message, signal);
     if (!candidate) return { status: 'needs_user', method: 'mailto', reason: 'review_evidence_changed' };
-    return withReceipt(loaded.key, signal, () => sendUnsubscribeMail(candidate.mail, sender(target), failure, signal));
+    return withReceipt(loaded, signal, () => sendUnsubscribeMail(candidate.mail, sender(target), failure, signal));
   }
 
   type Inspect = z.infer<typeof unsubscribeReviewRpc.unsubscribeReviewInspect.output>;
@@ -275,25 +366,35 @@ export default function plugin(bb: BbPluginApi, ports: {
 
   bb.agents.registerTool({
     name: 'email_unsubscribe',
-    description: 'Unsubscribe from one exact Gmail or Fastmail message. BB may open a native confirmation for the user to review the unsubscribe site.',
-    instructions: 'Use only for an explicit user request for the exact message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or ID. If BB opens a site review, let the user answer the native confirmation in BB. Do not open, paste, or independently fetch a reviewed message URL. If in_progress, link the existing browser child with @thread:<childThreadId> and wait for BB to deliver its result. Distinguish page_opened from confirmed and request_sent. For review or verification outcomes, use the plain-language guidance and keep technical diagnostics out of the default reply. Do not retry a request that may have taken effect or try another method automatically. If reviewedMailto is present, show its list ID, sending address and destination address. Pass its ID as mailtoReviewId in this thread with the same message and account only after separate, explicit approval to send that email. Follow the email-unsubscribe skill and any active triage workflow.',
-    parameters: targetSchema.safeExtend({ mailtoReviewId: mailtoReviewId.optional() }),
-    async execute({ mailtoReviewId: reviewId, ...target }, context) {
+    description: 'Unsubscribe from one exact Gmail or Fastmail message with BB review when needed, or inspect the saved outcome and link category without visiting the site.',
+    instructions: 'Use only for an explicit user request for the exact message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or ID. Use receiptOnly to explain a saved outcome or classify the link without visiting it. A fresh direct request can show a BB recovery card after a documented stop before form submission. Let the user answer every native card. Do not open, paste, or independently fetch a reviewed message URL. If in_progress, link the existing browser child with @thread:<childThreadId> and wait for BB to deliver its result. Distinguish page_opened from confirmed and request_sent. For review or verification outcomes, use the plain-language guidance and keep technical diagnostics out of the default reply. Do not retry a request that may have taken effect or try another method automatically. If reviewedMailto is present, show its list ID, sending address and destination address. Pass its ID as mailtoReviewId in this thread with the same message and account only after separate, explicit approval to send that email. Follow the email-unsubscribe skill and any active triage workflow.',
+    parameters: targetSchema.safeExtend({ mailtoReviewId: mailtoReviewId.optional(),
+      receiptOnly: z.boolean().optional().describe('Read the saved outcome and classify the link. Never visits the site, opens a review or sends mail.') })
+      .refine(input => !(input.receiptOnly && input.mailtoReviewId), { message: 'Choose receipt inspection or approved email sending.' }),
+    async execute({ mailtoReviewId: reviewId, receiptOnly, ...target }, context) {
       const signal = signalFor(context.signal);
       const loaded = await load(target, signal);
-      let outcome: Result;
+      let outcome: Result | ReturnType<typeof inspectReceipt>;
       if ('error' in loaded) outcome = loaded.error;
+      else if (receiptOnly) outcome = inspectReceipt(loaded, readReceipt(loaded.key));
       else if (reviewId) outcome = await applyMailto(context.threadId, reviewId, target, loaded, signal);
       else if (pageReviews.has(loaded.key)) outcome = receipt(loaded.key) ?? reviewPending;
       else {
-        outcome = await run(target, loaded, signal,
-          key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
-            result => save.run(JSON.stringify(result), key), browserSignal), false, context);
-        const oneClickStopped = outcome.reason === 'one_click_signature_unverified' || outcome.reason === 'one_click_headers_invalid';
-        if (oneClickStopped || outcome.reason === 'unfamiliar_web_destination') {
-          const reviewed = await reviewPage(context, target, loaded, outcome);
-          outcome = reviewed === outcome && oneClickStopped
-            ? await offerMailto(context.threadId, loaded, outcome, signalFor(context.signal)) : reviewed;
+        const evidence: AttemptEvidence = { oneClickAttempted: false };
+        const prior = readReceipt(loaded.key);
+        if (prior) {
+          outcome = recoveryReason(loaded, prior) === 'eligible'
+            ? await reviewPage(context, target, loaded, prior.outcome, evidence, prior) : prior.outcome;
+        } else {
+          outcome = await run(target, loaded, signal,
+            key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
+              result => save.run(JSON.stringify(result), key), browserSignal), false, context, evidence);
+          const oneClickStopped = outcome.reason === 'one_click_signature_unverified' || outcome.reason === 'one_click_headers_invalid';
+          if (oneClickStopped || outcome.reason === 'unfamiliar_web_destination') {
+            const reviewed = await reviewPage(context, target, loaded, outcome, evidence);
+            outcome = reviewed === outcome && oneClickStopped
+              ? await offerMailto(context.threadId, loaded, outcome, signalFor(context.signal)) : reviewed;
+          }
         }
       }
       return { content: [{ type: 'text' as const, text: JSON.stringify(outcome) }] };
