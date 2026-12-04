@@ -1,40 +1,58 @@
-.deck { display: grid; gap: 16px; padding: 16px; max-width: 76rem; }
-.deck :is(h2,h3,p,ul) { margin: 0; }
+.deck { display: grid; gap: 16px; padding: 16px; max-width: 48rem; margin-inline: auto; }
+.deck :is(h2,h3,p,ul,blockquote,fieldset) { margin: 0; }
 .deck :is(h2,h3) { color: var(--foreground); font-weight: 600; }
+.deck h2 { font-size: 1.125rem; }
+.deck h3 { font-size: 1.25rem; }
 .deck a { color: var(--link, var(--foreground)); text-decoration: underline; overflow-wrap: anywhere; }
 .deck-error { color: var(--destructive); }
+.deck-muted, .deck summary, .deck-check small { color: var(--muted-foreground); }
 .deck-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .deck-session { align-items: center; justify-content: space-between; }
+.deck-session-actions { align-items: center; }
 .deck-controls label, .deck-form label { display: grid; gap: 4px; min-width: 0; }
-.deck :is(label > select,label > textarea,.deck-controls > button,.deck-options button,.deck-back,.deck-results button) {
+.deck :is(label > select,label > textarea,.deck-controls > button,.deck-options button,.deck-results button,.deck-archive,.deck-chat-send) {
   background: var(--background); color: var(--foreground); border: 1px solid var(--border);
-  border-radius: 6px; padding: 6px 9px; min-height: 32px; max-width: 100%; font: inherit;
+  border-radius: 6px; padding: 7px 10px; min-height: 34px; max-width: 100%; font: inherit;
 }
 .deck select { min-width: 0; }
-.deck button.deck-primary { background: var(--primary); color: var(--primary-foreground); }
-.deck button:disabled { opacity: .55; }
-.deck :is(button,select,textarea,a,summary,h3):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-.deck-columns { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(0, 3fr); gap: 18px; }
-.deck-sidebar, .deck-conversation { display: grid; align-content: start; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
-.deck-list, .deck-results { list-style: none; padding: 0; display: grid; gap: 4px; }
-.deck-list { max-height: 22rem; overflow: auto; padding: 3px; }
-.deck-list :is(button,li > div) { display: grid; gap: 2px; text-align: start; width: 100%; border-radius: 6px; padding: 6px 8px; }
-.deck-list button { border: 1px solid transparent; }
-.deck-list button:hover, .deck-list button[aria-pressed="true"] { background: var(--accent, var(--muted)); border-color: var(--border); }
-.deck-list small, .deck summary { color: var(--muted-foreground); }
-.deck-card, .deck-form, .deck-options { display: grid; gap: 10px; }
-.deck-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-.deck-options { grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); align-items: start; }
-.deck-options > div { display: grid; gap: 3px; }
-.deck-options p { white-space: pre-wrap; font-size: .9em; }
+.deck button.deck-primary { background: var(--primary); color: var(--primary-foreground); font-weight: 600; }
+.deck :is(button,input):disabled { opacity: .55; }
+.deck :is(button,select,textarea,input,a,summary,h3):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.deck-conversation { display: grid; gap: 14px; min-width: 0; overflow-wrap: anywhere; }
+.deck-card { border: 1px solid var(--border); border-radius: 10px; padding: clamp(12px, 4vw, 24px); background: var(--card); }
+.deck-sender { display: flex; align-items: center; gap: 9px; }
+.deck-sender > span:last-child, .deck-check > span, .deck-check-details { display: grid; }
+.deck-avatar { display: grid; place-items: center; flex: 0 0 36px; height: 36px; background: var(--muted); border-radius: 50%; font-weight: 650; overflow: hidden; }
+.deck-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.deck blockquote { border-inline-start: 2px solid var(--border); padding-inline-start: 10px; }
+.deck-draft, .deck-chat-reply { white-space: pre-wrap; }
+.deck-mail-links, .deck-thread-context { display: grid; gap: 6px; }
+.deck-thread-context { padding-inline-start: 16px; }
+.deck-thread-context li + li { margin-block-start: 6px; }
+.deck-mentions, .deck-options { display: flex; flex-wrap: wrap; gap: 7px; }
+.deck a.deck-mention { color: var(--foreground); text-decoration: none; background: var(--muted); border-color: var(--border); }
+.deck a.deck-mention:hover { background: var(--accent); }
+.deck-mention-icon { width: 14px; height: 14px; align-self: center; flex: none; }
+.deck-checklist, .deck-form, .deck-chat { display: grid; gap: 8px; }
+.deck fieldset { display: grid; border: 0; padding: 0; min-width: 0; }
+.deck-check { display: flex; align-items: baseline; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); cursor: pointer; }
+.deck-check:has(input:disabled) { cursor: default; color: var(--muted-foreground); }
+.deck-check input { width: 1rem; height: 1rem; flex: none; margin: 0; accent-color: var(--primary); }
+.deck-check-details { gap: 2px; }
+.deck :is(.deck-archive,.deck-options) { justify-self: start; }
 .deck summary { width: fit-content; cursor: pointer; padding-block: 4px; }
-.deck-form textarea { width: 100%; resize: vertical; }
-.deck-back { justify-self: start; }
+.deck-chat { border-top: 1px solid var(--border); padding-top: 12px; }
+.deck-chat label { font-weight: 600; }
+.deck-chat-input { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: end; }
+.deck textarea { display: block; width: 100%; resize: vertical; box-sizing: border-box; }
+.deck-chat textarea { min-height: 36px; padding-inline: 8px; padding-top: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--foreground); font: inherit; }
+.deck .deck-chat-send { width: 36px; height: 36px; display: grid; place-items: center; padding: 0; }
+.deck-chat-send svg { width: 17px; height: 17px; }
+.deck-chat-reply:empty { display: none; }
 .deck-transcript { min-width: 0; }
+.deck-results { list-style: none; padding: 0; display: grid; gap: 4px; }
 .deck-results > li { border-top: 1px solid var(--border); padding-block: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; overflow-wrap: anywhere; }
 .deck-results > li > p { flex-basis: 100%; }
 @media (max-width: 640px) {
   .deck { padding: 12px; }
-  .deck-columns { grid-template-columns: minmax(0, 1fr); }
-  .deck-list { max-height: 9rem; }
 }

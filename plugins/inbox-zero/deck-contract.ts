@@ -4,6 +4,7 @@ export const mailId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const id = z.uuid();
 const short = z.string().trim().min(1).max(400);
 const instruction = z.string().trim().min(1).max(6000);
+const singleLine = short.regex(/^[^\u0000-\u001f\u007f]+$/u);
 export const catalog = z.object({ accountId: mailId, folders: z.array(z.object({
   id: mailId, path: z.string().min(1).max(512), inbox: z.boolean(),
 })).max(2048) });
@@ -18,33 +19,89 @@ const url = z.string().max(2048).refine(value => {
     return parsed.origin === 'https://app.fastmail.com' && parsed.pathname.startsWith('/mail/') && !parsed.username && !parsed.password;
   } catch { return false; }
 }, 'Use a resolved Fastmail or GTD link.');
-export const card = z.strictObject({
+const option = z.strictObject({ label: z.string().trim().min(1).max(100), instruction, primary: z.boolean().optional() });
+const legacyCard = z.strictObject({
   summary: z.string().trim().min(1).max(850),
   recommendation: z.string().trim().min(1).max(650),
   links: z.array(z.strictObject({ label: short, url })).max(8),
-  options: z.array(z.strictObject({ label: z.string().trim().min(1).max(100), instruction, primary: z.boolean().optional() })).min(2).max(3),
+  options: z.array(option).min(2).max(3),
 }).refine(value => value.options.filter(option => option.primary).length <= 1 && new Set(value.options.map(option => option.label)).size === value.options.length,
   'Use distinct options and at most one primary option.');
+export const gtdTarget = z.strictObject({
+  kind: z.enum(['area', 'project']), source: z.string().min(1).max(1100), id: z.string().min(1).max(1024),
+  title: singleLine, href: z.string().regex(/^\/plugins\/gtd\/(areas|projects)\/[A-Za-z0-9_-]{1,12000}$/),
+});
+export const choices = z.array(z.enum(['project', 'action', 'draft'])).max(3)
+  .refine(value => new Set(value).size === value.length && (!value.includes('draft') || value.includes('action')),
+    'Select the GTD action before saving its reply draft.');
+export const proposal = z.strictObject({
+  context: instruction.max(1100),
+  sender: z.strictObject({ address: z.email().max(320), name: singleLine.optional(),
+    avatar: z.string().max(100000).regex(/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/).optional(),
+  }).optional(),
+  area: gtdTarget.extend({ kind: z.literal('area') }).optional(),
+  project: gtdTarget.extend({ kind: z.literal('project') }).optional(),
+  create: z.strictObject({ title: singleLine.max(240).refine(value =>
+    !value.startsWith('.') && !/[<>:"/\\|?*#\[\]]/.test(value) && new TextEncoder().encode(value).length <= 252),
+    expectedId: z.string().min(1).max(1024) }).optional(),
+  action: z.strictObject({ title: singleLine, destination: z.enum(['area', 'project']), context: singleLine.max(240).optional(),
+    due: z.iso.date().optional() }).optional(),
+  draft: z.strictObject({ title: singleLine, body: instruction.max(6000) }).optional(),
+  defaults: choices,
+  options: z.array(option).max(3).default([]),
+}).superRefine((value, ctx) => {
+  if ((value.create && !value.area) || (value.action && !value[value.action.destination]) ||
+      (value.draft && !value.action) || value.defaults.some(choice => !availableChoices(value).includes(choice))) {
+    ctx.addIssue({ code: 'custom', message: 'Use verified destinations and select only operations on this card.' });
+  }
+});
+export type ChoiceId = z.infer<typeof choices>[number];
+export function availableChoices(value: Pick<z.infer<typeof proposal>, 'create' | 'action' | 'draft'>): ChoiceId[] {
+  const available: ChoiceId[] = [];
+  if (value.create) available.push('project');
+  if (value.action) available.push('action');
+  if (value.draft) available.push('draft');
+  return available;
+}
+export const card = z.union([proposal, legacyCard]);
+const message = z.object({
+  id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }),
+  excerpt: z.string().max(600),
+});
+export const mailCard = z.object({
+  message, sender: z.email().optional(), total: z.number().int().positive(),
+  context: z.array(message).max(12), incomplete: z.boolean(),
+});
 export const report = z.strictObject({
   status: z.enum(['done', 'needs_you', 'blocked']),
   sentence: z.string().trim().min(1).max(480).regex(/^[^\r\n]+$/),
 });
 const target = { sessionId: id, conversationId: mailId, requestId: id };
 export const submission = z.discriminatedUnion('kind', [
-  z.strictObject({ ...target, kind: z.literal('option'), option: z.number().int().min(0).max(2) }),
+  z.strictObject({ ...target, kind: z.literal('option'), option: z.number().int().min(0).max(2), approvalRevision: id.optional() }),
   z.strictObject({ ...target, kind: z.literal('decision'), text: instruction }),
   z.strictObject({ ...target, kind: z.literal('question'), text: instruction }),
+  z.strictObject({ ...target, kind: z.literal('checklist'), approvalRevision: id, selected: choices }),
+  z.strictObject({ ...target, kind: z.literal('chat'), approvalRevision: id, selected: choices, text: instruction }),
+]);
+export const chatReply = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('answer'), requestId: id, text: instruction }),
+  z.strictObject({ kind: z.literal('revise'), requestId: id, text: instruction, proposal }),
+  z.strictObject({ kind: z.literal('approve'), requestId: id, text: instruction }),
 ]);
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), threadId: z.string().optional(),
   status: z.enum(['waiting', 'preparing', 'ready', 'current', 'queued', 'working', 'done', 'needs_you', 'blocked']),
   card: card.optional(), detail: z.string().optional(), questionPending: z.boolean(),
+  mail: mailCard.optional(), approvalRevision: id.optional(),
+  chat: z.object({ pending: z.boolean(), text: instruction.optional() }).optional(),
 });
 const view = z.object({
   revision: z.number(),
   session: z.object({
     id, scope, folder: z.string(), phase: z.enum(['active', 'stopped', 'complete']),
     current: mailId.nullable(), rows: z.array(row), lane: z.object({ conversationId: mailId, kind: z.enum(['decision', 'question']) }).nullable(),
+    reviewed: z.number().int().nonnegative(),
     results: z.array(report.extend({ requestId: id, conversationId: mailId })),
   }).nullable(),
 });

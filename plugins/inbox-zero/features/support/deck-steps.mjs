@@ -26,6 +26,12 @@ function setup(world) {
   world.stopped = [];
   world.warnings = [];
   world.ports = {
+    review: { readMail: async ({ anchorId }) => ({ sources: [], mail: {
+      message: { id: anchorId, subject: rows.find(row => row.emailId === anchorId).subject,
+        url: 'https://app.fastmail.com/mail/Archive/Tsynthetic.' + anchorId + '?u=12345678',
+        receivedAt: '2026-12-03T12:00:00Z', excerpt: 'Synthetic email.' },
+      total: 1, context: [], incomplete: false,
+    } }) },
     batch: async () => ({ projectId: 'personal', folder: 'Screener', rows }),
     find: async (projectId, sessionId, key) => {
       assert.equal(projectId, 'personal');

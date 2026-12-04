@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, ThreadChat, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import { deckRpc } from './deck-contract.ts';
+import { deckRpc, type ChoiceId } from './deck-contract.ts';
+import { ReviewCard, type Choice } from './review-card.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import './history.css';
 import './deck.css';
@@ -10,8 +11,6 @@ type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Row = Session['rows'][number];
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
-type Submission = z.input<typeof deckRpc.deckSubmit.input>;
-type Choice = Submission extends infer T ? T extends Submission ? Omit<T, 'sessionId' | 'conversationId' | 'requestId'> : never : never;
 const labels: Record<Row['status'], string> = {
   waiting: 'Waiting', preparing: 'Preparing', ready: 'Ready', current: 'Current',
   queued: 'Queued', working: 'Working', done: 'Done', needs_you: 'Needs you', blocked: 'Blocked',
@@ -37,25 +36,36 @@ function DecisionForm({ row, submit, enabled, busy, correction }: {
   </form>;
 }
 
+function Transcript({ threadId, initiallyOpen }: { threadId: string; initiallyOpen: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  useEffect(() => { if (initiallyOpen) setOpen(true); }, [initiallyOpen]);
+  return <details className="deck-transcript" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Conversation transcript</summary>
+    {open && <ThreadChat threadId={threadId} variant="timeline" layout="document" />}
+  </details>;
+}
+
 function ReviewPanel() {
   const rpc = useRpc<typeof deckRpc>();
   const [state, setState] = useState<State>();
   const [catalog, setCatalog] = useState<Catalog>();
   const [folder, setFolder] = useState('');
   const [order, setOrder] = useState<'oldest' | 'newest'>('oldest');
-  const [lookAhead, setLookAhead] = useState(2);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState(false);
   const [folderError, setFolderError] = useState(false);
   const [selected, setSelected] = useState<string>();
+  const [showResults, setShowResults] = useState(false);
+  const [selection, setSelection] = useState<{ revision: string; choices: ChoiceId[] }>();
+  const requests = useRef(new Map<string, string>());
+  const running = useRef(false);
   const title = useRef<HTMLHeadingElement>(null);
-  const transcript = useRef<HTMLDetailsElement>(null);
   const focusAfterDecision = useRef(false);
   const session = state?.session;
   const current = session?.rows.find(row => row.conversationId === session.current);
-  const inspected = session?.rows.find(row => row.conversationId === selected);
-  const row = inspected ?? current;
+  const inspected = showResults ? session?.rows.find(row => row.conversationId === selected) : undefined;
+  const row = showResults ? inspected : current;
   const canStart = !session || (session.phase !== 'active' && !session.lane && !session.rows.some(row => ['queued', 'preparing'].includes(row.status) || row.questionPending));
 
   function accept(next: State) {
@@ -99,14 +109,11 @@ function ReviewPanel() {
       focusAfterDecision.current = false;
       title.current?.focus();
     }
-  }, [row?.conversationId]);
-
-  useEffect(() => {
-    if ((inspected || row?.questionPending) && transcript.current) transcript.current.open = true;
-  }, [inspected?.conversationId, row?.questionPending]);
+  }, [row?.conversationId, showResults]);
 
   async function perform(work: () => Promise<State>, failure: string, accepted?: () => void) {
-    if (busy) return false;
+    if (running.current) return false;
+    running.current = true;
     setBusy(true);
     setError('');
     try {
@@ -115,26 +122,28 @@ function ReviewPanel() {
       accept(next);
       return true;
     } catch { setError(failure); return false; }
-    finally { setBusy(false); }
+    finally { running.current = false; setBusy(false); }
   }
 
   function send(choice: Choice) {
     if (!row || !session) return Promise.resolve(false);
+    const key = JSON.stringify([session.id, row.conversationId, choice]);
+    const requestId = requests.current.get(key) ?? crypto.randomUUID();
+    requests.current.set(key, requestId);
     return perform(() => rpc.call('deckSubmit', {
-      ...choice, sessionId: session.id, conversationId: row.conversationId, requestId: crypto.randomUUID(),
+      ...choice, sessionId: session.id, conversationId: row.conversationId, requestId,
     }), 'Submission could not be confirmed. Check this conversation’s status before trying again.', () => {
-      if (choice.kind !== 'question') {
-        focusAfterDecision.current = true;
-        setSelected(undefined);
-      }
+      requests.current.delete(key);
+      if (choice.kind !== 'question') focusAfterDecision.current = true;
+      if (choice.kind !== 'question' && choice.kind !== 'chat') setSelected(undefined);
     });
   }
 
-  const correction = Boolean(row && session?.results.some(result => result.conversationId === row.conversationId));
-  const actionEnabled = row?.status === 'current' || row?.status === 'ready' && session?.phase === 'active'
-    || correction && row?.status !== 'working' && row?.status !== 'queued';
+  const correction = Boolean(inspected && session?.results.some(result => result.conversationId === inspected.conversationId));
+  const actionEnabled = !readError && (row?.status === 'current' || correction && row?.status !== 'working' && row?.status !== 'queued');
+  const structured = !showResults && row?.mail && row.approvalRevision && row.card && 'defaults' in row.card
+    ? { row: { ...row, mail: row.mail, approvalRevision: row.approvalRevision }, proposal: row.card } : undefined;
   return <main className="deck">
-    <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/history">Mail flow</a></nav>
     {!state && !readError && <p role="status">Loading review…</p>}
     {readError && <p className="deck-error" role="alert">Could not read the deck. The panel will try again.</p>}
     {error && <p className="deck-error" role="alert">{error}</p>}
@@ -145,7 +154,7 @@ function ReviewPanel() {
       {catalog && !catalog.folders.length && <p>No Fastmail folders are available for review.</p>}
       {catalog && catalog.folders.length > 0 && <form className="deck-controls" onSubmit={event => {
         event.preventDefault();
-        void perform(() => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: folder, order, lookAhead }),
+        void perform(() => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: folder, order, lookAhead: 2 }),
           'Could not start review. Check the Fastmail connection and the current session.', () => setSelected(undefined));
       }}>
         <label>Folder<select value={folder} onChange={event => setFolder(event.target.value)}>
@@ -154,84 +163,82 @@ function ReviewPanel() {
         <label>Order<select value={order} onChange={event => setOrder(event.target.value === 'newest' ? 'newest' : 'oldest')}>
           <option value="oldest">Oldest first</option><option value="newest">Newest first</option>
         </select></label>
-        <label>Prepare ahead<select value={lookAhead} onChange={event => setLookAhead(Number(event.target.value))}>
-          <option value={1}>1 email</option><option value={2}>2 emails</option><option value={3}>3 emails</option>
-        </select></label>
         <button className="deck-primary" type="submit" disabled={!folder || busy}>{busy ? 'Working…' : session ? 'Start another batch' : 'Start review'}</button>
       </form>}
     </div>}
     {session && <>
-      <div className="deck-controls deck-session">
-        <h2>{session.folder}</h2>
-        {session.phase === 'active' && <button disabled={busy} onClick={() => void perform(
-          () => rpc.call('deckStop', { sessionId: session.id }), 'Could not confirm that the session stopped.')}>Stop</button>}
-        {session.phase === 'stopped' && session.lane && <button disabled={busy} onClick={() => void perform(
-          () => rpc.call('deckStop', { sessionId: session.id, stopExecution: true }),
-          'Could not confirm the interruption. Check the conversation before sending another decision.')}>Interrupt running turn</button>}
-        {session.phase === 'stopped' && <button disabled={!canStart || busy} onClick={() => void perform(
-          () => rpc.call('deckResume', { sessionId: session.id }), 'The session could not resume. Check the remaining work.', () => setSelected(undefined))}>Resume</button>}
-      </div>
-      <div className="deck-columns">
-        <aside aria-label="Review queue" className="deck-sidebar">
-          <h3>Queue</h3>
-          {!session.rows.length && <p>No emails to review in this batch.</p>}
-          <ul className="deck-list">
-            {session.rows.map(item => <li key={item.conversationId}>
-              {item.threadId ? <button aria-pressed={row?.conversationId === item.conversationId}
-                onClick={() => setSelected(item.conversationId === current?.conversationId ? undefined : item.conversationId)}>
-                <span>{item.subject || '(No subject)'}</span><small>{labels[item.status]}</small>
-              </button> : <div><span>{item.subject || '(No subject)'}</span><small>{labels[item.status]}</small>
-                {item.detail && <small>{item.detail}</small>}</div>}
-            </li>)}
-          </ul>
-        </aside>
-        <section aria-label="Conversation" className="deck-conversation">
-          {inspected && current && inspected.conversationId !== current.conversationId &&
-            <button className="deck-back" onClick={() => setSelected(undefined)}>Back to current email</button>}
-          <h3 ref={title} tabIndex={-1}>{row ? row.subject || '(No subject)' : session.phase === 'stopped'
-            ? 'Review stopped' : session.phase === 'complete' ? 'Batch complete' : 'Preparing the next card'}</h3>
-          {!row && <p role="status">{session.lane ? session.phase === 'stopped' ? 'The running turn is settling.' : 'A conversation is in progress.'
-            : session.phase === 'active' ? 'Cards will appear as they are ready.' : 'Choose a conversation to open its transcript.'}</p>}
-          {row && <>
-            {row.detail && <p role="status">{row.detail}</p>}
-            {row.card && <div className="deck-card">
-              <p>{row.card.summary}</p>
-              <p><strong>Recommendation</strong> {row.card.recommendation}</p>
-              {row.card.links.length > 0 && <ul>{row.card.links.map(link => <li key={link.url + link.label}>
-                <a href={link.url} target={link.url.startsWith('/') ? undefined : '_blank'} rel="noreferrer">{link.label}</a>
-              </li>)}</ul>}
-              {!correction && actionEnabled && <div className="deck-options" aria-label="Decision options">
-                {row.card.options.map((option, index) => <div key={option.label}>
-                  <button className={option.primary ? 'deck-primary' : undefined} disabled={busy}
-                    onClick={() => void send({ kind: 'option', option: index })}>{option.label}</button>
-                  <details><summary>Full instruction</summary><p>{option.instruction}</p></details>
-                </div>)}
-              </div>}
-            </div>}
-            {row.threadId && <>
-              {(actionEnabled || row.questionPending) &&
-                <DecisionForm key={row.conversationId} row={row} submit={send} enabled={actionEnabled} busy={busy} correction={correction} />}
-              <details className="deck-transcript" key={row.threadId} ref={transcript}>
-                <summary>Conversation transcript</summary>
-                <ThreadChat threadId={row.threadId} variant="timeline" layout="document" />
-              </details>
-            </>}
-          </>}
-        </section>
-      </div>
-      <section aria-label="Results">
-        <h3>Results</h3>
-        {!session.results.length && <p>Decision results will appear here.</p>}
+      <header className="deck-controls deck-session">
+        <div>
+          <h2>{session.folder}</h2>
+          <p className="deck-muted" role="status">{session.reviewed} of {session.rows.length} reviewed</p>
+        </div>
+        <div className="deck-controls deck-session-actions">
+          <button aria-pressed={showResults} onClick={() => {
+            focusAfterDecision.current = true;
+            setShowResults(!showResults);
+            setSelected(undefined);
+          }}>{showResults ? 'Back to review' : 'Results'}</button>
+          {session.phase === 'active' && <button disabled={busy} onClick={() => void perform(
+            () => rpc.call('deckStop', { sessionId: session.id }), 'Could not confirm that the session stopped.')}>Stop</button>}
+          {session.phase === 'stopped' && session.lane && <button disabled={busy} onClick={() => void perform(
+            () => rpc.call('deckStop', { sessionId: session.id, stopExecution: true }),
+            'Could not confirm the interruption. Check the conversation before sending another decision.')}>Interrupt running turn</button>}
+          {session.phase === 'stopped' && <button disabled={!canStart || busy} onClick={() => void perform(
+            () => rpc.call('deckResume', { sessionId: session.id }), 'The session could not resume. Check the remaining work.', () => setSelected(undefined))}>Resume</button>}
+        </div>
+      </header>
+      {showResults && <section aria-label="Results" className="deck-conversation">
+        <h3 ref={inspected ? undefined : title} tabIndex={-1}>Results</h3>
+        {!session.results.length && !session.rows.some(item => item.status === 'blocked') && <p>Decision results will appear here.</p>}
         <ul className="deck-results" aria-live="polite" aria-relevant="additions">
           {session.results.map(result => {
             const item = session.rows.find(item => item.conversationId === result.conversationId);
             return <li key={result.requestId}>
-              <button disabled={!item?.threadId} onClick={() => setSelected(result.conversationId)}>{item?.subject || '(No subject)'}</button>
+              <button disabled={!item?.threadId} onClick={() => {
+                focusAfterDecision.current = true;
+                setSelected(result.conversationId);
+              }}>{item?.subject || '(No subject)'}</button>
               <strong>{labels[result.status]}</strong><p>{result.sentence}</p>
             </li>;
           })}
+          {session.rows.filter(item => item.status === 'blocked' &&
+            !session.results.some(result => result.conversationId === item.conversationId)).map(item => <li key={item.conversationId}>
+            <button disabled={!item.threadId} onClick={() => {
+              focusAfterDecision.current = true;
+              setSelected(item.conversationId);
+            }}>{item.subject || '(No subject)'}</button>
+            <strong>Blocked</strong><p>{item.detail}</p>
+          </li>)}
         </ul>
-      </section>
+      </section>}
+      {(!showResults || inspected) && <section aria-label="Conversation" className="deck-conversation deck-card">
+        <h3 ref={title} tabIndex={-1}>{row ? row.subject || '(No subject)' : session.phase === 'stopped'
+          ? 'Review stopped' : session.phase === 'complete' ? 'Batch complete' : 'Preparing the next email'}</h3>
+        {!row && <p role="status">{!session.rows.length ? 'No emails to review in this batch.'
+          : session.phase === 'stopped' ? session.lane ? 'The running turn is settling.' : 'Resume when you’re ready to continue.'
+          : session.phase === 'active' ? 'The next email will appear here.' : 'Open Results for completed decisions and follow-up.'}</p>}
+        {row?.detail && <p role="status">{row.detail}</p>}
+        {structured && <ReviewCard key={structured.row.approvalRevision} {...structured}
+          selected={selection && selection.revision === structured.row.approvalRevision ? selection.choices : structured.proposal.defaults}
+          select={choices => setSelection({ revision: structured.row.approvalRevision, choices })}
+          busy={busy || !actionEnabled} send={send} />}
+        {row?.card && 'summary' in row.card && <>
+          <p>{row.card.summary}</p>
+          <p>{row.card.recommendation}</p>
+          {row.card.links.length > 0 && <ul>{row.card.links.map(link => <li key={link.url + link.label}>
+            <a href={link.url} target={link.url.startsWith('/') ? undefined : '_blank'} rel="noreferrer">{link.label}</a>
+          </li>)}</ul>}
+          {!correction && actionEnabled && <div className="deck-options" aria-label="Decision options">
+            {row.card.options.map((option, index) => <button key={option.label} className={option.primary ? 'deck-primary' : undefined}
+              disabled={busy} onClick={() => void send({ kind: 'option', option: index })}>{option.label}</button>)}
+          </div>}
+        </>}
+        {row?.threadId && <>
+          {!structured && (actionEnabled || row.questionPending) &&
+            <DecisionForm key={row.conversationId} row={row} submit={send} enabled={actionEnabled} busy={busy} correction={correction} />}
+          <Transcript key={row.threadId} threadId={row.threadId} initiallyOpen={Boolean(inspected || row.questionPending)} />
+        </>}
+      </section>}
     </>}
   </main>;
 }

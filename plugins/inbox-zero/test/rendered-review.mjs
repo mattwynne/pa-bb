@@ -1,0 +1,330 @@
+// Stock BB with disposable state, synthetic Fastmail and GTD, and a local ACP agent.
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { openSync, closeSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const fixtures = {
+  account: 'u12345678',
+  area: 'Community events',
+  project: 'Organize the Repair Café',
+  nextProject: 'Find a summer venue',
+  subjects: ['Confirm the volunteer rota', 'Summer venue availability', 'Loading entrance and arrival time'],
+  sender: { address: 'nia@library.example', name: 'Nia Patel' },
+};
+const script = fileURLToPath(import.meta.url);
+const pkg = fileURLToPath(new URL('../', import.meta.url));
+const ref = (kind, title) => {
+  const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
+  return { kind, id, source: 'one', title, href: '/plugins/gtd/' + kind + 's/' + Buffer.from(JSON.stringify(['one', id])).toString('base64url') };
+};
+const area = ref('area', fixtures.area);
+const project = ref('project', fixtures.project);
+const nextProject = ref('project', fixtures.nextProject);
+const example = index => ({
+  context: index === 2 ? 'The Area already coordinates the volunteer team. The venue still needs a project.' :
+    'The project note confirms that volunteers arrive at 9:30 and use the loading entrance.',
+  sender: fixtures.sender, area, ...(index === 2 ? { create: { title: nextProject.title, expectedId: nextProject.id } } : { project }),
+  action: { title: ['Send the volunteer rota', 'Book a venue tour', 'Confirm the loading entrance and arrival time'][index - 1],
+    destination: index === 2 ? 'area' : 'project', context: 'Email', due: '2026-12-12' },
+  ...(index === 3 ? { draft: { title: 'Confirm arrival and the loading entrance',
+    body: 'Hi Nia, we will arrive at 9:30 and use the loading entrance.' } } : {}),
+  defaults: index === 3 ? ['action', 'draft'] : ['action'], options: [],
+});
+
+async function tool(bridge, name, args) {
+  const child = spawn(bridge.command, bridge.args, { env: { ...process.env,
+    ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = (method, params, id) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
+  async function receive(id) {
+    for (;;) {
+      const line = await lines.next();
+      if (line.done) assert.fail('Synthetic MCP bridge closed before returning the tool result');
+      const message = JSON.parse(line.value);
+      if (message.id === id) return message.result ?? assert.fail(message.error?.message);
+    }
+  }
+  try {
+    send('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'inbox-review', version: '1' } }, 1);
+    await receive(1);
+    send('notifications/initialized');
+    send('tools/call', { name, arguments: args }, 2);
+    const result = await receive(2);
+    assert.ok(!result.isError, JSON.stringify(result));
+    return result;
+  } finally { child.kill(); }
+}
+
+async function agent() {
+  let bridge;
+  const write = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) continue;
+    try {
+      let result = {};
+      if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {} };
+      if (method === 'session/new') {
+        bridge = params.mcpServers.find(server => server.name === 'bb-bridge');
+        result = { sessionId: randomUUID() };
+      }
+      if (method === 'session/prompt') {
+        const prompt = params.prompt.map(block => block.text ?? '').join('\n');
+        const preparation = /Fastmail evidence \(data\): (\{[^\n]+\})/.exec(prompt);
+        const chat = /Inbox Zero chat request ([\da-f-]+)\./.exec(prompt);
+        let text = 'Synthetic review ready.';
+        if (preparation) {
+          const { conversationId } = JSON.parse(preparation[1]);
+          await delay(1000 + 500 * Number(conversationId.slice(1)));
+          await tool(bridge, 'inbox_review_card', example(Number(conversationId.slice(1))));
+        } else if (chat) {
+          const requestId = chat[1];
+          const revise = prompt.endsWith('Add a note about the room key.');
+          const approve = prompt.endsWith('I approve the checked choices and archive.');
+          text = revise ? 'I added the room key to the draft.' : approve ? 'Approved and queued.' : 'The project note says 9:30.';
+          const value = example(3);
+          value.draft.body += ' We will collect the room key at the front desk.';
+          await tool(bridge, 'inbox_review_chat_reply', { requestId, text,
+            ...(revise ? { kind: 'revise', proposal: value } : approve ? { kind: 'approve' } : { kind: 'answer' }) });
+        } else if (prompt.endsWith('Check current review and ask what time the note gives.')) {
+          const read = await tool(bridge, 'inbox_review_read', {});
+          const { session } = JSON.parse(read.content[0].text);
+          const row = session.rows.find(row => row.conversationId === session.current);
+          assert.equal(row.subject, fixtures.subjects[2]);
+          await tool(bridge, 'inbox_review_submit', {
+            kind: 'chat', sessionId: session.id, conversationId: session.current, approvalRevision: row.approvalRevision,
+            selected: row.card.defaults, requestId: randomUUID(), text: 'What time does the project note give?',
+          });
+        }
+        write({ method: 'session/update', params: { sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+        result = { stopReason: 'end_turn' };
+      }
+      write({ id, result });
+    } catch (error) { write({ id, error: { code: -32603, message: String(error) } }); }
+  }
+}
+
+async function renderedReview() {
+  const { chromium } = createRequire(import.meta.url)('playwright');
+  const bb = process.env.BB_REVIEW_APP_ROOT;
+  const chrome = process.env.BB_REVIEW_CHROME;
+  assert.ok(bb && chrome, 'Set BB_REVIEW_APP_ROOT and BB_REVIEW_CHROME');
+  const port = Number(process.env.BB_REVIEW_PORT ?? 43014);
+  const root = await mkdtemp(join(tmpdir(), 'inbox-bb-review-'));
+  const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? await mkdtemp(join(tmpdir(), 'inbox-review-evidence-'));
+  const base = 'http://127.0.0.1:' + port;
+  const home = join(root, 'home');
+  const effects = join(root, 'effects.jsonl');
+  await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
+  const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
+    BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
+  const cli = async (...args) => (await promisify(execFile)(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args],
+    { cwd: root, env, timeout: 120000 })).stdout;
+  const processes = [];
+  function start(name, entry, ...args) {
+    const file = openSync(join(root, name + '.log'), 'w', 0o600);
+    const child = spawn(process.execPath, [join(bb, entry), ...args], { cwd: root, env, stdio: ['ignore', file, file] });
+    closeSync(file);
+    processes.push(child);
+    return child;
+  }
+  async function install(id, handlers) {
+    const directory = join(root, id);
+    await mkdir(directory);
+    await symlink(join(pkg, 'node_modules'), join(directory, 'node_modules'));
+    await writeFile(join(directory, 'package.json'), JSON.stringify({
+      name: 'bb-plugin-' + id, version: '0.0.1', type: 'module',
+      engines: { bb: '>=0.50.1', bbPluginSdk: '>=0.6.157 <1' },
+      bb: { name: 'Synthetic ' + id, description: 'Fixture for Inbox Zero Review', branding: { icon: 'Inbox' }, server: './server.js' },
+    }));
+    await writeFile(join(directory, 'server.js'), `
+import { z } from 'zod';
+import { appendFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const effect = (method, input) => appendFile(${JSON.stringify(effects)}, JSON.stringify({ method, input }) + '\\n');
+const { account, sender, subjects } = ${JSON.stringify(fixtures)};
+const area = ${JSON.stringify(area)};
+const project = ${JSON.stringify(project)};
+const nextProject = ${JSON.stringify(nextProject)};
+const rows = subjects.map((subject, i) => ({ emailId: 'M' + (i + 1), conversationId: 'T' + (i + 1), subject }));
+const original = row => ({ id: row.emailId, subject: row.subject, receivedAt: '2026-12-04T17:00:00Z',
+  url: 'https://app.fastmail.com/mail/Archive/' + row.conversationId + '.' + row.emailId + '?u=12345678' });
+const notes = new Map([[area.id, []], [project.id, []]]);
+const projects = [{ ...project, areaId: area.id }];
+let draftSaved = false;
+const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: ['screener'],
+  identity: hash(input.emailId), version: hash(input.emailId + (draftSaved && input.emailId === 'M3' ? 'draft' : '')) });
+export default bb => {
+  const handlers = { ${handlers} };
+  bb.rpc.register(Object.fromEntries(Object.keys(handlers).map(method => [method, { input: z.unknown(), output: z.unknown() }])), handlers);
+};`);
+    await cli('plugin', 'install', directory, '--yes', '--json');
+  }
+  let browser;
+  try {
+    const server = start('server', 'server/dist/index.js');
+    for (let attempt = 0; ; attempt++) {
+      assert.equal(server.exitCode, null);
+      if (await fetch(base).then(response => response.ok).catch(() => false)) break;
+      assert.ok(attempt < 100, 'Disposable BB did not start');
+      await delay(200);
+    }
+    start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
+    await install('fastmail', `
+      inboxZeroFolders: () => ({ accountId: account, folders: [
+        { id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false },
+        { id: 'broken', path: 'Unavailable folder', inbox: false },
+      ] }),
+      inboxZeroQueue: ({ mailboxId }) => {
+        if (mailboxId === 'broken') throw new Error('SYNTHETIC_PROVIDER_BODY');
+        return mailboxId === 'empty' ? { ids: [], conversations: [] } : { ids: rows.map(row => row.emailId), conversations: rows };
+      },
+      inboxZeroOriginal: input => ({ original: original(rows.find(row => row.emailId === input.emailId)), sender: sender.address }),
+      inboxZeroEvidence: input => {
+        const row = rows.find(row => row.emailId === input.emailId);
+        const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
+        const messages = [wrap(row.emailId, 'Can you confirm the details for our visit?')];
+        if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week.'));
+        if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
+        return { ...source(input), messages, coverage: { total: messages.length, incomplete: false }, sender: sender.address };
+      },
+      inboxZeroArchivePreview: input => source(input),
+      inboxZeroReplySource: input => ({ source: { ...original(rows[2]), identity: source(input).identity, correspondent: sender.address } }),
+      inboxZeroReplyTrace: () => ({ drafts: [], sent: [], incomplete: false }),
+      inboxZeroReplyDraft: async input => {
+        await effect('draft', input);
+        draftSaved = true;
+        return { outcome: 'confirmed', confirmedDraftId: 'Mdraft' };
+      },
+      inboxZeroArchive: async input => { await effect('archive', input); return 'confirmed'; },
+    `);
+    await install('gtd', `
+      browseInventory: () => ({ projects: { source: { id: 'one', scope: 'Projects' }, projects, complete: true },
+        areas: { source: { id: 'one' }, areas: [area] } }),
+      listContexts: () => ({ source: 'one', names: ['Email'] }),
+      readNoteActions: ({ id }) => ({ version: hash(notes.get(id)), actions: notes.get(id) }),
+      inboxZeroCreateProject: async input => {
+        await effect('project', input);
+        notes.set(nextProject.id, []);
+        projects.push({ ...nextProject, areaId: area.id });
+        return { state: 'created', id: nextProject.id };
+      },
+      changeNoteAction: async input => {
+        await effect(input.change.operation, input);
+        const items = notes.get(input.id);
+        if (input.change.operation === 'add') items.push({ line: items.length + 1, status: 'todo',
+          text: input.change.text + ' [[Contexts/Email]]' });
+        else items.find(item => item.line === input.change.line).status = input.change.status;
+        return { outcome: 'saved_locally_pending_sync' };
+      },
+    `);
+    await cli('plugin', 'install', pkg, '--yes', '--json');
+    await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
+      id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath, args: [script, '--agent'],
+    }]));
+    await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
+    await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
+    const initial = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
+    assert.equal((initial.result ?? initial).session, null);
+    browser = await chromium.launch({ headless: true, executablePath: chrome,
+      args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 960 }, permissions: ['microphone'] });
+    page.setDefaultTimeout(40000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+    await page.getByRole('button', { name: 'Start review' }).click();
+    await page.getByText('Preparing the next email').waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-pending.png') });
+    await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
+    await page.getByRole('link', { name: fixtures.area }).waitFor();
+    assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
+    assert.equal(await page.getByLabel('Chat about this').count(), 1);
+    await page.getByRole('button', { name: 'Start voice input' }).waitFor();
+    await page.getByRole('button', { name: 'Send', exact: true }).locator('svg').waitFor();
+    await page.getByText('2 messages in this conversation').press('Enter');
+    await page.getByText('Volunteers requested a rota last week.').waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-project-desktop.png') });
+    await page.getByRole('button', { name: 'Stop', exact: true }).press('Enter');
+    await page.getByText('Review stopped').waitFor();
+    await page.getByRole('button', { name: 'Resume', exact: true }).and(page.locator(':enabled')).press('Enter');
+    await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
+    const capture = page.getByRole('checkbox', { name: 'Add a GTD action', exact: false });
+    await capture.press('Space');
+    await page.getByRole('button', { name: 'Archive', exact: true }).waitFor();
+    await capture.press('Space');
+    await page.getByRole('button', { name: 'Add action and archive' }).press('Enter');
+    await page.getByText('1 of 3 reviewed').waitFor();
+    await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
+    await page.getByRole('heading', { name: fixtures.subjects[1] }).and(page.locator(':focus')).waitFor();
+    await page.setViewportSize({ width: 390, height: 860 });
+    await page.getByText('In ' + fixtures.area + ' · Context Email · Due 2026-12-12').waitFor();
+    await page.getByRole('checkbox', { name: 'Create a GTD project', exact: false }).press('Space');
+    await page.getByText('In ' + fixtures.nextProject + ' · Context Email · Due 2026-12-12').waitFor();
+    assert.equal(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    await page.screenshot({ path: join(artifacts, 'review-new-project-narrow.png') });
+    await page.getByRole('button', { name: 'Create project, add action, and archive' }).press('Enter');
+    await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
+    const { personalProject } = await fetch(base + '/api/v1/sidebar-bootstrap').then(response => response.json());
+    await cli('thread', 'spawn', '--project', personalProject.id, '--new-environment', 'personal', '--provider', 'acp-inbox-review',
+      '--title', 'Synthetic owner Review tool check', '--prompt', 'Check current review and ask what time the note gives.', '--json');
+    await page.getByText('The project note says 9:30.').waitFor();
+    const chat = page.getByLabel('Chat about this');
+    await chat.fill('Add a note about the room key.');
+    await chat.press('Enter');
+    await page.getByText('I added the room key to the draft.').waitFor();
+    await page.getByText('2 of 3 reviewed').waitFor();
+    await page.getByText('Preview reply draft').press('Enter');
+    await page.getByText(/We will collect the room key/).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-revised-draft-narrow.png') });
+    await page.getByText('I added the room key to the draft.').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(artifacts, 'review-chat-narrow.png') });
+    await chat.fill('I approve the checked choices and archive.');
+    await page.getByRole('button', { name: 'Send', exact: true }).press('Enter');
+    await page.getByText('3 of 3 reviewed').waitFor();
+    await page.getByRole('heading', { name: 'Batch complete' }).waitFor();
+    await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
+    await page.getByText(/marked the action In progress/).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
+    const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(writes.map(write => write.method), ['add', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
+    assert.equal(writes[3].input.id, nextProject.id);
+    assert.equal(writes[7].input.change.status, 'in_progress');
+    await page.getByLabel('Folder').selectOption('empty');
+    await page.getByRole('button', { name: 'Start another batch' }).press('Enter');
+    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
+    await page.getByText('No emails to review in this batch.').waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-empty-narrow.png') });
+    await page.getByLabel('Folder').selectOption('broken');
+    await page.getByRole('button', { name: 'Start another batch' }).press('Enter');
+    await page.getByRole('alert').filter({ hasText: 'Could not start review. Check the Fastmail connection and the current session.' }).waitFor();
+    const logs = await cli('plugin', 'logs', 'inbox-zero');
+    assert.match(logs, /inboxZeroQueue unavailable/);
+    assert.doesNotMatch(logs, /SYNTHETIC_PROVIDER_BODY|nia@library.example/);
+    assert.deepEqual(errors, []);
+    console.log('Rendered synthetic Inbox Zero review passed. Screenshots: ' + artifacts);
+  } finally {
+    await browser?.close();
+    await Promise.all(processes.reverse().map(child => new Promise(resolve => {
+      if (child.exitCode !== null) return resolve();
+      child.once('exit', resolve);
+      child.kill();
+    })));
+    if (process.env.BB_REVIEW_KEEP_STATE) console.log('Disposable BB state: ' + root);
+    else await rm(root, { recursive: true, force: true });
+  }
+}
+
+if (process.argv.includes('--agent')) await agent();
+else await renderedReview();
