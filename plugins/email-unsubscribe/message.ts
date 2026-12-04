@@ -2,6 +2,7 @@ import { Resolver } from 'node:dns/promises';
 import { dkimVerify } from 'mailauth';
 import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
 import PostalMime, { addressParser } from 'postal-mime';
+import { parse as parseDomain } from 'tldts';
 import { z } from 'zod';
 import { httpsTarget } from './web.ts';
 
@@ -19,17 +20,23 @@ const isElement = (node: Node): node is Element => 'tagName' in node;
 const attr = (node: Element, name: string) => node.attrs.find(item => item.name === name)?.value;
 const clean = (value: string) => value.replace(/\s+/g, ' ').trim();
 
-function visible(node: Node): Node[] {
+function visible(node: Node, includeHidden = false): Node[] {
   const pending = [node];
   const nodes: Node[] = [];
   while (pending.length) {
     const next = pending.pop()!;
-    if (isElement(next) && (hiddenTags.has(next.tagName) || attr(next, 'hidden') !== undefined ||
+    if (!includeHidden && isElement(next) && (hiddenTags.has(next.tagName) || attr(next, 'hidden') !== undefined ||
       attr(next, 'aria-hidden') === 'true' || /(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(attr(next, 'style') ?? ''))) continue;
     nodes.push(next);
     if ('childNodes' in next) for (let index = next.childNodes.length - 1; index >= 0; index--) pending.push(next.childNodes[index]!);
   }
   return nodes;
+}
+
+export function exactSenderSite(senderHost: string | undefined, destinationHost: string) {
+  if (senderHost !== destinationHost || /(?:^|\.)xn--/.test(destinationHost)) return false;
+  const domain = parseDomain(destinationHost, { allowPrivateDomains: true });
+  return Boolean(domain.domain && domain.isIcann && !domain.isPrivate);
 }
 
 function label(node: Node) {
@@ -132,7 +139,7 @@ export async function renderMessage(mime: string, mailbox: string) {
   const from = mailboxAddress.safeParse(mailboxFrom && 'address' in mailboxFrom ? mailboxFrom.address : undefined).data;
   const fromHost = from ? httpsTarget(`https://${from.split('@')[1]}`)?.hostname : undefined;
   return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
-    from, fromHost, footer, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
+    fromHost, footer, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
     // Malformed one-click metadata may still name one unambiguous page for a manual GET.
     manualListWeb: countHeader('list-unsubscribe') === 1 && httpUri && unique(headerWeb) === httpsTarget(httpUri)?.href
       ? unique(headerWeb) : undefined,
@@ -230,39 +237,46 @@ export function mailtoRequest(value: string, recipient: string) {
 export function inspectPage(html: string, url: URL, recipient?: string, explicitForm = false) {
   const tree = parse(html);
   const elements = visible(tree).filter(isElement);
+  const structural = explicitForm ? visible(tree, true).filter(isElement) : elements;
+  const forms = structural.filter(el => el.tagName === 'form');
   const text = label(tree);
-  const blocked = elements.some(el => attr(el, 'type')?.toLowerCase() === 'password' ||
+  const blocked = structural.some(el => attr(el, 'type')?.toLowerCase() === 'password' ||
     /(?:recaptcha|hcaptcha|turnstile)/i.test(`${attr(el, 'class') ?? ''} ${attr(el, 'id') ?? ''}`));
   if (blocked) return { kind: 'blocked' } as const;
   const shortConfirmation = elements.some(el => /^(?:p|h1|h2|h3)$/.test(el.tagName) && success.test(label(el)));
-  if (success.test(text) || (shortConfirmation && !elements.some(el => el.tagName === 'form') &&
-      !/if you (?:have|are)|(?:un)?successfully subscribed|could not|were not|failed|error/i.test(text)))
+  const conflictingConfirmation = /if you (?:have|are)|(?:un)?successfully subscribed|could not|were not|failed|error/i;
+  const broaderScope = /preferences|(?:all|every) (?:mailing )?(?:lists?|emails?|subscriptions?|newsletters?|communications?|messages?)/i;
+  if ((!explicitForm || (!forms.length && !broaderScope.test(text))) &&
+      (success.test(text) || (shortConfirmation && !forms.length && !conflictingConfirmation.test(text))))
     return { kind: 'confirmed' } as const;
-  const form = unique(elements.filter(el => el.tagName === 'form'));
+  const form = unique(forms);
   const method = form ? (attr(form, 'method') ?? 'get').trim().toLowerCase() : '';
-  if (!form || /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(explicitForm ? text : label(form)) ||
+  if (!form || (explicitForm ? !elements.includes(form) || broaderScope.test(text) || /\bunsubscribe from all\b/i.test(text)
+    : /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(label(form))) ||
     (method !== 'post' && method !== 'get') ||
     attr(form, 'enctype') && attr(form, 'enctype') !== 'application/x-www-form-urlencoded')
     return { kind: 'browser' } as const;
   const action = attr(form, 'action');
   const target = action ? httpsTarget(action, url) : url;
-  if (!target || target.origin !== url.origin || elements.some(el => attr(el, 'form') !== undefined) || /<base\b/i.test(html))
+  if (!target || target.origin !== url.origin || structural.some(el => attr(el, 'form') !== undefined) || /<base\b/i.test(html))
     return { kind: 'browser' } as const;
   const fields = new URLSearchParams();
-  const descendants = visible(form).filter(isElement);
-  const controls = descendants.filter(el => ['button', 'input', 'select', 'textarea', 'fieldset'].includes(el.tagName));
+  const descendants = visible(form, explicitForm).filter(isElement);
+  const controls = descendants.filter(el => ['button', 'input', 'select', 'textarea', 'fieldset'].includes(el.tagName) ||
+    (explicitForm && el.tagName === 'object'));
   let submit = false;
   let filled = false;
   for (const control of controls) {
     const type = attr(control, 'type')?.toLowerCase() ?? (control.tagName === 'button' ? 'submit' : 'text');
     const name = attr(control, 'name');
     const value = attr(control, 'value') ?? '';
-    if (['input', 'button'].includes(control.tagName) && type === 'button') continue;
+    if (!explicitForm && ['input', 'button'].includes(control.tagName) && type === 'button') continue;
     if (control.attrs.some(item => /^form|^on|^disabled$/.test(item.name))) return { kind: 'browser' } as const;
     const buttonLabel = label(control) || value;
     const clearlyUnsubscribes = unsubscribeLabel.test(buttonLabel) || /^confirm unsubscribe$/i.test(buttonLabel) ||
       (!explicitForm && /^confirm$/i.test(buttonLabel) && /\bunsubscribe\b/i.test(text));
-    if (['input', 'button'].includes(control.tagName) && type === 'submit' && clearlyUnsubscribes && !submit) submit = true;
+    if (['input', 'button'].includes(control.tagName) && type === 'submit' && clearlyUnsubscribes && !submit &&
+        (!explicitForm || elements.includes(control))) submit = true;
     else if (control.tagName === 'input' && type === 'email' && name && recipient && !filled && (!value || value.toLowerCase() === recipient.toLowerCase())) {
       fields.append(name, value || recipient);
       filled = true;

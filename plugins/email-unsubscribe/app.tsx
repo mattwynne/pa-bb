@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { definePluginApp, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
-import { pageReviewPayload, pageReviewRenderer } from './page-review-contract.ts';
+import { pageReviewApproval, pageReviewPayload, pageReviewRenderer } from './page-review-contract.ts';
 import './app.css';
 
 function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
@@ -12,7 +12,7 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
     setBusy(true);
     setError(false);
     try {
-      if (accept) await submit(review?.operation ?? null);
+      if (accept) await submit(pageReviewApproval);
       else await cancel();
     } catch {
       setError(true);
@@ -20,20 +20,26 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
     }
   }
 
-  const confirm = review?.operation === 'confirm';
   return <div className="unsubscribe-page-review">
     {review ? <>
-      {confirm ? <p>The page at <strong>{review.destinationHost}</strong> asks you to confirm removal from this mailing list. Do you want BB to confirm?</p> : <>
-        <p>{review.from ? <>The email shows <strong>{review.from}</strong> as the sender. </> : <>The email has no single clear sender address. </>}
-          {review.couldNotCheck ? 'BB couldn’t check its unsubscribe link. It goes to ' : 'Its unsubscribe link goes to '}
-          <strong>{review.destinationHost}</strong>.{review.sharedDomain && <> Both addresses end in <strong>{review.sharedDomain}</strong>.</>}</p>
-        <p>Do you recognize this site and want BB to open the page? Opening it may unsubscribe you.</p>
-      </>}
+      <p>{review.relationship === 'different' ? 'This email’s unsubscribe link goes to a different website.'
+        : 'BB couldn’t verify this email’s unsubscribe link.'} Do you want BB to use it to unsubscribe you?</p>
+      {(review.senderSite || review.destinationSite) && <dl className="unsubscribe-page-sites">
+        {review.senderSite && review.senderSite !== review.destinationSite && <div><dt>Sender’s site</dt><dd>{review.senderSite}</dd></div>}
+        {review.destinationSite && <div><dt>Unsubscribe site</dt><dd>{review.destinationSite}</dd></div>}
+      </dl>}
+      <details>
+        <summary>Website details</summary>
+        <dl className="unsubscribe-page-sites">
+          <div><dt>Sender’s website address</dt><dd>{review.senderHost ?? 'Unavailable'}</dd></div>
+          <div><dt>Unsubscribe website address</dt><dd>{review.destinationHost}</dd></div>
+        </dl>
+      </details>
     </> : <p role="alert">This unsubscribe review could not be displayed.</p>}
     <div className="unsubscribe-page-actions">
       <button type="button" disabled={busy} onClick={() => void respond(false)}>Skip</button>
       {review && <button type="button" className="unsubscribe-page-primary" disabled={busy}
-        onClick={() => void respond(true)}>{confirm ? 'Confirm unsubscribe' : 'Open page'}</button>}
+        onClick={() => void respond(true)}>Unsubscribe</button>}
     </div>
     {error && <p role="alert">BB couldn’t submit your choice. Check whether this review is still open before trying again.</p>}
   </div>;

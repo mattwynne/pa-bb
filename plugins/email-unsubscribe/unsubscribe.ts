@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { inspectPage, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
+import { exactSenderSite, inspectPage, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
 import { httpsTarget, isRedirect, WebFailure, type WebRequest, type WebResponse } from './web.ts';
 
 export const targetSchema = z.object({
@@ -129,7 +129,7 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
     }
 
     method = 'web_link';
-    if (ports.reviewUnfamiliarPage && url.hostname !== message.fromHost)
+    if (ports.reviewUnfamiliarPage && !exactSenderSite(message.fromHost, url.hostname))
       return { status: 'needs_user', method, reason: 'unfamiliar_web_destination', guidance: manualGuidance };
     let page = await ports.web(url, signal);
     const visited = new Set([url.href]);

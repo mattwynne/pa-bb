@@ -15,7 +15,7 @@ Report the returned method and outcome. For `in_progress`, link the BB child thr
 
 If `diagnostics.nextStep` is `manual_confirmation`, report the HTTP status and response class when available, and suggest checking the subscription manually. These fields describe the response and cannot establish whether the subscription changed. Do not replay the request or automatically try another unsubscribe method.
 
-If BB opens **Review unsubscribe site**, wait for the user to choose **Open page** in the BB confirmation. The card shows the visible sender and exact site, and tells the user that opening the page may itself unsubscribe them. BB may show a second confirmation if the page offers a simple way to remove this list. Both actions require the user's own choice in the corresponding card. A generic request to unsubscribe or a chat reply cannot submit either card. Use the latest result BB delivers before continuing with disposition. Keep any message URL, token, and page content out of chat. Use the result's plain-language guidance for a link BB couldn't check. Share technical diagnostics only if asked.
+If BB opens **Review unsubscribe site**, wait for the user to choose **Unsubscribe** or **Skip** in the BB card. One approval lets BB visit the reviewed site and submit a supported form for this list if needed. The choice belongs to the user in the card. Use the result BB delivers before continuing with disposition. Keep message URLs, tokens and page content out of chat. Use the result's plain-language guidance if BB couldn't complete or confirm removal. Share technical diagnostics only if asked.
 
 If `reviewedMailto` is present, show its list ID, sending address and destination address and ask whether to send that list's email unsubscribe request. Wait for explicit approval of that email. Then call `email_unsubscribe` again in the same thread with the same provider, account and source message, using `reviewedMailto.id` as `mailtoReviewId`. The review expires after ten minutes or a reload. Apply steps 2 and 3 to the final result. If the user declines or the tool offers no reviewed request, relay its manual guidance and keep the source message.
 
@@ -26,7 +26,7 @@ Move the exact source email to Trash only when an unsubscribe request was sent o
 | Final status | Source email |
 | --- | --- |
 | `confirmed`, `request_sent` | Move to Trash |
-| `unverified` for a reviewed web visit | Keep it and report that BB could not confirm the unsubscribe |
+| `unverified` for a reviewed website | Keep it and report what prevented BB from confirming the unsubscribe |
 | Other `unverified`, including `manual_confirmation` | Move to Trash |
 | `page_opened` | Keep it and report that BB opened the page |
 | `in_progress` | Wait for the child, then apply this table to its final result |

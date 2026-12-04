@@ -5,9 +5,9 @@ import { mailtoRequest, renderMessage, verifyListIdentity, verifyOneClick } from
 import { browserThreads } from './browser-thread.ts';
 import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema,
   unsubscribeMessage, type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
-import { pageReviewRenderer, type PageReview } from './page-review-contract.ts';
+import { pageReviewApproval, pageReviewRenderer, type PageReview } from './page-review-contract.ts';
 import { unsubscribeReviewRpc } from './review-contract.ts';
-import { pageReview, reviewTarget, visitReviewedPage } from './reviewed-web.ts';
+import { completeReviewedUnsubscribe, pageReview, reviewTarget } from './reviewed-web.ts';
 import { webRequest, type WebRequest } from './web.ts';
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
@@ -22,8 +22,8 @@ export default function plugin(bb: BbPluginApi, ports: {
   web?: WebRequest; verify?: typeof verifyOneClick; verifyList?: typeof verifyListIdentity;
 } = {}) {
   bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
-    reviewedWeb: z.literal('bounded_https_get'), reviewedMailto: z.literal(true) }) } }, {
-    status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_get' as const, reviewedMailto: true as const }),
+    reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true) }) } }, {
+    status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const }),
   });
   const browser = browserThreads(bb);
   const db = bb.storage.database();
@@ -31,7 +31,6 @@ export default function plugin(bb: BbPluginApi, ports: {
   const get = db.prepare('SELECT result FROM unsubscribe_receipts WHERE target = ?');
   const claim = db.prepare('INSERT OR IGNORE INTO unsubscribe_receipts (target, result) VALUES (?, ?)');
   const save = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ?');
-  const continuePage = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ? AND result = ?');
   const clear = db.prepare('DELETE FROM unsubscribe_receipts WHERE target = ?');
   db.prepare(`UPDATE unsubscribe_receipts
     SET result = json_set(result, '$.status', 'unverified', '$.reason', 'browser_interrupted_by_reload')
@@ -72,24 +71,17 @@ export default function plugin(bb: BbPluginApi, ports: {
     pluginId: providerPlugin(target), method: 'sendUnsubscribeMail', input: { account: target.account, ...mail },
     outputSchema: mailResultSchema, signal,
   });
-  async function withReceipt(key: string, signal: AbortSignal, attempt: () => Promise<Result>,
-    reservation = pending, previous?: Result): Promise<Result> {
+  async function withReceipt(key: string, signal: AbortSignal, attempt: () => Promise<Result>, reservation = pending): Promise<Result> {
     let admitted = false;
     try {
       signal.throwIfAborted();
-      admitted = (previous ? continuePage.run(JSON.stringify(reservation), key, JSON.stringify(previous))
-        : claim.run(key, JSON.stringify(reservation))).changes === 1;
+      admitted = claim.run(key, JSON.stringify(reservation)).changes === 1;
       if (!admitted) return receipt(key) ?? reservation;
       const outcome = await attempt();
       // The existing browser child may complete while its spawn call returns.
       if (outcome.status === 'in_progress') return receipt(key) ?? outcome;
-      if (['needs_user', 'unavailable'].includes(outcome.status)) {
-        if (previous) {
-          save.run(JSON.stringify(previous), key);
-          return { ...previous, guidance: outcome.guidance ?? previous.guidance };
-        }
-        clear.run(key);
-      } else save.run(JSON.stringify(outcome), key);
+      if (['needs_user', 'unavailable'].includes(outcome.status)) clear.run(key);
+      else save.run(JSON.stringify(outcome), key);
       return outcome;
     } catch {
       failure('receipt', admitted ? 'write_unverified' : 'unavailable');
@@ -129,13 +121,12 @@ export default function plugin(bb: BbPluginApi, ports: {
     try {
       const result = await bb.ui.requestInput({
         threadId: context.threadId, rendererId: pageReviewRenderer,
-        title: payload.operation === 'open' ? 'Review unsubscribe site' : 'Confirm list removal',
+        title: 'Review unsubscribe site',
         payload, timeoutMs: reviewTtlMs,
-        presentation: { label: payload.operation === 'open'
-          ? { pending: 'Review unsubscribe site', completed: 'Approved opening unsubscribe page' }
-          : { pending: 'Confirm list removal', completed: 'Approved confirming unsubscribe' } },
+        presentation: { label: { pending: 'Review unsubscribe site', completed: 'Approved unsubscribe' } },
       }, { signal: context.signal });
-      return !context.signal.aborted && Date.now() < expiresAt && result.outcome === 'submitted' && result.value === payload.operation;
+      return !context.signal.aborted && !lifetime.signal.aborted && Date.now() < expiresAt &&
+        result.outcome === 'submitted' && result.value === pageReviewApproval;
     } catch {
       failure('page_review', 'interaction_unavailable');
       return false;
@@ -151,31 +142,18 @@ export default function plugin(bb: BbPluginApi, ports: {
     if (pageReviews.has(reviewKey)) return reviewPending;
     pageReviews.add(reviewKey);
     const version = fingerprint(loaded);
-    async function recheck(signal: AbortSignal) {
-      const fresh = await load(target, signal);
-      return !('error' in fresh) && fingerprint(fresh) === version && reviewTarget(fresh.message)?.href === url?.href;
-    }
-    const couldNotCheck = outcome.reason !== 'unfamiliar_web_destination';
     try {
       // Only the host's response to this specific form can enter this
       // continuation. No agent tool accepts an approval ID or a URL.
-      if (!await askPage(context, pageReview(loaded.message, url, 'open', couldNotCheck))) return outcome;
+      if (!await askPage(context, pageReview(loaded.message, url))) return { status: 'needs_user', method: 'reviewed_web',
+        reason: 'review_not_approved', guidance: 'The unsubscribe didn’t go ahead because the website review was skipped or closed.' };
       const signal = signalFor(context.signal);
-      if (!await recheck(signal)) return { status: 'needs_user', method: 'reviewed_web', reason: 'review_evidence_changed',
+      const fresh = await load(target, signal);
+      if ('error' in fresh || fingerprint(fresh) !== version || reviewTarget(fresh.message)?.href !== url.href)
+        return { status: 'needs_user', method: 'reviewed_web', reason: 'review_evidence_changed',
         guidance: 'The unsubscribe details changed while you were reviewing them. Ask BB to check the message again.' };
-      let form: URL | undefined;
-      const opened = await withReceipt(loaded.key, signal, async () => {
-        const visit = await visitReviewedPage(url, web, failure, signal, true);
-        form = visit.form;
-        return visit.result;
-      }, pendingPage);
-      if (!form || opened.reason !== 'confirmation_available' ||
-        !await askPage(context, pageReview(loaded.message, form, 'confirm', couldNotCheck))) return opened;
-      const confirmation = form;
-      const confirmSignal = signalFor(context.signal);
-      if (!await recheck(confirmSignal)) return { ...opened, guidance: `The message changed before confirmation. ${manualGuidance}` };
-      return withReceipt(loaded.key, confirmSignal, async () =>
-        (await visitReviewedPage(confirmation, web, failure, confirmSignal, false)).result, pendingPage, opened);
+      return await withReceipt(loaded.key, signal, () =>
+        completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal), pendingPage);
     } finally { pageReviews.delete(reviewKey); }
   }
   const verifyIdentity = (message: Message, signal: AbortSignal) =>

@@ -53,31 +53,31 @@ pass to the exact fields of the selected message. [Fastmail delivery](https://ww
 
 ## Review an unsubscribe site
 
-BB asks permission to open an eligible page when an ordinary unsubscribe link
-uses a different host from the visible sender address or BB can't establish one
-clear sender. BB can also offer a page visit when a one-click check fails and
+BB asks permission to use an eligible page when an ordinary unsubscribe link
+goes to a different website or BB can't establish a clear match with the
+sender's website. BB can also offer a review when a one-click check fails and
 the message supplies one clear HTTPS destination. A passing one-click check
 still permits the existing signed POST. [RFC 8058 §3.2](https://www.rfc-editor.org/rfc/rfc8058.html#section-3.2)
 
-The BB confirmation shows the sender address from the message and the exact
-destination host. When two different hosts share a registered domain, the card
-shows that shared ending. The sender field and domain names describe what the
-message shows. Confirm with **Open page** if you recognize the site. Opening
-the page itself may unsubscribe you.
+The BB card explains why it needs approval and shows short website names where
+available. **Website details** shows the exact website addresses without paths
+or link tokens. Choose **Unsubscribe** to let BB complete removal from this
+list on that website. **Skip** closes the review before a visit.
 
 BB rereads the exact message and checks the approved URL before making a
 bounded HTTPS GET. The request uses a checked public address. Redirects can
 continue within the approved origin. BB stops before contacting another site.
 Page scripts and resources stay inactive and BB uses no browser profile. If the
-page offers a simple same-origin GET form for this list, BB can ask you to
-confirm that step separately. For more complex pages, use a subscription
-settings page you already trust and check the list there.
+page offers a clearly identified GET or POST form for this list, BB can submit
+it once within the approved origin without entering personal details. A failed
+one-click check still blocks the automatic one-click POST. For more complex
+pages, use a subscription settings page you already trust and check the list there.
 
 Each native confirmation is tied to its thread, account, message, destination,
 and action. It expires after ten minutes or on plugin reload. Existing receipts
-prevent repeat visits and submissions. The tool reports `page_opened` when it
-loads the page and can't confirm removal. It reports `confirmed` when the site
-acknowledges removal. The selective Inbox Zero RPC retains its existing
+prevent repeat visits and submissions. The tool reports `confirmed` when the
+site acknowledges removal. If the site doesn't confirm or BB has to stop, it
+reports what happened. The selective Inbox Zero RPC retains its existing
 exact-method flow without interactive page reviews.
 
 ## Review an email unsubscribe request

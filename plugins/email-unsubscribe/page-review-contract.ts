@@ -1,12 +1,13 @@
 import { z } from 'zod';
 
 export const pageReviewRenderer = 'unsubscribe-page';
+export const pageReviewApproval = 'unsubscribe';
 const host = z.string().min(1).max(255).regex(/^[a-z0-9.:[\]-]+$/);
 export const pageReviewPayload = z.strictObject({
-  operation: z.enum(['open', 'confirm']),
-  from: z.email().max(320).nullable(),
+  relationship: z.enum(['different', 'same', 'unknown']),
+  senderHost: host.nullable(),
   destinationHost: host,
-  sharedDomain: host.optional(),
-  couldNotCheck: z.boolean(),
+  senderSite: host.max(48).nullable(),
+  destinationSite: host.max(48).nullable(),
 });
 export type PageReview = z.infer<typeof pageReviewPayload>;

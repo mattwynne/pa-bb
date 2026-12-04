@@ -1,5 +1,11 @@
 .unsubscribe-page-review { display: grid; gap: .5rem; overflow-wrap: anywhere; }
 .unsubscribe-page-review p { margin: 0; }
+.unsubscribe-page-sites { display: grid; gap: .25rem; margin: 0; }
+.unsubscribe-page-sites div { display: flex; flex-wrap: wrap; gap: 0 .5rem; }
+.unsubscribe-page-sites dt { color: var(--muted-foreground); }
+.unsubscribe-page-sites dd { margin: 0; font-weight: 600; }
+.unsubscribe-page-review summary { width: fit-content; cursor: pointer; }
+.unsubscribe-page-review details[open] > dl { margin-top: .375rem; }
 .unsubscribe-page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
 .unsubscribe-page-actions button {
   border: 1px solid var(--border);
@@ -11,5 +17,5 @@
   color: var(--primary-foreground);
   background: var(--primary);
 }
-.unsubscribe-page-actions button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.unsubscribe-page-review :is(button, summary):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .unsubscribe-page-actions button:disabled { opacity: .6; cursor: default; }
