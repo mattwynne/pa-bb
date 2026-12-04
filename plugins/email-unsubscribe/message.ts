@@ -15,6 +15,7 @@ const groupUnsubscribeLabel = /^unsubscribe from this list[.!]?$/i;
 const broaderLinkLabel = /\b(?:manage (?:email |subscription )?preferences|unsubscribe preferences|unsubscribe from (?:all|everything))\b/i;
 const broaderScope = /\b(?:preferences|(?:all|every) (?:mailing )?(?:lists?|emails?|subscriptions?|newsletters?|communications?|messages?)|unsubscribe from (?:all|everything))\b/i;
 export const normalizeField = (key: string) => key.toLowerCase().replace(/[-_]/g, '');
+export const isWebsiteOperation = (key: string) => normalizeField(key) === 'listunsubscribe';
 export const listFields = /^(?:list|mailinglist|newsletter|subscription|audience|group|asmgroup|topic|campaign)(?:id|name)?$/;
 const success = /^(?:you (?:have (?:successfully been|been(?: successfully)?)|are now|are already|were successfully) unsubscribed(?: from (?:this|the) (?:list|mailing list|newsletter))?|(?:successfully |already )?unsubscribed|unsubscribe successful|your subscription has been removed)[.!]?$/i;
 
@@ -31,7 +32,7 @@ function visible(node: Node, includeHidden = false): Node[] {
   while (pending.length) {
     const next = pending.pop()!;
     if (!includeHidden && isElement(next) && (hiddenTags.has(next.tagName) || attr(next, 'hidden') !== undefined ||
-      attr(next, 'aria-hidden') === 'true' || /(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(attr(next, 'style') ?? ''))) continue;
+      attr(next, 'aria-hidden') === 'true' || /(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:[;\s!]|$))/i.test(attr(next, 'style') ?? ''))) continue;
     nodes.push(next);
     if ('childNodes' in next) for (let index = next.childNodes.length - 1; index >= 0; index--) pending.push(next.childNodes[index]!);
   }
@@ -257,8 +258,15 @@ type ReviewedFormOptions = { recipient?: string; listId?: string; initial: URL; 
 export function inspectPage(html: string, url: URL, recipient?: string, explicitForm = false, reviewed?: ReviewedFormOptions) {
   const tree = parse(html);
   const elements = visible(tree).filter(isElement);
-  const structural = explicitForm ? visible(tree, true).filter(isElement) : elements;
+  const allElements = visible(tree, true).filter(isElement);
+  const structural = explicitForm ? allElements : elements;
   const forms = structural.filter(el => el.tagName === 'form');
+  const websiteOperation = allElements.some(el => {
+    if (['input', 'button', 'select', 'textarea'].includes(el.tagName)) return isWebsiteOperation(attr(el, 'name') ?? '');
+    if (el.tagName !== 'form') return false;
+    const action = httpsTarget(attr(el, 'action') ?? '', url);
+    return action && [...action.searchParams.keys()].some(isWebsiteOperation);
+  });
   const text = label(tree);
   const blocked = structural.some(el => attr(el, 'type')?.toLowerCase() === 'password' ||
     /(?:recaptcha|hcaptcha|turnstile)/i.test(`${attr(el, 'class') ?? ''} ${attr(el, 'id') ?? ''}`));
@@ -283,7 +291,7 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
           ? [[name, attr(control, 'value') ?? '']] : [];
       })),
     } : undefined;
-    return { kind: 'browser', formIssue, evidence } as const;
+    return { kind: 'browser', formIssue, evidence, websiteOperation } as const;
   };
   if (explicitForm ? broaderScope.test(text) : form && /preferences|unsubscribe from all|all (?:lists|emails|subscriptions)/i.test(label(form)))
     return unsupported('broad_scope');
@@ -300,6 +308,7 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
   const controls = descendants.filter(el => ['button', 'input', 'select', 'textarea', 'fieldset'].includes(el.tagName) ||
     (explicitForm && el.tagName === 'object'));
   let submit = false;
+  let hiddenWebsiteOperation = false;
   let filled = false;
   let choice: { label: string; position: number } | undefined;
   for (const control of controls) {
@@ -328,7 +337,7 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
       fields.append(name, attr(option, 'value')!);
       continue;
     }
-    const buttonLabel = label(control) || value;
+    const buttonLabel = control.tagName === 'button' && websiteOperation ? label(control) : label(control) || value;
     const clearlyUnsubscribes = unsubscribeLabel.test(buttonLabel) || /^confirm unsubscribe$/i.test(buttonLabel) ||
       (!explicitForm && /^confirm$/i.test(buttonLabel) && /\bunsubscribe\b/i.test(text));
     if (['input', 'button'].includes(control.tagName) && type === 'submit') {
@@ -345,9 +354,16 @@ export function inspectPage(html: string, url: URL, recipient?: string, explicit
       filled = true;
       continue;
     } else if (control.tagName !== 'input' || type !== 'hidden') return unsupported('unsupported_controls');
+    else if (name === 'List-Unsubscribe' && value === 'One-Click') hiddenWebsiteOperation = true;
     if (name) fields.append(name, value);
   }
   if (!submit) return unsupported('ambiguous_submit');
+  if (explicitForm && websiteOperation && controls.some(control => {
+    for (let node: Node | null = control; node && isElement(node); node = node.parentNode) {
+      if (attr(node, 'inert') !== undefined || (node.tagName === 'details' && attr(node, 'open') === undefined)) return true;
+    }
+    return false;
+  })) return unsupported('ambiguous_submit');
   if (fields.toString().length > 8192) return unsupported('payload_limit');
-  return { kind: 'form', method, target, fields, choice } as const;
+  return { kind: 'form', method, target, fields, choice, websiteOperation, hiddenWebsiteOperation } as const;
 }

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { IncomingMessage } from 'node:http';
+import { Socket } from 'node:net';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
-import { WebFailure, type WebRequest } from '../web.ts';
+import { createWebRequest, WebFailure, type WebRequest } from '../web.ts';
 
 const url = 'https://email.example.net/unsubscribe?key=SYNTHETIC_LINK_TOKEN';
 const mailbox = 'reader@example.org';
@@ -73,11 +76,14 @@ function fixture(options: { link?: string; footerOnly?: boolean; from?: string; 
     changeAccount: () => { account = 'other@example.org'; },
     automation: () => { dispatch = 'automation'; },
     newRequest: (source: typeof dispatch = 'user') => { dispatch = source; requestedAt = Date.now() + 1; },
+    fingerprint: () => createHash('sha256').update(createHash('sha256')
+      .update(JSON.stringify([target.provider, mailbox, target.emailId])).digest('hex')).update(Buffer.from(message, 'base64')).digest('hex'),
     seed: (result: object) => {
       const key = createHash('sha256').update(JSON.stringify([target.provider, mailbox, target.emailId])).digest('hex');
       db.prepare('INSERT OR REPLACE INTO unsubscribe_receipts (target, result) VALUES (?, ?)').run(key, JSON.stringify(result));
     },
     saved: () => db.prepare('SELECT result FROM unsubscribe_receipts').all().map((row: { result: string }) => JSON.parse(row.result)),
+    removeReceipt: () => db.prepare('DELETE FROM unsubscribe_receipts').run(),
     history: () => db.prepare('SELECT previous_result FROM unsubscribe_recovery_history').all()
       .map((row: { previous_result: string }) => JSON.parse(row.previous_result)),
     close: () => harness.lifecycle.dispose(),
@@ -423,7 +429,7 @@ test('the bounded provider path rejects changed scope and logs sanitized categor
     ['unsupported_controls', hostedForm.replace('</select>', '<option value="13">Other list</option></select>')],
     ['ambiguous_submit', hostedForm.replace('</form>', '<button>Save changes</button></form>')],
     ['provider_scope_changed', hostedForm.replace('SYNTHETIC_LINK_TOKEN', 'SYNTHETIC_OTHER_TOKEN')],
-    ['one_click_field', hostedForm.replace('csrf_token', 'List-Unsubscribe')],
+    ['website_approval_missing', hostedForm.replace('csrf_token', 'List-Unsubscribe')],
   ] as const) await t.test(category, async sub => {
     const fx = fixture({ link: sendGridLink, post: '', html: sendGridFooter(sendGridLink),
       web: async () => ({ status: 200, html }) });
@@ -607,6 +613,212 @@ test('Ghost does not follow redirects or repeat an uncertain POST', async t => {
 });
 
 const legacyStopped = { status: 'unverified', method: 'reviewed_web', reason: 'reviewed_form_stopped' };
+
+const websiteLink = 'https://lists.example.net/confirm/SYNTHETIC_PATH_01?k=SYNTHETIC_QUERY_02';
+const websiteBody = 'List-Unsubscribe=One-Click';
+const websiteForm = (action = '') => `<form method="post" action="${action}">
+  <input type="hidden" name="List-Unsubscribe" value="One-Click">
+  <button>Unsubscribe</button></form>`;
+const websiteStop = { ...legacyStopped, formDiagnostics: { route: 'generic', rule: 'one_click_field',
+  formMethod: 'post', sameSite: 'same_origin', fieldCategories: ['operation', 'other'],
+  listMatch: 'absent', tokenMatch: 'absent', recipientMatch: 'absent' } };
+const stopEvidence = (fx: ReturnType<typeof fixture>) => ({ fingerprint: fx.fingerprint(), oneClickAttempted: false,
+  recordedAt: Date.now(), revision: '00000000-0000-4000-8000-000000000000' });
+
+test('the approved GET form submits once to the exact website URL and records confirmation', async t => {
+  const wire: unknown[] = [];
+  const web = createWebRequest((at, request, respond) => Object.assign(new EventEmitter(), {
+    end(body?: string) {
+      wire.push([at.href, request.method, body]);
+      queueMicrotask(() => {
+        const response = new IncomingMessage(new Socket());
+        response.statusCode = 200;
+        response.headers = { 'content-type': 'text/html; charset=utf-8' };
+        respond(response);
+        response.push(Buffer.from(body ? confirmation : websiteForm(new URL(websiteLink).pathname + new URL(websiteLink).search)));
+        response.push(null);
+      });
+    },
+  }), async () => ({ address: '192.0.2.1', family: 4 }));
+  const fx = fixture({ link: websiteLink, web });
+  t.after(fx.close);
+  const result = fx.call();
+  const review = await fx.interaction();
+  assert.deepEqual(wire, []);
+  fx.host().behavior.submitInteraction(review.id, 'unsubscribe');
+  const confirmed = { status: 'confirmed', method: 'reviewed_web', reason: 'website_form_confirmed' };
+  assert.deepEqual(await result, confirmed);
+  await fx.reload();
+  assert.deepEqual(await fx.call(), confirmed);
+  assert.deepEqual(fx.saved(), [confirmed]);
+  assert.deepEqual(wire, [[websiteLink, 'GET', undefined], [websiteLink, 'POST', websiteBody]]);
+});
+
+test('the website operation needs the exact opaque target and a single visible static POST control', async t => {
+  const html = websiteForm();
+  const { pathname, search } = new URL(websiteLink);
+  for (const [name, page, rule, link] of [
+    ['wrong value', html.replace('One-Click', 'all'), 'website_operation_invalid'],
+    ['duplicate normalized name', html.replace('<button>', '<input type="hidden" name="list_unsubscribe" value="One-Click"><button>'), 'website_operation_invalid'],
+    ['query action field', websiteForm(pathname + search + '&list_unsubscribe=One-Click'), 'website_operation_invalid'],
+    ['GET', html.replace('method="post"', 'method="get"'), 'website_operation_invalid'],
+    ['path changed', websiteForm('/confirm/SYNTHETIC_PATH_02' + search), 'website_action_path_changed'],
+    ['opaque query changed', websiteForm(pathname + '?k=SYNTHETIC_NEW_VALUE'), 'website_action_query_changed'],
+    ['opaque query dropped', websiteForm(pathname), 'website_action_query_changed'],
+    ['no opaque target', html, 'website_target_unbound', 'https://lists.example.net/confirm'],
+    ['cross origin', websiteForm('https://other.example.org' + pathname + search), 'unsafe_action'],
+    ['unsafe host', websiteForm('https://127.0.0.1' + pathname + search), 'unsafe_action'],
+    ['hidden button', html.replace('<button>', '<button style="opacity: 0">'), 'ambiguous_submit'],
+    ['closed disclosure', html.replace('<button>Unsubscribe</button>', '<details><button>Unsubscribe</button></details>'), 'ambiguous_submit'],
+    ['hidden label', html.replace('<button>Unsubscribe</button>', '<button value="Unsubscribe"><span hidden>Unsubscribe</span></button>'), 'ambiguous_submit'],
+    ['ambiguous button', html.replace('</form>', '<button>Stay subscribed</button></form>'), 'ambiguous_submit'],
+    ['broad scope', html.replace('<button>', '<h1>Unsubscribe from all newsletters</h1><button>'), 'broad_scope'],
+    ['plain text response', html, 'website_page_not_html'],
+  ] as const) await t.test(name, async sub => {
+    const fx = fixture({ link: link ?? websiteLink, web: async () =>
+      ({ status: 200, html: page, htmlDocument: name !== 'plain text response' }) });
+    sub.after(fx.close);
+    const task = fx.call();
+    fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+    const stopped = await task;
+    assert.equal(stopped.formDiagnostics.rule, rule);
+    assert.deepEqual(fx.requests, [link ?? websiteLink]);
+    assert.deepEqual(fx.posts, []);
+    assert.doesNotMatch(JSON.stringify([stopped, fx.host().inspection.logEntries]), /SYNTHETIC_|other\.example|https:/);
+  });
+});
+
+test('an ordinary same-site flow must obtain native approval for this website form', async t => {
+  const fx = fixture({ link: websiteLink, from: 'list@lists.example.net', post: '', web: async () =>
+    ({ status: 200, html: websiteForm(), htmlDocument: true }) });
+  t.after(fx.close);
+  fx.automation();
+  assert.equal((await fx.call()).reason, 'website_form_review_required');
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  fx.newRequest();
+  const pendingReview = fx.call();
+  fx.host().behavior.cancelInteraction((await fx.interaction()).id);
+  assert.equal((await pendingReview).reason, 'review_not_approved');
+  assert.deepEqual(fx.requests, [websiteLink, websiteLink]);
+  assert.deepEqual(fx.posts, []);
+  assert.deepEqual(fx.host().inspection.sdk.callsTo('threads.spawn'), []);
+});
+
+test('one fresh, explicit request can reuse the approval in an exact pre-submission receipt', async t => {
+  for (const settled of ['confirmed', 'connection lost'] as const) await t.test(settled, async sub => {
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    const fx = fixture({ link: websiteLink, dkim: true, verified: true, web: async (_at, _signal, body) => {
+      if (!body) return { status: 200, html: websiteForm(), htmlDocument: true };
+      await waiting;
+      if (settled === 'connection lost') throw new WebFailure('transport', true);
+      return { status: 200, html: confirmation, htmlDocument: true };
+    } });
+    sub.after(() => { finish(); return fx.close(); });
+    const previous = { ...websiteStop, stopped: stopEvidence(fx) };
+    fx.seed(previous);
+    await fx.reload();
+    const args = { resumeApprovedWebsite: true };
+    assert.deepEqual(await fx.call(args), websiteStop);
+    for (const source of ['automation', 'delegated', 'plugin', 'retry', 'unknown'] as const) {
+      fx.newRequest(source);
+      assert.deepEqual(await fx.call(args), websiteStop);
+    }
+    assert.equal((await fx.call({ receiptOnly: true })).preflight.recovery, 'approved_website');
+    assert.deepEqual(fx.history(), []);
+    assert.deepEqual(fx.requests, []);
+    fx.newRequest();
+    const resumed = fx.call(args);
+    for (let i = 0; i < 50 && fx.posts.length === 0; i++) await setImmediate();
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+    assert.deepEqual(fx.history(), [previous]);
+    assert.equal((await fx.call(args, 'thr_race')).reason, 'prior_attempt_may_have_run');
+    finish();
+    const final = await resumed;
+    assert.equal(final.reason, settled === 'confirmed' ? 'website_form_confirmed' : 'transport');
+    assert.equal(final.status, settled === 'confirmed' ? 'confirmed' : 'unverified');
+    assert.equal(final.method, 'reviewed_web');
+    await fx.reload();
+    fx.newRequest();
+    assert.deepEqual(await fx.call(), final);
+    assert.equal((await fx.call(args)).reason, final.reason);
+    assert.deepEqual(fx.requests, [websiteLink, websiteLink]);
+    assert.deepEqual(fx.posts, [websiteBody]);
+  });
+});
+
+test('an exact opaque target can be carried by either the path or an unfamiliar query key', async t => {
+  for (const link of [websiteLink.split('?')[0]!, 'https://lists.example.net/confirm?k=SYNTHETIC_QUERY_02']) {
+    const fx = fixture({ link, web: async (_at, _signal, body) => ({ status: body ? 202 : 200,
+      html: body ? confirmation : websiteForm(), htmlDocument: true }) });
+    t.after(fx.close);
+    const task = fx.call();
+    fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+    const result = await task;
+    assert.equal(result.status, 'unverified');
+    assert.equal(result.reason, 'reviewed_form_confirmation_missing');
+    assert.deepEqual(await fx.call(), result);
+    assert.deepEqual(fx.requests, [link, link]);
+    assert.deepEqual(fx.posts, [websiteBody]);
+  }
+});
+
+test('a removed recovery reservation stops the form before POST', async t => {
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  const fx = fixture({ link: websiteLink, web: async () => {
+    await waiting;
+    return { status: 200, html: websiteForm(), htmlDocument: true };
+  } });
+  t.after(() => { finish(); return fx.close(); });
+  const previous = { ...websiteStop, stopped: stopEvidence(fx) };
+  fx.seed(previous);
+  fx.newRequest();
+  const pending = fx.call({ resumeApprovedWebsite: true });
+  for (let i = 0; i < 50 && fx.requests.length === 0; i++) await setImmediate();
+  assert.deepEqual(fx.requests, [websiteLink]);
+  fx.removeReceipt();
+  finish();
+  assert.equal((await pending).reason, 'prior_attempt_may_have_run');
+  assert.deepEqual(fx.history(), [previous]);
+  assert.deepEqual(fx.posts, []);
+});
+
+test('the explicit continuation preserves missing or unsafe evidence and asks only for a supported fresh choice', async t => {
+  for (const condition of ['missing receipt', 'missing stop evidence', 'changed MIME', 'prior POST', 'changed form', 'missing native approval'] as const) {
+    await t.test(condition, async sub => {
+      const changedForm = condition === 'changed form';
+      const missingApproval = condition === 'missing native approval';
+      const link = missingApproval ? 'https://u12345.ct.sendgrid.net/wf/unsubscribe?data=SYNTHETIC_QUERY_02' : websiteLink;
+      const fx = fixture({ link, web: async (_at, _signal, body) =>
+        ({ status: 200, html: body ? confirmation : changedForm ? approvedForm : websiteForm(), htmlDocument: true }) });
+      sub.after(fx.close);
+      const previous = { ...websiteStop, ...(missingApproval ? { formDiagnostics: { ...websiteStop.formDiagnostics,
+        route: 'sendgrid_wf_unsubscribe' } } : {}), stopped: condition === 'missing stop evidence' ? undefined :
+        { ...stopEvidence(fx), oneClickAttempted: condition === 'prior POST' } };
+      fx.seed(previous);
+      if (condition === 'changed MIME') fx.changeMessage(websiteLink + '3');
+      if (condition === 'missing receipt') fx.removeReceipt();
+      fx.newRequest();
+      const pending = fx.call({ resumeApprovedWebsite: true });
+      if (missingApproval) {
+        const review = await fx.interaction();
+        assert.equal(review.title, 'Visit unsubscribe site again');
+        assert.deepEqual(fx.requests, []);
+        fx.host().behavior.submitInteraction(review.id, 'revisit_unsubscribe_site');
+        assert.equal((await pending).status, 'confirmed');
+        assert.deepEqual(fx.posts, [websiteBody]);
+      } else {
+        const result = await pending;
+        assert.equal(result.reason, condition === 'missing receipt' ? 'review_evidence_missing' : 'reviewed_form_stopped');
+        if (changedForm) assert.equal(result.formDiagnostics.rule, 'website_form_changed');
+        assert.deepEqual(fx.requests, changedForm ? [websiteLink] : []);
+        assert.deepEqual(fx.posts, []);
+      }
+      assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+    });
+  }
+});
 
 test('a legacy stop with a DKIM header needs fresh website approval and archives the receipt without replaying one-click', async t => {
   const recipientForm = `<form method="post" action="/remove">

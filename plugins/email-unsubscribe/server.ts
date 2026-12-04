@@ -30,9 +30,16 @@ const stoppedBeforeForm = (outcome: Result) => outcome.status === 'unverified' &
   (outcome.reason === 'reviewed_form_stopped' || outcome.reason === 'reviewed_form_choice_skipped' ||
     (outcome.reason === 'reviewed_form_unavailable' && outcome.formDiagnostics?.formMethod !== 'unknown' && Boolean(outcome.formDiagnostics)));
 const unsafeFormRules = new Set(['broad_scope', 'one_click_field', 'unsupported_path', 'unsafe_action',
-  'duplicate_scope', 'ambiguous_scope', 'list_selector_changed', 'list_path_changed']);
+  'duplicate_scope', 'ambiguous_scope', 'list_selector_changed', 'list_path_changed', 'website_action_path_changed',
+  'website_action_query_changed', 'website_target_unbound', 'website_operation_invalid', 'website_form_changed',
+  'website_approval_missing', 'website_page_not_html']);
+const stoppedAtWebsiteOperation = (outcome: Result) => outcome.reason === 'reviewed_form_stopped' &&
+  outcome.formDiagnostics?.rule === 'one_click_field' && outcome.formDiagnostics.formMethod === 'post' &&
+  outcome.formDiagnostics.sameSite === 'same_origin';
 const recoveryGuidance = {
   eligible: 'Ask again for this exact message and approve the new website visit in BB.',
+  approved_website: 'BB retained the website approval and recorded that it stopped before submitting. Ask BB to continue on that approved website for this exact message.',
+  website_approval_required: 'BB recorded that it stopped before submitting. It could not establish a previous approval for this exact website link. Ask again for this message and choose Visit again and unsubscribe in BB.',
   legacy_approval_required: 'The earlier receipt records a stop before form submission. Ask again for this exact message and choose Visit again and unsubscribe in BB to authorize a website-only continuation.',
   no_stopped_form: 'This outcome does not establish a stop before form submission.',
   evidence_changed: 'BB could not match the saved recovery evidence to this message and link.',
@@ -68,11 +75,11 @@ export default function plugin(bb: BbPluginApi, ports: {
   let activeAttempts = 0;
   bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
     reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true), stoppedFormRecovery: z.literal(true),
-    legacyStoppedFormRecovery: z.literal('website_approval'),
+    legacyStoppedFormRecovery: z.literal('website_approval'), reviewedWebsiteForm: z.literal('exact_target'),
     activeAttempts: z.number().int(), pendingPageReviews: z.number().int(), pendingMailtoReviews: z.number().int(),
     pendingBrowserJobs: z.number().int() }) } }, {
     status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const,
-      stoppedFormRecovery: true as const, legacyStoppedFormRecovery: 'website_approval' as const,
+      stoppedFormRecovery: true as const, legacyStoppedFormRecovery: 'website_approval' as const, reviewedWebsiteForm: 'exact_target' as const,
       activeAttempts, pendingPageReviews: pageReviews.size,
       pendingMailtoReviews: [...mailtoReviews.values()].filter(review => review.expiresAt > Date.now()).length,
       pendingBrowserJobs: browser.activeJobs() }),
@@ -94,12 +101,24 @@ export default function plugin(bb: BbPluginApi, ports: {
 
   function recoveryReason(loaded: ExactMessage, prior: Receipt | undefined): keyof typeof recoveryGuidance {
     if (!prior || !stoppedBeforeForm(prior.outcome)) return 'no_stopped_form';
-    if ((!prior.stopped && !prior.legacyStopped) || !reviewTarget(loaded.message) ||
+    const url = reviewTarget(loaded.message);
+    if ((!prior.stopped && !prior.legacyStopped) || !url ||
         (prior.stopped && prior.stopped.fingerprint !== fingerprint(loaded))) return 'evidence_changed';
     if (prior.stopped?.oneClickAttempted) return 'prior_submission_possible';
     const form = prior.outcome.formDiagnostics;
-    if (form && (unsafeFormRules.has(form.rule) || form.recipientMatch === 'different' ||
-      (form.rule === 'provider_scope_changed' && (form.tokenMatch === 'different' || form.listMatch === 'different')))) return 'scope_unavailable';
+    if (form?.recipientMatch === 'different' ||
+        (form?.rule === 'provider_scope_changed' || form?.rule === 'one_click_field') &&
+        (form.tokenMatch === 'different' || form.listMatch === 'different')) return 'scope_unavailable';
+    if (prior.stopped && stoppedAtWebsiteOperation(prior.outcome)) {
+      // For these recorded routes, only the native page or recovery approval
+      // could reach the old reviewed form parser. The other entry point
+      // required a recognized hosted route. The legacy card itself stored
+      // only a label; the durable stop binds the approved action to the
+      // exact mailbox, message bytes and link, after approval and re-read.
+      return form?.route === 'generic' && linkCategory(url) === 'unrecognized'
+        ? 'approved_website' : 'website_approval_required';
+    }
+    if (form && unsafeFormRules.has(form.rule)) return 'scope_unavailable';
     // The old implementation wrote this exact receipt before form submission.
     // An accepted or uncertain one-click POST returned its own outcome. Only
     // verification/marker refusal or explicit fallback responses (404, 405,
@@ -247,7 +266,7 @@ export default function plugin(bb: BbPluginApi, ports: {
   }
 
   async function reviewPage(context: PluginAgentToolContext, target: Target, loaded: ExactMessage, outcome: Result,
-    evidence: AttemptEvidence, recovering?: Receipt): Promise<Result> {
+    evidence: AttemptEvidence, recovering?: Receipt, reuseWebsiteApproval = false): Promise<Result> {
     const url = reviewTarget(loaded.message);
     if (!url) return outcome;
     const requested = await interactiveRequest(context, signalFor(context.signal));
@@ -264,7 +283,7 @@ export default function plugin(bb: BbPluginApi, ports: {
       // Only the host's response to this specific form can enter this
       // continuation. No agent tool accepts an approval ID or a URL.
       const step = recovering ? { kind: 'recovery' as const, ...(recovering.legacyStopped ? { legacy: true as const } : {}) } : undefined;
-      if (!await askPage(context, pageReview(loaded.message, url, step)))
+      if (!reuseWebsiteApproval && !await askPage(context, pageReview(loaded.message, url, step)))
         return { status: 'needs_user', method: 'reviewed_web', reason: 'review_not_approved',
           guidance: recovering ? 'BB kept the earlier outcome and skipped the new visit.'
             : 'The unsubscribe didn’t go ahead because the website review was skipped or closed.' };
@@ -278,6 +297,9 @@ export default function plugin(bb: BbPluginApi, ports: {
       return await withReceipt(fresh, signal, stillReserved => completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal,
         reviewedRoute, {
           recipient: fresh.message.recipient,
+          nativeApproval: !requested.data.originPluginId && !requested.data.retryOfRequestId,
+          exactWebsiteFormOnly: Boolean(recovering && stoppedAtWebsiteOperation(recovering.outcome)),
+          stillReserved,
           chooseList: async choice => {
             if (!await askPage(context, pageReview(fresh.message, url, { kind: 'list_choice', ...choice }))) return;
             const choiceSignal = signalFor(context.signal);
@@ -385,11 +407,13 @@ export default function plugin(bb: BbPluginApi, ports: {
   bb.agents.registerTool({
     name: 'email_unsubscribe',
     description: 'Unsubscribe from one exact Gmail or Fastmail message with BB review when needed, or inspect the saved outcome and link category without visiting the site.',
-    instructions: 'Use only for an explicit user request for the exact message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or ID. Use receiptOnly to explain a saved outcome or classify the link without visiting it. A fresh direct request can show a BB recovery card after a documented stop before form submission. Let the user answer every native card. Do not open, paste, or independently fetch a reviewed message URL. If in_progress, link the existing browser child with @thread:<childThreadId> and wait for BB to deliver its result. Distinguish page_opened from confirmed and request_sent. For review or verification outcomes, use the plain-language guidance and keep technical diagnostics out of the default reply. Do not retry a request that may have taken effect or try another method automatically. If reviewedMailto is present, show its list ID, sending address and destination address. Pass its ID as mailtoReviewId in this thread with the same message and account only after separate, explicit approval to send that email. Follow the email-unsubscribe skill and any active triage workflow.',
+    instructions: 'Use only for an explicit user request for the exact message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or ID. Use receiptOnly to explain a saved outcome or classify the link without visiting it. Set resumeApprovedWebsite only when the user freshly and explicitly asks to continue on the previously approved website for this exact email. BB can reuse a proven approval or show a recovery card. Let the user answer every native card. Do not open, paste, or independently fetch a reviewed message URL. If in_progress, link the existing browser child with @thread:<childThreadId> and wait for BB to deliver its result. Distinguish page_opened from confirmed and request_sent. For review or verification outcomes, use the plain-language guidance and keep technical diagnostics out of the default reply. Do not retry a request that may have taken effect or try another method automatically. If reviewedMailto is present, show its list ID, sending address and destination address. Pass its ID as mailtoReviewId in this thread with the same message and account only after separate, explicit approval to send that email. Follow the email-unsubscribe skill and any active triage workflow.',
     parameters: targetSchema.safeExtend({ mailtoReviewId: mailtoReviewId.optional(),
+      resumeApprovedWebsite: z.literal(true).optional().describe('Continue after a stop when the user explicitly asks to resume on the previously approved website for this exact email.'),
       receiptOnly: z.boolean().optional().describe('Read the saved outcome and classify the link. Never visits the site, opens a review or sends mail.') })
-      .refine(input => !(input.receiptOnly && input.mailtoReviewId), { message: 'Choose receipt inspection or approved email sending.' }),
-    async execute({ mailtoReviewId: reviewId, receiptOnly, ...target }, context) {
+      .refine(input => [input.receiptOnly, input.mailtoReviewId, input.resumeApprovedWebsite].filter(Boolean).length <= 1,
+        { message: 'Choose one operation for this message.' }),
+    async execute({ mailtoReviewId: reviewId, receiptOnly, resumeApprovedWebsite, ...target }, context) {
       const signal = signalFor(context.signal);
       const loaded = await load(target, signal);
       let outcome: Result | ReturnType<typeof inspectReceipt>;
@@ -402,14 +426,21 @@ export default function plugin(bb: BbPluginApi, ports: {
         const prior = readReceipt(loaded.key);
         if (prior) {
           const recovery = recoveryReason(loaded, prior);
-          outcome = recovery === 'eligible' || recovery === 'legacy_approval_required'
-            ? await reviewPage(context, target, loaded, prior.outcome, evidence, prior) : prior.outcome;
+          const canRecover = recovery === 'approved_website' || recovery === 'website_approval_required' ||
+            (!resumeApprovedWebsite && (recovery === 'eligible' || recovery === 'legacy_approval_required'));
+          const fallback = recovery === 'website_approval_required' || (resumeApprovedWebsite && !canRecover && recovery !== 'no_stopped_form')
+            ? { ...prior.outcome, guidance: recoveryGuidance[recovery] } : prior.outcome;
+          outcome = canRecover ? await reviewPage(context, target, loaded, fallback, evidence, prior,
+            Boolean(resumeApprovedWebsite && recovery === 'approved_website')) : fallback;
+        } else if (resumeApprovedWebsite) {
+          outcome = { status: 'needs_user', method: 'reviewed_web', reason: 'review_evidence_missing',
+            guidance: 'BB couldn’t find the saved stop and approval for this exact message. A fresh unsubscribe request can open a website review in BB.' };
         } else {
           outcome = await run(target, loaded, signal,
             key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
               result => save.run(JSON.stringify(result), key), browserSignal), false, context, evidence);
           const oneClickStopped = outcome.reason === 'one_click_signature_unverified' || outcome.reason === 'one_click_headers_invalid';
-          if (oneClickStopped || outcome.reason === 'unfamiliar_web_destination') {
+          if (oneClickStopped || outcome.reason === 'unfamiliar_web_destination' || outcome.reason === 'website_form_review_required') {
             const reviewed = await reviewPage(context, target, loaded, outcome, evidence);
             outcome = reviewed === outcome && oneClickStopped
               ? await offerMailto(context.threadId, loaded, outcome, signalFor(context.signal)) : reviewed;

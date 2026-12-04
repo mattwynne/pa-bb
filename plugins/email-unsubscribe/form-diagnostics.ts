@@ -7,6 +7,8 @@ export const formRules = [
   'ambiguous_submit', 'active_content', 'payload_limit', 'unexpected_page', 'personal_fields', 'one_click_field',
   'duplicate_scope', 'unproven_scope', 'ambiguous_scope', 'list_selector_changed', 'unsupported_path', 'invalid_path',
   'list_path_changed', 'list_selector_dropped', 'list_path_dropped', 'provider_scope_changed', 'repeated_get',
+  'website_approval_missing', 'website_operation_invalid', 'website_action_path_changed', 'website_action_query_changed',
+  'website_target_unbound', 'website_form_changed', 'website_page_not_html',
 ] as const;
 export const recipientFields = /^(?:email(?:address)?|recipient)$/;
 const csrfFields = /^(?:csrftoken|csrfmiddlewaretoken|authenticitytoken|csrf)$/;

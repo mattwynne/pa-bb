@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { formDiagnosticsSchema, type FormDiagnostics } from './form-diagnostics.ts';
-import { exactSenderSite, inspectPage, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
+import { exactSenderSite, inspectPage, isWebsiteOperation, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
 import { httpsTarget, isRedirect, WebFailure, type WebRequest, type WebResponse } from './web.ts';
 
 export const targetSchema = z.object({
@@ -156,6 +156,8 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
     const inspected = ok(page) ? inspectPage(page.html, url, message.recipient) : { kind: 'browser' as const };
     if (inspected.kind === 'confirmed') return { status: 'confirmed', method, reason: 'sender_confirmed' };
     if (inspected.kind === 'blocked') return { status: 'needs_user', method, reason: 'login_or_challenge' };
+    if (('websiteOperation' in inspected && inspected.websiteOperation) || [...url.searchParams.keys()].some(isWebsiteOperation))
+      return { status: 'needs_user', method, reason: 'website_form_review_required' };
     if (inspected.kind === 'form') {
       method = 'web_form';
       const destination = new URL(inspected.target);

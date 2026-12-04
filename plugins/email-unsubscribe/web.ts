@@ -43,7 +43,7 @@ export function sameOriginRedirect(location: string | undefined, current: URL) {
   return next && next.origin === current.origin ? next : null;
 }
 
-export type WebResponse = { status: number; html: string; location?: string };
+export type WebResponse = { status: number; html: string; location?: string; htmlDocument?: boolean };
 export type WebRequest = (url: URL, signal: AbortSignal, body?: URLSearchParams) => Promise<WebResponse>;
 
 type HttpsRequest = (url: URL, options: RequestOptions, respond: (response: IncomingMessage) => void) => {
@@ -78,7 +78,8 @@ async function requestPage(url: URL, signal: AbortSignal, body: URLSearchParams 
       const status = response.statusCode ?? 0;
       const location = response.headers.location;
       const type = response.headers['content-type'] ?? '';
-      const readBody = status >= 200 && status < 300 && /^(text\/(html|plain)|application\/xhtml\+xml)(?:;|$)/i.test(type);
+      const htmlDocument = /^(?:text\/html|application\/xhtml\+xml)(?:;|$)/i.test(type);
+      const readBody = status >= 200 && status < 300 && (htmlDocument || /^text\/plain(?:;|$)/i.test(type));
       if (!readBody) {
         response.destroy();
         resolve({ status, html: '', location });
@@ -94,7 +95,7 @@ async function requestPage(url: URL, signal: AbortSignal, body: URLSearchParams 
           response.destroy();
         } else chunks.push(chunk);
       });
-      response.on('end', () => resolve({ status, html: Buffer.concat(chunks).toString('utf8'), location }));
+      response.on('end', () => resolve({ status, html: Buffer.concat(chunks).toString('utf8'), location, ...(htmlDocument ? { htmlDocument } : {}) }));
     });
     req.on('error', () => reject(new WebFailure('transport', true)));
     req.end(encoded);

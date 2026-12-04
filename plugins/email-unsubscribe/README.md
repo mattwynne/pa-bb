@@ -81,8 +81,12 @@ it once within the approved origin without entering personal details. An
 explicit list selector must be retained. A form's single list option can be
 submitted when its value matches the original link or the message's
 `List-ID`. Rejected forms record fixed diagnostic categories such as
-`list_selector_changed`, `ambiguous_submit`, and `unsafe_action`. A failed
-one-click check still blocks the automatic one-click POST. For more complex
+`list_selector_changed`, `ambiguous_submit`, and `unsafe_action`. An approved
+HTML page can contain a hidden `List-Unsubscribe=One-Click` field as its only
+POST field. BB submits it as a website form when there is one visible
+unsubscribe button and the page and form action keep the exact approved URL,
+including its opaque path or query. BB reports whether the site confirms
+removal. A failed DKIM check still blocks the automatic RFC 8058 POST. For more complex
 pages, use a subscription settings page you already trust and check the list there.
 
 Each native confirmation is tied to its thread, account, message, destination,
@@ -92,6 +96,13 @@ submission can permit a separately approved website visit. An older
 `reviewed_form_stopped` receipt records the stop but cannot distinguish
 skipped one-click from an explicit rejection by the site. A recovery visits
 the website under the current form checks and preserves the earlier receipt.
+When the durable stop establishes that BB approved the same website for the
+exact message and stopped at its operation field before any submission, the
+user can explicitly ask to continue on that approved website. The agent
+passes `resumeApprovedWebsite: true` for that request. BB reserves one new
+attempt and checks the form and exact URL again. If the stop establishes
+safety but cannot establish earlier website approval, BB asks for a new
+website approval.
 The tool reports `confirmed` when the
 site acknowledges removal. If the site doesn't confirm or BB has to stop, it
 reports what happened. The selective Inbox Zero RPC retains its existing

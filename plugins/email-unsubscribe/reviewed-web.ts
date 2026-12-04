@@ -1,6 +1,6 @@
 import { getDomain } from 'tldts';
 import { formDiagnostics, recipientFields, type FormDiagnostics } from './form-diagnostics.ts';
-import { exactSenderSite, inspectPage, listFields, normalizeField, type renderMessage } from './message.ts';
+import { exactSenderSite, inspectPage, isWebsiteOperation, listFields, normalizeField, type renderMessage } from './message.ts';
 import type { PageReview } from './page-review-contract.ts';
 import { keepsHostedFields, keepsHostedPath, type HostedRoute } from './provider-web.ts';
 import { manualGuidance, type Result } from './unsubscribe.ts';
@@ -9,6 +9,10 @@ import { httpsTarget, isRedirect, sameOriginRedirect, WebFailure, type WebReques
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
 type Failure = (stage: string, category: string) => void;
 type Form = Extract<ReturnType<typeof inspectPage>, { kind: 'form' }>;
+type Review = {
+  recipient?: string; nativeApproval?: boolean; exactWebsiteFormOnly?: boolean; stillReserved?: () => boolean;
+  chooseList?: (choice: NonNullable<Form['choice']>) => Promise<AbortSignal | undefined>;
+};
 const method = 'reviewed_web';
 
 export function reviewTarget(message: Message) {
@@ -82,11 +86,40 @@ function preservedSelectors(expected: URLSearchParams, actual: URLSearchParams) 
     (key !== 'scope' && !listFields.test(normalizeField(key))) || actual.get(key) === value);
 }
 
-function formRequest(form: Form, initial: URL, current: URL, listId?: string, hosted?: HostedRoute, recipient?: string) {
+function websiteOperationIssue(form: Form, initial: URL, current: URL, submitted: URLSearchParams) {
+  if (form.method !== 'post' || !form.hiddenWebsiteOperation || form.fields.size !== 1 ||
+      [...form.target.searchParams.keys()].some(isWebsiteOperation))
+    return 'website_operation_invalid';
+  if (current.pathname !== initial.pathname || form.target.pathname !== initial.pathname) return 'website_action_path_changed';
+  if (current.href !== initial.href || form.target.href !== initial.href) return 'website_action_query_changed';
+  // Match the entire URL above. A nontrivial opaque component can live in
+  // either the path or query, without relying on a provider's parameter names.
+  const opaque = (value: string) => /^[A-Za-z0-9_.~=-]{12,}$/.test(value) &&
+    (/[0-9A-Z_~=]/.test(value) || /^[a-f]{16,}$/.test(value));
+  if (![...decodeURIComponent(initial.pathname).split('/'), ...initial.searchParams.values()].some(opaque))
+    return 'website_target_unbound';
+  if (new Set(submitted.keys()).size !== submitted.size) return 'duplicate_scope';
+}
+
+function formRequest(form: Form, initial: URL, current: URL, page: WebResponse, listId?: string, hosted?: HostedRoute, review?: Review) {
+  const recipient = review?.chooseList ? review.recipient : undefined;
   const action = new URL(form.target);
   const fields = [...form.fields];
   const isPost = form.method === 'post';
   const submitted = new URLSearchParams(isPost ? [...action.searchParams, ...fields] : fields);
+  const operation = [...action.searchParams.keys(), ...form.fields.keys()].some(isWebsiteOperation);
+  const pathIssue = pathScopeIssue(action, initial, listId);
+  if (pathIssue) return pathIssue;
+  if (review?.exactWebsiteFormOnly && !operation) return 'website_form_changed';
+  if (operation) {
+    if (!review?.nativeApproval) return 'website_approval_missing';
+    if (!page.htmlDocument) return 'website_page_not_html';
+    const issue = websiteOperationIssue(form, initial, current, submitted);
+    if (issue) return issue;
+    // Scope checks below still inspect the entire approved URL. This field
+    // has already been validated as the sole body field of the HTML form.
+    submitted.delete('List-Unsubscribe');
+  }
   const personal = [...action.searchParams, ...fields].filter(([key]) => personalFields.test(normalizeField(key)));
   if (personal.length) {
     const [key, value] = personal[0]!;
@@ -94,7 +127,7 @@ function formRequest(form: Form, initial: URL, current: URL, listId?: string, ho
     if (personal.length !== 1 || !isPost || action.searchParams.has(key) || !recipientFields.test(normalizeField(key)) || !value ||
         evidence.recipientMatch !== 'matched' || evidence.tokenMatch !== 'matched') return 'personal_fields';
   }
-  const issue = pathScopeIssue(action, initial, listId) ?? listScopeIssue(submitted, initial, listId, hosted) ??
+  const issue = listScopeIssue(submitted, initial, listId, hosted) ??
     (!isPost && listScopeIssue(action.searchParams, initial, listId, hosted));
   if (issue) return issue;
   if (![initial.searchParams, current.searchParams, action.searchParams].every(expected => preservedSelectors(expected, submitted)))
@@ -108,7 +141,7 @@ function formRequest(form: Form, initial: URL, current: URL, listId?: string, ho
   if (!isPost) action.search = submitted.toString();
   const url = httpsTarget(action.href);
   if (!url || url.origin !== initial.origin) return 'unsafe_action';
-  return { url, body: isPost ? form.fields : undefined };
+  return { url, body: isPost ? form.fields : undefined, websiteOperation: operation };
 }
 
 function confirmsRemoval(page: WebResponse, inspected: ReturnType<typeof inspectPage>) {
@@ -116,9 +149,7 @@ function confirmsRemoval(page: WebResponse, inspected: ReturnType<typeof inspect
 }
 
 export async function completeReviewedUnsubscribe(initial: URL, listId: string | undefined,
-  web: WebRequest, failure: Failure, signal: AbortSignal, hosted?: HostedRoute, review?: {
-    recipient?: string; chooseList?: (choice: NonNullable<Form['choice']>) => Promise<AbortSignal | undefined>;
-  }): Promise<Result> {
+  web: WebRequest, failure: Failure, signal: AbortSignal, hosted?: HostedRoute, review?: Review): Promise<Result> {
   let url = initial;
   const visited = new Set([url.href]);
   let opened = false;
@@ -138,7 +169,7 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
     opened = true;
     while (isRedirect(page.status)) {
       const next = sameOriginRedirect(page.location, url);
-      if (!next || visited.has(next.href) || visited.size >= 5 || pathScopeIssue(next, initial, listId) ||
+      if (review?.exactWebsiteFormOnly || !next || visited.has(next.href) || visited.size >= 5 || pathScopeIssue(next, initial, listId) ||
           listScopeIssue(next.searchParams, initial, listId, hosted) || !preservedSelectors(initial.searchParams, next.searchParams) ||
           (hosted && (!keepsHostedPath(hosted, initial, next, 'redirect') || next.search !== url.search || next.pathname === url.pathname)))
         return stopped('reviewed_page_redirect_stopped', 'The page tried to send BB somewhere it couldn’t use. BB couldn’t confirm the unsubscribe.');
@@ -164,10 +195,14 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
         `${explanation} The page uses active content, and BB couldn’t keep a browser visit limited to this list.` : explanation,
         'unverified', rule, evidenceFor(rule, evidence));
     }
-    const form = formRequest(inspected, initial, url, listId, hosted, review?.chooseList ? review.recipient : undefined);
+    const form = formRequest(inspected, initial, url, page, listId, hosted, review);
     if (typeof form === 'string' || (form.body === undefined && visited.has(form.url.href))) {
       const rule = typeof form === 'string' ? form : 'repeated_get';
-      return stopped('reviewed_form_stopped', 'BB couldn’t tell whether the form would unsubscribe you from just this list on this website.',
+      const explanation = rule === 'website_action_path_changed' || rule === 'website_action_query_changed'
+        ? 'The form goes to a different address than the approved unsubscribe link.'
+        : rule === 'website_form_changed' ? 'The website no longer shows the same kind of unsubscribe form.'
+          : 'BB couldn’t tell whether the form would unsubscribe you from just this list on this website.';
+      return stopped('reviewed_form_stopped', explanation,
         'unverified', rule, evidenceFor(rule, inspected));
     }
 
@@ -178,11 +213,13 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
     }
 
     signal.throwIfAborted();
+    if (review?.stillReserved && !review.stillReserved()) return { status: 'unverified', method, reason: 'review_evidence_changed' };
     submitting = true;
     const submitted = await web(form.url, signal, form.body);
     submittedRequest = true;
-    if (confirmsRemoval(submitted, inspectPage(submitted.html, form.url, undefined, true))) return confirmed;
-    if (submitted.status === 303 && !hosted) {
+    if (confirmsRemoval(submitted, inspectPage(submitted.html, form.url, undefined, true)))
+      return form.websiteOperation ? { ...confirmed, reason: 'website_form_confirmed' } : confirmed;
+    if (submitted.status === 303 && !hosted && !form.websiteOperation) {
       const next = sameOriginRedirect(submitted.location, form.url);
       if (next && next.href !== form.url.href && !visited.has(next.href) &&
           !pathScopeIssue(next, initial, listId) && !listScopeIssue(next.searchParams, initial, listId)) {
