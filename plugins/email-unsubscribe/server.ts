@@ -98,14 +98,14 @@ export default function plugin(bb: BbPluginApi, ports: {
       browser: openBrowser(key), send: sender(target),
       hostedWeb: context && (async (url, webSignal) => {
         const route = hostedUnsubscribe(url, message.groupLink);
-        if (message.broaderLinks.has(url.href)) {
+        const broader = message.broaderLinks.has(url.href);
+        if ((!route && !broader) || !await interactiveRequest(context, webSignal)) return undefined;
+        if (broader) {
           failure('reviewed_web', 'reviewed_page_scope_unavailable broad_scope');
           return { status: 'needs_user', method: 'reviewed_web', reason: 'reviewed_page_scope_unavailable',
             guidance: `The link offers to manage subscriptions or unsubscribe from all mail. ${manualGuidance}` };
         }
-        if (route && await interactiveRequest(context, webSignal))
-          return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route);
-        return undefined;
+        return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route);
       }),
     }, signal));
   }

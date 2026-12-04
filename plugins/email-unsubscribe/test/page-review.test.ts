@@ -356,6 +356,9 @@ test('an explicitly global link stops before visiting or opening a review', asyn
   assert.match(result.guidance, /unsubscribe from all mail/);
   assert.deepEqual(fx.requests, []);
   assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  fx.automation();
+  assert.equal((await fx.call()).reason, 'unfamiliar_web_destination');
+  assert.deepEqual(fx.requests, []);
 });
 
 test('one approval permits a single ordinary list select with the original scope', async t => {
