@@ -2,13 +2,26 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
 import { PasteBack } from './paste-back.js';
-import type { rpcContract } from './contract.js';
+import type { rpcContract, ArchiveDateStatus } from './contract.js';
 import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.js';
 import './connection-ui.css';
 import './app.css';
 
-type ConnectionStatus = { connected: boolean; pending: boolean; defaultSendingAddress: string | null };
+type ConnectionStatus = { connected: boolean; pending: boolean; defaultSendingAddress: string | null; archiveDates: ArchiveDateStatus };
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/fastmail/docs/setup.md';
+const dateStatus: Record<ArchiveDateStatus, string> = {
+  off: 'Poll bounds',
+  incomplete: 'Setup incomplete',
+  needs_jmap: 'JMAP mail token needed',
+  waiting: 'Waiting for an eligible Archive check',
+  verified: 'Save dates found at the last check',
+  no_dates: 'No usable save dates at the last check',
+  account_mismatch: 'Login did not match the JMAP account',
+  authentication_failed: 'IMAP sign-in failed',
+  capability_missing: 'IMAP capabilities unavailable',
+  archive_unverified: 'Archive mailbox could not be verified',
+  read_failed: 'Save date check failed',
+};
 
 function FastmailSettings() {
   const rpc = useRpc<typeof rpcContract>();
@@ -48,7 +61,7 @@ function FastmailSettings() {
     finally { setBusy(false); }
   }
   async function disconnect() {
-    if (!window.confirm('Disconnect the Fastmail MCP connection? Its tools will stop working here. Any separately configured JMAP token or CardDAV credentials remain active; clear them in Configuration to stop label-update and contact-group access. Revoke credentials in Fastmail’s security settings too if needed.')) return;
+    if (!window.confirm('Disconnect the Fastmail MCP connection? Its tools will stop working here. Clear any separate JMAP, CardDAV or Archive IMAP credentials in Configuration to stop their access. You can revoke them in Fastmail’s security settings.')) return;
     setBusy(true); setError(''); setCallback('');
     try { await rpc.call('disconnect', null); await reload(); }
     catch { setError('Could not disconnect Fastmail. Check the connection and try again.'); }
@@ -85,6 +98,16 @@ function FastmailSettings() {
         <ConnectionGuide href={GUIDE}>Step-by-step setup guide ↗</ConnectionGuide>
       </ConnectionSetup>
     </>}
+    {status && <ConnectionDisclosure summary={`Archive timing · ${dateStatus[status.archiveDates]}`}>
+      <p>Inbox Zero uses Fastmail save dates for entries it can verify and poll bounds for other entries.</p>
+      {['off', 'incomplete', 'needs_jmap'].includes(status.archiveDates) && <ol>
+        <li>In Fastmail, create a dedicated app password with <strong>Mail (IMAP/POP/SMTP)</strong> access.</li>
+        <li>In BB Configuration, save the <strong>Archive IMAP username</strong> and <strong>Archive IMAP app password</strong>. Use the login for the account connected by the JMAP mail token.</li>
+      </ol>}
+      {['account_mismatch', 'authentication_failed'].includes(status.archiveDates) &&
+        <p>Check the IMAP login, app password, and JMAP mail token in Configuration.</p>}
+      <ConnectionGuide href={GUIDE + '#optional-archive-timing-for-inbox-zero'}>Archive timing setup guide ↗</ConnectionGuide>
+    </ConnectionDisclosure>}
     <ConnectionFooter>
       <ConnectionButton onClick={() => void reload()} disabled={busy}>Refresh status</ConnectionButton>
       {(!status || status.pending || status.connected) && <ConnectionGuide href={GUIDE} />}

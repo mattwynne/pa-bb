@@ -20,7 +20,9 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
     previous_started INTEGER NOT NULL, covered_days REAL NOT NULL, entries INTEGER NOT NULL,
     paired INTEGER NOT NULL, lower_ms INTEGER NOT NULL, upper_ms INTEGER NOT NULL,
     PRIMARY KEY(source, confirmed_before)
-  );`);
+  ); CREATE TABLE IF NOT EXISTS inbox_zero_flow_archive_exact (
+    source TEXT NOT NULL, saved_at INTEGER NOT NULL, duration_ms INTEGER NOT NULL
+  ); CREATE INDEX IF NOT EXISTS inbox_zero_flow_archive_exact_range ON inbox_zero_flow_archive_exact(source, saved_at);`);
 
   function cursor(source: string) {
     return db.prepare('SELECT mailbox AS mailboxId, state, started FROM inbox_zero_flow_archive_cursor WHERE source = ?')
@@ -58,12 +60,21 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
           db.exec('COMMIT');
           return false;
         }
-        const receipts = entries.map(row => row.receivedAt).filter((at): at is number => at !== null && at <= sample.checkedAt);
-        const lower = receipts.reduce((sum, received) => sum + Math.max(0, previous.started - received), 0);
-        const upper = receipts.reduce((sum, received) => sum + sample.checkedAt - received, 0);
+        let paired = 0, lower = 0, upper = 0;
+        const insertExact = db.prepare('INSERT INTO inbox_zero_flow_archive_exact VALUES (?, ?, ?)');
+        for (const { receivedAt, savedAt } of entries) {
+          if (receivedAt === null || receivedAt > sample.checkedAt) continue;
+          if (savedAt !== undefined && savedAt > receivedAt && savedAt > previous.started && savedAt + 1000 <= sample.checkedAt) {
+            insertExact.run(source, savedAt, savedAt - receivedAt);
+          } else {
+            paired++;
+            lower += Math.max(0, previous.started - receivedAt);
+            upper += sample.checkedAt - receivedAt;
+          }
+        }
         db.prepare('INSERT INTO inbox_zero_flow_archive_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(source, sample.startedAt, sample.checkedAt + 1, previous.started,
-            calendarDays({ from: previous.started, to: sample.startedAt }), entries.length, receipts.length, lower, upper);
+            calendarDays({ from: previous.started, to: sample.startedAt }), entries.length, paired, lower, upper);
         db.prepare('UPDATE inbox_zero_flow_archive_cursor SET state = ?, started = ? WHERE source = ?')
           .run(sample.cursor.state, sample.startedAt, source);
       }
@@ -78,6 +89,9 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
       FROM inbox_zero_flow_archive_windows WHERE source = ? AND confirmed_before > ? AND confirmed_before <= ?
         AND previous_started >= ?`);
     const live = bins.map(bin => aggregate.get(source, bin.from, bin.to, bounds.from) as ArchiveTotal);
+    const exact = db.prepare(`SELECT COUNT(*) AS paired, COALESCE(SUM(duration_ms), 0) AS duration
+      FROM inbox_zero_flow_archive_exact WHERE source = ? AND saved_at >= ? AND saved_at < ?`)
+      .get(source, bounds.from, bounds.to) as { paired: number; duration: number };
     const { firstLive } = db.prepare('SELECT MIN(previous_started) AS firstLive FROM inbox_zero_flow_archive_windows WHERE source = ?')
       .get(source) as { firstLive: number | null };
     const cutoff = Math.min(bounds.to, firstLive ?? bounds.to);
@@ -93,7 +107,7 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
       survivors[index].entries += after.emails - before.emails;
       survivors[index].days += calendarDays({ from: before.at, to: after.at });
     }
-    return { live, survivors };
+    return { live, survivors, exact };
   }
 
   return { cursor, save, read };
@@ -110,15 +124,16 @@ export function summarizeFlow(bounds: FlowBounds, bins: FlowBounds[], queried: F
   const survivingEntries = sum(evidence.survivors.map(bin => bin.entries));
   const archiveDays = observedDays + survivingDays;
   const archiveTotal = observedEntries + survivingEntries;
-  const paired = sum(evidence.live.map(bin => bin.paired));
+  const exact = evidence.exact;
+  const paired = sum(evidence.live.map(bin => bin.paired)) + exact.paired;
   return {
     selectedDays: calendarDays(bounds),
     arrivals: arrivalsDays ? { count: arrivalTotal, coveredDays: arrivalsDays, perDay: arrivalTotal / arrivalsDays } : null,
     arrivalStatus: !queried.length ? 'outside' : !arrivalsDays ? 'unavailable' : arrivals.includes(null) ? 'partial' : 'available',
     archive: archiveDays ? { count: archiveTotal, coveredDays: archiveDays, perDay: archiveTotal / archiveDays } : null,
     observedDays, survivingDays, observedEntries, survivingEntries,
-    cycle: paired ? { paired, lowerMs: sum(evidence.live.map(bin => bin.lower)) / paired,
-      upperMs: sum(evidence.live.map(bin => bin.upper)) / paired } : null,
+    cycle: paired ? { paired, exact: exact.paired, lowerMs: (sum(evidence.live.map(bin => bin.lower)) + exact.duration) / paired,
+      upperMs: (sum(evidence.live.map(bin => bin.upper)) + exact.duration) / paired } : null,
     bins: bins.map((bin, i) => {
       const live = evidence.live[i], historical = evidence.survivors[i];
       return { ...bin, arrivals: arrivals[i] ?? null, archive: live.days || historical.days ? live.entries + historical.entries : null };
@@ -140,11 +155,14 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
       try {
         const source = sources().find(row => row.id.startsWith('fastmail:'))?.id;
         if (!source) return;
+        const input: Record<string, string | number | Cursor> = { accountId: source.slice('fastmail:'.length) };
         const previous = store.cursor(source);
-        const cursor = previous && Date.now() - previous.started <= 3 * samplePeriod
-          ? { mailboxId: previous.mailboxId, state: previous.state } : undefined;
+        if (previous && Date.now() - previous.started <= 3 * samplePeriod) {
+          input.cursor = { mailboxId: previous.mailboxId, state: previous.state };
+          input.previousStartedAt = previous.started;
+        }
         const sample = await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method: 'inboxZeroArchivePoll',
-          input: { accountId: source.slice('fastmail:'.length), ...(cursor ? { cursor } : {}) }, outputSchema: archivePoll, signal: lifetime.signal });
+          input, outputSchema: archivePoll, signal: lifetime.signal });
         lifetime.signal.throwIfAborted();
         if (!store.save(source, sample)) bb.log.warn('Inbox Zero archive_flow baseline_diverged');
       } catch {
@@ -225,7 +243,7 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
   bb.agents.registerTool({
     name: 'inbox_zero_mail_flow',
     parameters: flowRpc.flowRead.input,
-    description: 'Read the Inbox Zero mail flow chart metrics and bins for a source from inbox_zero_folder_history and an exact [from,to) range in epoch milliseconds. Arrivals count distinct surviving Fastmail emails by receivedAt, excluding current Sent and Drafts and the draft keyword. Archive counts are lower bounds from new system Archive memberships against a verified baseline between polls and historical surviving Archive memberships. Rates use covered Vancouver calendar days, including fractions. Cycle is the range of possible mean receipt-to-entry durations for paired observed entries, in milliseconds. Null means unavailable. Bins assign entries by the evidence cutoff.',
+    description: 'Read the Inbox Zero mail flow chart metrics and bins for a source from inbox_zero_folder_history and an exact [from,to) range in epoch milliseconds. Arrivals count distinct surviving Fastmail emails by receivedAt, excluding current Sent and Drafts and the draft keyword. Archive counts are lower bounds from new system Archive memberships against a verified baseline between polls and historical surviving Archive memberships. Rates use covered Vancouver calendar days, including fractions. Cycle reports mean duration bounds in milliseconds. Of paired entries, exact counts validated Fastmail save dates within the range. Other pairs and Archive throughput retain poll-window attribution. Null means unavailable.',
     execute: async input => JSON.stringify(await read(input)),
   });
 }

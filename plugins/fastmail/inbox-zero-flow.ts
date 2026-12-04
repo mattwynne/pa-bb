@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Jmap, JmapLabelError } from './jmap-labels.ts';
+import type { ArchiveCandidate, ArchiveWindow } from './archive-savedate.ts';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const state = z.string().min(1).max(1024);
@@ -19,18 +20,20 @@ export const inboxZeroFlowContract = {
     output: z.array(z.number().int().nonnegative().nullable()).max(32),
   },
   inboxZeroArchivePoll: {
-    input: z.strictObject({ ...account, cursor: cursor.optional() }),
+    input: z.strictObject({ ...account, cursor: cursor.optional(), previousStartedAt: timestamp.optional() }),
     output: z.discriminatedUnion('status', [
       z.strictObject({ status: z.literal('unavailable') }),
       z.strictObject({ status: z.literal('baseline'), cursor, startedAt: timestamp, members: z.array(member).max(memberLimit) }),
       z.strictObject({ status: z.literal('observed'), cursor, startedAt: timestamp, checkedAt: timestamp, previousState: state,
         total: z.number().int().nonnegative(), removed: z.array(member).max(changeLimit),
-        added: z.array(z.strictObject({ member, receivedAt: timestamp.nullable() })).max(changeLimit) }),
+        added: z.array(z.strictObject({ member, receivedAt: timestamp.nullable(), savedAt: timestamp.optional() })).max(changeLimit) }),
     ]),
   },
 };
 
 type Diagnose = (stage: string, category: string) => void;
+export type ReadArchiveDates = (client: Jmap, mailboxId: string, candidates: ArchiveCandidate[], window: ArchiveWindow,
+  confirm: () => Promise<boolean>) => Promise<Map<string, number>>;
 const wireDate = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z');
 const category = (error: unknown) => error instanceof JmapLabelError ? error.category : 'invalid_response';
 
@@ -69,7 +72,8 @@ export async function arrivalCounts(client: Jmap, ranges: z.infer<typeof inboxZe
 }
 
 export async function archivePoll(client: Jmap, prior: z.infer<typeof cursor> | undefined,
-  diagnose: Diagnose): Promise<z.infer<typeof inboxZeroFlowContract.inboxZeroArchivePoll.output>> {
+  diagnose: Diagnose, previousStartedAt?: number, readDates?: ReadArchiveDates):
+  Promise<z.infer<typeof inboxZeroFlowContract.inboxZeroArchivePoll.output>> {
   const { boxes } = await client.mailboxes();
   const archive = [...boxes.values()].find(box => box.role === 'archive');
   if (!archive || archive.rights.mayReadItems !== true) {
@@ -100,7 +104,7 @@ export async function archivePoll(client: Jmap, prior: z.infer<typeof cursor> | 
         removed: z.array(id).max(changeLimit),
       }).parse(result);
       const ids = [...new Set(page.added.map(item => item.id))];
-      const added: { member: string; receivedAt: number | null }[] = [];
+      const receipts = new Map<string, number>();
       let failure: string | undefined;
       for (let offset = 0; offset < ids.length; offset += 50) {
         const batch = ids.slice(offset, offset + 50);
@@ -114,11 +118,22 @@ export async function archivePoll(client: Jmap, prior: z.infer<typeof cursor> | 
           const dates = new Map(list.filter(row => row.mailboxIds[archive.id]).map(row => [row.id, Date.parse(row.receivedAt)]));
           for (const id of batch) {
             const at = timestamp.safeParse(dates.get(id));
-            added.push({ member: fingerprint(id), receivedAt: at.success && at.data <= checkedAt ? at.data : null });
+            if (at.success && at.data <= checkedAt) receipts.set(id, at.data);
           }
-        } catch (error) { failure ??= category(error); added.push(...batch.map(id => ({ member: fingerprint(id), receivedAt: null }))); }
+        } catch (error) { failure ??= category(error); }
       }
       if (failure) diagnose('inbox_zero_archive_receipts', failure);
+      const saved = readDates && receipts.size && previousStartedAt !== undefined && previousStartedAt < startedAt
+        ? await readDates(client, archive.id, [...receipts].map(([id, receivedAt]) => ({ id, receivedAt })),
+          { after: previousStartedAt, checkedAt }, async () => {
+            const result = await client.call('Email/query', { ...query, limit: 0 }, 'inbox_zero_archive_confirm');
+            return result.queryState === page.newQueryState;
+          })
+        : undefined;
+      const added = ids.map(id => {
+        const savedAt = saved?.get(id);
+        return { member: fingerprint(id), receivedAt: receipts.get(id) ?? null, ...(savedAt === undefined ? {} : { savedAt }) };
+      });
       return { status: 'observed', cursor: { mailboxId: archive.id, state: page.newQueryState }, startedAt, checkedAt,
         previousState: page.oldQueryState, added, removed: [...new Set(page.removed)].map(fingerprint), total: page.total };
     }

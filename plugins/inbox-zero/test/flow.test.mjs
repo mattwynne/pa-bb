@@ -20,11 +20,59 @@ test('a two-day selection uses shared bins, counts, coverage and only paired cyc
     live: [{ entries: 5, days: 1, paired: 3, lower: 6 * hour, upper: 7 * hour },
       { entries: 3, days: 1, paired: 2, lower: 4 * hour, upper: 5 * hour }],
     survivors: [{ entries: 0, days: 0 }, { entries: 0, days: 0 }],
+    exact: { paired: 0, duration: 0 },
   });
   assert.deepEqual(flow.arrivals, { count: 12, coveredDays: 2, perDay: 6 });
   assert.deepEqual(flow.archive, { count: 8, coveredDays: 2, perDay: 4 });
-  assert.deepEqual(flow.cycle, { paired: 5, lowerMs: 2 * hour, upperMs: 12 * hour / 5 });
+  assert.deepEqual(flow.cycle, { paired: 5, exact: 0, lowerMs: 2 * hour, upperMs: 12 * hour / 5 });
   assert.deepEqual(flow.bins.map(({ arrivals, archive }) => [arrivals, archive]), [[7, 5], [5, 3]]);
+});
+
+test('validated save dates tighten cycle time without changing membership counts or range selection', () => {
+  const minute = 60_000;
+  const db = new DatabaseSync(':memory:');
+  try {
+    const storage = { database: () => db };
+    folderHistory(storage);
+    // Start with the previous schema and an observation whose receipt pairs used poll bounds.
+    db.exec(`CREATE TABLE inbox_zero_flow_archive_windows (
+      source TEXT NOT NULL, started INTEGER NOT NULL, confirmed_before INTEGER NOT NULL,
+      previous_started INTEGER NOT NULL, covered_days REAL NOT NULL, entries INTEGER NOT NULL,
+      paired INTEGER NOT NULL, lower_ms INTEGER NOT NULL, upper_ms INTEGER NOT NULL,
+      PRIMARY KEY(source, confirmed_before)
+    )`);
+    const { from } = bounds;
+    db.prepare('INSERT INTO inbox_zero_flow_archive_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(source, from + hour, from + hour + 1, from + 45 * minute, 15 / 1440, 1, 1, 45 * minute, hour);
+    const store = archiveFlow(storage);
+    const receivedAt = from + 2 * hour;
+    const after = receivedAt + 45 * minute;
+    const checkedAt = receivedAt + hour;
+    store.save(source, { status: 'baseline', startedAt: after, cursor: cursor('baseline'), members: [member] });
+    store.save(source, { status: 'observed', startedAt: checkedAt, checkedAt, cursor: cursor('next'),
+      previousState: 'baseline', total: 2, removed: [member], added: [
+        { member, receivedAt, savedAt: receivedAt + 53 * minute },
+        { member: fingerprint(2), receivedAt, savedAt: receivedAt + 52 * minute },
+      ] });
+    const current = archiveFlow(storage);
+    function read(selection) {
+      const bins = flowBins(selection);
+      return summarizeFlow(selection, bins, [], [], current.read(source, selection, bins));
+    }
+    const exact = read({ from: after, to: bounds.to });
+    assert.equal(exact.archive.count, 1);
+    assert.deepEqual(exact.cycle, { paired: 1, exact: 1, lowerMs: 52 * minute, upperMs: 52 * minute });
+    assert.deepEqual(read(bounds).cycle, {
+      paired: 2, exact: 1, lowerMs: (45 + 52) * minute / 2, upperMs: (60 + 52) * minute / 2,
+    });
+    const savedAt = receivedAt + 52 * minute;
+    const narrow = read({ from: savedAt, to: savedAt + 1 });
+    assert.equal(narrow.archive, null);
+    assert.deepEqual(narrow.cycle, exact.cycle);
+    assert.equal(read({ from: after, to: savedAt }).cycle, null);
+    assert.equal(read({ from: savedAt + 1, to: bounds.to }).cycle, null);
+    assert.deepEqual(read({ from, to: checkedAt }).cycle, read(bounds).cycle);
+  } finally { db.close(); }
 });
 
 test('membership evidence counts a simultaneous remove and add only if absent from the baseline', () => {

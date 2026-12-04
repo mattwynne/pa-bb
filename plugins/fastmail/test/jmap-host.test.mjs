@@ -11,10 +11,10 @@ test('JMAP token is secret, independent of MCP, dynamically selected, and read a
     await plugin(host.bb, undefined, async (url, init) => { seen.push(init.headers.Authorization); return new Response('private provider response', { status: 401 }); });
     assert.equal(host.harness.inspection.registrations.settingsDescriptors.jmapApiToken.secret, true);
     const fresh = await resolve(host);
-    assert.deepEqual(fresh.tools, []);
+    assert.deepEqual(fresh.tools.map(t => t.name), ['fastmail_archive_date_status']);
     assert.deepEqual(fresh.skills, ['fastmail-jmap']);
     await host.harness.behavior.setSettings({ jmapApiToken: 'private-token-one' });
-    assert.deepEqual((await resolve(host)).tools.map(t => t.name), ['fastmail_update_email_labels']);
+    assert.deepEqual((await resolve(host)).tools.map(t => t.name).sort(), ['fastmail_archive_date_status', 'fastmail_update_email_labels']);
     const args = { emailIds: ['M1'], addLabels: ['Inbox'] };
     const result = await host.harness.behavior.callAgentTool('fastmail_update_email_labels', args);
     assert.equal(result.isError, true);
@@ -22,9 +22,9 @@ test('JMAP token is secret, independent of MCP, dynamically selected, and read a
     await host.harness.behavior.callAgentTool('fastmail_update_email_labels', args);
     assert.deepEqual(seen, ['Bearer private-token-one', 'Bearer private-token-two']);
     await host.harness.behavior.callRpc('disconnect', null);
-    assert.equal((await resolve(host)).tools.length, 1); // Disconnect is MCP only.
+    assert.equal((await resolve(host)).tools.length, 2); // Disconnect is MCP only.
     await host.harness.behavior.setSettings({ jmapApiToken: null });
-    assert.deepEqual((await resolve(host)).tools, []);
+    assert.deepEqual((await resolve(host)).tools.map(t => t.name), ['fastmail_archive_date_status']);
     const missing = await host.harness.behavior.callAgentTool('fastmail_update_email_labels', args);
     assert.equal(missing.isError, true); assert.equal(seen.length, 2);
     assert.match(JSON.stringify(host.harness.inspection.logEntries), /jmap_session http_status=401/);
@@ -37,7 +37,7 @@ test('seeded JMAP token is selected on load and never reaches agent instructions
   try {
     await plugin(host.bb);
     const selected = await resolve(host);
-    assert.equal(selected.tools[0].name, 'fastmail_update_email_labels');
+    assert.ok(selected.tools.some(tool => tool.name === 'fastmail_update_email_labels'));
     assert.doesNotMatch(JSON.stringify(selected), /private-jmap-token/);
     assert.equal((await host.harness.behavior.callRpc('status', null)).connected, false);
   } finally { await host.harness.lifecycle.dispose(); }

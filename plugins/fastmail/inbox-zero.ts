@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Jmap, JmapLabelError } from './jmap-labels.ts';
-import { archivePoll, arrivalCounts, inboxZeroFlowContract } from './inbox-zero-flow.ts';
+import { archivePoll, arrivalCounts, inboxZeroFlowContract, type ReadArchiveDates } from './inbox-zero-flow.ts';
 import { messageWebUrl } from './email-url.ts';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
@@ -124,8 +124,9 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     async arrivalCounts({ accountId, ranges }: z.infer<typeof inboxZeroFlowContract.inboxZeroArrivalCounts.input>) {
       return arrivalCounts(await connect(accountId), ranges, diagnose);
     },
-    async archivePoll({ accountId, cursor }: z.infer<typeof inboxZeroFlowContract.inboxZeroArchivePoll.input>) {
-      return archivePoll(await connect(accountId), cursor, diagnose);
+    async archivePoll({ accountId, cursor, previousStartedAt }: z.infer<typeof inboxZeroFlowContract.inboxZeroArchivePoll.input>,
+      readDates?: ReadArchiveDates) {
+      return archivePoll(await connect(accountId), cursor, diagnose, previousStartedAt, readDates);
     },
     async verifyLogin(accountId: string, username: string) {
       return (await connect(accountId)).matchesLogin(username);

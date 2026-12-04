@@ -58,13 +58,13 @@ test('CardDAV configuration is independent, secret, lazy, and read at each invoc
   try {
     await plugin(host.bb, undefined, undefined, fake.fetcher);
     assert.equal(fake.calls.length, 0);
-    assert.deepEqual((await resolve(host)).tools, []);
+    assert.deepEqual((await resolve(host)).tools.map(t => t.name), ['fastmail_archive_date_status']);
     for (const key of Object.keys(settings)) assert.equal(host.harness.inspection.registrations.settingsDescriptors[key].secret, true);
     await host.harness.behavior.setSettings({ carddavUsername: USERNAME });
-    assert.deepEqual((await resolve(host)).tools, []);
+    assert.deepEqual((await resolve(host)).tools.map(t => t.name), ['fastmail_archive_date_status']);
     await host.harness.behavior.setSettings({ carddavAppPassword: SECRET });
     const selected = await resolve(host);
-    assert.deepEqual(selected.tools.map(t => t.name), ['fastmail_contact_groups']);
+    assert.deepEqual(selected.tools.map(t => t.name).sort(), ['fastmail_archive_date_status', 'fastmail_contact_groups']);
     assert.match(selected.instructions, /Message labels do not change contact-group routing/);
     assert.doesNotMatch(JSON.stringify(selected), new RegExp(`${SECRET}|${USERNAME}`));
     await call(host, { action: 'list' });
@@ -73,9 +73,9 @@ test('CardDAV configuration is independent, secret, lazy, and read at each invoc
     await call(host, { action: 'list' });
     assert.equal(fake.calls.at(-1).headers.Authorization, `Basic ${Buffer.from(`${USERNAME}:replacement-private-password`).toString('base64')}`);
     await host.harness.behavior.callRpc('disconnect', null);
-    assert.equal((await resolve(host)).tools.length, 1);
+    assert.equal((await resolve(host)).tools.length, 2);
     await host.harness.behavior.setSettings({ carddavAppPassword: null });
-    assert.deepEqual((await resolve(host)).tools, []);
+    assert.deepEqual((await resolve(host)).tools.map(t => t.name), ['fastmail_archive_date_status']);
     const before = fake.calls.length;
     const missing = await call(host);
     assert.equal(missing.isError, true);

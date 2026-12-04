@@ -10,6 +10,81 @@ const capability = 'urn:ietf:params:jmap:mail';
 const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
 const emailId = 'Mfixture';
 
+test('Archive polling uses the dedicated opt-in, checks the JMAP login and rechecks the Archive state', async () => {
+  const login = 'login@example.test';
+  const password = 'SYNTHETIC_IMAP_SECRET';
+  const previousStartedAt = Date.now() - 15 * 60_000;
+  const savedAt = previousStartedAt + 5 * 60_000;
+  for (const outcome of ['off', 'account_mismatch', 'verified', 'archive_changed', 'read_failed']) {
+    const host = createFakePluginHost({
+      pluginId: 'fastmail', agentSkillIds: ['fastmail-jmap'],
+      settings: { jmapApiToken: token,
+        ...(outcome === 'off' ? { carddavUsername: login, carddavAppPassword: 'SYNTHETIC_CARDDAV_SECRET' }
+          : { imapUsername: login, imapAppPassword: password }) },
+    });
+    const log = [];
+    host.bb.log.warn = (...args) => log.push(args.join(' '));
+    let imapReads = 0;
+    let confirmations = 0;
+    try {
+      await plugin(host.bb, undefined, async (url, init) => {
+        if (url.endsWith('/session')) return Response.json({
+          username: outcome === 'account_mismatch' ? 'other@example.test' : login,
+          apiUrl: 'https://api.fastmail.com/jmap/api/', primaryAccounts: { [capability]: accountId },
+          accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [capability]: {} } } },
+        });
+        const [[method, input, tag]] = JSON.parse(init.body).methodCalls;
+        assert.equal(input.accountId, accountId);
+        const reply = data => Response.json({ methodResponses: [[method, { ...data, accountId }, tag]] });
+        if (method === 'Mailbox/get') return reply({ list: ['archive', 'inbox'].map(role => ({
+          id: role, name: role, role, parentId: null, myRights: { mayReadItems: true },
+        })) });
+        if (method === 'Email/queryChanges') return reply({
+          oldQueryState: 'baseline', newQueryState: 'observed', total: 1, added: [{ id: emailId, index: 0 }], removed: [],
+        });
+        if (method === 'Email/get') {
+          assert.deepEqual(input.properties, ['id', 'mailboxIds', 'receivedAt']);
+          return reply({ list: [{ id: emailId, mailboxIds: { archive: true }, receivedAt: new Date(previousStartedAt - 60_000).toISOString() }] });
+        }
+        assert.equal(method, 'Email/query');
+        assert.deepEqual(input.filter, { inMailbox: 'archive' });
+        assert.equal(input.limit, 0);
+        confirmations++;
+        return reply({ queryState: outcome === 'archive_changed' ? 'changed_again' : 'observed' });
+      }, undefined, async input => {
+        imapReads++;
+        assert.equal(input.username, login);
+        assert.equal(input.password, password);
+        assert.equal(input.mailboxId, 'archive');
+        assert.deepEqual(input.candidates.map(row => row.id), [emailId]);
+        assert.equal(input.window.after, previousStartedAt);
+        if (outcome === 'read_failed') throw new Error('SYNTHETIC_PRIVATE_IMAP_ERROR');
+        return new Map([[emailId, savedAt]]);
+      });
+      const result = await host.harness.behavior.callRpc('inboxZeroArchivePoll', {
+        accountId, cursor: { mailboxId: 'archive', state: 'baseline' }, previousStartedAt,
+      }, caller);
+      assert.equal(result.status, 'observed');
+      assert.equal(result.added.length, 1);
+      assert.equal(result.added[0].savedAt, outcome === 'verified' ? savedAt : undefined);
+      assert.equal(imapReads, ['off', 'account_mismatch'].includes(outcome) ? 0 : 1);
+      assert.equal(confirmations, ['verified', 'archive_changed'].includes(outcome) ? 1 : 0);
+      const status = await host.harness.behavior.callRpc('status', null);
+      assert.equal(status.archiveDates, outcome === 'archive_changed' ? 'no_dates' : outcome);
+      const toolStatus = await host.harness.behavior.callAgentTool('fastmail_archive_date_status', {});
+      assert.deepEqual(JSON.parse(toolStatus), { status: status.archiveDates });
+      for (const key of ['imapUsername', 'imapAppPassword'])
+        assert.equal(host.harness.inspection.registrations.settingsDescriptors[key].secret, true);
+      assert.deepEqual(log, ({
+        account_mismatch: ['Fastmail archive_imap_identity login_mismatch'],
+        archive_changed: ['Fastmail archive_imap_confirm archive_changed'],
+        read_failed: ['Fastmail archive_imap_read unknown'],
+      })[outcome] ?? []);
+      assert.doesNotMatch(JSON.stringify({ status, result, log }), /SYNTHETIC_|Mfixture|example\.test/);
+    } finally { await host.harness.lifecycle.dispose(); }
+  }
+});
+
 async function fixture({ filing = false } = {}) {
   let mailboxIds = filing ? { inbox: true, school: true } : { inbox: true, work: true };
   let keywords = { $flagged: true };

@@ -14,6 +14,8 @@ A search of the tracked count export’s revision history found no Archive field
 
 A separate authenticated IMAP check matched the chart account, confirmed SAVEDATE support after login and examined the special-use Archive with a stable UID population. The aggregate counts current survivors whose SAVEDATE was at or before each observation and strictly later than INTERNALDATE. Equal dates are ambiguous because Cyrus can fall back to INTERNALDATE. Departed members are absent, and the move receipts cannot independently attest historical stock. The unified chart uses the per-cutoff distinct-email reconstruction calibrated to the first live Archive measurement. The raw export retains unknowns and direct Archive measurements take precedence.
 
+Those historical aggregates do not contain cycle pairs. The current collector can use [opt-in IMAP dates for new observed entries](../../../../fastmail/docs/archive-entry-dates.md#mail-flow).
+
 ## Research and trial questions
 
 The [product precedents in the specification](spec.md#product-precedents-and-design-choices) link to the primary documentation for Inbox Zero, HEY, OmniFocus and Things. During a real session, observe whether scouting finds related evidence before review, whether people can correct a mistaken grouping without losing its sources, and whether switching between oldest-first and newest-first helps them begin. The effects of an unsubscribe on other issues of the same list and the useful scouting depth remain open.

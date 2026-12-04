@@ -15,6 +15,17 @@ To change access, **Disconnect** in BB and reconnect with a new Fastmail consent
 
 MCP cannot move messages into Inbox. To enable the separate JMAP label-update tool, save a mail-access API token in **JMAP API token (optional)** under Configuration. Follow the [JMAP setup and safety guide](jmap-labels.md). This token is independent of MCP: Disconnect does not clear it. Clear the setting and revoke the token in Fastmail to stop JMAP access.
 
+## Optional Archive timing for Inbox Zero
+
+1. Connect Inbox Zero to the account's primary personal mail using the [JMAP mail token setup](jmap-labels.md). A Fastmail plan with IMAP access is required for provider save dates.
+2. In Fastmail, open **Settings → Privacy & Security → Connected apps & API tokens → Manage app passwords and access**. Choose **New app password**, give it a name such as **BB Archive timing**, and choose **Mail (IMAP/POP/SMTP)** access. Generate a dedicated password for this feature. [Fastmail app password instructions](https://www.fastmail.help/hc/en-us/articles/360058752854-App-passwords)
+3. In BB, open **Settings → Plugins → Fastmail → Configuration**. Save the Fastmail login address under **Archive IMAP username (optional)** and the new password under **Archive IMAP app password (optional)**. Enter both only in the masked settings fields. Use the same login as the JMAP account. Keep the account password, MCP grant, JMAP token and CardDAV credentials separate.
+4. In Fastmail's BB settings, open **Archive timing** and use **Refresh status** after an eligible Mail flow poll. Saving the fields enables the next eligible check. BB reports waiting until a check has evidence to look up. The status describes the last check since setup or restart and exposes no account details. The `fastmail_archive_date_status` tool reads the same local status.
+
+BB connects to `imap.fastmail.com:993` using TLS and only examines metadata in the verified system Archive. Fastmail's Mail app-password scope permits broader mail access. BB uses it here for read-only IMAP. To turn the check off, clear the two Archive settings and revoke the dedicated app password in Fastmail. The MCP Disconnect button affects the MCP grant.
+
+Mail flow uses poll bounds when it has no verified save date. [Archive date validation and limits](archive-entry-dates.md#mail-flow)
+
 ## Optional original attachment downloads
 
 The MCP provider offers original images/PDFs but extracted text for Office documents, not a general binary download. The separate `fastmail_download_attachment` tool preserves original bytes in current BB-server thread storage using the existing optional JMAP token. It authenticates the explicitly selected JMAP account independently and checks the exact source message and attachment's ownership against MCP evidence, without assuming that sending aliases are login identities. Mail-only JMAP access is sufficient; submission/identity-read permissions are not required. Downloads do not authorize Drive uploads. See [usage, account prerequisites and safety limits](attachment-downloads.md). Do not change grants merely to pass an engineering test.

@@ -14,7 +14,7 @@ export const archivePoll = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('baseline'), cursor: archiveCursor, startedAt: timestamp, members: z.array(member).max(50_000) }),
   z.strictObject({ status: z.literal('observed'), cursor: archiveCursor, startedAt: timestamp, checkedAt: timestamp, previousState: archiveCursor.shape.state,
     total: count, removed: z.array(member).max(250),
-    added: z.array(z.strictObject({ member, receivedAt: timestamp.nullable() })).max(250) }),
+    added: z.array(z.strictObject({ member, receivedAt: timestamp.nullable(), savedAt: timestamp.optional() })).max(250) }),
 ]);
 export const arrivalCounts = z.array(count.nullable()).max(32);
 const measure = z.strictObject({ count, coveredDays: z.number().nonnegative(), perDay: z.number().nonnegative() });
@@ -27,7 +27,7 @@ export const flowRpc = {
       arrivalStatus: z.enum(['available', 'partial', 'unavailable', 'outside']),
       archive: measure.nullable(), observedEntries: count, survivingEntries: count,
       observedDays: z.number().nonnegative(), survivingDays: z.number().nonnegative(),
-      cycle: z.strictObject({ paired: count, lowerMs: z.number().nonnegative(), upperMs: z.number().nonnegative() }).nullable(),
+      cycle: z.strictObject({ paired: count, exact: count, lowerMs: z.number().nonnegative(), upperMs: z.number().nonnegative() }).nullable(),
       bins: z.array(endpoints.extend({ arrivals: count.nullable(), archive: count.nullable() })).max(32),
     }),
   },

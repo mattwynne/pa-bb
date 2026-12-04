@@ -1,4 +1,14 @@
-# Historical Archive entry dates
+# Archive entry dates
+
+## Mail flow
+
+Inbox Zero can use IMAP SAVEDATE for new system Archive entries when the owner enables the [optional Archive timing setup](setup.md#optional-archive-timing-for-inbox-zero). JMAP receipt time and the verified Archive membership delta still determine which entries can contribute a cycle time. Cycle time selects verified pairs by save time. Throughput and cycle pairs timed by polls keep their existing window attribution.
+
+The read verifies the login against the authenticated primary personal JMAP account. After TLS login, it requires SAVEDATE, OBJECTID and SPECIAL-USE, uses EXAMINE on the unique special-use Archive, and requires its MAILBOXID to match the JMAP system Archive. It searches the exact JMAP Email IDs as IMAP EMAILIDs and checks UID and EMAILID on the metadata fetch. The lookup is bounded and checks that the JMAP Archive query state still matches the observed one after any usable IMAP result. [RFC 8474](https://www.rfc-editor.org/rfc/rfc8474) · [RFC 8514](https://www.rfc-editor.org/rfc/rfc8514)
+
+For copies of a message, BB uses the earliest surviving save when every retrieved copy has a usable date. It requires SAVEDATE to be strictly after INTERNALDATE and JMAP receipt, and requires the save second to fit between the membership checks. A stale earliest copy, missing or equal date, changed query state or unverified identity leaves the poll bounds in place. Imports can preserve older receipt and internal dates. Only current surviving copies are visible to this check. Historical aggregates have no message-level receipt/save pairs, so this feature starts collecting provider times with new observations.
+
+## Historical investigation
 
 On December 3, 2026, a read-only check on one authenticated Fastmail personal account reproduced an earlier rejection of `addedDates`. Fastmail accepted the account, message IDs and standard properties. It rejected the capability needed for that additional property.
 
@@ -32,7 +42,7 @@ Standard JMAP gives current membership and receipt time. Changes methods operate
 
 ## Independent IMAP check
 
-Fastmail’s public TLS endpoint on port 993 returned a successful pre-login CAPABILITY response without SAVEDATE. Upstream Cyrus marks SAVEDATE as post-authentication. The available BB connections exposed no authenticated IMAP command path. The account’s post-login capability and Archive’s stored dates therefore remain unknown. [Cyrus IMAP capability table](https://github.com/cyrusimap/cyrus-imapd/blob/d69c1749ceabfd129e9e571a0288bbb62ef53886/imap/imapd.c#L432) · [Fastmail authentication by protocol](https://www.fastmail.com/dev/)
+Fastmail’s public TLS endpoint on port 993 returned a pre-login CAPABILITY response without SAVEDATE. Upstream Cyrus marks SAVEDATE as post-authentication. A separate historical read using an authenticated session verified SAVEDATE and the special-use Archive for that account. The credential used for that investigation is no longer available to BB. [Cyrus IMAP capability table](https://github.com/cyrusimap/cyrus-imapd/blob/d69c1749ceabfd129e9e571a0288bbb62ef53886/imap/imapd.c#L432) · [Fastmail authentication by protocol](https://www.fastmail.com/dev/)
 
 In an existing IMAP session authenticated to the same account, issue a fresh CAPABILITY. If it advertises SAVEDATE, identify the special-use Archive mailbox, open it read-only with EXAMINE and use UID FETCH on a small known UID set for (UID SAVEDATE INTERNALDATE). Include a surviving message independently known to have entered Archive later than receipt. RFC 8514 assigns a new destination save date on COPY or MOVE. FETCH may return NIL on unsupported storage, and date-based SEARCH can fall back to internal date. Upstream Cyrus’s FETCH implementation also substitutes internal date for a missing stored save date. Record ambiguous, missing and validated dates separately before considering any aggregation. [RFC 8514 §§3–4](https://www.rfc-editor.org/rfc/rfc8514.html) · [Cyrus FETCH implementation](https://github.com/cyrusimap/cyrus-imapd/blob/d69c1749ceabfd129e9e571a0288bbb62ef53886/imap/index.c#L3976-L3988)
 
