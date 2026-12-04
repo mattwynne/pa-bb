@@ -36,7 +36,7 @@ function coverage(covered: number, selected: number) {
 }
 
 function Metrics({ flow }: { flow: Flow }) {
-  const { arrivals, archive, cycle, selectedDays } = flow;
+  const { arrivals, completed, cycle, selectedDays } = flow;
   return <dl className="iz-flow-metrics">
     <div className="iz-flow-metric">
       <dt>Estimated arrivals/day</dt>
@@ -45,16 +45,22 @@ function Metrics({ flow }: { flow: Flow }) {
         : flow.arrivalStatus === 'outside' ? 'No elapsed time in this selection.' : 'Receipt counts could not be read.'}</dd>
     </div>
     <div className="iz-flow-metric">
-      <dt>Archive throughput · lower bound</dt>
-      <dd><strong>{archive ? `${quantity.format(archive.perDay)} entries/day` : unavailable}</strong></dd>
-      <dd className="iz-history-note">{archive
-        ? `${quantity.format(archive.count)} entries · ${coverage(archive.coveredDays, selectedDays)}`
-        : 'No verified Archive intervals in this selection.'}</dd>
-      {archive && <dd className="iz-history-note">
-        {flow.observedDays > 0 && `${quantity.format(flow.observedEntries)} observed between polls`}
-        {flow.observedDays > 0 && flow.survivingDays > 0 && ' · '}
-        {flow.survivingDays > 0 && `${quantity.format(flow.survivingEntries)} from surviving historical memberships`}
-      </dd>}
+      <dt>Completed per day · lower bound</dt>
+      <dd><strong>{completed ? quantity.format(completed.perDay) : unavailable}</strong></dd>
+      <dd className="iz-history-note">{completed
+        ? `${quantity.format(completed.count)} messages · ${coverage(completed.coveredDays, selectedDays)}`
+        : 'No verified completion coverage in this selection.'}</dd>
+      {completed && <>
+        <dd className="iz-history-note">
+          {quantity.format(completed.archived)} Archive · {quantity.format(completed.trashed)} Trash
+          {completed.unattributed > 0 && ` · ${quantity.format(completed.unattributed)} folder uncertain`}
+        </dd>
+        <dd className="iz-history-note">
+          {completed.observedDays > 0 && `${quantity.format(completed.observed)} first observed between polls`}
+          {completed.observedDays > 0 && completed.reconstructedDays > 0 && ' · '}
+          {completed.reconstructedDays > 0 && `${quantity.format(completed.reconstructed)} from surviving saves`}
+        </dd>
+      </>}
     </div>
     <div className="iz-flow-metric">
       <dt>Mean cycle time · receipt to Archive</dt>
@@ -182,9 +188,14 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     {flow && <details className="iz-history-note">
       <summary>How these figures are measured</summary>
       <p>Estimated arrivals use Fastmail receipt times for distinct messages still in the account, excluding current Sent and Drafts and messages marked as drafts. Deleted mail can be missing and imports can be included.</p>
-      <p>Archive throughput uses entries to the system Archive. BB compares membership every 15 minutes when available and can miss messages that enter and leave between checks. Historical throughput covers surviving, deduplicated Archive memberships between saved cutoffs.</p>
+      <p>Completed mail counts a message once across system Archive and Trash. BB uses its first observed entry, with a verified save date when available. A poll-bounded entry counts when its full time window fits the selected range.</p>
+      <p>Before live collection, completions use the earliest verified save among surviving Archive and Trash copies. Earlier entries can be missing after a message is purged or moves. Between polls, mail can enter and leave both folders without being seen.</p>
+      {flow.completed?.history.map(window => <p key={window.from}>
+        The historical scan for {exactVancouver(window.from)} to {exactVancouver(window.to)} verified save dates for {' '}
+        {quantity.format(window.usable)} of {quantity.format(window.distinct)} surviving messages across both folders.
+      </p>)}
       <p>Cycle time includes verified save dates in the selected range. Historical pairs come from surviving Archive mail before live poll coverage. Entries timed by polls use the same observation windows as Archive throughput.</p>
-      <p>Each rate uses the Vancouver calendar days its evidence covers. The stacked chart shows folder populations at saved observations, including calibrated historical Archive estimates where available. The end of the selected range is exclusive.</p>
+      <p>Each rate uses the Vancouver calendar days its evidence covers. The stacked chart shows folder populations at saved observations, including calibrated historical Archive estimates where available. Trash balances begin with the first Trash observation. The end of the selected range is exclusive.</p>
     </details>}
   </main>;
 }

@@ -76,7 +76,7 @@ export function vancouverProposalInZone(value: string | undefined, zone: string 
   } catch { return ''; }
 }
 
-export const historyRanges = ['24h', '1W', '1M', '3M', '1Y', 'All'] as const;
+export const historyRanges = ['24h', '1W', '1M', '3M', '1Y', '2Y', 'All'] as const;
 export type HistoryRange = typeof historyRanges[number];
 
 export function rangeStart(range: Exclude<HistoryRange, '24h'>, today: string, first: string) {
@@ -84,7 +84,7 @@ export function rangeStart(range: Exclude<HistoryRange, '24h'>, today: string, f
   if (range === '1W') return addDays(today, -6);
   // Subtract the calendar period from the exclusive end, clamping at month end.
   const end = new Date(addDays(today, 1) + 'T00:00:00Z');
-  const months = range === '1Y' ? 12 : range === '1M' ? 1 : 3;
+  const months = range === '2Y' ? 24 : range === '1Y' ? 12 : range === '1M' ? 1 : 3;
   const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - months, 1));
   const last = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
   start.setUTCDate(Math.min(end.getUTCDate(), last.getUTCDate()));

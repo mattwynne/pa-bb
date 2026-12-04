@@ -6,7 +6,7 @@ import { addDays, type HistoryRange, vancouverDate, vancouverMidnight, vancouver
 
 export type FolderSamples = z.infer<typeof historyRpc.historyRead.output>['samples'];
 type Bounds = HistoryBounds;
-const colors: Record<Folder, string> = { Archive: '#ba426a', Paperwork: '#b96010', Feed: '#00885f', Inbox: '#327ad4', Screener: '#9a5bd3' };
+const colors: Record<Folder, string> = { Archive: '#ba426a', Paperwork: '#b96010', Feed: '#00885f', Inbox: '#327ad4', Screener: '#9a5bd3', Trash: '#7a6b55' };
 const count = new Intl.NumberFormat('en-CA');
 const signed = new Intl.NumberFormat('en-CA', { signDisplay: 'exceptZero' });
 const monthDay = new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -54,12 +54,25 @@ function timeTicks({ from, to }: Bounds, capacity: number): { at: number; label:
 
 function makePaths(stacks: ReturnType<typeof plotHistory>['stacks'], folders: readonly Folder[],
   x: (at: number) => number, y: (value: number) => number) {
-  if (stacks.length < 2) return [];
-  return folders.map((folder, index) => {
-    const upper = stacks.map(({ sample, bands }) => x(sample.capturedAt).toFixed(2) + ',' + y(bands[index].top).toFixed(2));
-    const lower = stacks.map(({ sample, bands }) => x(sample.capturedAt).toFixed(2) + ',' + y(bands[index].bottom).toFixed(2)).reverse();
-    const line = 'M' + upper.join('L');
-    return { folder, line, area: line + 'L' + lower.join('L') + 'Z' };
+  return folders.flatMap((folder, index) => {
+    const segments: { folder: Folder; key: string; line: string; area: string }[] = [];
+    let upper: string[] = [], lower: string[] = [];
+    function close() {
+      if (!upper.length) return;
+      const line = 'M' + upper.join('L') + (upper.length === 1 ? 'h1' : '');
+      segments.push({ folder, key: folder + '-' + segments.length, line, area: line + 'L' + lower.reverse().join('L') + 'Z' });
+      upper = [];
+      lower = [];
+    }
+    for (const { sample, bands } of stacks) {
+      const band = bands[index];
+      if (!band) { close(); continue; }
+      const at = x(sample.capturedAt).toFixed(2) + ',';
+      upper.push(at + y(band.top).toFixed(2));
+      lower.push(at + y(band.bottom).toFixed(2));
+    }
+    close();
+    return segments;
   });
 }
 
@@ -85,9 +98,9 @@ export function FolderGraph({ samples, range, bounds, shown, setShown, select }:
   }, []);
 
   const { from, to } = bounds;
-  const daily = range === '1Y' || range === 'All' || (range === 'Custom' && to - from >= 90 * day);
+  const daily = range === '1Y' || range === '2Y' || range === 'All' || (range === 'Custom' && to - from >= 90 * day);
   const visible = useMemo(() => samples.filter(sample => sample.capturedAt >= from && sample.capturedAt < to), [samples, from, to]);
-  const { axis, observations, points, stacks, folders, archiveAvailable, deltas } = useMemo(() => plotHistory(visible, shown, daily), [visible, shown, daily]);
+  const { axis, observations, points, stacks, folders, archiveAvailable, trashAvailable, deltas } = useMemo(() => plotHistory(visible, shown, daily), [visible, shown, daily]);
   const left = Math.max(42, count.format(axis.max).length * 7 + 12);
   const right = Math.max(left + 1, width - 14);
   const since = rangeStartLabel(range, bounds);
@@ -116,9 +129,11 @@ export function FolderGraph({ samples, range, bounds, shown, setShown, select }:
   const status = local ? (isPinned ? 'Pinned · ' : '') + local + ' Vancouver' + (offset ? ' (' + offset + ')' : '') : '';
 
   function toggle(folder: Folder) {
-    const keepArchive = !archiveAvailable && shown.includes('Archive');
-    setShown(folderNames.filter(name =>
-      name === folder ? !folders.includes(name) : folders.includes(name) || (name === 'Archive' && keepArchive)));
+    setShown(folderNames.filter(name => {
+      if (name === folder) return !folders.includes(name);
+      if ((name === 'Archive' && !archiveAvailable) || (name === 'Trash' && !trashAvailable)) return shown.includes(name);
+      return folders.includes(name);
+    }));
   }
 
   function clearSelection() {
@@ -145,7 +160,7 @@ export function FolderGraph({ samples, range, bounds, shown, setShown, select }:
     <div className="iz-history-tiles" role="group" aria-label="Folders">
       {folderNames.map((folder, i) => {
         const enabled = folders.includes(folder);
-        const unavailable = folder === 'Archive' && !archiveAvailable;
+        const unavailable = (folder === 'Archive' && !archiveAvailable) || (folder === 'Trash' && !trashAvailable);
         const locked = unavailable || (enabled && folders.length === 1);
         const value = chosen ? chartValue(chosen, folder) : null;
         const delta = deltas[i];
@@ -217,8 +232,8 @@ export function FolderGraph({ samples, range, bounds, shown, setShown, select }:
           <line className="iz-history-grid" x1={left} x2={right} y1={y(value)} y2={y(value)} />
           <text className="iz-history-axis" x={left - 8} y={y(value)} textAnchor="end" dy="0.35em">{count.format(value)}</text>
         </g>)}
-        {paths.map(path => <path key={path.folder} d={path.area} fill={colors[path.folder]} fillOpacity=".28" />)}
-        {paths.map(({ folder, line }) => <path key={folder} d={line} stroke={colors[folder]} fill="none" strokeWidth="1.6" />)}
+        {paths.map(path => <path key={path.key} d={path.area} fill={colors[path.folder]} fillOpacity=".28" />)}
+        {paths.map(({ folder, key, line }) => <path key={key} d={line} stroke={colors[folder]} fill="none" strokeWidth="1.6" />)}
         {axis.min > 0 && <path className="iz-history-break" d={`M${left - 4} ${bottom + 3} l3 -6 l3 6 l3 -6`} />}
         {ticks.map(({ at, label, offset }) => {
           const px = x(at);
@@ -231,7 +246,7 @@ export function FolderGraph({ samples, range, bounds, shown, setShown, select }:
           y={top} width={Math.abs(x(selection.end) - x(selection.start))} height={bottom - top} />}
         {chosen && inspecting && <g>
           <line className="iz-history-crosshair" x1={x(chosen.capturedAt)} x2={x(chosen.capturedAt)} y1={top} y2={bottom} />
-          {selectedStack?.bands.map((band, i) => <circle key={folders[i]} cx={x(chosen.capturedAt)} cy={y(band.top)} r="3.5"
+          {selectedStack?.bands.map((band, i) => band && <circle key={folders[i]} cx={x(chosen.capturedAt)} cy={y(band.top)} r="3.5"
             fill={colors[folders[i]]} className="iz-history-point" />)}
         </g>}
       </g>
@@ -241,7 +256,10 @@ export function FolderGraph({ samples, range, bounds, shown, setShown, select }:
       {isPinned && <button className="iz-history-reset" onClick={() => { clearSelection(); node.current?.focus(); }}>Unpin</button>}
     </div>}
     <span className="iz-history-sr" role="status">
-      {isPinned && status + folders.map(folder => ', ' + folder + ' ' + count.format(chartValue(chosen, folder)!)).join('')}
+       {isPinned && status + folders.map(folder => {
+        const value = chartValue(chosen, folder);
+        return ', ' + folder + ' ' + (value === null ? 'unavailable' : count.format(value));
+      }).join('')}
     </span>
     {!points.length && <p role="status" className="iz-history-note">No plottable observations for the selected folders in this range.</p>}
   </>;

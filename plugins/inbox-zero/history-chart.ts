@@ -13,15 +13,19 @@ export function chartValue(sample: Observation, folder: Folder) {
 }
 
 export function stackSample(sample: Observation, shown: readonly Folder[]) {
-  const bands: { bottom: number; top: number }[] = [];
+  const bands: ({ bottom: number; top: number } | null)[] = [];
   let total = 0;
   for (const folder of shown) {
     const value = chartValue(sample, folder);
-    if (value === null) return null;
+    if (value === null) {
+      if (folder !== 'Trash') return null;
+      bands.push(null);
+      continue;
+    }
     bands.push({ bottom: total, top: total + value });
     total += value;
   }
-  return { sample, bands, total };
+  return bands.some(Boolean) ? { sample, bands, total } : null;
 }
 
 export type HistoryBounds = { from: number; to: number };
@@ -30,14 +34,16 @@ export function rangeStartLabel(range: HistoryRange | 'Custom', { from, to }: Hi
   const span = to - from;
   if (range === 'Custom' ? span <= 25 * hour : range === '24h') return vancouverTime(from).slice(-5);
   const date = Date.parse(vancouverDate(from) + 'T00:00:00Z');
-  const long = range === 'Custom' ? span > 100 * 24 * hour : range === 'All' || range === '1Y';
+  const long = range === 'Custom' ? span > 100 * 24 * hour : range === 'All' || range === '1Y' || range === '2Y';
   return (long ? monthYear : dayMonth).format(date);
 }
 
 export function plotHistory(samples: readonly Observation[], shown: readonly Folder[], daily: boolean) {
   const archiveAvailable = samples.some(sample => chartValue(sample, 'Archive') !== null);
-  const selected = archiveAvailable ? shown : shown.filter(folder => folder !== 'Archive');
-  const folders = selected.length ? selected : folderNames.filter(folder => folder !== 'Archive');
+  const trashAvailable = samples.some(sample => chartValue(sample, 'Trash') !== null);
+  const available = folderNames.filter(folder => (folder !== 'Archive' || archiveAvailable) && (folder !== 'Trash' || trashAvailable));
+  const selected = shown.filter(folder => available.includes(folder));
+  const folders = selected.length ? selected : available;
   const complete = samples.map(sample => stackSample(sample, folders)).filter(stack => stack !== null);
   const observations = complete.map(stack => stack.sample);
   const stacks = daily ? dailyRepresentatives(complete) : complete;
@@ -46,11 +52,11 @@ export function plotHistory(samples: readonly Observation[], shown: readonly Fol
   let maximum = 0;
   const archiveIndex = folders.indexOf('Archive');
   for (const stack of stacks) {
-    if (archiveIndex !== -1) archiveMinimum = Math.min(archiveMinimum ?? Infinity, stack.bands[archiveIndex].top);
+    if (archiveIndex !== -1) archiveMinimum = Math.min(archiveMinimum ?? Infinity, stack.bands[archiveIndex]!.top);
     maximum = Math.max(maximum, stack.total);
   }
   const axis = countAxis(archiveMinimum, maximum);
-  return { archiveAvailable, folders, axis, observations, points, stacks, deltas: rangeDeltas(samples, folderNames) };
+  return { archiveAvailable, trashAvailable, folders, axis, observations, points, stacks, deltas: rangeDeltas(samples, folderNames) };
 }
 
 function dailyRepresentatives(stacks: readonly NonNullable<ReturnType<typeof stackSample>>[]) {

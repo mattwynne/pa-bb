@@ -1,3 +1,4 @@
+import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
 import { inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
 import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent } from './inbox-zero-commands.js';
@@ -51,6 +52,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   const lifetime = new AbortController();
   const emailUrlSources = new EmailUrlSources();
   let configuration = new AbortController();
+  const completionJobs = completionHistoryJobs();
   let downloading = false;
   const activeAttachments = new Set<Promise<void>>();
   const activeReviewWrites = new Set<Promise<unknown>>();
@@ -67,6 +69,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   }
   settings.onChange(next => {
     configuration.abort(); configuration = new AbortController();
+    void completionJobs.cancel();
     emailUrlSources.clear();
     jmapConfigured = Boolean(next.jmapApiToken);
     carddavConfigured = Boolean(next.carddavUsername?.trim() && next.carddavAppPassword);
@@ -251,7 +254,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   bb.onDispose(async () => {
     lifetime.abort();
     await connection.shutdown();
-    await Promise.allSettled([...activeAttachments, ...activeReviewWrites]);
+    await Promise.allSettled([...activeAttachments, ...activeReviewWrites, completionJobs.cancel()]);
   });
   // Selection is synchronous in BB 0.45; discovery registers provider schemas at
   // connection time and fresh sessions see only the current grant's catalog.
@@ -394,6 +397,34 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   bb.rpc.register(inboxZeroMailContract, {
     inboxZeroRelated: (input, context) => inboxZeroAccess(context, 'inbox_zero_related', mail => mail.related(input)),
     inboxZeroArrivalCounts: (input, context) => inboxZeroAccess(context, 'inbox_zero_arrivals', mail => mail.arrivalCounts(input)),
+    inboxZeroCompletionPoll: (input, context) => inboxZeroAccess(context, 'completion_poll', (mail, _, signal, values) => {
+      const { imapUsername: username, imapAppPassword: password } = values;
+      return mail.completionPoll(input, username && password ? { username, password, signal } : undefined);
+    }),
+    inboxZeroCompletionHistoryStart: ({ accountId, ...range }, context) =>
+      inboxZeroAccess(context, 'completion_history_start', async (_mail, token, _, values) => {
+        const { imapUsername: username, imapAppPassword: password } = values;
+        if (!token || !username || !password) return { status: 'unavailable', reason: 'settings' } as const;
+        const configured = configuration.signal;
+        return completionJobs.start(JSON.stringify([accountId, range.from, range.to]), async (jobSignal) => {
+          const signal = AbortSignal.any([jobSignal, lifetime.signal, configured]);
+          const mail = inboxZeroMail(token, jmapFetch ?? fetch, signal, diagnose);
+          try {
+            return await mail.completionHistory(accountId, range, { username, password, signal });
+          } catch (error) {
+            const category = error instanceof JmapLabelError || error instanceof EmailUrlError ? error.category : 'unknown';
+            diagnose('completion_history', category);
+            return { status: 'unavailable', reason: category === 'account_mismatch' ? 'identity' : 'read_failed' };
+          }
+        });
+      }),
+    inboxZeroCompletionHistoryPage: ({ job, offset }, context) =>
+      inboxZeroAccess(context, 'completion_history_page', async () => completionJobs.page(job, offset)),
+    inboxZeroCompletionHistoryCancel: ({ job }, context) =>
+      inboxZeroAccess(context, 'completion_history_cancel', async () => {
+        await completionJobs.cancel(job);
+        return null;
+      }),
     inboxZeroArchivePoll: (input, context) => inboxZeroAccess(context, 'inbox_zero_archive_poll', (mail, _, signal, values) => {
       const { imapUsername: username, imapAppPassword: password } = values;
       if (!username || !password) return mail.archivePoll(input);

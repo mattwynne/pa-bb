@@ -153,7 +153,10 @@ export function folderHistory(storage: BbPluginApi['storage']) {
         for (const row of query.all(id, from, to, limit + 1) as { capturedAt: number; counts: string }[]) {
           const counts = folderCounts.parse(JSON.parse(row.counts));
           const prior = samples.get(row.capturedAt);
-          if (prior) for (const folder of folderNames) counts[folder] ??= prior.counts[folder];
+          if (prior) for (const folder of folderNames) {
+            const earlier = prior.counts[folder];
+            if (earlier !== undefined) counts[folder] ??= earlier;
+          }
           samples.set(row.capturedAt, { capturedAt: row.capturedAt, counts,
             ...(combined && id === importSource ? { historical: true as const } : {}) });
         }

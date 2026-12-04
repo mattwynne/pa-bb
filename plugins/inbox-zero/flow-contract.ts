@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { completionMeasure } from './completion-contract.ts';
 
 const count = z.number().int().nonnegative();
 const timestamp = count.max(253402300799999);
@@ -47,10 +48,11 @@ export const flowRpc = {
     output: z.strictObject({
       selectedDays: z.number().positive(), arrivals: measure.nullable(),
       arrivalStatus: z.enum(['available', 'partial', 'unavailable', 'outside']),
+      completed: completionMeasure.nullable(),
       archive: measure.nullable(), observedEntries: count, survivingEntries: count,
       observedDays: z.number().nonnegative(), survivingDays: z.number().nonnegative(),
       cycle: z.strictObject({ paired: count, exact: count, backfilled: count, lowerMs: z.number().nonnegative(), upperMs: z.number().nonnegative() }).nullable(),
-      bins: z.array(endpoints.extend({ arrivals: count.nullable(), archive: count.nullable() })).max(32),
+      bins: z.array(endpoints.extend({ arrivals: count.nullable(), archive: count.nullable(), completed: count.nullable() })).max(32),
     }),
   },
 };

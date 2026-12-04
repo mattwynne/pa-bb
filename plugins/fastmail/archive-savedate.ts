@@ -17,6 +17,7 @@ export type ArchiveCandidate = { id: string; receivedAt: number };
 export type ArchiveWindow = { after: number; checkedAt: number };
 type ArchiveAccess = { username: string; password: string; mailboxId: string; signal: AbortSignal };
 type DateRange = { from: number; to: number };
+export type CompletionFolder = 'archive' | 'trash';
 type CopyDate = { saved: number; internal: number };
 const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -65,10 +66,10 @@ function imapDate(value: string | undefined) {
 }
 
 function readCopy(line: string) {
-  const response = /^\* [1-9]\d* FETCH \((.*)\)$/i.exec(line);
+  const response = /^\* ([1-9]\d*) FETCH \((.*)\)$/i.exec(line);
   if (!response) throw malformed();
   const attributes = new Map<string, string>();
-  let rest = response[1];
+  let rest = response[2];
   while (rest) {
     const item = /^(UID|EMAILID|SAVEDATE|INTERNALDATE|FLAGS) (\d+|\([^()]*\)|"[^"]*"|NIL)(?: |$)/i.exec(rest);
     if (!item || attributes.has(item[1].toUpperCase())) throw malformed();
@@ -82,18 +83,21 @@ function readCopy(line: string) {
   const internal = imapDate(attributes.get('INTERNALDATE'));
   const flags = /^\(([^()]*)\)$/.exec(attributes.get('FLAGS') ?? '')?.[1];
   return {
-    uid, email, date: saved !== undefined && internal !== undefined && saved > internal ? { saved, internal } : null,
+    uid, email, sequence: Number(response[1]), saved, internal, date: saved !== undefined && internal !== undefined && saved > internal ? { saved, internal } : null,
     deleted: flags === undefined ? undefined : flags.toUpperCase().split(' ').includes('\\DELETED'),
   };
 }
 
+export type CompletionCopy = Pick<ReturnType<typeof readCopy>, 'saved' | 'internal'>;
+export const completionCopyLimit = 50_000;
 type ArchiveReader = {
+  scan: () => Promise<{ copies: Map<string, CompletionCopy[]>; deleted: number }>;
   search: (keys: string, limit?: number) => Promise<string[]>;
   readCopies: (uids: string[], requireUndeleted?: boolean) => Promise<ReturnType<typeof readCopy>[]>;
 };
 
 async function examineArchive<T>(options: ArchiveAccess, timeout: number, open: typeof connect,
-  read: (reader: ArchiveReader) => Promise<T>) {
+  read: (reader: ArchiveReader) => Promise<T>, role: CompletionFolder = 'archive', scan = false) {
   const { username, password, mailboxId } = options;
   if (!imapUsername.safeParse(username).success || !imapAppPassword.safeParse(password).success) {
     throw new ImapError('incomplete', 'archive_imap_settings', 'invalid_configuration');
@@ -139,21 +143,66 @@ async function examineArchive<T>(options: ArchiveAccess, timeout: number, open: 
     }
     stage = 'archive_imap_list';
     const listed = (await command('LIST (SPECIAL-USE) "" "*"')).untagged.filter(line => /^\* LIST /i.test(line));
-    const archive = listed.filter(line => /^\* LIST \(([^)]*)\)/i.exec(line)?.[1]
-      .toUpperCase().split(' ').includes('\\ARCHIVE'));
-    const box = archive.length === 1 && /^\* LIST \(([^)]*)\) (?:"(?:[^"\\]|\\["\\])*"|NIL) ("(?:[^"\\]|\\["\\])*"|[^ "\\(){}%*\[\]]+)$/i.exec(archive[0]);
+    const matching = listed.filter(line => /^\* LIST \(([^)]*)\)/i.exec(line)?.[1]
+      .toUpperCase().split(' ').includes('\\' + role.toUpperCase()));
+    const box = matching.length === 1 && /^\* LIST \(([^)]*)\) (?:"(?:[^"\\]|\\["\\])*"|NIL) ("(?:[^"\\]|\\["\\])*"|[^ "\\(){}%*\[\]]+)$/i.exec(matching[0]);
     if (!box || /(?:^| )\\Noselect(?: |$)/i.test(box[1]) || !printable.test(box[2]) || box[2].length > 1026) {
       throw new ImapError('archive_unverified', stage, 'special_use_unverified');
     }
-    stage = 'archive_imap_examine';
-    const selected = await command('EXAMINE ' + (box[2].startsWith('"') ? box[2] : quote(box[2])), 'archive_unverified');
-    const mailbox = selected.untagged.filter(line => /^\* OK \[MAILBOXID\b/i.test(line));
-    const selectedId = mailbox.length === 1 && /^\* OK \[MAILBOXID \(([A-Za-z0-9_-]{1,255})\)\](?: |$)/i.exec(mailbox[0])?.[1];
-    if (!/^OK \[READ-ONLY\](?: |$)/i.test(selected.completion) || selectedId !== mailboxId) {
-      throw new ImapError('archive_unverified', stage, 'mailbox_mismatch');
+    const selection = 'EXAMINE ' + (box[2].startsWith('"') ? box[2] : quote(box[2])) +
+      (scan && flags.includes('CONDSTORE') ? ' (CONDSTORE)' : '');
+    async function examine() {
+      stage = 'archive_imap_examine';
+      const selected = await command(selection, 'archive_unverified');
+      const mailbox = selected.untagged.filter(line => /^\* OK \[MAILBOXID\b/i.test(line));
+      const selectedId = mailbox.length === 1 && /^\* OK \[MAILBOXID \(([A-Za-z0-9_-]{1,255})\)\](?: |$)/i.exec(mailbox[0])?.[1];
+      if (!/^OK \[READ-ONLY\](?: |$)/i.test(selected.completion) || selectedId !== mailboxId) {
+        throw new ImapError('archive_unverified', stage, 'mailbox_mismatch');
+      }
+      return selected.untagged;
     }
+    const selected = await examine();
 
-    const reader: ArchiveReader = { async search(keys, limit = maxCopiesPerBatch) {
+    const reader: ArchiveReader = {
+      async scan() {
+        const snapshot = completionSnapshot(selected);
+        if (snapshot.count > completionCopyLimit) throw new ImapError('read_failed', stage, 'coverage_limit');
+        const copies = new Map<string, CompletionCopy[]>();
+        let lastUid = 0;
+        let deleted = 0;
+        for (let start = 1; start <= snapshot.count; start += 100) {
+          const end = Math.min(snapshot.count, start + 99);
+          stage = 'completion_imap_fetch';
+          const response = await command('FETCH ' + start + ':' + end + ' (UID EMAILID SAVEDATE INTERNALDATE FLAGS)');
+          const rows: ReturnType<typeof readCopy>[] = [];
+          for (const line of response.untagged) {
+            if (/^\* \d+ FETCH\b/i.test(line)) rows.push(readCopy(line));
+            else if (/^\* \d+ EXISTS$/i.test(line) && line !== `* ${snapshot.count} EXISTS`) {
+              throw new ImapError('read_failed', stage, 'mailbox_changed');
+            }
+          }
+          if (rows.length !== end - start + 1) throw new ImapError('read_failed', stage, 'incomplete_fetch');
+          rows.sort((a, b) => a.sequence - b.sequence);
+          for (const [index, row] of rows.entries()) {
+            const uid = Number(row.uid);
+            if (row.sequence !== start + index || uid <= lastUid || uid >= snapshot.uidNext || row.deleted === undefined) {
+              throw new ImapError('read_failed', stage, 'mailbox_changed');
+            }
+            lastUid = uid;
+            if (row.deleted) { deleted++; continue; }
+            const group = copies.get(row.email) ?? [];
+            group.push({ saved: row.saved, internal: row.internal });
+            copies.set(row.email, group);
+          }
+        }
+        const final = completionSnapshot(await examine());
+        if (snapshot.count !== final.count || snapshot.uidValidity !== final.uidValidity ||
+          snapshot.uidNext !== final.uidNext || snapshot.modseq !== final.modseq) {
+          throw new ImapError('read_failed', 'completion_imap_confirm', 'mailbox_changed');
+        }
+        return { copies, deleted };
+      },
+      async search(keys, limit = maxCopiesPerBatch) {
       stage = 'archive_imap_search';
       const search = await command('UID SEARCH ' + keys);
       const found = search.untagged.filter(line => /^\* SEARCH(?: |$)/i.test(line));
@@ -215,20 +264,30 @@ async function earliestCopies(reader: ArchiveReader, ids: string[], undeleted = 
 }
 
 export async function archiveSaveDates(options: ArchiveAccess & { candidates: ArchiveCandidate[]; window: ArchiveWindow }, open = connect) {
+  return readCandidateSaveDates(options, 'archive', false, open);
+}
+
+export async function completionSaveDates(options: ArchiveAccess & { candidates: ArchiveCandidate[]; window: ArchiveWindow },
+  role: CompletionFolder, open = connect) {
+  return readCandidateSaveDates(options, role, true, open);
+}
+
+async function readCandidateSaveDates(options: ArchiveAccess & { candidates: ArchiveCandidate[]; window: ArchiveWindow },
+  role: CompletionFolder, undeleted: boolean, open: typeof connect) {
   const candidates = options.candidates.filter(row => objectId.test(row.id));
   const dates = new Map<string, number>();
   if (!candidates.length) return dates;
   return examineArchive(options, 8_000, open, async reader => {
-    const copies = await earliestCopies(reader, candidates.map(row => row.id));
+    const copies = await earliestCopies(reader, candidates.map(row => row.id), undeleted);
     for (const { id, receivedAt } of candidates) {
       const date = copies.get(id);
       // IMAP dates are whole seconds. Require the full second to fit the observation.
-      if (date && date.saved > receivedAt && date.saved > options.window.after && date.saved + 1000 <= options.window.checkedAt) {
+      if (date && date.saved > receivedAt && (!undeleted || date.internal === Math.floor(receivedAt / 1000) * 1000) && date.saved > options.window.after && date.saved + 1000 <= options.window.checkedAt) {
         dates.set(id, date.saved);
       }
     }
     return dates;
-  });
+  }, role);
 }
 
 function searchDay(ms: number) {
@@ -264,4 +323,24 @@ export async function scanArchiveSaveDates(options: ArchiveAccess & DateRange, o
 export function archiveDateFailure(error: unknown) {
   return error instanceof ImapError ? { status: error.status, stage: error.stage, category: error.category }
     : { status: 'read_failed' as const, stage: 'archive_imap_read', category: 'unknown' };
+}
+
+function completionSnapshot(lines: string[]) {
+  function single(pattern: RegExp) {
+    const values = lines.flatMap(line => pattern.exec(line)?.[1] ?? []);
+    if (values.length !== 1) throw new ImapError('read_failed', 'completion_imap_snapshot', 'snapshot_unverified');
+    return values[0];
+  }
+  const count = Number(single(/^\* (0|[1-9]\d{0,9}) EXISTS$/i));
+  const uidValidity = Number(single(/^\* OK \[UIDVALIDITY ([1-9]\d{0,9})\](?: |$)/i));
+  const uidNext = Number(single(/^\* OK \[UIDNEXT ([1-9]\d{0,9})\](?: |$)/i));
+  const modseq = single(/^\* OK \[HIGHESTMODSEQ ([0-9]{1,20})\](?: |$)/i);
+  if (uidValidity > 0xffffffff || uidNext > 0xffffffff) {
+    throw new ImapError('read_failed', 'completion_imap_snapshot', 'snapshot_unverified');
+  }
+  return { count, uidValidity, uidNext, modseq };
+}
+
+export function scanCompletionCopies(options: ArchiveAccess, role: CompletionFolder, open = connect) {
+  return examineArchive(options, 150_000, open, reader => reader.scan(), role, true);
 }

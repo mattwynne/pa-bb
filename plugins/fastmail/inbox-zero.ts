@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Jmap, JmapLabelError } from './jmap-labels.ts';
 import { archivePoll, arrivalCounts, inboxZeroFlowContract, readArchiveCycles, type ReadArchiveDates } from './inbox-zero-flow.ts';
+import { completionHistory, completionPoll, inboxZeroCompletionContract } from './inbox-zero-completion.ts';
 import { messageWebUrl } from './email-url.ts';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
@@ -9,7 +10,7 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const account = z.object({ accountId: id });
 const exact = account.extend({ emailId: id }).strict();
 const count = z.number().int().nonnegative().nullable();
-const counts = z.object({ Screener: count, Inbox: count, Feed: count, Paperwork: count, Archive: count }).strict();
+const counts = z.object({ Screener: count, Inbox: count, Feed: count, Paperwork: count, Archive: count, Trash: count }).strict();
 const box = z.object({ id, path: z.string().min(1).max(512), inbox: z.boolean() });
 const observed = z.object({
   id, blobId: id, threadId: id, receivedAt: z.iso.datetime({ offset: true }),
@@ -41,6 +42,7 @@ const rawBody = observed.extend({
 
 export const inboxZeroMailContract = {
   ...inboxZeroFlowContract,
+  ...inboxZeroCompletionContract,
   inboxZeroCounts: { input: z.null(), output: account.extend({ counts }) },
   inboxZeroFolders: { input: z.null(), output: account.extend({ folders: z.array(box).max(2048) }) },
   inboxZeroRelated: { input: exact.extend({ query: z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/) }),
@@ -150,6 +152,12 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     return { state, primary, mailboxIds, identity: identityOf(primary), version, rows, total: emailIds.length };
   }
   return {
+    async completionPoll(input: Parameters<typeof completionPoll>[1], imap: Parameters<typeof completionPoll>[2]) {
+      return completionPoll(await connect(input.accountId), input, imap, diagnose);
+    },
+    async completionHistory(accountId: string, range: Parameters<typeof completionHistory>[1], imap: Parameters<typeof completionHistory>[2]) {
+      return completionHistory(await connect(accountId), range, imap, diagnose);
+    },
     async arrivalCounts({ accountId, ranges }: z.infer<typeof inboxZeroFlowContract.inboxZeroArrivalCounts.input>) {
       return arrivalCounts(await connect(accountId), ranges, diagnose);
     },
@@ -173,7 +181,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       };
       return { accountId: client.accountId, counts: {
         Screener: count('Screener'), Inbox: count('Inbox', 'inbox'), Feed: count('Feed'),
-        Paperwork: count('Paperwork'), Archive: count('Archive', 'archive'),
+        Paperwork: count('Paperwork'), Archive: count('Archive', 'archive'), Trash: count('Trash', 'trash'),
       } };
     },
     async folders() {

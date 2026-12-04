@@ -1,5 +1,6 @@
 import { isRelativePath, providerPath, vaultChoices, vaultScope } from './vaults.ts';
 import { registerFolderHistory } from './history.ts';
+import { registerCompletion } from './completion.ts';
 import { registerMailFlow } from './flow.ts';
 import { registerDeck } from './deck-registration.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -106,7 +107,8 @@ export default async function inboxZero(bb: BbPluginApi) {
   }
   registerDeck(bb);
   const history = registerFolderHistory(bb);
-  registerMailFlow(bb, history.sources);
+  const completion = registerCompletion(bb, history.sources);
+  registerMailFlow(bb, history.sources, completion);
 
   async function readOrSave(changes: Partial<z.infer<typeof config>>, folderOnly = false) {
     const writing = Object.keys(changes).length > 0;

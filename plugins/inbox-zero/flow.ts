@@ -4,6 +4,7 @@ import { archiveCursor, archivePoll, arrivalCounts, archiveCycleEvidence, cycleB
   type Flow, type FlowBounds } from './flow-contract.ts';
 import { calendarDays, flowBins } from './flow-range.ts';
 import { samplePeriod, type historyRpc } from './history-contract.ts';
+import type { completionStore } from './completion-store.ts';
 import { cycleBackfillStore } from './cycle-backfill.ts';
 
 type Poll = z.infer<typeof archivePoll>;
@@ -116,7 +117,8 @@ export function archiveFlow(storage: BbPluginApi['storage']) {
 }
 
 export function summarizeFlow(bounds: FlowBounds, bins: FlowBounds[], queried: FlowBounds[], arrivals: (number | null)[],
-  evidence: ReturnType<ReturnType<typeof archiveFlow>['read']>): Flow {
+  evidence: ReturnType<ReturnType<typeof archiveFlow>['read']>,
+  completion?: ReturnType<ReturnType<typeof completionStore>['read']>): Flow {
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
   const arrivalsDays = sum(queried.map((bin, i) => arrivals[i] === null ? 0 : calendarDays(bin)));
   const arrivalTotal = sum(arrivals.map(value => value ?? 0));
@@ -134,18 +136,19 @@ export function summarizeFlow(bounds: FlowBounds, bins: FlowBounds[], queried: F
     selectedDays: calendarDays(bounds),
     arrivals: arrivalsDays ? { count: arrivalTotal, coveredDays: arrivalsDays, perDay: arrivalTotal / arrivalsDays } : null,
     arrivalStatus: !queried.length ? 'outside' : !arrivalsDays ? 'unavailable' : arrivals.includes(null) ? 'partial' : 'available',
+    completed: completion?.completed ?? null,
     archive: archiveDays ? { count: archiveTotal, coveredDays: archiveDays, perDay: archiveTotal / archiveDays } : null,
     observedDays, survivingDays, observedEntries, survivingEntries,
     cycle: paired ? { paired, exact, backfilled, lowerMs: (sum(evidence.live.map(bin => bin.lower)) + duration) / paired,
       upperMs: (sum(evidence.live.map(bin => bin.upper)) + duration) / paired } : null,
     bins: bins.map((bin, i) => {
       const live = evidence.live[i], historical = evidence.survivors[i];
-      return { ...bin, arrivals: arrivals[i] ?? null, archive: live.days || historical.days ? live.entries + historical.entries : null };
+      return { ...bin, arrivals: arrivals[i] ?? null, completed: completion?.bins[i] ?? null, archive: live.days || historical.days ? live.entries + historical.entries : null };
     }),
   };
 }
 
-export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
+export function registerMailFlow(bb: BbPluginApi, sources: () => Sources, completion?: ReturnType<typeof completionStore>) {
   const store = archiveFlow(bb.storage);
   const lifetime = new AbortController();
   let collecting: Promise<void> | undefined;
@@ -232,7 +235,7 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
     const asOf = Math.floor(Date.now() / 1000) * 1000;
     const queried = bins.filter(bin => bin.from < asOf).map(bin => ({ from: bin.from, to: Math.min(bin.to, asOf) }));
     const arrivals = await receive(source, queried);
-    return summarizeFlow(bounds, bins, queried, arrivals, store.read(source, bounds, bins));
+    return summarizeFlow(bounds, bins, queried, arrivals, store.read(source, bounds, bins), completion?.read(source, bounds, bins));
   }
 
   function requireSource(source: string) {
@@ -294,7 +297,7 @@ export function registerMailFlow(bb: BbPluginApi, sources: () => Sources) {
   bb.agents.registerTool({
     name: 'inbox_zero_mail_flow',
     parameters: flowRpc.flowRead.input,
-    description: 'Read the Inbox Zero mail flow chart metrics and bins for a source from inbox_zero_folder_history and an exact [from,to) range in epoch milliseconds. Arrivals count distinct surviving Fastmail emails by receivedAt, excluding current Sent and Drafts and the draft keyword. Archive counts are lower bounds from new system Archive memberships against a verified baseline between polls and historical surviving Archive memberships. Rates use covered Vancouver calendar days, including fractions. Cycle reports mean duration bounds in milliseconds. Exact counts validated Fastmail save dates within the range, including the backfilled subset reconstructed from surviving Archive messages. Other pairs and Archive throughput retain poll-window attribution. Null means unavailable.',
+    description: 'Read the Inbox Zero mail flow chart metrics and bins for a source from inbox_zero_folder_history and an exact [from,to) range in epoch milliseconds. Completed counts each message once across system Archive and Trash, using first observed entry live and first verified surviving save before cutover. It reports covered Vancouver days, folder attribution and history sample sizes. Arrivals count distinct surviving Fastmail emails by receivedAt, excluding current Sent and Drafts and the draft keyword. Archive counts are lower bounds from new system Archive memberships against a verified baseline between polls and historical surviving Archive memberships. Rates use covered Vancouver calendar days, including fractions. Cycle reports mean duration bounds in milliseconds. Exact counts validated Fastmail save dates within the range, including the backfilled subset reconstructed from surviving Archive messages. Other pairs and Archive throughput retain poll-window attribution. Null means unavailable.',
     execute: async input => JSON.stringify(await read(input)),
   });
 }

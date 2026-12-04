@@ -1,9 +1,9 @@
 import { z } from 'zod';
 
-export const folderNames = ['Archive', 'Paperwork', 'Feed', 'Inbox', 'Screener'] as const;
+export const folderNames = ['Archive', 'Paperwork', 'Feed', 'Inbox', 'Screener', 'Trash'] as const;
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const folderCounts = z.strictObject({ Screener: count.nullable(), Inbox: count.nullable(), Feed: count.nullable(),
-  Paperwork: count.nullable(), Archive: count.nullable() });
+  Paperwork: count.nullable(), Archive: count.nullable(), Trash: count.nullable().optional() });
 export type Counts = z.infer<typeof folderCounts>;
 export const samplePeriod = 15 * 60 * 1000;
 export const importLimit = 2 * 1024 * 1024;

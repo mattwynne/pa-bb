@@ -342,7 +342,7 @@ test('folder counts use exact names, system roles and read rights while preservi
   try {
     await assert.rejects(f.call('inboxZeroCounts', null, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
     assert.deepEqual(await f.call('inboxZeroCounts', null), { accountId,
-      counts: { Screener: 11, Inbox: 21, Feed: 0, Paperwork: null, Archive: 153 } });
+      counts: { Screener: 11, Inbox: 21, Feed: 0, Paperwork: null, Archive: 153, Trash: null } });
     assert.equal(f.writes, 0);
   } finally { await f.close(); }
 });
