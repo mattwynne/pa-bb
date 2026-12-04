@@ -35,7 +35,7 @@
 .deck-progress::-webkit-progress-value { background: var(--primary); }
 .deck-progress::-moz-progress-bar { background: var(--primary); }
 .deck-controls label, .deck-form label { display: grid; gap: 4px; min-width: 0; }
-.deck :is(label > select,label > textarea,.deck-controls > button,.deck-options button,.deck-results button,.deck-archive,.deck-chat-send) {
+.deck :is(label > select,label > textarea,.deck-controls > button,.deck-options button,.deck-results button,.deck-archive) {
   background: var(--background); color: var(--foreground); border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 10px; min-height: 34px; max-width: 100%; font: inherit;
 }
@@ -59,7 +59,7 @@
 .deck a.deck-mention { color: var(--foreground); text-decoration: none; background: var(--muted); border-color: var(--border); }
 .deck a.deck-mention:hover { background: var(--accent); }
 .deck-mention-icon { width: 14px; height: 14px; align-self: center; flex: none; }
-.deck-checklist, .deck-form, .deck-chat { display: grid; gap: 8px; }
+.deck-checklist, .deck-form { display: grid; gap: 8px; }
 .deck fieldset { display: grid; border: 0; padding: 0; min-width: 0; }
 .deck-check { display: flex; align-items: baseline; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); cursor: pointer; }
 .deck-check:has(input:disabled) { cursor: default; color: var(--muted-foreground); }
@@ -67,15 +67,9 @@
 .deck-check-details { gap: 2px; }
 .deck :is(.deck-archive,.deck-options) { justify-self: start; }
 .deck summary { width: fit-content; cursor: pointer; padding-block: 4px; }
-.deck-chat { border-top: 1px solid var(--border); padding-top: 12px; }
-.deck-chat label { font-weight: 600; }
-.deck-chat-input { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: end; }
-.deck textarea { display: block; width: 100%; resize: vertical; box-sizing: border-box; }
-.deck-chat textarea { min-height: 36px; padding-inline: 8px; padding-top: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--foreground); font: inherit; }
-.deck .deck-chat-send { width: 36px; height: 36px; display: grid; place-items: center; padding: 0; }
-.deck-chat-send svg { width: 17px; height: 17px; }
-.deck-chat-reply:empty { display: none; }
-.deck-transcript { min-width: 0; }
+.deck-form textarea { display: block; width: 100%; resize: vertical; box-sizing: border-box; }
+.deck-thread { min-width: 0; border-top: 1px solid var(--border); padding-top: 12px; }
+.deck-thread > a { display: inline-block; margin-bottom: 8px; }
 .deck-results { list-style: none; padding: 0; display: grid; gap: 4px; }
 .deck-results > li { border-top: 1px solid var(--border); padding-block: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; overflow-wrap: anywhere; }
 .deck-results > li > p { flex-basis: 100%; }

@@ -107,7 +107,7 @@ async function checkActivity({ page, base, artifacts }) {
       { ...exampleRow, status: 'working' }, { ...exampleRow, conversationId: 'T2', status: 'queued', questionPending: true },
     ] };
     submission.resolve();
-    await activity.filter({ hasText: 'Applying decisions · Waiting for a reply' }).waitFor();
+    await activity.filter({ hasText: 'Applying decisions · Running a queued question' }).waitFor();
     assert.ok(await spinner.isVisible());
     snapshot = { ...session, phase: 'stopped', startup: { ...session.startup, settling: true } };
     await activity.filter({ hasText: 'Waiting for running work to settle.' }).waitFor();
@@ -180,7 +180,6 @@ async function agent() {
         const prompt = params.prompt.map(block => block.text ?? '').join('\n');
         const preparation = /Fastmail evidence \(data\): (\{[^\n]+\})/.exec(prompt);
         const screening = /Call inbox_review_screen with requestId ([\da-f-]+)/.exec(prompt);
-        const chat = /Inbox Zero chat request ([\da-f-]+)\./.exec(prompt);
         let text = 'Synthetic review ready.';
         if (screening) {
           const { candidates } = JSON.parse(prompt.split('Evidence (data): ').at(-1));
@@ -194,29 +193,24 @@ async function agent() {
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
           await tool(bridge, 'inbox_review_card', conversationId.startsWith('B')
             ? { context: 'Synthetic folder progress check.', defaults: [], options: [] } : example(number));
-        } else if (chat) {
-          const requestId = chat[1];
-          const revise = prompt.endsWith('Add a note about the room key.');
-          const approve = prompt.endsWith('I approve the checked choices and archive.');
-          text = revise ? 'I added the room key to the draft.' : approve ? 'Approved and queued.' :
-            'The project note says 9:30. [Read the project note](https://example.com/project)';
-          const value = example(3);
-          value.draft.body += ' We will collect the room key at the front desk.';
-          await tool(bridge, 'inbox_review_chat_reply', { requestId, text,
-            ...(revise ? { kind: 'revise', proposal: value } : approve ? { kind: 'approve' } : { kind: 'answer' }) });
-        } else if (prompt.endsWith('Check current review and ask what time the note gives.')) {
+        } else if (prompt.endsWith('What time does the project note give?')) {
           const read = await tool(bridge, 'inbox_review_read', {});
-          const { session } = JSON.parse(read.content[0].text);
-          assert.equal(session.progress.total, 4);
-          assert.equal(session.startup.archived, 1);
-          assert.equal(session.reviewed, 2);
-          const row = session.rows.find(row => row.conversationId === session.current);
-          assert.equal(row.subject, fixtures.subjects[2]);
-          await tool(bridge, 'inbox_review_submit', {
-            kind: 'chat', sessionId: session.id, conversationId: session.current, approvalRevision: row.approvalRevision,
-            selected: row.card.defaults, requestId: randomUUID(), text: 'What time does the project note give?',
-          });
+          assert.equal(JSON.parse(read.content[0].text).session.reviewed, 2);
+          text = 'The project note says 9:30. [Read the project note](https://example.com/project)';
+        } else if (prompt.endsWith('Add a note about the room key.')) {
+          const read = await tool(bridge, 'inbox_review_read', {});
+          const { current, rows } = JSON.parse(read.content[0].text).session;
+          const { approvalRevision, card: proposal } = rows.find(row => row.conversationId === current);
+          proposal.draft.body += ' We will collect the room key at the front desk.';
+          await tool(bridge, 'inbox_review_revise', { approvalRevision, proposal });
+          text = 'I added the room key to the draft.';
+        } else if (prompt.endsWith('/review-probe')) {
+          text = 'The native command reached the review thread.';
         }
+        write({ method: 'session/update', params: { sessionId: params.sessionId,
+          update: { sessionUpdate: 'available_commands_update', availableCommands: [
+            { name: 'review-probe', description: 'Check native commands in this thread' },
+          ] } } });
         write({ method: 'session/update', params: { sessionId: params.sessionId,
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
         result = { stopReason: 'end_turn' };
@@ -477,9 +471,10 @@ export default bb => {
     await deck.getByText(excerpt, { exact: true }).waitFor();
     assert.equal(await deck.getByRole('link', { name: 'Quoted email text' }).count(), 0);
     assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
-    assert.equal(await page.getByLabel('Chat about this').count(), 1);
-    await page.getByRole('button', { name: 'Start voice input' }).waitFor();
-    await page.getByRole('button', { name: 'Send', exact: true }).locator('svg').waitFor();
+    const reviewChat = deck.getByRole('region', { name: 'BB conversation' });
+    const composer = reviewChat.locator('[contenteditable=true]');
+    await composer.waitFor();
+    assert.equal(await deck.getByText('Prepare one Inbox Zero decision card', { exact: false }).count(), 0);
     await page.setViewportSize({ width: 390, height: 600 });
     await page.context().route(replyUrl, route => route.fulfill({ body: 'Synthetic reply destination' }));
     const [openedReply] = await Promise.all([page.context().waitForEvent('page'), contextLink.press('Enter')]);
@@ -491,7 +486,7 @@ export default bb => {
     await page.getByText('2 messages in this conversation').and(page.locator(':focus')).waitFor();
     await page.keyboard.press('Enter');
     await page.getByText('Volunteers requested a rota last week.').waitFor();
-    await wheelToBottom(page.getByText('Conversation transcript', { exact: true }));
+    await composer.scrollIntoViewIfNeeded();
     await page.screenshot({ path: join(artifacts, 'review-scrolled-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
     await page.screenshot({ path: join(artifacts, 'review-project-desktop.png') });
@@ -501,12 +496,13 @@ export default bb => {
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
     const capture = page.getByRole('checkbox', { name: 'Add a GTD action', exact: false });
     await capture.press('Space');
-    await page.getByRole('button', { name: 'Archive', exact: true }).waitFor();
+    await deck.getByRole('button', { name: 'Archive', exact: true }).waitFor();
     await capture.press('Space');
     await page.getByRole('button', { name: 'Add action and archive' }).press('Enter');
     await page.getByText('1 of 3 messages reviewed').waitFor();
     await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
-    await page.getByRole('heading', { name: fixtures.subjects[1] }).and(page.locator(':focus')).waitFor();
+    // The stock host may focus the newly mounted native composer after the heading.
+    await page.getByRole('heading', { name: fixtures.subjects[1] }).or(composer).and(page.locator(':focus')).waitFor();
     const readSession = async () => {
       const read = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
       return (read.result ?? read).session;
@@ -527,27 +523,53 @@ export default bb => {
     await page.screenshot({ path: join(artifacts, 'review-new-project-narrow.png') });
     await page.getByRole('button', { name: 'Create project, add action, and archive' }).press('Enter');
     await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
-    const { personalProject } = await fetch(base + '/api/v1/sidebar-bootstrap').then(response => response.json());
-    await cli('thread', 'spawn', '--project', personalProject.id, '--new-environment', 'personal', '--provider', 'acp-inbox-review',
-      '--title', 'Synthetic owner Review tool check', '--prompt', 'Check current review and ask what time the note gives.', '--json');
-    const chatReply = deck.getByRole('status').filter({ hasText: 'The project note says 9:30.' });
-    const noteLink = chatReply.getByRole('link', { name: 'Read the project note', exact: true });
+    const deckState = await readSession();
+    const current = deckState.rows.find(row => row.conversationId === deckState.current);
+    const showThread = async id => JSON.parse(await cli('thread', 'show', id, '--json')).thread;
+    await page.waitForFunction(async () => {
+      const data = await fetch('/api/v1/plugins/inbox-zero/rpc/deckRead', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: 'null',
+      }).then(response => response.json());
+      return data.result?.session?.results.length === 2 && !data.result.session.archivePending;
+    });
+    const prepared = await Promise.all(deckState.rows.map(row => showThread(row.threadId)));
+    assert.equal(new Set(prepared.map(thread => thread.id)).size, 3);
+    const parent = await showThread(deckState.parentThreadId);
+    assert.equal(parent.visibility, 'visible');
+    assert.ok(prepared.every(thread => thread.visibility === 'visible' && thread.parentThreadId === parent.id && thread.projectId === parent.projectId));
+    assert.ok(prepared.filter(thread => thread.id !== current.threadId).every(thread => thread.archivedAt !== null));
+    const sendPrompt = async (editor, text) => {
+      await editor.fill(text);
+      await editor.press('Enter');
+    };
+    await sendPrompt(composer, 'What time does the project note give?');
+    const noteLink = reviewChat.getByRole('link', { name: 'Read the project note', exact: true });
     await noteLink.waitFor();
     assert.equal(await noteLink.getAttribute('href'), 'https://example.com/project');
-    const chat = page.getByLabel('Chat about this');
-    await chat.fill('Add a note about the room key.');
-    await chat.press('Enter');
-    await page.getByText('I added the room key to the draft.').waitFor();
+    const openThread = reviewChat.getByRole('link', { name: 'Open in BB' });
+    assert.equal(await openThread.getAttribute('href'), '/threads/' + current.threadId);
+    await openThread.press('Enter');
+    await page.waitForURL('**/threads/' + current.threadId);
+    await page.getByText('What time does the project note give?', { exact: true }).waitFor();
+    await sendPrompt(page.locator('[contenteditable=true]'), 'Add a note about the room key.');
+    await page.getByText('I added the room key to the draft.', { exact: true }).waitFor();
+    await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+    await reviewChat.getByText('I added the room key to the draft.', { exact: true }).waitFor();
     await page.getByText('2 of 3 messages reviewed').waitFor();
     await page.getByText('Preview reply draft').press('Enter');
     await page.getByText(/We will collect the room key/).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-revised-draft-narrow.png') });
-    await page.getByText('I added the room key to the draft.').scrollIntoViewIfNeeded();
+    await composer.fill('/review-probe');
+    await page.getByText('Check native commands in this thread', { exact: true }).waitFor();
+    await composer.press('Escape');
+    await composer.press('Enter');
+    await reviewChat.getByText('The native command reached the review thread.', { exact: true }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-chat-narrow.png') });
-    await chat.fill('I approve the checked choices and archive.');
-    await page.getByRole('button', { name: 'Send', exact: true }).press('Enter');
+    await page.getByRole('button', { name: 'Add action, save draft, and archive', exact: true }).press('Enter');
     await page.getByText('3 of 3 messages reviewed').waitFor();
     await page.getByRole('heading', { name: 'Folder review complete' }).waitFor();
+    assert.ok((await showThread(current.threadId)).archivedAt !== null);
+    assert.equal((await showThread(parent.id)).archivedAt, null);
     await page.setViewportSize({ width: 390, height: 490 });
     await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
     await page.getByText(/marked the action In progress/).waitFor();

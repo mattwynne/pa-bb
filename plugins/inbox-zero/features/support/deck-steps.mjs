@@ -42,6 +42,10 @@ function setup(world) {
       assert.ok(!thread || thread.sessionId === sessionId);
       return thread?.id;
     },
+    parent: async () => 'review-parent',
+    promote: async () => true,
+    archive: async () => 'archived',
+    unarchive: async () => true,
     spawn: async (_project, sessionId, key, prompt) => {
       assert.match(prompt, /screener-triage/);
       assert.match(prompt, /strictly read-only/);
@@ -174,7 +178,10 @@ Then('the receipt execution remains running', function () {
   assert.equal(session(this).rows[0].status, 'working');
   assert.equal(this.threads.get('Treceipt').busy, true);
 });
-Then('school preparation is stopped', function () { assert.deepEqual(this.stopped, ['thread-Tschool']); });
+Then('school preparation can settle without interrupting its thread', function () {
+  assert.deepEqual(this.stopped, []);
+  assert.equal(this.threads.get('Tschool').busy, true);
+});
 When('thread creation succeeds but its reply is lost', async function () {
   this.loseSpawn = true;
   await start(this);

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
-import { definePluginApp, ThreadChat, useRpc } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, Markdown, ThreadChat, UrlLink, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { deckRpc, type ChoiceId } from './deck-contract.ts';
 import { ReviewCard, type Choice } from './review-card.tsx';
@@ -20,7 +20,7 @@ function reviewActivity(session: Session, hasCurrent: boolean) {
   const { phase, startup, progress, rows, lane } = session;
   const preparing = rows.some(row => row.status === 'preparing');
   const deciding = lane?.kind === 'decision' || rows.some(row => row.status === 'queued' || row.status === 'working');
-  const answering = lane?.kind === 'question' || rows.some(row => row.questionPending || row.chat?.pending);
+  const answering = lane?.kind === 'question' || rows.some(row => row.questionPending);
   if (phase === 'stopped' && (startup?.settling || progress?.settling || preparing || deciding || answering))
     return 'Waiting for running work to settle.';
   if (phase === 'active' && startup?.stage === 'rules') return 'Loading standing rules. Please wait.';
@@ -32,7 +32,8 @@ function reviewActivity(session: Session, hasCurrent: boolean) {
   }
   const work = [
     deciding && 'Applying decisions',
-    answering && 'Waiting for a reply',
+    answering && 'Running a queued question',
+    session.archivePending && 'Finishing completed conversations',
     (preparing || phase === 'active' && !hasCurrent && rows.some(row => row.status === 'waiting')) &&
       (hasCurrent ? 'Preparing upcoming cards' : startup?.stage === 'first_card' ? 'Preparing the first card' : 'Preparing the next card'),
     phase === 'active' && progress?.skim === 'scanning' && 'Checking folder messages',
@@ -40,33 +41,28 @@ function reviewActivity(session: Session, hasCurrent: boolean) {
   return work.length ? work.join(' · ') + (phase === 'active' && !hasCurrent ? '. Please wait.' : '.') : undefined;
 }
 
-function DecisionForm({ row, submit, enabled, busy, correction }: {
-  row: Row; submit: (choice: Choice) => Promise<boolean>; enabled: boolean; busy: boolean; correction: boolean;
+function DecisionForm({ submit, enabled, busy, correction }: {
+  submit: (choice: Choice) => Promise<boolean>; enabled: boolean; busy: boolean; correction: boolean;
 }) {
   const [text, setText] = useState('');
   return <form className="deck-form" onSubmit={async event => {
     event.preventDefault();
     if (await submit({ kind: 'decision', text })) setText('');
   }}>
-    <label> {correction ? 'Follow-up instruction or question' : 'Your instruction or question'}
+    <label> {correction ? 'Your correction' : 'Your decision'}
       <textarea value={text} maxLength={6000} rows={2} onChange={event => setText(event.target.value)} />
     </label>
     <div className="deck-controls">
       <button type="submit" disabled={!text.trim() || !enabled || busy}>{correction ? 'Queue correction' : 'Queue decision'}</button>
-      <button type="button" disabled={!text.trim() || row.questionPending || !enabled || busy} onClick={async () => {
-        if (await submit({ kind: 'question', text })) setText('');
-      }}>{row.questionPending ? 'Question pending' : 'Ask a question'}</button>
     </div>
   </form>;
 }
 
-function Transcript({ threadId, initiallyOpen }: { threadId: string; initiallyOpen: boolean }) {
-  const [open, setOpen] = useState(initiallyOpen);
-  useEffect(() => { if (initiallyOpen) setOpen(true); }, [initiallyOpen]);
-  return <details className="deck-transcript" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>Conversation transcript</summary>
-    {open && <ThreadChat threadId={threadId} variant="timeline" layout="document" />}
-  </details>;
+function ConversationChat({ threadId }: { threadId: string }) {
+  return <section className="deck-thread" aria-label="BB conversation">
+    <UrlLink href={'/threads/' + encodeURIComponent(threadId)}>Open in BB</UrlLink>
+    <ThreadChat threadId={threadId} variant="compact" layout="document" />
+  </section>;
 }
 
 function ReviewPanel() {
@@ -95,15 +91,15 @@ function ReviewPanel() {
   const current = session?.rows.find(row => row.conversationId === session.current);
   const inspected = showResults ? session?.rows.find(row => row.conversationId === selected) : undefined;
   const row = showResults ? inspected : current;
-  const canStart = !session || (session.phase !== 'active' && !startup?.settling && !progress?.settling && !session.lane &&
-    !session.rows.some(row => row.status === 'queued' || row.status === 'preparing' || row.questionPending || row.chat?.pending));
+  const canStart = !session || (session.phase !== 'active' && !startup?.settling && !progress?.settling && !session.lane && !session.archivePending &&
+    !session.rows.some(row => row.status === 'queued' || row.status === 'preparing' || row.questionPending));
   const background = session && reviewActivity(session, Boolean(current));
   const startupWorking = starting && Boolean(background);
   const activity = requestActivity ?? background ?? (!state && !readError ? 'Loading review…'
     : state && canStart && !catalog && !folderError ? 'Loading Fastmail folders…' : undefined);
   const needsFollowUp = session?.rows.some(item => item.status === 'blocked' || item.status === 'needs_you') ||
     session?.results.some(result => result.status === 'blocked' || result.status === 'needs_you');
-  const canDecide = current && !current.chat?.pending && !readError && !busy;
+  const canDecide = current && !readError && !busy;
 
   function accept(next: State) {
     setState(current => !current || next.revision >= current.revision ? next : current);
@@ -142,11 +138,11 @@ function ReviewPanel() {
 
   useEffect(() => { if (state && canStart && !catalog) void loadFolders(); }, [Boolean(state), canStart, rpc]);
   useEffect(() => {
-    if (focusAfterDecision.current && (row || !current)) {
+    if (focusAfterDecision.current && title.current && (row || showResults || session?.phase !== 'active')) {
       focusAfterDecision.current = false;
-      title.current?.focus();
+      title.current.focus();
     }
-  }, [row?.conversationId, showResults]);
+  }, [row?.conversationId, showResults, session?.phase]);
 
   async function perform(activity: string, work: () => Promise<State>, failure: string, accepted?: () => void) {
     if (running.current) return false;
@@ -163,16 +159,19 @@ function ReviewPanel() {
   }
 
   function send(choice: Choice) {
-    if (!row || !session) return Promise.resolve(false);
+    if (!row || !session || running.current) return Promise.resolve(false);
     const key = JSON.stringify([session.id, row.conversationId, choice]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
+    focusAfterDecision.current = true;
     return perform('Submitting your request…', () => rpc.call('deckSubmit', {
       ...choice, sessionId: session.id, conversationId: row.conversationId, requestId,
     }), 'Submission could not be confirmed. Check this conversation’s status before trying again.', () => {
       requests.current.delete(key);
-      if (choice.kind !== 'question') focusAfterDecision.current = true;
-      if (choice.kind !== 'question' && choice.kind !== 'chat') setSelected(undefined);
+      setSelected(undefined);
+    }).then(accepted => {
+      if (!accepted) focusAfterDecision.current = false;
+      return accepted;
     });
   }
 
@@ -212,6 +211,7 @@ function ReviewPanel() {
       <header className="deck-controls deck-session">
         <div>
           <h2>{session.folder}</h2>
+          {session.parentThreadId && <UrlLink href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Open review session</UrlLink>}
           {screening ? startup.total !== null && startup.total > 0 && <progress className="deck-progress"
             aria-label="Messages screened for standing rules" value={startup.screened} max={startup.total} />
           : progress ? <>
@@ -304,10 +304,16 @@ function ReviewPanel() {
         </>}
         {row?.threadId && <>
           {!structured && (actionEnabled || row.questionPending) &&
-            <DecisionForm key={row.conversationId} row={row} submit={send} enabled={actionEnabled} busy={busy} correction={correction} />}
-          <Transcript key={row.threadId} threadId={row.threadId} initiallyOpen={Boolean(inspected || row.questionPending)} />
+            <DecisionForm key={row.conversationId} submit={send} enabled={actionEnabled} busy={busy} correction={correction} />}
+          {row.previousChat && <details>
+            <summary>Earlier Review message</summary>
+            <p>{row.previousChat.text}</p>
+            {row.previousChat.reply && <Markdown content={row.previousChat.reply} />}
+            {row.previousChat.interrupted && <p>This message was interrupted. You can continue in the conversation below.</p>}
+          </details>}
         </>}
       </section>}
+      {row?.threadId && <ConversationChat key={row.threadId} threadId={row.threadId} />}
     </>}
   </main>;
 }

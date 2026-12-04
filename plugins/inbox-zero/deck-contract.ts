@@ -82,24 +82,20 @@ export const submission = z.discriminatedUnion('kind', [
   z.strictObject({ ...target, kind: z.literal('decision'), text: instruction }),
   z.strictObject({ ...target, kind: z.literal('question'), text: instruction }),
   z.strictObject({ ...target, kind: z.literal('checklist'), approvalRevision: id, selected: choices }),
-  z.strictObject({ ...target, kind: z.literal('chat'), approvalRevision: id, selected: choices, text: instruction }),
 ]);
-export const chatReply = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('answer'), requestId: id, text: instruction }),
-  z.strictObject({ kind: z.literal('revise'), requestId: id, text: instruction, proposal }),
-  z.strictObject({ kind: z.literal('approve'), requestId: id, text: instruction }),
-]);
+export const revision = z.strictObject({ approvalRevision: id, proposal });
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), threadId: z.string().optional(),
   status: z.enum(['waiting', 'preparing', 'ready', 'current', 'queued', 'working', 'done', 'needs_you', 'blocked', 'moved']),
   card: card.optional(), detail: z.string().optional(), questionPending: z.boolean(),
   mail: mailCard.optional(), approvalRevision: id.optional(),
-  chat: z.object({ pending: z.boolean(), text: instruction.optional() }).optional(),
+  previousChat: z.object({ text: instruction, reply: instruction.optional(), interrupted: z.boolean() }).optional(),
 });
 const view = z.object({
   revision: z.number(),
   session: z.object({
     id, scope, folder: z.string(), phase: z.enum(['active', 'stopped', 'complete']),
+    parentThreadId: z.string().optional(), archivePending: z.literal(true).optional(),
     current: mailId.nullable(), rows: z.array(row), lane: z.object({ conversationId: mailId, kind: z.enum(['decision', 'question']) }).nullable(),
     reviewed: z.number().int().nonnegative(),
     progress: z.object({

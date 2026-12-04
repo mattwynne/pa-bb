@@ -1,7 +1,7 @@
-import React, { useId, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  experimental_describePromptMention, experimental_Icon as Icon, experimental_PromptMentionIcon as PromptMentionIcon,
-  experimental_VoiceInputTextarea as VoiceInputTextarea, Markdown, UrlLink,
+  experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon,
+  Markdown, UrlLink,
 } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { ChoiceId, deckRpc, gtdTarget, proposal } from './deck-contract.ts';
@@ -66,37 +66,6 @@ function ChecklistItem({ checked, disabled, onChange, label, children }: {
   </label>;
 }
 
-function ChatAboutThis({ pending, reply, disabled, send }: {
-  pending: boolean; reply?: string; disabled: boolean; send: (value: string) => Promise<boolean>;
-}) {
-  const field = useId();
-  const [text, setText] = useState('');
-  const [dictating, setDictating] = useState(false);
-  const canSend = !disabled && !pending && !dictating && text.trim().length > 0 && text.length <= 6000;
-  async function submit() {
-    if (canSend && await send(text.trim())) setText('');
-  }
-  return <form className="deck-chat" onSubmit={event => { event.preventDefault(); void submit(); }}>
-    <label htmlFor={field}>Chat about this</label>
-    <div className="deck-chat-input">
-      <VoiceInputTextarea id={field} rows={1} value={text} maxLength={6000}
-        onValueChange={setText} onVoiceInputActiveChange={setDictating}
-        disabled={pending} placeholder="Ask, change, or approve the actions"
-        onKeyDown={event => {
-          if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          void submit();
-        }} />
-      <button className="deck-primary deck-chat-send" type="submit" disabled={!canSend} aria-label="Send" title="Send">
-        <Icon name="CornerDownLeft" aria-hidden="true" />
-      </button>
-    </div>
-    <div role="status" className="deck-chat-reply">
-      {pending ? 'Waiting for a reply…' : reply && <Markdown className="deck-markdown" content={reply} />}
-    </div>
-  </form>;
-}
-
 export function ReviewCard({ row, proposal, selected, select, busy, send }: {
   row: Row & { mail: NonNullable<Row['mail']>; approvalRevision: string };
   proposal: Proposal; selected: ChoiceId[]; select: (choices: ChoiceId[]) => void;
@@ -111,7 +80,6 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
   const actionOn = checked('action');
   const projectOn = checked('project');
   const draftOn = checked('draft');
-  const disabled = busy || Boolean(row.chat?.pending);
   const destination = action && (projectOn ? create?.title : proposal[action.destination]?.title);
   const verbs = ['create project', 'add action', 'save draft', 'archive'];
   const included = [projectOn, actionOn, draftOn, true];
@@ -125,7 +93,7 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
     </div>}
     <Markdown className="deck-markdown" content={proposal.context} />
     <div className="deck-checklist">
-      {(create || action || draft) && <fieldset disabled={disabled} aria-label="Actions">
+      {(create || action || draft) && <fieldset disabled={busy} aria-label="Actions">
         {create && <ChecklistItem label="Create a GTD project" checked={projectOn} onChange={() => toggle('project')}>
           <span>{create.title}</span><small>Area {area?.title}</small>
         </ChecklistItem>}
@@ -141,15 +109,13 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
         <summary>Preview reply draft</summary>
         <blockquote className="deck-draft">{draft.body}</blockquote>
       </details>}
-      <button className="deck-primary deck-archive" disabled={disabled}
+      <button className="deck-primary deck-archive" disabled={busy}
         onClick={() => void send({ kind: 'checklist', approvalRevision, selected })}>{primary}</button>
       {proposal.options.length > 0 && <details>
         <summary>Other choices</summary>
-        <div className="deck-options">{proposal.options.map((option, index) => <button key={index} disabled={disabled}
+        <div className="deck-options">{proposal.options.map((option, index) => <button key={index} disabled={busy}
           onClick={() => void send({ kind: 'option', option: index, approvalRevision })}>{option.label}</button>)}</div>
       </details>}
     </div>
-    <ChatAboutThis pending={Boolean(row.chat?.pending)} reply={row.chat?.text} disabled={busy}
-      send={text => send({ kind: 'chat', approvalRevision, selected, text })} />
   </>;
 }

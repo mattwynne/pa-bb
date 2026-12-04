@@ -67,7 +67,7 @@ function fixture() {
         operations.push([method, input]);
         assert.equal(input.version, source.version);
         assert.deepEqual(input.expectedMailboxIds, ['screener']);
-        value = 'confirmed';
+        value = outcomes.archive ?? 'confirmed';
         break;
       default: assert.fail(method);
     }
@@ -177,6 +177,8 @@ function deckFixture(f) {
   const store = { read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } };
   const threads = new Map();
   const prompts = [];
+  const archives = [];
+  const promotions = [];
   const rows = [
     { conversationId: 'T1', emailId: 'M1', subject: 'Loading entrance' },
     { conversationId: 'T2', emailId: 'M2', subject: 'Next email' },
@@ -188,6 +190,10 @@ function deckFixture(f) {
     skim: async () => ({ rows: [] }),
     membership: async (_scope, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
     find: async (_project, _session, conversation) => threads.has(conversation) ? conversation : undefined,
+    parent: async () => 'review-parent',
+    promote: async (...arguments_) => { promotions.push(arguments_); return true; },
+    archive: async (...arguments_) => { archives.push(arguments_); return 'archived'; },
+    unarchive: async () => true,
     spawn: async (_project, _session, conversation) => { threads.set(conversation, false); return conversation; },
     matches: async (thread, _session, conversation) => thread === conversation && threads.has(thread),
     state: async thread => ({ busy: threads.get(thread), pending: [], owned: [] }),
@@ -210,54 +216,77 @@ function deckFixture(f) {
     return submission.parse({ sessionId: session.id, conversationId: row.conversationId,
       approvalRevision: row.approvalRevision, requestId: randomUUID(), selected: ['action'], ...fields, ...overrides });
   };
-  return { deck, ready, view, input, threads, prompts };
+  return { deck, ready, view, input, threads, prompts, store, archives, promotions };
 }
 
-test('chat questions and revisions stay on the card and explicit approval advances exactly once', async () => {
+test('native proposal edits keep the card current and invalidate its old approval', async () => {
   const f = fixture();
-  const { deck, ready, input, view, threads, prompts } = deckFixture(f);
-  const capture = Promise.withResolvers();
-  f.outcomes.waitAtCapture = capture.promise;
+  const { deck, ready, input, view, threads, prompts, archives } = deckFixture(f);
   await ready();
-  const sendChat = async text => {
-    const request = input({ kind: 'chat', text });
-    deck.submit(request);
-    deck.submit(request);
-    await deck.wake();
-    assert.equal(prompts.at(-1).thread, 'T1');
-    assert.ok(prompts.at(-1).prompt.endsWith(text));
-    return request;
-  };
-  const ask = await sendChat('Who needs the reply?');
-  await assert.rejects(deck.respond('T2', { kind: 'answer', requestId: ask.requestId, text: 'Wrong email' }), /does not match/);
-  await deck.respond('T1', { kind: 'answer', requestId: ask.requestId, text: 'Nia asked to confirm.' });
-  threads.set('T1', false);
-  await deck.wake();
-  assert.equal(view().current, 'T1');
-  assert.equal(view().rows[0].chat.text, 'Nia asked to confirm.');
-  assert.equal(view().reviewed, 0);
   const old = input({ kind: 'checklist' });
-  const revise = await sendChat('Use the approved loading entrance in the draft.');
   const revised = card({ action: { ...action, title: 'Confirm the approved loading entrance' }, draft });
-  await deck.respond('T1', { kind: 'revise', requestId: revise.requestId, text: 'Updated the action and draft.', proposal: revised });
-  threads.set('T1', false);
-  await deck.wake();
+  const edit = { approvalRevision: old.approvalRevision, proposal: revised };
+  await assert.rejects(deck.revise('T2', edit), /does not match/);
+  await deck.revise('T1', edit);
+  await assert.rejects(deck.revise('T1', edit), /does not match/);
+  assert.equal(view().current, 'T1');
+  assert.equal(view().reviewed, 0);
   assert.notEqual(view().rows[0].approvalRevision, old.approvalRevision);
   assert.throws(() => deck.submit(old), /This card changed/);
   assert.deepEqual(f.operations, []);
-  const approved = await sendChat('Approve the checked action and archive.');
-  await deck.respond('T1', { kind: 'approve', requestId: approved.requestId, text: 'Approved.' });
-  await assert.rejects(deck.respond('T1', { kind: 'approve', requestId: approved.requestId, text: 'Again.' }), /does not match/);
+
+  const approved = input({ kind: 'checklist' });
+  threads.set('T1', true);
+  deck.submit(approved);
+  deck.submit(approved);
+  await deck.wake();
   assert.equal(view().current, 'T2');
   assert.equal(view().reviewed, 1);
-  assert.throws(() => deck.submit({ ...approved, conversationId: 'T2' }), /different submission/);
+  assert.deepEqual(f.operations, []);
+  assert.deepEqual(prompts, []);
   threads.set('T1', false);
   await deck.wake();
   await setImmediate();
-  assert.equal(view().current, 'T2');
-  capture.resolve();
+  await deck.wake();
   await deck.dispose();
-  assert.ok(operationNames(f).filter(name => name === 'changeNoteAction').length <= 1);
+  assert.equal(operationNames(f).filter(name => name === 'changeNoteAction').length, 1);
+  assert.deepEqual(archives, [['T1', view().id, 'T1']]);
+});
+
+test('persisted hidden review and pending chat recover on the original conversation without replay', async () => {
+  const f = fixture();
+  const { deck, ready, input, view, store, promotions, prompts } = deckFixture(f);
+  await ready();
+  const old = store.read();
+  const requestId = randomUUID();
+  const item = old.session.items[0];
+  delete item.visible;
+  item.chat = { input: { requestId, text: 'Which entrance?' }, dispatched: true, pending: true };
+  store.save(old);
+  await deck.wake();
+  assert.deepEqual(promotions, [['T1', old.session.id, 'T1', 'review-parent', requestId]]);
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(view().rows[0].previousChat, { text: 'Which entrance?', reply: undefined, interrupted: true });
+  assert.equal(view().rows[0].approvalRevision, item.approvalRevision);
+  assert.equal(view().current, 'T1');
+  deck.submit(input({ kind: 'checklist' }));
+  assert.equal(view().current, 'T2');
+  await deck.dispose();
+});
+
+test('a decision with uncertain effects leaves its exact conversation available', async () => {
+  const f = fixture();
+  f.outcomes.archive = 'uncertain';
+  const { deck, ready, input, view, archives } = deckFixture(f);
+  await ready();
+  await deck.submitCurrent(input({ kind: 'checklist' }));
+  await deck.wake();
+  await setImmediate();
+  await deck.wake();
+  assert.equal(view().results[0].status, 'needs_you');
+  assert.equal(view().rows[0].threadId, 'T1');
+  assert.deepEqual(archives, []);
+  await deck.dispose();
 });
 
 test('mail changes restore the same email for preparation without replaying the accepted plan', async () => {

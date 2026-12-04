@@ -32,7 +32,7 @@ Feature: Inbox Zero decision deck
     And I stop review
     Then the newsletter returns to ready with no dispatch
     And the receipt execution remains running
-    And school preparation is stopped
+    And school preparation can settle without interrupting its thread
 
   Scenario: Restarts attach to existing preparation and never resend a decision
     Given the Screener folder contains the race receipt, club newsletter and school reply

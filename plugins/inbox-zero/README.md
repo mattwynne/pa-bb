@@ -8,7 +8,7 @@ Each conversation runs in its own hidden Personal thread with the normal BB prov
 
 Review the GTD destinations, check the actions you want, and select the archive button. The next ready email appears as soon as Review accepts your decision. If you select a project and an action together, the action goes in that project. If you also select a reply draft, Review verifies the Fastmail draft and marks the GTD action **In progress** before archiving.
 
-Use **Chat about this** to ask a question, change the proposal, or approve the displayed selection. Questions and revisions stay with the current email. Decisions run one at a time. Review asks for a fresh decision if the conversation changes before execution. **Results** shows each completed decision and any follow-up it needs. It also opens the conversation for questions or a correction.
+Use the conversation below the checklist for questions and follow-ups, or select **Open in BB** to continue in the same Personal thread. Ask for proposal changes there, then approve the current choices with the checklist button. Review asks for fresh approval if the email changes before execution. The session thread groups the email conversations. Review archives a conversation after its decision completes and keeps unresolved conversations available in **Results**.
 
 **Stop** stops screening, preparation, and skimming, cancels unsent decisions, and lets any in-flight archive or running decision settle. **Resume** continues the stopped review. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
 
