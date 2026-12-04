@@ -12,6 +12,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
+import { renderedHistoryLoading } from './rendered-history-loading.mjs';
+import { renderedHistoryTouch } from './rendered-history-touch.mjs';
 
 const fixtures = {
   account: 'u12345678',
@@ -287,6 +289,12 @@ export default bb => {
     page.on('pageerror', error => errors.push(error.message));
     if (process.argv.includes('--history')) {
       await renderedHistory({ page, base, root, artifacts, cli });
+      const historyChecks = await Promise.allSettled([
+        renderedHistoryLoading({ browser, base, artifacts }),
+        renderedHistoryTouch({ browser, base, artifacts }),
+      ]);
+      const failures = historyChecks.filter(result => result.status === 'rejected').map(result => result.reason);
+      if (failures.length) throw new AggregateError(failures, 'Mail flow loading or touch checks failed');
       assert.deepEqual(errors, []);
       return;
     }

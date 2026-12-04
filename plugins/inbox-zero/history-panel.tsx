@@ -35,50 +35,62 @@ function coverage(covered: number, selected: number) {
   }).format(proportion)})`;
 }
 
-function Metrics({ flow }: { flow: Flow }) {
-  const { arrivals, completed, cycle, selectedDays } = flow;
-  return <dl className="iz-flow-metrics">
-    <div className="iz-flow-metric">
-      <dt>Estimated arrivals/day</dt>
-      <dd><strong>{arrivals ? quantity.format(arrivals.perDay) : unavailable}</strong></dd>
-      <dd className="iz-history-note">{arrivals ? `${quantity.format(arrivals.count)} messages · ${coverage(arrivals.coveredDays, selectedDays)}`
-        : flow.arrivalStatus === 'outside' ? 'No elapsed time in this selection.' : 'Receipt counts could not be read.'}</dd>
-    </div>
-    <div className="iz-flow-metric">
-      <dt>Completed per day · lower bound</dt>
-      <dd><strong>{completed ? quantity.format(completed.perDay) : unavailable}</strong></dd>
-      <dd className="iz-history-note">{completed
-        ? `${quantity.format(completed.count)} messages · ${coverage(completed.coveredDays, selectedDays)}`
-        : 'No verified completion coverage in this selection.'}</dd>
+function Metric({ title, value, pending, children }: {
+  title: string; value?: string; pending: boolean; children?: React.ReactNode;
+}) {
+  return <div className="iz-flow-metric">
+    <dt>{title}</dt>
+    <dd className="iz-flow-metric-value">
+      {value !== undefined ? <strong>{value}</strong> : pending && <span className="iz-flow-blank" aria-hidden="true" />}
+    </dd>
+    <dd className="iz-history-note iz-flow-metric-notes">
+      {pending ? <span className="iz-flow-blank" aria-hidden="true" /> : children}
+    </dd>
+  </div>;
+}
+
+function Metrics({ flow, pending }: { flow?: Flow; pending: boolean }) {
+  const { arrivals, completed, cycle } = flow ?? {};
+  return <dl className="iz-flow-metrics" aria-label="Mail flow metrics" aria-busy={pending}>
+    <Metric title="Estimated arrivals/day" pending={pending}
+      value={flow && (arrivals ? quantity.format(arrivals.perDay) : unavailable)}>
+      {flow && <p>{arrivals ? `${quantity.format(arrivals.count)} messages · ${coverage(arrivals.coveredDays, flow.selectedDays)}`
+        : flow.arrivalStatus === 'outside' ? 'No elapsed time in this selection.' : 'Receipt counts could not be read.'}</p>}
+      {flow?.arrivalStatus === 'partial' && <p role="status">Some receipt intervals could not be read.</p>}
+    </Metric>
+    <Metric title="Completed per day · lower bound" pending={pending}
+      value={flow && (completed ? quantity.format(completed.perDay) : unavailable)}>
+      {flow && <p>{completed
+        ? `${quantity.format(completed.count)} messages · ${coverage(completed.coveredDays, flow.selectedDays)}`
+        : 'No verified completion coverage in this selection.'}</p>}
       {completed && <>
-        <dd className="iz-history-note">
+        <p>
           {quantity.format(completed.archived)} Archive · {quantity.format(completed.trashed)} Trash
           {completed.unattributed > 0 && ` · ${quantity.format(completed.unattributed)} folder uncertain`}
-        </dd>
-        <dd className="iz-history-note">
+        </p>
+        <p>
           {completed.observedDays > 0 && `${quantity.format(completed.observed)} first observed between polls`}
           {completed.observedDays > 0 && completed.reconstructedDays > 0 && ' · '}
           {completed.reconstructedDays > 0 && `${quantity.format(completed.reconstructed)} from surviving saves`}
-        </dd>
+        </p>
       </>}
-    </div>
-    <div className="iz-flow-metric">
-      <dt>Mean cycle time · receipt to Archive</dt>
-      <dd><strong>{cycle
+    </Metric>
+    <Metric title="Mean cycle time · receipt to Archive" pending={pending}
+      value={flow && (cycle
         ? cycle.exact === cycle.paired ? duration(cycle.lowerMs) : `${duration(cycle.lowerMs)}–${duration(cycle.upperMs)}`
-        : unavailable}</strong></dd>
-      <dd className="iz-history-note">{cycle
+        : unavailable)}>
+      {flow && <p>{cycle
         ? `${quantity.format(cycle.paired)} entries paired with receipt times`
-        : 'Needs a receipt time paired with an observed Archive entry.'}</dd>
-      {cycle && <dd className="iz-history-note">
+        : 'Needs a receipt time paired with an observed Archive entry.'}</p>}
+      {cycle && <p>
         {cycle.exact > 0 && `${quantity.format(cycle.exact)} with verified Fastmail save dates`}
         {cycle.exact > 0 && cycle.exact < cycle.paired && ' · '}
         {cycle.exact < cycle.paired && `${quantity.format(cycle.paired - cycle.exact)} with entry times bounded by polls`}
-      </dd>}
-      {!!cycle?.backfilled && <dd className="iz-history-note">
+      </p>}
+      {!!cycle?.backfilled && <p>
         {quantity.format(cycle.backfilled)} reconstructed from surviving Archive mail
-      </dd>}
-    </div>
+      </p>}
+    </Metric>
   </dl>;
 }
 
@@ -100,7 +112,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
   const [summaryAttempt, setSummaryAttempt] = useState(0);
   const [historyAttempt, setHistoryAttempt] = useState(0);
   const [shown, setShown] = useState<readonly Folder[]>(folderNames);
-  const [result, setResult] = useState<{ key: string; flow?: Flow }>();
+  const [result, setResult] = useState<{ key: string; flow?: Flow; failed?: boolean }>();
 
   useEffect(() => {
     if (!subPath) navigate.toPluginPanel('history', { subPath: currentPath, replace: true });
@@ -132,14 +144,14 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
   const range = selection.kind === 'preset' ? selection.range : 'Custom';
   const prior = useMemo(() => previousPeriod(range, { from, to }), [range, from, to]);
   const source = series?.id;
-  const key = [source, from, to].join('/');
+  const key = [source, currentPath].join('/');
   const history = useFolderSamples(rpc, series, currentPath, bounds, prior?.from ?? from, historyAttempt);
   useEffect(() => {
     if (!source) return;
     let active = true;
     rpc.call('flowRead', { source, from, to }).then(
       flow => { if (active) setResult({ key, flow }); },
-      () => { if (active) setResult({ key }); },
+      () => { if (active) setResult(previous => ({ key, failed: true, flow: previous?.key === key ? previous.flow : undefined })); },
     );
     return () => { active = false; };
   }, [rpc, source, from, to, key, summaryAttempt, catalog?.now]);
@@ -149,8 +161,11 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     if (selectionPath(next) !== subPath) navigate.toPluginPanel('history', { subPath: selectionPath(next) });
   }
 
-  const flow = result?.key === key ? result.flow : undefined;
-  const summaryFailed = result?.key === key && !flow;
+  const summary = result?.key === key ? result : undefined;
+  const flow = summary?.flow;
+  const catalogPending = !catalog && !catalogError;
+  const showBounds = Boolean(series || custom);
+  const metricsPending = catalogPending || Boolean(series && !summary);
   const samples = history?.samples;
   return <main className="iz-review iz-history">
     <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/inbox-zero">Review</a></nav>
@@ -163,7 +178,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
       </div>
     </div>
     {invalidLink && <p role="status" className="iz-history-note">That history link has an invalid range. Showing All.</p>}
-    {(series || custom) && <p className="iz-history-time" data-testid="flow-bounds">
+    {(showBounds || catalogPending) && <p className="iz-history-time iz-history-bounds" data-testid="flow-bounds" aria-hidden={!showBounds || undefined}>
       Vancouver time · From {exactVancouver(from)} · Until {exactVancouver(to)}
     </p>}
     {showDates && <DatePicker key={currentPath} bounds={bounds} choose={next => {
@@ -171,14 +186,10 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
       customButton.current?.focus();
     }} />}
     {catalogError && <ReadError message="Could not load history sources." retry={() => setCatalogAttempt(value => value + 1)} />}
-    {!catalogError && !catalog && <p role="status">Loading mail history…</p>}
+    {metricsPending && <span className="iz-history-sr" role="status">Loading summary metrics…</span>}
     {!catalogError && catalog && !series && <p role="status">No history yet. BB samples when Fastmail mail access is available.</p>}
-    {summaryFailed && <ReadError message="Could not load summary metrics." retry={() => setSummaryAttempt(value => value + 1)} />}
-    {series && result?.key !== key && <p role="status">Loading summary metrics…</p>}
-    {flow && <>
-      <Metrics flow={flow} />
-      {flow.arrivalStatus === 'partial' && <p role="status" className="iz-history-note">Some receipt intervals could not be read.</p>}
-    </>}
+    {(series || catalogPending) && <Metrics flow={flow} pending={metricsPending} />}
+    {summary?.failed && <ReadError message="Could not load summary metrics." retry={() => setSummaryAttempt(value => value + 1)} />}
     {history && !samples && <ReadError message="Could not load folder history." retry={() => setHistoryAttempt(value => value + 1)} />}
     {series && !history && <p role="status">Loading folder observations…</p>}
     {samples && (samples.some(sample => sample.capturedAt >= from && sample.capturedAt < to)

@@ -203,6 +203,7 @@ export function FolderGraph({ samples, range, bounds, prior, shown, setShown, se
       })}
     </div>
     <svg className="iz-history-chart" ref={node} viewBox={`0 0 ${width} ${chartHeight}`} tabIndex={0}
+      data-no-sidebar-swipe data-no-secondary-panel-swipe
       role="group" aria-label="Stacked folder history"
       aria-description="Tap or click to pin. Drag to zoom. Use Left and Right to inspect, Shift with an arrow to select a range, Enter to zoom to it, and Escape to clear selection."
       onPointerDown={event => {

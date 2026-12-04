@@ -46,6 +46,7 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
 
   await page.goto(address);
   await page.getByText('No history yet.', { exact: false }).waitFor();
+  assert.equal(await page.locator('.iz-flow-metrics').count(), 0);
   assert.match(page.url(), /\/All$/);
   await importRows(fixture);
   await page.reload();
@@ -143,11 +144,13 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.waitForURL(url => url.pathname.includes('/custom/') && url.href !== mayPath);
   await chart.waitFor();
 
+  const earlierCoverage = page.waitForRequest(request => request.url().endsWith('/rpc/historyRead') &&
+    request.postDataJSON().from === Date.parse(fixture[0][0]));
   await page.getByRole('button', { name: 'All', exact: true }).click();
   await page.waitForURL(address + '/All');
+  const expanded = (await earlierCoverage).postDataJSON();
   await chart.waitFor();
-  assert.equal(reads.at(-1).from, Date.parse(fixture[0][0]));
-  assert.equal(reads.at(-1).to, may.from - (may.to - may.from), 'An expansion reads only the missing earlier coverage');
+  assert.equal(expanded.to, may.from - (may.to - may.from), 'An expansion reads only the missing earlier coverage');
 
   const sparse = customDates('2026-04-29', '2026-04-29');
   await page.goto(address + '/' + selectionPath({ kind: 'custom', bounds: sparse }));

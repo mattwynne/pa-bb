@@ -11,6 +11,7 @@
 .iz-review a { color: var(--link, var(--foreground)); text-decoration: underline; overflow-wrap: anywhere; }
 .iz-error { color: var(--destructive); }
 .iz-history {
+  flex: 1; min-height: 0; width: 100%; overflow-y: auto; scrollbar-gutter: stable; align-content: start;
   gap: 12px;
   container-type: inline-size;
   --iz-series-inbox: light-dark(#175b9b, #8ec5fa);
@@ -35,6 +36,7 @@
 .iz-history-range button:hover, .iz-history .iz-history-reset:hover { background: var(--accent, var(--muted)); }
 .iz-history .iz-history-reset { border-radius: 999px; font-size: 12px; cursor: pointer; }
 .iz-history-time, .iz-history-note, .iz-history-delta { color: var(--muted-foreground); font-size: 12px; }
+.iz-history-bounds[aria-hidden="true"] { visibility: hidden; }
 .iz-history-time, .iz-history-legend, .iz-flow-metric, .iz-history-axis { font-variant-numeric: tabular-nums; }
 .iz-history-legend {
   position: relative; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: 8px;
@@ -88,12 +90,32 @@
   margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: 8px;
 }
 .iz-flow-metric {
-  display: grid; gap: 4px; align-content: start; padding: 10px 12px;
+  container: flow-metric / inline-size;
+  display: grid; gap: 4px; align-content: start; padding: 10px 12px; min-width: 0;
   background: var(--card, var(--background)); border: 1px solid var(--border); border-radius: 9px;
 }
 .iz-flow-metric dt { font-size: 13px; color: var(--muted-foreground); }
 .iz-flow-metric dd { margin: 0; overflow-wrap: anywhere; }
 .iz-flow-metric strong { font-size: 19px; font-weight: 600; }
+.iz-flow-metric-value { min-block-size: 26px; line-height: 26px; }
+.iz-flow-metric-notes {
+  display: grid; gap: 4px; align-content: start; line-height: 1.4;
+  /* Leave room for wrapped coverage, counts by folder, and timing notes in both states. */
+  min-block-size: calc(7lh + 8px);
+}
+.iz-flow-metric:first-child .iz-flow-metric-notes { min-block-size: calc(4lh + 4px); }
+@container flow-metric (min-width: 15rem) {
+  .iz-flow-metric-notes { min-block-size: calc(6lh + 8px); }
+  .iz-flow-metric:first-child .iz-flow-metric-notes { min-block-size: calc(3lh + 4px); }
+}
+@container flow-metric (min-width: 18rem) {
+  .iz-flow-metric-notes { min-block-size: calc(4lh + 8px); }
+  .iz-flow-metric:first-child .iz-flow-metric-notes { min-block-size: calc(2lh + 4px); }
+}
+.iz-flow-blank {
+  display: inline-block; width: 3.5rem; height: 12px; border-radius: 4px; background: var(--muted);
+}
+.iz-flow-metric-notes > .iz-flow-blank { width: min(8rem, 100%); height: 7px; margin-block-start: 4px; }
 .iz-history-dates { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .iz-history-dates label { display: grid; gap: 4px; font-size: 13px; }
 .iz-history-dates p { flex-basis: 100%; }
