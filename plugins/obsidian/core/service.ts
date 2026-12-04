@@ -671,6 +671,24 @@ export class Obsidian {
     return result(receipt.outcome, receipt.reason);
   }
 
+  async inboxZeroReadNote({ vaultId, path }: { vaultId: string; path: string }, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const { note } = await this.note(vaultId, path);
+    signal?.throwIfAborted();
+    if (note.text.length > 64000) throw new VaultError('output_limit');
+    const { properties, headings, warnings } = this.parser.parse(note.text, 'section');
+    if (warnings.length || headings.length > 1000) throw new VaultError('properties_unsupported');
+    return { hash: note.hash, text: note.text, properties, headings };
+  }
+
+  inboxZeroAppendDecision(input: { vaultId: string; path: string; expectedHash: string; operationId: string; text: string }, signal?: AbortSignal) {
+    return this.writeCheckedNote(input, before => {
+      const next = before + (before.endsWith('\n') ? '' : '\n') + '\n' + input.text + '\n';
+      if (next.length > 64000) throw new VaultError('output_limit');
+      return next;
+    }, signal).then(({ operationId, outcome }) => ({ operationId, outcome }));
+  }
+
   async readNoteSection(input: { vaultId: string; path: string; heading: string }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
     const { note } = await this.note(input.vaultId, input.path);

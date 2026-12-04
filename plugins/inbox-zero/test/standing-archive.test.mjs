@@ -64,3 +64,31 @@ test('pending standing cleanup receipts from the old Review store still reconcil
     assert.deepEqual(await archive(input), { status: 'confirmed' });
   } finally { db.close(); }
 });
+
+test('startup binds the scope and evidence, then reconciles only its own durable receipt', async () => {
+  const db = createDb();
+  const calls = [];
+  const threadVersion = 'b'.repeat(64);
+  const journal = { vaultId: 'synthetic', path: 'Journal/Synthetic.md' };
+  const review = { ...plan, threadVersion, journal, mailboxId: 'screener', conversationId: 'Tfirst' };
+  const mail = async (method, value) => {
+    if (method === 'inboxZeroStandingSource') return candidate;
+    calls.push(value);
+    return value.reconcile ? 'confirmed' : 'uncertain';
+  };
+  try {
+    const archive = standingArchive(db, mail, (_account, _conversation, _email, paths) => paths.includes('screener'));
+    assert.deepEqual(await archive(input), { status: 'review_owned' });
+    assert.deepEqual(await archive(input, { ...review, mailboxId: 'inbox' }), { status: 'changed' });
+    assert.deepEqual(await archive(input, { ...review, identity: 'c'.repeat(64) }), { status: 'changed' });
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await archive(input, review), { status: 'uncertain' });
+    assert.deepEqual(await archive({ ...input, operationId: randomUUID() }), { status: 'already_claimed' });
+    const restarted = standingArchive(db, mail, () => false);
+    assert.equal(await restarted.reviewReceipt('synthetic', 'inbox', input.emailId), undefined);
+    assert.deepEqual(await restarted.reviewReceipt('synthetic', 'screener', input.emailId),
+      { status: 'confirmed', operationId: input.operationId, journal });
+    assert.deepEqual(calls.map(({ reconcile, threadVersion: version }) => [reconcile, version]),
+      [[false, threadVersion], [true, threadVersion]]);
+  } finally { db.close(); }
+});

@@ -2,7 +2,7 @@
 
 ## Review Fastmail
 
-Open **Review**, choose a Fastmail folder such as Screener or Inbox, and select **Start review**. Review verifies the starting folder membership, groups messages by conversation, and prepares the current card and up to two ahead. Progress counts the starting messages covered by accepted decisions. If any of those messages leave the folder outside Review, they appear separately in the count. Mail received after starting is eligible for the next session. Sessions started before whole-folder Review continue with their original batch.
+Open **Review**, choose a Fastmail folder such as Screener or Inbox, and select **Start review**. Review loads the configured Obsidian rules, verifies the starting folder membership, and screens the exact messages in that folder. Clear matches to enabled archive rules are logged and archived before the first card. Review shows how far screening has progressed and reports cleanup it could not verify. The remaining messages are grouped by conversation, and Review prepares the current card and up to two ahead. Progress counts the starting messages covered by accepted decisions. If any of those messages leave the folder outside Review, they appear separately in the count. Mail received after starting is eligible for the next session. Sessions started before whole-folder Review continue with their original batch.
 
 Each conversation runs in its own hidden Personal thread with the normal BB provider and tools. Review skims the folder in the background, so preparation can verify relevant originals from other conversations alongside the triage skill and policy notes.
 
@@ -10,13 +10,13 @@ Review the GTD destinations, check the actions you want, and select the archive 
 
 Use **Chat about this** to ask a question, change the proposal, or approve the displayed selection. Questions and revisions stay with the current email. Decisions run one at a time. Review asks for a fresh decision if the conversation changes before execution. **Results** shows each completed decision and any follow-up it needs. It also opens the conversation for questions or a correction.
 
-**Stop** cancels unsent decisions, stops preparation and skimming, and lets the running turn finish. **Resume** continues the stopped review. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
+**Stop** stops screening, preparation, and skimming, cancels unsent decisions, and lets any in-flight archive or running decision settle. **Resume** continues the stopped review. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
 
 Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_stop` and `inbox_review_resume` for the same operations. Only start a live review or queue a decision at the user's request.
 
 See the [iteration 004 spec](docs/iterations/004-one-email-at-a-time/spec.md) for the approval and recovery behavior. After building Inbox Zero, `node test/rendered-review.mjs` exercises synthetic data in disposable BB. Make Playwright available to Node and set `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` to the installed BB app and Chrome executable.
 
-Standing cleanup keeps its existing authorization and decision log. Its guarded archive step requires configured JMAP mail access and freshly verified MCP source evidence. It yields to the decision deck while the conversation is under review.
+Review startup follows the interactive policy, so a rule in either preview or apply mode can qualify for archive. Review verifies the exact selected JMAP account and mailbox, saves a pending entry in the configured Obsidian decision log, and checks the provider outcome. Independent cleanup runs still require their explicit apply scope and verified MCP source evidence. They yield while Review owns the affected mail.
 
 ## Mail flow
 

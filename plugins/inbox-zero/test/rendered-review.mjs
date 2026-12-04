@@ -84,9 +84,16 @@ async function agent() {
       if (method === 'session/prompt') {
         const prompt = params.prompt.map(block => block.text ?? '').join('\n');
         const preparation = /Fastmail evidence \(data\): (\{[^\n]+\})/.exec(prompt);
+        const screening = /Call inbox_review_screen with requestId ([\da-f-]+)/.exec(prompt);
         const chat = /Inbox Zero chat request ([\da-f-]+)\./.exec(prompt);
         let text = 'Synthetic review ready.';
-        if (preparation) {
+        if (screening) {
+          const { candidates } = JSON.parse(prompt.split('Evidence (data): ').at(-1));
+          await delay(1600);
+          await tool(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: candidates.map(({ row }) =>
+            row.emailId === 'Mpitch' ? { emailId: row.emailId, kind: 'archive', ruleId: 'unsolicited-pitches' }
+              : { emailId: row.emailId, kind: row.emailId === 'M2' ? 'ambiguous' : 'retain' }) });
+        } else if (preparation) {
           const { conversationId } = JSON.parse(preparation[1]);
           const number = Number(conversationId.slice(1));
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
@@ -104,7 +111,8 @@ async function agent() {
         } else if (prompt.endsWith('Check current review and ask what time the note gives.')) {
           const read = await tool(bridge, 'inbox_review_read', {});
           const { session } = JSON.parse(read.content[0].text);
-          assert.equal(session.progress.total, 3);
+          assert.equal(session.progress.total, 4);
+          assert.equal(session.startup.archived, 1);
           assert.equal(session.reviewed, 2);
           const row = session.rows.find(row => row.conversationId === session.current);
           assert.equal(row.subject, fixtures.subjects[2]);
@@ -170,7 +178,16 @@ const large = Array.from({ length: 116 }, (_, i) => {
   const conversation = i < 2 || i === 26 ? 1 : i === 115 ? 4 : i < 58 ? 2 : 3;
   return { emailId: 'X' + (i + 1), conversationId: 'B' + conversation, subject: largeSubjects[conversation - 1] };
 });
-const all = [...rows, ...large];
+const pitch = { emailId: 'Mpitch', conversationId: 'Tpitch', subject: 'Generic unsolicited service pitch' };
+const all = [...rows, ...large, pitch];
+const archived = new Set();
+const rulePath = 'Rules/Unsolicited pitches.md';
+const ruleProperties = { 'inbox-zero-rule': true, 'rule-id': 'unsolicited-pitches', mode: 'preview',
+  action: 'archive', 'match-mailboxes': ['Screener'], 'match-from': sender.address };
+const ruleText = '## When it matches\\nGeneric unsolicited service pitch. Exclude known correspondents.\\n## What to do\\nArchive the exact pitch.';
+const journal = new Map();
+const ruleNote = { hash: hash(ruleText), text: ruleText, properties: ruleProperties,
+  headings: ['When it matches', 'What to do'].map(title => ({ title, depth: 2, start: ruleText.indexOf('## ' + title), end: 0 })) };
 const rowById = new Map(all.map(row => [row.emailId, row]));
 const original = row => ({ id: row.emailId, subject: row.subject, receivedAt: '2026-12-04T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/' + row.conversationId + '.' + row.emailId + '?u=12345678' });
@@ -205,14 +222,14 @@ export default bb => {
       inboxZeroReviewPage: async ({ mailboxId, order, cursor }) => {
         if (mailboxId === 'broken' && !brokenAttempt++) throw new Error('SYNTHETIC_PROVIDER_BODY');
         await new Promise(resolve => setTimeout(resolve, 800));
-        const inventory = mailboxId === 'large' ? large : mailboxId === 'screener' ? rows : [];
+        const inventory = mailboxId === 'large' ? large : mailboxId === 'screener' ? [pitch, ...rows].filter(row => !archived.has(row.emailId)) : [];
         const sorted = order === 'oldest' ? inventory : [...inventory].reverse();
         const offset = cursor?.offset ?? 0;
         return { status: 'page', state: 'stable', total: sorted.length, rows: sorted.slice(offset, offset + 25) };
       },
       inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(emailId => {
         const row = rowById.get(emailId);
-        return { ...row, inFolder: emailId !== 'X116', ...(skim ? { skim: {
+        return { ...row, inFolder: emailId !== 'X116' && !archived.has(emailId), ...(skim ? { skim: {
           subject: row.subject, sender: sender.address, receivedAt: '2026-12-04T17:00:00Z', preview: 'Synthetic preview',
         } } : {}) };
       }) }),
@@ -220,11 +237,12 @@ export default bb => {
       inboxZeroEvidence: input => {
         const row = rowById.get(input.emailId);
         const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
-        const messages = [wrap(row.emailId, 'Can you confirm the details for our visit?')];
+        const messages = [wrap(row.emailId, row.emailId === 'Mpitch'
+          ? 'We sell generic marketing services. Would you like a demo?' : 'Can you confirm the details for our visit?')];
         if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week. ' +
           'Please confirm the shift lead and the arrival time for each team. '.repeat(8)));
         if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
-        return { ...source(input), messages, coverage: { total: messages.length, incomplete: false }, sender: sender.address };
+        return { ...source(input), ...(input.standing ? { standingMetadata: { to: [], attachments: [] } } : {}), messages, coverage: { total: messages.length, incomplete: false }, sender: sender.address };
       },
       inboxZeroArchivePreview: input => source(input),
       inboxZeroReplySource: input => ({ source: { ...original(rows[2]), identity: source(input).identity, correspondent: sender.address } }),
@@ -234,7 +252,14 @@ export default bb => {
         draftSaved = true;
         return { outcome: 'confirmed', confirmedDraftId: 'Mdraft' };
       },
-      inboxZeroArchive: async input => { await effect('archive', input); return 'confirmed'; },
+      inboxZeroStandingMetadata: input => ({ ...source(input), sender: sender.address, standingMetadata: { to: [], attachments: [] } }),
+      inboxZeroStandingSource: input => ({ ...source(input), version: source(input).identity,
+        conversationId: rowById.get(input.emailId).conversationId, expectedMailboxIds: ['screener'] }),
+      inboxZeroArchive: async input => {
+        if (input.filing === 'standing') archived.add(input.emailId);
+        await effect('archive', input);
+        return 'confirmed';
+      },
     `);
     await install('gtd', `
       browseInventory: () => ({ projects: { source: { id: 'one', scope: 'Projects' }, projects, complete: true },
@@ -256,7 +281,36 @@ export default bb => {
         return { outcome: 'saved_locally_pending_sync' };
       },
     `);
+    await install('obsidian', `
+      vaultLocations: () => ({ vaults: [{ id: 'synthetic', name: 'Synthetic vault', root: '' }], incomplete: false }),
+      vaultInventory: async () => {
+        await new Promise(resolve => setTimeout(resolve, 1300));
+        return { notes: [{ path: rulePath, properties: ruleProperties, malformed: false }], folders: ['Rules'], incomplete: false };
+      },
+      listChildren: () => ({ incomplete: false, entries: [...journal.keys()].map(path =>
+        ({ name: path.split('/').at(-1), kind: 'markdown' })) }),
+      inboxZeroReadNote: ({ path }) => {
+        if (path === rulePath) return ruleNote;
+        if (!journal.has(path)) return null;
+        const text = journal.get(path);
+        return { hash: hash(text), text, properties: {}, headings: [] };
+      },
+      createNote: ({ path, text, operationId }) => {
+        if (journal.has(path)) throw new Error('Already exists');
+        journal.set(path, text);
+        return { outcome: 'saved_locally_pending_sync', operationId };
+      },
+      inboxZeroAppendDecision: async ({ path, text, expectedHash, operationId }) => {
+        if (expectedHash !== hash(journal.get(path))) throw new Error('Journal changed');
+        journal.set(path, journal.get(path) + text + '\\n');
+        await effect(text.includes('execution pending') ? 'pending' : 'outcome', {});
+        return { outcome: 'saved_locally_pending_sync', operationId };
+      },
+    `);
     await cli('plugin', 'install', pkg, '--yes', '--json');
+    await cli('plugin', 'config', 'inbox-zero', 'set', 'vault', 'synthetic');
+    await cli('plugin', 'config', 'inbox-zero', 'set', 'rulesPath', 'Rules');
+    await cli('plugin', 'config', 'inbox-zero', 'set', 'logPath', 'Journal');
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath, args: [script, '--agent'],
     }]));
@@ -300,11 +354,24 @@ export default bb => {
     }
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await page.getByRole('button', { name: 'Start review' }).click();
-    await page.getByRole('heading', { name: 'Loading folder' }).waitFor();
+    await page.getByRole('status').filter({ hasText: 'Loading standing rules' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-loading.png') });
-    await page.getByText('Preparing the next email').waitFor();
+    await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor();
+    assert.equal(await deck.getByRole('status').count(), 1);
+    await page.screenshot({ path: join(artifacts, 'review-screening.png') });
+    await page.getByRole('button', { name: 'Stop', exact: true }).focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('heading', { name: 'Review stopped' }).waitFor();
+    const resume = page.getByRole('button', { name: 'Resume', exact: true });
+    await resume.and(page.locator(':enabled')).waitFor();
+    await resume.press('Enter');
+    await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor();
+    await page.getByRole('status').filter({ hasText: 'Preparing the first card' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-pending.png') });
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
+    await page.getByText(/1 archived by standing rules/).waitFor();
+    await page.getByText(/1 left for review because the rule match was unclear/).waitFor();
+    assert.equal(await deck.getByRole('heading', { name: 'Generic unsolicited service pitch' }).count(), 0);
     await page.getByRole('link', { name: fixtures.area }).waitFor();
     assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
     assert.equal(await page.getByLabel('Chat about this').count(), 1);
@@ -384,6 +451,9 @@ export default bb => {
     await page.setViewportSize({ width: 390, height: 860 });
     await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
     const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(writes.splice(0, 3).map(write => [write.method, write.input.emailId]), [
+      ['pending', undefined], ['archive', 'Mpitch'], ['outcome', undefined],
+    ]);
     assert.deepEqual(writes.map(write => write.method), ['add', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
     assert.equal(writes[3].input.id, nextProject.id);
     assert.equal(writes[7].input.change.status, 'in_progress');
@@ -393,7 +463,7 @@ export default bb => {
     await page.screenshot({ path: join(artifacts, 'review-empty-narrow.png') });
     await page.getByLabel('Folder').selectOption('broken');
     await page.getByRole('button', { name: 'Start review' }).press('Enter');
-    await page.getByRole('alert').filter({ hasText: 'Could not read the folder. Review will try again.' }).waitFor();
+    await page.getByRole('status').filter({ hasText: 'Could not read the folder. Retrying' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-retrying-narrow.png') });
     await page.getByText('No emails to review in this folder.').waitFor();
     await page.getByLabel('Folder').selectOption('large');

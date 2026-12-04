@@ -67,6 +67,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
     if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request the People avatar operation.' });
   };
+  const inboxZeroOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
+    if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this vault operation.' });
+  };
   bb.rpc.register(rpcContract, {
     readPerson(input, context) {
       gtdPersonOnly(context);
@@ -99,6 +103,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
     },
     vaultInventory(input, context) { return evidence(() => service.vaultInventory(input, context.experimental_signal), context); },
     noteEvidence(input, context) { return evidence(() => service.noteEvidence(input, context.experimental_signal), context); },
+    inboxZeroReadNote(input, context) {
+      inboxZeroOnly(context);
+      return evidence(() => service.inboxZeroReadNote(input, context.experimental_signal), context);
+    },
+    inboxZeroAppendDecision(input, context) {
+      inboxZeroOnly(context);
+      return evidence(() => service.inboxZeroAppendDecision(input, context.experimental_signal), context);
+    },
     readNoteSection(input, context) { return evidence(() => service.readNoteSection(input, context.experimental_signal), context); },
     readSectionTask(input, context) {
       const caller = context.experimental_caller;

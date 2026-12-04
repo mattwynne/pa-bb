@@ -14,7 +14,7 @@ const rows = Array.from({ length: 116 }, (_, i) => ({
   subject: i === 0 || i === 113 ? supplier : i === 114 ? 'Supplier order AC-999 shipping confirmation' : 'Message ' + (i + 1),
 }));
 
-function harness() {
+function harness(cleanup) {
   let saved = { revision: 0, session: null };
   const store = { read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } };
   const inventory = new Map(rows.map(row => [row.emailId, row]));
@@ -30,6 +30,7 @@ function harness() {
     return row ? [{ ...row, inFolder: inFolder.has(emailId) }] : [];
   });
   const ports = {
+    cleanup,
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
     page: async ({ order }, before, cursor) => {
       assert.ok(Date.parse(before) > Date.parse(date));
@@ -184,5 +185,39 @@ test('a restart resumes skim while a later verified original refreshes the displ
   await assert.rejects(h.deck.submitCurrent(old), /card changed/);
   assert.deepEqual(h.writes, []);
   assert.equal(new Set(h.scans).size, 116);
+  await h.deck.dispose();
+});
+
+
+test('startup reserves only the selected account and mailbox, including across runtime restart', async () => {
+  let screens = 0;
+  const h = harness({
+    load: async () => ({ rules: [{ action: 'archive' }] }),
+    async screen(_target, _rules, signal, offset, report) {
+      assert.equal(offset, 0);
+      if (++screens === 1) {
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        return;
+      }
+      h.inFolder.delete('M2');
+      report({}, 'M2');
+      report({ screened: 116 });
+    },
+  });
+  await h.deck.start(scope);
+  assert.ok(h.deck.owns(scope.accountId, 'Tunknown', 'Munknown', [scope.mailboxId]));
+  assert.ok(!h.deck.owns('other', 'Tunknown', 'Munknown', [scope.mailboxId]));
+  assert.ok(!h.deck.owns(scope.accountId, 'Tunknown', 'Munknown', ['other']));
+  await h.until(() => h.view().startup.stage === 'screening');
+  assert.equal(h.threads.size, 0);
+  await h.restart();
+  await h.until(() => h.threads.has('T1'));
+  assert.equal(h.view().startup.archived, 1);
+  assert.equal(h.threads.has('T2'), false);
+  assert.equal(screens, 2);
+  await h.prepare();
+  assert.equal(h.view().current, 'T1');
+  await h.until(() => h.view().startup.stage === 'done');
+  assert.ok(!h.deck.owns(scope.accountId, 'Tunknown', 'Munknown', [scope.mailboxId]));
   await h.deck.dispose();
 });

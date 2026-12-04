@@ -66,6 +66,15 @@ export const rpcContract = defineRpcContract({
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
       receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional() }).strict(),
   },
+  inboxZeroReadNote: {
+    input: noteInput,
+    output: z.object({ hash, text: z.string().max(64000), properties: z.record(z.string(), z.unknown()),
+      headings: z.array(z.object({ title: z.string(), depth: z.number(), start: z.number(), end: z.number() })).max(1000) }),
+  },
+  inboxZeroAppendDecision: {
+    input: noteInput.extend({ expectedHash: hash, operationId, text: z.string().min(1).max(2000) }),
+    output: z.object({ operationId, outcome }).strict(),
+  },
   readNoteSection: {
     input: sectionInput,
     output: z.object({ hash, text: sectionText }).strict(),

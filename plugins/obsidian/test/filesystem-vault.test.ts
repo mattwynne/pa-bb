@@ -589,3 +589,25 @@ test('GTD can read the People bio and public reference fields and update just th
   assert.ok(updatedNote.includes(body + '\r\n## Bio\r\n\r\n' + revised + '\r\n\r\n## Photo\r\n\r\n' + managed));
   assert.equal((await call('savePersonBio', { ...change, operationId: randomUUID() })).reason, 'changed');
 });
+
+test('Inbox Zero reads complete rule evidence and appends decisions only against the exact note version', async t => {
+  const f = await fixture(t);
+  const target = { vaultId: 'one', path: 'Synthetic journal.md' };
+  const approved = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
+  const client = { experimental_caller: { kind: 'client' as const } };
+  const call = (method: string, input: object) => f.harness.behavior.callRpc(method, { ...target, ...input }, approved);
+  await assert.rejects(f.harness.behavior.callRpc('inboxZeroReadNote', target, client), /Only Inbox Zero/);
+  await assert.rejects(call('inboxZeroReadNote', {}), /reread the note/);
+  const before = '---\ninbox-zero-rule: true\n---\n## When it matches\nSynthetic match.\n## What to do\nArchive.\n';
+  await writeFile(join(f.directory, target.path), before);
+  const read = await call('inboxZeroReadNote', {}) as { hash: string; text: string; properties: Record<string, unknown>; headings: { title: string }[] };
+  assert.equal(read.text, before);
+  assert.equal(read.properties['inbox-zero-rule'], true);
+  assert.deepEqual(read.headings.map(row => row.title), ['When it matches', 'What to do']);
+  const operationId = randomUUID();
+  const append = { expectedHash: read.hash, operationId, text: '- Synthetic decision pending' };
+  assert.deepEqual(await call('inboxZeroAppendDecision', append), { operationId, outcome: 'saved_locally_pending_sync' });
+  const stale = randomUUID();
+  assert.deepEqual(await call('inboxZeroAppendDecision', { ...append, operationId: stale }), { operationId: stale, outcome: 'not_saved' });
+  assert.equal(await readFile(join(f.directory, target.path), 'utf8'), before + '\n' + append.text + '\n');
+});

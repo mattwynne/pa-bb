@@ -22,10 +22,14 @@ const evidence = z.object({
 });
 const evidenceLimit = 100;
 const from = z.array(z.object({ email: z.email().max(320), name: z.string().max(512).nullable().optional() })).max(10).nullable();
+const standingMetadata = z.object({
+  to: from,
+  attachments: z.array(z.object({ name: z.string().max(1024).nullable() })).max(100),
+});
 const coverage = z.object({ total: z.number().int().positive(), incomplete: z.boolean() });
 const observedSource = exact.extend({ mailboxIds: z.array(id).max(128), identity: hash, version: hash }).strict();
 const archivePlan = observedSource.extend({
-  expectedMailboxIds: z.array(id).min(1).max(25), filing: z.enum(['review', 'standing', 'paperwork']), destMailboxId: id.optional(),
+  expectedMailboxIds: z.array(id).min(1).max(25), filing: z.enum(['review', 'standing', 'paperwork']), destMailboxId: id.optional(), threadVersion: hash.optional(),
 }).strict();
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 const thread = z.object({ id, emailIds: z.array(id).min(1) });
@@ -74,10 +78,13 @@ export const inboxZeroMailContract = {
   inboxZeroArchivePreview: { input: exact.extend({ mailboxId: id }), output: observedSource.extend({
     before: z.array(z.string()).max(128), after: z.array(z.string()).max(128), removed: z.string(),
   }) },
-  inboxZeroEvidence: { input: exact, output: observedSource.extend({
-    messages: z.array(evidence).min(1).max(evidenceLimit), coverage, sender: z.email().optional(),
+  inboxZeroEvidence: { input: exact.extend({ standing: z.literal(true).optional() }), output: observedSource.extend({
+    messages: z.array(evidence).min(1).max(evidenceLimit), coverage, sender: z.email().optional(), standingMetadata: standingMetadata.optional(),
   }) },
-  inboxZeroStandingSource: { input: z.strictObject({ emailId: id, paths: z.array(z.string().min(1).max(512)).min(1).max(25) }),
+  inboxZeroStandingMetadata: { input: exact, output: observedSource.extend({
+    sender: z.email().optional(), standingMetadata,
+  }) },
+  inboxZeroStandingSource: { input: z.strictObject({ emailId: id, accountId: id.optional(), paths: z.array(z.string().min(1).max(512)).min(1).max(25) }),
     output: observedSource.extend({ conversationId: id, expectedMailboxIds: z.array(id).min(1).max(25) }) },
   inboxZeroArchive: { input: archivePlan.extend({ operationId: z.uuid(), reconcile: z.boolean() }), output: archiveResult },
 };
@@ -119,18 +126,22 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     if (!box || !reviewable(box.role) || box.rights.mayReadItems !== true) invalid('mailbox_unavailable');
     return client;
   }
-  async function singleObservation(client: Jmap, input: Exact) {
-    const read = await client.call('Email/get', { ids: [input.emailId], properties }, 'inbox_zero_source');
-    const [primary] = getRows(read, observed, [input.emailId]);
+  const standingFields = ['from', 'to', 'attachments'];
+  const metadataObservation = observed.extend({ from: from.optional(), to: standingMetadata.shape.to.optional(),
+    attachments: standingMetadata.shape.attachments.optional() });
+  async function singleObservation(client: Jmap, input: Exact, standing = false) {
+    const read = await client.call('Email/get', { ids: [input.emailId],
+      properties: standing ? [...properties, ...standingFields] : properties }, 'inbox_zero_source');
+    const [primary] = getRows(read, metadataObservation, [input.emailId]);
     const state = z.string().min(1).parse(read.state);
     const mailboxIds = sorted(Object.keys(primary.mailboxIds));
     if (!mailboxIds.length || mailboxIds.length > 128) invalid();
     const identity = identityOf(primary);
     return { state, primary, mailboxIds, identity, version: identity };
   }
-  async function observation(client: Jmap, input: Exact) {
-    const initial = await client.call('Email/get', { ids: [input.emailId], properties: [...properties, 'from'] }, 'inbox_zero_source');
-    const [primary] = getRows(initial, observed.extend({ from: from.optional() }), [input.emailId]);
+  async function observation(client: Jmap, input: Exact, standing = false) {
+    const initial = await client.call('Email/get', { ids: [input.emailId], properties: [...properties, ...(standing ? standingFields : ['from'])] }, 'inbox_zero_source');
+    const [primary] = getRows(initial, metadataObservation, [input.emailId]);
     const threadRead = await client.call('Thread/get', { ids: [primary.threadId], properties: ['id', 'emailIds'] }, 'inbox_zero_thread');
     const [{ emailIds }] = getRows(threadRead, thread, [primary.threadId]);
     if (!emailIds.includes(primary.id) || new Set(emailIds).size !== emailIds.length) invalid();
@@ -331,9 +342,9 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       const paths = (ids: string[]) => ids.map(id => boxes.get(id)?.path ?? invalid('mailbox_unavailable'));
       return { ...input, mailboxIds, identity, version, before: paths(mailboxIds), after: paths(remaining), removed: removed.path };
     },
-    async evidence(input: Exact) {
+    async evidence({ standing, ...input }: z.infer<typeof inboxZeroMailContract.inboxZeroEvidence.input>) {
       const client = await connect(input.accountId);
-      const { state, primary, rows, total, version, mailboxIds, identity } = await observation(client, input);
+      const { state, primary, rows, total, version, mailboxIds, identity } = await observation(client, input, standing);
       const preferred = [...rows].sort((a, b) => Number(b.id === input.emailId) - Number(a.id === input.emailId) ||
         Date.parse(b.receivedAt) - Date.parse(a.receivedAt) || a.id.localeCompare(b.id));
       const messages: z.infer<typeof evidence>[] = [];
@@ -366,6 +377,12 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       const incomplete = messages.length !== total;
       if (incomplete) diagnose('inbox_zero_evidence', 'incomplete_body');
       return { ...input, mailboxIds, version, identity, messages, coverage: { total, incomplete },
+        ...(standing ? { standingMetadata: standingMetadata.parse(primary) } : {}),
+        ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
+    },
+    async standingMetadata(input: Exact) {
+      const { primary, identity, version, mailboxIds } = await singleObservation(await connect(input.accountId), input, true);
+      return { ...input, identity, version, mailboxIds, standingMetadata: standingMetadata.parse(primary),
         ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
     },
     async standing(input: z.infer<typeof inboxZeroMailContract.inboxZeroStandingSource.input>, verifiedAccountId: string) {
@@ -389,6 +406,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
         const { expectedMailboxIds: remove, mailboxIds: before } = input;
         const expected = before.filter(box => !remove.includes(box));
         const archive = [...boxes.values()].find(box => box.role === 'archive');
+        if (input.threadVersion && input.filing !== 'standing') return 'permanent';
         if (new Set(remove).size !== remove.length || !remove.every(box => before.includes(box))) return 'permanent';
         if (input.filing === 'paperwork') {
           const candidates = [...boxes.values()].filter(box => box.role === null && box.name === 'Paperwork' && (box.parentId === null || box.parentId === inbox));
@@ -400,7 +418,10 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
           expected.push(archive.id);
         }
         const readMembership = () => input.filing === 'review' ? observation(client, input) : singleObservation(client, input);
+        const evidence = input.threadVersion && !input.reconcile ? await observation(client, input) : undefined;
+        if (evidence && evidence.version !== input.threadVersion) return 'changed';
         const actual = await readMembership();
+        if (evidence && evidence.state !== actual.state) return 'changed';
         if (input.reconcile) return input.identity === actual.identity && same(expected, actual.mailboxIds) ? 'confirmed' : 'uncertain';
         if (!remove.every(box => actual.mailboxIds.includes(box))) return 'skipped';
         if (input.identity !== actual.identity || input.version !== actual.version || !same(before, actual.mailboxIds)) return 'changed';

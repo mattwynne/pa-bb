@@ -257,6 +257,8 @@ async function fixture({ filing = false } = {}) {
         state, notFound: [], list: input.ids.map(id => ({
           id, blobId: 'B' + id, threadId: id === 'Mother' ? 'Tother' : 'Tfixture', mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
           ...(input.properties.includes('subject') ? { subject: 'Synthetic bulletin' } : {}),
+          ...(input.properties.includes('to') ? { to: [{ email: 'recipient@example.test' }] } : {}),
+          ...(input.properties.includes('attachments') ? { attachments: [{ name: 'Synthetic.PDF' }] } : {}),
           ...(input.properties.includes('messageId') ? { messageId: ['anchor@example.org'], inReplyTo: null, references: null } : {}),
           ...(input.fetchTextBodyValues ? { textBody: [{ partId: '1.1', type: 'text/plain' }],
             bodyValues: { '1.1': { value: 'SYNTHETIC_PRIVATE_BODY', isTruncated: mode === 'truncated' && id === 'M6', isEncodingProblem: false } } } : {}),
@@ -377,6 +379,26 @@ test('filing into verified Paperwork updates only the exact folder delta and rec
     assert.equal(await f.call('inboxZeroArchive', plan), 'confirmed');
     assert.deepEqual((await read()).mailboxIds, ['school', 'work']);
     assert.equal(await f.call('inboxZeroArchive', { ...plan, reconcile: true }), 'confirmed');
+    assert.equal(f.writes, 1);
+  } finally { await f.close(); }
+});
+
+
+test('standing screening includes exact To and file names and a changed thread prevents dispatch', async () => {
+  const f = await fixture();
+  try {
+    const metadata = await f.call('inboxZeroStandingMetadata', { accountId, emailId });
+    assert.equal(f.bodyBatches.length, 0);
+    const read = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
+    assert.deepEqual(metadata.standingMetadata, read.standingMetadata);
+    assert.deepEqual(read.standingMetadata, { to: [{ email: 'recipient@example.test' }], attachments: [{ name: 'Synthetic.PDF' }] });
+    const { conversationId, ...plan } = await f.call('inboxZeroStandingSource', { accountId, emailId, paths: ['Inbox'] });
+    const input = { ...plan, threadVersion: read.version, reconcile: false, operationId: randomUUID(), filing: 'standing' };
+    f.updateConversation();
+    assert.equal(await f.call('inboxZeroArchive', input), 'changed');
+    assert.equal(f.writes, 0);
+    const fresh = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
+    assert.equal(await f.call('inboxZeroArchive', { ...input, threadVersion: fresh.version }), 'confirmed');
     assert.equal(f.writes, 1);
   } finally { await f.close(); }
 });

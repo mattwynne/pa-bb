@@ -108,6 +108,11 @@ const view = z.object({
       discovery: z.enum(['loading', 'retrying', 'verified']),
       skim: z.enum(['scanning', 'complete', 'partial']),
     }).optional(),
+    startup: z.object({
+      stage: z.enum(['rules', 'folder', 'screening', 'first_card', 'done']),
+      screened: z.number(), total: z.number().nullable(), archived: z.number(), ambiguous: z.number().optional(), blocked: z.number(), uncertain: z.number(),
+      issue: z.string().optional(), settling: z.boolean(),
+    }).optional(),
     results: z.array(report.extend({ requestId: id, conversationId: mailId })),
   }).nullable(),
 });

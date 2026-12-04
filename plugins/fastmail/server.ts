@@ -485,7 +485,10 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     inboxZeroSourceState: (input, context) => inboxZeroAccess(context, 'inbox_zero_source_state', mail => mail.sourceState(input)),
     inboxZeroArchivePreview: (input, context) => inboxZeroAccess(context, 'inbox_zero_archive_preview', mail => mail.archivePreview(input)),
     inboxZeroEvidence: (input, context) => inboxZeroAccess(context, 'inbox_zero_evidence', mail => mail.evidence(input)),
+    inboxZeroStandingMetadata: (input, context) => inboxZeroAccess(context, 'inbox_zero_standing_metadata', mail => mail.standingMetadata(input)),
     inboxZeroStandingSource: (input, context) => inboxZeroAccess(context, 'inbox_zero_standing', async (mail, token, signal) => {
+      // Native Review inventories the authenticated JMAP account directly. Agent runs still need the verified MCP source binding.
+      if (input.accountId) return mail.standing(input, input.accountId);
       const revision = connection.revision;
       const ensureCurrent = () => {
         signal.throwIfAborted();

@@ -64,10 +64,19 @@ function ReviewPanel() {
   const focusAfterDecision = useRef(false);
   const session = state?.session;
   const progress = session?.progress;
+  const startup = session?.startup;
+  const starting = session?.phase === 'active' && startup?.stage !== 'done' && startup && !session.current;
+  const startupLabel = starting && {
+    rules: 'Loading standing rules',
+    folder: progress?.discovery === 'retrying' ? 'Could not read the folder. Retrying' : 'Checking which messages are in the folder',
+    screening: `Screening messages · ${startup.screened} of ${startup.total}`,
+    first_card: 'Preparing the first card',
+    done: '',
+  }[startup.stage];
   const current = session?.rows.find(row => row.conversationId === session.current);
   const inspected = showResults ? session?.rows.find(row => row.conversationId === selected) : undefined;
   const row = showResults ? inspected : current;
-  const canStart = !session || (session.phase !== 'active' && !session.lane && !session.rows.some(row => ['queued', 'preparing'].includes(row.status) || row.questionPending));
+  const canStart = !session || (session.phase !== 'active' && !startup?.settling && !session.lane && !session.rows.some(row => ['queued', 'preparing'].includes(row.status) || row.questionPending));
 
   function accept(next: State) {
     setState(current => !current || next.revision >= current.revision ? next : current);
@@ -174,13 +183,18 @@ function ReviewPanel() {
       <header className="deck-controls deck-session">
         <div>
           <h2>{session.folder}</h2>
-          {progress ? <>
+          {starting ? <div className="deck-startup">
+            <p role="status">{startupLabel}</p>
+            {startup.stage === 'screening' && startup.total ? <progress className="deck-progress"
+              aria-label="Messages screened for standing rules" value={startup.screened} max={startup.total} />
+              : <span className="deck-spinner" aria-hidden="true" />}
+          </div> : progress ? <>
             {progress.total !== null && <p className="deck-muted" role="status">
-              {session.reviewed} of {progress.total} messages reviewed
+              {session.reviewed} of {progress.total - (startup?.archived ?? 0)} messages reviewed
               {progress.moved > 0 && <> · {progress.moved} moved during review</>}
             </p>}
             {progress.total !== null && progress.total > 0 && <progress className="deck-progress"
-              aria-label="Starting messages accounted for" value={session.reviewed + progress.moved} max={progress.total} />}
+              aria-label="Starting messages accounted for" value={session.reviewed + progress.moved + (startup?.archived ?? 0)} max={progress.total} />}
           </> : <p className="deck-muted" role="status">{session.reviewed} of {session.rows.length} reviewed</p>}
         </div>
         <div className="deck-controls deck-session-actions">
@@ -198,6 +212,15 @@ function ReviewPanel() {
             () => rpc.call('deckResume', { sessionId: session.id }), 'The session could not resume. Check the remaining work.', () => setSelected(undefined))}>Resume</button>}
         </div>
       </header>
+      {startup && (startup.issue || startup.blocked > 0 || startup.uncertain > 0) &&
+        <p className="deck-error" role="alert">{startup.issue}
+          {startup.blocked > 0 && <> {startup.blocked} {startup.blocked === 1 ? 'message needs' : 'messages need'} review because standing cleanup could not be verified.</>}
+          {startup.uncertain > 0 && <> {startup.uncertain} {startup.uncertain === 1 ? 'archive or decision log outcome is' : 'archive or decision log outcomes are'} unconfirmed. Check the Obsidian decision log.</>}
+        </p>}
+      {startup && (startup.archived > 0 || Boolean(startup.ambiguous)) && <p className="deck-muted">
+        {startup.archived > 0 && <>{startup.archived} archived by standing rules.</>}
+        {Boolean(startup.ambiguous) && <> {startup.ambiguous} left for review because the rule match was unclear.</>}
+      </p>}
       {showResults && <section aria-label="Results" className="deck-conversation">
         <h3 ref={inspected ? undefined : title} tabIndex={-1}>Results</h3>
         {progress && progress.moved > 0 && <p>{session.reviewed} reviewed · {progress.moved} moved during review</p>}
@@ -223,15 +246,15 @@ function ReviewPanel() {
           </li>)}
         </ul>
       </section>}
-      {(!showResults || inspected) && <section aria-label="Conversation" className="deck-conversation deck-card">
+      {(!showResults || inspected) && (!starting || row) && <section aria-label="Conversation" className="deck-conversation deck-card">
         <h3 ref={title} tabIndex={-1}>{row ? row.subject || '(No subject)' : session.phase === 'stopped'
           ? 'Review stopped' : session.phase === 'complete' ? progress ? 'Folder review complete' : 'Batch complete'
           : progress?.total === null ? 'Loading folder' : 'Preparing the next email'}</h3>
         {!row && (session.phase === 'active' && progress?.discovery === 'retrying'
           ? <p className="deck-error" role="alert">Could not read the folder. Review will try again.</p>
-          : <p role="status">{session.phase === 'stopped' ? session.lane ? 'The running turn is settling.' : 'Resume when you’re ready to continue.'
+          : <p role="status">{session.phase === 'stopped' ? session.lane || startup?.settling ? 'The running work is settling.' : 'Resume when you’re ready to continue.'
             : progress?.total === null ? 'Checking which messages are in the folder.'
-              : (progress?.total ?? session.rows.length) === 0 ? 'No emails to review in this folder.'
+              : (progress?.total ?? session.rows.length) === (startup?.archived ?? 0) ? 'No emails to review in this folder.'
                 : session.phase === 'active' ? 'The next email will appear here.' : 'Open Results for completed decisions and follow-up.'}</p>)}
         {row?.detail && <p role="status">{row.detail}</p>}
         {structured && <ReviewCard key={structured.row.approvalRevision} {...structured}
