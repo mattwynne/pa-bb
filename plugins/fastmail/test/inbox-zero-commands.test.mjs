@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyInboxZeroEvent, applyInboxZeroRouting, commandProof, inboxZeroEventState, inboxZeroRouting } from '../inbox-zero-commands.ts';
+import { applyInboxZeroEvent, applyInboxZeroInvite, applyInboxZeroRouting, commandProof, inboxZeroEventState, inboxZeroInviteState, inboxZeroRouting } from '../inbox-zero-commands.ts';
 
 const sender = 'events@example.org';
 const secondAddress = 'alternate@example.org';
@@ -75,4 +75,41 @@ test('contact creation and Feed routing verify whole-contact effects and preserv
   assert.deepEqual(await applyInboxZeroRouting(call, book, read, { group: 'Feed', name: 'Harbour', expected: before.proof }), { state: 'uncertain' });
   assert.equal(created, true);
   assert.equal(added, false);
+});
+
+test('an invitation is answered only as the exact invited Fastmail identity and read back without duplicates', async () => {
+  const invited = 'me@example.org';
+  let status = 'needs-action';
+  let identities = [{ email: invited }, { email: '*@example.net' }];
+  const replies = [];
+  const windows = [{ after: '2026-12-01T00:00:00Z', before: '2026-12-20T00:00:00Z' }];
+  const event = () => ({ id: 'E1', title: 'Planning', calendarIds: { C1: true }, start: '2026-12-10T10:00:00',
+    timeZone: 'America/Vancouver', duration: 'PT1H', participants: [{ email: 'host@example.org', roles: { owner: true }, status: '' },
+      { email: invited, status, roles: { attendee: true } }] });
+  const call = async (method, input) => {
+    if (method === 'list_identities') return payload(identities);
+    if (method === 'search_events') return payload([event()]);
+    assert.equal(method, 'rsvp_event');
+    replies.push(input);
+    if (!input.lost) status = input.status;
+    return payload({ id: input.id });
+  };
+  const target = { query: 'Planning', windows, calendarId: 'C1', eventId: 'E1', invited };
+  const read = () => inboxZeroInviteState(call, target, new Set(['rsvp_event']));
+  const state = await read();
+  assert.deepEqual(state.invited, { email: invited, status: 'needs-action' });
+  assert.equal(state.event.organizer, 'host@example.org');
+  assert.equal(state.identity, true);
+  assert.equal((await applyInboxZeroInvite(call, read, { response: 'accepted', expected: '0'.repeat(64) })).state, 'changed');
+  assert.deepEqual(replies, []);
+  assert.deepEqual(await applyInboxZeroInvite(call, read, { response: 'accepted', expected: state.proof }), { state: 'confirmed', eventId: 'E1' });
+  assert.deepEqual(replies, [{ id: 'E1', status: 'accepted' }]);
+  assert.deepEqual(await applyInboxZeroInvite(call, read, { response: 'accepted', expected: (await read()).proof }), { state: 'confirmed', eventId: 'E1' });
+  assert.equal(replies.length, 1, 'an existing response is not sent again');
+  // A wildcard identity does not establish who was invited.
+  identities = [{ email: '*@example.org' }];
+  const wildcard = await read();
+  assert.equal(wildcard.identity, false);
+  assert.equal((await applyInboxZeroInvite(call, read, { response: 'declined', expected: wildcard.proof })).state, 'changed');
+  assert.equal(replies.length, 1);
 });

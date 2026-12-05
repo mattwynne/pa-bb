@@ -26,12 +26,22 @@ const eventWrite = z.strictObject({ calendarId: id, eventId: id.optional(), titl
 const calendarState = z.object({ events: z.array(event).max(25), incomplete: z.boolean(), calendars: calendarList,
   createAvailable: z.boolean(), updateAvailable: z.boolean() });
 const outcome = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']), eventId: id.optional() });
+const response = z.enum(['accepted', 'tentative', 'declined']);
+const inviteInput = calendarInput.extend({ calendarId: id, eventId: id, invited: emailAddress });
+const inviteState = z.object({
+  event: z.object({ eventId: id, calendarId: id, title: id, start: z.iso.datetime({ local: true }), timeZone: id,
+    duration: z.iso.duration(), organizer: emailAddress.nullable() }).nullable(),
+  invited: z.object({ email: emailAddress, status: z.string().max(40) }).nullable(),
+  identity: z.boolean(), available: z.boolean(), incomplete: z.boolean(),
+});
 
 export const inboxZeroCommands = {
   inboxZeroRouteState: { input: exact, output: routeState },
   inboxZeroRouteWrite: { input: exact.extend(routeOperation.shape), output: outcome },
-  inboxZeroEventState: { input: exact.extend(calendarInput.shape), output: calendarState },
+  inboxZeroEventState: { input: exact.extend(calendarInput.shape), output: calendarState.extend({ proof }) },
   inboxZeroEventWrite: { input: exact.extend(calendarInput.shape).extend(eventWrite.shape), output: outcome },
+  inboxZeroInviteState: { input: exact.extend(inviteInput.shape), output: inviteState.extend({ proof }) },
+  inboxZeroInviteReply: { input: exact.extend(inviteInput.shape).extend({ response, expected: proof }), output: outcome },
 };
 type Call = (operation: string, args: Record<string, unknown>) => Promise<unknown>;
 type RoutingState = z.infer<typeof routeState>;
@@ -132,4 +142,51 @@ export async function applyInboxZeroEvent(call: Call, state: () => Promise<z.inf
     event.duration === input.duration && (!input.eventId && !input.participants.length && event.participants == null ||
       sameRecipients(event.participants ?? (event.attendeeCount === 0 ? [] : null), input.participants)));
   return { state: verified ? 'confirmed' : 'uncertain', eventId: returned.id } as const;
+}
+
+const searchRows = z.array(z.object({ id, title: id, calendarIds: z.record(id, z.boolean()), start: z.string(),
+  timeZone: z.string().max(128).nullable().optional(), duration: z.string(), isAllDay: z.boolean().optional(),
+  participants: z.array(z.object({ email: emailAddress, status: z.string().max(40).optional(),
+    roles: z.record(z.string(), z.boolean()).optional() })).max(1000).optional() })).max(20);
+const identities = z.array(z.object({ email: z.string().max(320) })).max(500);
+
+/**
+ * Read the exact invitation in the Fastmail calendar and the invited attendee's response.
+ * The invited address must be an exact Fastmail sending identity and a non-organizer participant.
+ */
+export async function inboxZeroInviteState(call: Call, input: z.infer<typeof inviteInput>, capabilities: Set<string>) {
+  const own = identities.parse(calendarPayload(await call('list_identities', {})))
+    .some(row => !row.email.includes('*') && compare(row.email) === compare(input.invited));
+  let incomplete = false;
+  const matches: z.infer<typeof searchRows> = [];
+  for (const range of input.windows) {
+    const rows = searchRows.parse(calendarPayload(await call('search_events', { query: input.query, ...range, limit: 20 })));
+    incomplete ||= rows.length === 20;
+    matches.push(...rows.filter(row => row.id === input.eventId && row.calendarIds[input.calendarId] === true));
+  }
+  const distinct = [...new Map(matches.map(row => [JSON.stringify(row), row])).values()];
+  const row = distinct.length === 1 && !distinct[0].isAllDay ? distinct[0] : undefined;
+  const people = row?.participants ?? [];
+  const invited = people.filter(person => compare(person.email) === compare(input.invited) && !person.roles?.owner);
+  const organizers = people.filter(person => person.roles?.owner);
+  const event = row && z.iso.datetime({ local: true }).safeParse(row.start).success && row.timeZone ? {
+    eventId: row.id, calendarId: input.calendarId, title: row.title, start: row.start, timeZone: row.timeZone,
+    duration: row.duration, organizer: organizers.length === 1 ? organizers[0].email : null,
+  } : null;
+  const data = inviteState.parse({ event, incomplete: incomplete || distinct.length > 1,
+    invited: event && invited.length === 1 ? { email: invited[0].email, status: invited[0].status || 'needs-action' } : null,
+    identity: own, available: capabilities.has('rsvp_event') });
+  return { ...data, proof: commandProof(data) };
+}
+
+/** Answer as the invited attendee, then read the response back. An existing matching response is not sent again. */
+export async function applyInboxZeroInvite(call: Call, state: () => ReturnType<typeof inboxZeroInviteState>,
+  input: { response: z.infer<typeof response>; expected: string }) {
+  const before = await state();
+  if (before.proof !== input.expected || !before.event || !before.invited || !before.identity || !before.available ||
+      before.event.organizer && compare(before.event.organizer) === compare(before.invited.email)) return { state: 'changed' } as const;
+  if (before.invited.status === input.response) return { state: 'confirmed', eventId: before.event.eventId } as const;
+  calendarPayload(await call('rsvp_event', { id: before.event.eventId, status: input.response }));
+  const after = await state().catch(() => null);
+  return { state: after?.invited?.status === input.response ? 'confirmed' : 'uncertain', eventId: before.event.eventId } as const;
 }

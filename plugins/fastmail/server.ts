@@ -2,7 +2,7 @@ import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
 import { inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
-import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent } from './inbox-zero-commands.js';
+import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof } from './inbox-zero-commands.js';
 import { createConfiguredService } from './contact-groups.js';
 import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
@@ -355,11 +355,18 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     inboxZeroRouteState: (input, context) => routingCommand(context, input, (_call, _carddav, read) => read()),
     inboxZeroRouteWrite: (input, context) => reviewWrite(() =>
       routingCommand(context, input, (call, carddav, read) => applyInboxZeroRouting(call, carddav, read, input))),
-    inboxZeroEventState: (input, context) => reviewCommand(context, input, 'inbox_zero_event', ({ call, capabilities }) =>
-      inboxZeroEventState(call, input, capabilities)),
+    inboxZeroEventState: (input, context) => reviewCommand(context, input, 'inbox_zero_event', async ({ call, capabilities }) => {
+      const state = await inboxZeroEventState(call, input, capabilities);
+      return { ...state, proof: commandProof(state) };
+    }),
     inboxZeroEventWrite: (input, context) => reviewWrite(() =>
       reviewCommand(context, input, 'inbox_zero_event', ({ call, capabilities }) =>
         applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities), input, diagnose))),
+    inboxZeroInviteState: (input, context) => reviewCommand(context, input, 'inbox_zero_invite', ({ call, capabilities }) =>
+      inboxZeroInviteState(call, input, capabilities)),
+    inboxZeroInviteReply: (input, context) => reviewWrite(() =>
+      reviewCommand(context, input, 'inbox_zero_invite', ({ call, capabilities }) =>
+        applyInboxZeroInvite(call, () => inboxZeroInviteState(call, input, capabilities), input))),
   }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroReplyContract, {
     inboxZeroReplySource: (input, context) => inboxZeroAccess(context, 'inbox_zero_reply_source', async (_mail, token, signal) => {
