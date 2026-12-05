@@ -323,7 +323,10 @@ Evidence (data): ${evidence}`,
       } catch {
         // An uncertain archive is observed, never replayed here.
       }
-      try { return (await ports.state(threadId)).archived ? 'archived' : 'unconfirmed'; }
+      try {
+        const thread = await getReviewThread(threadId, sessionId, conversationId);
+        return thread?.archivedAt != null ? 'archived' : 'unconfirmed';
+      }
       catch { return 'unconfirmed'; }
     },
     async matches(threadId, sessionId, conversationId) {
@@ -375,6 +378,7 @@ Evidence (data): ${evidence}`,
     deckSubmit: (input, ctx) => ui(ctx, () => deck.submit(input)),
     deckSkip: (input, ctx) => ui(ctx, () => deck.skip(input)),
     deckRefresh: (input, ctx) => ui(ctx, () => deck.refresh(input)),
+    deckMarkDone: (input, ctx) => ui(ctx, () => deck.markDone(input)),
   });
 
   const names: string[] = [];
@@ -401,6 +405,7 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_submit', 'Apply the user’s explicitly approved checklist for one ready conversation. Use the exact sessionId, conversationId and revision from inbox_review_read, and the ids of the rows the user approved. Review runs the selected rows in order and reads back exact writes. A selected follow-up can defer the archive. An empty selection approves the archive alone. Reuse the same request UUID after uncertainty.', deckRpc.deckSubmit.input, deck.submit);
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);
   tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for the open Inbox Zero card. Use the exact sessionId, conversationId and revision from inbox_review_read. Refresh is read-only. Check inbox_review_read for progress and the resulting revision or error.', deckRpc.deckRefresh.input, deck.refresh);
+  tool('inbox_review_mark_done', 'Only when the owner explicitly asks to mark an exact Needs you result done after handling it manually. Use its sessionId, conversationId and markDoneKey (as resultKey) from inbox_review_read. Marks the result Done after confirming its BB thread archive. Preserves the original operation outcomes and runs no provider actions. If the thread archive does not finish, Results keeps the action available.', deckRpc.deckMarkDone.input, deck.markDone);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
   tool('inbox_zero_standing_evidence', 'Verify an exact Fastmail message and its conversation for a standing cleanup rule in the supplied mailbox paths. Use only complete evidence to justify automatic archiving.', standingScope,

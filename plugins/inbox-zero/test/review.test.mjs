@@ -602,13 +602,14 @@ async function customReview(t, validateCustom, f = fixture()) {
   let state = { revision: 0, session: null };
   const handoffs = [];
   const preparationPrompts = [];
-  const host = { busy: true, pending: [] };
+  const host = { busy: true, pending: [], archive: async () => 'archived' };
+  const diagnostics = [];
   const deck = decisionDeck({
     held: history.held, completeDetached: history.completeDetached,
     read: () => structuredClone(state),
     save(next) { history.record(state.session, next.session); state = structuredClone(next); },
   }, {
-    review: f.review, diagnose: () => {}, validateCustom,
+    review: f.review, diagnose: (...fields) => diagnostics.push(fields), validateCustom,
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
     page: async () => ({ status: 'page', state: 'fixture', total: 1, rows }),
     conversation: async () => ({ rows }), skim: async () => ({ rows: [] }),
@@ -621,7 +622,7 @@ async function customReview(t, validateCustom, f = fixture()) {
       handoffs.push({ threadId, prompt });
       if (prompt.startsWith('Refresh context')) host.busy = true;
     },
-    archive: async () => 'archived',
+    archive: (...args) => host.archive(...args),
   });
   t.after(async () => { await deck.dispose(); db.close(); });
   const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
@@ -633,7 +634,7 @@ async function customReview(t, validateCustom, f = fixture()) {
   await until(() => view().conversations[0]?.threadId === 'thread');
   const sessionId = view().id;
   const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
-  return { f, deck, history, handoffs, host, preparationPrompts, view, until, sessionId,
+  return { f, deck, history, handoffs, host, diagnostics, preparationPrompts, view, until, sessionId,
     makeLegacy() {
       const result = state.session.conversations[0].result;
       delete result.archiveHeld;
@@ -976,6 +977,57 @@ test('correspondence failures retain bounded boundary codes and the original ope
     assert.ok(f.diagnostics.some(fields => JSON.stringify(fields).includes(operationId)));
     assert.ok(!JSON.stringify([result, f.diagnostics, history]).includes(marker));
   });
+});
+
+test('Mark done records owner completion only after the exact BB archive is verified', async t => {
+  const { f, deck, host, diagnostics, view, publish, submit, until, read, sessionId } = await customReview(t);
+  correspondence(f);
+  f.extra.addCorrespondence = input => {
+    f.operations.push(['addCorrespondence', input]);
+    return { state: 'uncertain', operationId: input.operationId };
+  };
+  const card = await publish([{ type: 'correspondence', project }]);
+  submit(card.revision, ['i0']);
+  await until(() => view().phase === 'clear');
+  const before = view().conversations[0];
+  assert.equal(before.status, 'needs_you');
+  assert.equal(before.result.archiveState, 'not_run');
+  const mark = { sessionId, conversationId: 'T1', resultKey: before.markDoneKey };
+  const originalEvents = read({ limit: 100 }).events;
+  const attempts = [];
+  host.archive = async (...args) => {
+    attempts.push(args);
+    if (attempts.length === 1) return 'busy';
+    if (attempts.length === 2) throw new Error('PRIVATE-SYNTHETIC-BB-ERROR');
+    return 'archived';
+  };
+  await assert.rejects(deck.markDone({ ...mark, resultKey: '0'.repeat(64) }), /result changed/);
+  await assert.rejects(deck.markDone({ ...mark, sessionId: randomUUID() }), /review changed/);
+  assert.equal(attempts.length, 0);
+  assert.equal((await deck.markDone(mark)).outcome, 'busy');
+  assert.equal((await deck.markDone(mark)).outcome, 'unconfirmed');
+  assert.deepEqual(view().conversations[0], before);
+  assert.deepEqual(read({ limit: 100 }).events, originalEvents);
+  assert.deepEqual(diagnostics, [['review_thread_archive', 'unconfirmed']]);
+  const [success, repeat] = await Promise.all([deck.markDone(mark), deck.markDone(mark)]);
+  assert.deepEqual(success, repeat);
+  assert.equal(success.outcome, 'archived');
+  await deck.markDone(mark);
+  assert.deepEqual(attempts, Array(3).fill(['thread', sessionId, 'T1']));
+  const done = view().conversations[0];
+  assert.equal(done.status, 'done');
+  assert.equal(done.markDoneKey, undefined);
+  assert.deepEqual(done.result, { ...before.result, status: 'done', markedDoneAt: done.result.markedDoneAt });
+  assert.ok(done.result.markedDoneAt);
+  const events = read({ limit: 100 }).events;
+  assert.deepEqual(events.slice(0, -1), originalEvents);
+  assert.equal(events.at(-1).event, 'marked_done');
+  assert.equal(events.at(-1).archiveState, 'not_run');
+  assert.deepEqual(operationNames(f), ['addCorrespondence']);
+  await deck.start(scope);
+  await until(() => view().phase === 'clear');
+  assert.deepEqual(view().conversations[0], done);
+  assert.deepEqual(operationNames(f), ['addCorrespondence']);
 });
 
 test('a settled correspondence failure can be re-reviewed with a new action', async t => {

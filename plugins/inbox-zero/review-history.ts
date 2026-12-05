@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS iz_review_follow_ups (
 
 type ReviewEvent = {
   event: 'opened' | 'phase' | 'closed' | 'proposed' | 'revised' | 'removed' | 'validated' |
-    'approval' | 'outcome' | 'manual_follow_up';
+    'approval' | 'outcome' | 'manual_follow_up' | 'marked_done';
   state?: string;
   conversationId?: string;
   threadId?: string;
@@ -141,6 +141,10 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
             requestId: old.apply.requestId, ...grouping(row), state: 'invalidated' });
       }
       if (item.result && !isDeepStrictEqual(item.result, old?.result)) {
+        if (item.result.markedDoneAt && !old?.result?.markedDoneAt) {
+          add({ event: 'marked_done', state: 'done', archiveState: item.result.archiveState });
+          continue;
+        }
         if (item.result.archiveHeld !== old?.result?.archiveHeld) {
           const changeHold = item.result.archiveHeld ? addHold : removeHold;
           for (const emailId of item.emailIds) {

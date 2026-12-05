@@ -153,10 +153,12 @@ const result = z.object({
   items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400), diagnostic: correspondenceDiagnostic.optional() })),
   archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run']).optional(),
   automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
+  markedDoneAt: z.number().int().positive().optional(),
 });
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
+  markDoneKey: z.hash('sha256').optional(),
   mail: mailCard.optional(), revision: id.optional(),
   card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
     items: z.array(preparedItem), replies: replyContext.optional() }).optional(),
@@ -202,4 +204,8 @@ export const deckRpc = {
   deckSubmit: { input: submission, output: view },
   deckSkip: { input: skip, output: view },
   deckRefresh: { input: refresh, output: view },
+  deckMarkDone: {
+    input: skip.extend({ resultKey: z.hash('sha256') }),
+    output: z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) }),
+  },
 };

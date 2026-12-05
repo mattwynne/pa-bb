@@ -45,7 +45,7 @@ function Progress({ session }: { session: Session }) {
   </div>;
 }
 
-function Results({ session }: { session: Session }) {
+function Results({ session, busy, markDone }: { session: Session; busy: boolean; markDone: (conversationId: string, resultKey: string) => void }) {
   const rows = session.conversations.filter(finished);
   const { cleanup } = session;
   const missing = cleanup.archived - cleanup.archives.length;
@@ -63,12 +63,16 @@ function Results({ session }: { session: Session }) {
           <span className={'deck-badge deck-badge-' + row.status}>{resultLabels[row.status]}</span>
         </div>
         <p>{row.result?.sentence ?? row.detail ?? (row.status === 'moved' ? 'Moved out of ' + session.folder + ' during review.' : '')}</p>
+        {row.result?.markedDoneAt && <p role="status">Marked done by you.</p>}
         {row.result && row.result.items.length > 0 && <ul className="deck-item-results">
           {row.result.items.map(item => <li key={item.id}><span>{item.label}</span>
             <span className={'deck-badge deck-badge-' + item.status}>{resultLabels[item.status]}</span>
             {(item.status !== 'done' || item.type === 'contact_address') && <small className="deck-muted">{item.sentence}</small>}</li>)}
         </ul>}
         {row.threadId && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
+        {row.markDoneKey && <div className="deck-controls">
+          <button type="button" disabled={busy} onClick={() => markDone(row.conversationId, row.markDoneKey!)}>Mark done</button>
+        </div>}
       </li>)}
     </ul>}
     {cleanup.archived > 0 && <details open={!rows.length}>
@@ -215,7 +219,14 @@ function ReviewPanel() {
     </>}
     {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
     {session && <div id="deck-panel" role="tabpanel" aria-labelledby={tab === 'review' ? 'deck-tab-review' : 'deck-tab-results'}>
-      {tab === 'results' ? <Results session={session} /> : current?.card && current.mail && current.revision ? <>
+      {tab === 'results' ? <Results session={session} busy={busy || readError || session.phase === 'switching'}
+        markDone={(conversationId, resultKey) => void perform('Archiving the conversation in BB…', async () => {
+          const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId, resultKey });
+          if (result.outcome === 'busy') setError('The conversation is still running in BB. Try Mark done again when it finishes.');
+          if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those or archive the conversation in BB, then try Mark done again.');
+          if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. Try Mark done again.');
+          return result.view;
+        }, 'Could not mark this result done. Check the current result and try again.')} /> : current?.card && current.mail && current.revision ? <>
         <section aria-label="Current email" className="deck-conversation deck-card">
           <h2 ref={heading} tabIndex={-1}><bdi>{current.subject || '(No subject)'}</bdi></h2>
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
