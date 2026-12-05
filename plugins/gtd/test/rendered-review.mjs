@@ -24,6 +24,7 @@ const base = `http://127.0.0.1:${port}`;
 const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'), BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
 const native = process.env.BB_REVIEW_MODE === 'native-refresh';
 const peoplePreview = process.env.BB_REVIEW_MODE?.split(',').includes('person-avatar');
+const actionTextPreview = !process.env.BB_REVIEW_MODE || process.env.BB_REVIEW_MODE.split(',').includes('action-contexts');
 const avery = { source: 'one', id: 'People/Avery Chen.md' };
 const averyReference = 'People/Avery Chen/Meeting notes.md';
 const avatarBase64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -120,7 +121,7 @@ try {
   assert.ok(unconfigured, 'Harmless GTD read must fail honestly before vault selection');
   assert.match(await cli('plugin', 'logs', 'gtd', '-n', '5'), /GTD list unconfigured/);
   console.log('Runtime checks: Obsidian status and property-write caller refusal, GTD unconfigured guard and bounded diagnostic verified.');
-  if (native || peoplePreview) await connectSyntheticVault(pkg);
+  if (native || peoplePreview || actionTextPreview) await connectSyntheticVault(pkg);
   if (peoplePreview) {
     const log = openSync(join(root, 'daemon.log'), 'w', 0o600);
     daemon = spawn(process.execPath, [join(bb, 'dist/bb-app.js'), 'host-daemon', 'join', '--server-url', base],
@@ -207,7 +208,9 @@ try {
     let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false;
     const contextEdits = [];
     let areaActions = [
-      { line: 1, text: 'Bring the [workshop plan](https://example.com/plan)', status: 'todo', complete: false },
+      { line: 1, text: mode === 'action-contexts'
+        ? 'Bring the [workshop plan](https://example.com/plan) for [[People/Avery Chen|Avery]] and [[People/Sam Unknown|Sam]] [[Contexts/Errands]]'
+        : 'Bring the [workshop plan](https://example.com/plan)', status: 'todo', complete: false },
       { line: 2, text: 'Book the room', status: 'done', complete: true },
       { line: 3, text: 'Pack the tools', status: 'todo', complete: false },
     ];
@@ -298,6 +301,7 @@ try {
       if (method === 'readThreadLinks') return route.fulfill({ json: { ok: true,
         result: Object.fromEntries(input.threadIds.map(id => [id, threadLink(id)])) } });
       if (native) return route.continue();
+      if (mode === 'action-contexts' && ['resolvePeople', 'readPersonPortrait'].includes(method)) return route.continue();
       if (mode === 'person-avatar' && ['readPerson', 'readPersonPortrait', 'savePersonAvatar'].includes(method)) return route.continue();
       const portrait = { mime: 'image/gif', base64: previewPhoto([48, 120, 104]) };
       const readError = () => route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
@@ -1097,6 +1101,19 @@ try {
       await link(title).first().press('Enter');
       await heading(title).waitFor();
       const actions = nav.getByRole('region', { name: 'Actions' });
+      const action = actions.locator('.gtd-action-row').filter({ hasText: 'Bring the workshop plan for Avery and Sam' });
+      const form = action.getByRole('link', { name: 'workshop plan' });
+      assert.equal(await form.getAttribute('href'), 'https://example.com/plan');
+      const person = action.getByRole('list', { name: 'People' }).getByRole('link', { name: 'Avery Chen', exact: true });
+      assert.equal(await person.getAttribute('href'), '/plugins/gtd/people/' + Buffer.from(JSON.stringify([avery.source, avery.id])).toString('base64url'));
+      assert.equal(await action.getByRole('list', { name: 'People' }).getByRole('link').count(), 1);
+      assert.equal(await pillColor(action.getByRole('list', { name: 'Contexts' }).getByText('Errands', { exact: true })), 'rgb(234, 88, 12)');
+      await action.getByRole('checkbox').focus();
+      for (const next of [form, person]) {
+        await page.keyboard.press('Tab');
+        assert.equal(await next.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
+      }
+      await page.screenshot({ path: join(artifacts, `action-text-${width}.png`) });
       await actions.getByLabel('Options for action Pack the tools').press('Enter');
       await actions.getByRole('button', { name: 'Edit…' }).click();
       await actions.locator('.gtd-context-picker summary').press('Enter');

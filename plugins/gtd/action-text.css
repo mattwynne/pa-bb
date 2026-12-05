@@ -1,0 +1,23 @@
+.gtd-action-text { min-width: 0; overflow-wrap: anywhere; }
+.gtd-action-text-body a { text-decoration: underline; text-underline-offset: 2px; }
+.gtd-action-text-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0; }
+.gtd-person-pills,
+.gtd-context-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.gtd-context-pill {
+  display: inline-block; border: 1px solid var(--gtd-context-color, var(--border)); border-radius: 4px;
+  padding-inline: 5px; font-size: 12px; color: var(--foreground); overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--gtd-context-color, transparent) 15%, transparent);
+}
+.gtd-action-text .gtd-person-pill {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px 1px 1px;
+  font-size: 12px; line-height: 16px; color: var(--foreground); text-decoration: none;
+  background: var(--background);
+}
+.gtd-action-text a.gtd-person-pill:hover { background: var(--accent); }
+.gtd-action-text a:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.gtd-person-pill-avatar {
+  display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px;
+  border-radius: 50%; overflow: hidden; object-fit: cover;
+  background: var(--muted); color: var(--muted-foreground); font-size: 8px; font-weight: 600; line-height: 1;
+}

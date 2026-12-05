@@ -1,12 +1,14 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { definePluginApp, Markdown, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
 import { areasIndex, obsidianNoteHref, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
-import { ContextLabels, ContextPill, useContexts } from './context-controls.tsx';
+import { ContextPill, useContexts } from './context-controls.tsx';
+import { ActionText } from './action-text.tsx';
+import { useActionPeople } from './action-people.ts';
 import { matchesActionContexts, splitActionContexts } from './core/contexts.ts';
 import { ProjectCorrespondence } from './project-correspondence.tsx';
 import { useAreaMailStatus } from './area-mail-status.ts';
@@ -352,6 +354,7 @@ function ActionsPanel() {
   const rows = actions.filter(action => (mode !== 'next' || action.next)
     && (mode !== 'in_progress' || action.status === 'in_progress')
     && matchesActionContexts(action.names, selected));
+  const people = useActionPeople(data?.source, rows.map(action => action.text));
   const toggleContext = (name: string | null) => setSelected(current =>
     current.includes(name) ? current.filter(value => value !== name) : [...current, name]);
   const loading = !data && !error;
@@ -390,19 +393,19 @@ function ActionsPanel() {
           : !rows.length ? <p className="gtd-empty" role="status">No matching actions.</p>
             : <ul className="gtd-action-list gtd-action-browser-list">
               {rows.map(action => <li key={JSON.stringify([action.kind, action.id, action.line])}>
-                <div className="gtd-note-actions-text"><Markdown content={action.body} /></div>
-                {action.status === 'in_progress' && <span className="gtd-row-status">In progress</span>}
-                <div className="gtd-action-owner">
-                  {action.areas.map((area, index) => <React.Fragment key={area.id}>
-                    {index > 0 && ', '}
-                    <PanelLink destination={recordDestination('areas', data!.source, area.id)}>{area.title}</PanelLink>
-                  </React.Fragment>)}
-                  {action.kind === 'project' && <>
-                    {action.areas.length > 0 && <span aria-hidden="true"> / </span>}
-                    <PanelLink destination={recordDestination('projects', data!.source, action.id)}>{action.title}</PanelLink>
-                  </>}
-                </div>
-                <ContextLabels names={action.names} colors={colors} />
+                <ActionText className="gtd-note-actions-text" text={action.text} people={people} contextColors={colors}>
+                  {action.status === 'in_progress' && <span className="gtd-row-status">In progress</span>}
+                  <div className="gtd-action-owner">
+                    {action.areas.map((area, index) => <React.Fragment key={area.id}>
+                      {index > 0 && ', '}
+                      <PanelLink destination={recordDestination('areas', data!.source, area.id)}>{area.title}</PanelLink>
+                    </React.Fragment>)}
+                    {action.kind === 'project' && <>
+                      {action.areas.length > 0 && <span aria-hidden="true"> / </span>}
+                      <PanelLink destination={recordDestination('projects', data!.source, action.id)}>{action.title}</PanelLink>
+                    </>}
+                  </div>
+                </ActionText>
               </li>)}
             </ul>}
     </div>

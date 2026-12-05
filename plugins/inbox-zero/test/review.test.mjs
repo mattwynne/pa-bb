@@ -220,6 +220,30 @@ test('known project capture verifies text, context and inline due date before ar
   assert.deepEqual(f.notes.get(project.id), [{ line: 1, status: 'todo', text: action.title + ' 📅 2026-12-12 [[Contexts/Email]]' }]);
 });
 
+test('the action row shows verified People links and the context colour', async () => {
+  const f = fixture();
+  const requests = [];
+  const href = '/plugins/gtd/people/' + Buffer.from(JSON.stringify(['vault', 'Life/People/Nia Example.md'])).toString('base64url');
+  f.extra.listContexts = () => ({ source: 'vault', names: ['Email'], colors: { Email: '#336699' } });
+  f.extra.resolvePeople = input => {
+    requests.push(input);
+    return { source: 'vault', complete: true, people: [{ link: 'People/Nia Example', id: 'Life/People/Nia Example.md', name: 'Nia Example', href }] };
+  };
+  const title = 'Send [the rota](https://example.com/rota) to [[People/Nia Example|Nia]] and [[People/Sam Unknown]]';
+  const source = await f.review.readMail(target);
+  const [row] = await f.review.prepare(target, source, card([{ ...action, title }]));
+  assert.equal(row.available, true);
+  assert.deepEqual(requests, [{ links: ['People/Nia Example', 'People/Sam Unknown'] }]);
+  assert.deepEqual(row.action, { text: title + ' [[Contexts/Email]]', contextColors: { Email: '#336699' }, target: project,
+    due: '2026-12-12', people: [{ link: 'People/Nia Example', name: 'Nia Example', href }] });
+
+  f.extra.resolvePeople = () => { throw new Error('synthetic private People note'); };
+  const [fallback] = await f.review.prepare(target, source, card([{ ...action, title }]));
+  assert.equal(fallback.available, true, 'People resolution does not block the action');
+  assert.deepEqual(fallback.action.people, []);
+  assert.deepEqual(f.diagnostics, [['prepare_people', 'unavailable']]);
+});
+
 test('Area fallback, optional new project, combined destination and archive only', async () => {
   for (const types of [[], ['action'], ['project'], ['project', 'action']]) {
     const f = fixture();

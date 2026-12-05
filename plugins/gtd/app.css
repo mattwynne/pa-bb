@@ -134,12 +134,6 @@
 .gtd-context-options { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-block-start: 4px; }
 .gtd-context-options label { display: inline-flex; align-items: center; gap: 4px; }
 .gtd-context-options input { accent-color: var(--primary); }
-.gtd-context-labels { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 4px 0; padding: 0; }
-.gtd-context-pill {
-  display: inline-block; border: 1px solid var(--gtd-context-color, var(--border)); border-radius: 4px;
-  padding-inline: 5px; font-size: 12px; color: var(--foreground); overflow-wrap: anywhere;
-  background: color-mix(in srgb, var(--gtd-context-color, transparent) 15%, transparent);
-}
 .gtd-list-bar { margin: 14px 0 6px; }
 .gtd-section-header h2 { flex: 1; min-width: 0; }
 .gtd-nav .gtd-section-toggle {

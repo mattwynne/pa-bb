@@ -32,11 +32,13 @@ const ref = (kind, title) => {
   const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
   return { kind, id, source: 'one', title, href: '/plugins/gtd/' + kind + 's/' + Buffer.from(JSON.stringify(['one', id])).toString('base64url') };
 };
+const personHref = id => '/plugins/gtd/people/' + Buffer.from(JSON.stringify(['one', id])).toString('base64url');
 const area = ref('area', fixtures.area);
 const project = ref('project', fixtures.project);
 const nextProject = ref('project', fixtures.nextProject);
 const replyUrl = 'https://example.com/message';
 const excerpt = 'Can you confirm the details for our visit? [Quoted email text](https://example.com/quoted)';
+const consentAction = 'Sign [Example consent form](https://example.com/form) and send the PDF back to [[People/Alex Example]]';
 const example = index => ({
   context: [
     `A reply arrived. [Read the reply](${replyUrl})`,
@@ -47,8 +49,8 @@ const example = index => ({
   sender: fixtures.sender, area, ...(index === 2 ? {} : { project }),
   items: [
     ...(index === 2 ? [{ type: 'project', area, title: nextProject.title, expectedId: nextProject.id }] : []),
-    { type: 'action', title: ['Send the volunteer rota', 'Book a venue tour', 'Confirm the loading entrance and arrival time'][index - 1],
-      target: index === 2 ? area : project, context: 'Email', due: '2026-12-12', recommended: true },
+    { type: 'action', title: [consentAction, 'Book a venue tour', 'Confirm the loading entrance and arrival time with [[People/Alex Example|Alex]]'][index - 1],
+      target: index === 2 ? area : project, context: index === 1 ? 'Errands' : 'Email', due: '2026-12-12', recommended: true },
     ...(index === 3 ? [{ type: 'draft', title: 'Confirm arrival and the loading entrance', recommended: true,
       body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' }] : []),
     ...(index === 1 ? [{ type: 'unsubscribe' }] : []),
@@ -73,7 +75,10 @@ async function checkStates({ page, base, artifacts }) {
       mail: mail('Museum trip moved to 11:00', { sender: 'office@school.example' }),
       card: { excerpt: 'The museum trip on Thursday now starts at 11:00 instead of 10:00.', context: 'The school moved Thursday’s museum trip. It is already in the Family calendar and the **School trips** project.', project,
         items: [item(0, 'event', 'Change event to 11:00', 'Museum trip · Thu, Dec 10, 10:00 → 11:00 · Family'),
-          item(1, 'action', 'Add GTD action', 'Pack lunch for the 11:00 start · In ' + project.title + ' · Due 2026-12-09'),
+          item(1, 'action', 'Add GTD action', 'Sign Example consent form · In ' + project.title + ' · Due 2026-12-09', { action: {
+            text: consentAction + ' [[Contexts/Errands]]',
+            contextColors: { Errands: '#2f9e44' }, target: project, due: '2026-12-09',
+            people: [{ link: 'People/Alex Example', name: 'Alex Example', href: personHref('People/Alex Example.md') }] } }),
           item(2, 'correspondence', 'Link conversation to project', project.title + ' · GTD correspondence'),
           item(3, 'contact', 'Add sender to Fastmail Contacts', 'office@school.example', { available: false, recommended: false,
             problem: 'The sender is already a Fastmail contact.' })] } }),
@@ -85,7 +90,9 @@ async function checkStates({ page, base, artifacts }) {
     forward: row('Td', 'Fwd: Allotment rota', { status: 'ready', revision: randomUUID(), mail: mail('Fwd: Allotment rota', { sender: 'sam@example.test' }),
       card: { context: 'Sam forwarded the allotment society’s spring rota (PDF attached).',
         excerpt: 'Hi all, the spring rota is attached.\nPlease pick two Saturdays by Friday.', items: [
-          item(0, 'action', 'Add GTD action', 'Pick two Saturdays on the allotment rota · In ' + project.title + ' · Due 2026-12-11')] } }),
+          item(0, 'action', 'Add GTD action', 'Pick two Saturdays on the allotment rota · In ' + project.title + ' · Due 2026-12-11', { action: {
+            text: 'Pick two Saturdays on the allotment rota and tell [[People/Sam Unknown|Sam]]', contextColors: {}, target: project,
+            newProject: 'Allotment spring season', due: '2026-12-11', people: [] } })] } }),
   };
   const session = (rest = {}) => ({ id, mailbox: { accountId: fixtures.account, mailboxId: 'screener' }, folder: 'Screener', phase: 'active',
     current: null, counts: { total: 12, finished: 4, automatic: 2, moved: 0, complete: true }, discovery: 'verified', activity: [],
@@ -117,6 +124,21 @@ async function checkStates({ page, base, artifacts }) {
       await apply.waitFor();
       assert.ok(await page.getByRole('button', { name: 'Skip', exact: true }).isVisible());
       await shot('card-' + name);
+      if (name === 'trip') {
+        const row = page.locator('.deck-check').filter({ hasText: 'Add GTD action' });
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 844 });
+          await checkActionText(page, row, '2026-12-09');
+          await page.screenshot({ path: join(artifacts, `action-text-${width}.png`) });
+        }
+        await page.setViewportSize({ width: 1280, height: 960 });
+      }
+      if (name === 'forward') {
+        const row = page.locator('.deck-check').filter({ hasText: 'Add GTD action' });
+        await row.getByText(/tell Sam$/).waitFor();
+        assert.equal(await row.getByRole('list', { name: 'People' }).count(), 0, 'unknown people stay plain text');
+        await row.getByText('(or Allotment spring season if created)').waitFor();
+      }
       if (name === 'trip') {
         await shot('card-trip', false);
         const contact = page.getByRole('checkbox', { name: 'Add sender to Fastmail Contacts' });
@@ -170,6 +192,24 @@ async function checkStates({ page, base, artifacts }) {
     await page.unroute(rpc('deckStart'));
     await page.setViewportSize({ width: 1280, height: 960 });
   }
+}
+
+async function checkActionText(page, row, due) {
+  const form = row.getByRole('link', { name: 'Example consent form' });
+  assert.equal(await form.getAttribute('href'), 'https://example.com/form');
+  const person = row.getByRole('list', { name: 'People' }).getByRole('link', { name: 'Alex Example' });
+  assert.equal(await person.getAttribute('href'), personHref('People/Alex Example.md'));
+  const context = row.getByRole('list', { name: 'Contexts' }).getByText('Errands', { exact: true });
+  assert.equal(await context.evaluate(node => getComputedStyle(node).borderTopColor), 'rgb(47, 158, 68)');
+  assert.equal(await row.getByText('[[', { exact: false }).count(), 0);
+  await row.getByRole('link', { name: project.title }).waitFor();
+  await row.getByText('Due ' + due, { exact: true }).waitFor();
+  await row.getByRole('checkbox').focus();
+  for (const next of [form, person]) {
+    await page.keyboard.press('Tab');
+    assert.equal(await next.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
+  }
+  assert.equal(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth), true);
 }
 
 async function tool(bridge, name, args) {
@@ -435,7 +475,10 @@ export default bb => {
     await install('gtd', `
       browseInventory: () => ({ projects: { source: { id: 'one', scope: 'Projects' }, projects, complete: true },
         areas: { source: { id: 'one' }, areas: [area] } }),
-      listContexts: () => ({ source: 'one', names: ['Email'] }),
+      listContexts: () => ({ source: 'one', names: ['Email', 'Errands'], colors: { Email: '#1971c2', Errands: '#2f9e44' }, complete: true }),
+      resolvePeople: ({ links }) => ({ source: 'one', complete: true, people: links.filter(link => link === 'People/Alex Example')
+        .map(link => ({ link, id: link + '.md', name: 'Alex Example',
+          href: '/plugins/gtd/people/' + Buffer.from(JSON.stringify(['one', link + '.md'])).toString('base64url') })) }),
       readNoteActions: ({ id }) => ({ version: hash(notes.get(id)), actions: notes.get(id) }),
       inboxZeroCreateProject: async input => {
         await effect('project', input);
@@ -447,7 +490,7 @@ export default bb => {
         await effect(input.change.operation, input);
         const items = notes.get(input.id);
         if (input.change.operation === 'add') items.push({ line: items.length + 1, status: 'todo',
-          text: input.change.text + ' [[Contexts/Email]]' });
+          text: input.change.text + (input.change.contexts ?? []).map(name => ' [[Contexts/' + name + ']]').join('') });
         else items.find(item => item.line === input.change.line).status = input.change.status;
         return { outcome: 'saved_locally_pending_sync' };
       },
@@ -485,9 +528,22 @@ export default bb => {
       },
     `);
     await cli('plugin', 'install', pkg, '--yes', '--json');
+    // A fresh Inbox Zero first reads the legacy settings, then reloads with its current schema.
+    let currentSettings;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const settings = await cli('plugin', 'config', 'inbox-zero', '--json').then(JSON.parse, () => null);
+      if (settings?.schema.vault && settings.schema.rulesPath && settings.schema.logPath) {
+        currentSettings = settings;
+        break;
+      }
+      await delay(200);
+    }
+    assert.ok(currentSettings, 'Inbox Zero settings did not finish their first-run reload');
     await cli('plugin', 'config', 'inbox-zero', 'set', 'vault', 'synthetic');
     await cli('plugin', 'config', 'inbox-zero', 'set', 'rulesPath', 'Rules');
     await cli('plugin', 'config', 'inbox-zero', 'set', 'logPath', 'Journal');
+    assert.deepEqual(JSON.parse(await cli('plugin', 'config', 'inbox-zero', '--json')).values,
+      { vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' });
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath, args: [script, '--agent'],
     }]));
@@ -571,11 +627,12 @@ export default bb => {
     await deck.getByText('A reply arrived. Read the reply', { exact: true }).waitFor();
     await deck.locator('.deck-excerpt').getByText('Can you confirm the details for our visit?').waitFor();
     assert.equal(await deck.getByText(/no readable text|Partial email excerpt/).count(), 0);
-    assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
+    await checkActionText(page, checklist.locator('.deck-check').filter({ has: page.getByRole('checkbox', { name: 'Add GTD action' }) }), '2026-12-12');
     const chat = deck.locator('.deck-thread');
     assert.equal(await chat.evaluate(node => node.open), false, 'chat starts collapsed');
     await page.screenshot({ path: join(artifacts, 'review-card-desktop.png') });
     await page.setViewportSize({ width: 390, height: 844 });
+    await checkActionText(page, checklist.locator('.deck-check').filter({ has: page.getByRole('checkbox', { name: 'Add GTD action' }) }), '2026-12-12');
     await page.screenshot({ path: join(artifacts, 'review-card-narrow.png') });
     assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await deck.getByRole('button', { name: 'Skip', exact: true }).scrollIntoViewIfNeeded();
@@ -642,6 +699,8 @@ export default bb => {
     ]);
     const writes = all.filter(write => !standing(write));
     assert.deepEqual(writes.map(write => write.method), ['add', 'contact', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
+    assert.equal(writes[0].input.change.text, consentAction + ' 📅 2026-12-12');
+    assert.deepEqual(writes[0].input.change.contexts, ['Errands']);
     assert.equal(writes[1].input.name, 'Alex');
     assert.equal(writes[4].input.id, nextProject.id);
     assert.equal(writes[8].input.change.status, 'in_progress');

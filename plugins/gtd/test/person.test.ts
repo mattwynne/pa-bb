@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { recordDestination, readRoute } from '../app-routes.ts';
+import { panelHref, recordDestination, readRoute } from '../app-routes.ts';
 import { publicTarget } from '../core/person-profile.ts';
 import { plugin } from '../server.ts';
 
@@ -27,12 +27,14 @@ test('People directory and reverse relationships share the configured vault and 
   const wrongPath = 'Fixture/Areas/Support/Avery Chen.md';
   const source = { vaultId: 'one', name: 'Synthetic', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null };
   let refuseProject = false;
+  let refusePeople = false;
   const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture' },
     sdk: { plugins: { async callRpc({ method, input }: any) {
       if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
       assert.equal(input.vaultId, 'one');
       if (method === 'vaultInventory') {
         assert.equal(input.root, 'Fixture');
+        if (input.folders && refusePeople) throw new Error('private note sentinel');
         const notes = (input.folders ? [nested, person.id, jo, taylor] : [area, home, project, wrongPath]).map(path => ({
           path, properties: path === person.id ? { name: 'Avery Chen', organisation: 'Workshop', email: 'private@example.test' }
             : path === project ? { area: [area, home] } : {}, malformed: false,
@@ -70,6 +72,12 @@ test('People directory and reverse relationships share the configured vault and 
     assert.deepEqual(await call('listPeople', { area: { source: person.source, id: home } }),
       { ...directory, people: [directory.people[1]] });
     await assert.rejects(call('listPeople', { area: { source: 'another-vault', id: area } }));
+    // Action text People links resolve only to notes directly in the People folder.
+    assert.deepEqual(await call('resolvePeople', { links: ['People/Avery Chen', 'People/jo example', 'People/Jo Example', 'People/Avery Chen/Meeting notes', 'People/Nobody', 'Areas/Learning'] }), {
+      source: 'one', complete: true, people: [
+        { link: 'People/Avery Chen', id: person.id, name: 'Avery Chen', href: panelHref(recordDestination('people', 'one', person.id)) },
+        { link: 'People/Jo Example', id: jo, name: 'Jo Example', href: panelHref(recordDestination('people', 'one', jo)) },
+      ] });
     for (const method of ['readPerson', 'readPersonPortrait', 'listPersonRelationships'])
       await assert.rejects(call(method, { ...person, id: nested }));
     const areaMatch = { kind: 'area', id: area, title: 'Learning', role: 'Coordinator' };
@@ -85,6 +93,11 @@ test('People directory and reverse relationships share the configured vault and 
     assert.deepEqual(await call('listPersonRelationships', person), { complete: false, relationships: [areaMatch] });
     assert.match(JSON.stringify(host.harness.inspection.logEntries), /GTD person_relationships partial/);
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /private-note-sentinel/);
+    refusePeople = true;
+    await assert.rejects(call('resolvePeople', { links: ['People/Avery Chen'] }), /Could not load People/);
+    const logs = JSON.stringify(host.harness.inspection.logEntries);
+    assert.match(logs, /GTD people_resolve source_unavailable/);
+    assert.doesNotMatch(logs, /private note sentinel|Avery Chen/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 

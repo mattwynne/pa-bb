@@ -1,12 +1,14 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { experimental_Icon as Icon, Markdown, useRpc } from '@get-bb/plugin-sdk/app';
+import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import { toast } from 'sonner';
 import type { z } from 'zod';
 import { actionText, actionTextLimit, projectName, rpcContract, type ActionStatus } from './contract.ts';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { RowActions } from './row-actions.tsx';
-import { ContextLabels, ContextPicker, useContexts } from './context-controls.tsx';
+import { ContextPicker, useContexts } from './context-controls.tsx';
+import { ActionText } from './action-text.tsx';
+import { useActionPeople } from './action-people.ts';
 import { actionContexts, splitActionContexts, withActionContexts } from './core/contexts.ts';
 
 type Snapshot = z.output<typeof rpcContract.readNoteActions.output>;
@@ -324,6 +326,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const validDraft = actionText.safeParse(draft);
   const validContexts = actionContexts.safeParse(contexts);
   const actions = (exiting?.snapshot ?? snapshot)?.actions.filter(action => matchesFilter(action.status)) ?? [];
+  const people = useActionPeople(source, actions.map(action => action.text));
   const empty = {
     open: snapshot?.actions.length ? 'No open actions.' : 'No actions recorded.',
     in_progress: 'No actions in progress.',
@@ -398,10 +401,10 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                           status: nextActionStatus[state] }, event.currentTarget);
                       }} />
                   </label>
-                  <div className="gtd-note-actions-text"><div id={label}><Markdown content={body} /></div>
+                  <ActionText className="gtd-note-actions-text" bodyId={label} text={action.text} people={people}
+                    contextColors={contextCatalog?.source === source ? contextCatalog.colors : undefined}>
                     {inProgress && <span className="gtd-row-status" id={`${label}-status`}>In progress</span>}
-                    <ContextLabels names={names} colors={contextCatalog?.source === source ? contextCatalog.colors : undefined} />
-                  </div>
+                  </ActionText>
                   <RowActions label={`Options for action ${body}`} actions={[{
                     label: 'Start a thread', icon: 'MessageSquarePlus', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
                     run: () => startThread({ line: action.line, version: snapshot.version, refresh }),

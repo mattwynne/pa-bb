@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { bodyUnavailable, executionOrder, mailCard, mailId, type ChecklistItem, type Proposal } from './deck-contract.ts';
+import { personLinks } from 'bb-plugin-gtd/action-text-parser';
+import { bodyUnavailable, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 import { conversation } from './folder-review.ts';
 import { completedText, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState } from './review-items.ts';
@@ -31,6 +32,8 @@ const replySource = z.object({ source: z.object({ identity: hash, receivedAt: or
 const replyTrace = z.object({ drafts: z.array(z.unknown()), sent: z.array(z.unknown()), incomplete: z.boolean() });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 const group = z.object({ name: z.string() });
+const contextCatalog = z.object({ source: z.string(), names: z.array(z.string()), colors: z.record(z.string(), z.string()).optional() });
+const resolvedPeople = z.object({ source: z.string(), people: z.array(z.object({ link: z.string(), name: z.string(), href: z.string() })) });
 const contactState = z.object({ email: z.email(), contact: z.object({}).nullable(), available: z.boolean(), proof: hash,
   groups: z.array(group).default([]), candidates: z.array(group).default([]) });
 const writeResult = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']) });
@@ -44,7 +47,7 @@ export type ContactProof = RouteState;
 export type PreparedItem = {
   id: string; type: ChecklistItem['type']; item: ChecklistItem; label: string; detail: string; recommended: boolean;
   available: boolean; problem?: string; proof?: string; requires?: string; preview?: string; name?: string;
-  data?: Record<string, unknown>;
+  data?: Record<string, unknown>; action?: ActionDisplay;
 };
 export type ItemResult = { id: string; label: string; status: 'done' | 'needs_you' | 'not_run'; sentence: string };
 export type Outcome = { changed: true } | { result: { status: 'done' | 'needs_you'; sentence: string; items: ItemResult[] } };
@@ -165,6 +168,11 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     for (const [index, item] of proposed.entries()) {
       const row: PreparedItem = { id: 'i' + index, type: item.type, item, recommended: item.recommended,
         ...describe(item, proposal, snapshot.mail.sender), available: true };
+      if (item.type === 'action') {
+        const project = proposal.items.find(entry => entry.type === 'project');
+        row.action = { text: item.title + (item.context ? ' [[Contexts/' + item.context + ']]' : ''), contextColors: {}, target: item.target,
+          ...(project ? { newProject: project.title } : {}), ...(item.due ? { due: item.due } : {}), people: [] };
+      }
       const unavailable = (problem: string) => Object.assign(row, { available: false, problem });
       try {
         if (item.type === 'project' || item.type === 'action') {
@@ -181,10 +189,15 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           } else if (!valid(item.target)) unavailable('The GTD destination could not be verified.');
           else {
             if (item.context) {
-              const contexts = await read('listContexts', null, z.object({ source: z.string(), names: z.array(z.string()) }));
+              const contexts = await read('listContexts', null, contextCatalog);
               if (contexts.source !== item.target.source || !contexts.names.includes(item.context))
                 unavailable('The context ' + item.context + ' does not exist.');
+              else {
+                const color = contexts.colors && Object.hasOwn(contexts.colors, item.context) ? contexts.colors[item.context] : undefined;
+                if (color && /^#[0-9a-f]{6}$/i.test(color)) row.action!.contextColors = { [item.context]: color };
+              }
             }
+            row.action!.people = await verifiedPeople(read, item);
             const actions = await read('readNoteActions', reference(item.target), noteActions);
             if (actions.actions.some(row => row.text === actionText(item))) unavailable('This action already exists.');
           }
@@ -205,6 +218,21 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       prepared.push(row);
     }
     return prepared;
+  }
+
+  /** People links in the action that name existing GTD People notes. Others show as plain text. */
+  async function verifiedPeople(read: Call, item: Extract<ChecklistItem, { type: 'action' }>): Promise<ActionDisplay['people']> {
+    const links = personLinks(item.title).slice(0, 20);
+    if (!links.length) return [];
+    try {
+      const resolved = await read('resolvePeople', { links }, resolvedPeople);
+      if (resolved.source !== item.target.source) return [];
+      return resolved.people.filter(person => links.includes(person.link) && /^\/plugins\/gtd\/people\/[A-Za-z0-9_-]{1,12000}$/.test(person.href))
+        .map(({ link, name, href }) => ({ link, name: name.slice(0, 240), href }));
+    } catch {
+      diagnose('prepare_people', 'unavailable');
+      return [];
+    }
   }
 
   function actionText(item: Extract<ChecklistItem, { type: 'action' }>) {

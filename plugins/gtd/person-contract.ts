@@ -39,6 +39,18 @@ export const peopleList = z.object({
   nextOffset: z.number().int().nullable(),
   complete: z.boolean(),
 }).strict();
+export const peopleResolveInput = z.object({
+  links: z.array(z.string().min(1).max(300)).max(100)
+    .describe('People link targets as written in action text, such as "People/Alex Example".'),
+}).strict();
+export const peopleResolved = z.object({
+  source: personReference.shape.source,
+  people: z.array(z.object({
+    link: z.string(), id: personReference.shape.id, name: z.string(),
+    href: z.string().regex(/^\/plugins\/gtd\/people\/[A-Za-z0-9_-]{1,12000}$/),
+  }).strict()).max(100),
+  complete: z.boolean(),
+}).strict();
 export const personRelationships = z.object({
   relationships: z.array(z.object({
     kind: z.enum(['area', 'project']), id: z.string().max(1024), title: z.string(), role: z.string().max(512),

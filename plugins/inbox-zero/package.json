@@ -25,6 +25,7 @@
     "typecheck": "tsc --noEmit && bb plugin types --check"
   },
   "dependencies": {
+    "bb-plugin-gtd": "file:../gtd",
     "zod": "4.6.7"
   },
   "devDependencies": {

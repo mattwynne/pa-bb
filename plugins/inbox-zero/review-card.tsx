@@ -4,7 +4,8 @@ import {
   Markdown, ThreadChat, UrlLink,
 } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import type { deckRpc, gtdTarget } from './deck-contract.ts';
+import { ActionText } from 'bb-plugin-gtd/action-text';
+import type { ActionDisplay, deckRpc, gtdTarget } from './deck-contract.ts';
 
 export type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['conversations'][number];
 type Card = NonNullable<Row['card']>;
@@ -47,9 +48,20 @@ export function Email({ mail, sender, excerpt }: { mail: NonNullable<Row['mail']
 
 function ChecklistRow({ item, checked, disabled, onChange }: { item: Item; checked: boolean; disabled: boolean; onChange: () => void }) {
   const id = useId();
+  const checkbox = <input id={id} type="checkbox" checked={checked} disabled={disabled} onChange={onChange}
+    aria-labelledby={id + '-label'} aria-describedby={id + '-details'} />;
+  if (item.action) return <div className="deck-check">
+    {checkbox}
+    <div className="deck-check-content">
+      <label id={id + '-label'} htmlFor={id}><strong>{item.label}</strong></label>
+      <div id={id + '-details'} className="deck-check-details">
+        <ActionDetails action={item.action} />
+        {item.problem && <small className="deck-problem">{item.problem}</small>}
+      </div>
+    </div>
+  </div>;
   return <label className="deck-check">
-    <input type="checkbox" checked={checked} disabled={disabled} onChange={onChange}
-      aria-labelledby={id + '-label'} aria-describedby={id + '-details'} />
+    {checkbox}
     <span><strong id={id + '-label'}>{item.label}</strong>
       <span id={id + '-details'} className="deck-check-details">
         <span>{item.detail}</span>
@@ -57,6 +69,18 @@ function ChecklistRow({ item, checked, disabled, onChange }: { item: Item; check
       </span>
     </span>
   </label>;
+}
+
+/** The GTD action as GTD shows it, then where it goes and when it is due. */
+function ActionDetails({ action }: { action: ActionDisplay }) {
+  return <>
+    <ActionText className="deck-action-text" text={action.text} contextColors={action.contextColors} people={action.people} />
+    <span className="deck-action-where">
+      <span>In</span> <GtdMention target={action.target} />
+      {action.newProject && <span>(or {action.newProject} if created)</span>}
+      {action.due && <span className="deck-action-due">Due {action.due}</span>}
+    </span>
+  </>;
 }
 
 export function applyLabel(count: number, emails: number) {

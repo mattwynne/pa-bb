@@ -10,7 +10,7 @@ Call inbox_review_card once with:
 - area/project: evidenced GTD references (exact source, id, title and provider-resolved href). Omit uncertain references.
 - items: the typed checklist rows. Set recommended on the rows you advise. Use only these types, each at most once:
   project (create a GTD project: verified Area, exact title and expected path in the configured project root),
-  action (one concrete GTD action in an existing Area or project with a writable TODO section, optional exact existing context and evidenced due date; if a project row is also approved, Review puts the action in the new project),
+  action (one concrete GTD action in an existing Area or project with a writable TODO section, optional exact existing context and evidenced due date; write each person in the title as a link to their GTD People note, such as [[People/Alex Example]]; if a project row is also approved, Review puts the action in the new project),
   draft (an exact reply body; requires the action row; it is saved, never sent),
   contact (add the exact sender to Fastmail Contacts),
   correspondence (link this conversation to an existing GTD project's correspondence),

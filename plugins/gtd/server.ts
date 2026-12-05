@@ -12,7 +12,7 @@ import { correspondenceActions, correspondenceToolNames, conversationId, registe
 import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
-import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, personAvatar, personPage, personReference } from './person-contract.ts';
+import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, peopleResolveInput, personAvatar, personPage, personReference } from './person-contract.ts';
 import { PersonLookup } from './core/person-lookup.ts';
 import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
 import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from './core/person-profile.ts';
@@ -201,6 +201,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code !== 'cancelled') bb.log.warn(`GTD people_list ${code}`);
+      throw new Error(code === 'unconfigured' ? 'Choose an Obsidian vault in GTD settings.' : 'Could not load People. Check the Obsidian vault and try again.');
+    }
+  };
+  // Resolve People links from action text to existing People notes. Unmatched links stay unresolved.
+  const resolvePeople = async ({ links }: z.infer<typeof peopleResolveInput>, signal: AbortSignal) => {
+    try {
+      const selection = await configured('projectsFolder');
+      const backend = backendFor(selection);
+      const directory = await backend.readPeople(signal);
+      if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
+      const prefix = backend.peopleFolder.slice(0, backend.peopleFolder.lastIndexOf('/') + 1);
+      const notes = new Map(directory.notes.map(note => [note.path, note]));
+      const people = [...new Set(links)].flatMap(link => {
+        const note = notes.get(prefix + link + '.md');
+        if (!note) return [];
+        const { name } = personSummary(note.path, note.malformed ? {} : note.properties);
+        return [{ link, id: note.path, name, href: panelHref(recordDestination('people', directory.source, note.path)) }];
+      });
+      if (!directory.complete) bb.log.warn('GTD people_resolve partial');
+      return { source: directory.source, people, complete: directory.complete };
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      if (code !== 'cancelled') bb.log.warn(`GTD people_resolve ${code}`);
       throw new Error(code === 'unconfigured' ? 'Choose an Obsidian vault in GTD settings.' : 'Could not load People. Check the Obsidian vault and try again.');
     }
   };
@@ -1269,6 +1292,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return avatar && { mime: avatar.mime, base64: avatar.base64 };
     },
     listPeople: (input, context) => listPeople(input, context.experimental_signal),
+    resolvePeople: (input, context) => resolvePeople(input, context.experimental_signal),
     listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
     draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
     savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },

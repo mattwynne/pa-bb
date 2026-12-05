@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./action-text": "./action-text.tsx",
+    "./action-text-parser": "./core/action-text.ts"
+  },
   "engines": {
     "node": ">=22",
     "bb": ">=0.49",

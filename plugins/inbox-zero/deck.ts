@@ -140,9 +140,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           ...(item.proposal.sender ? { sender: item.proposal.sender } : {}),
           ...(item.proposal.area ? { area: item.proposal.area } : {}),
           ...(item.proposal.project ? { project: item.proposal.project } : {}),
-          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview }) =>
+          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
-              ...(preview ? { preview } : {}) })),
+              ...(preview ? { preview } : {}), ...(action ? { action } : {}) })),
         } } : {}),
         ...(item.notice ? { notice: item.notice } : {}),
         ...(item.detail ? { detail: item.detail } : {}),

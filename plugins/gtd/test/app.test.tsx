@@ -318,3 +318,34 @@ test('partial Projects identifies the note with invalid frontmatter', async () =
   expect(slot.getByText('Projects/Broken.md')).toBeTruthy();
   slot.lifecycle.unmount();
 });
+test('actions render Markdown, person pills for known People links and coloured context pills', async () => {
+  const { NoteActions } = await import('../note-actions.tsx');
+  const alex = { source: 'one', id: 'People/Alex Example.md' };
+  const resolved: unknown[] = [];
+  const slot = renderSlot({ component: NoteActions }, {
+    kind: 'project', source: 'one', id: ref.id, revision: 0, startingThread: false, startThread: () => {}, refreshProjects: () => {},
+  }, { rpc: {
+    readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, status: 'todo',
+      text: 'Sign [the form](https://example.com/form) for [[People/Alex Example|Alex]] and [[People/Sam Unknown]] [[Contexts/Errands]]' }] }),
+    listContexts: async () => ({ source: 'one', names: ['Errands'], colors: { Errands: '#336699' }, complete: true }),
+    resolvePeople: async (input: unknown) => {
+      resolved.push(input);
+      return { source: 'one', complete: true, people: [{ link: 'People/Alex Example', id: alex.id, name: 'Alex Example',
+        href: panelHref(recordDestination('people', alex.source, alex.id)) }] };
+    },
+    readPersonPortrait: async () => null,
+  } });
+  const people = await slot.findByRole('list', { name: 'People' });
+  const person = within(people).getByRole('link', { name: /Alex Example/ });
+  expect(person.getAttribute('href')).toBe(panelHref(recordDestination('people', alex.source, alex.id)));
+  expect(within(people).getAllByRole('listitem')).toHaveLength(1);
+  expect(resolved).toEqual([{ links: ['People/Alex Example', 'People/Sam Unknown'] }]);
+  const body = slot.getByRole('checkbox').getAttribute('aria-labelledby')!;
+  const text = document.getElementById(body)!;
+  expect(text.textContent).toContain('Sam Unknown');
+  expect(text.textContent).not.toContain('[[');
+  // The test runtime shows Markdown source; BB renders it.
+  expect(within(text).getByTestId('bb-markdown').textContent).toBe('Sign [the form](https://example.com/form) for Alex and Sam Unknown');
+  const context = within(slot.getByRole('list', { name: 'Contexts' })).getByText('Errands');
+  expect(context.style.getPropertyValue('--gtd-context-color')).toBe('#336699');
+});

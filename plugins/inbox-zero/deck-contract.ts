@@ -37,7 +37,9 @@ const response = z.enum(['accepted', 'tentative', 'declined']);
 export const checklistItem = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('project'), ...recommended, area: areaTarget, title: projectTitle,
     expectedId: z.string().min(1).max(1024) }).describe('Create a GTD project in the verified Area.'),
-  z.strictObject({ type: z.literal('action'), ...recommended, title: singleLine, target: gtdTarget,
+  z.strictObject({ type: z.literal('action'), ...recommended,
+    title: singleLine.describe('Action text in Markdown. Write each person as a link to their GTD People note, such as [[People/Alex Example]].'),
+    target: gtdTarget,
     context: singleLine.max(240).optional(), due: z.iso.date().optional() })
     .describe('Add a GTD action to an existing Area or project. If a project item is also selected, the action goes in the new project.'),
   z.strictObject({ type: z.literal('draft'), ...recommended, title: singleLine, body: instruction })
@@ -90,11 +92,20 @@ const message = z.object({
 /** Card metadata. The quote comes from the preparing agent's excerpt. */
 export const mailCard = z.object({ message, sender: z.email().optional() });
 
+/** How the action row shows its GTD action. People are only those verified against GTD People notes. */
+export const actionDisplay = z.object({
+  text: z.string().max(1200), contextColors: z.record(z.string(), z.string().regex(/^#[0-9a-f]{6}$/i)),
+  target: gtdTarget, newProject: z.string().max(400).optional(), due: z.iso.date().optional(),
+  people: z.array(z.object({ link: z.string().max(300), name: z.string().max(240),
+    href: z.string().regex(/^\/plugins\/gtd\/people\/[A-Za-z0-9_-]{1,12000}$/) })).max(20),
+});
+export type ActionDisplay = z.infer<typeof actionDisplay>;
 export const itemStatus = z.enum(['done', 'needs_you', 'not_run']);
 const preparedItem = z.object({
   id: z.string().regex(/^i[0-9]$/), type: z.string(), label: z.string().max(300), detail: z.string().max(600),
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
   requires: z.string().optional(), preview: z.string().max(6000).optional(),
+  action: actionDisplay.optional(),
 });
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
