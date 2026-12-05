@@ -1,3 +1,4 @@
+import { correspondenceDiagnostic } from './review-diagnostics.ts';
 import { z } from 'zod';
 
 export const mailId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
@@ -143,13 +144,14 @@ export const itemStatus = z.enum(['done', 'needs_you', 'not_run', 'pending']);
 const preparedItem = z.object({
   id: checklistId, type: z.string(), label: z.string().max(300), detail: z.string().max(1200),
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
-  blocksArchive: z.boolean().optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
+  blocksArchive: z.boolean().optional(), required: z.literal(true).optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
   action: actionDisplay.optional(),
 });
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
-  items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400) })),
+  items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400), diagnostic: correspondenceDiagnostic.optional() })),
+  archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run']).optional(),
   automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
 });
 const row = z.object({

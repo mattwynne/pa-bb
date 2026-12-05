@@ -4,7 +4,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { personLinks, splitContextLinks } from 'bb-plugin-gtd/action-text-parser';
 import { bodyUnavailable, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
-import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
+import { ReviewCheckError, reviewCheck, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
 import { conversation } from './folder-review.ts';
 import { completedText, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState } from './review-items.ts';
 
@@ -50,7 +50,7 @@ export type PreparedItem = {
   available: boolean; problem?: string; proof?: string; requires?: string; preview?: string; name?: string;
   data?: Record<string, unknown>; action?: ActionDisplay; validation?: 'verified' | 'rejected' | 'unavailable';
 };
-export type ItemResult = { id: string; label: string; type?: ChecklistItem['type']; status: 'done' | 'needs_you' | 'not_run' | 'pending'; sentence: string };
+export type ItemResult = { id: string; label: string; type?: ChecklistItem['type']; status: 'done' | 'needs_you' | 'not_run' | 'pending'; sentence: string; diagnostic?: CorrespondenceDiagnostic };
 export type ArchiveAction = {
   owner: { kind: 'area' | 'project'; source: string; id: string }; expected: string; status: 'todo' | 'in_progress';
 };
@@ -509,14 +509,17 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         open.filter(row => row.status === 'needs_you').map(row => ' ' + row.label + ': ' + row.sentence).join('').slice(0, 250) } };
     } catch (error) {
       if (error instanceof Stop && error.unchanged && nothingWritten()) return { changed: true };
-      diagnose('checklist_' + stage, 'unverified');
+      const diagnostic = error instanceof Stop ? error.diagnostic : undefined;
+      if (diagnostic) diagnose('correspondence_' + diagnostic.stage,
+        diagnostic.code + ' outcome=' + diagnostic.outcome + ' operationId=' + diagnostic.operationId);
+      else diagnose('checklist_' + stage, 'unverified');
       const sentence = error instanceof Stop ? error.sentence : signal.aborted
         ? 'Review stopped before this could be confirmed. Check the effects before trying again.'
         : 'This could not be confirmed. Check the effects before trying again.';
-      if (active) results.set(active.id, { id: active.id, label: active.label, status: 'needs_you', sentence });
-      return { result: { status: 'needs_you', items: [...results.values()], archiveState: stage === 'archive' ? archived ? 'partial' : 'unconfirmed' : 'not_run', ...(archiveHeld ? { archiveHeld: true as const } : {}), sentence: sentence + (stage === 'archive' ? '' : ' The email was not archived.') } };
+      if (active) results.set(active.id, { id: active.id, label: active.label, type: active.type, status: 'needs_you', sentence, ...(diagnostic ? { diagnostic } : {}) });
+      return { archiveSource, result: { status: 'needs_you', items: [...results.values()], archiveState: stage === 'archive' ? archived ? 'partial' : 'unconfirmed' : 'not_run', ...(archiveHeld || diagnostic ? { archiveHeld: true as const } : {}), sentence: sentence + (stage === 'archive' ? '' : ' The email was not archived.') } };
     }
   }
 
-  return { readMail, readRelated, readContactProof, readReplyContext, unsubscribeEvidence: items.unsubscribeEvidence, prepare, execute };
+  return { readMail, readRelated, readContactProof, readReplyContext, unsubscribeEvidence: items.unsubscribeEvidence, inspectCorrespondence: items.inspectCorrespondence, prepare, execute };
 }

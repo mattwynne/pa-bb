@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 
@@ -576,4 +577,61 @@ test('a saved vault stays configured when Obsidian is unavailable at a later sta
     assert.ok(inventoryRoots.includes('Life'), 'GTD reads the saved vault instead of reporting it unset');
     assert.doesNotMatch(JSON.stringify(restarted.harness.inspection.logEntries), /sentinel/);
   } finally { await restarted.harness.lifecycle.dispose(); }
+});
+
+test('Review correspondence preserves the save boundary and reads only the exact project receipt', async () => {
+  const reference = { source: 'one', id: 'Life/Projects/Active/Launch.md' };
+  const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
+  const operationId = randomUUID();
+  const hash = 'a'.repeat(64);
+  const title = 'Synthetic correspondence';
+  const missing = 'SYNTHETIC-PRIVATE-REPLY';
+  let receipt: 'not_saved' | 'uncertain' | 'saved_locally_pending_sync' | null = null;
+  let receiptHash = hash;
+  let linked = false;
+  let saves = 0;
+  const host = createFakePluginHost({ pluginId: 'gtd', settings: {
+    vaultId: 'one/Life', projectsFolder: 'Projects',
+  }, sdk: { plugins: { callRpc: async (args: any) => {
+    if (args.method === 'vaultLocations') return { vaults: [{ id: 'one', root: 'Life', name: 'Life' }], incomplete: false };
+    if (args.method === 'fastmailConversationStatus') {
+      assert.deepEqual(args.input, { url });
+      return { status: 'ok', unread: 0, sender: null, latestAt: null };
+    }
+    assert.equal(args.pluginId, 'obsidian');
+    assert.equal(args.input.vaultId, reference.source);
+    assert.equal(args.input.path, reference.id);
+    if (args.method === 'readSectionLinks') return {
+      hash, incomplete: false, links: linked && args.input.heading === 'Active conversations' ? [{ title, url }] : [],
+    };
+    assert.equal(args.input.operationId, operationId);
+    if (args.method === 'noteEvidence') return { hash: receiptHash, properties: { private: missing }, receipt };
+    assert.equal(args.method, 'addSectionLink');
+    assert.equal(args.input.expectedHash, hash);
+    saves++;
+    throw new experimental_PluginRpcCallError({ code: 'transport_error', message: missing });
+  } } } });
+  await plugin(host.bb);
+  try {
+    const rpc = host.harness.behavior.callRpc;
+    const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
+    const result = await rpc('addCorrespondence', { ...reference, url, title, operationId }, caller);
+    assert.deepEqual(result, { state: 'uncertain', operationId, failure: { stage: 'obsidian_save', code: 'transport_error' },
+      nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' });
+    const inspect = () => rpc('inspectReviewCorrespondence', { ...reference, url, operationId }, caller);
+    await assert.rejects(rpc('inspectReviewCorrespondence', { ...reference, url, operationId }), /Use Inbox Zero/);
+    assert.equal(await inspect(), 'receipt_missing');
+    receipt = 'uncertain';
+    assert.equal(await inspect(), 'receipt_uncertain');
+    receipt = 'saved_locally_pending_sync';
+    assert.equal(await inspect(), 'saved_link_missing');
+    receipt = 'not_saved';
+    assert.equal(await inspect(), 'not_saved');
+    receiptHash = 'b'.repeat(64);
+    assert.equal(await inspect(), 'unavailable');
+    linked = true;
+    assert.equal(await inspect(), 'linked');
+    assert.equal(saves, 1);
+    assert.doesNotMatch(JSON.stringify([result, host.harness.inspection.logEntries]), /SYNTHETIC-PRIVATE-REPLY|T_example/);
+  } finally { await host.harness.lifecycle.dispose(); }
 });

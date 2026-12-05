@@ -199,9 +199,31 @@ async function checkStates({ page, base, artifacts }) {
     })] };
     await list.getByText('Pending', { exact: true }).waitFor();
     await list.getByText('Archive is waiting for the approved follow-up.', { exact: true }).waitFor();
+    const saveReason = 'Obsidian could not confirm the project link save.';
+    const failedLink = { ...cards.trip, conversationId: 'Tfailed', subject: 'Synthetic invoice', status: 'needs_you', card: undefined,
+      result: { status: 'needs_you', archiveHeld: true, archiveState: 'not_run', sentence: saveReason + ' The email was not archived.',
+        items: [{ id: 'i2', label: 'Link conversation to project', status: 'needs_you', sentence: saveReason }] } };
+    snapshot = { ...snapshot, conversations: [...snapshot.conversations, failedLink] };
+    await list.getByText(saveReason, { exact: true }).waitFor();
+    await shot('correspondence-failure');
+    await shot('correspondence-failure', false);
     await shot('state-results');
     await shot('state-results', false);
     await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    const retry = { ...cards.trip, revision: randomUUID(),
+      card: { ...cards.trip.card, items: [cards.trip.card.items[1], { ...cards.trip.card.items[2], required: true, recommended: false }] } };
+    snapshot = session({ current: retry.conversationId, conversations: [retry] });
+    const missing = page.getByText(/Select the previously approved project link/);
+    const approve = page.getByRole('button', { name: 'Apply 1 item and archive', exact: true });
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await missing.waitFor();
+      assert.ok(await approve.isDisabled());
+      const link = page.getByRole('checkbox', { name: 'Link conversation to project' });
+      await link.press('Space');
+      await page.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).waitFor();
+      await link.press('Space');
+    }
     snapshot = session({ counts: { total: 0, finished: 0, automatic: 0, moved: 0, complete: false }, activity: ['discovering'], discovery: 'retrying' });
     await status.filter({ hasText: 'Could not read Screener. Retrying…' }).waitFor();
   } finally {

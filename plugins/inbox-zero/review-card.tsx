@@ -106,6 +106,7 @@ export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }
   const refreshing = row.refresh?.status === 'working';
   const refreshDisabled = busy || refreshing;
   const approvalDisabled = busy || Boolean(row.refresh);
+  const missingRequired = card.items.some(item => item.required && (!item.available || !isOn(item)));
   const replies = [
     ...(card.replies?.sent ?? []).map(message => ({ message, label: 'Sent reply' })),
     ...(card.replies?.drafts ?? []).map(message => ({ message, label: 'Existing draft' })),
@@ -137,13 +138,14 @@ export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }
       </details>}
       {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
       <div className="deck-controls">
-        <button className="deck-primary" disabled={approvalDisabled} onClick={apply}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
+        <button className="deck-primary" disabled={approvalDisabled || missingRequired} onClick={apply}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
         <button disabled={busy || refreshing} onClick={skip}>Skip</button>
         {row.threadId && <button aria-disabled={refreshDisabled} onClick={() => { if (!refreshDisabled) refresh(); }}>
           {refreshing ? 'Refreshing context…' : 'Refresh context'}
         </button>}
       </div>
-      <p className="deck-muted deck-small">{hold ? 'Review holds the archive until follow-up is complete.' : 'Review runs the checked items, then archives the reviewed mail.'} Skip moves this email to the end.</p>
+      <p className="deck-muted deck-small">{missingRequired ? 'Select the previously approved project link to continue.'
+        : hold ? 'Review holds the archive until follow-up is complete.' : 'Review runs the checked items, then archives the reviewed mail.'} Skip moves this email to the end.</p>
     </div>
   </>;
 }

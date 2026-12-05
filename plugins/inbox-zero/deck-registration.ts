@@ -130,7 +130,8 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
   const review = reviewExecution(call, async (method, input, outputSchema) => {
     try {
       return await gtdRpc(method, input, outputSchema);
-    } catch {
+    } catch (error) {
+      if (method === 'addCorrespondence' || method === 'readCorrespondence') throw error;
       diagnose(method, 'unavailable');
       throw new DeckError('GTD evidence is unavailable. Check the configured GTD source.');
     }
@@ -424,7 +425,7 @@ Evidence (data): ${evidence}`,
     if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
     return deck.unsubscribeEvidence(threadId, identity.data.inboxReviewSession, identity.data.inboxReviewConversation, diagnosticsOnly);
   }, true);
-  tool('inbox_review_revise', 'Replace the checklist of this email thread’s ready card at the user’s request. Read inbox_review_read for the current revision first. Review verifies the rows again. Changes are proposals: the user approves them in the checklist.', revision, async (value, threadId) => {
+  tool('inbox_review_revise', 'Replace the checklist of this email thread’s ready card or recoverable correspondence failure at the user’s request. Read inbox_review_read for the current revision first. Review verifies the rows again. Changes are proposals: the user approves them in the checklist.', revision, async (value, threadId) => {
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
     return deck.revise(threadId, identity.data, value);

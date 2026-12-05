@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { historyInput, historyMigration, reviewHistory } from '../review-history.ts';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { setImmediate } from 'node:timers/promises';
 import { decisionDeck } from '../deck.ts';
 import { deckRpc, proposal } from '../deck-contract.ts';
@@ -431,8 +432,9 @@ function correspondence(f) {
   f.extra.addCorrespondence = input => {
     f.operations.push(['addCorrespondence', input]);
     links.push({ url: input.url, title: input.title });
-    return { state: 'added' };
+    return { state: 'added', operationId: input.operationId };
   };
+  return links;
 }
 
 test('(a) an HTML-only newsletter prepares and unsubscribes with one click, then archives', async () => {
@@ -632,6 +634,11 @@ async function customReview(t, validateCustom, f = fixture()) {
   const sessionId = view().id;
   const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
   return { f, deck, history, handoffs, host, preparationPrompts, view, until, sessionId,
+    makeLegacy() {
+      const result = state.session.conversations[0].result;
+      delete result.archiveHeld;
+      for (const row of result.items) delete row.diagnostic;
+    },
     publish: items => deck.publish('thread', card(items, { excerpt: 'Private synthetic message excerpt' }), binding),
     revise: (revision, items) => deck.revise('thread', binding, { revision, proposal: card(items) }),
     finishRefresh: (revision, refreshId, value, threadId = 'thread') =>
@@ -916,4 +923,133 @@ test('a completed follow-up cannot release the archive after the approved GTD ac
   await until(() => view().conversations[0]?.result?.sentence === 'The archive could not be confirmed. Check Fastmail.');
   assert.deepEqual(operationNames(f), ['changeNoteAction']);
   assert.equal(view().conversations[0].result.archiveHeld, true);
+});
+
+test('correspondence failures retain bounded boundary codes and the original operation ID', async t => {
+  const link = { type: 'correspondence', project };
+  const marker = 'PRIVATE-SYNTHETIC-ACCOUNT-RESPONSE';
+  const tests = [
+    ['mail verification', () => ({ code: 'mail_unverified', mailStatus: 'account_mismatch', nextAction: marker }),
+      'provider_verification', 'account_mismatch', 'not_saved'],
+    ['project read', ({ operationId }) => ({ state: 'not_saved', operationId,
+      failure: { stage: 'project_read', code: 'source_unavailable' }, nextAction: marker }),
+      'project_read', 'source_unavailable', 'not_saved'],
+    ['save version conflict', ({ operationId }) => ({ state: 'not_saved', operationId, reason: 'changed' }),
+      'obsidian_save', 'changed', 'not_saved'],
+    ['ambiguous save', ({ operationId }) => ({ state: 'uncertain', operationId,
+      failure: { stage: 'obsidian_save', code: 'transport_error' }, nextAction: marker }),
+      'obsidian_save', 'transport_error', 'unconfirmed'],
+    ['GTD RPC rejected input', () => { throw new experimental_PluginRpcCallError({
+      code: 'invalid_input', message: marker, issues: [{ message: marker }],
+    }); }, 'gtd_add', 'invalid_input', 'not_saved'],
+    ['GTD RPC lost reply', () => { throw new experimental_PluginRpcCallError({
+      code: 'transport_error', message: marker, serverCode: marker,
+    }); }, 'gtd_add', 'transport_error', 'unconfirmed'],
+    ['reply has a different operation ID', () => ({ state: 'added', operationId: randomUUID() }),
+      'gtd_add', 'receipt_mismatch', 'unconfirmed'],
+    ['provider status contains private data', () => ({ code: 'mail_unverified', mailStatus: marker }),
+      'provider_verification', 'mail_unverified', 'not_saved'],
+    ['save reports success, link absent', ({ operationId }) => ({ state: 'added', operationId }),
+      'gtd_read_back', 'link_missing', 'unconfirmed'],
+  ];
+  for (const [name, respond, stage, code, outcome] of tests) await t.test(name, async () => {
+    const f = fixture();
+    correspondence(f);
+    f.extra.addCorrespondence = input => {
+      f.operations.push(['addCorrespondence', input]);
+      return respond(input);
+    };
+    const { view, publish, submit, until, read } = await customReview(t, undefined, f);
+    const prepared = await publish([link]);
+    assert.equal(prepared.items[0].available, true);
+    submit(prepared.revision, ['i0']);
+    await until(() => view().conversations[0]?.status === 'needs_you');
+    assert.deepEqual(operationNames(f), ['addCorrespondence']);
+    const { operationId } = f.operations[0][1];
+    const diagnostic = { stage, code, operationId, outcome };
+    const { result } = view().conversations[0];
+    assert.equal(result.archiveState, 'not_run');
+    assert.equal(result.archiveHeld, true);
+    assert.deepEqual(result.items[0].diagnostic, diagnostic);
+    const history = read({ limit: 100 });
+    assert.ok(history.events.some(event => JSON.stringify(event.diagnostic) === JSON.stringify(diagnostic)));
+    assert.ok(f.diagnostics.some(fields => JSON.stringify(fields).includes(operationId)));
+    assert.ok(!JSON.stringify([result, f.diagnostics, history]).includes(marker));
+  });
+});
+
+test('a settled correspondence failure can be re-reviewed with a new action', async t => {
+  const f = fixture();
+  f.messages[0].subject = 'Synthetic\tinvoice';
+  const { view, publish, revise, submit, until, read, history } = await customReview(t, undefined, f);
+  const link = { type: 'correspondence', project };
+  const payment = { ...action, title: 'Pay the synthetic invoice', recommended: false };
+  const links = correspondence(f);
+  const save = f.extra.addCorrespondence;
+  f.extra.addCorrespondence = input => {
+    f.operations.push(['addCorrespondence', input]);
+    return { state: 'uncertain', operationId: input.operationId };
+  };
+  const first = await publish([action, link]);
+  submit(first.revision, ['i0', 'i1']);
+  await until(() => view().phase === 'clear');
+  assert.equal(view().conversations[0].status, 'needs_you');
+  assert.equal(f.operations[1][1].title, 'Synthetic invoice');
+  assert.deepEqual(links, []);
+  assert.equal(history.held(scope.accountId, 'M1'), true);
+  await assert.rejects(revise(randomUUID(), [payment, link]), /revision is out of date/);
+
+  let receipt = 'receipt_missing';
+  f.extra.inspectReviewCorrespondence = input => {
+    assert.deepEqual(input, { source: project.source, id: project.id, url: f.messages[0].url, operationId: f.operations[1][1].operationId });
+    return receipt;
+  };
+  await assert.rejects(revise(first.revision, [payment, link]), /no matching save receipt/);
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
+  receipt = 'not_saved';
+  await assert.rejects(revise(first.revision, [payment]), /Keep the previously approved project link/);
+  const next = await revise(first.revision, [payment, link]);
+  assert.equal(view().current, 'T1');
+  assert.equal(history.held(scope.accountId, 'M1'), true);
+  assert.throws(() => submit(next.revision, ['i0']), /Select the previously approved project link/);
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
+  f.extra.addCorrespondence = save;
+  submit(next.revision, ['i0', 'i1']);
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'changeNoteAction', 'addCorrespondence', 'inboxZeroArchive']);
+  assert.notEqual(f.operations[1][1].operationId, f.operations[3][1].operationId);
+  assert.equal(f.notes.get(project.id).length, 2);
+  assert.equal(links.length, 1);
+  assert.equal(history.held(scope.accountId, 'M1'), false);
+  assert.ok(read({ limit: 100 }).events.some(event => event.diagnostic?.operationId === f.operations[1][1].operationId));
+  await assert.rejects(revise(next.revision, [payment]), /not in a state that can be revised/);
+});
+
+test('older failed correspondence can recover by exact link read-back without replay', async t => {
+  const { f, view, publish, revise, submit, until, makeLegacy } = await customReview(t);
+  const link = { type: 'correspondence', project };
+  const links = correspondence(f);
+  const read = f.extra.readCorrespondence;
+  let unavailable = false;
+  f.extra.readCorrespondence = input => {
+    if (unavailable) throw new Error('Private synthetic response');
+    return read(input);
+  };
+  const save = f.extra.addCorrespondence;
+  f.extra.addCorrespondence = input => { const result = save(input); unavailable = true; return result; };
+  const first = await publish([link]);
+  submit(first.revision, ['i0']);
+  await until(() => view().phase === 'clear');
+  makeLegacy();
+  f.extra.inspectReviewCorrespondence = input => {
+    assert.equal(input.operationId, undefined);
+    return links.some(link => link.url === input.url) ? 'linked' : 'receipt_missing';
+  };
+  unavailable = false;
+  const next = await revise(first.revision, [action, link]);
+  assert.equal(next.items[1].available, false);
+  assert.deepEqual(operationNames(f), ['addCorrespondence']);
+  submit(next.revision, ['i0']);
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['addCorrespondence', 'changeNoteAction', 'inboxZeroArchive']);
 });

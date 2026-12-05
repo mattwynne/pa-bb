@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { correspondenceDiagnostic, rpcFailure, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
 import type { ChecklistItem } from './deck-contract.ts';
 
 // Rows backed by other plugins' Inbox-Zero-only RPCs: verify while preparing, then a conditional write with read-back.
@@ -20,10 +21,12 @@ export class Stop extends Error {
   readonly sentence: string;
   /** True when this write definitely did not happen. */
   readonly unchanged: boolean;
-  constructor(sentence: string, unchanged = false) {
+  readonly diagnostic?: CorrespondenceDiagnostic;
+  constructor(sentence: string, unchanged = false, diagnostic?: CorrespondenceDiagnostic) {
     super(sentence);
     this.sentence = sentence;
     this.unchanged = unchanged;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -34,7 +37,22 @@ const contactAddressState = z.object({ sender: z.email(), target: z.object({ nam
 const contactAddressOutcome = z.object({ state: z.enum(['changed', 'confirmed', 'already_present', 'failed', 'uncertain']) });
 const links = z.object({ links: z.array(z.object({ url: z.string() })) });
 const correspondence = z.object({ active: links, archived: links, snoozed: links });
-const added = z.object({ state: z.string().optional(), code: z.string().optional() });
+const added = z.union([
+  z.object({ state: z.literal('already_linked') }),
+  z.object({ state: z.literal('added'), operationId: z.uuid() }),
+  z.object({ state: z.enum(['uncertain', 'not_saved']), operationId: z.uuid(),
+    reason: z.enum(['changed', 'invalid_section']).optional(),
+    failure: correspondenceDiagnostic.pick({ stage: true, code: true }).optional() }),
+  z.object({ code: z.enum(['unsupported', 'invalid_section', 'mail_unverified']), mailStatus: z.unknown() }),
+]);
+const verificationFailure = z.enum(['unsupported', 'account_missing', 'account_mismatch', 'not_found', 'incomplete', 'unavailable']);
+const inspection = z.enum(['linked', 'not_saved', 'receipt_missing', 'receipt_uncertain', 'saved_link_missing', 'unavailable']);
+
+export function correspondenceProject(item: ChecklistItem) {
+  if (item.type === 'correspondence') return item.project;
+  if (item.type === 'custom' && item.operation.kind === 'link_conversation') return item.operation.project;
+}
+
 const inspect = z.object({ candidate: z.union([z.object({ listId: z.string(), listName: z.string().optional(),
   method: z.enum(['one_click', 'web', 'mailto']), fingerprint: hash }),
   z.object({ method: z.literal('website_review'), fingerprint: hash })]).nullable(), reason: z.string(),
@@ -222,13 +240,46 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
     switch (item.type) {
       case 'correspondence': {
         const reference = { source: item.project.source, id: item.project.id };
-        const result = await ports.gtd('addCorrespondence', { ...reference, url: context.url, title: context.subject.trim() || '(no subject)',
-          operationId: randomUUID() }, added);
-        if (result.code || result.state === 'not_saved') throw new Stop('GTD did not link the conversation. Check the project correspondence.', true);
-        if (result.state !== 'added' && result.state !== 'already_linked') throw new Stop('The project link could not be confirmed. Check the project before trying again.');
-        const after = await ports.gtd('readCorrespondence', reference, correspondence);
+        const operationId = randomUUID();
+        const stop = (stage: CorrespondenceDiagnostic['stage'], code: CorrespondenceDiagnostic['code'],
+          sentence: string, outcome: CorrespondenceDiagnostic['outcome'] = 'unconfirmed'): never => {
+          throw new Stop(sentence, false, { stage, code, operationId, outcome });
+        };
+        // Mail metadata can include folded subjects or other control characters that the save RPC rejects.
+        const title = context.subject.replace(/[\x00-\x1f\x7f]+/g, ' ').trim() || '(no subject)';
+        const result = await ports.gtd('addCorrespondence', { ...reference, url: context.url, title, operationId }, added)
+          .catch(error => {
+            const code = rpcFailure(error);
+            const rejected = code === 'invalid_input' || code === 'unknown_method';
+            return stop('gtd_add', code, rejected
+              ? 'GTD rejected the project link request before saving.'
+              : 'GTD did not return a confirmation for the project link.', rejected ? 'not_saved' : 'unconfirmed');
+          });
+        if ('code' in result) {
+          if (result.code === 'mail_unverified') {
+            stop('provider_verification', verificationFailure.safeParse(result.mailStatus).data ?? 'mail_unverified',
+              'Fastmail could not verify the conversation for GTD. Check the connected mailbox and the original email.', 'not_saved');
+          }
+          stop('project_read', result.code, result.code === 'invalid_section'
+            ? 'The GTD correspondence section is incomplete or full. Check the project note.'
+            : 'GTD could not use the conversation link from Fastmail.', 'not_saved');
+        }
+        if ('operationId' in result && result.operationId !== operationId)
+          stop('gtd_add', 'receipt_mismatch', 'GTD returned a receipt for a different operation.');
+        if ('state' in result && (result.state === 'not_saved' || result.state === 'uncertain')) {
+          const { state, reason, failure } = result;
+          stop(failure?.stage ?? 'obsidian_save', failure?.code ?? reason ?? state,
+            state === 'uncertain' ? 'Obsidian could not confirm the project link save.'
+              : failure?.stage === 'project_read' ? 'GTD could not read the project note before saving.'
+                : reason === 'changed' ? 'The project note changed before Obsidian saved the link.'
+                  : reason === 'invalid_section' ? 'Obsidian could not edit the project’s correspondence section.'
+                    : 'Obsidian reported that the project link was not saved.',
+            state === 'uncertain' ? 'unconfirmed' : 'not_saved');
+        }
+        const after = await ports.gtd('readCorrespondence', reference, correspondence)
+          .catch(error => stop('gtd_read_back', rpcFailure(error), 'GTD could not read the project after the link request.'));
         if (!Object.values(after).some(section => section.links.some(link => link.url === context.url)))
-          throw new Stop('The project link could not be read back. Check the project before trying again.');
+          stop('gtd_read_back', 'link_missing', 'GTD could not find the exact link in the project after saving.');
         return { sentence: 'Linked to ' + item.project.title + '.' };
       }
       case 'route': {
@@ -279,5 +330,11 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
       }
     }
   }
-  return { verify, run, unsubscribeEvidence };
+  async function inspectCorrespondence(item: ChecklistItem, url: string, operationId?: string) {
+    const project = correspondenceProject(item)!;
+    return ports.gtd('inspectReviewCorrespondence', { source: project.source, id: project.id, url,
+      ...(operationId ? { operationId } : {}) }, inspection).catch(() => 'unavailable' as const);
+  }
+
+  return { verify, run, inspectCorrespondence, unsubscribeEvidence };
 }

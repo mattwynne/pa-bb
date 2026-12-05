@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import type { automaticArchive, mailbox, Proposal, refresh, refreshedRevision, ReplyContext, revision, skip, submission, View } from './deck-contract.ts';
+import type { automaticArchive, ChecklistItem, mailbox, Proposal, refresh, refreshedRevision, ReplyContext, revision, skip, submission, View } from './deck-contract.ts';
 import { preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
 import type { ArchiveAction, ContactProof, ItemResult, MailSnapshot, MailTarget, PreparedItem, reviewExecution } from './review-execution.ts';
+import { correspondenceProject } from './review-items.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
@@ -15,6 +16,11 @@ type Preparation = { source: MailSnapshot; contact?: ContactProof; replies: Repl
 type RefreshRequest = { id: string; requestedAt: number };
 type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
   { status: 'sent'; preparation: Preparation; emailIds: string[] })) | { status: 'failed'; message: string };
+type CorrespondenceRecovery = {
+  item: ChecklistItem;
+  linked: boolean;
+  completed: ChecklistItem[];
+};
 type Conversation = {
   conversationId: string; subject: string; emailIds: string[]; status: Status; round: number;
   startingIds?: string[]; screened?: number; moved?: number;
@@ -23,7 +29,7 @@ type Conversation = {
   replies?: ReplyContext; refresh?: ContextRefresh;
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
   apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true };
-  approvedRequestId?: string; result?: Result; archiveThread?: true; notice?: string; detail?: string;
+  approvedRequestId?: string; result?: Result; recovery?: CorrespondenceRecovery; archiveThread?: true; notice?: string; detail?: string;
 };
 type Cleanup = { archived: number; archives: z.infer<typeof automaticArchive>[]; ambiguous: number; blocked: number; uncertain: number; issue?: string };
 type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolean };
@@ -65,7 +71,39 @@ const isOpen = (item: Conversation) => openStatuses.includes(item.status);
 const changedNotice = 'The email or related mail changed. Review prepared the card again.';
 type Task = { controller: AbortController; done: Promise<void> };
 
-export function decisionDeck(store: { read(): DeckState; save(state: DeckState): void; held?(accountId: string, emailId: string): boolean;
+function sameCorrespondence(a: ChecklistItem, b: ChecklistItem) {
+  const first = correspondenceProject(a);
+  const second = correspondenceProject(b);
+  return first !== undefined && first.source === second?.source && first.id === second.id;
+}
+
+const rowRequired = (item: ChecklistItem, recovery?: CorrespondenceRecovery) =>
+  recovery && !recovery.linked && sameCorrespondence(item, recovery.item);
+
+function sameProposal(a: ChecklistItem, b: ChecklistItem) {
+  if (sameCorrespondence(a, b)) return true;
+  return isDeepStrictEqual({ ...a, recommended: false }, { ...b, recommended: false });
+}
+
+function needsCorrespondenceHold(item: Conversation) {
+  return item.status === 'needs_you' && item.result?.archiveState === 'not_run' &&
+    item.items?.some(row => correspondenceProject(row.item) &&
+      item.result?.items.some(result => result.id === row.id && result.status === 'needs_you'));
+}
+
+function failedCorrespondence(item: Conversation) {
+  if (item.result?.archiveState !== 'not_run' || !item.source) return;
+  const unfinished = item.result.items.filter(row => row.status !== 'done');
+  if (unfinished.length !== 1 || unfinished[0].status !== 'needs_you') return;
+  const failed = item.items?.find(row => row.id === unfinished[0].id);
+  if (!failed || !correspondenceProject(failed.item)) return;
+  // Manual follow-ups have separate completion and archive handling.
+  return { failed, diagnostic: unfinished[0].diagnostic,
+    completed: (item.items ?? []).filter(row => item.result?.items.some(result => result.id === row.id &&
+      result.status === 'done')).map(row => row.item) };
+}
+
+export function decisionDeck(store: { read(): DeckState; save(state: DeckState): void; held?(accountId: string, emailId: string, exceptSession?: string): boolean;
   completeDetached?(threadId: string, sessionId: string, conversationId: string, revision: string, rowId: string): boolean;
 }, ports: DeckPorts) {
   let disposed = false;
@@ -152,10 +190,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           ...(item.proposal.area ? { area: item.proposal.area } : {}),
           ...(item.proposal.project ? { project: item.proposal.project } : {}),
           ...(item.replies ? { replies: item.replies } : {}),
-          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, item }) =>
+          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, item: entry }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
-              ...(item.type === 'custom' && item.operation.kind === 'follow_up' ? { blocksArchive: item.operation.blocksArchive } : {}),
-              ...(preview ? { preview } : {}), ...(action ? { action } : {}) })),
+              ...(entry.type === 'custom' && entry.operation.kind === 'follow_up' ? { blocksArchive: entry.operation.blocksArchive } : {}),
+              ...(preview ? { preview } : {}), ...(action ? { action } : {}),
+              ...(rowRequired(entry, item.recovery) ? { required: true as const } : {}) })),
         } } : {}),
         ...(item.refresh ? { refresh: item.refresh.status === 'failed' ? item.refresh : { status: 'working' as const } } : {}),
         ...(item.result && item.revision ? { revision: item.revision } : {}),
@@ -214,6 +253,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   /** Choose the mailbox. A different mailbox ends this review once any running write settles. The same mailbox checks for new mail when clear. */
   async function start(input: Mailbox) {
     const prior = read().session;
+    // Preserve holds for failures recorded before Review captured correspondence receipts.
+    if (prior?.conversations.some(item => !item.result?.archiveHeld && needsCorrespondenceHold(item))) {
+      update(state => {
+        for (const item of state.session!.conversations)
+          if (needsCorrespondenceHold(item)) item.result!.archiveHeld = true;
+      });
+    }
     if (prior && isDeepStrictEqual(prior.mailbox, input) && prior.phase !== 'switching') {
       if (prior.phase === 'clear') {
         update(state => {
@@ -255,13 +301,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const item = lookup(session, input.conversationId);
       if (session.phase !== 'active' || item?.status !== 'ready' || item.revision !== input.revision || !item.items || item.refresh || verifying.has(input.revision))
         throw new DeckError('This card changed. Review the current checklist before applying it.');
-      if (item.emailIds.some(emailId => store.held?.(session.mailbox.accountId, emailId)))
-        throw new DeckError('An earlier review is holding this archive for a pending follow-up. Open its email thread.');
+      if (item.emailIds.some(emailId => store.held?.(session.mailbox.accountId, emailId, item.recovery ? session.id : undefined)))
+        throw new DeckError('An earlier review is holding this archive until an approved step is confirmed. Open its email thread.');
       const rows = new Map(item.items.map(row => [row.id, row]));
       const selected = [...new Set(input.selected)];
       if (selected.some(id => !rows.get(id)?.available || rows.get(id)?.type === 'custom' && rows.get(id)?.validation !== 'verified') ||
           selected.some(id => rows.get(id)!.requires && !selected.some(other => rows.get(other)!.type === rows.get(id)!.requires)))
         throw new DeckError('These items cannot be applied together.');
+      if (item.recovery && !item.recovery.linked &&
+          !selected.some(id => sameCorrespondence(rows.get(id)!.item, item.recovery!.item)))
+        throw new DeckError('Select the previously approved project link before applying this checklist.');
       item.status = 'applying';
       item.approvedRequestId = input.requestId;
       item.apply = { requestId: input.requestId, selected, queuedAt: Date.now() };
@@ -299,16 +348,21 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   async function verify(threadId: string, sessionId: string, conversationId: string, value: Proposal, revision?: string, refreshId?: string) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    const expected = revision ? 'ready' : 'preparing';
+    if (revision && item?.revision !== revision)
+      throw new DeckError('This revision is out of date. Read the current card.');
+    const failed = revision && !refreshId && item?.status === 'needs_you' ? failedCorrespondence(item) : undefined;
+    const expected = failed ? 'needs_you' : revision ? 'ready' : 'preparing';
     const requested = item?.refresh;
     const refreshing = requested?.status === 'sent' && requested.id === refreshId ? requested : undefined;
     // Owner corrections already in flight may finish before a queued refresh is dispatched.
     const matchesCard = (current: Conversation) => current.status === expected && current.revision === revision &&
       (refreshId ? current.refresh?.status === 'sent' && current.refresh.id === refreshId
         : !current.refresh || current.refresh.status === 'queued');
-    const source = refreshing?.preparation.source ?? item?.source;
-    if (!item || !source || !matchesCard(item) || (item.threadId && item.threadId !== threadId))
-      throw new DeckError(revision ? 'This revision is no longer available for this update. Read the current card.' : 'This thread does not have an active preparation.');
+    let source = refreshing?.preparation.source ?? item?.source;
+    if (!item || !source || !matchesCard(item) || (item.threadId && item.threadId !== threadId)) {
+      if (requested || refreshId) throw new DeckError('This revision is unavailable for that update while context is refreshing.');
+      throw new DeckError(revision ? 'This card is not in a state that can be revised. Check its current result.' : 'This thread does not have an active preparation.');
+    }
     const nextRevision = randomUUID();
     const lock = revision ?? sessionId + '/' + conversationId;
     if (verifying.has(lock)) throw new DeckError('This checklist is already being verified.');
@@ -316,9 +370,44 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     try {
       if (!await ports.matches(threadId, sessionId, conversationId)) throw new DeckError('This is not the current review thread.');
       const mail = target(session, item, refreshing?.emailIds);
+      let recovery = item.recovery;
+      if (failed) {
+        if (session.phase === 'switching') throw new DeckError('Review is switching mailboxes.');
+        const checked = await ports.review.inspectCorrespondence(failed.failed.item, source.mail.message.url, failed.diagnostic?.operationId);
+        if (checked !== 'linked' && checked !== 'not_saved' &&
+            !(failed.diagnostic?.outcome === 'not_saved' && checked === 'receipt_missing')) {
+          const reason = checked === 'receipt_missing' ? 'There is no matching save receipt or project link.'
+            : checked === 'receipt_uncertain' ? 'The Obsidian save receipt is still uncertain.'
+              : checked === 'saved_link_missing' ? 'The receipt records a save, but the exact link is missing.'
+                : 'Review could not check the project link and its receipt.';
+          throw new DeckError(reason + ' Reconcile the project link in Obsidian before revising this checklist.');
+        }
+        const emailIds = await members(session, item);
+        if (!isDeepStrictEqual(emailIds, item.emailIds))
+          throw new DeckError('The reviewed messages changed. Open the original conversation before filing it.');
+        source = await ports.review.readMail(mail);
+        if (!isDeepStrictEqual(source.sources, item.source?.sources))
+          throw new DeckError('The email changed after approval. Open the original conversation before filing it.');
+        recovery = { item: failed.failed.item, linked: checked === 'linked',
+          completed: [...(recovery?.completed ?? []), ...failed.completed] };
+      }
+      if (recovery && !recovery.linked && !value.items.some(row => sameCorrespondence(row, recovery!.item)))
+        throw new DeckError('Keep the previously approved project link in the revised checklist.');
+
       const contact = refreshing ? refreshing.preparation.contact : item.contact;
       const replies = refreshing?.preparation.replies ?? item.replies;
       const items = await ports.review.prepare(mail, source, value, contact, replies);
+      if (recovery) for (const row of items) {
+        if (recovery.completed.some(done => sameProposal(row.item, done)) ||
+            recovery.linked && sameCorrespondence(row.item, recovery.item)) {
+          row.available = false;
+          row.problem = 'This effect was already confirmed.';
+        }
+        if (row.item.type === 'custom' && row.item.operation.kind === 'follow_up') {
+          row.available = false;
+          row.problem = 'Review is still reconciling the previously approved checklist.';
+        }
+      }
       const customRows = items.filter(row => row.type === 'custom');
       if (customRows.length) {
         const decisions = await ports.validateCustom?.(session.projectId, nextRevision, mail, source, customRows);
@@ -332,14 +421,23 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }
       }
       const sender = value.sender && value.sender.address.toLowerCase() === source.mail.sender?.toLowerCase() ? value.sender : undefined;
-      return edit(sessionId, conversationId, (current, session) => {
-        if (session.phase !== 'active' || !matchesCard(current) || !isDeepStrictEqual(current.source, item.source))
+      const verifiedSource = source;
+      const saved = edit(sessionId, conversationId, (current, session) => {
+        if ((session.phase !== 'active' && !(failed && session.phase === 'clear')) || !matchesCard(current) || !isDeepStrictEqual(current.source, item.source))
           throw new DeckError('This card changed. Read it again.');
         if (refreshing) {
           applyMembership(current, refreshing.emailIds);
           Object.assign(current, { source, contact, replies });
-          current.subject = source.mail.message.subject;
+          current.subject = verifiedSource.mail.message.subject;
           delete current.refresh;
+        }
+        if (failed && recovery) {
+          current.source = verifiedSource;
+          current.recovery = recovery;
+          current.round = session.round;
+          current.result!.archiveHeld = true;
+          session.phase = 'active';
+          session.conversations = [current, ...session.conversations.filter(row => row !== current)];
         }
         current.threadId = threadId;
         current.proposal = { ...value, sender };
@@ -351,6 +449,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return { saved: true, revision: current.revision,
           items: items.map(({ id, label, available, problem }) => ({ id, label, available, ...(problem ? { problem } : {}) })) };
       });
+      if (failed) wake();
+      return saved;
     } finally {
       verifying.delete(lock);
     }
@@ -426,7 +526,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (session?.mailbox.accountId !== accountId) return false;
     if (session.phase === 'active' && session.discovery.total === null && mailboxIds.includes(session.mailbox.mailboxId)) return true;
     const item = session.conversations.find(row => row.conversationId === conversationId || row.emailIds.includes(emailId));
-    return Boolean(item && (item.result?.archiveHeld || item.status === 'applying' || session.phase === 'active' && isOpen(item)));
+    return Boolean(item && (item.result?.archiveHeld || needsCorrespondenceHold(item) || item.status === 'applying' || session.phase === 'active' && isOpen(item)));
   }
 
   // Discovery -------------------------------------------------------------
@@ -436,6 +536,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     for (const row of rows) {
       if (seen.has(row.emailId)) continue;
       let item = lookup(session, row.conversationId);
+      if (item?.result?.archiveHeld) continue;
       if (item && item.round !== session.round) {
         // A conversation left for the owner stays in Results unless new mail arrives in it.
         if ((item.status === 'needs_you' || item.status === 'blocked') && item.emailIds.includes(row.emailId)) continue;
@@ -802,6 +903,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       if (!host.archived && (host.busy || host.pending.length) || verifying.has(item.revision!)) return;
       const emailIds = await members(session, item);
+      if (item.recovery && !isDeepStrictEqual(emailIds, item.emailIds)) {
+        refreshFailed(session, item, request, 'source_changed', 'The reviewed messages changed. Open the conversation before filing it.');
+        return;
+      }
       const mail = target(session, item, emailIds);
       const context = emailIds.length ? await preparation(session, mail, await ports.review.readMail(mail)) : undefined;
       if (!await ports.matches(threadId, session.id, item.conversationId) || !await ports.reopen(threadId))
@@ -852,8 +957,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       // Review restarted during writes. Never replay them.
       edit(session.id, conversationId, live => {
         live.status = 'needs_you';
-        const held = live.items?.some(row => apply.selected.includes(row.id) && row.item.type === 'custom' &&
-          row.item.operation.kind === 'follow_up' && row.item.operation.blocksArchive);
+        const held = live.result?.archiveHeld || live.items?.some(row => apply.selected.includes(row.id) &&
+          (correspondenceProject(row.item) || row.item.type === 'custom' &&
+          row.item.operation.kind === 'follow_up' && row.item.operation.blocksArchive));
         live.result = { status: 'needs_you', items: [], ...(held ? { archiveHeld: true as const } : {}),
           sentence: 'Review restarted while applying this checklist. Check its effects before doing anything else.' };
       });
@@ -883,12 +989,27 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if ('changed' in checked) {
         if (apply.resumeArchive) return keepArchiveHeld('The conversation changed. Open the original before archiving.');
         edit(session.id, conversationId, live => {
+          if (live.recovery) {
+            live.status = 'ready';
+            delete live.apply;
+            live.notice = 'The email or related evidence changed. Check the conversation before filing it.';
+            return;
+          }
           if (checked.emailIds) applyMembership(live, checked.emailIds);
           if (live.status === 'applying') reprepare(live);
         });
         return;
       }
       const selected = (item.items ?? []).filter(row => apply.selected.includes(row.id));
+      if (item.recovery?.linked &&
+          await ports.review.inspectCorrespondence(item.recovery.item, checked.snapshot.mail.message.url) !== 'linked') {
+        edit(session.id, conversationId, live => {
+          live.status = 'ready';
+          delete live.apply;
+          live.notice = 'Review could not verify the previously approved project link. Check GTD before applying.';
+        });
+        return;
+      }
       edit(session.id, conversationId, live => { live.apply!.started = true; live.source = checked.snapshot; });
       const outcome = await ports.review.execute(target(session, item), checked.snapshot, selected, controller.signal, async custom => {
         if (!item.threadId || !await ports.matches(item.threadId, session.id, conversationId) ||
@@ -914,10 +1035,18 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
           if (live.status === 'done' && live.threadId) live.archiveThread = true;
           return;
         }
-        if ('changed' in outcome) return reprepare(live);
+        if ('changed' in outcome) {
+          if (!item.recovery) return reprepare(live);
+          live.status = 'ready';
+          delete live.apply;
+          live.notice = 'The approved checklist could not be applied because its evidence changed.';
+          return;
+        }
         if (outcome.archiveSource) live.source = outcome.archiveSource;
         if (outcome.archiveAction) live.archiveAction = outcome.archiveAction;
-        live.result = outcome.result;
+        live.result = item.recovery && outcome.result.archiveState !== 'confirmed'
+          ? { ...outcome.result, archiveHeld: true } : outcome.result;
+        if (outcome.result.archiveState === 'confirmed') delete live.recovery;
         live.status = outcome.result.status;
         delete live.apply;
         if (outcome.result.status === 'done' && live.threadId) live.archiveThread = true;
@@ -929,8 +1058,9 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
         edit(session.id, conversationId, live => {
           if (live.status !== 'applying') return;
           live.status = 'needs_you';
-          const held = live.items?.some(row => apply.selected.includes(row.id) && row.item.type === 'custom' &&
-            row.item.operation.kind === 'follow_up' && row.item.operation.blocksArchive);
+          const held = live.result?.archiveHeld || live.items?.some(row => apply.selected.includes(row.id) &&
+          (correspondenceProject(row.item) || row.item.type === 'custom' &&
+            row.item.operation.kind === 'follow_up' && row.item.operation.blocksArchive));
           live.result = { status: 'needs_you', items: [], ...(held ? { archiveHeld: true as const } : {}), sentence: 'The outcome could not be confirmed. Check its effects before doing anything else.' };
         });
       } catch { /* The review was replaced. */ }

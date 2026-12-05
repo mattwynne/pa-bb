@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceAdd, correspondenceAddResult, correspondenceChange, correspondenceChangeResult, correspondenceReceipt, correspondenceRefresh, reference } from '../contract.ts';
+import { correspondenceAdd, correspondenceAddResult, correspondenceChange, correspondenceChangeResult, correspondenceFailure, correspondenceReceipt, correspondenceRefresh, reference } from '../contract.ts';
 import { correspondenceDate, correspondenceLink, linkLimit, lookupCorrespondence, mailProvider, returnDate, type MailStatus, type projectCorrespondence } from './correspondence.ts';
 import { safeError } from './model.ts';
 
@@ -22,7 +22,7 @@ export type CorrespondenceWrite = Reference & { expectedHash: string; operationI
   { kind: 'snooze' | 'reschedule'; urls: string[]; returnDate: string } |
   { kind: 'unsnooze'; urls: string[] }
 );
-type SaveResult = z.infer<typeof correspondenceReceipt>;
+type SaveResult = z.infer<typeof correspondenceReceipt> & { failure?: z.infer<typeof correspondenceFailure> };
 export const correspondenceToolNames = ['gtd_list_correspondence', 'gtd_open_correspondence', 'gtd_archive_correspondence', 'gtd_add_correspondence',
   'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence'] as const;
 export const conversationId = (url: string) => createHash('sha256').update(url).digest('hex');
@@ -114,9 +114,16 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
   };
   const add = async (input: z.infer<typeof correspondenceAdd>, signal: AbortSignal): Promise<z.infer<typeof correspondenceAddResult>> => {
     if (!mailProvider(input.url)) return { code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
-    const { hash, correspondence } = await ports.read(input, signal);
+    let current: SavedConversations;
+    try { current = await ports.read(input, signal); }
+    catch (error) {
+      const safe = safeError(error, signal);
+      return { state: 'not_saved', operationId: input.operationId, outcome: 'not_saved',
+        failure: { stage: 'project_read', code: safe.code }, nextAction: 'Check the project note in Obsidian before approving another write.' };
+    }
+    const { hash, correspondence } = current;
     if (input.expectedHash && input.expectedHash !== hash) return { state: 'not_saved', operationId: input.operationId,
-      outcome: 'not_saved', nextAction: 'Review the current correspondence before approving another write.' };
+      outcome: 'not_saved', reason: 'changed', nextAction: 'Review the current correspondence before approving another write.' };
     const existing = savedLinks(correspondence).find(link => link.url === input.url);
     if (existing) return { state: 'already_linked', status: existing.status, conversationId: existing.conversationId };
     const status = input.status ?? 'active';
@@ -130,7 +137,7 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     const result = await ports.write({ ...input, kind: 'add', status, expectedHash: hash }, signal);
     if (result.outcome === 'saved_locally_pending_sync') return { state: 'added', status, conversationId: conversationId(input.url), ...result };
-    if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId,
+    if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId, failure: result.failure,
       nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' };
     return { state: 'not_saved', ...result, nextAction: result.reason === 'changed'
       ? 'List the project correspondence again. The note changed.' : 'Check the correspondence sections in Obsidian.' };

@@ -138,11 +138,17 @@ export const correspondenceAdd = reference.extend({
 });
 const savedConversationStatus = z.enum(['active', 'archived', 'snoozed']);
 const savedConversationId = z.string().regex(/^[0-9a-f]{64}$/);
+export const correspondenceFailure = z.object({
+  stage: z.enum(['project_read', 'obsidian_save']),
+  code: z.enum(['forbidden', 'not_found', 'conflict', 'invalid', 'invalid_json', 'invalid_input', 'handler_error', 'invalid_output',
+    'non_json_result', 'unknown_method', 'transport_error', 'invalid_response', 'unknown_error', 'receipt_mismatch', 'cancelled', 'source_unavailable', 'invalid_source',
+    'invalid_configuration', 'unconfigured', 'incompatible', 'cursor_expired', 'capacity']),
+});
 export const correspondenceAddResult = z.union([
   z.object({ state: z.literal('already_linked'), status: savedConversationStatus, conversationId: savedConversationId }),
   correspondenceReceipt.extend({ state: z.literal('added'), status: savedConversationStatus, conversationId: savedConversationId }),
-  z.object({ state: z.literal('uncertain'), operationId: z.uuid(), nextAction: z.string() }),
-  correspondenceReceipt.extend({ state: z.literal('not_saved'), nextAction: z.string() }),
+  z.object({ state: z.literal('uncertain'), operationId: z.uuid(), nextAction: z.string(), failure: correspondenceFailure.optional() }),
+  correspondenceReceipt.extend({ state: z.literal('not_saved'), nextAction: z.string(), failure: correspondenceFailure.optional() }),
   z.object({ code: z.enum(['unsupported', 'invalid_section', 'mail_unverified']), mailStatus: z.string().optional(), nextAction: z.string() }),
 ]);
 export const archiveSearchQuery = z.string().trim().min(1).max(1500).refine(value => !value.includes('\0'));
@@ -183,6 +189,10 @@ export const rpcContract = defineRpcContract({
   findArchivedMail: { input: z.object({ query: archiveSearchQuery }).strict(), output: archiveMailMatches },
   verifyArchivedMail: { input: archiveMailSelection, output: archiveMailVerification },
   addCorrespondence: { input: correspondenceAdd, output: correspondenceAddResult },
+  inspectReviewCorrespondence: {
+    input: reference.extend({ url: correspondenceAdd.shape.url, operationId: z.uuid().optional() }),
+    output: z.enum(['linked', 'not_saved', 'receipt_missing', 'receipt_uncertain', 'saved_link_missing', 'unavailable']),
+  },
   readCorrespondence: { input: reference, output: projectCorrespondence },
   readCorrespondenceStatus: { input: reference, output: correspondenceStatus },
   refreshCorrespondence: { input: reference, output: correspondenceRefresh },

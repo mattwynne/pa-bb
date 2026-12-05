@@ -393,6 +393,11 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     return (await this.readCorrespondenceVersion(input, signal)).correspondence;
   }
 
+  async correspondenceReceipt({ source, id, operationId }: { source: string; id: string; operationId: string }, signal: AbortSignal) {
+    const { vaultId, path } = this.projectSection(source, id, correspondenceSections.active);
+    return noteEvidence.parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId, path, operationId }, signal));
+  }
+
   async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal) {
     const receipt = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
     if ('urls' in input) {

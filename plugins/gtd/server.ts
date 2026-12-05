@@ -9,7 +9,7 @@ import { editRelationships, isPersonNotePath, parseRelationships } from './core/
 import { projectAreas } from './core/area-presentation.ts';
 import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from './core/correspondence.ts';
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
-import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
+import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, peopleResolveInput, personAvatar, personPage, personReference } from './person-contract.ts';
@@ -84,7 +84,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
     braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
   });
-  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'standard_read' | 'standard_save' | 'watch' | 'next_action_read' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
+  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'standard_read' | 'standard_save' | 'watch' | 'next_action_read' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_recovery' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
     const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
       'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
     bb.log.warn(`GTD ${stage} ${safe}`);
@@ -788,14 +788,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const stage = input.kind === 'archive' ? 'correspondence_archive' : input.kind === 'add' ? 'correspondence_add' : 'correspondence_snooze';
       try {
         const result = await backend.writeCorrespondence(input, signal);
-        if (result.operationId !== input.operationId) throw new Error('Obsidian returned a different operation receipt.');
+        if (result.operationId !== input.operationId) {
+          diagnose(stage, 'receipt_mismatch');
+          return { operationId: input.operationId, outcome: 'uncertain' as const,
+            failure: { stage: 'obsidian_save' as const, code: 'receipt_mismatch' as const } };
+        }
         if (result.outcome !== 'saved_locally_pending_sync') diagnose(stage, result.reason ?? result.outcome);
         return result;
       } catch (error) {
-        const safe = safeError(error, signal);
-        diagnose(stage, safe.code);
-        if (safe.code === 'invalid_source') throw safe;
-        return { operationId: input.operationId, outcome: 'uncertain' as const };
+        const code = error instanceof experimental_PluginRpcCallError ? error.code :
+          error instanceof z.ZodError ? 'invalid_output' : safeError(error, signal).code;
+        diagnose(stage, code);
+        return { operationId: input.operationId, outcome: 'uncertain' as const,
+          failure: { stage: 'obsidian_save' as const, code } };
       } finally { invalidate(); }
     }),
   };
@@ -1376,6 +1381,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       }
     },
     addCorrespondence: (input, context) => mailActions.add(input, context.experimental_signal),
+    async inspectReviewCorrespondence({ url, operationId, ...input }, context) {
+      const caller = context.experimental_caller;
+      if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
+        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use Inbox Zero Review for this receipt check.' });
+      const signal = context.experimental_signal;
+      try {
+        const selection = await configured('projectsFolder');
+        const backend = backendFor(selection);
+        const { hash, correspondence } = await backend.readCorrespondenceVersion(input, signal);
+        const present = Object.values(correspondence).some(section => section.links.some(link => link.url === url));
+        const evidence = operationId && !present ? await backend.correspondenceReceipt({ ...input, operationId }, signal) : undefined;
+        if ((await configured('projectsFolder')).key !== selection.key || evidence && evidence.hash !== hash) return 'unavailable';
+        if (present) return 'linked';
+        if (Object.values(correspondence).some(section => section.incomplete)) return 'unavailable';
+        if (evidence?.receipt === 'not_saved') return 'not_saved';
+        if (evidence?.receipt === 'uncertain') return 'receipt_uncertain';
+        if (evidence?.receipt === 'saved_locally_pending_sync') return 'saved_link_missing';
+        return 'receipt_missing';
+      } catch (error) {
+        diagnose('correspondence_recovery', safeError(error, signal).code);
+        return 'unavailable';
+      }
+    },
     readCorrespondence: (input, context) => readCorrespondence(input, context.experimental_signal),
     refreshCorrespondence: (input, context) => mailActions.refresh(input, context.experimental_signal),
     changeCorrespondenceSnooze: ({ url, change, ...input }, context) =>

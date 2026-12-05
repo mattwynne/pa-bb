@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { DeckState } from './deck.ts';
+import { correspondenceDiagnostic, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
 import type { PreparedItem } from './review-execution.ts';
 
 export const historyInput = z.strictObject({
@@ -44,6 +45,8 @@ type ReviewEvent = {
   intent?: string;
   operation?: string;
   blocksArchive?: boolean;
+  diagnostic?: CorrespondenceDiagnostic;
+  archiveState?: 'confirmed' | 'unconfirmed' | 'partial' | 'not_run';
 };
 
 function rowKey(row: PreparedItem) {
@@ -84,9 +87,9 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     WHERE session=? AND conversation=? AND revision=? AND row_id=? AND thread=?`);
   const blocker = db.prepare(`SELECT 1 FROM iz_review_follow_ups
     WHERE session=? AND conversation=? AND revision=? AND blocks=1 AND state!='done' LIMIT 1`);
-  const getHold = db.prepare('SELECT 1 FROM iz_review_archive_holds WHERE message=?');
+  const getHold = db.prepare('SELECT 1 FROM iz_review_archive_holds WHERE message=? AND session!=?');
   const holdKey = (accountId: string, emailId: string) => createHash('sha256').update(JSON.stringify([accountId, emailId])).digest('hex');
-  const held = (accountId: string, emailId: string) => Boolean(getHold.get(holdKey(accountId, emailId)));
+  const held = (accountId: string, emailId: string, exceptSession = '') => Boolean(getHold.get(holdKey(accountId, emailId), exceptSession));
 
   function record(before: DeckState['session'], session: DeckState['session']) {
     const at = Date.now();
@@ -132,7 +135,7 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
           add({ event: 'approval', proposalId: rowKey(row), requestId: item.apply.requestId, ...grouping(row),
             state: item.apply.selected.includes(row.id) ? 'approved' : 'unselected' });
       }
-      if (old?.apply && !item.apply && !item.result) {
+      if (old?.apply && !item.apply && isDeepStrictEqual(item.result, old.result)) {
         for (const row of old.items ?? [])
           if (old.apply.selected.includes(row.id)) add({ event: 'outcome', proposalId: rowKey(row),
             requestId: old.apply.requestId, ...grouping(row), state: 'invalidated' });
@@ -147,17 +150,18 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
           }
         }
         for (const result of item.result.items) {
-          if (old?.result?.items.some(row => row.id === result.id && row.status === result.status)) continue;
+          if (item.approvedRequestId === old?.approvedRequestId && old?.result?.items.some(row => isDeepStrictEqual(row, result))) continue;
           const row = item.items?.find(candidate => candidate.id === result.id);
           if (!row) continue;
           const details = { proposalId: rowKey(row), requestId: item.approvedRequestId ?? old?.apply?.requestId, ...grouping(row), state: result.status };
-          add({ event: 'outcome', ...details });
+          const diagnostic = correspondenceDiagnostic.safeParse(result.diagnostic);
+          add({ event: 'outcome', ...details, ...(diagnostic.success ? { diagnostic: diagnostic.data } : {}) });
           const manual = row.item.type === 'custom' && row.item.operation.kind === 'follow_up' ? row.item.operation : null;
           const event = { event: 'manual_follow_up' as const, ...details };
           if (result.status === 'pending' || result.status === 'needs_you' || manual && result.status === 'done') add(event);
           if (manual && item.revision && item.threadId)
             saveFollowUp.run(session.id, item.conversationId, item.revision, row.id, item.threadId, +manual.blocksArchive,
-              result.status, JSON.stringify({ ...reference, ...event, evidenceIds: event.evidenceIds?.filter(id => item.emailIds.includes(id)) }));
+              result.status, JSON.stringify({ ...reference, ...event, archiveState: item.result.archiveState, evidenceIds: event.evidenceIds?.filter(id => item.emailIds.includes(id)) }));
         }
         if (!item.result.items.length && old?.apply) {
           for (const row of old.items ?? [])
@@ -166,7 +170,7 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
         }
         if (!item.result.automatic && (item.result.archiveState !== old?.result?.archiveState ||
             item.result.archiveHeld !== old?.result?.archiveHeld || !old?.result)) add({ event: 'outcome', requestId: old?.apply?.requestId,
-          operation: 'archive', state: item.result.archiveHeld ? 'held' : item.result.archiveState ?? 'unconfirmed' });
+          operation: 'archive', archiveState: item.result.archiveState, state: item.result.archiveHeld ? 'held' : item.result.archiveState ?? 'unconfirmed' });
       }
     }
   }
@@ -192,7 +196,7 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
         const previous = JSON.parse(row.body) as ReviewEvent;
         for (const event of ['manual_follow_up', 'outcome'])
           insert.run(sessionId, JSON.stringify({ ...previous, event, state: 'done', at: Date.now() }));
-        if (row.blocks && !blocker.get(sessionId, conversationId, revision)) {
+        if (row.blocks && previous.archiveState !== 'not_run' && !blocker.get(sessionId, conversationId, revision)) {
           clearConversationHold.run(sessionId, conversationId);
           insert.run(sessionId, JSON.stringify({ event: 'outcome', state: 'manual_review_needed', operation: 'archive',
             conversationId, revision, threadId, at: Date.now() }));
