@@ -429,6 +429,7 @@ function correspondence(f) {
   const links = [];
   const read = () => ({ active: { links: [...links] }, archived: { links: [] }, snoozed: { links: [] } });
   f.extra.readCorrespondence = read;
+  f.extra.inspectReviewCorrespondence = () => 'receipt_missing';
   f.extra.addCorrespondence = input => {
     f.operations.push(['addCorrespondence', input]);
     links.push({ url: input.url, title: input.title });
@@ -926,6 +927,87 @@ test('a completed follow-up cannot release the archive after the approved GTD ac
   assert.equal(view().conversations[0].result.archiveHeld, true);
 });
 
+test('one approval resumes a busy project link and archives after read-back', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { f, view, publish, submit, until } = await customReview(t);
+  const links = correspondence(f);
+  const save = f.extra.addCorrespondence;
+  const read = f.extra.readCorrespondence;
+  const checked = [];
+  const readBack = [];
+  f.extra.addCorrespondence = input => {
+    if (f.operations.some(([method]) => method === 'addCorrespondence')) return save(input);
+    f.operations.push(['addCorrespondence', input]);
+    return { state: 'not_saved', operationId: input.operationId, reason: 'busy' };
+  };
+  f.extra.inspectReviewCorrespondence = input => { checked.push(input); return 'receipt_missing'; };
+  f.extra.readCorrespondence = () => { readBack.push(operationNames(f)); return read(); };
+  const prepared = await publish([action, { type: 'correspondence', project }]);
+  submit(prepared.revision, ['i0', 'i1']);
+  await until(() => f.operations.length === 2);
+  assert.equal(view().conversations[0].status, 'applying');
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
+  assert.deepEqual(links, []);
+
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'addCorrespondence', 'inboxZeroArchive']);
+  const { operationId, title, ...link } = f.operations[1][1];
+  assert.deepEqual(checked, [{ ...link, operationId }]);
+  assert.deepEqual(f.operations[2][1], { ...link, title, operationId: f.operations[2][1].operationId });
+  assert.notEqual(f.operations[2][1].operationId, operationId);
+  assert.deepEqual(readBack.at(-1), ['changeNoteAction', 'addCorrespondence', 'addCorrespondence']);
+  assert.equal(links.length, 1);
+});
+
+for (const reason of ['email changed', 'mailbox switched', 'cancelled', 'uncertain receipt']) {
+  test('a busy project link cannot resume after ' + reason, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { f, deck, view, publish, submit, until, history } = await customReview(t);
+    correspondence(f);
+    f.extra.addCorrespondence = input => {
+      f.operations.push(['addCorrespondence', input]);
+      return { state: 'not_saved', operationId: input.operationId, reason: 'busy' };
+    };
+    if (reason === 'uncertain receipt') f.extra.inspectReviewCorrespondence = () => 'receipt_uncertain';
+    const prepared = await publish([{ type: 'correspondence', project }]);
+    submit(prepared.revision, ['i0']);
+    await until(() => f.operations.length === 1);
+    assert.equal(view().conversations[0].status, 'applying');
+    if (reason === 'email changed') f.messages.push(f.original('Mnew'));
+    if (reason === 'mailbox switched') await deck.start({ ...scope, mailboxId: 'paperwork' });
+    if (reason === 'cancelled') {
+      await deck.dispose();
+      assert.equal(view().conversations[0].status, 'needs_you');
+      assert.equal(history.held(scope.accountId, 'M1'), true);
+    }
+    else {
+      await setImmediate();
+      t.mock.timers.tick(1000);
+      await until(() => history.held(scope.accountId, 'M1') && (
+        reason === 'mailbox switched' ? view().mailbox.mailboxId === 'paperwork' : view().conversations[0]?.status === 'needs_you'
+      ));
+    }
+    assert.deepEqual(operationNames(f), ['addCorrespondence']);
+  });
+}
+
+test('an uncertain project save can finish by exact link read-back', async t => {
+  const { f, view, publish, submit, until } = await customReview(t);
+  const links = correspondence(f);
+  const save = f.extra.addCorrespondence;
+  f.extra.addCorrespondence = input => { save(input); return { state: 'uncertain', operationId: input.operationId }; };
+  f.extra.inspectReviewCorrespondence = input => {
+    assert.equal(input.operationId, f.operations[0][1].operationId);
+    return links.some(link => link.url === input.url) ? 'linked' : 'receipt_missing';
+  };
+  const prepared = await publish([{ type: 'correspondence', project }]);
+  submit(prepared.revision, ['i0']);
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['addCorrespondence', 'inboxZeroArchive']);
+});
+
 test('correspondence failures retain bounded boundary codes and the original operation ID', async t => {
   const link = { type: 'correspondence', project };
   const marker = 'PRIVATE-SYNTHETIC-ACCOUNT-RESPONSE';
@@ -935,13 +1017,13 @@ test('correspondence failures retain bounded boundary codes and the original ope
     ['project read', ({ operationId }) => ({ state: 'not_saved', operationId,
       failure: { stage: 'project_read', code: 'source_unavailable' }, nextAction: marker }),
       'project_read', 'source_unavailable', 'not_saved'],
-    ['mirror write check busy', ({ operationId }) => ({ state: 'not_saved', operationId, reason: 'busy' }),
-      'obsidian_save', 'busy', 'not_saved'],
     ['save version conflict', ({ operationId }) => ({ state: 'not_saved', operationId, reason: 'changed' }),
       'obsidian_save', 'changed', 'not_saved'],
     ['ambiguous save', ({ operationId }) => ({ state: 'uncertain', operationId,
       failure: { stage: 'obsidian_save', code: 'transport_error' }, nextAction: marker }),
       'obsidian_save', 'transport_error', 'unconfirmed'],
+    ['ambiguous busy save', ({ operationId }) => ({ state: 'uncertain', operationId, reason: 'busy' }),
+      'obsidian_save', 'busy', 'unconfirmed'],
     ['GTD RPC rejected input', () => { throw new experimental_PluginRpcCallError({
       code: 'invalid_input', message: marker, issues: [{ message: marker }],
     }); }, 'gtd_add', 'invalid_input', 'not_saved'],
@@ -1033,6 +1115,7 @@ test('Mark done records owner completion only after the exact BB archive is veri
 });
 
 for (const busy of [false, true]) test(`a correspondence failure reopens with a new action after ${busy ? 'a busy write check' : 'receipt settlement'}`, async t => {
+  if (busy) t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture();
   f.messages[0].subject = 'Synthetic\tinvoice';
   const { view, publish, revise, submit, until, read, history } = await customReview(t, undefined, f);
@@ -1047,38 +1130,46 @@ for (const busy of [false, true]) test(`a correspondence failure reopens with a 
   };
   const first = await publish([action, link]);
   submit(first.revision, ['i0', 'i1']);
+  if (busy) for (const [index, delay] of [1000, 2000, 4000, 8000].entries()) {
+    await until(() => f.operations.length === index + 2);
+    await setImmediate();
+    t.mock.timers.tick(delay);
+  }
   await until(() => view().phase === 'clear');
   assert.equal(view().conversations[0].status, 'needs_you');
   assert.equal(f.operations[1][1].title, 'Synthetic invoice');
   assert.deepEqual(links, []);
   assert.equal(history.held(scope.accountId, 'M1'), true);
+  const attempts = Array(busy ? 5 : 1).fill('addCorrespondence');
+  const failedOperationId = f.operations.at(-1)[1].operationId;
+  if (busy) assert.match(view().conversations[0].result.sentence, /mirror stayed busy/);
   await assert.rejects(revise(randomUUID(), [payment, link]), /revision is out of date/);
 
   let receipt = 'receipt_missing';
   f.extra.inspectReviewCorrespondence = input => {
-    assert.deepEqual(input, { source: project.source, id: project.id, url: f.messages[0].url, operationId: f.operations[1][1].operationId });
+    assert.deepEqual(input, { source: project.source, id: project.id, url: f.messages[0].url, operationId: failedOperationId });
     return receipt;
   };
   if (!busy) {
     await assert.rejects(revise(first.revision, [payment, link]), /no matching save receipt/);
     receipt = 'not_saved';
   }
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
+  assert.deepEqual(operationNames(f), ['changeNoteAction', ...attempts]);
   await assert.rejects(revise(first.revision, [payment]), /Keep the previously approved project link/);
   const next = await revise(first.revision, [payment, link]);
   assert.equal(view().current, 'T1');
   assert.equal(history.held(scope.accountId, 'M1'), true);
   assert.throws(() => submit(next.revision, ['i0']), /Select the previously approved project link/);
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
+  assert.deepEqual(operationNames(f), ['changeNoteAction', ...attempts]);
   f.extra.addCorrespondence = save;
   submit(next.revision, ['i0', 'i1']);
   await until(() => view().conversations[0]?.status === 'done');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'changeNoteAction', 'addCorrespondence', 'inboxZeroArchive']);
-  assert.notEqual(f.operations[1][1].operationId, f.operations[3][1].operationId);
+  assert.deepEqual(operationNames(f), ['changeNoteAction', ...attempts, 'changeNoteAction', 'addCorrespondence', 'inboxZeroArchive']);
+  assert.notEqual(failedOperationId, f.operations.at(-2)[1].operationId);
   assert.equal(f.notes.get(project.id).length, 2);
   assert.equal(links.length, 1);
   assert.equal(history.held(scope.accountId, 'M1'), false);
-  assert.ok(read({ limit: 100 }).events.some(event => event.diagnostic?.operationId === f.operations[1][1].operationId));
+  assert.ok(read({ limit: 100 }).events.some(event => event.diagnostic?.operationId === failedOperationId));
   await assert.rejects(revise(next.revision, [payment]), /not in a state that can be revised/);
 });
 
