@@ -425,3 +425,62 @@ test('Gmail attaches only an exact archived message in the selected account and 
     assert.doesNotMatch(logs, /PRIVATE_FIXTURE|SECRET_ACCESS|same@example/);
   } finally { await w.close(); }
 });
+
+test('Inbox Zero reschedules or answers an invitation in the exact Google account with conditional writes and read-back', async () => {
+  const events = new Map([
+    ['trip', { id: 'trip', etag: '"1"', summary: 'Museum trip', start: { dateTime: '2026-12-10T10:00:00-07:00', timeZone: 'America/Vancouver' },
+      end: { dateTime: '2026-12-10T12:00:00-07:00', timeZone: 'America/Vancouver' }, organizer: { email: 'alice@example.test', self: true } }],
+    ['invite', { id: 'invite', etag: '"1"', summary: 'Planning', start: { dateTime: '2026-12-11T09:00:00-07:00' },
+      end: { dateTime: '2026-12-11T10:00:00-07:00' }, organizer: { email: 'host@example.test' },
+      attendees: [{ email: 'host@example.test', organizer: true, responseStatus: 'accepted' },
+        { email: 'alice@example.test', self: true, responseStatus: 'needsAction' }] }],
+  ]);
+  const writes = [];
+  const w = await world(undefined, { calendarFetch: async (url, init) => {
+    const target = new URL(url);
+    assert.equal(target.host, 'www.googleapis.com');
+    assert.equal(init.redirect, 'error');
+    if (target.pathname === '/calendar/v3/calendars/primary') return Response.json({ timeZone: 'America/Vancouver' });
+    const row = events.get(decodeURIComponent(target.pathname.split('/').at(-1)));
+    if (init.method === 'GET') return row ? Response.json(row) : new Response('', { status: 404 });
+    assert.equal(init.method, 'PATCH');
+    if (init.headers['if-match'] !== row.etag) return new Response('', { status: 412 });
+    const body = JSON.parse(init.body);
+    writes.push({ id: row.id, body, sendUpdates: target.searchParams.get('sendUpdates') });
+    const offset = value => ({ dateTime: value.dateTime + '-07:00', timeZone: value.timeZone });
+    Object.assign(row, body.start ? { start: offset(body.start), end: offset(body.end) } : body, { etag: '"' + (Number(row.etag.slice(1, -1)) + 1) + '"' });
+    return Response.json(row);
+  } });
+  const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
+  const call = (method, input) => w.host.harness.behavior.callRpc(method, input, caller);
+  try {
+    await w.connect();
+    const account = 'alice@example.test';
+    await assert.rejects(w.host.harness.behavior.callRpc('inboxZeroGoogleEventState', { account, eventId: 'trip' },
+      { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } }), { code: 'forbidden' });
+    const trip = await call('inboxZeroGoogleEventState', { account, eventId: 'trip' });
+    assert.deepEqual(trip.events[0], { eventId: 'trip', calendarId: 'primary', title: 'Museum trip', start: '2026-12-10T10:00:00',
+      timeZone: 'America/Vancouver', duration: 'PT2H', organizer: account, organizerSelf: true, attendeeCount: 0, etag: '"1"' });
+    const change = { account, eventId: 'trip', title: 'Museum trip', start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H' };
+    assert.deepEqual(await call('inboxZeroGoogleEventWrite', { ...change, expected: '0'.repeat(64) }), { state: 'changed' });
+    assert.deepEqual(writes, []);
+    assert.deepEqual(await call('inboxZeroGoogleEventWrite', { ...change, expected: trip.proof }), { state: 'confirmed', eventId: 'trip' });
+    assert.deepEqual(writes[0], { id: 'trip', sendUpdates: 'none', body: {
+      start: { dateTime: '2026-12-10T11:00:00', timeZone: 'America/Vancouver' }, end: { dateTime: '2026-12-10T13:00:00', timeZone: 'America/Vancouver' } } });
+    const invite = await call('inboxZeroGoogleInviteState', { account, eventId: 'invite' });
+    assert.deepEqual(invite.self, { email: account, status: 'needsAction' });
+    assert.deepEqual(await call('inboxZeroGoogleInviteReply', { account, eventId: 'invite', response: 'accepted', expected: invite.proof }),
+      { state: 'confirmed', eventId: 'invite' });
+    assert.equal(writes[1].sendUpdates, 'all');
+    assert.equal(writes[1].body.attendees.find(person => person.self).responseStatus, 'accepted');
+    assert.equal(writes[1].body.attendees.find(person => !person.self).responseStatus, 'accepted');
+    const answered = await call('inboxZeroGoogleInviteState', { account, eventId: 'invite' });
+    assert.deepEqual(await call('inboxZeroGoogleInviteReply', { account, eventId: 'invite', response: 'accepted', expected: answered.proof }),
+      { state: 'confirmed', eventId: 'invite' });
+    assert.equal(writes.length, 2, 'an existing response is not sent again');
+    // Another connected address is not the invited attendee.
+    assert.equal((await call('inboxZeroGoogleInviteState', { account: 'other@example.test', eventId: 'invite' }).catch(error => error)).message,
+      'Google Calendar could not be read. Check the Google Workspace connection.');
+    assert.doesNotMatch(JSON.stringify(w.host.harness.inspection.logEntries), /SECRET|alice/);
+  } finally { await w.close(); }
+});

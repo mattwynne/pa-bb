@@ -5,6 +5,7 @@ import { docsSuggestionFailureMessage, docsSuggestions, docsSuggestionsInput } f
 import { emailArchiveContract, gmailArchive, MailReadError } from './email-archive.js';
 import { gmailConversationInput, gmailConversationTarget, gmailCorrespondence, gmailCorrespondenceContract } from './gmail-correspondence.js';
 import { gmailUnsubscribe, gmailUnsubscribeContract } from './gmail-unsubscribe.js';
+import { CalendarError, inboxZeroCalendar, inboxZeroCalendarContract } from './inbox-zero-calendar.js';
 import { rpcContract } from './contract.js';
 import { createWorkspace } from './core/workspace.mjs';
 import { createGoogleAuth } from './core/auth.mjs';
@@ -122,6 +123,24 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
         return { status: 'unavailable' } as const;
       }
     },
+  }, { experimental_discoverable: false });
+  const calendar = inboxZeroCalendar(auth, ports.calendarFetch ?? ports.gmailFetch);
+  async function calendarAccess<T>(context: ArchiveContext, stage: string, run: (signal: AbortSignal) => Promise<T>) {
+    if (context?.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'inbox-zero')
+      throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this calendar operation.' });
+    try { return await run(AbortSignal.any([context.experimental_signal ?? lifetime.signal, lifetime.signal])); }
+    catch (error) {
+      bb.log.warn(`Google Workspace inbox_zero_${stage} ${error instanceof CalendarError ? error.category
+        : error instanceof z.ZodError ? 'invalid_response' : category(error)}`);
+      throw new Error('Google Calendar could not be read. Check the Google Workspace connection.');
+    }
+  }
+  // Reads may fail safely. Writes report an outcome and are never retried here.
+  bb.rpc.register(inboxZeroCalendarContract, {
+    inboxZeroGoogleEventState: (input, context) => calendarAccess(context, 'event_state', signal => calendar.readEvents(input, signal)),
+    inboxZeroGoogleEventWrite: (input, context) => calendarAccess(context, 'event_write', signal => calendar.writeEvent(input, signal)),
+    inboxZeroGoogleInviteState: (input, context) => calendarAccess(context, 'invite_state', signal => calendar.readInvite(input, signal)),
+    inboxZeroGoogleInviteReply: (input, context) => calendarAccess(context, 'invite_reply', signal => calendar.replyInvite(input, signal)),
   }, { experimental_discoverable: false });
   bb.agents.registerTool({ name: 'gworkspace_resolve_gmail_thread_url',
     description: 'Verify an exact Gmail thread in the selected connected mailbox and return its account-qualified conversation URL and subject. The URL contains the mailbox email address. Reads metadata only.',
