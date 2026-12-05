@@ -28,6 +28,7 @@ const fixtures = {
 };
 const script = fileURLToPath(import.meta.url);
 const pkg = fileURLToPath(new URL('../', import.meta.url));
+const senderRouting = process.argv.includes('--sender-routing');
 const ref = (kind, title) => {
   const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
   return { kind, id, source: 'one', title, href: '/plugins/gtd/' + kind + 's/' + Buffer.from(JSON.stringify(['one', id])).toString('base64url') };
@@ -301,6 +302,7 @@ async function agent() {
             // Stand in for the preparation model and use its actual tool contract.
             if (conversationId === 'T1') {
               assert.match(context.text, /Volunteer newsletter[\s\S]*stop this monthly newsletter[\s\S]*\[link 1\]/);
+              if (senderRouting) proposal.senderRouting = 'Feed';
               proposal.items.push({ type: 'unsubscribe', recommended: true,
                 nomination: { fingerprint: context.fingerprint, link: 1, kind: 'newsletter' } });
             } else {
@@ -491,11 +493,12 @@ export default bb => {
       inboxZeroArchivePreview: input => source(input),
       inboxZeroRouteState: () => ({
         email: sender.address, contact: contactSaved ? { name: sender.name } : null,
-        available: true, proof: hash([sender.address, contactSaved]), groups: [], candidates: [],
+        available: true, proof: hash([sender.address, contactSaved]), groups: [],
+        candidates: ${JSON.stringify(senderRouting ? [{ uid: 'feed', name: 'Feed' }] : [])},
       }),
       inboxZeroRouteWrite: async input => {
         if (input.accountId !== account || input.emailId !== 'M1' || input.name !== sender.name ||
-            input.group !== undefined || contactSaved || input.expected !== hash([sender.address, false]))
+            input.group !== ${senderRouting ? "'Feed'" : 'undefined'} || contactSaved || input.expected !== hash([sender.address, false]))
           throw new Error('Unexpected contact scope');
         await effect('contact', input);
         contactSaved = true;
@@ -591,7 +594,8 @@ export default bb => {
     assert.deepEqual(JSON.parse(await cli('plugin', 'config', 'inbox-zero', '--json')).values,
       { vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' });
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
-      id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath, args: [script, '--agent'],
+      id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
+      args: [script, '--agent', ...(senderRouting ? ['--sender-routing'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
@@ -663,6 +667,36 @@ export default bb => {
     const action = checklist.getByRole('checkbox', { name: 'Add GTD action' });
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
+    if (senderRouting) {
+      const feed = checklist.getByRole('checkbox', { name: 'Route sender to Feed' });
+      await feed.waitFor();
+      assert.equal(await contact.count(), 0);
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 960 });
+        assert.equal(await feed.isChecked(), false);
+        assert.equal(await unsubscribe.isChecked(), false);
+        await checklist.getByText(/Creates a Fastmail contact/).waitFor();
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      }
+      await action.press('Space');
+      await feed.press('Space');
+      assert.equal(await unsubscribe.isChecked(), false);
+      await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
+      await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
+      let applied;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        applied = (await readSession()).conversations.find(row => row.conversationId === 'T1');
+        if (applied?.status === 'done') break;
+        await delay(200);
+      }
+      assert.equal(applied?.status, 'done');
+      const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(writes.filter(write => write.input.emailId === 'M1').map(write => [write.method, write.input.group]),
+        [['contact', 'Feed'], ['archive', undefined]]);
+      assert.deepEqual(errors, []);
+      console.log('Verified unchecked Feed and Unsubscribe, keyboard approval and Feed-only routing in disposable BB.');
+      return;
+    }
     assert.ok(await action.isChecked());
     assert.equal(await contact.isChecked(), false);
     assert.equal(await unsubscribe.isChecked(), false);

@@ -69,7 +69,8 @@ function fixture() {
       case 'inboxZeroRouteState':
         value = { email: outcomes.routeSender ?? outcomes.sender, available: outcomes.contactAvailable,
           contact: outcomes.existingContact ? { name: 'Alex' } : null, groups: outcomes.groups ?? [],
-          candidates: [{ uid: 'feed', name: 'Feed' }, { uid: 'paperwork', name: 'Paperwork' }], proof: digest([outcomes.sender, Boolean(outcomes.existingContact)]) };
+          candidates: outcomes.routeCandidates ?? [{ uid: 'feed', name: 'Feed' }, { uid: 'paperwork', name: 'Paperwork' }],
+          proof: digest([outcomes.sender, Boolean(outcomes.existingContact)]) };
         break;
       case 'inboxZeroRouteWrite':
         operations.push([method, input]);
@@ -347,6 +348,7 @@ test('preparation identifies a failed source check exactly once and never spawns
 test('Screener preparation offers an unchecked exact-message unsubscribe for an unwanted ticket promotion', async t => {
   const f = fixture();
   f.outcomes.sender = 'offers@recreation.example';
+  f.outcomes.contactAvailable = true;
   const subject = 'Climbing passes on sale until Friday';
   const excerpt = 'Book by Friday for half-price climbing passes.';
   f.messages[0] = { ...f.messages[0], subject, text: excerpt + '\nUnsubscribe from ticket offers.' };
@@ -381,6 +383,7 @@ test('Screener preparation offers an unchecked exact-message unsubscribe for an 
   assert.match(prompt, /Load the screener-triage skill/);
   assert.match(prompt, /unchecked row with recommended: false/);
   assert.match(prompt, /comparable ticket promotions from the exact address that the user previously discarded/);
+  assert.match(prompt, /Earlier discards can support offering Unsubscribe alongside Feed/);
   assert.match(prompt, /Lack of advance permission to unsubscribe does not prevent offering the row/);
   assert.match(prompt, /"emailIds":\["M1"\]/);
 
@@ -389,13 +392,16 @@ test('Screener preparation offers an unchecked exact-message unsubscribe for an 
   const conversationId = 'T1';
   await deck.publish('thread', proposal.parse({
     context: 'This ticket offer expires Friday. Two earlier ticket offers from this exact address were discarded.',
-    excerpt, items: [{ type: 'unsubscribe', recommended: false }],
+    excerpt, senderRouting: 'Feed', items: [{ type: 'unsubscribe', recommended: false }],
   }), { inboxReviewSession: sessionId, inboxReviewConversation: conversationId });
   const ready = view().conversations[0];
   assert.equal(view().current, conversationId);
   assert.deepEqual(inspected, [{ account: scope.accountId, emailId: 'M1' }]);
   assert.deepEqual(ready.card.items, [{ id: 'i0', type: 'unsubscribe', label: 'Unsubscribe',
-    detail: 'Ticket offers · One-click unsubscribe', recommended: false, available: true }]);
+    detail: 'Ticket offers · One-click unsubscribe', recommended: false, available: true },
+  { id: 'i1', type: 'route', label: 'Route sender to Feed',
+    detail: 'offers@recreation.example · Future mail goes to Feed under your Fastmail rules. Creates a Fastmail contact.',
+    recommended: false, available: true }]);
   assert.deepEqual(operationNames(f), []);
 
   deck.submit({ sessionId, conversationId, revision: ready.revision, selected: [], requestId: randomUUID() });
@@ -540,7 +546,7 @@ test('routing to Feed creates the contact with the sender name and covers a sele
   const f = fixture();
   Object.assign(f.outcomes, { sender: alex.address, contactAvailable: true });
   const source = await f.review.readMail(target);
-  const rows = await f.review.prepare(target, source, card([{ type: 'route', group: 'Feed', recommended: true }], { sender: alex }),
+  const rows = await f.review.prepare(target, source, card([{ type: 'route', group: 'Feed', recommended: true }, { type: 'contact' }], { sender: alex }),
     await f.review.readContactProof(target.accountId, source));
   assert.deepEqual(rows.map(row => [row.type, row.label]), [['route', 'Route sender to Feed'], ['contact', 'Add Alex to Fastmail Contacts']]);
   const { result } = await f.review.execute(target, source, rows, new AbortController().signal);
@@ -551,6 +557,34 @@ test('routing to Feed creates the contact with the sender name and covers a sele
   f.outcomes.groups = [{ name: 'Feed' }];
   const [routed] = await f.review.prepare(target, source, card([{ type: 'route', group: 'Paperwork' }]));
   assert.equal(routed.problem, 'The sender is already routed.');
+});
+
+test('Screener routing to Feed or Paperwork needs only the unchecked route row', async () => {
+  for (const [group, existingContact] of [['Feed', false], ['Paperwork', true]]) {
+    const f = fixture();
+    Object.assign(f.outcomes, { sender: alex.address, contactAvailable: !existingContact, existingContact });
+    const value = card([], { sender: alex, senderRouting: group });
+    const { result } = await execute(f, value, ['route'], true);
+    assert.equal(result.status, 'done');
+    assert.equal(result.items[0].label, 'Route sender to ' + group);
+    assert.deepEqual(operationNames(f), ['inboxZeroRouteWrite', 'inboxZeroArchive']);
+    assert.deepEqual(f.operations[0][1], { accountId: target.accountId, emailId: target.anchorId, group,
+      expected: digest([alex.address, existingContact]), ...(existingContact ? {} : { name: alex.name }) });
+  }
+});
+
+test('an unavailable classified route does not fall back to generic Contacts', async () => {
+  const f = fixture();
+  Object.assign(f.outcomes, { sender: alex.address, contactAvailable: true, routeCandidates: [{ uid: 'feed', name: 'Feed' }] });
+  const source = await f.review.readMail(target);
+  const proof = await f.review.readContactProof(target.accountId, source);
+  const rows = await f.review.prepare(target, source, card([], { senderRouting: 'Paperwork' }), proof);
+  assert.deepEqual(rows.map(({ type, available, recommended }) => [type, available, recommended]), [['route', false, false]]);
+  const explicit = card([{ type: 'route', group: 'Feed' }]);
+  const offered = await f.review.prepare(target, source, explicit, proof);
+  assert.deepEqual(offered.map(({ type, available }) => [type, available]), [['route', true]]);
+  assert.deepEqual(await f.review.prepare(target, source, card([], { senderRouting: 'no_suggestion' }), proof), []);
+  assert.deepEqual(f.operations, []);
 });
 
 const followUp = (id, effect, blocksArchive = false) => ({

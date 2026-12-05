@@ -8,6 +8,8 @@ Call inbox_review_card once with:
 - excerpt: a short verbatim quote of the most relevant lines of the sender's message, shown as the card's quote. Skip forward headers, signatures and quoted history. Omit it if no text is relevant or readable.
 - sender: the verified Fastmail From address and name, with a verified inline avatar only if one is available.
 - area/project: evidenced GTD references (exact source, id, title and provider-resolved href). Omit uncertain references.
+- senderRouting (Screener only): use Feed for clearly recurring newsletters or promotions, or Paperwork for recurring administrative mail, when the routing policy supports that destination for the sender as a whole. Review offers the destination unchecked. Classifying the stream does not establish that the owner wants to keep it. Earlier discards can support offering Unsubscribe alongside Feed.
+  Use no_suggestion for a clearly recurring stream that should have no sender-wide routing option, including when policy excludes routing or the owner asks to remove the choice. Omit senderRouting when the sender's category is unclear or the message is a one-off. When using senderRouting, omit the contact and route items.
 - items: the typed checklist rows. Set recommended on the rows you advise. Use each typed row at most once:
   project (create a GTD project: verified Area, exact title and expected path in the configured project root),
   action (one concrete GTD action in an existing Area or project with a writable TODO section, optional exact existing context and evidenced due date; write each person in the title as a link to their GTD People note, such as [[People/Alex Example]]; if a project row is also approved, Review puts the action in the new project),

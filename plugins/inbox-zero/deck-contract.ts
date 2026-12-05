@@ -103,6 +103,8 @@ export const proposal = z.strictObject({
   }).optional(),
   area: areaTarget.optional(),
   project: projectTarget.optional(),
+  senderRouting: z.enum(['Feed', 'Paperwork', 'no_suggestion']).optional().describe(
+    'In Screener, offer the policy-supported destination unchecked, or use no_suggestion to suppress the automatic Contacts row without offering a destination.'),
   items: z.array(checklistItem).max(8).default([]),
 }).refine(value => new Set(value.items.map(item => item.type === 'custom' ? item.id : item.type)).size === value.items.length &&
   (!value.items.some(item => item.type === 'draft') || value.items.some(item => item.type === 'action')),

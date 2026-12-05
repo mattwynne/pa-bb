@@ -179,7 +179,11 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   async function prepare(target: MailTarget, snapshot: MailSnapshot, proposal: Proposal, contact?: ContactProof): Promise<PreparedItem[]> {
     const read: Call = (method, input, schema) => reviewCheck(method, () => verificationGtd(method, input, schema));
     const proposed = [...proposal.items];
-    if (contact?.available && !contact.contact && !proposed.some(item => item.type === 'contact'))
+    const hasRoute = proposed.some(item => item.type === 'route');
+    const group = proposal.senderRouting;
+    if (contact && !hasRoute && (group === 'Feed' || group === 'Paperwork'))
+      proposed.push({ type: 'route', group, recommended: false });
+    else if (!group && !hasRoute && contact?.available && !contact.contact && !proposed.some(item => item.type === 'contact'))
       proposed.push({ type: 'contact', recommended: false });
     let gtdState: Awaited<ReturnType<typeof checkGtd>> | null = null;
     try { gtdState = await checkGtd(read, proposed); }

@@ -108,6 +108,7 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         if (!state.contact && !state.available) return off('Fastmail cannot create contacts with this connection.');
         row.proof = state.proof;
         row.data = { contact: state.contact };
+        if (!state.contact) row.detail += ' Creates a Fastmail contact.';
         return;
       }
       case 'unsubscribe': {
