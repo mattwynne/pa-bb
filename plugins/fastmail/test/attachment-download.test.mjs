@@ -42,11 +42,14 @@ function fixture(root, changes = {}) {
   return { bytes, request, options, calls, mcpCalls, run: () => downloadAttachment(TOKEN, request, 'thr_synthetic', options) };
 }
 async function temp(run) { const root = await mkdtemp(join(tmpdir(), 'attachment-test-')); try { await run(root); } finally { await rm(root, { recursive: true, force: true }); } }
-test('exact binary bytes, name, MIME, size, private regular file and persisted provenance; Drive-compatible source', () => temp(async root => {
+test('local artifact receipt identifies the exact binary and its persisted provenance', () => temp(async root => {
   const f = fixture(root); const result = await f.run();
   assert.equal(result.status, 'downloaded'); assert.deepEqual(result.source, { host: 'bb-server', threadId: 'thr_synthetic', path: result.source.path });
   assert.match(result.source.path, /^fastmail-[a-f0-9-]+\/Example.docx$/);
   assert.deepEqual(await readFile(join(root, result.source.path)), f.bytes);
+  assert.equal(result.name, f.request.expectedName);
+  assert.equal(result.mimeType, f.request.expectedMimeType);
+  assert.match(result.note, /grants no authorization for any later transfer/);
   assert.equal(result.sha256, sha(f.bytes)); assert.equal(result.sizeBytes, f.bytes.length);
   const st = await stat(join(root, result.source.path)); assert.equal(st.mode & 0o777, 0o600); assert.equal(st.nlink, 1);
   const directory = join(root, result.source.path.split('/')[0]);

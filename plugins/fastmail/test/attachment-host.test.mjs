@@ -38,7 +38,9 @@ test('built host selects tools only with both grants, publishes capabilities, sa
   try {
     const resolve = () => h.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext());
     const selected = await resolve();
-    assert.ok(selected.tools.some(t => t.name === 'fastmail_download_attachment'));
+    const download = selected.tools.find(t => t.name === 'fastmail_download_attachment');
+    assert.match(download.instructions, /grants no authorization for any later transfer/);
+    assert.doesNotMatch(download.description + download.instructions, /google|drive|gworkspace/i);
     assert.doesNotMatch(JSON.stringify(selected), /private-/);
     assert.deepEqual(await h.harness.behavior.callRpc('attachmentDownloadCapabilities', null), { contract: 'fastmail-original-v1', configured: true, mcpConnected: true, maxBytes: 4194304, storage: 'linux-bb-server-current-thread' });
     const preflight = await h.harness.behavior.callAgentTool('fastmail_attachment_download_status', {});

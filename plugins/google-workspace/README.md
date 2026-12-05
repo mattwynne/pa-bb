@@ -51,7 +51,11 @@ Drive includes file/folder discovery, creation, copying, moving, uploads/imports
 
 Inbox Zero Review can reschedule or create an event in the selected connected account's Google Calendar, and answer an invitation as that account's own attendee. It reads the event with a proof hash, writes only if the event is unchanged (using Google's ETag), notifies guests when the owner reschedules a shared event or answers an invitation, and reads the result back. These calls are only available to Inbox Zero.
 
-The backend runs in upstream's stateless mode with local-file access disabled. File tools use upstream's inline or upload-URL paths rather than arbitrary BB-server file paths. In particular, request `return_base64` when actual Gmail attachment bytes are needed; the default stateless response may only show a prefix. Automatic BB thread-file/artifact handling is not implemented. Verify the file workflows you need during manual integration testing.
+The backend runs in upstream's stateless mode with local-file access disabled. File tools accept inline content or support an upload URL. Use `return_base64` when actual Gmail attachment bytes are needed. The default stateless response may only show a prefix.
+
+To file an original local artifact, first establish that the user separately requested the transfer and identify the connected account and destination folder. A download receipt supplies the local source, original metadata, checksum and provenance. Discover the available Drive capability and follow its own approval rules, including any required review. Stop if access is missing or the capability refuses the operation.
+
+For Workspace's `create_drive_file`, read the saved file through authorized local access and verify its byte count and SHA-256 against the receipt. Pass the original name as `file_name` and original MIME type as `mime_type` and `content_mime_type`. Use `base64_content` for the bytes and `base64_sha256` for their digest. If size requires a supported resumable upload, send those same bytes with the original MIME type. For example, filing a fictional `Budget.xlsx` preserves the workbook as a Drive file with its original Excel MIME type. Read back the created file's name, size and parent folder. Investigate any mismatch or uncertain result before retrying.
 
 ## Architecture and tests
 

@@ -1,5 +1,5 @@
-// Linux BB-server storage only, matching the Drive source adapter. Pin every
-// directory descriptor; never follow a path supplied by the agent or provider.
+// Pin Linux thread-storage directory descriptors to keep file writes within
+// the host-provided storage root.
 import { constants } from 'node:fs';
 import { open, mkdir, link, unlink, rmdir, readlink } from 'node:fs/promises';
 import { posix } from 'node:path';

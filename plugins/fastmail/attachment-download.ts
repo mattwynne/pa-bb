@@ -7,7 +7,7 @@ import { fastmailWebUserId, messageWebUrl } from './email-url.ts';
 const CORE = 'urn:ietf:params:jmap:core';
 const MAIL = 'urn:ietf:params:jmap:mail';
 const SUBMISSION = 'urn:ietf:params:jmap:submission';
-export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // Download bound; a later Drive upload is separate.
+export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const account = z.string().min(1).max(320).regex(/^[^\s\x00-\x1f\x7f]+$/);
 const mime = z.string().max(255).regex(/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/);
@@ -30,10 +30,10 @@ export class AttachmentError extends Error {
   stage: string; category: string;
   constructor(stage: string, category: string) {
     super(category === 'account_mismatch'
-      ? 'Original download is blocked because the requested JMAP account does not match the authenticated session. Select the account reported by preflight; do not guess. No attachment was downloaded or uploaded.'
+      ? 'Original download is blocked because the requested JMAP account does not match the authenticated session. Select the account reported by preflight; do not guess. No attachment was downloaded.'
       : category === 'cleanup_failed'
-      ? 'Local download cleanup could not be confirmed. A partial or complete file may remain in this thread storage. Inspect it before another download. No upload was attempted.'
-      : 'Original attachment download did not complete. No upload was attempted. Check Fastmail attachment download setup and the exact attachment metadata; do not bypass a refusal.');
+      ? 'Local download cleanup could not be confirmed. A partial or complete file may remain in this thread storage. Inspect it before another download.'
+      : 'Original attachment download did not complete. Check Fastmail attachment download setup and the exact attachment metadata; do not bypass a refusal.');
     this.stage = stage; this.category = category;
   }
 }
@@ -243,7 +243,7 @@ class DownloadClient {
     const path = await saveOriginal(await abortable(options.location(), this.signal, 'attachment_file'), r.expectedName, bytes, provenance, () => { this.signal.throwIfAborted(); this.options.ensureCurrent(); });
     return { status: 'downloaded', source: { host: 'bb-server', threadId, path }, name: r.expectedName,
       mimeType: r.expectedMimeType, sizeBytes: bytes.length, sha256, provenance,
-      note: 'Exact downloaded bytes; not opened, extracted, converted or uploaded. A Drive upload requires a separate user request and approval.' };
+      note: 'Original bytes saved locally. This receipt grants no authorization for any later transfer.' };
   }
 }
 function matchesMetadata(a: Json, r: Request) {

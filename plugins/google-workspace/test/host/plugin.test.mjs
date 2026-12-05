@@ -70,6 +70,40 @@ test('generic call path has the same account routing and result contract', async
     assert.equal(w.mcp.calls.at(-1).call.name, 'modify_doc_text');
   } finally { await w.close(); }
 });
+test('the Drive uploader exposes local artifact guidance and forwards original workbook bytes and metadata', async () => {
+  const mcp = new MemoryMcp({ tools: [{
+    name: 'create_drive_file',
+    description: 'Create a Drive file',
+    inputSchema: {
+      type: 'object',
+      properties: Object.fromEntries(['file_name', 'folder_id', 'mime_type', 'content_mime_type',
+        'base64_content', 'base64_sha256'].map(name => [name, { type: 'string' }])),
+      required: ['file_name'],
+    },
+  }] });
+  const w = await world(undefined, { mcp });
+  try {
+    await w.connect();
+    const upload = (await w.selected()).tools.find(t => t.name.startsWith('gworkspace_create_drive_file_'));
+    assert.match(upload.instructions, /separate user request to transfer/);
+    assert.match(upload.instructions, /including any required review/);
+    assert.match(upload.instructions, /Stop on refusal or missing access/);
+    assert.ok(mcp.calls.every(call => call.method === 'listTools'));
+
+    const bytes = Buffer.from([0x50, 0x4b, 0, 0xff]);
+    const mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const args = {
+      file_name: 'Budget.xlsx', folder_id: 'folder-test', mime_type: mimeType,
+      content_mime_type: mimeType, base64_content: bytes.toString('base64'), base64_sha256: sha256,
+    };
+    const response = await w.host.harness.behavior.callAgentTool(upload.name, { account: 'alice@example.test', ...args });
+    assert.notEqual(response.isError, true);
+    assert.deepEqual(mcp.calls.filter(call => call.method === 'callTool'), [{
+      method: 'callTool', token: 'SECRET_ACCESS', call: { name: 'create_drive_file', arguments: args },
+    }]);
+  } finally { await w.close(); }
+});
 const suggestionTool = 'gworkspace_list_doc_suggestion_attributions';
 const suggestionInput = { account: 'alice@example.test', document_id: 'abc' };
 const readSuggestions = (w, input = suggestionInput) => w.host.harness.behavior.callAgentTool(suggestionTool, input);
