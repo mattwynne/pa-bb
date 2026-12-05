@@ -4,6 +4,7 @@ import { lstat, mkdtemp, open, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { CloudError, evidence, type CheckpointStage } from '../core/ports.ts';
+import { SYNC_TRANSFER_LIMIT } from './rclone-cloud-provider.ts';
 import type { CommandRunner } from './rclone-process.ts';
 
 const MAX_LISTING = 32 * 1024 * 1024;
@@ -160,6 +161,6 @@ export class CheckpointRecovery {
     listings[listings.indexOf('--check-sync=true')] = '--check-sync=only';
     await run(listings);
     await run(['check', args[1]!, args[2]!, '--download', '--retries', '1', '--low-level-retries', '1',
-      '--max-transfer', '256M', '--cutoff-mode', 'hard']);
+      '--max-transfer', SYNC_TRANSFER_LIMIT, '--cutoff-mode', 'hard']);
   }
 }

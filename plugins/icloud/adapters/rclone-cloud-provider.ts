@@ -18,10 +18,11 @@ export function providerFolderIdentity(value: unknown) {
   const stable = value.split('#', 1)[0];
   return stable ? createHash('sha256').update(stable).digest('hex') : undefined;
 }
+export const SYNC_TRANSFER_LIMIT = '2G';
 export function syncArguments(remote: string, local: string, baseline: string, initial: boolean): string[] {
   return ['bisync', remote, local, '--workdir', baseline, '--conflict-resolve', 'none', '--conflict-loser', 'num',
     '--conflict-suffix', 'icloud-conflict,bb-conflict', '--compare', 'size,modtime', '--max-delete', '50',
-    '--check-sync=true', '--create-empty-src-dirs', '--max-transfer', initial ? '2G' : '256M', '--cutoff-mode', 'hard',
+    '--check-sync=true', '--create-empty-src-dirs', '--max-transfer', SYNC_TRANSFER_LIMIT, '--cutoff-mode', 'hard',
     '--resilient', '--recover', '--max-lock', '2m', ...(initial ? ['--resync'] : [])];
 }
 export class RcloneCloudProvider implements CloudProvider {

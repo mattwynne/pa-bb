@@ -30,7 +30,7 @@ The **Last successful sync** time changes only after successful completion. “S
 
 ## Recovery
 
-A first download has a 2 GiB transfer allowance; ordinary later runs keep their 256 MiB change budget. The bandwidth, memory and twenty-minute initial setup limits remain unchanged. Earlier versions used the ordinary budget for first downloads too, so a larger folder could stop partway through setup. Such a partial mirror is not a completed download: after addressing the limit, use **Create fresh mirror** to download into a new empty local folder. The previous partial folder and its baseline stay separate and untouched; do not force resync over them. Folders exceeding the new allowance still require operator review.
+Initial downloads and ordinary syncs each have a 2 GiB per-run transfer allowance. Initial setup has a twenty-minute time limit. A folder that exceeds either setup limit can stop partway through its first download. Such a partial mirror is not a completed download: after addressing the limit, use **Create fresh mirror** to download into a new empty local folder. The previous partial folder and its baseline stay separate and untouched; do not force resync over them. Folders exceeding the new allowance still require operator review.
 
 ### Finish an already-downloaded setup
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { FileStore } from '../adapters/file-store.ts';
@@ -72,6 +72,31 @@ async function fixture() {
     async close() { await sync.stop(); db.close(); await rm(root, { recursive: true, force: true }); },
   };
 }
+
+test('initialized mirror receives a large installer and PDF, syncs cleanly and passes checkpoint verification', { skip: !enabled, timeout: 300_000 }, async () => {
+  const f = await fixture();
+  try {
+    const installer = 'Synthetic Installer.dmg', size = 293 * 1024 * 1024;
+    await writeFile(join(f.source, installer), 'synthetic installer');
+    await truncate(join(f.source, installer), size);
+    const pdf = '%PDF-1.4\n% synthetic fixture\n%%EOF\n';
+    await writeFile(join(f.source, 'Guide.pdf'), pdf);
+    for (let pass = 0; pass < 2; pass++) {
+      await f.sync.tick();
+      assert.equal(f.sync.status().mirrors[0]!.phase, 'ready');
+      assert.equal((await stat(join(f.local, installer))).size, size);
+      assert.equal(await readFile(join(f.local, 'Guide.pdf'), 'utf8'), pdf);
+    }
+    assert.deepEqual(f.commands.map(args => args[0]), ['bisync', 'bisync']);
+    await f.loseListings();
+    await f.sync.tick();
+    await f.sync.tick();
+    const check = f.commands.find(args => args[0] === 'check');
+    assert.ok(check && check.includes('--download'));
+    assert.equal(check[check.indexOf('--max-transfer') + 1], '2G');
+    assert.equal(f.sync.status().mirrors[0]!.phase, 'ready');
+  } finally { await f.close(); }
+});
 
 test('native checkpoint recovery retains mirror identity, both conflict versions and staged saves across restart', { skip: !enabled, timeout: 60_000 }, async () => {
   const f = await fixture(); const transfer = deferred(), resume = deferred();
