@@ -4,6 +4,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { bodyUnavailable, executionOrder, mailCard, mailId, type ChecklistItem, type Proposal } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
+import { completedText, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState } from './review-items.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const source = z.object({ accountId: mailId, emailId: mailId, identity: hash, version: hash, mailboxIds: z.array(mailId).max(128) });
@@ -28,47 +29,44 @@ const change = z.object({ outcome: z.enum(['saved_locally_pending_sync', 'unchan
 const replySource = z.object({ source: z.object({ identity: hash, receivedAt: original.shape.receivedAt, correspondent: z.email() }) });
 const replyTrace = z.object({ drafts: z.array(z.unknown()), sent: z.array(z.unknown()), incomplete: z.boolean() });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
-const contactState = z.object({ email: z.email(), contact: z.object({}).nullable(), available: z.boolean(), proof: hash });
+const group = z.object({ name: z.string() });
+const contactState = z.object({ email: z.email(), contact: z.object({}).nullable(), available: z.boolean(), proof: hash,
+  groups: z.array(group).default([]), candidates: z.array(group).default([]) });
 const writeResult = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']) });
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
 type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 type Target = { kind: 'area' | 'project'; source: string; id: string; title: string; href: string };
 export type MailTarget = { accountId: string; mailboxId: string; conversationId: string; emailIds: string[]; anchorId: string };
 export type MailSnapshot = { mail: z.infer<typeof mailCard>; sources: z.infer<typeof source>[] };
-export type ContactProof = { proof: string; contact: boolean; available: boolean };
+export type ContactProof = RouteState;
 /** A proposed row after Review's own verification. Proofs stay on the server. */
 export type PreparedItem = {
   id: string; type: ChecklistItem['type']; item: ChecklistItem; label: string; detail: string; recommended: boolean;
   available: boolean; problem?: string; proof?: string; requires?: string; preview?: string; name?: string;
+  data?: Record<string, unknown>;
 };
 export type ItemResult = { id: string; label: string; status: 'done' | 'needs_you' | 'not_run'; sentence: string };
 export type Outcome = { changed: true } | { result: { status: 'done' | 'needs_you'; sentence: string; items: ItemResult[] } };
-class Stop extends Error {
-  readonly sentence: string;
-  /** True when this write definitely did not happen. */
-  readonly unchanged: boolean;
-  constructor(sentence: string, unchanged = false) {
-    super(sentence);
-    this.sentence = sentence;
-    this.unchanged = unchanged;
-  }
-}
 
 const reference = ({ kind, source, id }: Target) => ({ kind, source, id });
 const excerpt = (text: string) => text.trim().replace(/\s+/gu, ' ').slice(0, 560);
 const list = (values: string[]) => new Intl.ListFormat('en', { type: 'conjunction' }).format(values);
 const completed: Record<ChecklistItem['type'], string> = {
   project: 'created the GTD project', action: 'added the GTD action', draft: 'saved the reply draft',
-  contact: 'added the sender to Fastmail Contacts',
+  contact: 'added the sender to Fastmail Contacts', ...completedText,
 };
+const isProvider = (item: ChecklistItem): item is Extract<ChecklistItem, { type: ProviderType }> =>
+  (providerTypes as string[]).includes(item.type);
 
 export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string, reason: string) => void,
-  verificationMail = mail, verificationGtd = gtd) {
+  verificationMail = mail, verificationGtd = gtd, providers: { unsubscribe?: Call; google?: Call } = {}) {
+  const items = providerItems({ mail: verificationMail, gtd: verificationGtd, ...providers });
   async function readContactProof(accountId: string, { mail: original }: MailSnapshot, signal?: AbortSignal): Promise<ContactProof | undefined> {
     if (!original.sender) return;
     const state = await verificationMail('inboxZeroRouteState', { accountId, emailId: original.message.id }, contactState, signal);
     if (state.email.toLowerCase() !== original.sender.toLowerCase()) throw new Error('Contact sender changed');
-    return { proof: state.proof, contact: Boolean(state.contact), available: state.available };
+    return { proof: state.proof, contact: Boolean(state.contact), available: state.available,
+      groups: state.groups.map(row => row.name), candidates: state.candidates.map(row => row.name) };
   }
 
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }) {
@@ -139,7 +137,13 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     return { listed, valid };
   }
 
+  const senderName = (proposal: Proposal, address?: string) =>
+    proposal.sender?.address.toLowerCase() === address?.toLowerCase() ? proposal.sender?.name : undefined;
   const describe = (item: ChecklistItem, proposal: Proposal, address?: string): Pick<PreparedItem, 'label' | 'detail' | 'requires' | 'preview' | 'name'> => {
+    if (isProvider(item)) {
+      const name = item.type === 'route' ? senderName(proposal, address) : undefined;
+      return { ...describeProvider(item, { accountId: '', emailId: '', url: '', subject: '', sender: address }), ...(name ? { name } : {}) };
+    }
     switch (item.type) {
       case 'project': return { label: 'Create GTD project', detail: item.title + ' · Area ' + item.area.title };
       case 'action': {
@@ -150,7 +154,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       case 'draft': return { label: 'Save reply draft', detail: item.title + ' · Fastmail Drafts · marks the action In progress',
         requires: 'action', preview: item.body };
       case 'contact': {
-        const name = proposal.sender?.address.toLowerCase() === address?.toLowerCase() ? proposal.sender?.name : undefined;
+        const name = senderName(proposal, address);
         return { label: 'Add ' + (name ?? 'sender') + ' to Fastmail Contacts', ...(name ? { name } : {}),
           detail: (address ?? 'Sender') + ' · Future mail from this address can bypass Screener under your Fastmail rules.' };
       }
@@ -160,14 +164,18 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   /** Verify each proposed row while the card is prepared. Unverified rows are shown but cannot be selected. */
   async function prepare(target: MailTarget, snapshot: MailSnapshot, proposal: Proposal, contact?: ContactProof): Promise<PreparedItem[]> {
     const read: Call = (method, input, schema) => reviewCheck(method, () => verificationGtd(method, input, schema));
-    const items = [...proposal.items];
-    if (contact?.available && !contact.contact && !items.some(item => item.type === 'contact'))
-      items.push({ type: 'contact', recommended: false });
+    const proposed = [...proposal.items];
+    if (contact?.available && !contact.contact && !proposed.some(item => item.type === 'contact'))
+      proposed.push({ type: 'contact', recommended: false });
     let gtdState: Awaited<ReturnType<typeof checkGtd>> | null = null;
-    try { gtdState = await checkGtd(read, items); }
+    try { gtdState = await checkGtd(read, proposed); }
     catch { diagnose('prepare_gtd', 'unavailable'); }
+    const route = contact ?? (proposed.some(item => item.type === 'route')
+      ? await readContactProof(target.accountId, snapshot).catch(() => undefined) : undefined);
+    const context = { accountId: target.accountId, emailId: target.anchorId, url: snapshot.mail.message.url,
+      subject: snapshot.mail.message.subject, sender: snapshot.mail.sender, route };
     const prepared: PreparedItem[] = [];
-    for (const [index, item] of items.entries()) {
+    for (const [index, item] of proposed.entries()) {
       const row: PreparedItem = { id: 'i' + index, type: item.type, item, recommended: item.recommended,
         ...describe(item, proposal, snapshot.mail.sender), available: true };
       const unavailable = (problem: string) => Object.assign(row, { available: false, problem });
@@ -201,7 +209,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           else if (contact.contact) unavailable('The sender is already a Fastmail contact.');
           else if (!contact.available) unavailable('Fastmail cannot create contacts with this connection.');
           else row.proof = contact.proof;
-        }
+        } else await items.verify(row, context);
       } catch {
         diagnose('prepare_' + item.type, 'unavailable');
         unavailable('This could not be verified.');
@@ -235,8 +243,11 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
    * from Review's single freshness check. A change found before any write re-prepares the card.
    */
   async function execute(target: MailTarget, current: MailSnapshot, selected: PreparedItem[], signal: AbortSignal): Promise<Outcome> {
-    const ordered = executionOrder.flatMap(type => selected.filter(row => row.type === type));
-    const results = new Map<string, ItemResult>(ordered.map(row => [row.id, { id: row.id, label: row.label, status: 'not_run', sentence: 'Not run.' }]));
+    // Routing creates the contact too, so a selected contact row is covered by the route.
+    const routing = selected.some(row => row.type === 'route');
+    const ordered = executionOrder.flatMap(type => selected.filter(row => row.type === type && !(routing && type === 'contact')));
+    const covered = routing ? selected.filter(row => row.type === 'contact') : [];
+    const results = new Map<string, ItemResult>([...ordered, ...covered].map(row => [row.id, { id: row.id, label: row.label, status: 'not_run', sentence: 'Not run.' }]));
     const done = (row: PreparedItem, sentence: string) => results.set(row.id, { id: row.id, label: row.label, status: 'done', sentence });
     const anchor = current.sources.find(row => row.emailId === target.anchorId)!;
     const replyAnchor = { accountId: anchor.accountId, emailId: anchor.emailId };
@@ -312,6 +323,12 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           if (outcome.state !== 'confirmed') throw new Stop(outcome.state === 'failed' ? 'Fastmail could not save the contact.'
             : 'The contact save could not be confirmed. Check Contacts before trying again.');
           done(row, 'Added ' + sender + '.');
+        } else {
+          const outcome = await items.run(row, { accountId: anchor.accountId, emailId: anchor.emailId, url: current.mail.message.url,
+            subject: current.mail.message.subject, sender: current.mail.sender, name: row.name }, signal);
+          if (outcome.needsYou) results.set(row.id, { id: row.id, label: row.label, status: 'needs_you', sentence: outcome.sentence });
+          else done(row, outcome.sentence);
+          for (const contact of row.type === 'route' ? covered : []) done(contact, 'Added with the ' + (row.item as { group: string }).group + ' routing.');
         }
       }
       active = undefined;
@@ -338,9 +355,12 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           ' emails. Check Fastmail before trying again.' : 'The archive could not be confirmed. Check Fastmail before trying again.');
         archived++;
       }
-      const items = [...results.values()];
-      const sentence = list([...ordered.map(row => completed[row.type]), archived === 1 ? 'archived the email' : 'archived ' + archived + ' emails']);
-      return { result: { status: 'done', sentence: sentence[0].toUpperCase() + sentence.slice(1) + '.', items } };
+      const rows = [...results.values()];
+      const finished = ordered.filter(row => results.get(row.id)!.status === 'done').map(row => completed[row.type]);
+      const sentence = list([...finished, archived === 1 ? 'archived the email' : 'archived ' + archived + ' emails']);
+      const open = rows.filter(row => row.status === 'needs_you');
+      return { result: { status: open.length ? 'needs_you' : 'done', items: rows, sentence: sentence[0].toUpperCase() + sentence.slice(1) + '.' +
+        open.map(row => ' ' + row.label + ': ' + row.sentence).join('') } };
     } catch (error) {
       if (error instanceof Stop && error.unchanged && nothingWritten()) return { changed: true };
       diagnose('checklist_' + stage, 'unverified');
@@ -348,8 +368,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         ? 'Review stopped before this could be confirmed. Check the effects before trying again.'
         : 'This could not be confirmed. Check the effects before trying again.';
       if (active) results.set(active.id, { id: active.id, label: active.label, status: 'needs_you', sentence });
-      const items = [...results.values()];
-      return { result: { status: 'needs_you', items, sentence: sentence + (stage === 'archive' ? '' : ' The email was not archived.') } };
+      return { result: { status: 'needs_you', items: [...results.values()], sentence: sentence + (stage === 'archive' ? '' : ' The email was not archived.') } };
     }
   }
 

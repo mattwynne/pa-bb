@@ -8,7 +8,15 @@ Review verifies each conversation's starting messages and screens them against t
 
 Each conversation has its own Personal thread with the normal BB provider and tools. The threads are grouped under an **Inbox Zero Review** thread in the sidebar. Archiving that thread or an email's thread does not stop the review: Review reopens a thread when it needs it again.
 
-Each card is a checklist of typed rows that Review has verified, such as *Add GTD action*, *Create GTD project*, *Save reply draft* or *Add sender to Fastmail Contacts*. Rows Review could not verify are shown with the reason and cannot be selected. The apply button states what happens, for example **Apply 2 items and archive**. Review checks the email, its folder membership and related mail once, just before writing. If anything changed, it prepares the card again and says why. It then runs the selected rows in order, reads back each effect, and archives the reviewed messages. **Results** shows each row as done or needing you. A row that might have taken effect is never repeated automatically. **Skip** moves a card to the end of the review.
+Each card is a checklist of typed rows that Review has verified:
+
+- **GTD**: create a project, add an action (Area or project, context, due date), save a reply draft that marks the action In progress, or link the conversation to a project's correspondence.
+- **Fastmail Contacts**: add the sender, or route the sender to the Paperwork or Feed contact group.
+- **Unsubscribe** from this exact email's list with Email Unsubscribe. A list that only offers a website ends as *Needs you: finish on the website*; the email is still archived.
+- **Calendar**: add an event, or move an existing event to a new time, in Fastmail or a connected Google Calendar. The row shows the old and new times.
+- **Invitation**: accept, decline or answer tentatively from the account that was actually invited, including a Gmail invitation read in Fastmail.
+
+Rows are verified against the provider while the card is prepared. Rows Review could not verify are shown with the reason and cannot be selected. The apply button states what happens, for example **Apply 2 items and archive**. Review checks the email, its folder membership and related mail once, just before writing. If anything changed, it prepares the card again and says why. It then runs the selected rows in order, reads back each effect, and archives the reviewed messages. **Results** shows each row as done or needing you. A row that might have taken effect is never repeated automatically. **Skip** moves a card to the end of the review.
 
 Open **Ask or change something** below the card to ask questions or request changes in the email's thread. The agent updates the card, and you approve it with the checklist.
 

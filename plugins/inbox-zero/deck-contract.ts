@@ -25,6 +25,14 @@ const projectTarget = gtdTarget.extend({ kind: z.literal('project') });
 const projectTitle = singleLine.max(240).refine(value =>
   !value.startsWith('.') && !/[<>:"/\\|?*#\[\]]/.test(value) && new TextEncoder().encode(value).length <= 252);
 const recommended = { recommended: z.boolean().default(false).describe('Select this item by default.') };
+const calendarText = z.string().trim().min(1).max(240).regex(/^[^\u0000-\u001f\u007f]+$/u);
+const calendarId = z.string().min(1).max(1024).regex(/^[^\u0000-\u001f\u007f]+$/u);
+const window = z.strictObject({ after: z.iso.datetime(), before: z.iso.datetime() }).describe('UTC search range, at most 31 days.');
+const fastmailCalendar = z.strictObject({ provider: z.literal('fastmail'), calendarId, query: calendarText,
+  windows: z.array(window).min(1).max(2) }).describe('A Fastmail calendar. Review finds the event by query within the windows.');
+const googleCalendar = z.strictObject({ provider: z.literal('google'), account: z.email().max(320), calendarId: calendarId.default('primary'),
+  query: calendarText.optional(), window: window.optional() }).describe('The Google Calendar of a connected Google account.');
+const response = z.enum(['accepted', 'tentative', 'declined']);
 
 export const checklistItem = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('project'), ...recommended, area: areaTarget, title: projectTitle,
@@ -36,11 +44,28 @@ export const checklistItem = z.discriminatedUnion('type', [
     .describe('Save a Fastmail reply draft. Requires the action item. The draft is never sent.'),
   z.strictObject({ type: z.literal('contact'), ...recommended })
     .describe('Add the exact sender address to Fastmail Contacts.'),
+  z.strictObject({ type: z.literal('correspondence'), ...recommended, project: projectTarget })
+    .describe('Link this conversation to an existing GTD project’s correspondence.'),
+  z.strictObject({ type: z.literal('route'), ...recommended, group: z.enum(['Paperwork', 'Feed']) })
+    .describe('Add the sender to the Paperwork or Feed contact group, creating the contact if needed.'),
+  z.strictObject({ type: z.literal('unsubscribe'), ...recommended })
+    .describe('Unsubscribe from the mailing list of this exact email. Website-only lists end with the owner finishing on the website.'),
+  z.strictObject({ type: z.literal('event'), ...recommended, calendar: z.discriminatedUnion('provider', [fastmailCalendar, googleCalendar]),
+    eventId: calendarId.optional().describe('Change this existing event’s start time. Omit to add a new event.'),
+    title: calendarText, start: z.iso.datetime({ local: true }).describe('New local start time.'),
+    timeZone: z.string().min(1).max(128), duration: z.iso.duration() })
+    .describe('Add an event, or move an existing event to a new start time. A Google event without eventId needs query and window to check for duplicates.'),
+  z.strictObject({ type: z.literal('invitation'), ...recommended,
+    calendar: z.discriminatedUnion('provider', [fastmailCalendar.extend({ invited: z.email().max(320)
+      .describe('The exact invited attendee address from the invitation.') }), googleCalendar]),
+    eventId: calendarId.describe('For Google, the event ID; an iCalendar UID ending in @google.com gives it without that suffix.'),
+    response })
+    .describe('Answer an invitation from the account that was actually invited, including Gmail invitations read in Fastmail.'),
 ]);
 export type ChecklistItem = z.infer<typeof checklistItem>;
 export type ItemType = ChecklistItem['type'];
 // Rows run in this order when they are selected together, followed by the archive.
-export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'contact'];
+export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'correspondence', 'contact', 'route', 'event', 'invitation', 'unsubscribe'];
 
 export const proposal = z.strictObject({
   context: instruction.max(1100),

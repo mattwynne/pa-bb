@@ -100,6 +100,9 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
     }
     return false;
   }
+  const providerRpc = async <T extends z.ZodType>(pluginId: string, method: string, input: Parameters<Parameters<typeof reviewExecution>[1]>[1],
+    outputSchema: T, taskSignal?: AbortSignal) => outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId, method, input, outputSchema,
+    signal: taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal() })) as z.output<T>;
   const gtdRpc: Parameters<typeof reviewExecution>[1] = async (method, input, outputSchema) =>
     outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method, input, outputSchema, signal: signal() }));
   const review = reviewExecution(call, async (method, input, outputSchema) => {
@@ -109,7 +112,11 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
       diagnose(method, 'unavailable');
       throw new DeckError('GTD evidence is unavailable. Check the configured GTD source.');
     }
-  }, diagnose, mailRpc, gtdRpc);
+  }, diagnose, mailRpc, gtdRpc, {
+    // Other plugins restrict these Review calls to the Inbox Zero caller.
+    unsubscribe: (method, input, outputSchema) => providerRpc('email-unsubscribe', method, input, outputSchema),
+    google: (method, input, outputSchema, taskSignal) => providerRpc('google-workspace', method, input, outputSchema, taskSignal),
+  });
   const evaluations = new Map<string, { result?: ScreenResult; threadId?: string }>();
   const cleanup = startupCleanup({
     config, mail: mailRpc, diagnose, serialize: guardedMail,

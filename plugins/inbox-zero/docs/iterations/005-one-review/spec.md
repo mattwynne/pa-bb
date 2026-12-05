@@ -17,6 +17,19 @@ Each conversation has one status: found → screening → preparing → ready �
 
 ## Typed checklist
 
+Row types:
+
+| Row | Provider call |
+| --- | --- |
+| Create GTD project, add GTD action, save reply draft | GTD and Fastmail Inbox Zero RPCs (existing) |
+| Link conversation to project | GTD `addCorrespondence`, read back with `readCorrespondence` |
+| Add sender to Contacts, route to Paperwork or Feed | Fastmail `inboxZeroRouteState` / `inboxZeroRouteWrite` |
+| Unsubscribe | Email Unsubscribe `unsubscribeReviewInspect` / `unsubscribeReviewApply` |
+| Add or move an event | Fastmail `inboxZeroEventState` / `inboxZeroEventWrite`, or Google Workspace `inboxZeroGoogleEventState` / `inboxZeroGoogleEventWrite` |
+| Answer an invitation | Fastmail `inboxZeroInviteState` / `inboxZeroInviteReply`, or Google Workspace `inboxZeroGoogleInviteState` / `inboxZeroGoogleInviteReply` |
+
+Every provider pair reads state with a proof hash, then writes only if the proof still matches and reads the effect back. The calls are restricted to the Inbox Zero caller. An invitation is answered by the invited attendee's own account, following the calendar-invite-rsvp skill. A website-only unsubscribe is a *Needs you* row that does not block the archive.
+
 The preparation agent proposes typed rows with `inbox_review_card` and changes them with `inbox_review_revise`. Review verifies each row while preparing the card. Unverified rows show the reason and cannot be selected. Questions and changes happen in the email's thread chat; approval only comes from the checklist.
 
 On approval, Review's executor:

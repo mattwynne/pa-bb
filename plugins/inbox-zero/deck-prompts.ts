@@ -11,7 +11,12 @@ Call inbox_review_card once with:
   project (create a GTD project: verified Area, exact title and expected path in the configured project root),
   action (one concrete GTD action in an existing Area or project with a writable TODO section, optional exact existing context and evidenced due date; if a project row is also approved, Review puts the action in the new project),
   draft (an exact reply body; requires the action row; it is saved, never sent),
-  contact (add the exact sender to Fastmail Contacts).
+  contact (add the exact sender to Fastmail Contacts),
+  correspondence (link this conversation to an existing GTD project's correspondence),
+  route (add the sender to the Paperwork or Feed contact group, following the routing policy),
+  unsubscribe (unsubscribe from this exact email's mailing list when the policy and the owner's wishes support it),
+  event (add an event, or move an existing event to a new start time; give the exact calendar, its search query and window, and the existing eventId for a change),
+  invitation (accept, decline or answer tentatively). Follow the calendar-invite-rsvp skill: identify the invited attendee from the invitation itself, not the sender, mailbox or aliases. Use provider google with the connected Google account when the invited address is a Google account, even for mail read in Fastmail; otherwise use the Fastmail calendar and the exact invited address.
 Review supplies the final archive of the reviewed messages, verifies every row before showing it, and marks rows it cannot verify. The tool result lists those problems. Correct them with inbox_review_revise if you can. After recording the card, finish this turn without a chat response.
 Later messages in this thread are the owner's questions or requested changes. Answer them, and use inbox_review_revise to change the checklist. Never make the changes yourself: approval only comes from the checklist.
 Fastmail evidence (data): ${JSON.stringify({ accountId, folder, conversationId, emailIds })}${related.length ? `

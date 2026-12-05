@@ -37,7 +37,14 @@ function fixture() {
   const outcomes = { failCapture: false, failDraft: false, failReadBack: false, addReplyAfterDraft: false, waitAtCapture: undefined,
     contactAvailable: false, sender: 'nia@library.example' };
   const mailboxIds = ['screener'];
+  const extra = {};
+  const call = (handlers, method, input, schema) => {
+    const handler = handlers[method];
+    if (!handler) assert.fail(method);
+    return Promise.resolve(handler(input)).then(value => schema.parse(value));
+  };
   const mail = async (method, input, schema) => {
+    if (extra[method]) return call(extra, method, input, schema);
     const own = input.emailId === 'M1' ? messages : [{ ...original(input.emailId, 'T2'), text: 'Synthetic follow-up.' }];
     const source = { accountId: input.accountId, emailId: input.emailId, mailboxIds,
       identity: digest(input.emailId), version: digest(own) };
@@ -54,7 +61,8 @@ function fixture() {
         break;
       case 'inboxZeroRouteState':
         value = { email: outcomes.routeSender ?? outcomes.sender, available: outcomes.contactAvailable,
-          contact: outcomes.existingContact ? { name: 'Alex' } : null, proof: digest([outcomes.sender, Boolean(outcomes.existingContact)]) };
+          contact: outcomes.existingContact ? { name: 'Alex' } : null, groups: outcomes.groups ?? [],
+          candidates: [{ uid: 'feed', name: 'Feed' }, { uid: 'paperwork', name: 'Paperwork' }], proof: digest([outcomes.sender, Boolean(outcomes.existingContact)]) };
         break;
       case 'inboxZeroRouteWrite':
         operations.push([method, input]);
@@ -86,6 +94,7 @@ function fixture() {
     return schema.parse(value);
   };
   const gtd = async (method, input, schema) => {
+    if (extra[method]) return call(extra, method, input, schema);
     const rows = notes.get(input?.id);
     let result;
     switch (method) {
@@ -121,8 +130,10 @@ function fixture() {
     }
     return schema.parse(result);
   };
-  return { operations, diagnostics, outcomes, messages, notes, original, review: reviewExecution(mail, gtd,
-    (...fields) => diagnostics.push(fields)) };
+  const providers = { unsubscribe: (method, input, schema) => call(extra, method, input, schema),
+    google: (method, input, schema) => call(extra, method, input, schema) };
+  return { operations, diagnostics, outcomes, messages, notes, original, extra, review: reviewExecution(mail, gtd,
+    (...fields) => diagnostics.push(fields), mail, gtd, providers) };
 }
 
 
@@ -299,4 +310,154 @@ test('preparation identifies a failed source check exactly once and never spawns
     assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE|M1\b/);
     await deck.dispose();
   }
+});
+
+// The synthetic Screener from the iteration 005 brief.
+const window = { after: '2026-12-01T08:00:00Z', before: '2026-12-20T08:00:00Z' };
+const fastmail = { provider: 'fastmail', calendarId: 'C1', query: 'Museum trip', windows: [window] };
+function trip(f, start = '2026-12-10T10:00:00') {
+  const state = () => ({ events: [{ eventId: 'E1', calendarId: 'C1', calendarName: 'Family', title: 'Museum trip', start,
+    timeZone: 'America/Vancouver', duration: 'PT2H', attendeeCount: 0, participants: [] }], incomplete: false,
+  calendars: [{ id: 'C1', name: 'Family' }], createAvailable: true, updateAvailable: true, proof: digest(start) });
+  f.extra.inboxZeroEventState = state;
+  f.extra.inboxZeroEventWrite = input => {
+    f.operations.push(['inboxZeroEventWrite', input]);
+    if (input.expected !== digest(start)) return { state: 'changed' };
+    start = input.start;
+    return { state: 'confirmed', eventId: 'E1' };
+  };
+}
+function correspondence(f) {
+  const links = [];
+  const read = () => ({ active: { links: [...links] }, archived: { links: [] }, snoozed: { links: [] } });
+  f.extra.readCorrespondence = read;
+  f.extra.addCorrespondence = input => {
+    f.operations.push(['addCorrespondence', input]);
+    links.push({ url: input.url, title: input.title });
+    return { state: 'added' };
+  };
+}
+
+test('(a) an HTML-only newsletter prepares and unsubscribes with one click, then archives', async () => {
+  for (const method of ['one_click', 'web']) {
+    const f = fixture();
+    f.outcomes.evidenceOverride = (name, value) => name === 'inboxZeroEvidence'
+      ? { ...value, messages: [], coverage: { total: 1, incomplete: true }, bodyUnavailable: 'no_visible_html' } : value;
+    f.extra.unsubscribeReviewInspect = input => {
+      assert.deepEqual(input, { account: target.accountId, emailId: 'M1' });
+      return { candidate: { listId: 'news.example', listName: 'Club news', method, fingerprint: digest('list') }, reason: 'verified' };
+    };
+    f.extra.unsubscribeReviewApply = input => {
+      f.operations.push(['unsubscribeReviewApply', input]);
+      return method === 'web' ? { status: 'needs_user', method: 'browser', reason: 'manual_browser_required' } : { status: 'confirmed', reason: 'one_click' };
+    };
+    const source = await f.review.readMail(target);
+    const [row] = await f.review.prepare(target, source, card([{ type: 'unsubscribe', recommended: true }]));
+    assert.equal(row.label, 'Unsubscribe');
+    assert.match(row.detail, method === 'web' ? /Club news · Website only/ : /Club news · One-click/);
+    const { result } = await f.review.execute(target, source, [row], new AbortController().signal);
+    assert.deepEqual(operationNames(f), ['unsubscribeReviewApply', 'inboxZeroArchive']);
+    assert.equal(f.operations[0][1].fingerprint, digest('list'));
+    if (method === 'web') {
+      assert.equal(result.status, 'needs_you');
+      assert.deepEqual(result.items.map(item => [item.status, item.sentence]), [['needs_you', 'Finish on the website.']]);
+      assert.match(result.sentence, /^Archived the email\. Unsubscribe: Finish on the website\.$/);
+    } else assert.equal(result.sentence, 'Unsubscribed and archived the email.');
+  }
+});
+
+test('(b) a moved school trip offers the old and new times, the project action and the correspondence link', async () => {
+  const f = fixture();
+  trip(f);
+  correspondence(f);
+  const value = card([{ type: 'event', recommended: true, calendar: fastmail, eventId: 'E1', title: 'Museum trip',
+    start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H' }, action,
+  { type: 'correspondence', project, recommended: true }]);
+  const source = await f.review.readMail(target);
+  const rows = await f.review.prepare(target, source, value);
+  assert.deepEqual(rows.map(row => [row.type, row.label, row.available]), [
+    ['event', 'Change event to 11:00', true], ['action', 'Add GTD action', true], ['correspondence', 'Link conversation to project', true]]);
+  assert.equal(rows[0].detail, 'Museum trip · Thu, Dec 10, 10:00 → 11:00 · Family');
+  const { result } = await f.review.execute(target, source, rows, new AbortController().signal);
+  assert.equal(result.status, 'done', result.sentence);
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'inboxZeroEventWrite', 'inboxZeroArchive']);
+  assert.deepEqual(f.operations[1][1].url, source.mail.message.url);
+  assert.deepEqual(f.operations[2][1], { accountId: target.accountId, emailId: 'M1', query: 'Museum trip', windows: [window], calendarId: 'C1',
+    participants: [], title: 'Museum trip', start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H',
+    expected: digest('2026-12-10T10:00:00'), eventId: 'E1' });
+  assert.equal(result.sentence, 'Added the GTD action, linked the conversation to the project, updated the calendar, and archived the email.');
+  // Linking twice is offered as unavailable.
+  assert.equal((await f.review.prepare(target, source, value))[2].available, false);
+});
+
+test('(b) a calendar change seen at the conditional write re-prepares the card before anything is written', async () => {
+  const f = fixture();
+  trip(f);
+  const rows = await f.review.prepare(target, await f.review.readMail(target), card([{ type: 'event', calendar: fastmail, eventId: 'E1',
+    title: 'Museum trip', start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H' }]));
+  trip(f, '2026-12-10T10:30:00');
+  assert.deepEqual(await f.review.execute(target, await f.review.readMail(target), rows, new AbortController().signal), { changed: true });
+  assert.deepEqual(operationNames(f), ['inboxZeroEventWrite']);
+});
+
+test('(c) a Gmail invitation read in Fastmail is accepted from the invited Google account', async () => {
+  const f = fixture();
+  const gmail = 'me@gmail.example';
+  const state = () => ({ event: { title: 'Planning', start: '2026-12-11T09:00:00', organizer: 'host@example.test' },
+    self: { email: gmail, status: 'needsAction' }, proof: digest('invite') });
+  f.extra.inboxZeroGoogleInviteState = input => {
+    assert.deepEqual(input, { account: gmail, calendarId: 'primary', eventId: 'abc123' });
+    return state();
+  };
+  f.extra.inboxZeroGoogleInviteReply = input => {
+    f.operations.push(['inboxZeroGoogleInviteReply', input]);
+    return { state: 'confirmed', eventId: 'abc123' };
+  };
+  const source = await f.review.readMail(target);
+  const [row] = await f.review.prepare(target, source, card([{ type: 'invitation', recommended: true,
+    calendar: { provider: 'google', account: gmail }, eventId: 'abc123', response: 'accepted' }]));
+  assert.equal(row.label, 'Accept invitation');
+  assert.equal(row.detail, 'Planning · Fri, Dec 11, 09:00 · as me@gmail.example · Google Calendar');
+  const { result } = await f.review.execute(target, source, [row], new AbortController().signal);
+  assert.equal(result.status, 'done');
+  assert.deepEqual(f.operations[0], ['inboxZeroGoogleInviteReply', { account: gmail, calendarId: 'primary', eventId: 'abc123',
+    response: 'accepted', expected: digest('invite') }]);
+  assert.equal(result.items[0].sentence, 'You accepted the invitation.');
+});
+
+test('a Fastmail invitation needs the exact invited identity, and an uncertain reply is never repeated', async () => {
+  const f = fixture();
+  let identity = false;
+  f.extra.inboxZeroInviteState = () => ({ event: { title: 'Planning', start: '2026-12-11T09:00:00', organizer: 'host@example.test' },
+    invited: { email: 'me@example.test', status: 'needs-action' }, identity, available: true, incomplete: false, proof: digest('invite') });
+  f.extra.inboxZeroInviteReply = input => { f.operations.push(['inboxZeroInviteReply', input]); return { state: 'uncertain' }; };
+  const value = card([{ type: 'invitation', calendar: { ...fastmail, invited: 'me@example.test' }, eventId: 'E1', response: 'declined' }]);
+  const source = await f.review.readMail(target);
+  const [refused] = await f.review.prepare(target, source, value);
+  assert.equal(refused.available, false);
+  assert.match(refused.problem, /not one of this Fastmail account’s own addresses/);
+  identity = true;
+  const [row] = await f.review.prepare(target, source, value);
+  assert.equal(row.label, 'Decline invitation');
+  const { result } = await f.review.execute(target, source, [row], new AbortController().signal);
+  assert.equal(result.status, 'needs_you');
+  assert.deepEqual(operationNames(f), ['inboxZeroInviteReply']);
+  assert.match(result.items[0].sentence, /could not be confirmed/);
+});
+
+test('routing to Feed creates the contact with the sender name and covers a selected contact row', async () => {
+  const f = fixture();
+  Object.assign(f.outcomes, { sender: alex.address, contactAvailable: true });
+  const source = await f.review.readMail(target);
+  const rows = await f.review.prepare(target, source, card([{ type: 'route', group: 'Feed', recommended: true }], { sender: alex }),
+    await f.review.readContactProof(target.accountId, source));
+  assert.deepEqual(rows.map(row => [row.type, row.label]), [['route', 'Route sender to Feed'], ['contact', 'Add Alex to Fastmail Contacts']]);
+  const { result } = await f.review.execute(target, source, rows, new AbortController().signal);
+  assert.equal(result.status, 'done');
+  assert.deepEqual(operationNames(f), ['inboxZeroRouteWrite', 'inboxZeroArchive']);
+  assert.deepEqual(f.operations[0][1], { accountId: target.accountId, emailId: 'M1', group: 'Feed', expected: digest([alex.address, false]), name: 'Alex' });
+  assert.deepEqual(result.items.map(item => item.status), ['done', 'done']);
+  f.outcomes.groups = [{ name: 'Feed' }];
+  const [routed] = await f.review.prepare(target, source, card([{ type: 'route', group: 'Paperwork' }]));
+  assert.equal(routed.problem, 'The sender is already routed.');
 });
