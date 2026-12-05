@@ -235,6 +235,7 @@ async function renderedReview() {
   const base = 'http://127.0.0.1:' + port;
   const home = join(root, 'home');
   const effects = join(root, 'effects.jsonl');
+  const releasePage = join(root, 'release-review-page');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
@@ -259,7 +260,7 @@ async function renderedReview() {
     }));
     await writeFile(join(directory, 'server.js'), `
 import { z } from 'zod';
-import { appendFile } from 'node:fs/promises';
+import { appendFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = (method, input) => appendFile(${JSON.stringify(effects)}, JSON.stringify({ method, input }) + '\\n');
@@ -320,6 +321,13 @@ export default bb => {
       ] }),
       inboxZeroReviewPage: async ({ mailboxId, order, cursor }) => {
         if (mailboxId === 'broken' && !brokenAttempt++) throw new Error('SYNTHETIC_PROVIDER_BODY');
+        if (mailboxId === 'large' && cursor) {
+          for (let attempts = 0; ; attempts++) {
+            if (await stat(${JSON.stringify(releasePage)}).then(() => true, () => false)) break;
+            if (attempts >= 220) throw new Error('Synthetic page was not released');
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+        }
         await new Promise(resolve => setTimeout(resolve, 800));
         const inventory = mailboxId === 'large' ? large : mailboxId === 'auto' ? autoOnly
           : mailboxId === 'screener' ? [rows[0], pitch, ...rows.slice(1)] : [];
@@ -327,6 +335,11 @@ export default bb => {
         const sorted = order === 'oldest' ? pending : [...pending].reverse();
         const offset = cursor?.offset ?? 0;
         return { status: 'page', state: 'stable', total: sorted.length, rows: sorted.slice(offset, offset + 25) };
+      },
+      inboxZeroReviewConversation: ({ mailboxId, conversationId, order }) => {
+        const members = all.filter(row => row.conversationId === conversationId &&
+          mailboxOf(row.emailId) === mailboxId && !archived.has(row.emailId));
+        return { rows: order === 'oldest' ? members : members.reverse() };
       },
       inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(emailId => {
         const row = rowById.get(emailId);
@@ -489,10 +502,7 @@ export default bb => {
     const autoArchives = page.getByRole('region', { name: 'Automatic archives' });
     const pitchOutcome = autoArchives.getByRole('listitem').filter({ hasText: fixtures.pitchSubject });
     await pitchOutcome.getByText('Automatically archived · Unsolicited pitches').waitFor();
-    assert.ok(await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).isVisible());
     await page.screenshot({ path: join(artifacts, 'review-automatic-screening.png') });
-    await page.getByRole('status').filter({ hasText: 'Preparing the first card' }).waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-pending.png') });
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
     await page.getByText(/1 archived by standing rules/).waitFor();
     await page.getByText(/1 left for review because the rule match was unclear/).waitFor();
@@ -698,9 +708,14 @@ export default bb => {
     await page.getByText('No emails to review in this folder.').waitFor();
     await page.getByLabel('Folder').selectOption('large');
     await page.getByRole('button', { name: 'Start review' }).press('Enter');
-    await page.getByText('0 of 116 messages reviewed').waitFor();
     const archive = page.locator('.deck').getByRole('button', { name: 'Archive', exact: true });
     await page.getByRole('heading', { name: fixtures.largeSubjects[0] }).waitFor();
+    await page.getByText(/0 messages reviewed · \d+ found so far/).waitFor();
+    assert.equal((await readSession()).progress.total, null);
+    assert.ok(await archive.isEnabled());
+    await page.screenshot({ path: join(artifacts, 'review-card-before-later-page-narrow.png') });
+    await writeFile(releasePage, '');
+    await page.getByText('0 of 116 messages reviewed').waitFor();
     assert.ok(await checklist.getByRole('checkbox', { name: 'Archive reviewed emails', exact: true }).isChecked());
     assert.equal(await page.getByRole('progressbar').getAttribute('max'), '116');
     await archive.press('Enter');

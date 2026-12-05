@@ -24,7 +24,7 @@ function harness(cleanup) {
   const scans = [];
   const pages = [];
   const evidence = [];
-  const controls = { queryChange: false, skimHold: undefined, holdWrites: undefined };
+  const controls = { queryChange: false, skimHold: undefined, holdWrites: undefined, holdPage: undefined };
   const metadata = emailIds => emailIds.flatMap(emailId => {
     const row = inventory.get(emailId);
     return row ? [{ ...row, inFolder: inFolder.has(emailId) }] : [];
@@ -32,13 +32,19 @@ function harness(cleanup) {
   const ports = {
     cleanup,
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
-    page: async ({ order }, before, cursor) => {
+    page: async ({ order }, before, cursor, signal) => {
       assert.ok(Date.parse(before) > Date.parse(date));
       pages.push(cursor?.offset ?? 0);
+      if (cursor && controls.holdPage)
+        await Promise.race([controls.holdPage, new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))]);
       if (cursor && controls.queryChange) { controls.queryChange = false; return { status: 'changed' }; }
       const starting = rows.filter(row => inFolder.has(row.emailId));
       return { status: 'page', state: 'fixed', total: starting.length,
         rows: (order === 'oldest' ? starting : starting.reverse()).slice(cursor?.offset ?? 0, (cursor?.offset ?? 0) + 25) };
+    },
+    conversation: async ({ order }, _before, conversationId) => {
+      const matching = rows.filter(row => row.conversationId === conversationId && inFolder.has(row.emailId));
+      return { rows: order === 'oldest' ? matching : matching.reverse() };
     },
     skim: async (_scope, emailIds, signal) => {
       if (emailIds.includes('M114') && controls.skimHold) {
@@ -147,6 +153,12 @@ for (const order of ['oldest', 'newest']) {
     const expected = [...new Set(ordered.filter(row => !['M116', 'M110'].includes(row.emailId)).map(row => row.conversationId))];
     for (const id of expected) {
       for (let attempt = 0; attempt < 8 && !h.view().current; attempt++) await h.prepare();
+      if (h.view().current === 'T116') {
+        const reconciled = await h.deck.submitCurrent(h.decision());
+        assert.equal(reconciled.session.reviewed, 0);
+        assert.equal(reconciled.session.progress.moved, 1);
+        for (let attempt = 0; attempt < 8 && !h.view().current; attempt++) await h.prepare();
+      }
       const session = h.view();
       assert.equal(session.current, id);
       assert.ok(session.rows.filter(row => ['preparing', 'ready', 'current'].includes(row.status)).length <= 3);
@@ -173,7 +185,7 @@ test('a restart resumes skim while a later verified original refreshes the displ
   h.controls.skimHold = late.promise;
   await h.deck.start(scope);
   await h.until(() => h.view().progress.total === 116);
-  await h.prepare();
+  for (let i = 0; i < 8 && !h.view().current; i++) await h.prepare();
   await h.prepare();
   assert.equal(h.view().current, 'T1');
   const old = h.decision();
@@ -195,19 +207,21 @@ test('a restart resumes skim while a later verified original refreshes the displ
 });
 
 
-test('startup reserves only the selected account and mailbox, including across runtime restart', async () => {
+test('rolling screening recovers after restart and preserves verified archives', async () => {
   let screens = 0;
   const h = harness({
     load: async () => ({ rules: [{ action: 'archive' }] }),
-    async screen(_target, _rules, signal, offset, report) {
+    async screen(target, _rules, signal, offset, report) {
       assert.equal(offset, 0);
       if (++screens === 1) {
         await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
         return;
       }
-      h.inFolder.delete('M2');
-      report({}, { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' });
-      report({ screened: 116 });
+      if (target.rows.some(row => row.emailId === 'M2')) {
+        h.inFolder.delete('M2');
+        report({}, { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' });
+      }
+      report({ screened: target.rows.length });
     },
   });
   await h.deck.start(scope);
@@ -217,19 +231,79 @@ test('startup reserves only the selected account and mailbox, including across r
   await h.until(() => h.view().startup.stage === 'screening');
   assert.equal(h.threads.size, 0);
   await h.restart();
-  await h.until(() => h.threads.has('T1'));
+  await h.until(() => h.threads.has('T1') && h.view().startup.archived === 1);
   assert.equal(h.view().startup.archived, 1);
   assert.deepEqual(h.view().startup.automaticArchives, [
     { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' },
   ]);
   assert.equal(h.threads.has('T2'), false);
-  assert.equal(screens, 2);
-  await h.prepare();
+  for (let i = 0; i < 8 && !h.view().current; i++) await h.prepare();
   assert.equal(h.view().current, 'T1');
-  await h.until(() => h.view().startup.stage === 'done');
+  assert.equal(h.store.read().session.items[0].screened, 3);
   await h.restart();
   assert.equal(h.view().startup.automaticArchives.length, 1);
   assert.equal(h.view().current, 'T1');
   assert.ok(!h.deck.owns(scope.accountId, 'Tunknown', 'Munknown', [scope.mailboxId]));
   await h.deck.dispose();
 });
+
+for (const order of ['oldest', 'newest']) {
+  test('an eligible ' + order + '-first card opens while a later page and screening are held', async () => {
+    const page = Promise.withResolvers();
+    const wave = Promise.withResolvers();
+    const screens = [];
+    const ordered = order === 'oldest' ? rows : [...rows].reverse();
+    const [initial, kept, held] = [...new Set(ordered.map(row => row.conversationId))];
+    const h = harness({
+      load: async () => ({ rules: [{ action: 'archive' }] }),
+      async screen(target, _rules, signal, offset, report) {
+        const conversation = target.rows[0].conversationId;
+        screens.push(conversation);
+        if (conversation === initial) for (const row of target.rows) {
+          assert.ok(h.inFolder.delete(row.emailId), 'each automatic archive happens once');
+          report({}, { emailId: row.emailId, subject: row.subject });
+        }
+        if (conversation === held) {
+          await Promise.race([wave.promise, new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))]);
+          if (signal.aborted) return;
+          throw new Error('SYNTHETIC_SCREENING_FAILURE');
+        }
+        report({ screened: target.rows.length });
+      },
+    });
+    h.controls.holdPage = page.promise;
+    try {
+      await h.deck.start({ ...scope, order, lookAhead: 1 });
+      await h.until(() => screens.includes(held) && h.threads.has(kept));
+      await h.prepare();
+      assert.equal(h.view().current, kept);
+      assert.equal(h.view().progress.total, null);
+      assert.ok(h.view().progress.discovered >= 25);
+      assert.equal(h.view().startup.archived, ordered.filter(row => row.conversationId === initial).length);
+      assert.deepEqual(h.pages, [0, 25]);
+      assert.deepEqual(screens, [initial, kept, held]);
+      assert.ok(!h.threads.has(initial));
+      const request = h.decision();
+      h.deck.stop({ sessionId: request.sessionId });
+      await h.until(() => !h.view().startup.settling && !h.view().progress.settling);
+      await h.restart();
+      h.controls.queryChange = true; // automatic archives invalidated the held query cursor
+      await h.deck.resume({ sessionId: request.sessionId });
+      wave.resolve();
+      page.resolve();
+      await h.until(() => h.threads.has(held) && h.view().progress.total === 116);
+      assert.match(h.view().startup.issue, /could not be checked/);
+      assert.equal(screens.filter(id => id === initial).length, 1);
+      assert.equal(screens.filter(id => id === kept).length, 1);
+      assert.equal(h.decision().approvalRevision, request.approvalRevision);
+      await h.deck.submitCurrent(request);
+      await h.until(() => h.writes.length === 1);
+      for (let i = 0; i < 8 && !h.view().current; i++) await h.prepare();
+      assert.equal(h.view().current, held);
+    } finally {
+      page.resolve();
+      wave.resolve();
+      await h.deck.dispose();
+    }
+  });
+}

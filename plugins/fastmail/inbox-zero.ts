@@ -67,6 +67,11 @@ export const inboxZeroMailContract = {
         rows: z.array(reviewRow).max(reviewPageSize) }),
     ]),
   },
+  inboxZeroReviewConversation: {
+    input: reviewFolder.extend({ conversationId: id, before: observed.shape.receivedAt,
+      order: z.enum(['oldest', 'newest']) }).strict(),
+    output: z.object({ rows: z.array(reviewRow) }),
+  },
   inboxZeroReviewMetadata: {
     input: reviewFolder.extend({ emailIds: z.array(id).min(1).max(reviewPageSize), skim: z.boolean() }).strict(),
     output: z.object({ rows: z.array(z.object({
@@ -274,6 +279,40 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
             sender: fields.data.from?.[0]?.email ?? null, receivedAt: fields.data.receivedAt,
             preview: fields.data.preview.slice(0, 256) } } : {}) };
       }) };
+    },
+    async reviewConversation({ accountId, mailboxId, conversationId, before, order }:
+      z.infer<typeof inboxZeroMailContract.inboxZeroReviewConversation.input>) {
+      const client = await connectReviewFolder(accountId, mailboxId);
+      const readThread = async () => {
+        const result = await client.call('Thread/get', { ids: [conversationId], properties: ['id', 'emailIds'] }, 'inbox_zero_review_thread');
+        const { list, notFound } = z.object({ list: z.array(thread).max(1), notFound: z.array(id).max(1) }).parse(result);
+        if (!list.length && notFound[0] === conversationId) return [];
+        const [row] = getRows(result, thread, [conversationId]);
+        if (new Set(row.emailIds).size !== row.emailIds.length) invalid();
+        return row.emailIds;
+      };
+      const ids = await readThread();
+      if (!ids.length) return { rows: [] };
+      const shape = observed.pick({ id: true, threadId: true, mailboxIds: true, receivedAt: true })
+        .extend({ subject: z.string().nullable() });
+      const rows: z.output<typeof shape>[] = [];
+      let state: string | undefined;
+      for (let offset = 0; offset < ids.length; offset += reviewPageSize) {
+        const batch = ids.slice(offset, offset + reviewPageSize);
+        const result = await client.call('Email/get', {
+          ids: batch, properties: ['id', 'threadId', 'mailboxIds', 'receivedAt', 'subject'],
+        }, 'inbox_zero_review_thread_membership');
+        const observedState = queryState.parse(result.state);
+        if (state !== undefined && state !== observedState) invalid('state_changed');
+        state = observedState;
+        rows.push(...getRows(result, shape, batch));
+      }
+      if (rows.some(row => row.threadId !== conversationId) || !same(ids, await readThread())) invalid('state_changed');
+      const direction = order === 'oldest' ? 1 : -1;
+      const position = new Map(ids.map((id, index) => [id, index]));
+      return { rows: rows.filter(row => Object.hasOwn(row.mailboxIds, mailboxId) && Date.parse(row.receivedAt) < Date.parse(before))
+        .sort((a, b) => direction * (Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || position.get(a.id)! - position.get(b.id)!))
+        .map(row => ({ emailId: row.id, conversationId, subject: (row.subject ?? '').slice(0, 400) })) };
     },
     async related(input: z.infer<typeof inboxZeroMailContract.inboxZeroRelated.input>) {
       const client = await connect(input.accountId);

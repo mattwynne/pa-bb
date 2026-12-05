@@ -229,9 +229,10 @@ export function startupCleanup(ports: {
     });
   }
 
-  return { load, async screen(target: CleanupTarget, loaded: NonNullable<Awaited<ReturnType<typeof load>>>, signal: AbortSignal,
-    offsetStart: number, report: (progress: { screened?: number; ambiguous?: number; blocked?: number; uncertain?: number }, archived?: AutomaticArchive) => void) {
-    const { config, rules } = loaded;
+  return { load, async screen(target: CleanupTarget, loaded: Awaited<ReturnType<typeof load>>, signal: AbortSignal,
+    offsetStart: number, report: (progress: { screened?: number; ambiguous?: number; blocked?: number; uncertain?: number }, archived?: AutomaticArchive) => void,
+    continueOnScreenError = false) {
+    const rules = loaded?.rules ?? [];
     const hasFilters = rules.some(({ filters }) => filters['match-from'] || filters['match-to'] || filters['match-attachment-extension']);
     const applicable = (source: z.infer<typeof metadata>) => rules.map(rule => ({ rule, match: applies(rule, source) }));
     const hasArchive = (matches: ReturnType<typeof applicable>) => matches.some(({ rule, match }) => rule.action === 'archive' && match !== false);
@@ -271,6 +272,7 @@ export function startupCleanup(ports: {
           } else throw new ReviewCheckError('recovery_membership', 'source_mismatch');
           return;
         }
+        if (!loaded || !rules.some(rule => rule.action === 'archive')) return;
         const { accountId } = target;
         const { emailId } = row;
         if (hasFilters) {
@@ -298,11 +300,14 @@ export function startupCleanup(ports: {
       }
       if (signal.aborted) return;
       let decisions: ScreenResult = [];
-      if (candidates.length) {
-        try { decisions = await ports.screen(target, config, candidates, signal); }
+      if (loaded && candidates.length) {
+        try { decisions = await ports.screen(target, loaded.config, candidates, signal); }
         catch {
+          if (signal.aborted) return;
           for (const { row } of candidates) failure(row.emailId, 'rule_screen', 'unavailable');
-          throw new ReviewCheckError('rule_screen', 'unavailable');
+          if (!continueOnScreenError) throw new ReviewCheckError('rule_screen', 'unavailable');
+          report({ screened: offset + batch.length, ambiguous, blocked: blocked + candidates.length, uncertain });
+          continue;
         }
       }
       for (const candidate of candidates) {
@@ -327,7 +332,7 @@ export function startupCleanup(ports: {
           continue;
         }
         try {
-          const result = await archive(target, config, candidate, rule, signal);
+          const result = await archive(target, loaded!.config, candidate, rule, signal);
           if (result.logFailed) failure(emailId, 'log_outcome', 'save_unconfirmed', 'uncertain');
           else if (result.status !== 'confirmed') failure(emailId, result.failure?.stage ?? 'archive_apply',
             result.failure?.reason ?? archiveReason(result.status), result.status === 'uncertain' ? 'uncertain' : 'blocked');

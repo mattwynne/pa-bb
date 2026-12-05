@@ -34,6 +34,7 @@ function setup(world) {
     } }) },
     folder: async () => ({ projectId: 'personal', folder: 'Screener' }),
     page: async () => ({ status: 'page', state: 'fixture', total: rows.length, rows }),
+    conversation: async (_scope, _before, conversationId) => ({ rows: rows.filter(row => row.conversationId === conversationId) }),
     skim: async () => ({ rows: [] }),
     membership: async (_scope, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
     find: async (projectId, sessionId, key) => {

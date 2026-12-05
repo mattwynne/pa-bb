@@ -20,6 +20,7 @@ test('Review pages verify one query state and bounded skim reports removed membe
   const before = '2026-12-01T00:00:00Z';
   let state = 'start';
   let changeDuringRead = false;
+  let invalidThread = false;
   const logs = [];
   host.bb.log.warn = (...fields) => logs.push(fields.join(' '));
   try {
@@ -41,6 +42,10 @@ test('Review pages verify one query state and bounded skim reports removed membe
         const position = input.position ?? 0;
         return reply({ position, total: eligible.length, queryState: state, ids: eligible.slice(position, position + input.limit).map(row => row.id) });
       }
+      if (method === 'Thread/get') {
+        assert.deepEqual(input.ids, ['T1']);
+        return reply({ list: [{ id: 'T1', emailIds: ['M27', 'M1', 'M6', 'Mnew'] }], notFound: [] });
+      }
       assert.equal(method, 'Email/get');
       assert.ok(input.ids.length <= 25);
       assert.ok(!input.properties.includes('bodyValues'));
@@ -50,8 +55,10 @@ test('Review pages verify one query state and bounded skim reports removed membe
         mail.push({ ...mail[0], id: 'Mnew', receivedAt: '2026-12-01T00:00:01Z' });
         state = 'changed';
       }
-      const list = mail.filter(row => input.ids.includes(row.id)).reverse();
-      return reply({ list, notFound: input.ids.filter(id => !list.some(row => row.id === id)) });
+      const list = mail.filter(row => input.ids.includes(row.id)).reverse().map(row =>
+        ['M6', 'Mnew'].includes(row.id) && input.properties.includes('receivedAt')
+          ? { ...row, threadId: invalidThread ? 'PRIVATE_CONVERSATION' : 'T1' } : row);
+      return reply({ state, list, notFound: input.ids.filter(id => !list.some(row => row.id === id)) });
     });
     const read = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
     const pageInput = { accountId, mailboxId: 'inbox', order: 'oldest', before };
@@ -72,10 +79,18 @@ test('Review pages verify one query state and bounded skim reports removed membe
     assert.equal(rows.length, 2);
     assert.equal(rows.find(row => row.emailId === 'M6').inFolder, false);
     assert.equal(rows.find(row => row.emailId === 'M1').skim.preview.length, 256);
+    const conversation = { ...pageInput, conversationId: 'T1' };
+    const exact = await read('inboxZeroReviewConversation', conversation);
+    assert.deepEqual(exact.rows.map(row => row.emailId).sort(), ['M1', 'M27']);
+    assert.ok(exact.rows.every(row => row.conversationId === 'T1'));
+    invalidThread = true;
+    await assert.rejects(read('inboxZeroReviewConversation', conversation), /review evidence is unavailable/);
+    await assert.rejects(read('inboxZeroReviewConversation', conversation, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
     await assert.rejects(read('inboxZeroReviewPage', { ...pageInput, accountId: 'u123456789' }), /review evidence is unavailable/);
     await assert.rejects(read('inboxZeroReviewMetadata', { ...metadata, mailboxId: 'unknown' }), /review evidence is unavailable/);
     await assert.rejects(read('inboxZeroReviewPage', pageInput, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
-    assert.deepEqual(logs, ['Fastmail inbox_zero_review_page account_mismatch', 'Fastmail inbox_zero_review_metadata mailbox_unavailable']);
+    assert.deepEqual(logs, ['Fastmail inbox_zero_review_conversation state_changed',
+      'Fastmail inbox_zero_review_page account_mismatch', 'Fastmail inbox_zero_review_metadata mailbox_unavailable']);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 

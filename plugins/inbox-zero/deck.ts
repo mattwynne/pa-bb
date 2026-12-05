@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import { availableChoices, type card, type deckRpc, type report, type revision, type scope, type submission } from './deck-contract.ts';
 import { preparePrompt, taskPrompt } from './deck-prompts.ts';
-import { pageSize, relatedCandidates, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
+import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupProgress, CleanupTarget, startupCleanup } from './startup-cleanup.ts';
 import type { Approval, MailSnapshot, reviewExecution } from './review-execution.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
@@ -24,6 +24,8 @@ type Item = {
   contactProof?: string;
   moved?: number;
   startingIds?: string[];
+  screened?: number;
+  screeningSettled?: true;
   candidateIds?: string[];
   visible?: true;
   archivePending?: true;
@@ -48,8 +50,9 @@ export type DeckPorts = {
   folder(scope: Scope): Promise<{ folder: string; projectId: string; inbox?: boolean }>;
   cleanup?: ReturnType<typeof startupCleanup>;
   page(scope: Scope, before: string, cursor: { state: string; offset: number } | undefined, signal: AbortSignal): Promise<z.output<typeof page>>;
+  conversation(scope: Scope, before: string, conversationId: string, signal: AbortSignal): Promise<z.output<typeof conversation>>;
   skim(scope: Scope, emailIds: string[], signal: AbortSignal): Promise<z.output<typeof reviewMetadata>>;
-  membership(scope: Scope, emailIds: string[]): Promise<z.output<typeof reviewMetadata>['rows']>;
+  membership(scope: Scope, emailIds: string[], rolling?: true): Promise<z.output<typeof reviewMetadata>['rows']>;
   find(projectId: string, sessionId: string, conversationId: string): Promise<string | undefined>;
   parent(projectId: string, sessionId: string, launch: boolean): Promise<string | undefined>;
   parentArchiveTime(threadId: string): Promise<number | null>;
@@ -85,7 +88,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   let parentReadFailed = false;
   let unavailableParent: string | undefined;
   let scan: { controller: AbortController; done: Promise<void> } | undefined;
+  let skimScan: typeof scan;
   let retryScanAt = 0;
+  let retrySkimAt = 0;
   let cleanupRun: { controller: AbortController; done: Promise<void> } | undefined;
   let rules: { sessionId: string; loaded: Awaited<ReturnType<NonNullable<DeckPorts['cleanup']>['load']>> } | undefined;
   const inFlightSpawns = new Set<string>();
@@ -139,7 +144,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       ...(session.startup ? { startup: { ...session.startup, settling: Boolean(cleanupRun && session.phase === 'stopped') } } : {}),
       ...(discovery ? {
         progress: { total: discovery.total, moved: session.items.reduce((sum, item) => sum + (item.moved ?? 0), 0),
-          ...(scan && session.phase === 'stopped' ? { settling: true as const } : {}),
+          ...(discovery.slots ? { discovered: discovery.slots.length,
+            ...(session.phase === 'active' && cleanupRun && session.startup?.stage === 'screening' ? { screening: true as const } : {}) } : {}),
+          ...((scan || skimScan) && session.phase === 'stopped' ? { settling: true as const } : {}),
           discovery: discovery.total !== null ? 'verified' : discovery.loadingError ? 'retrying' : 'loading',
           skim: session.phase === 'complete' && discovery.skimOffset !== discovery.total ? 'partial'
             : discovery.total === null || discovery.skimOffset < discovery.total ? 'scanning'
@@ -203,7 +210,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function start(input: Scope) {
     const prior = store.read().session;
-    if (starting || resuming || cleanupRun || prior?.phase === 'active' || prior?.lane || prior?.queue.length || prior?.items.some(item => item.phase === 'preparing' || item.archivePending))
+    if (starting || resuming || scan || skimScan || cleanupRun || prior?.phase === 'active' || prior?.lane || prior?.queue.length || prior?.items.some(item => item.phase === 'preparing' || item.archivePending))
       throw new DeckError('Finish or stop the current session before starting another.');
     starting = true;
     const before = new Date().toISOString();
@@ -211,11 +218,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const { folder, projectId, inbox } = await ports.folder(input);
       if (disposed) throw new DeckError('Inbox Zero is reloading. Open Review again.');
       retryScanAt = 0;
+      retrySkimAt = 0;
       update(state => { state.session = {
         id: randomUUID(), scope: input, folder, projectId,
         skill: folder.split('/').at(-1) === 'Screener' ? 'screener-triage' : 'inbox-capture-triage',
         phase: 'active', items: [], queue: [], results: [], accepted: [],
-        discovery: { before, total: null, skimOffset: 0, skim: [] },
+        discovery: { before, total: null, skimOffset: 0, skim: [], slots: [] },
         ...(ports.cleanup ? { inbox, startup: { stage: 'rules', screened: 0, total: null, archived: 0, blocked: 0, uncertain: 0 } } : {}),
       }; });
       wake();
@@ -309,6 +317,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   function drain(interrupt?: true) {
     resuming?.abort();
     scan?.controller.abort();
+    skimScan?.controller.abort();
     cleanupRun?.controller.abort();
     if (interrupt) execution?.controller.abort();
     wake();
@@ -341,7 +350,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function resume({ sessionId }: { sessionId: string }) {
     let session = checked(store.read(), sessionId);
-    if (starting || resuming || session.phase !== 'stopped' || scan || cleanupRun || session.lane ||
+    if (starting || resuming || session.phase !== 'stopped' || scan || skimScan || cleanupRun || session.lane ||
         session.items.some(item => item.phase === 'preparing'))
       throw new DeckError('Wait for stopped or running work to settle before resuming.');
     const attempt = new AbortController();
@@ -402,11 +411,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const session = store.read().session;
     if (session?.scope.accountId !== accountId) return false;
     if ((session.phase === 'active' || cleanupRun) && session.startup &&
-        session.startup.stage !== 'done' && mailboxIds.includes(session.scope.mailboxId)) return true;
+        (session.discovery?.slots ? session.discovery.total === null : session.startup.stage !== 'done') &&
+        mailboxIds.includes(session.scope.mailboxId)) return true;
     const item = session.items.find(item => item.conversationId === conversationId || item.emailIds.includes(emailId));
     return Boolean(item && (session.lane?.conversationId === item.conversationId || item.phase === 'preparing' ||
       session.queue.some(task => task.conversationId === item.conversationId) ||
-      (session.phase === 'active' && (!session.discovery || item.phase === 'ready' && actionable(session, item)))));
+      (session.phase === 'active' && (!session.discovery || actionable(session, item) &&
+        (item.phase === 'ready' || session.discovery.slots && session.startup && item.phase !== 'blocked'))) ||
+      (cleanupRun && session.discovery?.slots && !item.screeningSettled)));
   }
 
   async function publish(threadId: string, value: Card, identity?: { inboxReviewSession: string; inboxReviewConversation: string }) {
@@ -506,7 +518,26 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     });
   }
 
-  async function scanPage(session: Session, signal: AbortSignal) {
+  function addPage(current: Session, slots: string[], rows: Membership[]) {
+    const seen = new Set(slots);
+    const items = new Map(current.items.map(item => [item.conversationId, item]));
+    for (const row of rows) {
+      if (seen.has(row.emailId)) continue;
+      const item = items.get(row.conversationId);
+      // The conversation's membership is frozen when its screening starts.
+      if (item?.startingIds) continue;
+      if (item) item.emailIds.push(row.emailId);
+      else {
+        const added: Item = { conversationId: row.conversationId, subject: row.subject, emailIds: [row.emailId], phase: 'waiting' };
+        current.items.push(added);
+        items.set(row.conversationId, added);
+      }
+      slots.push(row.emailId);
+      seen.add(row.emailId);
+    }
+  }
+
+  async function scanPage(session: Session, signal: AbortSignal, skimming: boolean) {
     const discovery = session.discovery!;
     const save = (change: (current: Session, scanned: Discovery) => void) => {
       if (signal.aborted || disposed || store.read().session?.phase !== 'active') return;
@@ -516,7 +547,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       });
     };
     try {
-      if (discovery.total === null) {
+      if (!skimming) {
         const previous = discovery.inventory;
         const next = await ports.page(session.scope, discovery.before, previous && { state: previous.state, offset: previous.rows.length }, signal);
         if (next.status === 'changed') {
@@ -533,16 +564,18 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }
         save((current, scanned) => {
           delete scanned.loadingError;
+          if (scanned.slots) addPage(current, scanned.slots, next.rows);
           if (rows.length === next.total) {
-            current.items = group(rows);
-            scanned.total = rows.length;
+            if (!scanned.slots) current.items = group(rows);
+            scanned.total = scanned.slots?.length ?? rows.length;
+            if (current.startup && scanned.slots) current.startup.total = scanned.total;
             delete scanned.inventory;
           } else scanned.inventory = { state: next.state, total: next.total, rows };
         });
         return;
       }
       // Traverse the original slots even if a card has since reconciled removed members.
-      const slots = session.items.flatMap(item => item.startingIds ?? item.emailIds);
+      const slots = discovery.slots ?? session.items.flatMap(item => item.startingIds ?? item.emailIds);
       const emailIds = slots.slice(discovery.skimOffset, discovery.skimOffset + pageSize);
       const { rows } = emailIds.length ? await ports.skim(session.scope, emailIds, signal) : { rows: [] };
       const byId = new Map(rows.map(row => [row.emailId, row]));
@@ -552,23 +585,47 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           if (row?.skim) scanned.skim.push({ emailId, conversationId: row.conversationId, ...row.skim });
           else scanned.skimIncomplete = true;
         }
-        scanned.skimOffset = Math.min(discovery.skimOffset + pageSize, discovery.total!);
+        scanned.skimOffset = discovery.skimOffset + emailIds.length;
       });
     } catch {
       if (signal.aborted) return;
-      retryScanAt = Date.now() + 3000;
-      if (discovery.total === null) save((_current, scanned) => { scanned.loadingError = true; });
+      if (skimming) retrySkimAt = Date.now() + 3000;
+      else {
+        retryScanAt = Date.now() + 3000;
+        save((_current, scanned) => { scanned.loadingError = true; });
+      }
     }
+  }
+
+  function cleanupTarget(session: Session, items: Item[]): CleanupTarget {
+    return { ...session.scope, sessionId: session.id, folder: session.folder, inbox: session.inbox === true, projectId: session.projectId,
+      rows: items.flatMap(item => (item.startingIds ?? item.emailIds)
+        .map(emailId => ({ emailId, conversationId: item.conversationId, subject: item.subject, archived: !item.emailIds.includes(emailId) }))) };
+  }
+
+  function recordCleanup(session: Session, change: { ambiguous?: number; blocked?: number; uncertain?: number },
+    archived?: NonNullable<CleanupProgress['automaticArchives']>[number]) {
+    const progress = session.startup!;
+    if (archived) {
+      const item = session.items.find(row => row.emailIds.includes(archived.emailId));
+      if (item) {
+        applyMembership(item, item.emailIds.filter(id => id !== archived.emailId), false);
+        (progress.automaticArchives ??= []).push(archived);
+        progress.archived++;
+      }
+    }
+    progress.ambiguous = (progress.ambiguous ?? 0) + (change.ambiguous ?? 0);
+    progress.blocked += change.blocked ?? 0;
+    progress.uncertain += change.uncertain ?? 0;
   }
 
   function cleanBeforeCards(session: Session) {
     const startup = session.startup;
     const cleanup = ports.cleanup;
-    if (!startup || !cleanup || startup.stage === 'first_card' || startup.stage === 'done') return false;
+    const rolling = Boolean(session.discovery?.slots);
+    if (!startup || !cleanup || !rolling && (startup.stage === 'first_card' || startup.stage === 'done')) return false;
     if (cleanupRun || session.phase !== 'active') return true;
-    const target: CleanupTarget = { ...session.scope, sessionId: session.id, folder: session.folder, inbox: session.inbox === true, projectId: session.projectId,
-      rows: session.items.flatMap(item => (item.startingIds ?? item.emailIds)
-        .map(emailId => ({ emailId, conversationId: item.conversationId, subject: item.subject, archived: !item.emailIds.includes(emailId) }))) };
+    const target = cleanupTarget(session, session.discovery?.slots ? [] : session.items);
     if (startup.stage === 'folder' && session.discovery?.total === null && rules?.sessionId === session.id) {
       scanFolder(session);
       return true;
@@ -602,18 +659,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (loaded?.rules.some(rule => rule.action === 'archive') && startup.screened < total) {
         save((_live, progress) => { progress.stage = 'screening'; progress.total = total; });
         await cleanup.screen(target, loaded, signal, startup.screened, (change, archived) => save((live, progress) => {
-          if (archived) {
-            const item = live.items.find(row => row.emailIds.includes(archived.emailId));
-            if (item) {
-              applyMembership(item, item.emailIds.filter(id => id !== archived.emailId), false);
-              (progress.automaticArchives ??= []).push(archived);
-              progress.archived++;
-            }
-          }
+          recordCleanup(live, change, archived);
           if (change.screened !== undefined) progress.screened = change.screened;
-          progress.ambiguous = (progress.ambiguous ?? 0) + (change.ambiguous ?? 0);
-          progress.blocked += change.blocked ?? 0;
-          progress.uncertain += change.uncertain ?? 0;
         }));
       }
       if (!signal.aborted) save((_live, progress) => { progress.stage = 'first_card'; });
@@ -630,15 +677,113 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return true;
   }
 
+  function screenAhead(session: Session) {
+    if (session.phase !== 'active' || cleanupRun) return;
+    const waiting = session.items.filter(item => item.phase !== 'blocked' && actionable(session, item));
+    const wave = waiting.slice(0, 1 + session.scope.lookAhead).filter(item => !item.screeningSettled);
+    if (!wave.length) {
+      if (session.startup && session.startup.stage !== 'done' && session.discovery!.total !== null &&
+          waiting.every(item => item.screeningSettled)) {
+        const stage = currentOf(session) ? 'done' : 'first_card';
+        if (session.startup.stage !== stage)
+          update(state => { checked(state, session.id).startup!.stage = stage; });
+      }
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const loaded = rules?.loaded ?? null;
+    const standing = loaded?.rules.some(rule => rule.action === 'archive') || wave.some(item => item.screened !== undefined);
+    const done = Promise.all((standing ? wave.slice(0, 1) : wave).map(item =>
+      screenConversation(session, item, loaded, signal).catch(() => {
+        if (!signal.aborted) ports.diagnose('review_cleanup_checkpoint', 'unavailable');
+      }))).then(() => {}).finally(() => { cleanupRun = undefined; });
+    cleanupRun = { controller, done };
+  }
+
+  async function screenConversation(session: Session, item: Item, loaded: NonNullable<typeof rules>['loaded'], signal: AbortSignal) {
+    const save = (change: (current: Session, live: Item) => void) => update(state => {
+      const current = checked(state, session.id);
+      const live = lookup(current, item.conversationId)!;
+      change(current, live);
+      return live;
+    });
+    let inspected = item;
+    if (!item.startingIds) {
+      try {
+        const { rows } = await reviewCheck('conversation_membership', () =>
+          ports.conversation(session.scope, session.discovery!.before, item.conversationId, signal), item.emailIds[0]);
+        const observed = new Set(rows.map(row => row.emailId));
+        if (rows.some(row => row.conversationId !== item.conversationId) || observed.size !== rows.length)
+          throw new ReviewCheckError('conversation_membership', 'source_mismatch');
+        if (signal.aborted) return;
+        inspected = save((current, live) => {
+          const slots = current.discovery!.slots!;
+          const known = new Set(slots);
+          if (current.items.some(other => other !== live &&
+            (other.startingIds ?? other.emailIds).some(id => observed.has(id))))
+            throw new ReviewCheckError('conversation_membership', 'source_mismatch');
+          slots.push(...rows.filter(row => !known.has(row.emailId)).map(row => row.emailId));
+          // Keep discovered messages that have since moved for receipt recovery and membership reconciliation.
+          live.emailIds = [...new Set([...rows.map(row => row.emailId), ...live.emailIds])];
+          live.startingIds = live.emailIds;
+          if (current.discovery!.total !== null) {
+            current.discovery!.total = slots.length;
+            if (current.startup) current.startup.total = slots.length;
+          }
+        });
+      } catch (error) {
+        if (signal.aborted) return;
+        diagnosePreparation(session, item, 'conversation_membership',
+          error instanceof ReviewCheckError ? error.reason : 'unavailable', 'blocked');
+        save((_current, live) => {
+          live.phase = 'blocked';
+          live.detail = 'Could not verify which Fastmail messages belong to this conversation.';
+        });
+        return;
+      }
+    }
+    if (ports.cleanup && (loaded?.rules.some(rule => rule.action === 'archive') || inspected.screened !== undefined)) {
+      const offset = inspected.screened ?? 0;
+      const target = cleanupTarget(session, [inspected]);
+      save((current, live) => { current.startup!.stage = 'screening'; live.screened = offset; });
+      try {
+        await ports.cleanup.screen(target, loaded, signal, offset, (change, archived) => save((current, live) => {
+          recordCleanup(current, change, archived);
+          if (change.screened !== undefined) {
+            current.startup!.screened += change.screened - (live.screened ?? 0);
+            live.screened = change.screened;
+          }
+        }), true);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!(error instanceof ReviewCheckError && error.stage === 'rule_screen'))
+          ports.diagnose('review_cleanup', 'unavailable');
+        save((current, live) => {
+          current.startup!.issue = 'Some standing rules could not be checked. Those messages are available for review.';
+          const remaining = target.rows.length - (live.screened ?? 0);
+          current.startup!.blocked += remaining;
+          current.startup!.screened += remaining;
+          live.screened = target.rows.length;
+        });
+      }
+    }
+    if (!signal.aborted) save((_current, live) => { live.screeningSettled = true; });
+  }
+
   function scanFolder(session: Session) {
     const discovery = session.discovery;
-    if (!discovery || session.phase !== 'active' || scan || Date.now() < retryScanAt ||
-        discovery.total !== null && discovery.skimOffset >= discovery.total) return;
-    const controller = new AbortController();
-    const done = scanPage(session, controller.signal).finally(() => {
-      if (scan?.controller === controller) scan = undefined;
-    });
-    scan = { controller, done };
+    if (!discovery || session.phase !== 'active') return;
+    if (discovery.total === null && !scan && Date.now() >= retryScanAt) {
+      const controller = new AbortController();
+      const done = scanPage(session, controller.signal, false).finally(() => { scan = undefined; });
+      scan = { controller, done };
+    }
+    if (discovery.skimOffset < (discovery.slots?.length ?? discovery.total ?? 0) && !skimScan && Date.now() >= retrySkimAt) {
+      const controller = new AbortController();
+      const done = scanPage(session, controller.signal, true).finally(() => { skimScan = undefined; });
+      skimScan = { controller, done };
+    }
   }
 
   async function members(session: Session, item: Item) {
@@ -646,7 +791,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const eligible = new Set<string>();
     for (let offset = 0; offset < item.emailIds.length; offset += pageSize) {
       const batch = item.emailIds.slice(offset, offset + pageSize);
-      const rows = await reviewCheck('membership', () => ports.membership(session.scope, batch), batch[0]);
+      const rows = await reviewCheck('membership', () => ports.membership(session.scope, batch,
+        session.discovery!.slots ? true : undefined), batch[0]);
       for (const row of rows) {
         if (!row.inFolder) continue;
         if (row.conversationId !== item.conversationId)
@@ -995,11 +1141,19 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     await Promise.all(tasks);
     const readySession = store.read().session;
     if (!readySession || disposed || !parentVerified) return;
-    if (cleanBeforeCards(readySession)) return;
-    scanFolder(readySession);
-    if (readySession.startup?.stage === 'first_card' && currentOf(readySession))
+    const rolling = Boolean(readySession.discovery?.slots);
+    if (rolling) {
+      scanFolder(readySession);
+      if (readySession.startup && rules?.sessionId !== readySession.id && readySession.phase === 'active') {
+        cleanBeforeCards(readySession);
+      } else screenAhead(readySession);
+    } else {
+      if (cleanBeforeCards(readySession)) return;
+      scanFolder(readySession);
+    }
+    if (!rolling && readySession.startup?.stage === 'first_card' && currentOf(readySession))
       update(state => { checked(state, readySession.id).startup!.stage = 'done'; });
-    if (readySession.discovery?.total === null) return;
+    if (!rolling && readySession.discovery?.total === null) return;
     const hasThreads = readySession.items.some(item => item.threadId || readySession.phase === 'active' && actionable(readySession, item));
     const grouped = hasThreads && readySession.phase !== 'complete' ? await ensureParent(readySession) : readySession;
     if (!readySession.parentThreadId && !resuming) await reconcileParent(grouped);
@@ -1023,7 +1177,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
     const open = session.items.filter(item => item.phase !== 'blocked' && actionable(session, item));
     const ready = open.filter(item => item.phase === 'ready' || item.phase === 'preparing').length;
-    if (session.phase === 'active' && !session.queue.length && !session.lane && !open.length &&
+    if (session.phase === 'active' && session.discovery?.total !== null && !cleanupRun && !session.queue.length && !session.lane && !open.length &&
         !session.items.some(item => item.archivePending)) {
       update(state => {
         const current = checked(state, session.id);
@@ -1032,9 +1186,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (current.discovery) current.discovery.skim = [];
       });
       scan?.controller.abort();
+      skimScan?.controller.abort();
       return;
     }
-    const launches = session.phase === 'active' ? open.filter(item => item.phase === 'waiting')
+    const launches = session.phase === 'active' ? open.filter(item => item.phase === 'waiting' && (!rolling || item.screeningSettled))
       .slice(0, Math.max(0, 1 + session.scope.lookAhead - ready)) : [];
     const work: Promise<void>[] = launches.map(item => spawn(session, item));
     if (!session.lane && session.queue[0]) work.push(dispatch(session, session.queue[0]));
@@ -1051,8 +1206,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     async dispose() {
       disposed = true;
       scan?.controller.abort();
+      skimScan?.controller.abort();
       execution?.controller.abort();
       cleanupRun?.controller.abort();
-      await Promise.all([working, scan?.done, execution?.done, cleanupRun?.done]);
+      await Promise.all([working, scan?.done, skimScan?.done, execution?.done, cleanupRun?.done]);
     } };
 }

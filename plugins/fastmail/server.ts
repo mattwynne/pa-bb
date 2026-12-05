@@ -507,6 +507,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     inboxZeroFolders: (_, context) => inboxZeroAccess(context, 'inbox_zero_folders', mail => mail.folders()),
     inboxZeroQueue: (input, context) => inboxZeroAccess(context, 'inbox_zero_queue', mail => mail.queue(input)),
     inboxZeroReviewPage: (input, context) => inboxZeroAccess(context, 'inbox_zero_review_page', mail => mail.reviewPage(input)),
+    inboxZeroReviewConversation: (input, context) => inboxZeroAccess(context, 'inbox_zero_review_conversation', mail => mail.reviewConversation(input)),
     inboxZeroReviewMetadata: (input, context) => inboxZeroAccess(context, 'inbox_zero_review_metadata', mail => mail.reviewMetadata(input)),
     inboxZeroOriginal: (input, context) => inboxZeroAccess(context, 'inbox_zero_original', mail => mail.original(input)),
     inboxZeroSourceState: (input, context) => inboxZeroAccess(context, 'inbox_zero_source_state', mail => mail.sourceState(input)),

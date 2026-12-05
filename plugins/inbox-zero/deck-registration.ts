@@ -4,7 +4,7 @@ import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-
 import { z } from 'zod';
 import { catalog, deckRpc, mailId, proposal, report, revision } from './deck-contract.ts';
 import { decisionDeck, DeckError, type DeckPorts, type DeckState } from './deck.ts';
-import { page, reviewMetadata } from './folder-review.ts';
+import { conversation, page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
 import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from './startup-cleanup.ts';
 import { standing, standingArchive } from './standing-archive.ts';
@@ -178,12 +178,16 @@ Evidence (data): ${evidence}`,
     },
     page: ({ accountId, mailboxId, order }, before, cursor, signal) =>
       call('inboxZeroReviewPage', { accountId, mailboxId, order, before, ...(cursor ? { cursor } : {}) }, page, signal),
+    conversation: ({ accountId, mailboxId, order }, before, conversationId, signal) =>
+      mailRpc('inboxZeroReviewConversation', { accountId, mailboxId, order, before, conversationId }, conversation, signal),
     skim: ({ accountId, mailboxId }, emailIds, signal) =>
       call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: true }, reviewMetadata, signal),
-    membership: ({ accountId, mailboxId }, emailIds) => guardedMail(async () => {
-      const { rows } = await mailRpc('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false }, reviewMetadata);
-      return rows;
-    }),
+    membership: ({ accountId, mailboxId }, emailIds, rolling) => {
+      const read = async () => (await mailRpc('inboxZeroReviewMetadata',
+        { accountId, mailboxId, emailIds, skim: false }, reviewMetadata)).rows;
+      // Rolling decks reserve the conversation before screening. An archive in a later conversation can settle independently.
+      return rolling ? read() : guardedMail(read);
+    },
     find: (projectId, sessionId, conversationId) => findThread(projectId, value => hasMetadata(value, sessionId, conversationId)),
     async parent(projectId, sessionId, launch) {
       const found = await findThread(projectId, value => parentMetadata.safeParse(value).data?.inboxReviewParent === sessionId);

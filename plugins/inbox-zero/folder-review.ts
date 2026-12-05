@@ -3,6 +3,7 @@ import { mailId } from './deck-contract.ts';
 
 export const pageSize = 25;
 export const membership = z.object({ emailId: mailId, conversationId: mailId, subject: z.string().max(400) });
+export const conversation = z.object({ rows: z.array(membership) });
 export const page = z.discriminatedUnion('status', [
   z.object({ status: z.literal('changed') }),
   z.object({ status: z.literal('page'), state: z.string().min(1).max(4096), total: z.number().int().nonnegative(),
@@ -24,6 +25,8 @@ export type Discovery = {
   skimOffset: number;
   skim: Candidate[];
   skimIncomplete?: true;
+  // Absent in existing decks. Append-only slots survive a changed Fastmail query and archive receipts.
+  slots?: string[];
 };
 
 const common = new Set(('about after again also please thanks thank updated update email message ' +

@@ -105,6 +105,8 @@ const view = z.object({
     reviewed: z.number().int().nonnegative(),
     progress: z.object({
       total: z.number().int().nonnegative().nullable(),
+      discovered: z.number().int().nonnegative().optional(),
+      screening: z.literal(true).optional(),
       moved: z.number().int().nonnegative(),
       discovery: z.enum(['loading', 'retrying', 'verified']),
       skim: z.enum(['scanning', 'complete', 'partial']),

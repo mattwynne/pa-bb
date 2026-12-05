@@ -249,6 +249,7 @@ function deckFixture(f) {
     review: f.review, diagnose: (...fields) => f.diagnostics.push(fields),
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
     page: async () => ({ status: 'page', state: 'fixture', total: rows.length, rows }),
+    conversation: async (_scope, _before, conversationId) => ({ rows: rows.filter(row => row.conversationId === conversationId) }),
     skim: async () => ({ rows: [] }),
     membership: async (_scope, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
     find: async (_project, _session, conversation) => threads.has(conversation) ? conversation : undefined,

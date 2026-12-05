@@ -56,6 +56,7 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
     screen: async (_target, _config, candidates) => {
       assert.equal(candidates[0].rules[0].id, 'pitches');
       events.push('screen');
+      if (failure === 'screen') throw new Error('SYNTHETIC_PRIVATE_SCREENING_ERROR');
       return decisions ?? [{ emailId: scope.emailId, kind: 'archive', ruleId: 'pitches' }];
     },
     apply: async (_target, _candidate, input) => {
@@ -69,10 +70,10 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
     diagnose: reviewDiagnostics(message => logs.push(message)),
   });
   const signal = new AbortController().signal;
-  return { events, logs, async run() {
-    const loaded = await cleanup.load(target, signal);
+  return { events, logs, async run(withoutRules = false, continueOnScreenError = false) {
+    const loaded = withoutRules ? null : await cleanup.load(target, signal);
     const progress = [];
-    await cleanup.screen(target, loaded, signal, 0, (change, archived) => progress.push({ ...change, archived }));
+    await cleanup.screen(target, loaded, signal, 0, (change, archived) => progress.push({ ...change, archived }), continueOnScreenError);
     return progress;
   } };
 }
@@ -83,6 +84,16 @@ test('interactive preview rule applies only after confirmed pending save and a f
     { emailId: 'Mpitch', subject: 'Pitch', ruleTitle: 'Pitches' },
   ]);
   assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', 'archive', 'outcome']);
+});
+
+test('rolling screening settles an unavailable evaluation for manual review with a safe diagnostic', async () => {
+  const f = fixture({ failure: 'screen' });
+  const [progress] = await f.run(false, true);
+  assert.equal(progress.screened, 1);
+  assert.equal(progress.blocked, 1);
+  assert.deepEqual(f.events, ['metadata', 'mail', 'screen']);
+  assert.match(f.logs[0], /stage=review_cleanup_rule_screen reason=unavailable outcome=blocked/);
+  assert.doesNotMatch(f.logs[0], /SYNTHETIC_PRIVATE|Mpitch/);
 });
 
 test('standing failures log one safe, exact-message reason and preserve their outcome', async () => {
@@ -146,9 +157,9 @@ test('recovery reports the exact archived message only after membership verifica
   const prior = '- Mpitch · ' + operationId + ' · execution pending';
   const recovered = { status: 'confirmed', operationId, journal: { vaultId: 'synthetic', path: 'Journal/2026-12-04 Inbox Zero.md' } };
   const membership = { emailId: 'Mpitch', conversationId: 'Tpitch', inFolder: false };
-  for (const skim of [{ subject: 'Recovered pitch' }, undefined]) {
+  for (const [skim, withoutRules] of [[{ subject: 'Recovered pitch' }, false], [undefined, true]]) {
     const f = fixture({ prior, recovered, membership: { ...membership, skim } });
-    assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []),
+    assert.deepEqual((await f.run(withoutRules)).flatMap(step => step.archived ?? []),
       [{ emailId: 'Mpitch', subject: skim?.subject ?? '' }]);
     assert.deepEqual(f.events, ['outcome']);
   }

@@ -41,12 +41,15 @@ function reviewActivity(session: Session, hasCurrent: boolean) {
   const preparing = rows.some(row => row.status === 'preparing');
   const deciding = lane?.kind === 'decision' || rows.some(row => row.status === 'queued' || row.status === 'working');
   const answering = lane?.kind === 'question' || rows.some(row => row.questionPending);
+  const discovering = phase === 'active' && progress?.total === null;
+  const screening = phase === 'active' && startup?.stage === 'screening' &&
+    (progress?.discovered === undefined || progress.screening);
   if (phase === 'stopped' && (startup?.settling || progress?.settling || preparing || deciding || answering))
     return 'Waiting for running work to settle.';
-  if (phase === 'active' && startup?.stage === 'rules') return 'Loading standing rules. Please wait.';
-  if (phase === 'active' && (startup?.stage === 'folder' || progress?.total === null))
+  if (!hasCurrent && phase === 'active' && startup?.stage === 'rules') return 'Loading standing rules. Please wait.';
+  if (!hasCurrent && !screening && !preparing && (discovering || phase === 'active' && startup?.stage === 'folder' && !progress?.discovered))
     return progress?.discovery === 'retrying' ? 'Could not read the folder. Retrying…' : 'Checking which messages are in the folder. Please wait.';
-  if (phase === 'active' && startup?.stage === 'screening') {
+  if (screening && !hasCurrent && !preparing && !deciding && !answering) {
     const count = startup.total === null ? '' : ` · ${startup.screened} of ${startup.total}`;
     return `Screening messages${count}. Please wait.`;
   }
@@ -56,7 +59,9 @@ function reviewActivity(session: Session, hasCurrent: boolean) {
     session.archivePending && 'Finishing completed conversations',
     (preparing || phase === 'active' && !hasCurrent && rows.some(row => row.status === 'waiting')) &&
       (hasCurrent ? 'Preparing upcoming cards' : startup?.stage === 'first_card' ? 'Preparing the first card' : 'Preparing the next card'),
-    phase === 'active' && progress?.skim === 'scanning' && 'Checking folder messages',
+    screening && 'Screening upcoming messages',
+    discovering && progress?.discovery === 'retrying' && 'Could not read the rest of the folder. Retrying',
+    phase === 'active' && progress?.skim === 'scanning' && progress.discovery !== 'retrying' && 'Checking folder messages',
   ].filter(Boolean);
   return work.length ? work.join(' · ') + (phase === 'active' && !hasCurrent ? '. Please wait.' : '.') : undefined;
 }
@@ -106,7 +111,8 @@ function ReviewPanel() {
   const session = state?.session;
   const progress = session?.progress;
   const startup = session?.startup;
-  const screening = session?.phase === 'active' && startup?.stage === 'screening';
+  const screening = session?.phase === 'active' && startup?.stage === 'screening' && !session.current &&
+    (progress?.discovered === undefined || progress.screening);
   const starting = session?.phase === 'active' && !session.current && startup?.stage !== 'done' && Boolean(startup);
   const current = session?.rows.find(row => row.conversationId === session.current);
   const inspected = showResults ? session?.rows.find(row => row.conversationId === selected) : undefined;
@@ -233,9 +239,11 @@ function ReviewPanel() {
         <div>
           <h2>{session.folder}</h2>
           {session.parentThreadId && <UrlLink href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Open review session</UrlLink>}
-          {screening ? startup.total !== null && startup.total > 0 && <progress className="deck-progress"
-            aria-label="Messages screened for standing rules" value={startup.screened} max={startup.total} />
-          : progress ? <>
+          {progress ? <>
+            {progress.total === null && progress.discovered !== undefined && progress.discovered > 0 && <p className="deck-muted" role="status">
+              {session.reviewed} messages reviewed · {progress.discovered} found so far
+              {progress.moved > 0 && <> · {progress.moved} moved during review</>}
+            </p>}
             {progress.total !== null && <p className="deck-muted" role="status">
               {session.reviewed} of {progress.total - (startup?.archived ?? 0)} messages reviewed
               {progress.moved > 0 && <> · {progress.moved} moved during review</>}
@@ -243,6 +251,8 @@ function ReviewPanel() {
             {progress.total !== null && progress.total > 0 && <progress className="deck-progress"
               aria-label="Starting messages accounted for" value={session.reviewed + progress.moved + (startup?.archived ?? 0)} max={progress.total} />}
           </> : <p className="deck-muted" role="status">{session.reviewed} of {session.rows.length} reviewed</p>}
+          {screening && startup.total !== null && startup.total > 0 && <progress className="deck-progress"
+            aria-label="Messages screened for standing rules" value={startup.screened} max={startup.total} />}
         </div>
         <div className="deck-controls deck-session-actions">
           <button aria-pressed={showResults} onClick={() => {
