@@ -1,5 +1,5 @@
 import { flowBounds, type FlowBounds } from './flow-contract.ts';
-import { addDays, historyRanges, vancouverDate, vancouverMidnight, vancouverTime, type HistoryRange } from './vancouver.ts';
+import { addDays, historyRanges, shortVancouverDate, shortVancouverTime, vancouverDate, vancouverMidnight, vancouverTime, type HistoryRange } from './vancouver.ts';
 
 export type Selection = { kind: 'preset'; range: HistoryRange } | { kind: 'custom'; bounds: FlowBounds };
 export const defaultSelection: Selection = { kind: 'preset', range: 'All' };
@@ -70,4 +70,21 @@ export function exactVancouver(at: number) {
   const local = date + ':' + seconds;
   const offset = Math.round((Date.parse(local.replace(' ', 'T') + 'Z') - at) / 60_000);
   return `${local} UTC${offset < 0 ? '−' : '+'}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')}:${String(Math.abs(offset) % 60).padStart(2, '0')}`;
+}
+
+export function rangeLabel({ from, to }: FlowBounds, rolling: boolean) {
+  const timedStart = rolling || from !== vancouverMidnight(vancouverDate(from));
+  const timedEnd = rolling || to !== vancouverMidnight(vancouverDate(to));
+  const last = rolling || !timedEnd ? to - 1 : to;
+  const start = vancouverDate(from);
+  const end = vancouverDate(last);
+  const endLabel = shortVancouverDate(last, true);
+  const startLabel = shortVancouverDate(from, start.slice(0, 4) !== end.slice(0, 4));
+  if (start === end) {
+    if (!timedStart && !timedEnd) return endLabel;
+    return `${endLabel}, ${shortVancouverTime(from)} – ${timedEnd ? shortVancouverTime(last) : 'midnight'}`;
+  }
+  const first = timedStart ? `${startLabel}, ${shortVancouverTime(from)}` : startLabel;
+  const final = timedEnd ? `${endLabel}, ${shortVancouverTime(last)}` : endLabel;
+  return `${first} – ${final}`;
 }

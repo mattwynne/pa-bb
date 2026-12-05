@@ -56,11 +56,11 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   assert.equal(reads[0].from, Date.parse(fixture[0][0]));
 
   await page.getByRole('button', { name: 'Custom', exact: true }).click();
-  await page.getByLabel('Start date (Vancouver)').fill('2026-05-01');
-  await page.getByLabel('End date (inclusive)').fill('2026-05-31');
-  await page.getByRole('button', { name: 'Apply dates' }).click();
+  await page.getByLabel('Start date').fill('2026-05-01');
+  await page.getByLabel('End date').fill('2026-05-31');
+  await page.getByRole('button', { name: 'Apply' }).click();
   await page.waitForURL(mayPath);
-  await inboxDelta.getByText(/↓ 16 vs Apr\.? 28/).waitFor();
+  await inboxDelta.getByText('↓ 16').waitFor();
   assert.equal(reads.length, 1, 'The broader All cache covers both intervals');
 
   failRead = true;
@@ -68,7 +68,7 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.waitForURL(mayPath);
   await page.getByText('Could not load folder history.').waitFor();
   await page.getByRole('button', { name: 'Retry', exact: true }).click();
-  await inboxDelta.getByText(/↓ 16 vs Apr\.? 28/).waitFor();
+  await inboxDelta.getByText('↓ 16').waitFor();
   assert.deepEqual(reads.slice(1).map(read => read.from), [may.from - (may.to - may.from), may.from - (may.to - may.from)]);
   assert.deepEqual(await legend.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
     ['Inbox', 'Feed', 'Paperwork', 'Screener', 'Archive', 'Trash']);
@@ -76,8 +76,8 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   assert.equal(await delta('Feed').getAttribute('data-tone'), 'bad');
   assert.equal(await delta('Archive').getAttribute('data-tone'), 'good');
   assert.equal(await delta('Paperwork').getAttribute('data-tone'), 'neutral');
-  await delta('Paperwork').getByText(/0 vs Apr\.? 29/).waitFor();
-  await delta('Screener').getByText('— vs prior').waitFor();
+  await delta('Paperwork').getByText('↔ 0').waitFor();
+  assert.equal(await delta('Screener').count(), 0);
   await page.getByText(/Axis starts at 20,000 messages/).waitFor();
   await page.locator('.iz-flow-metrics').waitFor();
 
@@ -92,26 +92,26 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   const box = await chart.boundingBox();
   await page.mouse.move(box.x + xPositions[1], box.y + 85);
   await inbox.getByText('60', { exact: true }).waitFor();
-  await inboxDelta.getByText(/↓ 15 vs Apr\.? 14/).waitFor();
+  await inboxDelta.getByText('↓ 15').waitFor();
   await page.mouse.click(box.x + xPositions[1], box.y + 85);
-  await page.getByText('Pinned · 2026-05-17 11:00 Vancouver', { exact: true }).waitFor();
+  await page.getByText('Pinned · May 17, 2026, 11:00 a.m.', { exact: true }).waitFor();
   await page.mouse.move(box.x + xPositions[2], box.y + 85);
-  await inboxDelta.getByText(/↓ 15 vs Apr\.? 14/).waitFor();
+  await inboxDelta.getByText('↓ 15').waitFor();
   await inbox.hover();
-  await inbox.getByText(/Prior snapshot · 2026-04-14 08:00:00 UTC−07:00 · 75 messages/).waitFor();
+  await inbox.getByText(/Prior snapshot · Apr 14, 2026, 8:00 a\.m\. · 75 messages/).waitFor();
   await folder('Feed').click();
   assert.equal(await folder('Feed').getAttribute('aria-pressed'), 'false');
-  await inboxDelta.getByText(/↓ 15 vs Apr\.? 14/).waitFor();
+  await inboxDelta.getByText('↓ 15').waitFor();
   await folder('Feed').click();
 
   await importRows([['2026-05-31T21:00:00Z', { Inbox: 48, Feed: 17, Paperwork: 14, Archive: 20_124, Screener: 5 }]]);
   await page.clock.fastForward(60_000);
   await page.waitForFunction(() => document.querySelector('.iz-history-band')?.getAttribute('d')?.split('L').length === 8);
   await inbox.getByText('60', { exact: true }).waitFor();
-  await inboxDelta.getByText(/↓ 15 vs Apr\.? 14/).waitFor();
+  await inboxDelta.getByText('↓ 15').waitFor();
   await chart.press('Escape');
   await inbox.getByText('48', { exact: true }).waitFor();
-  await inboxDelta.getByText(/↓ 20 vs Apr\.? 28/).waitFor();
+  await inboxDelta.getByText('↓ 20').waitFor();
 
   await page.setViewportSize({ width: 390, height: 1080 });
   await page.waitForFunction(() => {
@@ -123,14 +123,17 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.screenshot({ path: join(artifacts, 'mail-flow-narrow.png') });
   await page.getByRole('button', { name: 'Custom', exact: true }).focus();
   await page.keyboard.press('Tab');
+  await page.getByRole('link', { name: 'Review', exact: true }).and(page.locator(':focus-visible')).waitFor();
+  await page.keyboard.press('Tab');
   await inbox.and(page.locator(':focus-visible')).waitFor();
-  await inbox.getByText(/Prior snapshot · 2026-04-28 08:00:00 UTC−07:00 · 68 messages/).waitFor();
+  await inbox.getByText(/Prior snapshot · Apr 28, 2026, 8:00 a\.m\. · 68 messages/).waitFor();
   await chart.press('ArrowLeft');
   await chart.press('Shift+ArrowLeft');
   await chart.press('Enter');
   const keyboardZoom = { from: Date.parse(fixture[5][0]), to: Date.parse(fixture[6][0]) + 1 };
   await page.waitForURL(address + '/' + selectionPath({ kind: 'custom', bounds: keyboardZoom }));
   await chart.waitFor();
+  assert.match(await page.getByTestId('flow-bounds').textContent(), /May 17, 11:00 a\.m\. – May 31, 2026, 11:00 a\.m\./);
 
   await page.goto(mayPath);
   await chart.waitFor();
@@ -199,14 +202,15 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.getByText(/^Axis starts at \d+ messages$/).waitFor();
   await trash.click();
   await assertTrashAtBottom();
-  await delta('Trash').getByText('— vs prior').waitFor();
+  assert.equal(await delta('Trash').count(), 0);
   assert.equal(await trash.getByText('Lower bound', { exact: true }).count(), 0);
   assert.equal(await chart.locator('.iz-history-band[data-provenance="lower-bound"]').count(), 1);
   assert.equal(await chart.locator('path[stroke-dasharray="3 2"]').count(), 1);
   await chart.press('ArrowLeft');
   await trash.getByText('8', { exact: true }).waitFor();
   await trash.getByText('Lower bound', { exact: true }).waitFor();
-  await page.locator('.iz-history-time').getByText(/Trash lower bound · survivors verified 2026-05-31 13:00:00 UTC−07:00/).waitFor();
+  await trash.hover();
+  await trash.getByText('Survivors verified May 31, 2026, 1:00 p.m.').waitFor();
   await page.screenshot({ path: join(artifacts, 'trash-balance-desktop.png') });
 
   await page.setViewportSize({ width: 390, height: 1080 });
@@ -228,5 +232,31 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   assert.equal(await trash.getByText('Lower bound', { exact: true }).count(), 0);
   await chart.press('Escape');
   await trash.getByText('42', { exact: true }).waitFor();
+
+  for (const { at, date, label, offset } of [
+    { at: '2026-03-07T07:59:00Z', date: '2026-03-06', label: 'Mar 6', offset: '−08:00' },
+    { at: '2026-12-06T06:59:00Z', date: '2026-12-05', label: 'Dec 5', offset: '−07:00' },
+  ]) {
+    trashRows.splice(0, trashRows.length, {
+      capturedAt: Date.parse(at), counts: { Inbox: 6, Trash: 1, Feed: 0, Paperwork: 0, Screener: 0, Archive: null },
+      archiveEstimate: 23,
+    });
+    const bounds = customDates(date, date);
+    await page.goto(address + '/' + selectionPath({ kind: 'custom', bounds }));
+    await chart.waitFor();
+    await folder('Archive').getByText('Estimate', { exact: true }).waitFor();
+    assert.equal(await page.getByTestId('flow-bounds').textContent(), label + ', 2026 · Vancouver time');
+    await page.getByText('Latest · ' + label + ', 2026, 11:59 p.m.', { exact: true }).waitFor();
+    const from = page.getByText('From ' + date + ' 00:00:00 UTC' + offset, { exact: true });
+    assert.equal(await from.isVisible(), false);
+    await page.getByText('Range and measurement details', { exact: true }).press('Enter');
+    await from.waitFor();
+    await page.getByText(/Until .* \(exclusive\)/).waitFor();
+    assert.ok(await page.locator('.iz-history').evaluate(main => main.scrollWidth <= main.clientWidth + 1));
+
+    const timed = { from: Date.parse(at) - 15 * 60_000, to: Date.parse(at) + 1 };
+    await page.goto(address + '/' + selectionPath({ kind: 'custom', bounds: timed }));
+    await page.getByTestId('flow-bounds').getByText(label + ', 2026, 11:44 p.m. – 11:59 p.m. · Vancouver time').waitFor();
+  }
   console.log('Rendered synthetic Mail flow at desktop and narrow widths. Screenshots: ' + artifacts);
 }

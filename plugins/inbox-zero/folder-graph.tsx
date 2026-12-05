@@ -1,16 +1,14 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { folderNames, historyRpc } from './history-contract.ts';
-import { exactVancouver } from './flow-range.ts';
 import { brushBounds, chartValue, exactSample, nearestSample, plotHistory, previousFolderComparison, trashLowerBound, type Folder, type HistoryBounds } from './history-chart.ts';
-import { addDays, type HistoryRange, vancouverDate, vancouverMidnight, vancouverRepeatedOffset, vancouverTime } from './vancouver.ts';
+import { addDays, type HistoryRange, shortVancouverDate, shortVancouverTime, vancouverDate, vancouverMidnight, vancouverRepeatedOffset, vancouverTime } from './vancouver.ts';
 
 export type FolderSamples = z.infer<typeof historyRpc.historyRead.output>['samples'];
 type Bounds = HistoryBounds;
 const legendOrder = ['Inbox', 'Feed', 'Paperwork', 'Screener', 'Archive', 'Trash'] as const satisfies readonly Folder[];
 const color = (folder: Folder) => 'var(--iz-series-' + folder.toLowerCase() + ')';
 const count = new Intl.NumberFormat('en-CA');
-const monthDay = new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 const monthYear = new Intl.DateTimeFormat('en-CA', { month: 'short', year: 'numeric', timeZone: 'UTC' });
 const hour = 3_600_000;
 const day = 24 * hour;
@@ -37,7 +35,7 @@ function timeTicks({ from, to }: Bounds, capacity: number): { at: number; label:
     const lastDate = vancouverDate(to - 1);
     for (let date = vancouverDate(from); !date.startsWith('+') && date <= lastDate; date = addDays(date, step)) {
       const at = vancouverMidnight(date);
-      if (at >= from) ticks.push({ at, label: monthDay.format(Date.parse(date + 'T00:00:00Z')) });
+      if (at >= from) ticks.push({ at, label: shortVancouverDate(at) });
     }
   } else {
     const start = new Date(vancouverDate(from).slice(0, 7) + '-01T00:00:00Z');
@@ -132,26 +130,23 @@ export function FolderGraph({ samples, range, bounds, prior, shown, setShown, se
   const inspecting = isPinned || hover !== undefined;
   const selectedStack = inspecting ? stacks[index] : undefined;
   const selection = brush ?? (keyboardStart !== undefined && isPinned ? { start: keyboardStart, end: chosen.capturedAt } : undefined);
-  const local = chosen && vancouverTime(chosen.capturedAt);
-  const offset = chosen && vancouverRepeatedOffset(chosen.capturedAt, local);
-  const estimated = chosen?.counts.Archive === null && chosen.archiveEstimate !== undefined && folders.includes('Archive');
+  const estimated = chosen?.counts.Archive === null && chosen.archiveEstimate !== undefined;
   const trash = chosen && trashLowerBound(chosen);
-  const trashStatus = trash && folders.includes('Trash') ? ' · Trash lower bound · survivors verified ' + exactVancouver(trash.asOf) : '';
-  const status = local ? (isPinned ? 'Pinned' : inspecting ? 'Showing' : 'Latest') + ' · ' + local + ' Vancouver'
-    + (offset ? ' (' + offset + ')' : '') + (estimated ? ' · Archive estimated' : '') + trashStatus : '';
+  const status = chosen ? `${isPinned ? 'Pinned · ' : inspecting ? '' : 'Latest · '}${shortVancouverDate(chosen.capturedAt, true)}, ${shortVancouverTime(chosen.capturedAt)}` : '';
   const readings = legendOrder.map(folder => {
     const value = chosen ? chartValue(chosen, folder) : null;
     const comparison = chosen && compare(chosen, folder);
     const delta = comparison?.delta ?? 0;
     const amount = count.format(Math.abs(delta));
-    const date = comparison && monthDay.format(Date.parse(vancouverDate(comparison.capturedAt) + 'T00:00:00Z'));
     const lowerBound = folder === 'Trash' && trash !== undefined;
+    const qualifier = lowerBound ? 'Lower bound' : folder === 'Archive' && estimated ? 'Estimate' : undefined;
     const priorReading = lowerBound ? 'lower bound' : comparison?.archiveEstimated ? 'estimate' : 'snapshot';
+    const date = comparison && shortVancouverDate(comparison.capturedAt);
     const description = comparison ? (delta === 0 ? 'No change' : (delta > 0 ? 'Up ' : 'Down ') + amount)
       + ' vs ' + (priorReading === 'snapshot' ? '' : 'the ' + priorReading + ' on ') + date + ' in the previous period'
       : prior ? 'Prior-period comparison unavailable' : '';
     const tone = delta === 0 || folder === 'Trash' ? 'neutral' : (folder === 'Archive' ? delta > 0 : delta < 0) ? 'good' : 'bad';
-    return { folder, value, comparison, delta, amount, date, description, tone, lowerBound, priorReading };
+    return { folder, value, comparison, delta, amount, description, tone, qualifier, lowerBound, priorReading };
   });
 
   function toggle(folder: Folder) {
@@ -184,31 +179,30 @@ export function FolderGraph({ samples, range, bounds, prior, shown, setShown, se
 
   return <>
     <div className="iz-history-legend" role="group" aria-label="Folders">
-      {readings.map(({ folder, value, comparison, delta, amount, date, description, tone, lowerBound, priorReading }) => {
+      {readings.map(({ folder, value, comparison, delta, amount, description, tone, qualifier, lowerBound, priorReading }) => {
         const enabled = folders.includes(folder);
         const unavailable = (folder === 'Archive' && !archiveAvailable) || (folder === 'Trash' && !trashAvailable);
         const locked = unavailable || (enabled && folders.length === 1);
         const valueId = legendId + '-' + folder;
         const detailId = valueId + '-prior';
+        const hasDetail = Boolean(comparison || lowerBound);
         return <button className="iz-history-legend-entry" data-folder={folder} key={folder}
           type="button" aria-pressed={enabled} aria-disabled={locked || undefined} aria-label={folder}
-          aria-describedby={comparison ? valueId + ' ' + detailId : valueId} onClick={() => { if (!locked) toggle(folder); }}>
+          aria-describedby={hasDetail ? valueId + ' ' + detailId : valueId} onClick={() => { if (!locked) toggle(folder); }}>
           <span className="iz-history-folder"><span aria-hidden="true" style={{ backgroundColor: color(folder) }} />{folder}</span>
           <span id={valueId} className="iz-history-legend-value">
             <strong>{value === null ? <>
               <span aria-hidden="true">—</span><span className="iz-history-sr">Count unavailable</span>
             </> : count.format(value)}</strong>
-            {lowerBound && <span className="iz-history-delta">Lower bound</span>}
-            {prior && <span className="iz-history-delta" data-tone={tone}>
-              <span aria-hidden="true">{comparison ? <>
-                {delta > 0 ? '↑ ' : delta < 0 ? '↓ ' : ''}{amount} vs {priorReading === 'snapshot' ? '' : priorReading + ' '}
-                <span className="iz-history-prior-date">{date}</span>
-              </> : '— vs prior'}</span>
+            {qualifier && <span className="iz-history-note">{qualifier}</span>}
+            {comparison && <span className="iz-history-delta" data-tone={tone}>
+              <span aria-hidden="true">{delta > 0 ? '↑ ' : delta < 0 ? '↓ ' : '↔ '}{amount}</span>
               <span className="iz-history-sr">{description}</span>
             </span>}
           </span>
-          {comparison && <span id={detailId} className="iz-history-prior-detail">
-            Prior {priorReading} · {exactVancouver(comparison.capturedAt)} · {count.format(comparison.count)} messages
+          {hasDetail && <span id={detailId} className="iz-history-prior-detail">
+            {comparison && <span>Prior {priorReading} · {shortVancouverDate(comparison.capturedAt, true)}, {shortVancouverTime(comparison.capturedAt)} · {count.format(comparison.count)} messages</span>}
+            {lowerBound && trash && <span>Survivors verified {shortVancouverDate(trash.asOf, true)}, {shortVancouverTime(trash.asOf)}</span>}
           </span>}
         </button>;
       })}
@@ -304,8 +298,8 @@ export function FolderGraph({ samples, range, bounds, prior, shown, setShown, se
       {axis.min > 0 && <p className="iz-history-note">Axis starts at {count.format(axis.min)} messages</p>}
     </div>}
     <span className="iz-history-sr" role="status">
-      {isPinned && status + readings.filter(({ folder }) => folders.includes(folder)).map(({ folder, value, description }) =>
-        ', ' + folder + ' ' + (value === null ? 'unavailable' : count.format(value)) + (description ? ', ' + description : '')
+      {isPinned && status + ' Vancouver time' + readings.filter(({ folder }) => folders.includes(folder)).map(({ folder, value, description, qualifier }) =>
+        ', ' + folder + ' ' + (value === null ? 'unavailable' : count.format(value)) + (qualifier ? ', ' + qualifier : '') + (description ? ', ' + description : '')
       ).join('')}
     </span>
     {!points.length && <p role="status" className="iz-history-note">No plottable observations for the selected folders in this range.</p>}

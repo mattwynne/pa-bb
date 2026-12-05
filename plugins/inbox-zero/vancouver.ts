@@ -32,6 +32,24 @@ export function vancouverTime(at: number) {
   return vancouverDate(at) + ' ' + time;
 }
 
+const labelDate = new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const labelDateWithYear = new Intl.DateTimeFormat('en-CA', {
+  month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC',
+});
+const labelTime = new Intl.DateTimeFormat('en-CA', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'UTC' });
+
+export function shortVancouverDate(at: number, includeYear = false) {
+  const local = Date.parse(vancouverDate(at) + 'T00:00:00Z');
+  return (includeYear ? labelDateWithYear : labelDate).format(local);
+}
+
+export function shortVancouverTime(at: number) {
+  const local = vancouverTime(at);
+  const time = labelTime.format(Date.parse(local.replace(' ', 'T') + ':00Z'));
+  const offset = vancouverRepeatedOffset(at, local);
+  return offset ? `${time} (${offset})` : time;
+}
+
 export function vancouverRepeatedOffset(at: number, local = vancouverTime(at)) {
   if (at >= permanentOffset) return undefined;
   if (vancouverTime(at + hour) !== local && vancouverTime(at - hour) !== local) return undefined;

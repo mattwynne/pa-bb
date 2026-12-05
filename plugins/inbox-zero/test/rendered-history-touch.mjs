@@ -30,20 +30,22 @@ export async function renderedHistoryTouch({ browser, base, artifacts }) {
     await page.locator('.iz-flow-metrics').waitFor();
     const main = page.locator('.iz-history');
     const shell = page.getByTestId('plugin-panel-body');
+    await page.getByText('Range and measurement details', { exact: true }).click();
     assert.ok(await main.evaluate(node => getComputedStyle(node).overflowY === 'auto' &&
       node.scrollHeight > node.clientHeight && node.scrollWidth <= node.clientWidth + 1));
     const shellBox = await shell.boundingBox();
-    const cardBox = await page.locator('.iz-flow-metric').first().boundingBox();
+    const card = page.locator('.iz-flow-metric').first();
+    await card.scrollIntoViewIfNeeded();
+    const beforeCard = await main.evaluate(node => node.scrollTop);
+    const cardBox = await card.boundingBox();
     const cardStart = { x: cardBox.x + 32, y: cardBox.y + cardBox.height / 2 };
     await swipe(cdp, cardStart, { x: cardStart.x, y: shellBox.y + 28 });
-    await page.waitForFunction(() => document.querySelector('.iz-history').scrollTop > 30);
+    await page.waitForFunction(start => document.querySelector('.iz-history').scrollTop > start + 30, beforeCard);
     await delay(200);
     assert.equal(await shell.evaluate(node => node.scrollTop), 0, 'The plugin panel scrolls inside the shell');
 
-    const beforeChart = await main.evaluate(node => {
-      node.scrollTop = (node.scrollHeight - node.clientHeight) / 2;
-      return node.scrollTop;
-    });
+    await chart.scrollIntoViewIfNeeded();
+    const beforeChart = await main.evaluate(node => node.scrollTop);
     await chart.evaluate(node => node.addEventListener('pointercancel', event => {
       node.dataset.cancelled = event.pointerType;
     }, { once: true }));

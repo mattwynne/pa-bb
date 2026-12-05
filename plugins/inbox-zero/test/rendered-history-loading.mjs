@@ -73,13 +73,18 @@ export async function renderedHistoryLoading({ browser, base, artifacts }) {
       await chart.waitFor();
       await waiting.waitFor();
       const delayed = await geometry();
-      checkGeometry(delayed.slice(0, 3), firstPaint);
       await page.screenshot({ path: join(artifacts, `mail-flow-${size}-loading.png`) });
       metricsGate.resolve(191.2);
       await figure(191.2).waitFor();
-      await cards.getByText(/1,431 Archive · 844 Trash/).waitFor();
+      await cards.getByText('Partial estimate', { exact: true }).waitFor();
       checkGeometry(await geometry(), delayed);
       await page.screenshot({ path: join(artifacts, `mail-flow-${size}-loaded.png`) });
+      const breakdown = page.getByText(/1,431 Archive · 844 Trash/);
+      assert.equal(await breakdown.isVisible(), false);
+      const details = page.getByText('Range and measurement details', { exact: true });
+      await details.press('Enter');
+      await breakdown.waitFor();
+      await details.press('Enter');
 
       metricsGate = Promise.withResolvers();
       await page.getByRole('button', { name: '24h', exact: true }).click();
