@@ -181,7 +181,24 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.setViewportSize({ width: 1380, height: 1080 });
   await page.goto(mayPath);
   const trash = folder('Trash');
+  async function assertTrashAtBottom() {
+    const bottom = Number(await chart.locator('.iz-history-grid').first().getAttribute('y1'));
+    assert.equal(await chart.locator('text.iz-history-axis').first().textContent(), '0');
+    for (const band of [bands.nth(0), bands.nth(1)]) {
+      assert.equal(await band.getAttribute('fill'), 'var(--iz-series-trash)');
+      const lowerEdge = await band.evaluate(path => {
+        const { y, height } = path.getBBox();
+        return y + height;
+      });
+      assert.ok(Math.abs(lowerEdge - bottom) < 0.1, 'Both kinds of Trash observation meet the zero baseline');
+    }
+  }
   await trash.getByText('42', { exact: true }).waitFor();
+  await assertTrashAtBottom();
+  await trash.click();
+  await page.getByText(/^Axis starts at \d+ messages$/).waitFor();
+  await trash.click();
+  await assertTrashAtBottom();
   await delta('Trash').getByText('— vs prior').waitFor();
   assert.equal(await trash.getByText('Lower bound', { exact: true }).count(), 0);
   assert.equal(await chart.locator('.iz-history-band[data-provenance="lower-bound"]').count(), 1);
@@ -196,6 +213,7 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.mouse.move(0, 0);
   await page.goto(address + '/All');
   await trash.getByText('42', { exact: true }).waitFor();
+  await assertTrashAtBottom();
   await page.locator('.iz-history-time').getByText(/^Latest/).waitFor();
   await trash.focus();
   await page.keyboard.press('Tab');

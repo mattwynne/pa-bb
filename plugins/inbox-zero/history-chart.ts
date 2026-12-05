@@ -5,6 +5,7 @@ import { vancouverDate, type HistoryRange } from './vancouver.ts';
 export type Folder = keyof Counts;
 export type Observation = z.infer<typeof historyRpc.historyRead.output>['samples'][number];
 
+const stackOrder = ['Trash', ...folderNames.filter(folder => folder !== 'Trash')] as const;
 const day = 86_400_000;
 
 export function chartValue(sample: Observation, folder: Folder) {
@@ -44,8 +45,8 @@ export function previousPeriod(range: HistoryRange | 'Custom', { from, to }: His
 export function plotHistory(samples: readonly Observation[], shown: readonly Folder[], daily: boolean) {
   const archiveAvailable = samples.some(sample => chartValue(sample, 'Archive') !== null);
   const trashAvailable = samples.some(sample => chartValue(sample, 'Trash') !== null);
-  const available = folderNames.filter(folder => (folder !== 'Archive' || archiveAvailable) && (folder !== 'Trash' || trashAvailable));
-  const selected = shown.filter(folder => available.includes(folder));
+  const available = stackOrder.filter(folder => (folder !== 'Archive' || archiveAvailable) && (folder !== 'Trash' || trashAvailable));
+  const selected = available.filter(folder => shown.includes(folder));
   const folders = selected.length ? selected : available;
   const complete = samples.map(sample => stackSample(sample, folders)).filter(stack => stack !== null);
   const observations = complete.map(stack => stack.sample);
@@ -53,9 +54,9 @@ export function plotHistory(samples: readonly Observation[], shown: readonly Fol
   const points = stacks.map(stack => stack.sample);
   let archiveMinimum: number | null = null;
   let maximum = 0;
-  const archiveIndex = folders.indexOf('Archive');
+  const archiveAtBottom = folders[0] === 'Archive';
   for (const stack of stacks) {
-    if (archiveIndex !== -1) archiveMinimum = Math.min(archiveMinimum ?? Infinity, stack.bands[archiveIndex]!.top);
+    if (archiveAtBottom) archiveMinimum = Math.min(archiveMinimum ?? Infinity, stack.bands[0]!.top);
     maximum = Math.max(maximum, stack.total);
   }
   const axis = countAxis(archiveMinimum, maximum);

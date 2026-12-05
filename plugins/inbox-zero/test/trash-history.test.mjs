@@ -82,8 +82,9 @@ test('direct Trash readings win even with legacy evidence present, and only comp
   assert.equal(compare(row(from + 2 * day, 20, 5), 'Trash'), undefined);
   assert.equal(compare(row(from + 3 * day, undefined, 5), 'Trash'), undefined);
   assert.deepEqual(compare(row(from + 3 * day, 20, 5), 'Trash'), { capturedAt: from + day, count: 5, delta: 15 });
-  const { stacks } = plotHistory([row(from), row(from + day, null, 2), row(cutover, 0, 2)], ['Archive', 'Trash'], false);
-  assert.deepEqual(stacks.map(stack => stack.bands[1]), [null, { bottom: 30, top: 32 }, { bottom: 30, top: 30 }]);
+  const { stacks, axis } = plotHistory([row(from), row(from + day, null, 2), row(cutover, 0, 2)], ['Archive', 'Trash'], false);
+  assert.equal(axis.min, 0);
+  assert.deepEqual(stacks.map(stack => stack.bands[0]), [null, { bottom: 0, top: 2 }, { bottom: 0, top: 0 }]);
 });
 
 test('failed provider jobs can be retried, and duplicate backfill requests do not dispatch again', async t => {

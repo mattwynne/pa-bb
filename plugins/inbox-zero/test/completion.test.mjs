@@ -101,10 +101,14 @@ test('older folder snapshots keep their stack when the selected Trash balance st
     { capturedAt: base + 2 * minute, counts: { ...old, Trash: 15 } }];
   assert.equal(chartValue(samples[0], 'Trash'), null);
   const chart = plotHistory(samples, ['Archive', 'Trash'], false);
+  assert.deepEqual(chart.folders, ['Trash', 'Archive']);
+  assert.equal(chart.axis.min, 0);
   assert.equal(chart.stacks.length, 3);
-  assert.deepEqual(chart.stacks[0].bands, [{ bottom: 0, top: 200 }, null]);
-  assert.deepEqual(chart.stacks[1].bands[1], { bottom: 200, top: 200 });
+  assert.deepEqual(chart.stacks[0].bands, [null, { bottom: 0, top: 200 }]);
+  assert.deepEqual(chart.stacks[1].bands[0], { bottom: 0, top: 0 });
+  assert.deepEqual(chart.stacks[2].bands, [{ bottom: 0, top: 15 }, { bottom: 15, top: 215 }]);
   assert.equal(chart.stacks[2].total, 215);
+  assert.equal(plotHistory(samples, ['Archive'], false).axis.min, 200);
 });
 
 test('a changed page, gap, or failed historical job withholds the entire provider result', async () => {
