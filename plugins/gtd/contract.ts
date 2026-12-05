@@ -33,7 +33,8 @@ export const projectActionInput = reference.extend({
   ]),
 });
 export const noteSaveReceipt = z.object({ operationId: z.string().uuid(), outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']) }).strict();
-export const correspondenceReceipt = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section', 'busy']).optional() });
+export const sectionSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section', 'busy']).optional() });
+export const correspondenceReceipt = sectionSaveResult;
 export const correspondenceChange = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('snooze'), returnDate }).strict(),
   z.object({ kind: z.literal('unsnooze') }).strict(),

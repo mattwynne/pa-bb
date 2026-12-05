@@ -49,7 +49,7 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     if (ledger) {
       this.localReceiptWrites = true;
       this.filesystem = new FilesystemVault(this.directory.bind(this), this.directoryGrant.bind(this), ledger, diagnose,
-        row => this.push(row), (id, revision) => this.request('mirrorWriteCheck', { mirrorId: id, revision }, false));
+        row => this.push(row), (id, revision, signal) => this.request('mirrorWriteCheck', { mirrorId: id, revision }, false, signal));
       const binaries = setup?.binaries ?? managed?.binaries;
       if (binaries) this.desktopRunner = new DesktopLinks(binaries, diagnose, !!managed);
     }
@@ -466,13 +466,13 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     })()` };
     if (Buffer.byteLength('code=' + operation.code) > 100_000)
       throw new VaultError('capacity', 'Use a smaller change for a Desktop task or single-property edit.');
-    return filesystem.desktopCommit(input, before => run(operation, before));
+    return filesystem.desktopCommit(input, before => run(operation, before), signal);
   }
 
   async movePath(input: PathMove, revision: number, signal?: AbortSignal) {
     const { relative, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
     const operation = { kind: 'move' as const, path: relative(input.path), destination: relative(input.destination) };
-    return filesystem.movePath(input, revision, before => run(operation, before));
+    return filesystem.movePath(input, revision, before => run(operation, before), signal);
   }
 
   async moveReceipt(vaultId: string, revision: number, operationId: string) {
@@ -581,7 +581,9 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     try {
       const result = await this.sdk.plugins.callRpc({ pluginId: 'icloud', method, input: { ...(input as object), version: 1 }, outputSchema: contract.output, signal });
       if (!result.ok) {
-        this.diagnose('rpc', result.category); throw new VaultError(result.category, result.nextAction, true);
+        const retryableFence = method === 'mirrorWriteCheck' && result.category === 'busy' && signal !== undefined;
+        if (!retryableFence) this.diagnose('rpc', result.category);
+        throw new VaultError(result.category, result.nextAction, !retryableFence);
       }
       return result.value;
     } catch (e) {
@@ -675,8 +677,8 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return this.route(mirrorId, files => files.readAttachment(mirrorId, revision, path, signal),
       async () => { throw new VaultError('unsupported'); }, true);
   }
-  createAttachment(input: Parameters<NonNullable<VaultFiles['createAttachment']>>[0]) {
-    return this.route(input.mirrorId, files => files.createAttachment(input),
+  createAttachment(input: Parameters<NonNullable<VaultFiles['createAttachment']>>[0], signal?: AbortSignal) {
+    return this.route(input.mirrorId, files => files.createAttachment(input, signal),
       async () => { throw new VaultError('unsupported'); }, true);
   }
   async readIncoming(mirrorId: string, revision: number, path: string, token: string) {
@@ -734,15 +736,15 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return this.filesystem ? this.filesystem.guardLegacyWrite(input.mirrorId, input.path, input.operationId, write) : write();
   }
 
-  async commit(input: Parameters<VaultFiles['commit']>[0]) {
+  async commit(input: Parameters<VaultFiles['commit']>[0], signal?: AbortSignal) {
     validateNotePath(input.path);
     const { local, ...request } = input;
-    return this.route(input.mirrorId, files => files.commit(request), () => this.legacyWrite(request, () => this.request('fileCommit', this.encodeFile(request), true)), local);
+    return this.route(input.mirrorId, files => files.commit(request, signal), () => this.legacyWrite(request, () => this.request('fileCommit', this.encodeFile(request), true)), local);
   }
-  async resolve(input: Parameters<VaultFiles['resolve']>[0]) {
+  async resolve(input: Parameters<VaultFiles['resolve']>[0], signal?: AbortSignal) {
     validateNotePath(input.path);
     const { local, ...request } = input;
-    return this.route(input.mirrorId, files => files.resolve(request), () => this.legacyWrite(request, () => this.request('fileResolveConflict', this.encodeFile(request), true)), local);
+    return this.route(input.mirrorId, files => files.resolve(request, signal), () => this.legacyWrite(request, () => this.request('fileResolveConflict', this.encodeFile(request), true)), local);
   }
   async statusPending(vaultIds: string[], filter: Parameters<NonNullable<VaultFiles['statusPending']>>[1], markers: PendingOperation[]): Promise<PendingStatus> {
     const result = await this.filesystem?.statusPending(vaultIds, filter, markers);

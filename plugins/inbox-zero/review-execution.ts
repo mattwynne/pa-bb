@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import timers from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -7,9 +6,7 @@ import { personLinks, splitContextLinks } from 'bb-plugin-gtd/action-text-parser
 import { bodyUnavailable, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
 import { conversation } from './folder-review.ts';
-import { completedText, correspondenceProject, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState } from './review-items.ts';
-
-const busySaveDelays = [1000, 2000, 4000, 8000];
+import { completedText, correspondenceProject, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState, type RowOutcome } from './review-items.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const source = z.object({ accountId: mailId, emailId: mailId, identity: hash, version: hash, mailboxIds: z.array(mailId).max(128) });
@@ -391,40 +388,6 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       const trace = await traceReply(mail, anchor);
       if (trace.incomplete || trace.sent.length || trace.drafts.length) throw new Stop('A reply or draft already exists, or the check was incomplete. Check Fastmail.', true);
     };
-    const runProvider = async (row: PreparedItem, context: Parameters<typeof items.run>[1]) => {
-      const project = correspondenceProject(row.item);
-      if (!project) return items.run(row, context, signal);
-      for (let attempt = 0; ; attempt++) {
-        try { return await items.run(row, context, signal); }
-        catch (error) {
-          if (signal.aborted || !(error instanceof Stop) || !error.diagnostic) throw error;
-          const diagnostic = error.diagnostic;
-          const busy = diagnostic.outcome === 'not_saved' && diagnostic.stage === 'obsidian_save' && diagnostic.code === 'busy';
-          const cancelled = () => new Stop('Review stopped before the project link could be confirmed.', false, diagnostic);
-          if (busy) {
-            const wait = busySaveDelays[attempt];
-            if (wait === undefined) throw new Stop('The iCloud mirror stayed busy. Check the project in Obsidian before continuing.', false, diagnostic);
-            await timers.setTimeout(wait, undefined, { signal }).catch(() => { throw cancelled(); });
-          } else if (diagnostic.outcome !== 'unconfirmed') throw error;
-          const evidence = await items.inspectCorrespondence(row.item, context.url, diagnostic.operationId);
-          const canRetry = busy && (evidence === 'not_saved' || evidence === 'receipt_missing');
-          if (evidence !== 'linked' && !canRetry) {
-            if (busy) throw new Stop('Review could not verify the project link and its save receipt.',
-              false, { ...diagnostic, outcome: 'unconfirmed' });
-            throw error;
-          }
-          if (signal.aborted) throw cancelled();
-          const currentApproval = await approvalIsCurrent(archiveSource).catch(() => null);
-          if (signal.aborted) throw cancelled();
-          if (!currentApproval) throw new Stop(currentApproval === null
-            ? 'Review could not recheck the approved email before continuing.'
-            : 'The approved checklist or email changed while Review waited for the project link.', false, diagnostic);
-          if (evidence === 'linked') return { sentence: 'Linked to ' + project.title + '.' };
-          // The matching busy response proves the previous attempt never reached the writer.
-          // A fresh attempt gets its own operation ID and uses GTD's existing conditional write.
-        }
-      }
-    };
     try {
       if (ordered.some(row => row.type === 'draft')) await ensureNoReply();
       for (const row of ordered) {
@@ -505,9 +468,27 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
             await items.verify(providerRow, context);
             if (!providerRow.available) throw new Stop('The custom project link changed.', true);
           }
-          const outcome = await runProvider(providerRow, context);
+          const project = correspondenceProject(providerRow.item);
+          const outcome = await items.run(providerRow, context, signal).catch(async (error): Promise<RowOutcome> => {
+            if (!project || signal.aborted || !(error instanceof Stop) || error.diagnostic?.outcome !== 'unconfirmed')
+              throw error;
+            const evidence = await items.inspectCorrespondence(providerRow.item, context.url, error.diagnostic.operationId, signal);
+            if (evidence !== 'linked' || signal.aborted) throw error;
+            return { sentence: 'Linked to ' + project.title + '.' };
+          });
           if (outcome.needsYou) results.set(row.id, { id: row.id, label: row.label, status: 'needs_you', sentence: outcome.sentence });
           else done(row, outcome.sentence);
+          if (project) {
+            signal.throwIfAborted();
+            const currentApproval = await approvalIsCurrent(archiveSource).catch(() => null);
+            signal.throwIfAborted();
+            if (!currentApproval) {
+              archiveHeld = true;
+              throw new Stop(currentApproval === null
+                ? 'Review confirmed the project link but could not recheck the approved email.'
+                : 'Review confirmed the project link. The approved checklist or email changed before archiving.');
+            }
+          }
           for (const contact of row.type === 'route' ? covered : []) done(contact, 'Added with the ' + (row.item as { group: string }).group + ' routing.');
         }
       }

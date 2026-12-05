@@ -724,7 +724,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     try {
       const result = await actionPorts.change({ ...input, ...change }, signal, operationId, offerUndo);
       const { outcome } = result;
-      if (outcome === 'not_saved') return { outcome, reason: result.reason === 'nested_actions' ? 'unavailable' : result.reason };
+      if (outcome === 'not_saved') return { outcome, reason: result.reason === 'nested_actions' || result.reason === 'busy' ? 'unavailable' : result.reason };
       if (outcome === 'saved_locally_pending_sync' && 'completionVersion' in result && result.completionVersion)
         return { outcome, completionVersion: result.completionVersion,
           ...(result.previousStatus === 'in_progress' ? { previousStatus: result.previousStatus } : {}) };

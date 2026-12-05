@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
+import timers, { setTimeout as delay } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { plugin } from '../server.ts';
@@ -414,40 +414,77 @@ test('GTD reads only the first open task in a top-level section, even when the s
   await assert.rejects(next(), /Keep one matching heading/);
 });
 
-test('a busy mirror write check refuses correspondence before a receipt and a newly approved save succeeds', async t => {
+for (const scenario of ['clears', 'stays busy', 'cancelled', 'note changes', 'receipt uncertain'] as const) {
+  test('an approved correspondence save handles the local write fence when ' + scenario, async t => {
+    const f = await fixture(t);
+    const controller = new AbortController();
+    const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' }, signal: controller.signal };
+    const target = { vaultId: 'one', path: 'Synthetic project.md' };
+    const note = '# Synthetic project\n\n## TODO\n\n- [ ] Check the plan\n';
+    const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
+    const heading = 'Active conversations';
+    const input = { ...target, heading, title: 'Synthetic plan', url, expectedHash: hash(note), operationId: randomUUID() };
+    const file = join(f.directory, target.path);
+    const rpc = f.harness.behavior.callRpc;
+    const status = () => f.tool('status', { ...target, operationId: input.operationId });
+    await writeFile(file, note);
+
+    f.controls.writeCheckBusy = true;
+    const waits: number[] = [];
+    t.mock.method(timers, 'setTimeout', async (ms: number, _value: undefined, options: { signal: AbortSignal }) => {
+      waits.push(ms);
+      // iCloud's drain check also takes the ledger lock. It must run while the save waits.
+      assert.equal(await rpc('mirrorCloudWriteReady', { mirrorId: 'one' },
+        { experimental_caller: { kind: 'plugin', pluginId: 'icloud' } }), true);
+      if (scenario === 'stays busy') return;
+      if (scenario === 'cancelled') {
+        controller.abort();
+        assert.equal(options.signal.aborted, true);
+        options.signal.throwIfAborted();
+      }
+      if (scenario === 'note changes') await writeFile(file, 'New version');
+      if (scenario === 'receipt uncertain') f.controls.failFinish = true;
+      f.controls.writeCheckBusy = false;
+    });
+
+    const saved = await rpc('addSectionLink', input, caller);
+    assert.deepEqual(waits, scenario === 'stays busy' ? [1000, 2000, 4000, 8000] : [1000]);
+    assert.equal(f.calls.filter(call => call.method === 'mirrorWriteCheck').length,
+      scenario === 'stays busy' ? 5 : scenario === 'cancelled' ? 1 : 2);
+
+    if (scenario === 'receipt uncertain' || scenario === 'clears') {
+      assert.deepEqual(saved, { operationId: input.operationId,
+        outcome: scenario === 'clears' ? 'saved_locally_pending_sync' : 'uncertain' });
+      f.controls.failFinish = false;
+      const section = await rpc('readSectionLinks', { ...target, heading }, caller);
+      assert.deepEqual(section, { hash: hash(await readFile(file, 'utf8')), links: [{ title: input.title, url }], incomplete: false });
+      assert.equal((await status()).receipts[0].outcome, 'saved_locally_pending_sync');
+    } else {
+      if (scenario === 'stays busy') assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved', reason: 'busy' });
+      if (scenario === 'cancelled') assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved' });
+      if (scenario === 'note changes') assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' });
+      assert.equal(await readFile(file, 'utf8'), scenario === 'note changes' ? 'New version' : note);
+      const inspected = await status();
+      assert.deepEqual(inspected.receipts, []);
+      assert.deepEqual(inspected.receiptFailures, []);
+      assert.deepEqual(inspected.uncertainOperations, []);
+    }
+    const logs = JSON.stringify(f.harness.inspection.logEntries);
+    if (scenario === 'stays busy') assert.match(logs, /Obsidian filesystem busy/);
+    else assert.doesNotMatch(logs, /Obsidian (rpc|filesystem) busy/);
+    assert.doesNotMatch(logs, /Synthetic private details|T_example|Synthetic project|sentinel-private/);
+  });
+}
+
+test('creating a note directly in Obsidian waits for the same local write fence', async t => {
   const f = await fixture(t);
-  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
-  const target = { vaultId: 'one', path: 'Synthetic project.md' };
-  const note = '# Synthetic project\n\n## TODO\n\n- [ ] File the invoice\n';
-  const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
-  const heading = 'Active conversations';
-  const input = { ...target, heading, title: 'Synthetic invoice', url, expectedHash: hash(note), operationId: randomUUID() };
-  const file = join(f.directory, target.path);
-  const rpc = f.harness.behavior.callRpc;
-  await writeFile(file, note);
-  assert.deepEqual(await rpc('readSectionLinks', { ...target, heading }, caller), { hash: hash(note), links: [], incomplete: false });
-
+  const target = { vaultId: 'one', path: 'Example.md' };
   f.controls.writeCheckBusy = true;
-  assert.deepEqual(await rpc('addSectionLink', input, caller), { operationId: input.operationId, outcome: 'not_saved', reason: 'busy' });
-  assert.equal(await readFile(file, 'utf8'), note);
-  const status = await f.tool('status', { ...target, operationId: input.operationId });
-  assert.deepEqual(status.receipts, []);
-  assert.deepEqual(status.receiptFailures, []);
-  assert.deepEqual(status.uncertainOperations, []);
-  assert.equal(f.calls.some(call => call.method === 'fileReceipts' &&
-    (call.input as { operationId?: string }).operationId === input.operationId), false);
-  const legacy = f.legacyReceipts[0];
-  assert.equal((await f.tool('status', { vaultId: target.vaultId, operationId: legacy.operationId })).receipts[0].operationId, legacy.operationId);
-
-  f.controls.writeCheckBusy = false;
-  const approved = { ...input, operationId: randomUUID() };
-  assert.deepEqual(await rpc('addSectionLink', approved, caller), { operationId: approved.operationId, outcome: 'saved_locally_pending_sync' });
-  const saved = await rpc('readSectionLinks', { ...target, heading }, caller);
-  assert.deepEqual(saved, { hash: hash(await readFile(file, 'utf8')), links: [{ title: input.title, url }], incomplete: false });
-  assert.equal((await f.tool('status', { ...target, operationId: approved.operationId })).receipts[0].outcome, 'saved_locally_pending_sync');
-  const logs = JSON.stringify(f.harness.inspection.logEntries);
-  assert.match(logs, /Obsidian rpc busy/);
-  assert.doesNotMatch(logs, /Synthetic private details|T_example|Synthetic project/);
+  const wait = t.mock.method(timers, 'setTimeout', async () => { f.controls.writeCheckBusy = false; });
+  const result = await f.tool('create_note', { ...target, text: 'New note' });
+  assert.equal(result.receipt.outcome, 'saved_locally_pending_sync');
+  assert.equal(wait.mock.callCount(), 1);
+  assert.equal(await readFile(join(f.directory, target.path), 'utf8'), 'New note');
 });
 
 test('a section save preserves the rest of the Area note and checks the displayed version', async t => {

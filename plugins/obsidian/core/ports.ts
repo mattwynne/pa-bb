@@ -59,7 +59,7 @@ export type PendingStatus = {
 };
 export interface VaultFiles {
   readAttachment?(vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<Buffer | null>;
-  createAttachment?(input: AttachmentWrite): Promise<Omit<SaveReceipt, 'kind'>>;
+  createAttachment?(input: AttachmentWrite, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   localReceiptWrites?: true;
   statusPending?(vaultIds: string[], filter: { path?: string; operationId?: string; limit: number }, markers: PendingOperation[]): Promise<PendingStatus>;
 
@@ -85,8 +85,8 @@ export interface VaultFiles {
   inspectOrphan?(vaultId: string, revision: number, path: string): Promise<OrphanInspection | null>;
   orphanAction?(input: OrphanAction, signal?: AbortSignal): Promise<unknown>;
   inspect(vaultId: string, revision: number, path: string): Promise<ConflictInspection | null>;
-  commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean; expectedHash: string | null; text: string }): Promise<Omit<SaveReceipt, 'kind'>>;
-  resolve(input: Resolution): Promise<Pick<ResolutionReceipt, 'outcome' | 'hash'>>;
+  commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean; expectedHash: string | null; text: string }, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
+  resolve(input: Resolution, signal?: AbortSignal): Promise<Pick<ResolutionReceipt, 'outcome' | 'hash'>>;
   receipts(input: { mirrorId: string; revision: number; operationId?: string; path?: string; since?: string; limit: number }): Promise<Receipt[]>;
 }
 export interface StateRepository { load(): Promise<Configuration | undefined>; save(configuration: Configuration): Promise<void> }
@@ -101,6 +101,6 @@ export interface NoteParser {
 export class VaultError extends Error { constructor(readonly category: string, readonly nextAction = 'Check source status and reread the note before preparing a change.', readonly diagnosticReported = false) { super(category); this.name = 'VaultError'; } }
 /** The mirror refused the write check before a save could enter the receipt ledger. */
 export class WriteCheckBusy extends VaultError {
-  constructor(error: VaultError) { super('busy', error.nextAction, error.diagnosticReported); }
+  constructor() { super('busy', 'The iCloud mirror is still busy. Wait for the current operation and try again.', true); }
 }
 export type Diagnose = (stage: 'catalog' | 'rpc' | 'state' | 'parse' | 'tool' | 'filesystem' | 'desktop_install' | 'desktop_setup' | 'desktop_start' | 'desktop_command' | 'desktop_cleanup', category: string) => void;

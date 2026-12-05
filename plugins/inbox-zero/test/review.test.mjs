@@ -41,10 +41,10 @@ function fixture() {
     contactAvailable: false, sender: 'nia@library.example' };
   const mailboxIds = ['screener'];
   const extra = {};
-  const call = (handlers, method, input, schema) => {
+  const call = (handlers, method, input, schema, signal) => {
     const handler = handlers[method];
     if (!handler) assert.fail(method);
-    return Promise.resolve(handler(input)).then(value => schema.parse(value));
+    return Promise.resolve(handler(input, signal)).then(value => schema.parse(value));
   };
   const mail = async (method, input, schema) => {
     if (extra[method]) return call(extra, method, input, schema);
@@ -102,8 +102,8 @@ function fixture() {
     if (input.emailId === 'M1' && outcomes.evidenceOverride) value = outcomes.evidenceOverride(method, value);
     return schema.parse(value);
   };
-  const gtd = async (method, input, schema) => {
-    if (extra[method]) return call(extra, method, input, schema);
+  const gtd = async (method, input, schema, signal) => {
+    if (extra[method]) return call(extra, method, input, schema, signal);
     const rows = notes.get(input?.id);
     let result;
     switch (method) {
@@ -927,69 +927,55 @@ test('a completed follow-up cannot release the archive after the approved GTD ac
   assert.equal(view().conversations[0].result.archiveHeld, true);
 });
 
-test('one approval resumes a busy project link and archives after read-back', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { f, view, publish, submit, until } = await customReview(t);
-  const links = correspondence(f);
-  const save = f.extra.addCorrespondence;
-  const read = f.extra.readCorrespondence;
-  const checked = [];
-  const readBack = [];
-  f.extra.addCorrespondence = input => {
-    if (f.operations.some(([method]) => method === 'addCorrespondence')) return save(input);
-    f.operations.push(['addCorrespondence', input]);
-    return { state: 'not_saved', operationId: input.operationId, reason: 'busy' };
-  };
-  f.extra.inspectReviewCorrespondence = input => { checked.push(input); return 'receipt_missing'; };
-  f.extra.readCorrespondence = () => { readBack.push(operationNames(f)); return read(); };
-  const prepared = await publish([action, { type: 'correspondence', project }]);
-  submit(prepared.revision, ['i0', 'i1']);
-  await until(() => f.operations.length === 2);
-  assert.equal(view().conversations[0].status, 'applying');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
-  assert.deepEqual(links, []);
-
-  await setImmediate();
-  t.mock.timers.tick(1000);
-  await until(() => view().conversations[0]?.status === 'done');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'addCorrespondence', 'inboxZeroArchive']);
-  const { operationId, title, ...link } = f.operations[1][1];
-  assert.deepEqual(checked, [{ ...link, operationId }]);
-  assert.deepEqual(f.operations[2][1], { ...link, title, operationId: f.operations[2][1].operationId });
-  assert.notEqual(f.operations[2][1].operationId, operationId);
-  assert.deepEqual(readBack.at(-1), ['changeNoteAction', 'addCorrespondence', 'addCorrespondence']);
-  assert.equal(links.length, 1);
-});
-
-for (const reason of ['email changed', 'mailbox switched', 'cancelled', 'uncertain receipt']) {
-  test('a busy project link cannot resume after ' + reason, async t => {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
+for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', 'cancelled']) {
+  test('Review waits for one correspondence RPC and checks the archive after ' + scenario, async t => {
     const { f, deck, view, publish, submit, until, history } = await customReview(t);
-    correspondence(f);
-    f.extra.addCorrespondence = input => {
-      f.operations.push(['addCorrespondence', input]);
-      return { state: 'not_saved', operationId: input.operationId, reason: 'busy' };
+    const links = correspondence(f);
+    const save = f.extra.addCorrespondence;
+    const read = f.extra.readCorrespondence;
+    const readBack = [];
+    const { promise, resolve } = Promise.withResolvers();
+    let request;
+    f.extra.addCorrespondence = async (input, signal) => {
+      f.operations.push(['pending correspondence', input]);
+      request = signal;
+      await promise;
+      signal.throwIfAborted();
+      f.operations.pop();
+      return save(input);
     };
-    if (reason === 'uncertain receipt') f.extra.inspectReviewCorrespondence = () => 'receipt_uncertain';
-    const prepared = await publish([{ type: 'correspondence', project }]);
-    submit(prepared.revision, ['i0']);
-    await until(() => f.operations.length === 1);
+    f.extra.readCorrespondence = () => { readBack.push(operationNames(f)); return read(); };
+    const prepared = await publish([action, { type: 'correspondence', project }]);
+    submit(prepared.revision, ['i0', 'i1']);
+    await until(() => f.operations.length === 2);
     assert.equal(view().conversations[0].status, 'applying');
-    if (reason === 'email changed') f.messages.push(f.original('Mnew'));
-    if (reason === 'mailbox switched') await deck.start({ ...scope, mailboxId: 'paperwork' });
-    if (reason === 'cancelled') {
-      await deck.dispose();
-      assert.equal(view().conversations[0].status, 'needs_you');
-      assert.equal(history.held(scope.accountId, 'M1'), true);
+    assert.deepEqual(operationNames(f), ['changeNoteAction', 'pending correspondence']);
+    assert.deepEqual(links, []);
+    if (scenario === 'email changed') f.messages.push(f.original('Mnew'));
+    if (scenario === 'mailbox switched') await deck.start({ ...scope, mailboxId: 'paperwork' });
+    if (scenario === 'cancelled') {
+      const stopped = deck.dispose();
+      assert.equal(request.aborted, true);
+      resolve();
+      await stopped;
+      assert.equal(view().conversations[0].result.archiveState, 'not_run');
+      assert.deepEqual(operationNames(f), ['changeNoteAction', 'pending correspondence']);
+      assert.deepEqual(links, []);
+      return;
     }
-    else {
-      await setImmediate();
-      t.mock.timers.tick(1000);
+    resolve();
+
+    if (scenario === 'save confirmed') {
+      await until(() => view().conversations[0]?.status === 'done');
+      assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'inboxZeroArchive']);
+    } else {
       await until(() => history.held(scope.accountId, 'M1') && (
-        reason === 'mailbox switched' ? view().mailbox.mailboxId === 'paperwork' : view().conversations[0]?.status === 'needs_you'
+        scenario === 'mailbox switched' ? view().mailbox.mailboxId === 'paperwork' : view().conversations[0]?.status === 'needs_you'
       ));
+      assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
     }
-    assert.deepEqual(operationNames(f), ['addCorrespondence']);
+    assert.deepEqual(readBack.at(-1), ['changeNoteAction', 'addCorrespondence']);
+    assert.equal(links.length, 1);
   });
 }
 
@@ -1115,7 +1101,6 @@ test('Mark done records owner completion only after the exact BB archive is veri
 });
 
 for (const busy of [false, true]) test(`a correspondence failure reopens with a new action after ${busy ? 'a busy write check' : 'receipt settlement'}`, async t => {
-  if (busy) t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture();
   f.messages[0].subject = 'Synthetic\tinvoice';
   const { view, publish, revise, submit, until, read, history } = await customReview(t, undefined, f);
@@ -1130,17 +1115,12 @@ for (const busy of [false, true]) test(`a correspondence failure reopens with a 
   };
   const first = await publish([action, link]);
   submit(first.revision, ['i0', 'i1']);
-  if (busy) for (const [index, delay] of [1000, 2000, 4000, 8000].entries()) {
-    await until(() => f.operations.length === index + 2);
-    await setImmediate();
-    t.mock.timers.tick(delay);
-  }
   await until(() => view().phase === 'clear');
   assert.equal(view().conversations[0].status, 'needs_you');
   assert.equal(f.operations[1][1].title, 'Synthetic invoice');
   assert.deepEqual(links, []);
   assert.equal(history.held(scope.accountId, 'M1'), true);
-  const attempts = Array(busy ? 5 : 1).fill('addCorrespondence');
+  const attempts = ['addCorrespondence'];
   const failedOperationId = f.operations.at(-1)[1].operationId;
   if (busy) assert.match(view().conversations[0].result.sentence, /mirror stayed busy/);
   await assert.rejects(revise(randomUUID(), [payment, link]), /revision is out of date/);

@@ -125,11 +125,11 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
   const providerRpc = async <T extends z.ZodType>(pluginId: string, method: string, input: Parameters<Parameters<typeof reviewExecution>[1]>[1],
     outputSchema: T, taskSignal?: AbortSignal) => outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId, method, input, outputSchema,
     signal: taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal() })) as z.output<T>;
-  const gtdRpc: Parameters<typeof reviewExecution>[1] = async (method, input, outputSchema) =>
-    outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method, input, outputSchema, signal: signal() }));
-  const review = reviewExecution(call, async (method, input, outputSchema) => {
+  const gtdRpc: Parameters<typeof reviewExecution>[1] = (method, input, outputSchema, taskSignal) =>
+    providerRpc('gtd', method, input, outputSchema, taskSignal);
+  const review = reviewExecution(call, async (method, input, outputSchema, taskSignal) => {
     try {
-      return await gtdRpc(method, input, outputSchema);
+      return await gtdRpc(method, input, outputSchema, taskSignal);
     } catch (error) {
       if (method === 'addCorrespondence' || method === 'readCorrespondence') throw error;
       diagnose(method, 'unavailable');

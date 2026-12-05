@@ -97,5 +97,5 @@ export const avatarSave = personReference.extend({
 export const avatarSaved = z.object({
   operationId: uuid, attachmentOperationId: uuid, attachmentPath: z.string().max(1024).optional(),
   outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']),
-  reason: z.enum(['changed', 'invalid_section', 'invalid_image', 'attachment_conflict', 'expired', 'unavailable']).optional(),
+  reason: z.enum(['changed', 'invalid_section', 'invalid_image', 'attachment_conflict', 'busy', 'expired', 'unavailable']).optional(),
 }).strict();

@@ -6,5 +6,5 @@ export const sourcePage = z.url({ protocol: /^https?$/ }).max(2048)
 export const avatarReceipt = z.object({
   operationId: z.string().uuid(),
   outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']),
-  reason: z.enum(['changed', 'invalid_section', 'invalid_image', 'attachment_conflict']).optional(),
+  reason: z.enum(['changed', 'invalid_section', 'invalid_image', 'attachment_conflict', 'busy']).optional(),
 }).strict();

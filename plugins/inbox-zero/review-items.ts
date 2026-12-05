@@ -247,7 +247,7 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         };
         // Mail metadata can include folded subjects or other control characters that the save RPC rejects.
         const title = context.subject.replace(/[\x00-\x1f\x7f]+/g, ' ').trim() || '(no subject)';
-        const result = await ports.gtd('addCorrespondence', { ...reference, url: context.url, title, operationId }, added)
+        const result = await ports.gtd('addCorrespondence', { ...reference, url: context.url, title, operationId }, added, signal)
           .catch(error => {
             const code = rpcFailure(error);
             const rejected = code === 'invalid_input' || code === 'unknown_method';
@@ -269,7 +269,7 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         if ('state' in result && (result.state === 'not_saved' || result.state === 'uncertain')) {
           const { state, reason, failure } = result;
           const reasons = {
-            busy: 'The iCloud mirror was busy before Obsidian started saving the project link.',
+            busy: 'The iCloud mirror stayed busy. Obsidian did not start saving the project link.',
             changed: 'The project note changed before Obsidian saved the link.',
             invalid_section: 'Obsidian could not edit the project’s correspondence section.',
           };
@@ -279,7 +279,7 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
                 : reason ? reasons[reason] : 'Obsidian reported that the project link was not saved.',
             state === 'uncertain' ? 'unconfirmed' : 'not_saved');
         }
-        const after = await ports.gtd('readCorrespondence', reference, correspondence)
+        const after = await ports.gtd('readCorrespondence', reference, correspondence, signal)
           .catch(error => stop('gtd_read_back', rpcFailure(error), 'GTD could not read the project after the link request.'));
         if (!Object.values(after).some(section => section.links.some(link => link.url === context.url)))
           stop('gtd_read_back', 'link_missing', 'GTD could not find the exact link in the project after saving.');
@@ -333,10 +333,10 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
       }
     }
   }
-  async function inspectCorrespondence(item: ChecklistItem, url: string, operationId?: string) {
+  async function inspectCorrespondence(item: ChecklistItem, url: string, operationId?: string, signal?: AbortSignal) {
     const project = correspondenceProject(item)!;
     return ports.gtd('inspectReviewCorrespondence', { source: project.source, id: project.id, url,
-      ...(operationId ? { operationId } : {}) }, inspection).catch(() => 'unavailable' as const);
+      ...(operationId ? { operationId } : {}) }, inspection, signal).catch(() => 'unavailable' as const);
   }
 
   return { verify, run, inspectCorrespondence, unsubscribeEvidence };

@@ -2,9 +2,9 @@ import { cliCommand, PluginCliError, type BbPluginApi, type PluginAgentToolConte
 import { z } from 'zod';
 import { actionInputs, actionMarkers, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
 import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
-import { actionStatus, openActionStatus, type rpcContract, type standardSaveResult } from '../contract.ts';
+import { actionStatus, openActionStatus, type rpcContract, type sectionSaveResult } from '../contract.ts';
 
-type WriteResult = z.infer<typeof standardSaveResult> | {
+type WriteResult = z.infer<typeof sectionSaveResult> | {
   outcome: 'unchanged' | 'not_saved';
   reason?: 'missing_action' | 'nested_actions' | 'invalid_section' | 'changed';
 };
@@ -117,6 +117,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
 }
 
 const messages = {
+  busy: 'The iCloud mirror is still busy. Try again once the current operation finishes.',
   changed: 'The note changed. List its actions again before editing or deleting.',
   missing_action: 'That line does not identify an action. List the actions again.',
   nested_actions: 'Remove or move the actions nested under this one before deleting it.',

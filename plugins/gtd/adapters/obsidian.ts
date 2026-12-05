@@ -7,7 +7,7 @@ import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceReceipt, nextAction, noteSection, inventoryRevision, noteSaveReceipt, standardSaveResult, type areaStandardInput, type createProjectResult } from '../contract.ts';
+import { correspondenceReceipt, nextAction, noteSection, inventoryRevision, noteSaveReceipt, sectionSaveResult, type areaStandardInput, type createProjectResult } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import { leadingEmoji } from '../core/project-emoji.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
@@ -347,7 +347,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   async writeRelationships(target: ActionTarget,
     change: { text: string; expectedHash: string; operationId: string }, signal: AbortSignal) {
-    return standardSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.relationshipTarget(target), ...change }, signal));
+    return sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.relationshipTarget(target), ...change }, signal));
   }
 
   async listContexts(signal: AbortSignal) {
@@ -373,7 +373,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   async writeActions(target: ActionTarget,
     change: { text: string; expectedHash: string; operationId: string }, signal: AbortSignal) {
-    return standardSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.actionTarget(target), ...change }, signal));
+    return sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.actionTarget(target), ...change }, signal));
   }
 
   async readCorrespondenceVersion({ source, id }: { source: string; id: string }, signal: AbortSignal) {
@@ -424,9 +424,10 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
   }
 
   async saveAreaStandard({ source, id, ...change }: z.infer<typeof areaStandardInput>, signal: AbortSignal) {
-    const result = standardSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.areaSection(source, id, 'Standard'), ...change }, signal));
+    const result = sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.areaSection(source, id, 'Standard'), ...change }, signal));
     if (result.operationId !== change.operationId) throw new Error('Obsidian returned a different operation receipt.');
-    return result;
+    const { reason, ...receipt } = result;
+    return reason === undefined || reason === 'busy' ? receipt : { ...receipt, reason };
   }
 
   private scope(folder: string) { return [this.config.root, folder].filter(Boolean).join('/'); }

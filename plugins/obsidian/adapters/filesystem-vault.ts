@@ -2,6 +2,7 @@ import type { Stats } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import timers from 'node:timers/promises';
 import { VaultError, WriteCheckBusy } from '../core/ports.ts';
 import type { AttachmentWrite, Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
 import { digest, equivalent, identity, LocalNotes, validateNotePath, validateRelativePath } from './local-notes.ts';
@@ -12,6 +13,8 @@ import type { RecoveryCheck, RecoveryInput } from '../core/receipt-recovery.ts';
 import type { DesktopLinks } from './desktop-links.ts';
 
 type Target = { mirrorId: string; revision: number; path: string };
+const writeCheckDelays = [1000, 2000, 4000, 8000];
+const writeCheckBudget = 16_000;
 type DirectoryLookup = (mirrorId: string, revision: number, signal?: AbortSignal) => Promise<string>;
 type Mutation<T> = {
   check: () => Promise<void>;
@@ -45,7 +48,7 @@ export class FilesystemVault {
   private tokens = new Map<string, Token>();
   constructor(private directory: DirectoryLookup, private grant: (id: string, revision: number, signal?: AbortSignal) => Promise<DirectoryGrant>,
     private ledger: LocalReceipts, private diagnose: Diagnose, private applied: (row: LocalReceipt) => void = () => {},
-    private writeCheck: (id: string, revision: number) => Promise<unknown> = async () => {}) {}
+    private writeCheck: (id: string, revision: number, signal?: AbortSignal) => Promise<unknown> = async () => {}) {}
 
   cloudWriteReady(mirrorId: string) {
     return this.ledger.run(async () => this.ledger.outstanding([mirrorId], 1).length === 0);
@@ -92,7 +95,7 @@ export class FilesystemVault {
     return !await this.files.entry(root, row.tree.from) && !!folder?.isDirectory() && identity(folder, row.tree.inode);
   }
 
-  async movePath(input: PathMove, revision: number, run: (before: () => Promise<void>) => Promise<unknown>): Promise<PathMoveReceipt> {
+  async movePath(input: PathMove, revision: number, run: (before: () => Promise<void>) => Promise<unknown>, signal?: AbortSignal): Promise<PathMoveReceipt> {
     const { vaultId, path, destination, operationId, expectedHash, kind } = input;
     const folder = kind === 'folder';
     (folder ? validateRelativePath : validateNotePath)(destination);
@@ -129,7 +132,7 @@ export class FilesystemVault {
           await check();
           if (!await this.moved(root, { ...base, outcome: 'uncertain' })) throw new VaultError('uncertain');
           return { ...base, outcome: 'moved_locally_pending_sync' };
-        });
+        }, signal);
       return { ...endpoints, outcome: row.outcome };
     } catch (error) {
       if (!(error instanceof VaultError)) throw error;
@@ -342,44 +345,82 @@ export class FilesystemVault {
     });
   }
 
-  private mutate<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true }, plan: (root: string, mutation: Mutation<T>) => Promise<T>) {
-    return this.ledger.run(async () => {
-      try { await this.writeCheck(target.mirrorId, target.revision); }
-      catch (error) {
-        if (error instanceof VaultError && error.category === 'busy') throw new WriteCheckBusy(error);
-        throw error;
-      }
-      const root = await this.directory(target.mirrorId, target.revision);
-      let intent: T | undefined, changed = false;
+  private async mutate<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true },
+    plan: (root: string, mutation: Mutation<T>) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const caller = signal ?? new AbortController().signal;
+    let retryBudget: AbortSignal | undefined;
+    for (let attempt = 0; ; attempt++) {
+      const fenceSignal = retryBudget ? AbortSignal.any([retryBudget, caller]) : caller;
+      let passedFence = false;
       try {
-        (target.directory || target.attachment ? validateRelativePath : validateNotePath)(target.path);
-        const rootIdentity = fileIdentity(await this.files.rootIdentity(root));
-        const check = async () => {
-          const authorized = await this.directory(target.mirrorId, target.revision);
-          if (authorized !== root || !identity(rootIdentity, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
-        };
-        const begin = async (row: T) => {
-          this.ledger.begin(row);
-          intent = row;
-        };
-        const result = await plan(root, { check, begin, rootIdentity, dispatch: () => {
-          if (!intent) throw new VaultError('uncertain');
-          this.ledger.dispatch(intent);
-        }, committed: () => { changed = true; } });
-        this.ledger.finish(result);
-        if (outcome(result) === 'applied') this.applied(result);
-        return result;
+        return await this.ledger.run(async () => {
+          try { await this.writeCheck(target.mirrorId, target.revision, fenceSignal); }
+          catch (error) {
+            if (error instanceof VaultError && error.category === 'busy') throw new WriteCheckBusy();
+            throw error;
+          }
+          if (fenceSignal.aborted) throw new VaultError('cancelled');
+          passedFence = true;
+          return this.publishMutation(target, plan, signal);
+        }, fenceSignal);
       } catch (error) {
-        if (intent && !changed) {
-          try { this.ledger.finish(notApplied(intent)); }
-          catch (stateError) { throw this.report(stateError, true); }
+        if (passedFence) throw error;
+        if (signal?.aborted) throw new VaultError('cancelled');
+        if (!(error instanceof WriteCheckBusy) &&
+            !(retryBudget?.aborted && error instanceof VaultError && error.category === 'cancelled')) throw error;
+        const wait = writeCheckDelays[attempt];
+        if (wait === undefined || retryBudget?.aborted) {
+          this.diagnose('filesystem', 'busy');
+          throw new WriteCheckBusy();
         }
-        // Before publication a filesystem failure cannot leave a partial edit.
-        const refusal = this.report(error, changed);
-        if (!changed && refusal.category === 'unavailable') throw new VaultError('source_unavailable', refusal.nextAction, true);
-        throw refusal;
+        retryBudget ??= AbortSignal.timeout(writeCheckBudget);
+        const waitSignal = AbortSignal.any([retryBudget, caller]);
+        // iCloud needs access to the ledger while it releases the write fence.
+        try { await timers.setTimeout(wait, undefined, { signal: waitSignal }); }
+        catch (error) {
+          if (signal?.aborted) throw new VaultError('cancelled');
+          if (!retryBudget.aborted) throw error;
+          this.diagnose('filesystem', 'busy');
+          throw new WriteCheckBusy();
+        }
       }
-    });
+    }
+  }
+
+  private async publishMutation<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true },
+    plan: (root: string, mutation: Mutation<T>) => Promise<T>, signal?: AbortSignal) {
+    const root = await this.directory(target.mirrorId, target.revision);
+    let intent: T | undefined, changed = false;
+    try {
+      (target.directory || target.attachment ? validateRelativePath : validateNotePath)(target.path);
+      const rootIdentity = fileIdentity(await this.files.rootIdentity(root));
+      const check = async () => {
+        const authorized = await this.directory(target.mirrorId, target.revision);
+        if (authorized !== root || !identity(rootIdentity, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
+      };
+      const begin = async (row: T) => {
+        if (signal?.aborted) throw new VaultError('cancelled');
+        this.ledger.begin(row);
+        intent = row;
+      };
+      const result = await plan(root, { check, begin, rootIdentity, dispatch: () => {
+        if (signal?.aborted) throw new VaultError('cancelled');
+        if (!intent) throw new VaultError('uncertain');
+        this.ledger.dispatch(intent);
+      }, committed: () => { changed = true; } });
+      this.ledger.finish(result);
+      if (outcome(result) === 'applied') this.applied(result);
+      return result;
+    } catch (error) {
+      if (intent && !changed) {
+        try { this.ledger.finish(notApplied(intent)); }
+        catch (stateError) { throw this.report(stateError, true); }
+      }
+      // Before publication a filesystem failure cannot leave a partial edit.
+      const refusal = this.report(error, changed);
+      if (!changed && refusal.category === 'unavailable') throw new VaultError('source_unavailable', refusal.nextAction, true);
+      throw refusal;
+    }
   }
 
   private async clearPath(root: string, path: string, binary = false) {
@@ -387,16 +428,16 @@ export class FilesystemVault {
     if (copies.length) throw new VaultError('conflict', 'Inspect and resolve the conflict copies first.');
   }
 
-  commit({ text, ...input }: Parameters<VaultFiles['commit']>[0]) {
-    return this.commitContent(input, text);
+  commit({ text, ...input }: Parameters<VaultFiles['commit']>[0], signal?: AbortSignal) {
+    return this.commitContent(input, text, signal);
   }
 
-  createAttachment({ bytes, ...input }: AttachmentWrite) {
-    return this.commitContent({ ...input, expectedHash: null, kind: 'create' }, bytes);
+  createAttachment({ bytes, ...input }: AttachmentWrite, signal?: AbortSignal) {
+    return this.commitContent({ ...input, expectedHash: null, kind: 'create' }, bytes, signal);
   }
 
   private async commitContent(input: Target & { operationId: string; expectedHash: string | null; kind: 'create' | 'replace' }, content: string | Buffer,
-    desktop?: (before: () => Promise<void>) => Promise<unknown>) {
+    signal?: AbortSignal, desktop?: (before: () => Promise<void>) => Promise<unknown>) {
     const { mirrorId, path, operationId, expectedHash } = input;
     const binary = typeof content !== 'string';
     const target = binary ? { ...input, attachment: true as const } : input;
@@ -429,12 +470,12 @@ export class FilesystemVault {
         await begin({ ...atomic, inode, birthtime, outcome: 'uncertain' });
       }, verify, dispatch, committed);
       return { ...atomic, inode, birthtime, outcome: 'saved_locally_pending_sync' };
-    });
+    }, signal);
     return this.saveReceipt(row);
   }
 
-  desktopCommit(input: Parameters<VaultFiles['commit']>[0], run: (before: () => Promise<void>) => Promise<unknown>) {
-    return this.commitContent(input, input.text, run);
+  desktopCommit(input: Parameters<VaultFiles['commit']>[0], run: (before: () => Promise<void>) => Promise<unknown>, signal?: AbortSignal) {
+    return this.commitContent(input, input.text, signal, run);
   }
 
   private async publishDesktop(root: string, base: Omit<Save, 'outcome' | 'inode'>, current: Pick<NonNullable<Observed>, 'hash' | 'info'>,
@@ -458,7 +499,7 @@ export class FilesystemVault {
     return { ...intent, inode: fileIdentity(updated.info), birthtime: updated.info.birthtimeMs, outcome: 'saved_locally_pending_sync' };
   }
 
-  async resolve(input: Resolution) {
+  async resolve(input: Resolution, signal?: AbortSignal) {
     const { mirrorId, path, operationId, token } = input;
     const row = await this.mutate<Extract<LocalReceipt, { kind: 'resolution' }>>(input, async (root, { check, begin, dispatch, committed, rootIdentity }) => {
       const conflict = await this.guardedConflict(root, input, token);
@@ -488,7 +529,7 @@ export class FilesystemVault {
       this.tokens.delete(token);
       const outcome = input.choice === 'accept_incoming' ? 'adopted_content' : 'saved_locally_pending_sync';
       return { ...base, inode, birthtime, outcome };
-    });
+    }, signal);
     return { hash: row.hash, outcome: row.outcome as 'adopted_content' | 'saved_locally_pending_sync' };
   }
 

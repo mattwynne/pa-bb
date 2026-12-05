@@ -44,7 +44,7 @@ export const rpcContract = defineRpcContract({
       base64: imageBase64, source: sourcePage.optional() }).nullable(), avatarUnavailable: z.literal(true).optional() }) },
   savePersonBio: {
     input: personTarget.extend({ expectedHash: hash, operationId, bio: z.string().trim().min(1).max(600).regex(/^[^\x00-\x1f\x7f]+$/) }),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section']).optional() }).strict(),
+    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   savePersonAvatar: { input: personTarget.extend({ expectedHash: hash, operationId, attachmentOperationId: operationId,
     base64: imageBase64, source: sourcePage.optional() }),
@@ -87,7 +87,7 @@ export const rpcContract = defineRpcContract({
   },
   writeNoteSection: {
     input: sectionInput.extend({ expectedHash: hash, operationId, text: sectionText }),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section']).optional() }).strict(),
+    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   addSectionLink: {
     input: sectionInput.extend({
@@ -102,7 +102,7 @@ export const rpcContract = defineRpcContract({
       expectedHash: hash, operationId, url: z.string().min(1).max(2048),
       from: z.array(sectionHeading).min(1).max(2), to: sectionHeading,
     }).refine(input => new Set([...input.from, input.to].map(heading => heading.toLocaleLowerCase('und'))).size === input.from.length + 1),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section']).optional() }).strict(),
+    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   editDatedSectionLinks: {
     input: noteInput.extend({
@@ -115,7 +115,7 @@ export const rpcContract = defineRpcContract({
       (fromDated || returnDate !== undefined) &&
       (!from.some(heading => heading.toLocaleLowerCase('und') === to.toLocaleLowerCase('und')) ||
         (fromDated && returnDate !== undefined && from.length === 1 && from[0] === to))),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section']).optional() }).strict(),
+    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   createNote: {
     input: noteInput.extend({ operationId, text: z.string().max(64000) }),

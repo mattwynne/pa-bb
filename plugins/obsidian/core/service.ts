@@ -632,7 +632,7 @@ export class Obsidian {
     const attachmentPath = posix.join(posix.dirname(path), filename);
     if (!this.files.readAttachment || !this.files.createAttachment) throw new VaultError('unsupported');
     const { note, revision } = await this.note(vaultId, path);
-    const result = (outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain', reason?: 'changed' | 'invalid_section' | 'attachment_conflict') =>
+    const result = (outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain', reason?: 'changed' | 'invalid_section' | 'attachment_conflict' | 'busy') =>
       ({ operationId, attachmentOperationId, attachmentPath, outcome, ...(reason ? { reason } : {}) });
     if (this.parser.frontmatter(note.text).warnings.length) return result('not_saved', 'invalid_section');
     let next;
@@ -654,10 +654,11 @@ export class Obsidian {
     if (!existing) {
       try {
         const receipt = await this.files.createAttachment({ mirrorId: vaultId, revision,
-          path: attachmentPath, operationId: attachmentOperationId, bytes });
+          path: attachmentPath, operationId: attachmentOperationId, bytes }, signal);
         if (receipt.outcome !== 'saved_locally_pending_sync') return result(receipt.outcome);
         if (!(await read())?.equals(bytes)) throw new VaultError('uncertain');
       } catch (error) {
+        if (error instanceof WriteCheckBusy) return result('not_saved', 'busy');
         if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', 'uncertain');
         return result('uncertain');
       }
@@ -716,10 +717,7 @@ export class Obsidian {
   }
 
   addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal) {
-    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal, { reportBusy: true }).catch(error => {
-      if (error instanceof WriteCheckBusy) return { operationId: input.operationId, outcome: 'not_saved' as const, reason: 'busy' as const };
-      throw error;
-    });
+    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal);
   }
 
   moveSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; from: string[]; to: string; url: string }, signal?: AbortSignal) {
@@ -732,7 +730,7 @@ export class Obsidian {
 
   private async writeCheckedNote({ vaultId, path, expectedHash, operationId }: {
     vaultId: string; path: string; expectedHash: string; operationId: string;
-  }, prepare: (text: string) => string, signal?: AbortSignal, options?: { reportBusy: true }) {
+  }, prepare: (text: string) => string, signal?: AbortSignal) {
     let started = false;
     try {
       const version = await this.note(vaultId, path);
@@ -744,7 +742,9 @@ export class Obsidian {
       return { operationId, outcome: result.receipt.outcome };
     } catch (error) {
       if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
-      if (options?.reportBusy && error instanceof WriteCheckBusy) throw error;
+      if (error instanceof WriteCheckBusy) return { operationId, outcome: 'not_saved' as const, reason: 'busy' as const };
+      if (signal?.aborted && error instanceof VaultError && error.category === 'cancelled')
+        return { operationId, outcome: 'not_saved' as const };
       if (error instanceof VaultError && error.category === 'conflict')
         return { operationId, outcome: 'not_saved' as const, reason: 'changed' as const };
       if (error instanceof VaultError && ['invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit'].includes(error.category))
@@ -764,7 +764,7 @@ export class Obsidian {
       return { operationId, outcome: result.receipt.outcome };
     } catch (error) {
       if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
-      return { operationId, outcome: error instanceof VaultError && ['conflict', 'properties_unsupported', 'cancelled', 'complete_read_required', 'desktop_setup'].includes(error.category)
+      return { operationId, outcome: error instanceof VaultError && ['conflict', 'busy', 'properties_unsupported', 'cancelled', 'complete_read_required', 'desktop_setup'].includes(error.category)
         ? 'not_saved' as const : 'uncertain' as const };
     } finally {
       const proof = this.proofs.get(this.key(input.vaultId, input.path));
@@ -851,7 +851,7 @@ export class Obsidian {
       // The file adapter rechecks authorization immediately before local publication.
       const input = { mirrorId: vaultId, revision, path, operationId, expectedHash, text: next, ...(local === undefined ? {} : { local }), kind: create ? 'create' as const : 'replace' as const };
       if (native && !this.files.desktopCommit) throw new VaultError('desktop_setup', 'Configure Desktop for these note edits.');
-      const receipt = native ? await this.files.desktopCommit!(input, text, signal) : await this.files.commit(input);
+      const receipt = native ? await this.files.desktopCommit!(input, text, signal) : await this.files.commit(input, signal);
       if (!local && receipt.outcome !== 'uncertain') await this.clearPending(operationId);
       this.proofs.delete(this.key(vaultId, path)); this.check(vaultId, revision);
       return { ...this.provenance(source, receipt.at), path, lineStart: 1, lineEnd: lines(next), operationId, receipt: { ...receipt, kind: 'save' as const }, change: { previousHash: expectedHash, hash: receipt.hash, beforeBytes: Buffer.byteLength(text), afterBytes: Buffer.byteLength(next), removedPropertyTags }, message: receipt.outcome === 'saved_locally_pending_sync' ? 'Saved locally · Waiting for iCloud' : 'Inspect the operation receipt before trying the edit again.' };
@@ -882,7 +882,7 @@ export class Obsidian {
     let resolved = false;
     try {
       this.check(input.vaultId, revision); if (signal?.aborted) throw new VaultError('cancelled');
-      const result = await this.files.resolve({ ...(local === undefined ? {} : { local }), mirrorId: input.vaultId, revision, path: input.path, operationId, token: input.token, expectedLogicalHash: input.expectedLogicalHash, expectedIncomingHash: input.expectedIncomingHash, choice: input.choice, ...(input.text === undefined ? {} : { text: input.text }) });
+      const result = await this.files.resolve({ ...(local === undefined ? {} : { local }), mirrorId: input.vaultId, revision, path: input.path, operationId, token: input.token, expectedLogicalHash: input.expectedLogicalHash, expectedIncomingHash: input.expectedIncomingHash, choice: input.choice, ...(input.text === undefined ? {} : { text: input.text }) }, signal);
       resolved = true;
       const matches = await this.files.receipts({ mirrorId: input.vaultId, revision, path: input.path, operationId, limit: 1 });
       const receipt = matches.find((r): r is Extract<Receipt, { kind: 'resolution' }> => r.kind === 'resolution' && r.operationId === operationId && r.path === input.path);
