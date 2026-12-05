@@ -63,6 +63,7 @@
 .deck fieldset { display: grid; border: 0; padding: 0; min-width: 0; }
 .deck-check { display: flex; align-items: baseline; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); cursor: pointer; }
 .deck-check:has(input:disabled) { cursor: default; color: var(--muted-foreground); }
+.deck-check:has(input[aria-disabled="true"]) { cursor: default; }
 .deck-check input { width: 1rem; height: 1rem; flex: none; margin: 0; accent-color: var(--primary); }
 .deck-check-details { gap: 2px; }
 .deck :is(.deck-archive,.deck-options) { justify-self: start; }

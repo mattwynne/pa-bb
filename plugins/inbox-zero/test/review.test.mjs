@@ -34,7 +34,8 @@ function fixture() {
   const messages = [{ ...original('M1'), text: 'Can you confirm the arrival time and loading entrance?' }];
   const notes = new Map([[area.id, []], [project.id, []]]);
   const projects = [{ id: project.id, title: project.title, areaId: area.id }];
-  const outcomes = { failCapture: false, failDraft: false, failReadBack: false, addReplyAfterDraft: false, waitAtCapture: undefined };
+  const outcomes = { failCapture: false, failDraft: false, failReadBack: false, addReplyAfterDraft: false, waitAtCapture: undefined,
+    contactAvailable: false, sender: 'nia@library.example' };
   const mailboxIds = ['screener'];
   const mail = async (method, input, schema) => {
     const own = input.emailId === 'M1' ? messages : [{ ...original(input.emailId, 'T2'), text: 'Synthetic follow-up.' }];
@@ -43,13 +44,22 @@ function fixture() {
     let value;
     switch (method) {
       case 'inboxZeroEvidence':
-        value = { ...source, messages: own, sender: 'nia@library.example', coverage: { total: own.length, incomplete: false } };
+        value = { ...source, messages: own, sender: outcomes.sender, coverage: { total: own.length, incomplete: false } };
         break;
       case 'inboxZeroOriginal':
-        value = { original: own[0], sender: 'nia@library.example' };
+        value = { original: own[0], sender: outcomes.sender };
         break;
       case 'inboxZeroArchivePreview':
         value = source;
+        break;
+      case 'inboxZeroRouteState':
+        value = { email: outcomes.routeSender ?? outcomes.sender, available: outcomes.contactAvailable,
+          contact: outcomes.existingContact ? { name: 'Alex' } : null, proof: digest(outcomes.sender) };
+        break;
+      case 'inboxZeroRouteWrite':
+        operations.push([method, input]);
+        if (outcomes.contactOutcome === 'lost_reply') throw new Error('synthetic private contact details');
+        value = { state: outcomes.contactOutcome ?? 'confirmed' };
         break;
       case 'inboxZeroReplySource':
         value = { source: { ...own[0], identity: source.identity, correspondent: 'nia@library.example' } };
@@ -117,9 +127,58 @@ function fixture() {
 
 async function execute(f, proposal, selected) {
   const [source] = await Promise.all([f.review.readMail(target), f.review.checkTargets(proposal)]);
-  return f.review.execute(target, { proposal, source, selected }, new AbortController().signal);
+  const contactProof = selected.includes('contact') ? await f.review.readContactProof(target.accountId, source) : undefined;
+  return f.review.execute(target, { proposal, source, selected, contactProof }, new AbortController().signal);
 }
 const operationNames = f => f.operations.map(([method]) => method);
+const alex = { name: 'Alex', address: 'alex@library.example' };
+
+test('the optional contact uses the exact sender and verifies before archive alongside GTD capture', async () => {
+  for (const selected of [['contact'], ['contact', 'action'], ['action']]) {
+    const f = fixture();
+    Object.assign(f.outcomes, { sender: alex.address, contactAvailable: true });
+    const result = await execute(f, card({ sender: alex }), selected);
+    assert.equal(result.report.status, 'done');
+    assert.deepEqual(operationNames(f), [
+      ...(selected.includes('action') ? ['changeNoteAction'] : []),
+      ...(selected.includes('contact') ? ['inboxZeroRouteWrite'] : []),
+      'inboxZeroArchive',
+    ]);
+    if (selected.includes('contact')) {
+      assert.deepEqual(f.operations.at(-2)[1], {
+        accountId: target.accountId, emailId: target.anchorId, name: alex.name, expected: digest(alex.address),
+      });
+      assert.match(result.report.sentence, /added the sender to Fastmail Contacts/i);
+    }
+  }
+});
+
+test('contact uncertainty stops archive and reports verified capture and archive failures separately', async () => {
+  for (const contactOutcome of ['uncertain', 'changed', 'lost_reply', 'confirmed']) {
+    const f = fixture();
+    Object.assign(f.outcomes, { sender: alex.address, contactAvailable: true, contactOutcome, archive: 'changed' });
+    const result = await execute(f, card({ sender: alex }), ['contact', 'action']);
+    assert.equal(result.report.status, 'needs_you');
+    assert.match(result.report.sentence, /action captured/);
+    assert.deepEqual(operationNames(f), ['changeNoteAction', 'inboxZeroRouteWrite',
+      ...(contactOutcome === 'confirmed' ? ['inboxZeroArchive'] : [])]);
+    assert.match(result.report.sentence, contactOutcome === 'confirmed' ? /Fastmail contact added.*archive could not be confirmed/ : /Archive was skipped/);
+    assert.doesNotMatch(JSON.stringify(f.diagnostics), /synthetic private|alex@/i);
+  }
+});
+
+test('changed contact evidence stops an approved checklist before any writes', async () => {
+  const f = fixture();
+  Object.assign(f.outcomes, { sender: alex.address, contactAvailable: true });
+  const source = await f.review.readMail(target);
+  const contactProof = await f.review.readContactProof(target.accountId, source);
+  f.outcomes.existingContact = true;
+  assert.deepEqual(await f.review.execute(target, { proposal: card({ sender: alex }), source,
+    selected: ['contact', 'action'], contactProof }, new AbortController().signal), { changed: true });
+  assert.deepEqual(f.operations, []);
+  f.outcomes.routeSender = 'another@library.example';
+  await assert.rejects(f.review.readContactProof(target.accountId, source), /Contact sender changed/);
+});
 
 test('known project capture verifies text, context and inline due date before archive', async () => {
   const f = fixture();
@@ -219,10 +278,27 @@ function deckFixture(f) {
     const session = view();
     const row = session.rows.find(row => row.conversationId === session.current);
     return submission.parse({ sessionId: session.id, conversationId: row.conversationId,
-      approvalRevision: row.approvalRevision, requestId: randomUUID(), selected: ['action'], ...fields, ...overrides });
+      approvalRevision: row.approvalRevision, requestId: randomUUID(),
+      ...(fields.kind === 'checklist' ? { selected: ['action'] } : {}), ...fields, ...overrides });
   };
   return { deck, ready, view, input, threads, prompts, store, archives, promotions, archivedThreads, ports };
 }
+
+test('existing freeform options remain separate and cannot authorize a structured contact', async () => {
+  const f = fixture();
+  const { deck, ready, view, input, prompts } = deckFixture(f);
+  const option = { label: 'Add contact and archive', instruction: 'Add this exact sender to Contacts and archive this email.' };
+  await ready([card({ options: [option] }), card()]);
+  const row = view().rows[0];
+  assert.equal(row.contactAvailable, undefined);
+  assert.equal(row.reviewedEmailCount, 1);
+  await assert.rejects(deck.submitCurrent(input({ kind: 'checklist', selected: ['contact'] })), /cannot be applied together/);
+  await deck.submitCurrent(input({ kind: 'option', option: 0 }));
+  await deck.wake();
+  assert.match(prompts.at(-1).prompt, /Add this exact sender to Contacts and archive this email\./);
+  assert.deepEqual(f.operations, []);
+  await deck.dispose();
+});
 
 test('after folder discovery, blocked preparation identifies the failed prerequisite exactly once', async () => {
   for (const [operation, change, stage, reason] of [

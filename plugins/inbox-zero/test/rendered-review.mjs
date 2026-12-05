@@ -24,7 +24,7 @@ const fixtures = {
   subjects: ['Confirm the volunteer rota', 'Summer venue availability', 'Loading entrance and arrival time'],
   pitchSubject: 'Generic unsolicited service pitch',
   largeSubjects: ['Cedar procurement', 'Stadium insurance', 'Ceramics invoice', 'Winter athletics'],
-  sender: { address: 'nia@library.example', name: 'Nia Patel' },
+  sender: { address: 'alex@library.example', name: 'Alex' },
 };
 const script = fileURLToPath(import.meta.url);
 const pkg = fileURLToPath(new URL('../', import.meta.url));
@@ -47,8 +47,9 @@ const example = index => ({
   action: { title: ['Send the volunteer rota', 'Book a venue tour', 'Confirm the loading entrance and arrival time'][index - 1],
     destination: index === 2 ? 'area' : 'project', context: 'Email', due: '2026-12-12' },
   ...(index === 3 ? { draft: { title: 'Confirm arrival and the loading entrance',
-    body: 'Hi Nia, we will arrive at 9:30 and use the loading entrance.' } } : {}),
-  defaults: index === 3 ? ['action', 'draft'] : ['action'], options: [],
+    body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' } } : {}),
+  defaults: index === 3 ? ['action', 'draft'] : ['action'],
+  options: index === 1 ? [{ label: 'Review unsubscribe', instruction: 'Open the unsubscribe review for this exact synthetic message.' }] : [],
 });
 
 async function checkActivity({ page, base, artifacts }) {
@@ -289,6 +290,7 @@ const original = row => ({ id: row.emailId, subject: row.subject, receivedAt: '2
 const notes = new Map([[area.id, []], [project.id, []]]);
 const projects = [{ ...project, areaId: area.id }];
 let draftSaved = false;
+let contactSaved = false;
 let brokenAttempt = 0;
 const mailboxOf = id => id.startsWith('A') ? 'auto' : id.startsWith('X') ? 'large' : 'screener';
 const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: [mailboxOf(input.emailId)],
@@ -344,6 +346,18 @@ export default bb => {
         return { ...source(input), ...(input.standing ? { standingMetadata: { to: [], attachments: [] } } : {}), messages, coverage: { total: messages.length, incomplete: false }, sender: sender.address };
       },
       inboxZeroArchivePreview: input => source(input),
+      inboxZeroRouteState: () => ({
+        email: sender.address, contact: contactSaved ? { name: sender.name } : null,
+        available: true, proof: hash([sender.address, contactSaved]),
+      }),
+      inboxZeroRouteWrite: async input => {
+        if (input.accountId !== account || input.emailId !== 'M1' || input.name !== sender.name ||
+            input.group !== undefined || contactSaved || input.expected !== hash([sender.address, false]))
+          throw new Error('Unexpected contact scope');
+        await effect('contact', input);
+        contactSaved = true;
+        return { state: 'confirmed' };
+      },
       inboxZeroReplySource: input => ({ source: { ...original(rows[2]), identity: source(input).identity, correspondent: sender.address } }),
       inboxZeroReplyTrace: () => ({ drafts: [], sent: [], incomplete: false }),
       inboxZeroReplyDraft: async input => {
@@ -487,6 +501,18 @@ export default bb => {
     assert.ok(await pitchOutcome.isVisible());
     const firstDecision = deck.getByRole('button', { name: 'Add action and archive' });
     await firstDecision.and(page.locator(':enabled')).waitFor();
+    const checklist = deck.getByRole('group', { name: 'Review checklist' });
+    const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts', exact: true });
+    const requiredArchive = checklist.getByRole('checkbox', { name: 'Archive reviewed email', exact: true });
+    assert.equal(await contact.isChecked(), false);
+    assert.match(await contact.getAttribute('aria-describedby'), /details$/);
+    assert.ok(await requiredArchive.isChecked());
+    assert.ok(await requiredArchive.isDisabled());
+    await requiredArchive.press('Space');
+    assert.ok(await requiredArchive.isChecked());
+    assert.ok(await checklist.getByText('Required final step when you apply this checklist.').isVisible());
+    assert.ok(await deck.getByRole('button', { name: 'Review unsubscribe' }).isVisible());
+    assert.equal(await deck.getByText('Other choices', { exact: true }).count(), 0);
     await page.screenshot({ path: join(artifacts, 'review-automatic-and-first-decision.png') });
     await page.getByRole('link', { name: fixtures.area }).waitFor();
     const contextLink = deck.getByRole('link', { name: 'Read the reply', exact: true });
@@ -544,12 +570,17 @@ export default bb => {
     assert.equal(resumed.rows.find(row => row.status === 'current').approvalRevision, currentBeforeArchive.approvalRevision);
     assert.equal((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
     assert.equal(await readFile(effects, 'utf8'), beforeEffects);
+    await requiredArchive.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(artifacts, 'review-contact-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
     const capture = page.getByRole('checkbox', { name: 'Add a GTD action', exact: false });
     await capture.press('Space');
     await deck.getByRole('button', { name: 'Archive', exact: true }).waitFor();
     await capture.press('Space');
-    await page.getByRole('button', { name: 'Add action and archive' }).press('Enter');
+    await contact.press('Space');
+    assert.ok(await contact.isChecked());
+    assert.ok(await requiredArchive.isChecked());
+    await page.getByRole('button', { name: 'Add action, add contact, and archive', exact: true }).press('Enter');
     await page.getByText('1 of 3 messages reviewed').waitFor();
     await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
     // The stock host may focus the newly mounted native composer after the heading.
@@ -635,6 +666,7 @@ export default bb => {
     await page.setViewportSize({ width: 390, height: 490 });
     await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
     await page.getByText(/marked the action In progress/).waitFor();
+    await page.getByText(/added the sender to Fastmail Contacts/).waitFor();
     const results = page.getByRole('region', { name: 'Results' });
     await results.getByRole('heading', { name: 'Results' }).and(page.locator(':focus')).waitFor();
     await wheelToBottom(results.locator('li').last());
@@ -650,9 +682,10 @@ export default bb => {
       ['pending', undefined], ['archive', 'Mpitch'], ['outcome', undefined],
       ['pending', undefined], ['archive', 'M3'], ['outcome', undefined],
     ]);
-    assert.deepEqual(writes.map(write => write.method), ['add', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
-    assert.equal(writes[3].input.id, nextProject.id);
-    assert.equal(writes[7].input.change.status, 'in_progress');
+    assert.deepEqual(writes.map(write => write.method), ['add', 'contact', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
+    assert.equal(writes[1].input.name, 'Alex');
+    assert.equal(writes[4].input.id, nextProject.id);
+    assert.equal(writes[8].input.change.status, 'in_progress');
     assert.ok(await page.getByRole('region', { name: 'Results' }).getByText(fixtures.pitchSubject).isVisible());
     await page.getByLabel('Folder').selectOption('empty');
     await page.getByRole('button', { name: 'Start review' }).press('Enter');
@@ -668,6 +701,7 @@ export default bb => {
     await page.getByText('0 of 116 messages reviewed').waitFor();
     const archive = page.locator('.deck').getByRole('button', { name: 'Archive', exact: true });
     await page.getByRole('heading', { name: fixtures.largeSubjects[0] }).waitFor();
+    assert.ok(await checklist.getByRole('checkbox', { name: 'Archive reviewed emails', exact: true }).isChecked());
     assert.equal(await page.getByRole('progressbar').getAttribute('max'), '116');
     await archive.press('Enter');
     await page.getByText('3 of 116 messages reviewed').waitFor();
@@ -696,7 +730,7 @@ export default bb => {
     await page.screenshot({ path: join(artifacts, 'review-automatic-results-narrow.png') });
     const logs = await cli('plugin', 'logs', 'inbox-zero');
     assert.match(logs, /inboxZeroReviewPage unavailable/);
-    assert.doesNotMatch(logs, /SYNTHETIC_PROVIDER_BODY|nia@library.example/);
+    assert.doesNotMatch(logs, /SYNTHETIC_PROVIDER_BODY|alex@library.example/);
     assert.deepEqual(errors, []);
     console.log('Rendered synthetic Inbox Zero review passed. Screenshots: ' + artifacts);
   } finally {

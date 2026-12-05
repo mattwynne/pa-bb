@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import {
   experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon,
   Markdown, UrlLink,
@@ -57,12 +57,15 @@ function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Propo
   </>;
 }
 
-function ChecklistItem({ checked, disabled, onChange, label, children }: {
-  checked: boolean; disabled?: boolean; onChange: () => void; label: string; children: React.ReactNode;
+function ChecklistItem({ checked, disabled, fixed, onChange, label, children }: {
+  checked: boolean; disabled?: boolean; fixed?: boolean; onChange?: () => void; label: string; children: React.ReactNode;
 }) {
+  const id = useId();
   return <label className="deck-check">
-    <input type="checkbox" checked={checked} disabled={disabled} onChange={onChange} />
-    <span><strong>{label}</strong><span className="deck-check-details">{children}</span></span>
+    <input type="checkbox" checked={checked} disabled={disabled} onChange={onChange}
+      aria-disabled={fixed || undefined} readOnly={fixed} onClick={fixed ? event => event.preventDefault() : undefined}
+      aria-labelledby={id + '-label'} aria-describedby={id + '-details'} />
+    <span><strong id={id + '-label'}>{label}</strong><span id={id + '-details'} className="deck-check-details">{children}</span></span>
   </label>;
 }
 
@@ -76,13 +79,15 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
   const toggle = (id: ChoiceId) => select(checked(id)
     ? selected.filter(choice => choice !== id && (id !== 'action' || choice !== 'draft'))
     : [...selected, id]);
-  const { approvalRevision } = row;
+  const { approvalRevision, reviewedEmailCount = 1 } = row;
+  const contactAddress = row.contactAvailable ? row.mail.sender : undefined;
   const actionOn = checked('action');
   const projectOn = checked('project');
   const draftOn = checked('draft');
+  const contactOn = checked('contact');
   const destination = action && (projectOn ? create?.title : proposal[action.destination]?.title);
-  const verbs = ['create project', 'add action', 'save draft', 'archive'];
-  const included = [projectOn, actionOn, draftOn, true];
+  const verbs = ['create project', 'add action', 'save draft', 'add contact', 'archive'];
+  const included = [projectOn, actionOn, draftOn, contactOn, true];
   const label = new Intl.ListFormat('en', { type: 'conjunction' }).format(verbs.filter((_, index) => included[index]));
   const primary = label[0].toUpperCase() + label.slice(1);
   return <>
@@ -93,7 +98,12 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
     </div>}
     <Markdown className="deck-markdown" content={proposal.context} />
     <div className="deck-checklist">
-      {(create || action || draft) && <fieldset disabled={busy} aria-label="Actions">
+      <fieldset disabled={busy} aria-label="Review checklist">
+        {contactAddress && <ChecklistItem label={sender?.name ? 'Add ' + sender.name + ' to Fastmail Contacts' : 'Add sender to Fastmail Contacts'}
+          checked={contactOn} onChange={() => toggle('contact')}>
+          <span>{contactAddress}</span>
+          <small>Saves this address as a regular contact. Future mail from it can bypass Screener under your Fastmail rules.</small>
+        </ChecklistItem>}
         {create && <ChecklistItem label="Create a GTD project" checked={projectOn} onChange={() => toggle('project')}>
           <span>{create.title}</span><small>Area {area?.title}</small>
         </ChecklistItem>}
@@ -104,18 +114,20 @@ export function ReviewCard({ row, proposal, selected, select, busy, send }: {
         {draft && <ChecklistItem label="Save a reply draft" checked={draftOn} onChange={() => toggle('draft')} disabled={!actionOn}>
           <span>{draft.title}</span><small>{actionOn ? 'Fastmail Drafts · Sets the GTD action to In progress' : 'Select the GTD action to add a draft'}</small>
         </ChecklistItem>}
-      </fieldset>}
+        <ChecklistItem label={reviewedEmailCount === 1 ? 'Archive reviewed email' : 'Archive reviewed emails'} checked fixed>
+          <small>Required final step when you apply this checklist.</small>
+        </ChecklistItem>
+      </fieldset>
       {draft && draftOn && <details>
         <summary>Preview reply draft</summary>
         <blockquote className="deck-draft">{draft.body}</blockquote>
       </details>}
       <button className="deck-primary deck-archive" disabled={busy}
         onClick={() => void send({ kind: 'checklist', approvalRevision, selected })}>{primary}</button>
-      {proposal.options.length > 0 && <details>
-        <summary>Other choices</summary>
-        <div className="deck-options">{proposal.options.map((option, index) => <button key={index} disabled={busy}
+      {proposal.options.length > 0 &&
+        <div className="deck-options" role="group" aria-label="Separate decisions">{proposal.options.map((option, index) => <button key={index} disabled={busy}
           onClick={() => void send({ kind: 'option', option: index, approvalRevision })}>{option.label}</button>)}</div>
-      </details>}
+      }
     </div>
   </>;
 }

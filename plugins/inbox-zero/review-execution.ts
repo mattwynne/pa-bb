@@ -27,12 +27,14 @@ const change = z.object({ outcome: z.enum(['saved_locally_pending_sync', 'unchan
 const replySource = z.object({ source: z.object({ identity: hash, receivedAt: original.shape.receivedAt, correspondent: z.email() }) });
 const replyTrace = z.object({ drafts: z.array(z.unknown()), sent: z.array(z.unknown()), incomplete: z.boolean() });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
+const contactState = z.object({ email: z.email(), contact: z.object({}).nullable(), available: z.boolean(), proof: hash });
+const contactResult = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']) });
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
-type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T) => Promise<z.output<T>>;
+type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 type Proposal = z.infer<typeof proposal>;
 type MailTarget = { accountId: string; mailboxId: string; conversationId: string; emailIds: string[]; anchorId: string };
 export type MailSnapshot = { mail: z.infer<typeof mailCard>; sources: z.infer<typeof source>[] };
-export type Approval = { proposal: Proposal; selected: ChoiceId[]; source: MailSnapshot };
+export type Approval = { proposal: Proposal; selected: ChoiceId[]; source: MailSnapshot; contactProof?: string };
 const noWrite = { status: 'needs_you', sentence: 'Could not verify the approved targets. Check the conversation before trying again.' } as const;
 
 function reference({ kind, source, id }: NonNullable<Proposal['area'] | Proposal['project']>) {
@@ -49,6 +51,13 @@ function excerpt(text: string) {
 
 export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string, reason: string) => void,
   verificationMail = mail, verificationGtd = gtd) {
+  async function readContactProof(accountId: string, { mail: original }: MailSnapshot, signal?: AbortSignal) {
+    if (!original.sender) return;
+    const state = await verificationMail('inboxZeroRouteState', { accountId, emailId: original.message.id }, contactState, signal);
+    if (state.email.toLowerCase() !== original.sender.toLowerCase()) throw new Error('Contact sender changed');
+    if (state.available && !state.contact) return state.proof;
+  }
+
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }) {
     const { emailId, conversationId } = candidate;
     const detail = await mail('inboxZeroEvidence', { accountId, emailId }, evidence);
@@ -154,12 +163,21 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   }
 
   async function execute(target: MailTarget, approved: Approval, signal: AbortSignal, evidenceCurrent = () => true) {
-    const { proposal: value, selected, source: before } = approved;
+    const { proposal: value, selected, source: before, contactProof } = approved;
+    const addContact = selected.includes('contact');
     let stage = 'preflight';
-    let savedProject = false, savedAction = false, savedDraft = false, inProgress = false, archived = 0;
+    let savedProject = false, savedAction = false, savedDraft = false, inProgress = false, savedContact = false, archived = 0;
+    let contactProblem = 'Could not verify the Fastmail contact choice.';
     try {
       const current = await readMail(target);
       if (!sameSources(before, current)) return { changed: true } as const;
+      if (addContact) {
+        stage = 'contact_preflight';
+        signal.throwIfAborted();
+        if (!contactProof || current.mail.sender !== before.mail.sender ||
+            await readContactProof(target.accountId, current, signal) !== contactProof) return { changed: true } as const;
+      }
+      stage = 'preflight';
       await checkTargets(value, selected);
       const create = selected.includes('project') ? value.create! : undefined;
       const action = selected.includes('action') ? value.action! : undefined;
@@ -239,32 +257,55 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         inProgress = true;
         archiveSource = await afterDraft(target, current, result.confirmedDraftId);
       }
-      stage = 'archive';
+      stage = 'archive_preflight';
       if (action && owner) {
         const verified = await gtd('readNoteActions', owner, noteActions);
         if (verified.actions.filter(item => item.text === expected && item.status === (draft ? 'in_progress' : 'todo')).length !== 1)
           throw new Error('Capture changed before archiving');
       }
+      if (addContact) {
+        if (!savedProject && !savedAction && !evidenceCurrent()) return { changed: true } as const;
+        stage = 'contact';
+        signal.throwIfAborted();
+        contactProblem = 'The Fastmail contact save could not be confirmed. Check Contacts before trying again.';
+        const outcome = await verificationMail('inboxZeroRouteWrite', {
+          accountId, emailId, expected: contactProof!,
+          name: value.sender?.address.toLowerCase() === current.mail.sender?.toLowerCase()
+            ? value.sender?.name ?? current.mail.sender! : current.mail.sender!,
+        }, contactResult, signal);
+        if (outcome.state === 'changed' && !savedProject && !savedAction) return { changed: true } as const;
+        if (outcome.state === 'changed') contactProblem = 'The Fastmail contact choice changed before it could be applied.';
+        if (outcome.state === 'failed') contactProblem = 'Fastmail could not save the contact.';
+        if (outcome.state !== 'confirmed') throw new Error('Contact unverified');
+        savedContact = true;
+      }
+      stage = 'archive';
       for (const row of archiveSource.sources) {
-        if (!archived && !savedProject && !savedAction && !evidenceCurrent()) return { changed: true } as const;
+        if (!archived && !savedProject && !savedAction && !savedContact && !evidenceCurrent()) return { changed: true } as const;
         signal.throwIfAborted();
         const outcome = await mail('inboxZeroArchive', { ...row, expectedMailboxIds: [target.mailboxId],
           filing: 'review', operationId: randomUUID(), reconcile: false }, archiveResult);
-        if (outcome === 'changed' && !archived && !savedProject && !savedAction) return { changed: true } as const;
+        if (outcome === 'changed' && !archived && !savedProject && !savedAction && !savedContact) return { changed: true } as const;
         if (outcome !== 'confirmed') throw new Error('Archive unverified');
         archived++;
       }
-      const effects = [savedProject && 'Created the GTD project', savedAction && 'captured the GTD action',
-        inProgress && 'marked the action In progress', savedDraft && 'saved the Fastmail reply draft', 'archived the email'].filter(Boolean).join(', ');
-      return { report: { status: 'done', sentence: effects[0].toUpperCase() + effects.slice(1) + '.' } } as const;
+      const effects = [savedProject && 'created the GTD project', savedAction && 'captured the GTD action',
+        inProgress && 'marked the action In progress', savedDraft && 'saved the Fastmail reply draft',
+        savedContact && 'added the sender to Fastmail Contacts', archived === 1 ? 'archived the email' : 'archived ' + archived + ' emails']
+        .filter(effect => typeof effect === 'string');
+      const summary = new Intl.ListFormat('en', { type: 'conjunction' }).format(effects);
+      return { report: { status: 'done', sentence: summary[0].toUpperCase() + summary.slice(1) + '.' } } as const;
     } catch {
       diagnose('checklist_' + stage, 'unverified');
       const effects = [savedProject && 'project created', savedAction && 'action captured',
-        savedDraft && 'draft saved', inProgress && 'action marked In progress',
-        archived > 0 && 'some emails archived'].filter(Boolean).join(', ');
-      return { report: effects ? { status: 'needs_you', sentence: 'Verified: ' + effects + '. Check the remaining work before trying again.' } as const : noWrite };
+        savedDraft && 'draft saved', inProgress && 'action marked In progress', savedContact && 'Fastmail contact added',
+        archived > 0 && ('archived ' + archived + ' of ' + target.emailIds.length + ' reviewed emails')].filter(Boolean).join(', ');
+      const problem = stage.startsWith('contact') ? contactProblem + ' Archive was skipped.'
+        : stage === 'archive' ? 'The archive could not be confirmed. Check Fastmail before trying again.'
+        : effects ? 'Check the remaining work before trying again.' : noWrite.sentence;
+      return { report: { status: 'needs_you', sentence: (effects ? 'Verified changes include ' + effects + '. ' : '') + problem } } as const;
     }
   }
 
-  return { readMail, readRelated, checkTargets, execute };
+  return { readMail, readRelated, readContactProof, checkTargets, execute };
 }

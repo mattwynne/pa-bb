@@ -21,6 +21,7 @@ type Item = {
   conversationId: string; subject: string; emailIds: string[];
   phase: Phase; threadId?: string; card?: Card; detail?: string; preparationStopped?: true;
   source?: MailSnapshot; approvalRevision?: string;
+  contactProof?: string;
   moved?: number;
   startingIds?: string[];
   candidateIds?: string[];
@@ -150,7 +151,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         ...(item.threadId ? { threadId: item.threadId } : {}),
         ...(item.card ? { card: item.card } : {}),
         ...(item.detail ? { detail: item.detail } : {}),
-        ...(item.source ? { mail: item.source.mail } : {}),
+        ...(item.source ? { mail: item.source.mail, reviewedEmailCount: item.emailIds.length || undefined } : {}),
+        ...(item.contactProof && item.approvalRevision ? { contactAvailable: true as const } : {}),
         ...(item.approvalRevision ? { approvalRevision: item.approvalRevision } : {}),
         ...(item.previousChat ? { previousChat: item.previousChat } : {}),
         status: item.conversationId === current ? 'current' : statusOf(item),
@@ -166,9 +168,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   });
   function refreshCard(item: Item) {
     item.phase = 'waiting';
-    item.detail = 'The email or GTD action changed. Review the updated choices.';
+    item.detail = 'The email or a review target changed. Review the updated choices.';
     delete item.card;
     delete item.approvalRevision;
+    delete item.contactProof;
   }
 
   function candidates(session: Session, item: Item) {
@@ -187,10 +190,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         !card || !('defaults' in card) || !source || hasDecision(session, item.conversationId)) {
       throw new DeckError('This card changed. Review the current choices before sending them again.');
     }
-    if (input.selected.some(choice => !availableChoices(card).includes(choice)) ||
+    if (input.selected.some(choice => choice === 'contact' ? !item.contactProof : !availableChoices(card).includes(choice)) ||
         (input.selected.includes('draft') && !input.selected.includes('action')))
       throw new DeckError('These choices cannot be applied together.');
-    return { proposal: card, selected: input.selected, source };
+    return { proposal: card, selected: input.selected, source, contactProof: item.contactProof };
   }
 
   function checked(state: DeckState, sessionId: string) {
@@ -242,7 +245,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return;
       }
       if (item.approvalRevision && !previous) {
-        if (input.kind !== 'option') throw new DeckError('Use the current checklist or one of its other choices.');
+        if (input.kind !== 'option') throw new DeckError('Use the current checklist or a displayed separate decision.');
         if (currentOf(session) !== item.conversationId || input.approvalRevision !== item.approvalRevision)
           throw new DeckError('This card changed. Review the current choices before sending them again.');
       }
@@ -739,6 +742,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }
         return;
       }
+      const contactProof = session.skill === 'screener-triage' && source.mail.sender
+        ? await ports.review.readContactProof(session.scope.accountId, source).catch(() => {
+          if (!disposed) ports.diagnose('prepare_contact', 'unavailable');
+          return undefined;
+        })
+        : undefined;
       if (disposed || store.read().session?.phase !== 'active') {
         update(state => { lookup(checked(state, session.id), item.conversationId)!.phase = 'waiting'; });
         return;
@@ -748,6 +757,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         const current = checked(state, session.id);
         const preparing = lookup(current, item.conversationId)!;
         preparing.source = source;
+        preparing.contactProof = contactProof;
         preparing.subject = source.mail.message.subject;
         const related = candidates(current, preparing);
         preparing.candidateIds = related.map(row => row.emailId);

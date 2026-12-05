@@ -66,6 +66,7 @@ function harness(cleanup) {
         return { text: 'The supplier confirmed AC-724 shipped.' };
       },
       checkTargets: async () => {},
+      readContactProof: async () => undefined,
       execute: async (target, _approval, _signal, evidenceCurrent) => {
         await controls.holdWrites;
         if (!evidenceCurrent()) return { changed: true };

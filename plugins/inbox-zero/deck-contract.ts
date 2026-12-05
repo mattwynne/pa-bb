@@ -31,9 +31,9 @@ export const gtdTarget = z.strictObject({
   kind: z.enum(['area', 'project']), source: z.string().min(1).max(1100), id: z.string().min(1).max(1024),
   title: singleLine, href: z.string().regex(/^\/plugins\/gtd\/(areas|projects)\/[A-Za-z0-9_-]{1,12000}$/),
 });
-export const choices = z.array(z.enum(['project', 'action', 'draft'])).max(3)
+export const choices = z.array(z.enum(['project', 'action', 'draft', 'contact'])).max(4)
   .refine(value => new Set(value).size === value.length && (!value.includes('draft') || value.includes('action')),
-    'Select the GTD action before saving its reply draft.');
+    'Select each choice once, and select the GTD action before saving its reply draft.');
 export const proposal = z.strictObject({
   context: instruction.max(1100),
   sender: z.strictObject({ address: z.email().max(320), name: singleLine.optional(),
@@ -89,6 +89,8 @@ const row = z.object({
   status: z.enum(['waiting', 'preparing', 'ready', 'current', 'queued', 'working', 'done', 'needs_you', 'blocked', 'moved']),
   card: card.optional(), detail: z.string().optional(), questionPending: z.boolean(),
   mail: mailCard.optional(), approvalRevision: id.optional(),
+  contactAvailable: z.literal(true).optional(),
+  reviewedEmailCount: z.number().int().positive().optional(),
   previousChat: z.object({ text: instruction, reply: instruction.optional(), interrupted: z.boolean() }).optional(),
 });
 export const automaticArchive = z.object({

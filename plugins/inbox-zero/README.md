@@ -6,7 +6,9 @@ Open **Review**, choose a Fastmail folder such as Screener or Inbox, and select 
 
 Each conversation runs in its own hidden Personal thread with the normal BB provider and tools. Review skims the folder in the background, so preparation can verify relevant originals from other conversations alongside the triage skill and policy notes.
 
-Review the GTD destinations, check the actions you want, and select the archive button. The next ready email appears as soon as Review accepts your decision. If you select a project and an action together, the action goes in that project. If you also select a reply draft, Review verifies the Fastmail draft and marks the GTD action **In progress** before archiving.
+Check the actions you want and apply the checklist. **Archive reviewed email** is checked and required. It covers the messages in this review, which may be fewer than the messages in the conversation. When Review verifies an unknown Screener sender, you can also choose to add that exact address as a regular Fastmail contact. This can affect future Screener routing under your Fastmail rules. Contact-group routing and other provider decisions use separate buttons. Review verifies the contact save before archiving and reports any partial outcome in **Results**.
+
+The next ready email appears as soon as Review accepts your decision. If you select a project and an action together, the action goes in that project. If you also select a reply draft, Review verifies the Fastmail draft and marks the GTD action **In progress** before archiving.
 
 Use the conversation below the checklist for questions and follow-ups, or select **Open in BB** to continue in the same Personal thread. Ask for proposal changes there, then approve the current choices with the checklist button. Review asks for fresh approval if the email changes before execution. The session thread groups the email conversations. Review archives a conversation after its decision completes and keeps unresolved conversations available in **Results**.
 
