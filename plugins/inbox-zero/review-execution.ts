@@ -2,16 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { mailCard, mailId, proposal, type ChoiceId } from './deck-contract.ts';
+import { bodyUnavailable, mailCard, mailId, proposal, type ChoiceId } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const source = z.object({ accountId: mailId, emailId: mailId, identity: hash, version: hash, mailboxIds: z.array(mailId).max(128) });
 const original = z.object({ id: mailId, subject: z.string().max(400), url: z.string(), receivedAt: z.iso.datetime({ offset: true }) });
-const evidence = source.extend({
-  messages: z.array(original.extend({ text: z.string().max(12000) })).max(100),
+export const evidence = source.extend({
+  messages: z.array(original.extend({ text: z.string().max(12000), partial: z.literal(true).optional() })).max(100),
   coverage: z.object({ total: z.number().int().positive(), incomplete: z.boolean() }),
   sender: z.email().optional(),
+  bodyUnavailable: bodyUnavailable.optional(),
 });
 const noteActions = z.object({ version: hash, actions: z.array(z.object({
   line: z.number().int().positive(), text: z.string(), status: z.enum(['todo', 'in_progress', 'done']),
@@ -77,9 +78,9 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       Promise.all(emailIds.map(emailId =>
         reviewCheck('archive_preview', () => verificationMail('inboxZeroArchivePreview', { accountId, emailId, mailboxId }, source), emailId))),
     ]);
-    if (!detail.messages.length) throw new ReviewCheckError('conversation_evidence', 'no_readable_body', anchor.emailId);
     if (detail.accountId !== accountId || detail.emailId !== anchor.emailId)
       throw new ReviewCheckError('conversation_evidence', 'source_mismatch', anchor.emailId);
+    if (!detail.messages.length) throw new ReviewCheckError('conversation_evidence', detail.bodyUnavailable ?? 'no_readable_body', anchor.emailId);
     for (const [index, row] of sources.entries()) {
       const emailId = emailIds[index];
       if (row.accountId !== accountId || row.emailId !== emailId)
@@ -97,11 +98,13 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     const url = z.url().safeParse(metadata.original.url);
     if (!url.success || new URL(url.data).pathname.split('/').at(-1)?.split('.')[0] !== target.conversationId)
       throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', anchor.emailId);
-    const { messages, coverage, sender } = detail;
+    const { messages, coverage, sender, bodyUnavailable: unavailable } = detail;
     const prepare = ({ text, ...message }: (typeof messages)[number]) => ({ ...message, excerpt: excerpt(text) });
+    const body = messages.find(row => row.id === anchor.emailId);
     const card = mailCard.safeParse({
-      message: { ...metadata.original, excerpt: excerpt(messages.find(row => row.id === anchor.emailId)?.text ?? '') },
+      message: { ...metadata.original, excerpt: excerpt(body?.text ?? ''), ...(body?.partial ? { partial: true } : {}) },
       ...(sender ? { sender } : {}), total: coverage.total, incomplete: coverage.incomplete || coverage.total > 13,
+      ...(unavailable ? { bodyUnavailable: unavailable } : {}),
       context: messages.filter(row => row.id !== anchor.emailId).slice(-12).map(prepare),
     });
     if (!card.success) throw new ReviewCheckError('card_evidence', 'invalid_response', anchor.emailId);

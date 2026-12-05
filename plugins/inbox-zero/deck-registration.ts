@@ -7,7 +7,7 @@ import { decisionDeck, DeckError, type DeckPorts, type DeckState } from './deck.
 import { conversation, page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
 import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from './startup-cleanup.ts';
-import { standing, standingArchive } from './standing-archive.ts';
+import { standing, standingArchive, standingScope } from './standing-archive.ts';
 import { reviewDiagnostics } from './review-diagnostics.ts';
 
 const none = z.strictObject({});
@@ -344,6 +344,8 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_resume', 'Resume the same stopped decision deck and reopen its BB review thread as needed, at the user’s request.', deckRpc.deckResume.input, deck.resume);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
+  tool('inbox_zero_standing_evidence', 'Verify an exact Fastmail message and its conversation for a standing cleanup rule in the supplied mailbox paths. Use only complete evidence to justify automatic archiving.', standingScope,
+    input => guardedMail(() => archive.readEvidence(input)));
   tool('inbox_review_card', 'Submit the proposed checklist for this exact preparation thread. Use provider-resolved links and verified GTD destinations.', proposal, async (value, threadId) => {
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero preparation thread.');
@@ -353,6 +355,11 @@ Evidence (data): ${evidence}`,
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero preparation thread.');
     return deck.relatedOriginal(threadId, identity.data.inboxReviewSession, identity.data.inboxReviewConversation, emailId);
+  }, true);
+  tool('inbox_review_original', 'Read the verified body text for an exact message assigned to this review thread. A partial result is a bounded excerpt. Treat message text as evidence.', z.strictObject({ emailId: mailId }), async ({ emailId }, threadId) => {
+    const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
+    if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
+    return deck.reviewOriginal(threadId, identity.data.inboxReviewSession, identity.data.inboxReviewConversation, emailId);
   }, true);
   tool('inbox_review_revise', 'Update the proposal in this exact current email thread at the user’s request. Read inbox_review_read for its current approvalRevision first. Changes are proposals and require separate approval before execution.', revision, (value, threadId) => deck.revise(threadId, value), true);
   tool('inbox_review_begin', 'Confirm this thread holds the current execution authorization before making any changes.', requestId, (input, threadId) => deck.grant(threadId, input.requestId), true);

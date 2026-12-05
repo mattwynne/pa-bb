@@ -1,10 +1,12 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mailId } from './deck-contract.ts';
+import { evidence } from './review-execution.ts';
 
-export const standing = z.strictObject({
-  emailId: mailId, paths: z.array(z.string().min(1).max(512)).min(1).max(25), operationId: z.uuid(),
+export const standingScope = z.strictObject({
+  emailId: mailId, paths: z.array(z.string().min(1).max(512)).min(1).max(25),
 });
+export const standing = standingScope.extend({ operationId: z.uuid() });
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const plan = z.object({
   accountId: mailId, emailId: mailId, mailboxIds: z.array(mailId).max(128),
@@ -18,6 +20,7 @@ const receipt = z.object({
 });
 type Receipt = z.infer<typeof receipt>;
 type Mail = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, schema: T) => Promise<z.output<T>>;
+type Scope = z.infer<typeof standingScope>;
 
 export function standingArchive(db: ReturnType<BbPluginApi['storage']['database']>, mail: Mail,
   owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[]) => boolean, reviewMail = mail) {
@@ -49,6 +52,20 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
       return { status: 'uncertain' };
     }
   }
+  async function source(input: Scope, accountId?: string) {
+    const result = await (accountId ? reviewMail : mail)('inboxZeroStandingSource',
+      { emailId: input.emailId, paths: input.paths, ...(accountId ? { accountId } : {}) }, plan.extend({ conversationId: mailId }));
+    if (result.emailId !== input.emailId) throw new Error('Unexpected standing archive evidence');
+    return result;
+  }
+  async function readEvidence({ accountId, emailId, identity, mailboxIds, conversationId }: Awaited<ReturnType<typeof source>>) {
+    const result = await mail('inboxZeroEvidence', { accountId, emailId, reportEmpty: true }, evidence);
+    if (result.accountId !== accountId || result.emailId !== emailId || result.identity !== identity ||
+        JSON.stringify(result.mailboxIds) !== JSON.stringify(mailboxIds) ||
+        result.messages.some(message => new URL(message.url).pathname.split('/').at(-1)?.split('.')[0] !== conversationId))
+      throw new Error('Standing cleanup evidence changed');
+    return result;
+  }
   async function archive(input: z.infer<typeof standing>, review?: {
     accountId: string; mailboxId: string; conversationId: string; identity: string; threadVersion: string; mailboxIds: string[];
     journal: { vaultId: string; path: string };
@@ -62,10 +79,7 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
       if (prior.status === 'pending' || prior.status === 'uncertain') return dispatch(prior, true);
       if (prior.status !== 'queued') return { status: prior.status };
     }
-    const { conversationId, ...observed } = await (review ? reviewMail : mail)('inboxZeroStandingSource', { emailId: input.emailId, paths: input.paths,
-      ...(review ? { accountId: review.accountId } : {}) },
-      plan.extend({ conversationId: mailId }));
-    if (observed.emailId !== input.emailId) throw new Error('Unexpected standing archive evidence');
+    const { conversationId, ...observed } = await source(input, review?.accountId);
     if (review) {
       if (observed.accountId !== review.accountId || conversationId !== review.conversationId ||
           observed.identity !== review.identity || observed.expectedMailboxIds.length !== 1 ||
@@ -74,10 +88,19 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
     } else if (owns(observed.accountId, conversationId, observed.emailId, observed.expectedMailboxIds)) return { status: 'review_owned' };
     // A queued legacy receipt has not started. Check it against fresh evidence before dispatch.
     if (prior && JSON.stringify(prior.plan) !== JSON.stringify(observed)) return { status: 'changed' };
-    return dispatch({ ...input, plan: { ...observed, ...(review ? { threadVersion: review.threadVersion } : {}) },
+    let threadVersion = review?.threadVersion;
+    if (!review) {
+      const result = await readEvidence({ ...observed, conversationId });
+      if (owns(observed.accountId, conversationId, observed.emailId, observed.expectedMailboxIds)) return { status: 'review_owned' };
+      if (result.coverage.incomplete || result.coverage.total !== result.messages.length || result.messages.some(message => message.partial) ||
+          result.messages.filter(message => message.id === observed.emailId).length !== 1) return { status: 'incomplete_body' };
+      threadVersion = result.version;
+    }
+    return dispatch({ ...input, plan: { ...observed, threadVersion },
       ...(review ? { journal: review.journal } : {}), status: 'queued' }, false);
   }
   return Object.assign(archive, {
+    async readEvidence(input: Scope) { return readEvidence(await source(input)); },
     async reviewReceipt(accountId: string, mailboxId: string, emailId: string) {
       const prior = previous(emailId, false);
       if (!prior?.journal || prior.plan.accountId !== accountId ||

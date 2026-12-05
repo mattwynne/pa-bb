@@ -9,6 +9,10 @@ const plan = {
   identity: 'a'.repeat(64), version: 'a'.repeat(64),
 };
 const candidate = { ...plan, conversationId: 'Tfirst' };
+const threadVersion = 'b'.repeat(64);
+const body = { ...plan, version: threadVersion, coverage: { total: 1, incomplete: false },
+  messages: [{ id: plan.emailId, text: 'Synthetic original', url: 'https://app.fastmail.com/mail/Archive/Tfirst.Msibling',
+    receivedAt: '2026-12-01T12:00:00Z', subject: 'Synthetic subject' }] };
 const input = { emailId: plan.emailId, paths: ['Screener'], operationId: randomUUID() };
 const createDb = () => {
   const db = new DatabaseSync(':memory:');
@@ -25,8 +29,9 @@ test('standing cleanup yields for a sibling message and reconciles uncertainty w
       assert.deepEqual(value, { emailId: input.emailId, paths: input.paths });
       return schema.parse(candidate);
     }
+    if (operation === 'inboxZeroEvidence') return schema.parse(body);
     assert.equal(operation, 'inboxZeroArchive');
-    assert.deepEqual(value, { ...plan, operationId: input.operationId, filing: 'standing', reconcile: dispatches.length > 0 });
+    assert.deepEqual(value, { ...plan, threadVersion, operationId: input.operationId, filing: 'standing', reconcile: dispatches.length > 0 });
     dispatches.push(value);
     if (!value.reconcile) throw new Error('untrusted private provider content');
     return 'confirmed';
@@ -44,6 +49,22 @@ test('standing cleanup yields for a sibling message and reconciles uncertainty w
     assert.deepEqual(await restarted(input), { status: 'confirmed' });
     assert.deepEqual(await restarted(input), { status: 'confirmed' });
     assert.deepEqual(dispatches.map(row => row.reconcile), [false, true]);
+  } finally { db.close(); }
+});
+
+test('standalone standing cleanup exposes an exact excerpt but withholds every partial archive', async () => {
+  const db = createDb();
+  const excerpt = { ...body, messages: [{ ...body.messages[0], partial: true }], coverage: { total: 1, incomplete: true } };
+  const calls = [];
+  try {
+    const archive = standingArchive(db, async (method, _input, schema) => {
+      calls.push(method);
+      return schema.parse(method === 'inboxZeroStandingSource' ? candidate : excerpt);
+    }, () => false);
+    assert.deepEqual((await archive.readEvidence(input)).messages, excerpt.messages);
+    assert.deepEqual(await archive(input), { status: 'incomplete_body' });
+    assert.deepEqual(calls, ['inboxZeroStandingSource', 'inboxZeroEvidence', 'inboxZeroStandingSource', 'inboxZeroEvidence']);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM standing_archive_v1').get().count, 0);
   } finally { db.close(); }
 });
 

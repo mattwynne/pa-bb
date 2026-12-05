@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import { availableChoices, type card, type deckRpc, type report, type revision, type scope, type submission } from './deck-contract.ts';
+import { availableChoices, bodyUnavailable, unavailableBodyDetail, type card, type deckRpc, type report, type revision, type scope, type submission } from './deck-contract.ts';
 import { preparePrompt, taskPrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupProgress, CleanupTarget, startupCleanup } from './startup-cleanup.ts';
@@ -507,6 +507,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return ports.review.readRelated(session.scope.accountId, candidate);
   }
 
+  async function reviewOriginal(threadId: string, sessionId: string, conversationId: string, emailId: string) {
+    const session = checked(store.read(), sessionId);
+    const item = lookup(session, conversationId);
+    if (session.phase !== 'active' || !item?.emailIds.includes(emailId) ||
+        !await ports.matches(threadId, sessionId, conversationId))
+      throw new DeckError('This message is outside the current conversation’s review.');
+    return ports.review.readRelated(session.scope.accountId, { emailId, conversationId });
+  }
+
   function finish(threadId: string, requestId: string, value: Report) {
     return update(state => {
       const session = state.session;
@@ -875,14 +884,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }
       }
       catch (error) {
+        const check = error instanceof ReviewCheckError ? error : undefined;
+        const unavailable = bodyUnavailable.safeParse(check?.reason).data;
         const blocked = update(state => {
           const current = lookup(checked(state, session.id), item.conversationId)!;
           current.phase = disposed || state.session?.phase === 'stopped' ? 'waiting' : 'blocked';
-          if (current.phase === 'blocked') current.detail = 'Could not verify the original Fastmail messages.';
+          if (current.phase === 'blocked') current.detail = unavailable ? unavailableBodyDetail[unavailable]
+            : 'Could not verify the original Fastmail messages.';
           return current.phase === 'blocked';
         });
         if (blocked) {
-          const check = error instanceof ReviewCheckError ? error : undefined;
           diagnosePreparation(session, item, check?.stage ?? 'source', check?.reason ?? 'unavailable', 'blocked', check?.emailId);
           preparationWarnings.delete(key);
         }
@@ -1202,7 +1213,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return working;
   }
 
-  return { view, start, stop, parentArchived, resume, submit, submitCurrent, publish, revise, grant, finish, owns, wake, relatedOriginal,
+  return { view, start, stop, parentArchived, resume, submit, submitCurrent, publish, revise, grant, finish, owns, wake, relatedOriginal, reviewOriginal,
     async dispose() {
       disposed = true;
       scan?.controller.abort();

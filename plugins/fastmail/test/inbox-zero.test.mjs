@@ -211,7 +211,7 @@ test('Archive polling uses the dedicated opt-in, checks the JMAP login and reche
   }
 });
 
-async function fixture({ filing = false } = {}) {
+async function fixture({ filing = false, mime, plain, htmlTruncated = false, changeOnHtml, oversizeBatch = false } = {}) {
   let mailboxIds = filing ? { inbox: true, school: true } : { inbox: true, work: true };
   let keywords = { $flagged: true };
   let mode = 'ordinary';
@@ -219,6 +219,7 @@ async function fixture({ filing = false } = {}) {
   let state = '1';
   let threadIds = [emailId];
   const bodyBatches = [];
+  const htmlReads = [];
   const log = [];
   const host = createFakePluginHost({
     pluginId: 'fastmail', settings: { jmapApiToken: token },
@@ -267,16 +268,33 @@ async function fixture({ filing = false } = {}) {
       case 'Thread/get':
         return reply({ list: [{ id: 'Tfixture', emailIds: threadIds }], notFound: [] });
       case 'Email/get':
-        if (input.fetchTextBodyValues) bodyBatches.push(input.ids.length);
+        if (input.fetchHTMLBodyValues) {
+          assert.equal(input.ids.length, 1);
+          htmlReads.push(...input.ids);
+        } else if (input.fetchTextBodyValues) bodyBatches.push(input.ids.length);
+        if (input.fetchTextBodyValues) assert.equal(input.maxBodyValueBytes, 128 * 1024);
+        if (oversizeBatch && input.fetchTextBodyValues && input.ids.length > 1) return new Response('x'.repeat(4 * 1024 * 1024 + 1));
+        const html = mime && Buffer.from(mime.split('\r\n\r\n')[1].replace(/\s/g, ''), 'base64').toString('utf8');
+        const part = (partId, type) => ({ partId, type });
+        const value = (value, isTruncated = false, isEncodingProblem = false) => ({ value, isTruncated, isEncodingProblem });
+        const plainPart = part('1.1', 'text/plain');
+        const htmlPart = part('1.2', 'text/html');
         return reply({
-        state, notFound: [], list: input.ids.map(id => ({
-          id, blobId: 'B' + id, threadId: id === 'Mother' ? 'Tother' : 'Tfixture', mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
+        state: input.fetchHTMLBodyValues && changeOnHtml === 'state' ? 'different' : state, notFound: [], list: input.ids.map(id => ({
+          id, blobId: input.fetchHTMLBodyValues && changeOnHtml === 'blob' ? 'Bdifferent' : 'B' + id,
+          threadId: id === 'Mother' || input.fetchHTMLBodyValues && changeOnHtml === 'conversation' ? 'Tother' : 'Tfixture',
+          mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
           ...(input.properties.includes('subject') ? { subject: 'Synthetic bulletin' } : {}),
           ...(input.properties.includes('to') ? { to: [{ email: 'recipient@example.test' }] } : {}),
           ...(input.properties.includes('attachments') ? { attachments: [{ name: 'Synthetic.PDF' }] } : {}),
           ...(input.properties.includes('messageId') ? { messageId: ['anchor@example.org'], inReplyTo: null, references: null } : {}),
-          ...(input.fetchTextBodyValues ? { textBody: [{ partId: '1.1', type: 'text/plain' }],
-            bodyValues: { '1.1': { value: mode === 'empty' ? '  ' : 'SYNTHETIC_PRIVATE_BODY', isTruncated: mode === 'truncated' && id === 'M6', isEncodingProblem: false } } } : {}),
+          ...(input.fetchTextBodyValues && html !== undefined && id === emailId ? {
+            textBody: [plain ? plainPart : htmlPart], ...(input.fetchHTMLBodyValues ? { htmlBody: [htmlPart] } : {}),
+            bodyValues: { ...(plain ? { '1.1': value(plain.text, plain.truncated, plain.encodingProblem) } : {}),
+              ...(!plain || input.fetchHTMLBodyValues ? { '1.2': value(html.slice(0, input.maxBodyValueBytes),
+                htmlTruncated || html.length > input.maxBodyValueBytes) } : {}) },
+          } : input.fetchTextBodyValues ? { textBody: [plainPart], ...(input.fetchHTMLBodyValues ? { htmlBody: [plainPart] } : {}),
+            bodyValues: { '1.1': value(mode === 'empty' ? '  ' : 'SYNTHETIC_PRIVATE_BODY', mode === 'truncated' && id === 'M6') } } : {}),
         })),
       });
       case 'Email/set': {
@@ -294,10 +312,85 @@ async function fixture({ filing = false } = {}) {
     }
   });
   const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
-  return { call, log, bodyBatches, get writes() { return writes; }, move() { mailboxIds = { work: true }; },
+  return { call, log, bodyBatches, htmlReads, get writes() { return writes; }, move() { mailboxIds = { work: true }; },
     updateConversation() { threadIds = [...threadIds, 'Mnew']; },
     longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; }, mode: value => { mode = value; }, close: () => host.harness.lifecycle.dispose() };
 }
+
+function htmlMime(markup) {
+  const body = Buffer.from(markup).toString('base64').match(/.{1,76}/g)?.join('\r\n');
+  return ['From: sender@example.test', 'To: recipient@example.test', 'Subject: Synthetic bulletin', 'MIME-Version: 1.0',
+    'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '', body].join('\r\n');
+}
+
+const htmlBulletin = '<head><style>' + 'x'.repeat(26 * 1024) + '</style></head>' +
+  '<div style="display: none">SYNTHETIC_PRIVATE_HIDDEN</div><template>SYNTHETIC_PRIVATE_TEMPLATE</template>' +
+  '<script>SYNTHETIC_PRIVATE_SCRIPT</script><img src="https://example.test/pixel" onerror="neverRun()">' +
+  '<p>Volunteer <strong>rota</strong> &amp; dates</p><p><a href="https://example.test/private">Read the notice</a></p>';
+
+test('HTML-only and multipart alternatives produce verified evidence through the Fastmail RPC', async () => {
+  for (const plain of [undefined, { text: 'Preferred plain text' }, { text: ' \u200B ' },
+    { text: 'SYNTHETIC_PRIVATE_BROKEN', encodingProblem: true }, { text: 'Partial plain', truncated: true }]) {
+    const f = await fixture({ mime: htmlMime(htmlBulletin), plain });
+    try {
+      f.longConversation();
+      const result = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
+      const prefersPlain = plain?.text === 'Preferred plain text';
+      assert.deepEqual(result.coverage, { total: 6, incomplete: false });
+      const original = result.messages.find(message => message.id === emailId);
+      assert.equal(original.text, prefersPlain ? plain.text : 'Volunteer rota & dates\nRead the notice');
+      assert.equal(original.partial, undefined);
+      assert.deepEqual(f.htmlReads, prefersPlain ? [] : [emailId]);
+      assert.equal(f.writes, 0);
+    } finally { await f.close(); }
+  }
+});
+
+test('HTML evidence bounds excerpts and reports an unreadable body without leaking contents', async () => {
+  for (const [html, reason] of [
+    ['<p>Opening paragraph</p><!--' + 'x'.repeat(140 * 1024), undefined],
+    ['<p>' + 'x'.repeat(14_000) + '</p>', undefined],
+    ['<script>SYNTHETIC_PRIVATE_SCRIPT</script>', 'no_visible_html'],
+    ['<!--' + 'x'.repeat(140 * 1024), 'incomplete_html'],
+  ]) {
+    const f = await fixture({ mime: htmlMime(html) });
+    try {
+      const result = await f.call('inboxZeroEvidence', { accountId, emailId, reportEmpty: true });
+      assert.deepEqual(result.coverage, { total: 1, incomplete: true });
+      assert.equal(result.bodyUnavailable, reason);
+      if (reason) assert.deepEqual(result.messages, []);
+      else {
+        assert.equal(result.messages[0].partial, true);
+        assert.equal(result.messages[0].text, html.startsWith('<p>Opening') ? 'Opening paragraph' : 'x'.repeat(12_000));
+        assert.match(f.log.join('\n'), /incomplete_body/);
+      }
+      assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
+    } finally { await f.close(); }
+  }
+});
+
+test('an exact HTML fallback rejects changed mailbox state, blob or conversation', async () => {
+  for (const changeOnHtml of ['state', 'blob', 'conversation']) {
+    const f = await fixture({ mime: htmlMime(htmlBulletin), changeOnHtml });
+    try {
+      await assert.rejects(f.call('inboxZeroEvidence', { accountId, emailId, reportEmpty: true }), /evidence is unavailable/);
+      assert.deepEqual(f.htmlReads, [emailId]);
+      assert.match(f.log.join('\n'), /state_changed|invalid_evidence/);
+    } finally { await f.close(); }
+  }
+});
+
+test('the JMAP transport cap preserves complete messages when a body batch exceeds it', async () => {
+  const f = await fixture({ mime: htmlMime(htmlBulletin), oversizeBatch: true });
+  try {
+    f.longConversation();
+    const result = await f.call('inboxZeroEvidence', { accountId, emailId });
+    assert.deepEqual(result.coverage, { total: 6, incomplete: false });
+    assert.deepEqual(f.htmlReads, [emailId]);
+    assert.deepEqual(f.bodyBatches, [5, 1, 1, 1, 1, 1, 1]);
+    assert.deepEqual(f.log, ['Fastmail inbox_zero_evidence response_limit']);
+  } finally { await f.close(); }
+});
 
 test('review mail is caller checked, scoped in newest order and cites exact personal account evidence', async () => {
   const f = await fixture();

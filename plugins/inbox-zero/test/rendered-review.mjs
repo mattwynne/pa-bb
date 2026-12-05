@@ -192,8 +192,14 @@ async function agent() {
               ? { emailId: row.emailId, kind: 'archive', ruleId: 'unsolicited-pitches' }
               : { emailId: row.emailId, kind: row.emailId === 'M2' ? 'ambiguous' : 'retain' }) });
         } else if (preparation) {
-          const { conversationId } = JSON.parse(preparation[1]);
+          const { conversationId, emailIds } = JSON.parse(preparation[1]);
           const number = Number(conversationId.slice(1));
+          if (conversationId === 'T1' || conversationId === 'T2') {
+            const read = await tool(bridge, 'inbox_review_original', { emailId: emailIds[0] });
+            const original = JSON.parse(read.content[0].text);
+            assert.equal(original.text, excerpt);
+            assert.equal(original.partial, conversationId === 'T1' ? true : undefined);
+          }
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
           await tool(bridge, 'inbox_review_card', conversationId.startsWith('B')
             ? { context: 'Synthetic folder progress check.', defaults: [], options: [] } : example(number));
@@ -353,10 +359,12 @@ export default bb => {
         const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
         const messages = [wrap(row.emailId, row.emailId === 'Mpitch'
           ? 'We sell generic marketing services. Would you like a demo?' : ${JSON.stringify(excerpt)})];
+        if (row.emailId === 'M1') messages[0].partial = true;
         if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week. ' +
           'Please confirm the shift lead and the arrival time for each team. '.repeat(8)));
         if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
-        return { ...source(input), ...(input.standing ? { standingMetadata: { to: [], attachments: [] } } : {}), messages, coverage: { total: messages.length, incomplete: false }, sender: sender.address };
+        return { ...source(input), ...(input.standing ? { standingMetadata: { to: [], attachments: [] } } : {}), messages,
+          coverage: { total: messages.length, incomplete: messages.some(message => message.partial) }, sender: sender.address };
       },
       inboxZeroArchivePreview: input => source(input),
       inboxZeroRouteState: () => ({
@@ -530,6 +538,8 @@ export default bb => {
     assert.equal(await contextLink.getAttribute('href'), replyUrl);
     await deck.getByText('A reply arrived. Read the reply', { exact: true }).waitFor();
     await deck.getByText(excerpt, { exact: true }).waitFor();
+    const partialExcerpt = deck.getByText('Partial email excerpt. Open the original for the full message.', { exact: true });
+    await partialExcerpt.waitFor();
     assert.equal(await deck.getByRole('link', { name: 'Quoted email text' }).count(), 0);
     assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
     const reviewChat = deck.getByRole('region', { name: 'BB conversation' });
@@ -542,6 +552,7 @@ export default bb => {
     await openedReply.getByText('Synthetic reply destination').waitFor();
     assert.equal(openedReply.url(), replyUrl);
     await openedReply.close();
+    await partialExcerpt.waitFor();
     await page.getByRole('link', { name: 'Open original in Fastmail' }).focus();
     await page.keyboard.press('Tab');
     await page.getByText('2 messages in this conversation').and(page.locator(':focus')).waitFor();

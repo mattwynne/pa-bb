@@ -64,13 +64,20 @@ export function availableChoices(value: Pick<z.infer<typeof proposal>, 'create' 
   return available;
 }
 export const card = z.union([proposal, legacyCard]);
+export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit']);
+export const unavailableBodyDetail: Record<z.infer<typeof bodyUnavailable>, string> = {
+  no_visible_html: 'Fastmail returned HTML with no readable text. Open the original to review it.',
+  incomplete_html: 'Fastmail returned incomplete HTML with no readable excerpt. Open the original to review it.',
+  body_fetch_limit: 'The Fastmail body exceeded the download limit. Open the original to review it.',
+  text_limit: 'The email body exceeded the review text limit. Open the original to review it.',
+};
 const message = z.object({
   id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }),
-  excerpt: z.string().max(600),
+  excerpt: z.string().max(600), partial: z.literal(true).optional(),
 });
 export const mailCard = z.object({
   message, sender: z.email().optional(), total: z.number().int().positive(),
-  context: z.array(message).max(12), incomplete: z.boolean(),
+  context: z.array(message).max(12), incomplete: z.boolean(), bodyUnavailable: bodyUnavailable.optional(),
 });
 export const report = z.strictObject({
   status: z.enum(['done', 'needs_you', 'blocked']),

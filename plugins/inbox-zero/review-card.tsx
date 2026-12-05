@@ -5,6 +5,7 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { ChoiceId, deckRpc, gtdTarget, proposal } from './deck-contract.ts';
+import { unavailableBodyDetail } from './deck-contract.ts';
 
 type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['rows'][number];
 type Proposal = z.infer<typeof proposal>;
@@ -40,6 +41,8 @@ function Sender({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Prop
 function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Proposal['sender'] }) {
   return <>
     <Sender mail={mail} sender={sender} />
+    {mail.message.partial && <p className="deck-muted">Partial email excerpt. Open the original for the full message.</p>}
+    {mail.bodyUnavailable && <p className="deck-muted">{unavailableBodyDetail[mail.bodyUnavailable]}</p>}
     {mail.message.excerpt && <blockquote>{mail.message.excerpt}</blockquote>}
     <div className="deck-mail-links">
       <UrlLink href={mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
@@ -49,6 +52,7 @@ function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Propo
         <ul className="deck-thread-context">
           {mail.context.map(message => <li key={message.id}>
             <UrlLink href={message.url} target="_blank" rel="noreferrer">{message.subject || '(No subject)'}</UrlLink>
+            {message.partial && <p className="deck-muted">Partial email excerpt</p>}
             {message.excerpt && <p>{message.excerpt}</p>}
           </li>)}
         </ul>

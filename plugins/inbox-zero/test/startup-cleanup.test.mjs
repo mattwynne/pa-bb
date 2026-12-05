@@ -17,7 +17,7 @@ const rule = { text, hash, headings: ['When it matches', 'What to do'].map(title
 
 function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', prior = '', malformed = false,
   changed = false, recipients = [{ email: 'OWNER@example.test' }], attachments = [{ name: 'Pitch.PDF' }],
-  recovered, membership, mailboxes = ['inbox'], empty = false, failure, decisions, outcomeSave = save } = {}) {
+  recovered, membership, mailboxes = ['inbox'], empty = false, partial = false, failure, decisions, outcomeSave = save } = {}) {
   const events = [];
   const logs = [];
   let mailReads = 0;
@@ -51,7 +51,8 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
       return schema.parse({ ...scope, mailboxIds: mailboxes, identity: hash, version: !metadataOnly && ++mailReads > 1 && changed ? 'b'.repeat(64) : hash,
         standingMetadata: { to: recipients, attachments },
         sender: 'sales@example.test', messages: empty ? [] : [{ id: scope.emailId, text: 'Generic marketing pitch', subject: 'Pitch',
-          receivedAt: '2026-12-04T12:00:00Z', url: 'https://app.fastmail.com/mail/synthetic' }], coverage: { incomplete: empty } });
+          receivedAt: '2026-12-04T12:00:00Z', url: 'https://app.fastmail.com/mail/synthetic', ...(partial ? { partial } : {}) }],
+        coverage: { incomplete: empty || partial } });
     },
     screen: async (_target, _config, candidates) => {
       assert.equal(candidates[0].rules[0].id, 'pitches');
@@ -100,6 +101,7 @@ test('standing failures log one safe, exact-message reason and preserve their ou
   for (const [options, stage, reason, outcome] of [
     [{ mailboxes: [] }, 'standing_metadata', 'mailbox_membership_missing', 'blocked'],
     [{ empty: true }, 'conversation_evidence', 'no_readable_body', 'blocked'],
+    [{ partial: true }, 'conversation_evidence', 'incomplete_body', 'blocked'],
     [{ failure: 'inboxZeroEvidence' }, 'conversation_evidence', 'unavailable', 'blocked'],
     [{ decisions: [] }, 'rule_result', 'missing_decision', 'blocked'],
     [{ decisions: [{ emailId: scope.emailId, kind: 'archive', ruleId: 'SYNTHETIC_PRIVATE_RULE' }] }, 'rule_result', 'archive_rule_mismatch', 'blocked'],

@@ -3,7 +3,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { mailId, type automaticArchive } from './deck-contract.ts';
+import { bodyUnavailable, mailId, type automaticArchive } from './deck-contract.ts';
 import type { Membership } from './folder-review.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
@@ -34,8 +34,9 @@ const metadata = z.object({
 });
 const evidence = metadata.extend({
   messages: z.array(z.object({ id: mailId, receivedAt: z.iso.datetime({ offset: true }), subject: z.string(),
-    text: z.string(), url: z.url() })),
+    text: z.string(), url: z.url(), partial: z.literal(true).optional() })),
   coverage: z.object({ incomplete: z.boolean() }),
+  bodyUnavailable: bodyUnavailable.optional(),
 });
 type Evidence = z.infer<typeof evidence>;
 type Rule = ReturnType<typeof parseRule>;
@@ -138,8 +139,8 @@ export function startupCleanup(ports: {
     const value = await reviewCheck(stage, () =>
       mail('inboxZeroEvidence', { accountId: target.accountId, emailId, standing: true, reportEmpty: true }, evidence, signal));
     checkScope(stage, target, emailId, value);
-    if (!value.messages.length) throw new ReviewCheckError(stage, 'no_readable_body');
-    if (value.coverage.incomplete) throw new ReviewCheckError(stage, 'incomplete_body');
+    if (!value.messages.length) throw new ReviewCheckError(stage, value.bodyUnavailable ?? 'no_readable_body');
+    if (value.coverage.incomplete || value.messages.some(message => message.partial)) throw new ReviewCheckError(stage, 'incomplete_body');
     if (value.messages.filter(message => message.id === emailId).length !== 1)
       throw new ReviewCheckError(stage, 'message_evidence_mismatch');
     return value;

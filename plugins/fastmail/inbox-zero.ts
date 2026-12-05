@@ -5,6 +5,7 @@ import { archivePoll, arrivalCounts, inboxZeroFlowContract, readArchiveCycles, t
 import { completionHistory, completionPoll, inboxZeroCompletionContract } from './inbox-zero-completion.ts';
 import { inboxZeroTrashContract, trashBalance } from './inbox-zero-trash.ts';
 import { messageWebUrl } from './email-url.ts';
+import { bodyFetchLimit, bodyParts, bodyText, bodyUnavailable, bodyValues, completeBody, evidenceTextLimit, htmlExcerpt } from './inbox-zero-body.ts';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -19,7 +20,7 @@ const observed = z.object({
 });
 const evidence = z.object({
   id, receivedAt: observed.shape.receivedAt, url: z.string().max(2048), subject: z.string().max(400),
-  text: z.string().max(12000),
+  text: z.string().max(evidenceTextLimit), partial: z.literal(true).optional(),
 });
 const evidenceLimit = 100;
 const from = z.array(z.object({ email: z.email().max(320), name: z.string().max(512).nullable().optional() })).max(10).nullable();
@@ -41,8 +42,7 @@ const reviewRow = z.object({ emailId: id, conversationId: id, subject: z.string(
 const reviewCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const rawBody = observed.extend({
   subject: z.string().nullable(),
-  textBody: z.array(z.object({ partId: z.string().min(1).max(128), type: z.string() })).max(8),
-  bodyValues: z.record(z.string().min(1).max(128), z.object({ value: z.string().max(12000), isTruncated: z.boolean(), isEncodingProblem: z.boolean() })),
+  textBody: bodyParts.optional().catch(undefined), htmlBody: bodyParts.optional().catch(undefined), bodyValues,
 });
 
 export const inboxZeroMailContract = {
@@ -87,6 +87,7 @@ export const inboxZeroMailContract = {
   }) },
   inboxZeroEvidence: { input: exact.extend({ standing: z.literal(true).optional(), reportEmpty: z.literal(true).optional() }), output: observedSource.extend({
     messages: z.array(evidence).max(evidenceLimit), coverage, sender: z.email().optional(), standingMetadata: standingMetadata.optional(),
+    bodyUnavailable: bodyUnavailable.optional(),
   }) },
   inboxZeroStandingMetadata: { input: exact, output: observedSource.extend({
     sender: z.email().optional(), standingMetadata,
@@ -392,37 +393,65 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       const preferred = [...rows].sort((a, b) => Number(b.id === input.emailId) - Number(a.id === input.emailId) ||
         Date.parse(b.receivedAt) - Date.parse(a.receivedAt) || a.id.localeCompare(b.id));
       const messages: z.infer<typeof evidence>[] = [];
+      let unavailable: z.infer<typeof bodyUnavailable> | undefined;
       let remaining = 240_000;
+      async function readBodies(ids: string[], html: boolean) {
+        const stage = html ? 'inbox_zero_html_evidence' : 'inbox_zero_evidence';
+        try {
+          const read = await client.call('Email/get', { ids, properties: [...properties, 'subject', 'textBody', 'bodyValues',
+            ...(html ? ['htmlBody'] : [])], bodyProperties: ['partId', 'type'],
+            fetchTextBodyValues: true, ...(html ? { fetchHTMLBodyValues: true } : {}), maxBodyValueBytes: bodyFetchLimit }, stage);
+          if (read.state !== state) invalid('state_changed');
+          return getRows(read, observed.passthrough(), ids).map(row => {
+            if (row.threadId !== primary.threadId || row.blobId !== rows.find(mail => mail.id === row.id)?.blobId) invalid();
+            return [row.id, rawBody.safeParse(row).data] as const;
+          });
+        } catch (error) {
+          if (!(error instanceof JmapLabelError) || error.category !== 'response_limit') throw error;
+          diagnose(stage, 'response_limit');
+        }
+      }
       for (let offset = 0; offset < preferred.length && remaining > 0; offset += 5) {
         const ids = preferred.slice(offset, offset + 5).map(row => row.id);
-        const read = await client.call('Email/get', { ids, properties: [...properties, 'subject', 'textBody', 'bodyValues'],
-          fetchTextBodyValues: true, maxBodyValueBytes: 12000 }, 'inbox_zero_evidence');
-        if (read.state !== state) invalid('state_changed');
-        const bodies = getRows(read, observed.passthrough(), ids);
+        const batch = await readBodies(ids, false);
+        const bodies = new Map(batch);
         for (const id of ids) {
-          const observed = bodies.find(body => body.id === id)!;
-          if (observed.threadId !== primary.threadId || observed.blobId !== rows.find(mail => mail.id === id)?.blobId) invalid();
-          const parsed = rawBody.safeParse(observed);
-          if (!parsed.success) continue;
-          const row = parsed.data;
-          const parts = row.textBody.map(({ partId, type }) => {
-            const value = row.bodyValues[partId];
-            return type === 'text/plain' && value && !value.isTruncated && !value.isEncodingProblem ? value.value : null;
-          });
-          const text = parts.join('\n\n');
-          const size = Buffer.byteLength(text);
-          if (!text.trim() || parts.includes(null) || text.length > 12000 || size > remaining) continue;
+          if (!remaining) break;
+          let row = batch ? bodies.get(id) : (await readBodies([id], false))?.[0][1];
+          const plain = bodyText(row?.textBody, row?.bodyValues ?? {}, false);
+          let content: { text: string; partial?: true } | undefined = completeBody(plain) ? { text: plain.text } : undefined;
+          let reason: typeof unavailable;
+          if (!content) {
+            // JMAP's preferred text rendition can itself contain HTML-only sections.
+            // Read both representations for just this message, in their original part order.
+            const fallback = await readBodies([id], true);
+            row = fallback?.[0][1];
+            const preferred = bodyText(row?.textBody, row?.bodyValues ?? {}, true);
+            const alternative = bodyText(row?.htmlBody, row?.bodyValues ?? {}, true);
+            const complete = [preferred, alternative].find(completeBody);
+            content = complete ? { text: complete.text } : htmlExcerpt(preferred) ?? htmlExcerpt(alternative);
+            if (!fallback) reason = 'body_fetch_limit';
+            else if ([plain, preferred, alternative].some(body => body.text.length > evidenceTextLimit)) reason = 'text_limit';
+            else if (preferred.incomplete && preferred.html || alternative.incomplete && alternative.html) reason = 'incomplete_html';
+            else if (preferred.html || alternative.html) reason = 'no_visible_html';
+          }
+          const size = content ? Buffer.byteLength(content.text) : 0;
+          if (!row || !content || size > remaining) {
+            if (id === input.emailId) unavailable = size > remaining ? 'text_limit' : reason;
+            continue;
+          }
           remaining -= size;
           messages.push({ id, receivedAt: row.receivedAt, url: messageWebUrl(row.threadId, row.id, client.accountId),
-            subject: (row.subject ?? '(no subject)').slice(0, 400), text });
+            subject: (row.subject ?? '(no subject)').slice(0, 400), ...content });
         }
       }
       messages.sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || a.id.localeCompare(b.id));
-      const incomplete = messages.length !== total;
+      const incomplete = messages.length !== total || messages.some(message => message.partial);
       // Only Review callers that classify empty evidence themselves can receive it.
-      if (!messages.length && !reportEmpty) invalid('incomplete_body');
+      if (!messages.length && !reportEmpty) invalid(unavailable ?? 'incomplete_body');
       if (incomplete && messages.length && !(standing && reportEmpty)) diagnose('inbox_zero_evidence', 'incomplete_body');
       return { ...input, mailboxIds, version, identity, messages, coverage: { total, incomplete },
+        ...(unavailable ? { bodyUnavailable: unavailable } : {}),
         ...(standing ? { standingMetadata: standingMetadata.parse(primary) } : {}),
         ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
     },
