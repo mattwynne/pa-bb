@@ -99,4 +99,8 @@ export interface NoteParser {
   properties(text: string, input: { set: Record<string, unknown>; remove: string[] }): string;
 }
 export class VaultError extends Error { constructor(readonly category: string, readonly nextAction = 'Check source status and reread the note before preparing a change.', readonly diagnosticReported = false) { super(category); this.name = 'VaultError'; } }
+/** The mirror refused the write check before a save could enter the receipt ledger. */
+export class WriteCheckBusy extends VaultError {
+  constructor(error: VaultError) { super('busy', error.nextAction, error.diagnosticReported); }
+}
 export type Diagnose = (stage: 'catalog' | 'rpc' | 'state' | 'parse' | 'tool' | 'filesystem' | 'desktop_install' | 'desktop_setup' | 'desktop_start' | 'desktop_command' | 'desktop_cleanup', category: string) => void;

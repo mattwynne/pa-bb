@@ -7,7 +7,7 @@ import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { nextAction, noteSection, inventoryRevision, noteSaveReceipt, standardSaveResult, type areaStandardInput, type createProjectResult } from '../contract.ts';
+import { correspondenceReceipt, nextAction, noteSection, inventoryRevision, noteSaveReceipt, standardSaveResult, type areaStandardInput, type createProjectResult } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import { leadingEmoji } from '../core/project-emoji.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
@@ -399,12 +399,11 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
   }
 
   async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal) {
-    const receipt = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
     if ('urls' in input) {
       const from = input.kind === 'snooze' ? [correspondenceSections.active, correspondenceSections.legacy] : [correspondenceSections.snoozed];
       const to = input.kind === 'unsnooze' ? correspondenceSections.active : correspondenceSections.snoozed;
       const { vaultId, path } = this.projectSection(input.source, input.id, to);
-      return receipt.parse(await vaultRpc(this.sdk, 'editDatedSectionLinks', {
+      return correspondenceReceipt.parse(await vaultRpc(this.sdk, 'editDatedSectionLinks', {
         vaultId, path, from, to, fromDated: input.kind !== 'snooze', urls: input.urls,
         expectedHash: input.expectedHash, operationId: input.operationId,
         ...(input.kind !== 'unsnooze' ? { returnDate: input.returnDate } : {}),
@@ -414,10 +413,10 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const heading = kind === 'archive' || input.status === 'archived' ? 'Archived conversations' : 'Active conversations';
     const target = this.projectSection(source, id, heading);
     const base = { vaultId: target.vaultId, path: target.path, expectedHash, operationId, url };
-    if (kind === 'archive') return receipt.parse(await vaultRpc(this.sdk, 'moveSectionLink', {
+    if (kind === 'archive') return correspondenceReceipt.parse(await vaultRpc(this.sdk, 'moveSectionLink', {
       ...base, from: ['Active conversations', 'Correspondence'], to: heading,
     }, signal));
-    return receipt.parse(await vaultRpc(this.sdk, 'addSectionLink', { ...base, heading, title: input.title }, signal));
+    return correspondenceReceipt.parse(await vaultRpc(this.sdk, 'addSectionLink', { ...base, heading, title: input.title }, signal));
   }
 
   async readAreaStandard({ source, id }: { source: string; id: string }, signal: AbortSignal) {

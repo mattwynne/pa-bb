@@ -200,7 +200,7 @@ async function checkStates({ page, base, artifacts }) {
     })] };
     await list.getByText('Pending', { exact: true }).waitFor();
     await list.getByText('Archive is waiting for the approved follow-up.', { exact: true }).waitFor();
-    const saveReason = 'Obsidian could not confirm the project link save.';
+    const saveReason = 'The iCloud mirror was busy before Obsidian started saving the project link.';
     const failedLink = { ...cards.trip, conversationId: 'Tfailed', subject: 'Synthetic invoice', status: 'needs_you', card: undefined,
       result: { status: 'needs_you', archiveHeld: true, archiveState: 'not_run', sentence: saveReason + ' The email was not archived.',
         items: [{ id: 'i2', label: 'Link conversation to project', status: 'needs_you', sentence: saveReason }] } };

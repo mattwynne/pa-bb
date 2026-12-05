@@ -7,7 +7,7 @@ export const correspondenceDiagnostic = z.object({
   code: z.enum(['forbidden', 'not_found', 'conflict', 'invalid', 'invalid_json', 'invalid_input', 'handler_error', 'invalid_output',
     'non_json_result', 'unknown_method', 'transport_error', 'invalid_response', 'unknown_error', 'unsupported', 'invalid_section', 'mail_unverified', 'account_missing',
     'account_mismatch', 'incomplete', 'unavailable', 'changed', 'not_saved', 'uncertain',
-    'receipt_mismatch', 'cancelled', 'source_unavailable', 'invalid_source', 'invalid_configuration',
+    'receipt_mismatch', 'busy', 'cancelled', 'source_unavailable', 'invalid_source', 'invalid_configuration',
     'unconfigured', 'incompatible', 'cursor_expired', 'capacity', 'link_missing']),
   operationId: z.uuid(),
   outcome: z.enum(['not_saved', 'unconfirmed']),

@@ -2,7 +2,7 @@ import { addNoteSectionLink, editDatedNoteSectionLinks, firstSectionTask, moveNo
 import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { provenance } from './provenance.js';
-import { MAX_NOTE_BYTES, VaultError, usesGuardedFiles } from './ports.ts';
+import { MAX_NOTE_BYTES, VaultError, WriteCheckBusy, usesGuardedFiles } from './ports.ts';
 import { taskStatus, type TaskStatus } from './task-status.ts';
 import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
@@ -716,7 +716,10 @@ export class Obsidian {
   }
 
   addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal) {
-    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal);
+    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal, { reportBusy: true }).catch(error => {
+      if (error instanceof WriteCheckBusy) return { operationId: input.operationId, outcome: 'not_saved' as const, reason: 'busy' as const };
+      throw error;
+    });
   }
 
   moveSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; from: string[]; to: string; url: string }, signal?: AbortSignal) {
@@ -729,7 +732,7 @@ export class Obsidian {
 
   private async writeCheckedNote({ vaultId, path, expectedHash, operationId }: {
     vaultId: string; path: string; expectedHash: string; operationId: string;
-  }, prepare: (text: string) => string, signal?: AbortSignal) {
+  }, prepare: (text: string) => string, signal?: AbortSignal, options?: { reportBusy: true }) {
     let started = false;
     try {
       const version = await this.note(vaultId, path);
@@ -741,6 +744,7 @@ export class Obsidian {
       return { operationId, outcome: result.receipt.outcome };
     } catch (error) {
       if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
+      if (options?.reportBusy && error instanceof WriteCheckBusy) throw error;
       if (error instanceof VaultError && error.category === 'conflict')
         return { operationId, outcome: 'not_saved' as const, reason: 'changed' as const };
       if (error instanceof VaultError && ['invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit'].includes(error.category))

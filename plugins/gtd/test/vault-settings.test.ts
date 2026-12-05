@@ -582,7 +582,7 @@ test('a saved vault stays configured when Obsidian is unavailable at a later sta
 test('Review correspondence preserves the save boundary and reads only the exact project receipt', async () => {
   const reference = { source: 'one', id: 'Life/Projects/Active/Launch.md' };
   const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
-  const operationId = randomUUID();
+  let operationId = randomUUID();
   const hash = 'a'.repeat(64);
   const title = 'Synthetic correspondence';
   const missing = 'SYNTHETIC-PRIVATE-REPLY';
@@ -590,6 +590,7 @@ test('Review correspondence preserves the save boundary and reads only the exact
   let receiptHash = hash;
   let linked = false;
   let saves = 0;
+  let writeCheckBusy = false;
   const host = createFakePluginHost({ pluginId: 'gtd', settings: {
     vaultId: 'one/Life', projectsFolder: 'Projects',
   }, sdk: { plugins: { callRpc: async (args: any) => {
@@ -609,6 +610,7 @@ test('Review correspondence preserves the save boundary and reads only the exact
     assert.equal(args.method, 'addSectionLink');
     assert.equal(args.input.expectedHash, hash);
     saves++;
+    if (writeCheckBusy) return { operationId, outcome: 'not_saved', reason: 'busy' };
     throw new experimental_PluginRpcCallError({ code: 'transport_error', message: missing });
   } } } });
   await plugin(host.bb);
@@ -632,6 +634,13 @@ test('Review correspondence preserves the save boundary and reads only the exact
     linked = true;
     assert.equal(await inspect(), 'linked');
     assert.equal(saves, 1);
+    linked = false;
+    writeCheckBusy = true;
+    operationId = randomUUID();
+    assert.deepEqual(await rpc('addCorrespondence', { ...reference, url, title, operationId }, caller), {
+      state: 'not_saved', operationId, outcome: 'not_saved', reason: 'busy',
+      nextAction: 'The iCloud mirror was busy before Obsidian started the save. Check the project again once the mirror is available.',
+    });
     assert.doesNotMatch(JSON.stringify([result, host.harness.inspection.logEntries]), /SYNTHETIC-PRIVATE-REPLY|T_example/);
   } finally { await host.harness.lifecycle.dispose(); }
 });

@@ -95,7 +95,7 @@ export const rpcContract = defineRpcContract({
       title: z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f\x7f]+$/),
       url: z.string().min(1).max(2048).regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u),
     }),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section']).optional() }).strict(),
+    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   moveSectionLink: {
     input: noteInput.extend({

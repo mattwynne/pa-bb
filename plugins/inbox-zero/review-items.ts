@@ -41,7 +41,7 @@ const added = z.union([
   z.object({ state: z.literal('already_linked') }),
   z.object({ state: z.literal('added'), operationId: z.uuid() }),
   z.object({ state: z.enum(['uncertain', 'not_saved']), operationId: z.uuid(),
-    reason: z.enum(['changed', 'invalid_section']).optional(),
+    reason: z.enum(['changed', 'invalid_section', 'busy']).optional(),
     failure: correspondenceDiagnostic.pick({ stage: true, code: true }).optional() }),
   z.object({ code: z.enum(['unsupported', 'invalid_section', 'mail_unverified']), mailStatus: z.unknown() }),
 ]);
@@ -268,12 +268,15 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
           stop('gtd_add', 'receipt_mismatch', 'GTD returned a receipt for a different operation.');
         if ('state' in result && (result.state === 'not_saved' || result.state === 'uncertain')) {
           const { state, reason, failure } = result;
+          const reasons = {
+            busy: 'The iCloud mirror was busy before Obsidian started saving the project link.',
+            changed: 'The project note changed before Obsidian saved the link.',
+            invalid_section: 'Obsidian could not edit the project’s correspondence section.',
+          };
           stop(failure?.stage ?? 'obsidian_save', failure?.code ?? reason ?? state,
             state === 'uncertain' ? 'Obsidian could not confirm the project link save.'
               : failure?.stage === 'project_read' ? 'GTD could not read the project note before saving.'
-                : reason === 'changed' ? 'The project note changed before Obsidian saved the link.'
-                  : reason === 'invalid_section' ? 'Obsidian could not edit the project’s correspondence section.'
-                    : 'Obsidian reported that the project link was not saved.',
+                : reason ? reasons[reason] : 'Obsidian reported that the project link was not saved.',
             state === 'uncertain' ? 'unconfirmed' : 'not_saved');
         }
         const after = await ports.gtd('readCorrespondence', reference, correspondence)

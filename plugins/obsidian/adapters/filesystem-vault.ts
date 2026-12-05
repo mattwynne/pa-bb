@@ -2,7 +2,7 @@ import type { Stats } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { VaultError } from '../core/ports.ts';
+import { VaultError, WriteCheckBusy } from '../core/ports.ts';
 import type { AttachmentWrite, Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
 import { digest, equivalent, identity, LocalNotes, validateNotePath, validateRelativePath } from './local-notes.ts';
 import type { DirectoryGrant } from './local-notes.ts';
@@ -344,7 +344,11 @@ export class FilesystemVault {
 
   private mutate<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true }, plan: (root: string, mutation: Mutation<T>) => Promise<T>) {
     return this.ledger.run(async () => {
-      await this.writeCheck(target.mirrorId, target.revision);
+      try { await this.writeCheck(target.mirrorId, target.revision); }
+      catch (error) {
+        if (error instanceof VaultError && error.category === 'busy') throw new WriteCheckBusy(error);
+        throw error;
+      }
       const root = await this.directory(target.mirrorId, target.revision);
       let intent: T | undefined, changed = false;
       try {

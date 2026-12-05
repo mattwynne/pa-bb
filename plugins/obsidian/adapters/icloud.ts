@@ -768,7 +768,10 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   async receipts(input: Parameters<VaultFiles['receipts']>[0]): ReturnType<VaultFiles['receipts']> {
     if (input.path !== undefined) validateNotePath(input.path);
     const local = await this.filesystem?.receipts(input);
-    if (input.operationId && local?.known) return local.receipts;
+    // Legacy journals accept only lowercase UUIDv7. Other valid operation IDs
+    // are local-only, even when there is no matching entry in the local ledger.
+    if (input.operationId && (local?.known || input.operationId !== input.operationId.toLowerCase() ||
+        !z.uuidv7().safeParse(input.operationId).success)) return local?.receipts ?? [];
     const legacy = (await this.call('fileReceipts', input)).filter(row => row.path.endsWith('.md'));
     return [...(local?.receipts ?? []), ...legacy].sort((a, b) => b.at.localeCompare(a.at)).slice(0, input.limit);
   }

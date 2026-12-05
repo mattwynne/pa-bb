@@ -139,8 +139,10 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
     if (result.outcome === 'saved_locally_pending_sync') return { state: 'added', status, conversationId: conversationId(input.url), ...result };
     if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId, failure: result.failure,
       nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' };
-    return { state: 'not_saved', ...result, nextAction: result.reason === 'changed'
-      ? 'List the project correspondence again. The note changed.' : 'Check the correspondence sections in Obsidian.' };
+    return { state: 'not_saved', ...result, nextAction: result.reason === 'busy'
+      ? 'The iCloud mirror was busy before Obsidian started the save. Check the project again once the mirror is available.'
+      : result.reason === 'changed' ? 'List the project correspondence again. The note changed.'
+        : 'Check the correspondence sections in Obsidian.' };
   };
   return { find, change, refresh, add };
 }

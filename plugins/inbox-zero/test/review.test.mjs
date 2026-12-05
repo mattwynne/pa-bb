@@ -935,6 +935,8 @@ test('correspondence failures retain bounded boundary codes and the original ope
     ['project read', ({ operationId }) => ({ state: 'not_saved', operationId,
       failure: { stage: 'project_read', code: 'source_unavailable' }, nextAction: marker }),
       'project_read', 'source_unavailable', 'not_saved'],
+    ['mirror write check busy', ({ operationId }) => ({ state: 'not_saved', operationId, reason: 'busy' }),
+      'obsidian_save', 'busy', 'not_saved'],
     ['save version conflict', ({ operationId }) => ({ state: 'not_saved', operationId, reason: 'changed' }),
       'obsidian_save', 'changed', 'not_saved'],
     ['ambiguous save', ({ operationId }) => ({ state: 'uncertain', operationId,
@@ -1030,7 +1032,7 @@ test('Mark done records owner completion only after the exact BB archive is veri
   assert.deepEqual(operationNames(f), ['addCorrespondence']);
 });
 
-test('a settled correspondence failure can be re-reviewed with a new action', async t => {
+for (const busy of [false, true]) test(`a correspondence failure reopens with a new action after ${busy ? 'a busy write check' : 'receipt settlement'}`, async t => {
   const f = fixture();
   f.messages[0].subject = 'Synthetic\tinvoice';
   const { view, publish, revise, submit, until, read, history } = await customReview(t, undefined, f);
@@ -1040,7 +1042,8 @@ test('a settled correspondence failure can be re-reviewed with a new action', as
   const save = f.extra.addCorrespondence;
   f.extra.addCorrespondence = input => {
     f.operations.push(['addCorrespondence', input]);
-    return { state: 'uncertain', operationId: input.operationId };
+    return busy ? { state: 'not_saved', operationId: input.operationId, reason: 'busy' }
+      : { state: 'uncertain', operationId: input.operationId };
   };
   const first = await publish([action, link]);
   submit(first.revision, ['i0', 'i1']);
@@ -1056,9 +1059,11 @@ test('a settled correspondence failure can be re-reviewed with a new action', as
     assert.deepEqual(input, { source: project.source, id: project.id, url: f.messages[0].url, operationId: f.operations[1][1].operationId });
     return receipt;
   };
-  await assert.rejects(revise(first.revision, [payment, link]), /no matching save receipt/);
+  if (!busy) {
+    await assert.rejects(revise(first.revision, [payment, link]), /no matching save receipt/);
+    receipt = 'not_saved';
+  }
   assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
-  receipt = 'not_saved';
   await assert.rejects(revise(first.revision, [payment]), /Keep the previously approved project link/);
   const next = await revise(first.revision, [payment, link]);
   assert.equal(view().current, 'T1');

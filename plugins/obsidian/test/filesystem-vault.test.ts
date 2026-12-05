@@ -29,9 +29,9 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
       local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } }],
   };
   const calls: Array<{ method: string; input: unknown }> = [];
-  const controls: { fallbackDirectory?: string; onLookup?: () => Promise<void>; deny?: boolean; denyGrant?: boolean; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean } = {};
+  const controls: { fallbackDirectory?: string; onLookup?: () => Promise<void>; deny?: boolean; denyGrant?: boolean; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
   const legacyReceipts = [{
-    kind: 'save', path: 'Old.md', mirrorId: 'one', operationId: randomUUID(), at: '2026-01-01T00:00:00Z',
+    kind: 'save', path: 'Old.md', mirrorId: 'one', operationId: '019b76da-a800-7000-8000-000000000001', at: '2026-01-01T00:00:00Z',
     hash: hash('saved previously'), previousHash: null, outcome: 'saved_locally_pending_sync',
   }];
   const sdk = { ...bb.sdk, plugins: {
@@ -47,7 +47,8 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
           return outputSchema.parse({ ok: true, value: { revision: input.revision } });
         case 'mirrorWriteCheck':
           assert.deepEqual(input, { version: 1, mirrorId: 'one', revision: 7 });
-          return outputSchema.parse({ ok: true, value: null });
+          return outputSchema.parse(controls.writeCheckBusy ? { ok: false, category: 'busy', nextAction: 'Synthetic private details' }
+            : { ok: true, value: null });
         case 'mirrorFindDirectories':
           return outputSchema.parse({ ok: true, value: { directories: [''], incomplete: false } });
         case 'mirrorChildren':
@@ -70,9 +71,9 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
           if (signal) await indexLookup?.(signal);
           return outputSchema.parse({ directory, rootDev: controls.malformedGrant ? '01' : info.dev.toString(), rootIno: info.ino.toString() });
         }
-        case 'fileReceipts': return outputSchema.parse({
-          ok: true, value: legacyReceipts.filter(row => (!input.path || row.path === input.path) && (!input.operationId || row.operationId === input.operationId)),
-        });
+        case 'fileReceipts': return outputSchema.parse(input.operationId && input.operationId[14] !== '7'
+          ? { ok: false, category: 'invalid_path', nextAction: 'Synthetic legacy write ID refusal' }
+          : { ok: true, value: legacyReceipts.filter(row => (!input.path || row.path === input.path) && (!input.operationId || row.operationId === input.operationId)) });
         case 'fileRead': return outputSchema.parse({ ok: true, value: { base64: Buffer.from('legacy').toString('base64'), hash: hash('legacy'), complete: true, readAt: new Date().toISOString() } });
         default: throw new Error(`Unexpected iCloud RPC: ${method}`);
       }
@@ -411,6 +412,42 @@ test('GTD reads only the first open task in a top-level section, even when the s
   assert.deepEqual(await next(), { text: null });
   await writeFile(file, '## TODO\n- [ ] One\n\n## TODO\n- [ ] Two\n');
   await assert.rejects(next(), /Keep one matching heading/);
+});
+
+test('a busy mirror write check refuses correspondence before a receipt and a newly approved save succeeds', async t => {
+  const f = await fixture(t);
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const target = { vaultId: 'one', path: 'Synthetic project.md' };
+  const note = '# Synthetic project\n\n## TODO\n\n- [ ] File the invoice\n';
+  const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
+  const heading = 'Active conversations';
+  const input = { ...target, heading, title: 'Synthetic invoice', url, expectedHash: hash(note), operationId: randomUUID() };
+  const file = join(f.directory, target.path);
+  const rpc = f.harness.behavior.callRpc;
+  await writeFile(file, note);
+  assert.deepEqual(await rpc('readSectionLinks', { ...target, heading }, caller), { hash: hash(note), links: [], incomplete: false });
+
+  f.controls.writeCheckBusy = true;
+  assert.deepEqual(await rpc('addSectionLink', input, caller), { operationId: input.operationId, outcome: 'not_saved', reason: 'busy' });
+  assert.equal(await readFile(file, 'utf8'), note);
+  const status = await f.tool('status', { ...target, operationId: input.operationId });
+  assert.deepEqual(status.receipts, []);
+  assert.deepEqual(status.receiptFailures, []);
+  assert.deepEqual(status.uncertainOperations, []);
+  assert.equal(f.calls.some(call => call.method === 'fileReceipts' &&
+    (call.input as { operationId?: string }).operationId === input.operationId), false);
+  const legacy = f.legacyReceipts[0];
+  assert.equal((await f.tool('status', { vaultId: target.vaultId, operationId: legacy.operationId })).receipts[0].operationId, legacy.operationId);
+
+  f.controls.writeCheckBusy = false;
+  const approved = { ...input, operationId: randomUUID() };
+  assert.deepEqual(await rpc('addSectionLink', approved, caller), { operationId: approved.operationId, outcome: 'saved_locally_pending_sync' });
+  const saved = await rpc('readSectionLinks', { ...target, heading }, caller);
+  assert.deepEqual(saved, { hash: hash(await readFile(file, 'utf8')), links: [{ title: input.title, url }], incomplete: false });
+  assert.equal((await f.tool('status', { ...target, operationId: approved.operationId })).receipts[0].outcome, 'saved_locally_pending_sync');
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /Obsidian rpc busy/);
+  assert.doesNotMatch(logs, /Synthetic private details|T_example|Synthetic project/);
 });
 
 test('a section save preserves the rest of the Area note and checks the displayed version', async t => {
