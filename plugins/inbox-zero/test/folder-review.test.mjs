@@ -27,6 +27,7 @@ function harness(cleanup, { plain = false } = {}) {
   const pages = [];
   const evidence = [];
   const reopened = [];
+  const parents = [];
   const archived = new Set();
   const controls = { queryChange: false, skimHold: undefined, holdWrites: undefined, holdPage: undefined, executing: undefined };
   const metadata = emailIds => emailIds.flatMap(emailId => {
@@ -86,7 +87,7 @@ function harness(cleanup, { plain = false } = {}) {
     },
     find: async (_project, _session, id) => threads.has(id) ? id : undefined,
     matches: async (thread, _session, id) => thread === id && threads.has(id),
-    parent: async () => 'review-parent',
+    parent: async () => { parents.push('review-parent'); await setImmediate(); return 'review-parent'; },
     reopen: async thread => { reopened.push(thread); archived.delete(thread); return true; },
     archive: async () => 'archived',
     spawn: async (_project, _session, id, prompt, _subject, parent) => { threads.set(id, { prompt, busy: true, parent }); return id; },
@@ -95,7 +96,11 @@ function harness(cleanup, { plain = false } = {}) {
     diagnose: () => {},
   };
   let deck = decisionDeck(store, ports);
-  const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
+  const view = () => {
+    const value = deck.view();
+    assert.deepEqual(value, JSON.parse(JSON.stringify(value)), 'the BB RPC accepts only JSON values');
+    return deckRpc.deckRead.output.parse(value).session;
+  };
   const tick = async () => { await deck.wake(); await setImmediate(); };
   const until = async (condition, limit = 40) => {
     for (let i = 0; i < limit; i++) {
@@ -128,7 +133,7 @@ function harness(cleanup, { plain = false } = {}) {
     return { sessionId: session.id, conversationId: row.conversationId, revision: row.revision, selected: [], requestId: randomUUID() };
   };
   return { get deck() { return deck; }, store, view, tick, until, prepare, ready, decision, threads, controls, evidence,
-    scans, writes, pages, inFolder, inventory, reopened, archived, identity,
+    scans, writes, pages, inFolder, inventory, reopened, archived, identity, parents,
     async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
   };
 }
@@ -335,6 +340,7 @@ test('archiving the parent or an email thread never stops the review; Review reo
   await h.deck.start(scope);
   await h.until(() => h.threads.size === 3);
   assert.ok([...h.threads.values()].every(thread => thread.parent === 'review-parent'));
+  assert.equal(h.parents.length, 1, 'concurrent launches create the parent once');
   // BB archives the parent and cascades to its email threads.
   h.archived.add('review-parent');
   for (const id of h.threads.keys()) h.archived.add(id);

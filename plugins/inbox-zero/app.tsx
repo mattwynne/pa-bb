@@ -11,6 +11,7 @@ type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
 const resultLabels: Record<string, string> = { done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved', not_run: 'Not run' };
+const tabKey = 'inbox-zero-review-tab';
 const finished = (row: Row) => ['done', 'needs_you', 'blocked', 'moved'].includes(row.status) && !row.result?.automatic;
 
 /** One plain-language line for what Review is doing now. */
@@ -29,9 +30,10 @@ function statusLine(session: Session, current: Row | undefined): { text: string;
 }
 
 function Progress({ session }: { session: Session }) {
-  const { counts } = session;
-  const parts = [counts.total ? counts.finished + ' of ' + counts.total + (counts.complete ? '' : ' found so far') : 'No emails to review yet'];
-  if (counts.automatic) parts.push(counts.automatic + ' auto-archived');
+  const { counts, cleanup } = session;
+  const parts = [counts.total ? counts.finished + ' of ' + counts.total + (counts.complete ? '' : ' found so far')
+    : counts.complete ? 'Nothing left to review' : 'Looking for email'];
+  if (cleanup.archived) parts.push(cleanup.archived + ' auto-archived');
   if (counts.moved) parts.push(counts.moved + ' moved');
   return <div className="deck-progress-line">
     <span className="deck-muted">{parts.join(' · ')}</span>
@@ -87,7 +89,9 @@ function ReviewPanel() {
   const [error, setError] = useState('');
   const [readError, setReadError] = useState(false);
   const [folderError, setFolderError] = useState(false);
-  const [tab, setTab] = useState<'review' | 'results'>('review');
+  // BB can remount the panel when its layout changes; keep the chosen tab for this browser session.
+  const [tab, setTabState] = useState<'review' | 'results'>(() => sessionStorage.getItem(tabKey) === 'results' ? 'results' : 'review');
+  const setTab = (value: 'review' | 'results') => { sessionStorage.setItem(tabKey, value); setTabState(value); };
   const [selection, setSelection] = useState<{ revision: string; ids: string[] }>();
   const requests = useRef(new Map<string, string>());
   const running = useRef(false);
@@ -205,7 +209,7 @@ function ReviewPanel() {
       </div>
       <Progress session={session} />
     </>}
-    {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}{text}</p>}
+    {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
     {session && <div id="deck-panel" role="tabpanel" aria-labelledby={tab === 'review' ? 'deck-tab-review' : 'deck-tab-results'}>
       {tab === 'results' ? <Results session={session} /> : current?.card && current.mail && current.revision ? <>
         <section aria-label="Current email" className="deck-conversation deck-card">

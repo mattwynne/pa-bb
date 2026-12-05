@@ -68,6 +68,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   let retrySkimAt = 0;
   let rules: { sessionId: string; loaded: Awaited<ReturnType<NonNullable<DeckPorts['cleanup']>['load']>> } | undefined;
   const launches = new Map<string, Promise<void>>();
+  let parenting: { sessionId: string; done: Promise<string | undefined> } | undefined;
   const warnings = new Map<string, string>();
 
   function read(): DeckState {
@@ -134,7 +135,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         ...(item.threadId ? { threadId: item.threadId } : {}),
         ...(item.source ? { mail: item.source.mail } : {}),
         ...(item.revision && item.items && item.proposal && item.status === 'ready' ? { revision: item.revision, card: {
-          context: item.proposal.context, sender: item.proposal.sender, area: item.proposal.area, project: item.proposal.project,
+          context: item.proposal.context,
+          ...(item.proposal.sender ? { sender: item.proposal.sender } : {}),
+          ...(item.proposal.area ? { area: item.proposal.area } : {}),
+          ...(item.proposal.project ? { project: item.proposal.project } : {}),
           items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
               ...(preview ? { preview } : {}) })),
@@ -201,6 +205,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           session.phase = 'active';
           session.round++;
           session.discovery = { before: new Date().toISOString(), total: null, skimOffset: 0, skim: [], slots: [] };
+          // A new pass keeps only conversations that still need the owner.
+          session.conversations = session.conversations.filter(item => item.status === 'needs_you' || item.status === 'blocked');
+          session.cleanup = { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 };
         });
         wake();
       }
@@ -433,7 +440,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       if (controller.signal.aborted) return;
       rules = { sessionId: session.id, loaded };
-      update(state => { if (state.session?.id === session.id) state.session.cleanup.issue = issue; });
+      update(state => {
+        if (state.session?.id !== session.id) return;
+        if (issue) state.session.cleanup.issue = issue;
+        else delete state.session.cleanup.issue;
+      });
     })().finally(() => { cleanupRun = undefined; });
     cleanupRun = { controller, done };
   }
@@ -530,18 +541,23 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   // Preparation -----------------------------------------------------------
   async function ensureParent(session: Session) {
-    try {
-      if (session.parentThreadId) {
-        // Archiving the parent does not end the review. Review reopens it when an email thread needs grouping.
-        await ports.reopen(session.parentThreadId);
-        return session.parentThreadId;
+    // Concurrent launches share one parent lookup or creation.
+    if (parenting?.sessionId !== session.id) parenting = { sessionId: session.id, done: (async () => {
+      try {
+        const known = read().session?.parentThreadId;
+        if (known) {
+          // Archiving the parent does not end the review. Review reopens it when an email thread needs grouping.
+          await ports.reopen(known);
+          return known;
+        }
+        const parentThreadId = await ports.parent(session.projectId, session.id);
+        if (parentThreadId) update(state => { if (state.session?.id === session.id) state.session.parentThreadId = parentThreadId; });
+        return parentThreadId;
+      } catch {
+        ports.diagnose('review_session_thread', 'unconfirmed');
       }
-      const parentThreadId = await ports.parent(session.projectId, session.id);
-      if (parentThreadId) update(state => { if (state.session?.id === session.id) state.session.parentThreadId = parentThreadId; });
-      return parentThreadId;
-    } catch {
-      ports.diagnose('review_session_thread', 'unconfirmed');
-    }
+    })().finally(() => { parenting = undefined; }) };
+    return parenting.done;
   }
 
   async function launch(session: Session, initial: Conversation) {

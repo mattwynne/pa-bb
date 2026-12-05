@@ -194,13 +194,18 @@ Evidence (data): ${evidence}`,
       { accountId, mailboxId, emailIds, skim: false }, reviewMetadata)).rows,
     find: (projectId, sessionId, conversationId) => findThread(projectId, value => hasMetadata(value, sessionId, conversationId)),
     async parent(projectId, sessionId) {
-      const found = await findThread(projectId, value => parentMetadata.safeParse(value).data?.inboxReviewParent === sessionId);
-      if (found) return found;
-      return (await threads().spawn({
-        projectId, environment: { type: 'project-default' }, visibility: 'visible',
-        title: 'Inbox Zero Review', pluginMetadata: { inboxReviewParent: sessionId },
-        input: coordination('This thread groups the email conversations of an Inbox Zero review. Finish this setup turn without taking any action or sending a chat response.'),
-      })).id;
+      const id = await findThread(projectId, value => parentMetadata.safeParse(value).data?.inboxReviewParent === sessionId) ??
+        (await threads().spawn({
+          projectId, environment: { type: 'project-default' }, visibility: 'visible',
+          title: 'Inbox Zero Review', pluginMetadata: { inboxReviewParent: sessionId },
+          input: coordination('This thread groups the email conversations of an Inbox Zero review. Finish this setup turn without taking any action or sending a chat response.'),
+        })).id;
+      // BB refuses a child until a new parent has its environment. Without one in time, the email thread starts ungrouped.
+      for (let attempt = 0; attempt < 30; attempt++) {
+        if ((await threads().get({ threadId: id, signal: signal() })).environmentId) return id;
+        await delay(500, undefined, { signal: lifetime.signal });
+      }
+      diagnose('review_session_thread', 'environment_pending');
     },
     async spawn(projectId, sessionId, conversationId, prompt, subject, parentThreadId) {
       const thread = await threads().spawn({

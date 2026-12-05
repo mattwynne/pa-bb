@@ -41,7 +41,8 @@
 .deck select { min-width: 0; }
 .deck button.deck-primary { background: var(--primary); color: var(--primary-foreground); font-weight: 600; }
 .deck :is(button,input):disabled { opacity: .55; }
-.deck :is(button,select,input,a,summary,h2):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.deck :is(button,select,input,a,summary):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.deck h2:focus-visible { outline: 2px solid var(--ring); outline-offset: 6px; border-radius: 4px; }
 .deck-conversation { display: grid; gap: 14px; min-width: 0; overflow-wrap: anywhere; }
 .deck-card { border: 1px solid var(--border); border-radius: 10px; padding: clamp(12px, 4vw, 24px); background: var(--card); }
 .deck-sender { display: flex; align-items: center; gap: 9px; }
@@ -97,7 +98,8 @@
   .deck { padding: 12px; }
 }
 
-.deck-activity { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.deck-activity { display: flex; align-items: flex-start; gap: 0.5rem; }
+.deck-activity > .deck-spinner { margin-top: 0.25em; }
 .deck-spinner {
   flex: none;
   width: 1em;

@@ -43,101 +43,117 @@ const example = index => ({
     'The Area already coordinates the volunteer team. The venue still needs a project.',
     'The project note confirms that volunteers arrive at 9:30 and use the loading entrance.',
   ][index - 1],
-  sender: fixtures.sender, area, ...(index === 2 ? { create: { title: nextProject.title, expectedId: nextProject.id } } : { project }),
-  action: { title: ['Send the volunteer rota', 'Book a venue tour', 'Confirm the loading entrance and arrival time'][index - 1],
-    destination: index === 2 ? 'area' : 'project', context: 'Email', due: '2026-12-12' },
-  ...(index === 3 ? { draft: { title: 'Confirm arrival and the loading entrance',
-    body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' } } : {}),
-  defaults: index === 3 ? ['action', 'draft'] : ['action'],
-  options: index === 1 ? [{ label: 'Review unsubscribe', instruction: 'Open the unsubscribe review for this exact synthetic message.' }] : [],
+  sender: fixtures.sender, area, ...(index === 2 ? {} : { project }),
+  items: [
+    ...(index === 2 ? [{ type: 'project', area, title: nextProject.title, expectedId: nextProject.id }] : []),
+    { type: 'action', title: ['Send the volunteer rota', 'Book a venue tour', 'Confirm the loading entrance and arrival time'][index - 1],
+      target: index === 2 ? area : project, context: 'Email', due: '2026-12-12', recommended: true },
+    ...(index === 3 ? [{ type: 'draft', title: 'Confirm arrival and the loading entrance', recommended: true,
+      body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' }] : []),
+    ...(index === 1 ? [{ type: 'unsubscribe' }] : []),
+  ],
 });
 
-async function checkActivity({ page, base, artifacts }) {
+// Rendered states from mocked reads, including the three cards from the iteration 005 synthetic Screener.
+async function checkStates({ page, base, artifacts }) {
   const rpc = method => '**/api/v1/plugins/inbox-zero/rpc/' + method;
-  const activity = page.locator('.deck-activity');
-  const spinner = activity.locator('.deck-spinner');
-  const results = page.getByRole('button', { name: 'Results', exact: true });
-  const exampleRow = { conversationId: 'T1', subject: 'Synthetic current card', questionPending: false };
-  const current = { ...exampleRow, status: 'current', card: {
-    summary: 'Synthetic summary', recommendation: 'Synthetic recommendation', links: [],
-    options: [{ label: 'Choose this', instruction: 'Choose this' }, { label: 'Choose another', instruction: 'Choose another' }],
-  } };
-  const session = {
-    id: randomUUID(), scope: { accountId: fixtures.account, mailboxId: 'screener', order: 'oldest', lookAhead: 2 },
-    phase: 'active', folder: 'Synthetic screening', current: null, reviewed: 0, lane: null, rows: [], results: [],
-    startup: { stage: 'screening', screened: 4, total: 8, archived: 1, blocked: 1, uncertain: 1, settling: false },
+  const status = page.locator('.deck-activity');
+  const id = randomUUID();
+  const mail = (subject, extra = {}) => ({ message: { id: 'M' + subject.length, subject, receivedAt: '2026-12-04T17:00:00Z',
+    url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=12345678', excerpt: extra.excerpt ?? '' }, sender: extra.sender ?? 'news@club.example',
+    total: 1, context: [], incomplete: false, ...(extra.bodyUnavailable ? { bodyUnavailable: extra.bodyUnavailable } : {}) });
+  const row = (conversationId, subject, rest) => ({ conversationId, subject, emailCount: 1, ...rest });
+  const item = (index, type, label, detail, rest = {}) => ({ id: 'i' + index, type, label, detail, recommended: true, available: true, ...rest });
+  const cards = {
+    newsletter: row('Ta', 'Club news: December', { status: 'ready', revision: randomUUID(), mail: mail('Club news: December', { bodyUnavailable: 'no_visible_html' }),
+      card: { context: 'A monthly newsletter you have never opened. The list offers one-click unsubscribe.', items: [
+        item(0, 'unsubscribe', 'Unsubscribe', 'Club news · One-click unsubscribe')] } }),
+    trip: row('Tb', 'Museum trip moved to 11:00', { status: 'ready', revision: randomUUID(),
+      mail: mail('Museum trip moved to 11:00', { sender: 'office@school.example', excerpt: 'The museum trip on Thursday now starts at 11:00 instead of 10:00.' }),
+      card: { context: 'The school moved Thursday’s museum trip. It is already in the Family calendar and the **School trips** project.', project,
+        items: [item(0, 'event', 'Change event to 11:00', 'Museum trip · Thu, Dec 10, 10:00 → 11:00 · Family'),
+          item(1, 'action', 'Add GTD action', 'Pack lunch for the 11:00 start · In ' + project.title + ' · Due 2026-12-09'),
+          item(2, 'correspondence', 'Link conversation to project', project.title + ' · GTD correspondence'),
+          item(3, 'contact', 'Add sender to Fastmail Contacts', 'office@school.example', { available: false, recommended: false,
+            problem: 'The sender is already a Fastmail contact.' })] } }),
+    invite: row('Tc', 'Invitation: Planning @ Fri Dec 11', { status: 'ready', revision: randomUUID(),
+      mail: mail('Invitation: Planning @ Fri Dec 11', { sender: 'host@example.test', excerpt: 'You have been invited to Planning.' }),
+      card: { context: 'The invitation is for your Gmail address, so Review answers from that Google account.',
+        items: [item(0, 'invitation', 'Accept invitation', 'Planning · Fri, Dec 11, 09:00 · as me@gmail.example · Google Calendar')] } }),
   };
+  const session = (rest = {}) => ({ id, mailbox: { accountId: fixtures.account, mailboxId: 'screener' }, folder: 'Screener', phase: 'active',
+    current: null, counts: { total: 12, finished: 4, automatic: 2, moved: 0, complete: true }, discovery: 'verified', activity: [],
+    cleanup: { archives: [{ emailId: 'A1', subject: 'Generic unsolicited service pitch', ruleTitle: 'Unsolicited pitches' }],
+      archived: 7, ambiguous: 0, blocked: 0, uncertain: 0 }, conversations: [], ...rest });
+  let snapshot = session({ counts: { total: 0, finished: 0, automatic: 0, moved: 0, complete: false }, activity: ['rules', 'discovering'] });
   let revision = 0;
-  let snapshot = session;
-  const respond = (route, value) => route.fulfill({
-    json: { ok: true, result: deckRpc.deckRead.output.parse({ revision: ++revision, session: value }) },
-  });
-  const submission = Promise.withResolvers();
-  const endpoint = base + '/plugins/inbox-zero/inbox-zero';
-  await page.route(rpc('deckRead'), route => respond(route, snapshot));
-  await page.route(rpc('deckSubmit'), async route => {
-    await submission.promise;
-    await respond(route, snapshot);
-  });
+  const respond = route => route.fulfill({ json: { ok: true, result: deckRpc.deckRead.output.parse({ revision: ++revision, session: snapshot }) } });
+  await page.route(rpc('deckRead'), respond);
+  // A remount in a clear state checks for new mail; keep that in the mocked review.
+  await page.route(rpc('deckStart'), respond);
+  const shot = async (name, narrow = true) => {
+    if (narrow) await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: join(artifacts, name + (narrow ? '-narrow' : '-desktop') + '.png'), fullPage: false });
+    await page.setViewportSize({ width: 1280, height: 960 });
+  };
   try {
-    await page.setViewportSize({ width: 390, height: 740 });
-    await page.goto(endpoint);
-    await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor({ state: 'visible' });
-    await spinner.waitFor({ state: 'visible' });
-    await page.getByText('Standing cleanup could not verify 1 message.', { exact: false }).waitFor();
-    await page.getByText('Subject details are unavailable for 1 archive.').waitFor();
-    assert.equal(await page.locator('.deck').getByRole('alert').count(), 0);
-    await page.screenshot({ path: join(artifacts, 'review-screening-warning-narrow.png') });
-    await results.press('Enter');
-    await page.getByRole('heading', { name: 'Results' }).waitFor();
-    assert.ok(await spinner.isVisible());
-    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
-    snapshot = { ...session, startup: undefined, current: current.conversationId, rows: [current,
-      { ...exampleRow, conversationId: 'T2', subject: 'Next card', status: 'preparing' }] };
-    await activity.filter({ hasText: 'Preparing upcoming cards' }).waitFor();
-    await activity.getByText('Ready for your decision.').waitFor();
-    const choose = page.getByRole('button', { name: 'Choose this', exact: true });
-    assert.ok(await choose.isEnabled());
-    await page.screenshot({ path: join(artifacts, 'review-look-ahead-narrow.png') });
-    snapshot = { ...snapshot, rows: [current, { ...exampleRow, conversationId: 'T3', status: 'waiting' }] };
-    await spinner.waitFor({ state: 'detached' });
-    await choose.press('Enter');
-    await activity.filter({ hasText: 'Submitting your request' }).waitFor();
-    assert.ok(await spinner.isVisible());
-    await results.press('Enter');
-    assert.ok(await spinner.isVisible());
-    snapshot = { ...session, startup: undefined, lane: { conversationId: 'T1', kind: 'decision' }, rows: [
-      { ...exampleRow, status: 'working' }, { ...exampleRow, conversationId: 'T2', status: 'queued', questionPending: true },
-    ] };
-    submission.resolve();
-    await activity.filter({ hasText: 'Applying decisions · Running a queued question' }).waitFor();
-    assert.ok(await spinner.isVisible());
-    snapshot = { ...session, phase: 'stopped', startup: { ...session.startup, settling: true } };
-    await activity.filter({ hasText: 'Waiting for running work to settle.' }).waitFor();
-    assert.ok(await spinner.isVisible());
-    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
-    snapshot = { ...snapshot, startup: undefined,
-      progress: { total: 8, moved: 0, discovery: 'verified', skim: 'scanning', settling: true } };
-    await page.getByRole('progressbar', { name: 'Starting messages accounted for' }).waitFor();
-    assert.ok(await spinner.isVisible());
-    snapshot = { ...snapshot, progress: undefined };
-    await page.getByText('Resume when you’re ready to continue.').waitFor();
-    assert.equal(await spinner.count(), 0);
-    snapshot = { ...session, startup: { ...session.startup, stage: 'first_card' },
-      rows: [{ ...exampleRow, status: 'blocked', detail: 'Preparation ended without a card.' }] };
-    await page.getByText('Open Results to follow up on messages that need attention.').waitFor();
-    assert.equal(await spinner.count(), 0);
-    assert.equal(await page.getByText('The next email will appear here.').count(), 0);
-    await results.press('Enter');
-    await page.getByText('Preparation ended without a card.', { exact: true }).waitFor();
-    snapshot = { ...snapshot, phase: 'complete', startup: undefined };
-    await page.getByRole('button', { name: 'Back to review' }).press('Enter');
-    await page.getByRole('heading', { name: 'Batch complete' }).waitFor();
-    assert.equal(await spinner.count(), 0);
+    await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+    await status.filter({ hasText: 'Loading standing rules…' }).waitFor();
+    assert.equal(await status.locator('.deck-spinner').count(), 1);
+    await shot('state-rules');
+    for (const [name, card] of Object.entries(cards)) {
+      snapshot = session({ current: card.conversationId, activity: name === 'trip' ? ['preparing', 'applying'] : ['preparing'],
+        conversations: [card] });
+      await page.getByRole('heading', { name: card.subject }).waitFor();
+      await status.filter({ hasText: name === 'trip' ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.' }).waitFor();
+      await page.getByText('4 of 12 · 7 auto-archived', { exact: true }).waitFor();
+      const apply = page.getByRole('button', { name: name === 'trip' ? 'Apply 3 items and archive' : 'Apply 1 item and archive', exact: true });
+      await apply.waitFor();
+      assert.ok(await page.getByRole('button', { name: 'Skip', exact: true }).isVisible());
+      await shot('card-' + name);
+      if (name === 'trip') {
+        await shot('card-trip', false);
+        const contact = page.getByRole('checkbox', { name: 'Add sender to Fastmail Contacts' });
+        assert.ok(await contact.isDisabled());
+        await page.getByText('The sender is already a Fastmail contact.').waitFor();
+        const event = page.getByRole('checkbox', { name: 'Change event to 11:00' });
+        await event.press('Space');
+        await page.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).waitFor();
+        for (const id of ['Link conversation to project', 'Add GTD action']) await page.getByRole('checkbox', { name: id }).press('Space');
+        await page.getByRole('button', { name: 'Archive', exact: true }).waitFor();
+      }
+      if (name === 'newsletter') await page.getByText('Fastmail returned HTML with no readable text. Open the original to review it.').waitFor();
+    }
+    const results = { ...cards.newsletter, status: 'needs_you', result: { status: 'needs_you',
+      sentence: 'Archived the email. Unsubscribe: Finish on the website.', items: [{ id: 'i0', label: 'Unsubscribe', status: 'needs_you', sentence: 'Finish on the website.' }] } };
+    const trip = { ...cards.trip, status: 'done', result: { status: 'done', sentence: 'Added the GTD action, linked the conversation to the project, updated the calendar, and archived the email.',
+      items: [{ id: 'i1', label: 'Add GTD action', status: 'done', sentence: 'Added to ' + project.title + '.' },
+        { id: 'i2', label: 'Link conversation to project', status: 'done', sentence: 'Linked.' },
+        { id: 'i0', label: 'Change event to 11:00', status: 'done', sentence: 'Moved to Thu, Dec 10, 11:00.' }] } };
+    const invite = { ...cards.invite, status: 'done', result: { status: 'done', sentence: 'Answered the invitation and archived the email.',
+      items: [{ id: 'i0', label: 'Accept invitation', status: 'done', sentence: 'You accepted the invitation.' }] } };
+    snapshot = session({ phase: 'switching', activity: ['switching', 'applying'], conversations: [{ ...cards.trip, status: 'applying' }] });
+    await status.filter({ hasText: 'Finishing the current write before switching mailboxes…' }).waitFor();
+    await shot('state-switching');
+    snapshot = session({ phase: 'clear', counts: { total: 3, finished: 3, automatic: 1, moved: 0, complete: true }, conversations: [results, trip, invite] });
+    await status.filter({ hasText: 'Screener is clear. Review checks for new mail when you open it again.' }).waitFor();
+    assert.equal(await status.locator('.deck-spinner').count(), 0);
+    await page.getByText('1 conversation needs you.').waitFor();
+    await shot('state-clear');
+    await page.getByRole('button', { name: 'Open Results' }).press('Enter');
+    const tab = page.getByRole('tab', { name: /Results/ });
+    assert.equal(await tab.getAttribute('aria-selected'), 'true');
+    const list = page.getByRole('region', { name: 'Results' });
+    await list.getByText('Archived the email. Unsubscribe: Finish on the website.').waitFor();
+    await list.getByText('7 archived automatically by standing rules').waitFor();
+    await shot('state-results');
+    await shot('state-results', false);
+    await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    snapshot = session({ counts: { total: 0, finished: 0, automatic: 0, moved: 0, complete: false }, activity: ['discovering'], discovery: 'retrying' });
+    await status.filter({ hasText: 'Could not read Screener. Retrying…' }).waitFor();
   } finally {
-    submission.resolve();
     await page.unroute(rpc('deckRead'));
-    await page.unroute(rpc('deckSubmit'));
+    await page.unroute(rpc('deckStart'));
     await page.setViewportSize({ width: 1280, height: 960 });
   }
 }
@@ -202,17 +218,18 @@ async function agent() {
           }
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
           await tool(bridge, 'inbox_review_card', conversationId.startsWith('B')
-            ? { context: 'Synthetic folder progress check.', defaults: [], options: [] } : example(number));
+            ? { context: 'Synthetic folder progress check.', items: [] } : example(number));
         } else if (prompt.endsWith('What time does the project note give?')) {
           const read = await tool(bridge, 'inbox_review_read', {});
-          assert.equal(JSON.parse(read.content[0].text).session.reviewed, 2);
+          assert.equal(JSON.parse(read.content[0].text).session.counts.finished, 2);
           text = 'The project note says 9:30. [Read the project note](https://example.com/project)';
         } else if (prompt.endsWith('Add a note about the room key.')) {
           const read = await tool(bridge, 'inbox_review_read', {});
-          const { current, rows } = JSON.parse(read.content[0].text).session;
-          const { approvalRevision, card: proposal } = rows.find(row => row.conversationId === current);
-          proposal.draft.body += ' We will collect the room key at the front desk.';
-          await tool(bridge, 'inbox_review_revise', { approvalRevision, proposal });
+          const { current, conversations } = JSON.parse(read.content[0].text).session;
+          const { revision } = conversations.find(row => row.conversationId === current);
+          const proposal = example(3);
+          proposal.items[1].body += ' We will collect the room key at the front desk.';
+          await tool(bridge, 'inbox_review_revise', { revision, proposal });
           text = 'I added the room key to the draft.';
         } else if (prompt.endsWith('/review-probe')) {
           text = 'The native command reached the review thread.';
@@ -369,7 +386,7 @@ export default bb => {
       inboxZeroArchivePreview: input => source(input),
       inboxZeroRouteState: () => ({
         email: sender.address, contact: contactSaved ? { name: sender.name } : null,
-        available: true, proof: hash([sender.address, contactSaved]),
+        available: true, proof: hash([sender.address, contactSaved]), groups: [], candidates: [],
       }),
       inboxZeroRouteWrite: async input => {
         if (input.accountId !== account || input.emailId !== 'M1' || input.name !== sender.name ||
@@ -396,8 +413,8 @@ export default bb => {
             await new Promise(resolve => setTimeout(resolve, 3000));
             return 'uncertain';
           }
-          archived.add(input.emailId);
         }
+        archived.add(input.emailId);
         return 'confirmed';
       },
     `);
@@ -420,6 +437,12 @@ export default bb => {
         else items.find(item => item.line === input.change.line).status = input.change.status;
         return { outcome: 'saved_locally_pending_sync' };
       },
+    `);
+    await install('email-unsubscribe', `
+      unsubscribeReviewInspect: ({ emailId }) => emailId === 'M1'
+        ? { candidate: { listId: 'volunteers.example', listName: 'Volunteer news', method: 'web', fingerprint: hash('list') }, reason: 'verified' }
+        : { candidate: null, reason: 'method_unavailable' },
+      unsubscribeReviewApply: async input => { await effect('unsubscribe', input); return { status: 'needs_user', reason: 'manual_browser_required' }; },
     `);
     await install('obsidian', `
       vaultLocations: () => ({ vaults: [{ id: 'synthetic', name: 'Synthetic vault', root: '' }], incomplete: false }),
@@ -492,273 +515,170 @@ export default bb => {
       assert.deepEqual(errors, []);
       return;
     }
-    await checkActivity({ page, base, artifacts });
-    await page.goto(base + '/plugins/inbox-zero/inbox-zero');
-    await page.getByRole('button', { name: 'Start review' }).click();
-    await page.getByRole('status').filter({ hasText: 'Loading standing rules' }).waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-loading.png') });
-    await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor();
-    await deck.locator('.deck-spinner').waitFor({ state: 'visible' });
-    await page.screenshot({ path: join(artifacts, 'review-screening.png') });
-    await page.getByRole('button', { name: 'Stop', exact: true }).focus();
-    await page.keyboard.press('Enter');
-    await page.getByRole('heading', { name: 'Review stopped' }).waitFor();
-    const resume = page.getByRole('button', { name: 'Resume', exact: true });
-    await resume.and(page.locator(':enabled')).waitFor();
-    await resume.press('Enter');
-    await page.getByRole('progressbar', { name: 'Messages screened for standing rules' }).waitFor();
-    const autoArchives = page.getByRole('region', { name: 'Automatic archives' });
-    const pitchOutcome = autoArchives.getByRole('listitem').filter({ hasText: fixtures.pitchSubject });
-    await pitchOutcome.getByText('Automatically archived · Unsolicited pitches').waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-automatic-screening.png') });
-    await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
-    await page.getByText(/1 archived by standing rules/).waitFor();
-    await page.getByText(/1 left for review because the rule match was unclear/).waitFor();
-    await page.getByText(/1 archive or decision log outcome is unconfirmed/).waitFor();
-    assert.equal(await autoArchives.getByRole('listitem').count(), 1);
-    assert.ok(await pitchOutcome.isVisible());
-    const firstDecision = deck.getByRole('button', { name: 'Add action and archive' });
-    await firstDecision.and(page.locator(':enabled')).waitFor();
-    const checklist = deck.getByRole('group', { name: 'Review checklist' });
-    const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts', exact: true });
-    const requiredArchive = checklist.getByRole('checkbox', { name: 'Archive reviewed email', exact: true });
-    assert.equal(await contact.isChecked(), false);
-    assert.match(await contact.getAttribute('aria-describedby'), /details$/);
-    assert.ok(await requiredArchive.isChecked());
-    assert.ok(await requiredArchive.isDisabled());
-    await requiredArchive.press('Space');
-    assert.ok(await requiredArchive.isChecked());
-    assert.ok(await checklist.getByText('Required final step when you apply this checklist.').isVisible());
-    assert.ok(await deck.getByRole('button', { name: 'Review unsubscribe' }).isVisible());
-    assert.equal(await deck.getByText('Other choices', { exact: true }).count(), 0);
-    await page.screenshot({ path: join(artifacts, 'review-automatic-and-first-decision.png') });
-    await page.getByRole('link', { name: fixtures.area }).waitFor();
-    const contextLink = deck.getByRole('link', { name: 'Read the reply', exact: true });
-    await contextLink.waitFor();
-    assert.equal(await contextLink.getAttribute('href'), replyUrl);
-    await deck.getByText('A reply arrived. Read the reply', { exact: true }).waitFor();
-    await deck.getByText(excerpt, { exact: true }).waitFor();
-    const partialExcerpt = deck.getByText('Partial email excerpt. Open the original for the full message.', { exact: true });
-    await partialExcerpt.waitFor();
-    assert.equal(await deck.getByRole('link', { name: 'Quoted email text' }).count(), 0);
-    assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
-    const reviewChat = deck.getByRole('region', { name: 'BB conversation' });
-    const composer = reviewChat.locator('[contenteditable=true]');
-    await composer.waitFor();
-    assert.equal(await deck.getByText('Prepare one Inbox Zero decision card', { exact: false }).count(), 0);
-    await page.setViewportSize({ width: 390, height: 600 });
-    await page.context().route(replyUrl, route => route.fulfill({ body: 'Synthetic reply destination' }));
-    const [openedReply] = await Promise.all([page.context().waitForEvent('page'), contextLink.press('Enter')]);
-    await openedReply.getByText('Synthetic reply destination').waitFor();
-    assert.equal(openedReply.url(), replyUrl);
-    await openedReply.close();
-    await partialExcerpt.waitFor();
-    await page.getByRole('link', { name: 'Open original in Fastmail' }).focus();
-    await page.keyboard.press('Tab');
-    await page.getByText('2 messages in this conversation').and(page.locator(':focus')).waitFor();
-    await page.keyboard.press('Enter');
-    await page.getByText('Volunteers requested a rota last week.').waitFor();
-    await composer.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: join(artifacts, 'review-scrolled-narrow.png') });
-    await page.setViewportSize({ width: 1280, height: 960 });
-    await page.screenshot({ path: join(artifacts, 'review-project-desktop.png') });
+    await checkStates({ page, base, artifacts });
     const readSession = async () => {
       const read = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
       return (read.result ?? read).session;
     };
     const showThread = async id => JSON.parse(await cli('thread', 'show', id, '--json')).thread;
-    const beforeArchive = await readSession();
-    const currentBeforeArchive = beforeArchive.rows.find(row => row.status === 'current');
-    const parentId = beforeArchive.parentThreadId;
-    const beforeEffects = await readFile(effects, 'utf8');
-    await cli('thread', 'archive', currentBeforeArchive.threadId);
-    assert.equal((await readSession()).phase, 'active');
-    assert.equal((await showThread(parentId)).archivedAt, null);
-    await cli('thread', 'unarchive', currentBeforeArchive.threadId);
-    await cli('thread', 'archive', parentId);
-    await page.getByText('Review stopped').waitFor();
-    assert.notEqual((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
-    await cli('thread', 'unarchive', parentId);
-    assert.equal((await readSession()).phase, 'stopped');
-    await page.setViewportSize({ width: 390, height: 740 });
-    await page.screenshot({ path: join(artifacts, 'review-parent-archived-narrow.png') });
-    await resume.and(page.locator(':enabled')).press('Enter');
-    await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
-    const resumed = await readSession();
-    assert.equal(resumed.id, beforeArchive.id);
-    assert.equal(resumed.parentThreadId, parentId);
-    assert.equal(resumed.progress.total, beforeArchive.progress.total);
-    assert.equal(resumed.rows.find(row => row.status === 'current').approvalRevision, currentBeforeArchive.approvalRevision);
-    assert.equal((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
-    assert.equal(await readFile(effects, 'utf8'), beforeEffects);
-    await requiredArchive.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: join(artifacts, 'review-contact-narrow.png') });
-    await page.setViewportSize({ width: 1280, height: 960 });
-    const capture = page.getByRole('checkbox', { name: 'Add a GTD action', exact: false });
-    await capture.press('Space');
-    await deck.getByRole('button', { name: 'Archive', exact: true }).waitFor();
-    await capture.press('Space');
-    await contact.press('Space');
-    assert.ok(await contact.isChecked());
-    assert.ok(await requiredArchive.isChecked());
-    await page.getByRole('button', { name: 'Add action, add contact, and archive', exact: true }).press('Enter');
-    await page.getByText('1 of 3 messages reviewed').waitFor();
-    await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
-    // The stock host may focus the newly mounted native composer after the heading.
-    await page.getByRole('heading', { name: fixtures.subjects[1] }).or(composer).and(page.locator(':focus')).waitFor();
-    const beforeReload = await readSession();
-    await cli('plugin', 'disable', 'inbox-zero');
-    await cli('thread', 'archive', parentId);
-    await cli('plugin', 'enable', 'inbox-zero');
-    await page.getByText('Review stopped').waitFor();
-    const stoppedAfterReload = await readSession();
-    assert.equal(stoppedAfterReload.id, beforeReload.id);
-    assert.deepEqual(stoppedAfterReload.results, beforeReload.results);
-    assert.deepEqual(stoppedAfterReload.startup.automaticArchives, [
-      { emailId: 'Mpitch', subject: fixtures.pitchSubject, ruleTitle: 'Unsolicited pitches' },
-    ]);
-    await pitchOutcome.waitFor();
-    await resume.and(page.locator(':enabled')).press('Enter');
-    await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
-    const afterReload = await readSession();
-    assert.equal(afterReload.id, beforeReload.id);
-    assert.equal(afterReload.reviewed, 1);
-    assert.equal(afterReload.current, beforeReload.current);
-    assert.equal(afterReload.rows.find(row => row.status === 'current').approvalRevision,
-      beforeReload.rows.find(row => row.status === 'current').approvalRevision);
-    assert.equal((await showThread(parentId)).archivedAt, null);
-    assert.notEqual((await showThread(currentBeforeArchive.threadId)).archivedAt, null);
-    await page.setViewportSize({ width: 390, height: 860 });
-    await page.getByText('In ' + fixtures.area + ' · Context Email · Due 2026-12-12').waitFor();
-    await page.getByRole('checkbox', { name: 'Create a GTD project', exact: false }).press('Space');
-    await page.getByText('In ' + fixtures.nextProject + ' · Context Email · Due 2026-12-12').waitFor();
-    assert.equal(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth), true);
-    await page.screenshot({ path: join(artifacts, 'review-new-project-narrow.png') });
-    await page.getByRole('button', { name: 'Create project, add action, and archive' }).press('Enter');
-    await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
-    const deckState = await readSession();
-    const current = deckState.rows.find(row => row.conversationId === deckState.current);
-    await page.waitForFunction(async () => {
-      const data = await fetch('/api/v1/plugins/inbox-zero/rpc/deckRead', {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: 'null',
-      }).then(response => response.json());
-      return data.result?.session?.results.length === 2 && !data.result.session.archivePending;
-    });
-    const prepared = await Promise.all(deckState.rows.map(row => showThread(row.threadId)));
-    assert.equal(new Set(prepared.map(thread => thread.id)).size, 3);
-    const parent = await showThread(deckState.parentThreadId);
-    assert.equal(parent.visibility, 'visible');
-    assert.ok(prepared.every(thread => thread.visibility === 'visible' && thread.parentThreadId === parent.id && thread.projectId === parent.projectId));
-    assert.ok(prepared.filter(thread => thread.id !== current.threadId).every(thread => thread.archivedAt !== null));
-    const sendPrompt = async (editor, text) => {
-      await editor.fill(text);
-      await editor.press('Enter');
-    };
-    await sendPrompt(composer, 'What time does the project note give?');
-    const noteLink = reviewChat.getByRole('link', { name: 'Read the project note', exact: true });
-    await noteLink.waitFor();
-    assert.equal(await noteLink.getAttribute('href'), 'https://example.com/project');
-    const openThread = reviewChat.getByRole('link', { name: 'Open in BB' });
-    assert.equal(await openThread.getAttribute('href'), '/threads/' + current.threadId);
-    await openThread.press('Enter');
-    await page.waitForURL('**/threads/' + current.threadId);
-    await page.getByText('What time does the project note give?', { exact: true }).waitFor();
-    const nativeComposer = page.locator('[data-follow-up-composer]');
-    await nativeComposer.locator('[contenteditable=true]').fill('Add a note about the room key.');
-    await nativeComposer.locator('[data-promptbox-submit-action]').click();
-    await page.getByText('I added the room key to the draft.', { exact: true }).waitFor();
+    const status = deck.locator('.deck-activity');
+    const mailbox = page.getByLabel('Mailbox');
+    // First run: choose the mailbox and start.
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
-    await reviewChat.getByText('I added the room key to the draft.', { exact: true }).waitFor();
-    await page.getByText('2 of 3 messages reviewed').waitFor();
-    await page.getByText('Preview reply draft').press('Enter');
-    await page.getByText(/We will collect the room key/).waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-revised-draft-narrow.png') });
-    await composer.fill('/review-probe');
-    await page.getByText('Check native commands in this thread', { exact: true }).waitFor();
-    await composer.press('Escape');
+    const startButton = page.getByRole('button', { name: 'Start review' });
+    await startButton.waitFor().catch(async error => { await page.screenshot({ path: join(artifacts, 'debug-start.png') }); console.log(await page.locator('.deck').innerText().catch(() => 'no deck')); throw error; });
+    assert.equal(await mailbox.inputValue(), 'screener');
+    await page.getByText('Review goes through the mailbox oldest first.', { exact: false }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'first-run-desktop.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: join(artifacts, 'first-run-narrow.png') });
+    await page.setViewportSize({ width: 1280, height: 960 });
+    await mailbox.focus();
+    await page.keyboard.press('Tab');
+    await startButton.and(page.locator(':focus')).waitFor();
+    await page.keyboard.press('Enter');
+    await status.filter({ hasText: 'Loading standing rules…' }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-loading-desktop.png') });
+    // First card: verified rows, recommended selection, required archive in the button.
+    await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
+    await status.filter({ hasText: 'Ready for your decision.' }).waitFor();
+    const checklist = deck.getByRole('group', { name: 'Checklist' });
+    const action = checklist.getByRole('checkbox', { name: 'Add GTD action' });
+    const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
+    const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
+    assert.ok(await action.isChecked());
+    assert.equal(await contact.isChecked(), false);
+    assert.equal(await unsubscribe.isChecked(), false);
+    await checklist.getByText('Volunteer news · Website only: you finish on the website').waitFor();
+    assert.match(await contact.getAttribute('aria-describedby'), /details$/);
+    await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).waitFor();
+    await page.getByText('0 of 3 · 1 auto-archived', { exact: true }).waitFor();
+    await deck.getByText('A reply arrived. Read the reply', { exact: true }).waitFor();
+    await deck.getByText('Partial email excerpt. Open the original for the full message.', { exact: true }).waitFor();
+    assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
+    const chat = deck.locator('.deck-thread');
+    assert.equal(await chat.evaluate(node => node.open), false, 'chat starts collapsed');
+    await page.screenshot({ path: join(artifacts, 'review-card-desktop.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: join(artifacts, 'review-card-narrow.png') });
+    assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    await deck.getByRole('button', { name: 'Skip', exact: true }).scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(artifacts, 'review-checklist-narrow.png') });
+    await page.setViewportSize({ width: 1280, height: 960 });
+    await contact.press('Space');
+    await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).waitFor();
+    await action.press('Space');
+    await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).waitFor();
+    await action.press('Space');
+    // Archiving the parent (and so its email threads) does not stop the review.
+    const before = await readSession();
+    const parentId = before.parentThreadId;
+    const first = before.conversations.find(row => row.conversationId === before.current);
+    await cli('thread', 'archive', parentId);
+    await delay(2500);
+    const afterArchive = await readSession();
+    assert.equal(afterArchive.phase, 'active');
+    assert.equal(afterArchive.current, before.current);
+    assert.equal(afterArchive.conversations.find(row => row.conversationId === before.current).revision, first.revision);
+    assert.ok(await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).isEnabled());
+    await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
+    await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
+    await page.getByText(/^1 of 3 · 1 auto-archived$/).waitFor();
+    // Second card: optional project creation.
+    await checklist.getByRole('checkbox', { name: 'Create GTD project' }).press('Space');
+    await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
+    await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
+    // Third card: questions and changes in the email's thread, approval in the checklist.
+    await chat.locator('summary').press('Enter');
+    const composer = chat.locator('[contenteditable=true]');
+    await composer.waitFor();
+    await composer.fill('What time does the project note give?');
     await composer.press('Enter');
-    await reviewChat.getByText('The native command reached the review thread.', { exact: true }).waitFor();
+    await chat.getByRole('link', { name: 'Read the project note', exact: true }).waitFor();
+    await composer.fill('Add a note about the room key.');
+    await composer.press('Enter');
+    await deck.getByText('The checklist was updated in the conversation.').waitFor();
+    await deck.getByText('Preview reply draft').press('Enter');
+    await deck.getByText(/We will collect the room key/).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: join(artifacts, 'review-chat-narrow.png') });
-    await page.getByRole('button', { name: 'Add action, save draft, and archive', exact: true }).press('Enter');
-    await page.getByText('3 of 3 messages reviewed').waitFor();
-    await page.getByRole('heading', { name: 'Folder review complete' }).waitFor();
-    assert.ok((await showThread(current.threadId)).archivedAt !== null);
-    assert.equal((await showThread(parent.id)).archivedAt, null);
-    await page.setViewportSize({ width: 390, height: 490 });
-    await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
-    await page.getByText(/marked the action In progress/).waitFor();
-    await page.getByText(/added the sender to Fastmail Contacts/).waitFor();
+    // Stay narrow: a layout change remounts the panel, and a remount after the mailbox is clear starts a new pass.
+    await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
+    await status.filter({ hasText: 'Screener is clear.' }).waitFor();
+    const finished = await readSession();
+    assert.ok(finished.conversations.filter(row => row.status === 'done').length === 3);
+    assert.equal((await showThread(parentId)).archivedAt, null, 'Review reopened the parent when it needed it');
+    await page.getByRole('tab', { name: 'Results' }).press('Enter');
     const results = page.getByRole('region', { name: 'Results' });
-    await results.getByRole('heading', { name: 'Results' }).and(page.locator(':focus')).waitFor();
-    await wheelToBottom(results.locator('li').last());
-    await page.screenshot({ path: join(artifacts, 'review-results-scrolled-narrow.png') });
-    for (const subject of fixtures.subjects) {
-      await page.keyboard.press('Tab');
-      await results.getByRole('button', { name: subject }).and(page.locator(':focus')).waitFor();
-    }
-    await page.setViewportSize({ width: 390, height: 860 });
+    await results.getByText(/added the sender to Fastmail Contacts/).waitFor();
+    await results.getByText(/saved the reply draft/).waitFor();
+    await results.getByText('1 archived automatically by standing rules').press('Enter');
+    await results.getByText(fixtures.pitchSubject).waitFor();
+    await results.getByText(/1 automatic archive or log entry is unconfirmed/).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
-    const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(writes.splice(0, 6).map(write => [write.method, write.input.emailId]), [
+    await page.setViewportSize({ width: 1280, height: 960 });
+    const all = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    // Standing cleanup can settle while cards prepare, so its effects interleave with checklist effects.
+    const standing = write => ['pending', 'outcome'].includes(write.method) || write.input.filing === 'standing';
+    assert.deepEqual(all.filter(standing).map(write => [write.method, write.input.emailId]), [
       ['pending', undefined], ['archive', 'Mpitch'], ['outcome', undefined],
       ['pending', undefined], ['archive', 'M3'], ['outcome', undefined],
     ]);
+    const writes = all.filter(write => !standing(write));
     assert.deepEqual(writes.map(write => write.method), ['add', 'contact', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
     assert.equal(writes[1].input.name, 'Alex');
     assert.equal(writes[4].input.id, nextProject.id);
     assert.equal(writes[8].input.change.status, 'in_progress');
-    assert.ok(await page.getByRole('region', { name: 'Results' }).getByText(fixtures.pitchSubject).isVisible());
-    await page.getByLabel('Folder').selectOption('empty');
-    await page.getByRole('button', { name: 'Start review' }).press('Enter');
-    await page.getByText('No emails to review in this folder.').waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-empty-narrow.png') });
-    await page.getByLabel('Folder').selectOption('broken');
-    await page.getByRole('button', { name: 'Start review' }).press('Enter');
-    await page.getByRole('status').filter({ hasText: 'Could not read the folder. Retrying' }).waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-retrying-narrow.png') });
-    await page.getByText('No emails to review in this folder.').waitFor();
-    await page.getByLabel('Folder').selectOption('large');
-    await page.getByRole('button', { name: 'Start review' }).press('Enter');
-    const archive = page.locator('.deck').getByRole('button', { name: 'Archive', exact: true });
-    await page.getByRole('heading', { name: fixtures.largeSubjects[0] }).waitFor();
-    await page.getByText(/0 messages reviewed · \d+ found so far/).waitFor();
-    assert.equal((await readSession()).progress.total, null);
-    assert.ok(await archive.isEnabled());
-    await page.screenshot({ path: join(artifacts, 'review-card-before-later-page-narrow.png') });
-    await writeFile(releasePage, '');
-    await page.getByText('0 of 116 messages reviewed').waitFor();
-    assert.ok(await checklist.getByRole('checkbox', { name: 'Archive reviewed emails', exact: true }).isChecked());
-    assert.equal(await page.getByRole('progressbar').getAttribute('max'), '116');
-    await archive.press('Enter');
-    await page.getByText('3 of 116 messages reviewed').waitFor();
-    await page.getByRole('heading', { name: fixtures.largeSubjects[1] }).waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-folder-progress-narrow.png') });
-    await archive.press('Enter');
-    await page.getByRole('heading', { name: fixtures.largeSubjects[2] }).waitFor();
-    await archive.press('Enter');
-    await page.getByRole('heading', { name: 'Folder review complete' }).waitFor();
-    await page.getByText('115 of 116 messages reviewed · 1 moved during review').waitFor();
-    assert.equal(await page.getByRole('progressbar').getAttribute('value'), '116');
-    await page.screenshot({ path: join(artifacts, 'review-folder-complete-narrow.png') });
-    await page.getByLabel('Folder').selectOption('auto');
-    await page.getByRole('button', { name: 'Start review' }).press('Enter');
-    await page.getByText('Standing rules archived every email in this review.').waitFor();
-    assert.equal(await autoArchives.getByRole('listitem').count(), 2);
-    await autoArchives.getByText('4 archived by standing rules. 2 more in Results.').waitFor();
-    await autoArchives.getByText('<strong>Last pitch</strong>', { exact: true }).waitFor();
-    await autoArchives.getByText('(No subject)', { exact: true }).waitFor();
-    assert.equal((await readSession()).rows.length, 0);
-    await page.screenshot({ path: join(artifacts, 'review-automatic-complete-narrow.png') });
-    await page.getByRole('button', { name: 'Results', exact: true }).press('Enter');
-    const autoResults = page.getByRole('region', { name: 'Results' }).getByRole('region', { name: 'Automatic archives' });
-    await autoResults.getByText('Earlier pitch', { exact: true }).waitFor();
-    assert.equal(await autoResults.getByRole('listitem').count(), 4);
+    // Opening Review again checks the clear mailbox for new mail.
+    await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+    await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    await status.filter({ hasText: 'Screener is clear.' }).waitFor();
+    const reopened = await readSession();
+    assert.equal(reopened.id, finished.id);
+    assert.ok(reopened.conversations.every(row => row.status === 'needs_you' || row.status === 'blocked'), 'a new pass keeps only open results');
+    // Changing the mailbox starts a new review.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mailbox.selectOption('auto');
+    await page.getByText('Switching ends the Screener review after any change in progress finishes.').waitFor();
+    await page.getByRole('button', { name: 'Switch to Automatic only' }).press('Enter');
+    await status.filter({ hasText: 'Automatic only is clear.' }).waitFor();
+    await page.getByText('Nothing left to review · 4 auto-archived', { exact: true }).waitFor();
+    await page.getByRole('tab', { name: 'Results' }).press('Enter');
+    await results.getByText('Earlier pitch', { exact: true }).waitFor();
+    await results.getByText('(No subject)', { exact: true }).waitFor();
+    await results.getByText('<strong>Last pitch</strong>', { exact: true }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-automatic-results-narrow.png') });
+    await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    await page.setViewportSize({ width: 1280, height: 960 });
+    await mailbox.selectOption('broken');
+    await page.getByRole('button', { name: 'Switch to Unavailable folder' }).press('Enter');
+    await status.filter({ hasText: 'Could not read Unavailable folder. Retrying…' }).waitFor();
+    await status.filter({ hasText: 'Unavailable folder is clear.' }).waitFor();
+    await mailbox.selectOption('large');
+    await page.getByRole('button', { name: 'Switch to Synthetic folder' }).press('Enter');
+    await page.getByRole('heading', { name: fixtures.largeSubjects[0] }).waitFor();
+    await page.getByText(/^0 of \d+ found so far$/).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-card-before-later-page-desktop.png') });
+    await writeFile(releasePage, '');
+    await page.getByText(/^\d of 4/).waitFor();
+    await deck.getByRole('button', { name: 'Skip', exact: true }).press('Enter');
+    await page.getByRole('heading', { name: fixtures.largeSubjects[1] }).waitFor();
+    await deck.getByRole('button', { name: 'Archive 55 emails', exact: true }).press('Enter');
+    await page.getByRole('heading', { name: fixtures.largeSubjects[2] }).waitFor();
+    await page.getByText(/^[12] of 4/).waitFor();
     const logs = await cli('plugin', 'logs', 'inbox-zero');
     assert.match(logs, /inboxZeroReviewPage unavailable/);
     assert.doesNotMatch(logs, /SYNTHETIC_PROVIDER_BODY|alex@library.example/);
     assert.deepEqual(errors, []);
     console.log('Rendered synthetic Inbox Zero review passed. Screenshots: ' + artifacts);
+  } catch (error) {
+    if (process.env.BB_REVIEW_DEBUG) {
+      const pages = browser?.contexts().flatMap(context => context.pages()) ?? [];
+      for (const open of pages) console.log('PANEL', await open.locator('.deck').innerText().catch(() => 'none'));
+      console.log('SESSION', await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json').catch(e => String(e)));
+      console.log('LOGS', await cli('plugin', 'logs', 'inbox-zero').catch(e => String(e)));
+    }
+    throw error;
   } finally {
     await browser?.close();
     await Promise.all(processes.reverse().map(child => new Promise(resolve => {

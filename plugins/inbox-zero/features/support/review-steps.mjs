@@ -77,7 +77,11 @@ function setup(world) {
   };
   world.deck = decisionDeck(world.store, world.ports);
 }
-const session = world => deckRpc.deckRead.output.parse(world.deck.view()).session;
+const session = world => {
+  const value = world.deck.view();
+  assert.deepEqual(value, JSON.parse(JSON.stringify(value)), 'the BB RPC accepts only JSON values');
+  return deckRpc.deckRead.output.parse(value).session;
+};
 const row = (world, id) => session(world).conversations.find(item => item.conversationId === id);
 async function settle(world) {
   for (let i = 0; i < 6; i++) { await world.deck.wake(); await setImmediate(); }
