@@ -1,0 +1,37 @@
+# Inbox Zero iteration 005 — One review, typed checklist
+
+Iterations 001–004 stacked several review modes, two execution routes and many optional flags. This iteration replaces them with one review and one execution route.
+
+## One review per mailbox
+
+- The only setting is the Fastmail mailbox. Screener is the default, else Inbox. Review always goes oldest first.
+- Changing the mailbox ends the current review. A running checklist or standing archive settles first, then the new review starts. There is no Stop, Resume or Interrupt.
+- Review prepares the current card and two ahead. Nothing else runs while the owner is away.
+- When the mailbox is clear, Review says so. Opening Review again checks the same mailbox for new mail. Conversations left as *Needs you* or *Blocked* stay in Results unless new mail arrives in them.
+- Each email has its own Personal thread, grouped under a parent thread in the sidebar. Archiving either thread does not stop the review. Review reopens a thread when it next needs it.
+- Older saved sessions (fixed batches, whole-folder discovery without slots, chat recovery) are treated as finished on load.
+
+## Conversation status
+
+Each conversation has one status: found → screening → preparing → ready → applying → done, needs you, blocked or moved.
+
+## Typed checklist
+
+The preparation agent proposes typed rows with `inbox_review_card` and changes them with `inbox_review_revise`. Review verifies each row while preparing the card. Unverified rows show the reason and cannot be selected. Questions and changes happen in the email's thread chat; approval only comes from the checklist.
+
+On approval, Review's executor:
+
+1. Checks once, right before writing, that the messages are still in the mailbox, the source is unchanged and no new related mail has appeared. If anything changed, the card is prepared again with a short notice.
+2. Runs the selected rows in a fixed order, reading back each effect. A conditional write that reports a change before anything was written prepares the card again.
+3. Archives the reviewed messages.
+
+A row that cannot be confirmed ends as *Needs you*, and later rows and the archive are not run. Uncertain writes are never replayed, including after a restart.
+
+## HTML-only mail
+
+Fastmail evidence uses a visible-text rendition of HTML-only messages. When no readable text is available, the card shows the reason and links the original instead of blocking.
+
+## Acceptance checks
+
+- Node and Cucumber tests cover discovery, screening, look-ahead, related-mail freshness before writes, mailbox change during a running write, parent and email thread archive, restart during writes, Skip, each row type, and HTML-only bodies.
+- A disposable stock BB instance with synthetic Fastmail, GTD and agent fixtures. Check desktop and narrow layouts, keyboard navigation, tabs, disclosure and the empty, clear, preparing and needs-you states.

@@ -1,16 +1,15 @@
 import React, { useId, useState } from 'react';
 import {
   experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon,
-  Markdown, UrlLink,
+  Markdown, ThreadChat, UrlLink,
 } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import type { ChoiceId, deckRpc, gtdTarget, proposal } from './deck-contract.ts';
+import type { deckRpc, gtdTarget } from './deck-contract.ts';
 import { unavailableBodyDetail } from './deck-contract.ts';
 
-type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['rows'][number];
-type Proposal = z.infer<typeof proposal>;
-type Submit = z.input<typeof deckRpc.deckSubmit.input>;
-export type Choice = Submit extends infer T ? T extends Submit ? Omit<T, 'sessionId' | 'conversationId' | 'requestId'> : never : never;
+export type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['conversations'][number];
+type Card = NonNullable<Row['card']>;
+type Item = Card['items'][number];
 
 function GtdMention({ target }: { target: z.infer<typeof gtdTarget> }) {
   const mention = { kind: 'plugin' as const, pluginId: 'gtd', provider: target.kind,
@@ -23,7 +22,7 @@ function GtdMention({ target }: { target: z.infer<typeof gtdTarget> }) {
   </UrlLink>;
 }
 
-function Sender({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Proposal['sender'] }) {
+function Sender({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Card['sender'] }) {
   const [brokenAvatar, setBrokenAvatar] = useState(false);
   const address = mail.sender;
   const name = sender?.name;
@@ -38,7 +37,7 @@ function Sender({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Prop
   </div>;
 }
 
-function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Proposal['sender'] }) {
+export function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender?: Card['sender'] }) {
   return <>
     <Sender mail={mail} sender={sender} />
     {mail.message.partial && <p className="deck-muted">Partial email excerpt. Open the original for the full message.</p>}
@@ -48,7 +47,7 @@ function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Propo
       <UrlLink href={mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
       {mail.total > 1 && <details>
         <summary>{mail.total} messages in this conversation</summary>
-        {mail.incomplete && <p className="deck-muted">Some messages are available in Fastmail.</p>}
+        {mail.incomplete && <p className="deck-muted">Some messages are only available in Fastmail.</p>}
         <ul className="deck-thread-context">
           {mail.context.map(message => <li key={message.id}>
             <UrlLink href={message.url} target="_blank" rel="noreferrer">{message.subject || '(No subject)'}</UrlLink>
@@ -61,77 +60,73 @@ function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Propo
   </>;
 }
 
-function ChecklistItem({ checked, disabled, fixed, onChange, label, children }: {
-  checked: boolean; disabled?: boolean; fixed?: boolean; onChange?: () => void; label: string; children: React.ReactNode;
-}) {
+function ChecklistRow({ item, checked, disabled, onChange }: { item: Item; checked: boolean; disabled: boolean; onChange: () => void }) {
   const id = useId();
   return <label className="deck-check">
     <input type="checkbox" checked={checked} disabled={disabled} onChange={onChange}
-      aria-disabled={fixed || undefined} readOnly={fixed} onClick={fixed ? event => event.preventDefault() : undefined}
       aria-labelledby={id + '-label'} aria-describedby={id + '-details'} />
-    <span><strong id={id + '-label'}>{label}</strong><span id={id + '-details'} className="deck-check-details">{children}</span></span>
+    <span><strong id={id + '-label'}>{item.label}</strong>
+      <span id={id + '-details'} className="deck-check-details">
+        <span>{item.detail}</span>
+        {item.problem && <small className="deck-problem">{item.problem}</small>}
+      </span>
+    </span>
   </label>;
 }
 
-export function ReviewCard({ row, proposal, selected, select, busy, send }: {
-  row: Row & { mail: NonNullable<Row['mail']>; approvalRevision: string };
-  proposal: Proposal; selected: ChoiceId[]; select: (choices: ChoiceId[]) => void;
-  busy: boolean; send: (choice: Choice) => Promise<boolean>;
+export function applyLabel(count: number, emails: number) {
+  const archive = emails === 1 ? 'archive' : 'archive ' + emails + ' emails';
+  if (!count) return archive[0].toUpperCase() + archive.slice(1);
+  return 'Apply ' + count + ' ' + (count === 1 ? 'item' : 'items') + ' and ' + archive;
+}
+
+export function ReviewCard({ row, selected, select, busy, apply, skip }: {
+  row: Row & { mail: NonNullable<Row['mail']>; card: Card; revision: string };
+  selected: string[]; select: (ids: string[]) => void; busy: boolean;
+  apply: () => void; skip: () => void;
 }) {
-  const { area, project, action, create, draft, sender } = proposal;
-  const checked = (id: ChoiceId) => selected.includes(id);
-  const toggle = (id: ChoiceId) => select(checked(id)
-    ? selected.filter(choice => choice !== id && (id !== 'action' || choice !== 'draft'))
-    : [...selected, id]);
-  const { approvalRevision, reviewedEmailCount = 1 } = row;
-  const contactAddress = row.contactAvailable ? row.mail.sender : undefined;
-  const actionOn = checked('action');
-  const projectOn = checked('project');
-  const draftOn = checked('draft');
-  const contactOn = checked('contact');
-  const destination = action && (projectOn ? create?.title : proposal[action.destination]?.title);
-  const verbs = ['create project', 'add action', 'save draft', 'add contact', 'archive'];
-  const included = [projectOn, actionOn, draftOn, contactOn, true];
-  const label = new Intl.ListFormat('en', { type: 'conjunction' }).format(verbs.filter((_, index) => included[index]));
-  const primary = label[0].toUpperCase() + label.slice(1);
+  const { card } = row;
+  const byType = new Map(card.items.map(item => [item.type, item]));
+  const isOn = (item: Item) => selected.includes(item.id);
+  const toggle = (item: Item) => select(isOn(item)
+    // Clearing a row also clears the rows that depend on it.
+    ? selected.filter(id => id !== item.id && card.items.find(other => other.id === id)?.requires !== item.type)
+    : [...selected, item.id]);
+  const draft = card.items.find(item => item.preview && isOn(item));
   return <>
-    <Email mail={row.mail} sender={sender} />
-    {(area || project) && <div className="deck-mentions" aria-label="GTD" role="group">
-      {area && <GtdMention target={area} />}
-      {project && <GtdMention target={project} />}
+    <Email mail={row.mail} sender={card.sender} />
+    {(card.area || card.project) && <div className="deck-mentions" aria-label="GTD" role="group">
+      {card.area && <GtdMention target={card.area} />}
+      {card.project && <GtdMention target={card.project} />}
     </div>}
-    <Markdown className="deck-markdown" content={proposal.context} />
+    <Markdown className="deck-markdown" content={card.context} />
     <div className="deck-checklist">
-      <fieldset disabled={busy} aria-label="Review checklist">
-        {contactAddress && <ChecklistItem label={sender?.name ? 'Add ' + sender.name + ' to Fastmail Contacts' : 'Add sender to Fastmail Contacts'}
-          checked={contactOn} onChange={() => toggle('contact')}>
-          <span>{contactAddress}</span>
-          <small>Saves this address as a regular contact. Future mail from it can bypass Screener under your Fastmail rules.</small>
-        </ChecklistItem>}
-        {create && <ChecklistItem label="Create a GTD project" checked={projectOn} onChange={() => toggle('project')}>
-          <span>{create.title}</span><small>Area {area?.title}</small>
-        </ChecklistItem>}
-        {action && <ChecklistItem label="Add a GTD action" checked={actionOn} onChange={() => toggle('action')}>
-          <span>{action.title}</span>
-          <small>In {destination}{action.context && ' · Context ' + action.context}{action.due && ' · Due ' + action.due}</small>
-        </ChecklistItem>}
-        {draft && <ChecklistItem label="Save a reply draft" checked={draftOn} onChange={() => toggle('draft')} disabled={!actionOn}>
-          <span>{draft.title}</span><small>{actionOn ? 'Fastmail Drafts · Sets the GTD action to In progress' : 'Select the GTD action to add a draft'}</small>
-        </ChecklistItem>}
-        <ChecklistItem label={reviewedEmailCount === 1 ? 'Archive reviewed email' : 'Archive reviewed emails'} checked fixed>
-          <small>Required final step when you apply this checklist.</small>
-        </ChecklistItem>
-      </fieldset>
-      {draft && draftOn && <details>
+      {card.items.length > 0 && <fieldset disabled={busy}>
+        <legend className="deck-legend">Checklist</legend>
+        {card.items.map(item => {
+          const needs = item.requires ? byType.get(item.requires as Item['type']) : undefined;
+          return <ChecklistRow key={item.id} item={item} checked={isOn(item)} onChange={() => toggle(item)}
+            disabled={!item.available || Boolean(needs && !isOn(needs))} />;
+        })}
+      </fieldset>}
+      {draft?.preview && <details>
         <summary>Preview reply draft</summary>
-        <blockquote className="deck-draft">{draft.body}</blockquote>
+        <blockquote className="deck-draft">{draft.preview}</blockquote>
       </details>}
-      <button className="deck-primary deck-archive" disabled={busy}
-        onClick={() => void send({ kind: 'checklist', approvalRevision, selected })}>{primary}</button>
-      {proposal.options.length > 0 &&
-        <div className="deck-options" role="group" aria-label="Separate decisions">{proposal.options.map((option, index) => <button key={index} disabled={busy}
-          onClick={() => void send({ kind: 'option', option: index, approvalRevision })}>{option.label}</button>)}</div>
-      }
+      <div className="deck-controls">
+        <button className="deck-primary" disabled={busy} onClick={apply}>{applyLabel(selected.length, row.emailCount)}</button>
+        <button disabled={busy} onClick={skip}>Skip</button>
+      </div>
+      <p className="deck-muted deck-small">Review runs the checked items in order, confirms each one, then archives the reviewed {row.emailCount === 1 ? 'email' : 'emails'}. Skip moves this email to the end.</p>
     </div>
   </>;
+}
+
+export function ConversationChat({ threadId }: { threadId: string }) {
+  return <details className="deck-thread">
+    <summary>Ask or change something</summary>
+    <p className="deck-muted deck-small">Questions and changes go to this email’s conversation. Approve changes in the checklist.</p>
+    <UrlLink href={'/threads/' + encodeURIComponent(threadId)}>Open in BB</UrlLink>
+    <ThreadChat threadId={threadId} variant="compact" layout="document" />
+  </details>;
 }

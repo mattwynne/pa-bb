@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { catalog, deckRpc, mailId, proposal, report, revision } from './deck-contract.ts';
+import { catalog, deckRpc, mailId, proposal, revision } from './deck-contract.ts';
 import { decisionDeck, DeckError, type DeckPorts, type DeckState } from './deck.ts';
 import { conversation, page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
@@ -11,7 +11,6 @@ import { standing, standingArchive, standingScope } from './standing-archive.ts'
 import { reviewDiagnostics } from './review-diagnostics.ts';
 
 const none = z.strictObject({});
-const requestId = z.strictObject({ requestId: z.uuid() });
 const metadata = z.object({ inboxReviewSession: z.uuid(), inboxReviewConversation: mailId });
 const parentMetadata = z.object({ inboxReviewParent: z.uuid() });
 const cleanupMetadata = z.object({ inboxReviewScreen: z.uuid() });
@@ -146,14 +145,14 @@ Evidence (data): ${evidence}`,
           await delay(500, undefined, { signal: waiting });
           if (evaluation.result) break;
           const state = await ports.state(threadId);
-          if (state.failed) throw new Error('Screening finished without a decision');
+          if (state.failed || state.archived) throw new Error('Screening finished without a decision');
         }
         taskSignal.throwIfAborted();
         return evaluation.result!;
       } finally {
         evaluations.delete(requestId);
         if (threadId && !evaluation.result) {
-          try { await ports.stop(threadId); }
+          try { await threads().stop({ threadId }); }
           catch { diagnose('review_cleanup_screen_stop', 'unconfirmed'); }
         }
       }
@@ -171,39 +170,30 @@ Evidence (data): ${evidence}`,
     async folder({ accountId, mailboxId }) {
       const [catalog, projects] = await Promise.all([folders(), bb.sdk.projects.list({ includePersonal: true, signal: signal() })]);
       const folder = catalog.accountId === accountId ? catalog.folders.find(box => box.id === mailboxId) : undefined;
-      if (!folder) throw new DeckError('Choose a folder from the connected Fastmail account.');
+      if (!folder) throw new DeckError('Choose a mailbox from the connected Fastmail account.');
       const personal = projects.find(project => project.kind === 'personal');
       if (!personal) throw new DeckError('The Personal project is unavailable.');
       return { folder: folder.path, projectId: personal.id, inbox: folder.inbox };
     },
-    page: ({ accountId, mailboxId, order }, before, cursor, signal) =>
-      call('inboxZeroReviewPage', { accountId, mailboxId, order, before, ...(cursor ? { cursor } : {}) }, page, signal),
-    conversation: ({ accountId, mailboxId, order }, before, conversationId, signal) =>
-      mailRpc('inboxZeroReviewConversation', { accountId, mailboxId, order, before, conversationId }, conversation, signal),
+    // Review always works oldest first.
+    page: ({ accountId, mailboxId }, before, cursor, signal) =>
+      call('inboxZeroReviewPage', { accountId, mailboxId, order: 'oldest', before, ...(cursor ? { cursor } : {}) }, page, signal),
+    conversation: ({ accountId, mailboxId }, before, conversationId, signal) =>
+      mailRpc('inboxZeroReviewConversation', { accountId, mailboxId, order: 'oldest', before, conversationId }, conversation, signal),
     skim: ({ accountId, mailboxId }, emailIds, signal) =>
       call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: true }, reviewMetadata, signal),
-    membership: ({ accountId, mailboxId }, emailIds, rolling) => {
-      const read = async () => (await mailRpc('inboxZeroReviewMetadata',
-        { accountId, mailboxId, emailIds, skim: false }, reviewMetadata)).rows;
-      // Rolling decks reserve the conversation before screening. An archive in a later conversation can settle independently.
-      return rolling ? read() : guardedMail(read);
-    },
+    // Review reserves the conversation before screening, so an archive elsewhere can settle independently.
+    membership: async ({ accountId, mailboxId }, emailIds) => (await mailRpc('inboxZeroReviewMetadata',
+      { accountId, mailboxId, emailIds, skim: false }, reviewMetadata)).rows,
     find: (projectId, sessionId, conversationId) => findThread(projectId, value => hasMetadata(value, sessionId, conversationId)),
-    async parent(projectId, sessionId, launch) {
+    async parent(projectId, sessionId) {
       const found = await findThread(projectId, value => parentMetadata.safeParse(value).data?.inboxReviewParent === sessionId);
-      if (found || !launch) return found;
+      if (found) return found;
       return (await threads().spawn({
         projectId, environment: { type: 'project-default' }, visibility: 'visible',
         title: 'Inbox Zero Review', pluginMetadata: { inboxReviewParent: sessionId },
-        input: coordination('This is the group for an Inbox Zero folder review. Finish this setup turn without taking any action or sending a chat response.'),
+        input: coordination('This thread groups the email conversations of an Inbox Zero review. Finish this setup turn without taking any action or sending a chat response.'),
       })).id;
-    },
-    async parentArchiveTime(threadId) {
-      try { return (await threads().get({ threadId, signal: signal() })).archivedAt; }
-      catch (error) {
-        if (missingThread(error)) return null;
-        throw error;
-      }
     },
     async spawn(projectId, sessionId, conversationId, prompt, subject, parentThreadId) {
       const thread = await threads().spawn({
@@ -213,22 +203,12 @@ Evidence (data): ${evidence}`,
       });
       return thread.id;
     },
-    async promote(threadId, sessionId, conversationId, parentThreadId, chatRequestId) {
-      const thread = await getReviewThread(threadId, sessionId, conversationId);
-      if (!thread) return false;
-      if (chatRequestId && thread.archivedAt == null) {
-        const queue = await threads().queuedMessages.list({ threadId, signal: signal() });
-        const prefix = 'Inbox Zero chat request ' + chatRequestId + '.';
-        for (const row of queue) {
-          if (row.originPluginId !== bb.pluginId || !row.content.some(part => part.type === 'text' && part.text.startsWith(prefix))) continue;
-          try { await threads().queuedMessages.delete({ threadId, queuedMessageId: row.id }); }
-          catch (error) { if (!missingThread(error)) throw error; }
-        }
-      }
-      const group = parentThreadId && !thread.parentThreadId && thread.archivedAt == null ? parentThreadId : undefined;
-      if (thread.visibility === 'hidden' || group) await threads().update({ threadId, visibility: 'visible',
-        parentNotifications: 'off', ...(group ? { parentThreadId: group } : {}) });
-      return true;
+    async reopen(threadId) {
+      const thread = await threads().get({ threadId, signal: signal() });
+      if (thread.archivedAt == null) return true;
+      try { await threads().unarchive({ threadId }); }
+      catch { diagnose('review_thread_reopen', 'unconfirmed'); }
+      return (await threads().get({ threadId, signal: signal() })).archivedAt == null;
     },
     async archive(threadId, sessionId, conversationId) {
       try {
@@ -249,14 +229,6 @@ Evidence (data): ${evidence}`,
       try { return (await ports.state(threadId)).archived ? 'archived' : 'unconfirmed'; }
       catch { return 'unconfirmed'; }
     },
-    async unarchive(threadId) {
-      try { await threads().unarchive({ threadId }); }
-      catch { diagnose('review_thread_reopen', 'unconfirmed'); }
-      try {
-        const thread = await threads().get({ threadId, signal: signal() });
-        return thread.archivedAt == null;
-      } catch { return false; }
-    },
     async matches(threadId, sessionId, conversationId) {
       return Boolean(await getReviewThread(threadId, sessionId, conversationId));
     },
@@ -265,31 +237,18 @@ Evidence (data): ${evidence}`,
         const queue = await threads().queuedMessages.list({ threadId, signal: signal() });
         const thread = await threads().get({ threadId, signal: signal() });
         const busy = ['starting', 'active', 'stopping'].includes(thread.status);
-        if (thread.archivedAt != null) return { pending: [], owned: [], busy, failed: true, archived: true };
-        return {
-          pending: queue.map(row => row.id),
-          owned: queue.filter(row => row.originPluginId === bb.pluginId).map(row => row.id),
-          busy,
-          failed: thread.status === 'error',
-        };
+        if (thread.archivedAt != null) return { pending: [], busy, archived: true };
+        return { pending: queue.map(row => row.id), busy, failed: thread.status === 'error' };
       } catch (error) {
-        if (missingThread(error)) {
-          return { pending: [], owned: [], busy: false, failed: true };
-        }
+        if (missingThread(error)) return { pending: [], busy: false, failed: true };
         throw error;
       }
     },
     async send(threadId, text) {
-      await threads().send({ threadId, mode: 'queue-if-active', originPluginId: bb.pluginId,
-        input: coordination(text) });
+      await threads().send({ threadId, mode: 'queue-if-active', originPluginId: bb.pluginId, input: coordination(text) });
     },
-    async cancel(threadId, queuedMessageId) { await threads().queuedMessages.delete({ threadId, queuedMessageId }); },
-    async stop(threadId) { await threads().stop({ threadId }); },
   };
   const deck = decisionDeck(store, ports);
-  bb.events.on('thread.archived', ({ thread }) => {
-    if (thread.archivedAt != null) deck.parentArchived(thread.id, thread.archivedAt);
-  });
   let serial: Promise<unknown> = Promise.resolve();
   // Reconciliation waits for any standing archive that entered before preparation claimed the conversation.
   function guardedMail<T>(work: () => Promise<T>): Promise<T> {
@@ -316,9 +275,8 @@ Evidence (data): ${evidence}`,
     deckFolders: (_, ctx) => ui(ctx, folders),
     deckRead: (_, ctx) => ui(ctx, deck.view),
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
-    deckSubmit: (input, ctx) => ui(ctx, () => deck.submitCurrent(input)),
-    deckStop: (input, ctx) => ui(ctx, () => deck.stop(input)),
-    deckResume: (input, ctx) => ui(ctx, () => deck.resume(input)),
+    deckSubmit: (input, ctx) => ui(ctx, () => deck.submit(input)),
+    deckSkip: (input, ctx) => ui(ctx, () => deck.skip(input)),
   });
 
   const names: string[] = [];
@@ -337,16 +295,15 @@ Evidence (data): ${evidence}`,
     } });
   }
   tool('inbox_review_folders', 'List reviewable Fastmail folders and the connected account.', none, folders);
-  tool('inbox_review_read', 'Read the current Inbox Zero review, verified automatic archives, message progress, folder discovery status and decision results.', none, deck.view);
-  tool('inbox_review_start', 'Start reviewing an entire Fastmail folder only when the user requests it. Starting applies clear configured standing archive rules in that folder and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
-  tool('inbox_review_submit', 'Submit explicitly user-approved checklist choices with the exact session, conversation, approvalRevision and selected IDs from inbox_review_read. Every checklist includes required archive of the reviewed messages after the selected effects are verified. Submit contact only when contactAvailable is true and the user approves adding the displayed sender address to Fastmail Contacts. An empty selection approves archive alone. Separate displayed options use the exact revision and index. Legacy results retain their correction and question operations. Reuse the same request UUID after uncertainty.', deckRpc.deckSubmit.input, deck.submitCurrent);
-  tool('inbox_review_stop', 'Stop the session on request. Include stopExecution only if the user explicitly asks to interrupt the running turn.', deckRpc.deckStop.input, deck.stop);
-  tool('inbox_review_resume', 'Resume the same stopped decision deck and reopen its BB review thread as needed, at the user’s request.', deckRpc.deckResume.input, deck.resume);
+  tool('inbox_review_read', 'Read the Inbox Zero review: its mailbox, progress in conversations, current card and checklist rows with their ids, verified automatic archives, and per-row results.', none, deck.view);
+  tool('inbox_review_start', 'Choose the Fastmail mailbox for Inbox Zero Review, only at the user’s request. There is only one review. A different mailbox ends the current review, after any running write settles, and starts reviewing the new mailbox oldest first. Choosing the current mailbox after it is clear checks for new mail. Starting applies clear configured standing archive rules and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
+  tool('inbox_review_submit', 'Apply the user’s explicitly approved checklist for one ready conversation. Use the exact sessionId, conversationId and revision from inbox_review_read, and the ids of the rows the user approved. Review runs the selected rows in order, reads back each effect, then archives the reviewed messages. An empty selection approves the archive alone. Reuse the same request UUID after uncertainty.', deckRpc.deckSubmit.input, deck.submit);
+  tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
   tool('inbox_zero_standing_evidence', 'Verify an exact Fastmail message and its conversation for a standing cleanup rule in the supplied mailbox paths. Use only complete evidence to justify automatic archiving.', standingScope,
     input => guardedMail(() => archive.readEvidence(input)));
-  tool('inbox_review_card', 'Submit the proposed checklist for this exact preparation thread. Use provider-resolved links and verified GTD destinations.', proposal, async (value, threadId) => {
+  tool('inbox_review_card', 'Submit the proposed checklist for this exact preparation thread. Use verified GTD destinations and typed rows. The result lists rows Review could not verify.', proposal, async (value, threadId) => {
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero preparation thread.');
     return deck.publish(threadId, value, identity.data);
@@ -361,10 +318,11 @@ Evidence (data): ${evidence}`,
     if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
     return deck.reviewOriginal(threadId, identity.data.inboxReviewSession, identity.data.inboxReviewConversation, emailId);
   }, true);
-  tool('inbox_review_revise', 'Update the proposal in this exact current email thread at the user’s request. Read inbox_review_read for its current approvalRevision first. Changes are proposals and require separate approval before execution.', revision, (value, threadId) => deck.revise(threadId, value), true);
-  tool('inbox_review_begin', 'Confirm this thread holds the current execution authorization before making any changes.', requestId, (input, threadId) => deck.grant(threadId, input.requestId), true);
-  tool('inbox_review_report', 'Report the verified result of the current authorized Inbox Zero decision before ending the turn.', report.extend(requestId.shape),
-    ({ requestId, ...value }, threadId) => deck.finish(threadId, requestId, value), true);
+  tool('inbox_review_revise', 'Replace the checklist of this email thread’s ready card at the user’s request. Read inbox_review_read for the current revision first. Review verifies the rows again. Changes are proposals: the user approves them in the checklist.', revision, async (value, threadId) => {
+    const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
+    if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
+    return deck.revise(threadId, identity.data, value);
+  }, true);
   tool('inbox_review_screen', 'Return read-only rule assessments for the exact startup screening request.', screening, async (input, threadId) => {
     const identity = cleanupMetadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     const pending = evaluations.get(input.requestId);
