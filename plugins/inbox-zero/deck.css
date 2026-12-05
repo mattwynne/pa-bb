@@ -40,7 +40,7 @@
 }
 .deck select { min-width: 0; }
 .deck button.deck-primary { background: var(--primary); color: var(--primary-foreground); font-weight: 600; }
-.deck :is(button,input):disabled { opacity: .55; }
+.deck :is(button,input):disabled, .deck button[aria-disabled="true"] { opacity: .55; }
 .deck :is(button,select,input,a,summary):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .deck h2:focus-visible { outline: 2px solid var(--ring); outline-offset: 6px; border-radius: 4px; }
 .deck-conversation { display: grid; gap: 14px; min-width: 0; overflow-wrap: anywhere; }

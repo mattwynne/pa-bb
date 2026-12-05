@@ -89,10 +89,10 @@ export function applyLabel(count: number, emails: number) {
   return 'Apply ' + count + ' ' + (count === 1 ? 'item' : 'items') + ' and ' + archive;
 }
 
-export function ReviewCard({ row, selected, select, busy, apply, skip }: {
+export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }: {
   row: Row & { mail: NonNullable<Row['mail']>; card: Card; revision: string };
   selected: string[]; select: (ids: string[]) => void; busy: boolean;
-  apply: () => void; skip: () => void;
+  apply: () => void; skip: () => void; refresh: () => void;
 }) {
   const { card } = row;
   const byType = new Map(card.items.map(item => [item.type, item]));
@@ -103,6 +103,13 @@ export function ReviewCard({ row, selected, select, busy, apply, skip }: {
     : [...selected, item.id]);
   const hold = card.items.some(item => item.blocksArchive && isOn(item));
   const draft = card.items.find(item => item.preview && isOn(item));
+  const refreshing = row.refresh?.status === 'working';
+  const refreshDisabled = busy || refreshing;
+  const approvalDisabled = busy || Boolean(row.refresh);
+  const replies = [
+    ...(card.replies?.sent ?? []).map(message => ({ message, label: 'Sent reply' })),
+    ...(card.replies?.drafts ?? []).map(message => ({ message, label: 'Existing draft' })),
+  ];
   return <>
     <Email mail={row.mail} sender={card.sender} excerpt={card.excerpt} />
     {(card.area || card.project) && <div className="deck-mentions" aria-label="GTD" role="group">
@@ -110,8 +117,13 @@ export function ReviewCard({ row, selected, select, busy, apply, skip }: {
       {card.project && <GtdMention target={card.project} />}
     </div>}
     <Markdown className="deck-markdown" content={card.context} />
+    {replies.length > 0 && <ul aria-label="Related Fastmail replies and drafts">
+      {replies.map(({ message, label }) => <li key={message.id}>
+        <UrlLink href={message.url} target="_blank" rel="noreferrer">{label}: <bdi>{message.subject || '(No subject)'}</bdi></UrlLink>
+      </li>)}
+    </ul>}
     <div className="deck-checklist">
-      {card.items.length > 0 && <fieldset disabled={busy}>
+      {card.items.length > 0 && <fieldset disabled={approvalDisabled}>
         <legend className="deck-legend">Checklist</legend>
         {card.items.map(item => {
           const needs = item.requires ? byType.get(item.requires as Item['type']) : undefined;
@@ -123,9 +135,13 @@ export function ReviewCard({ row, selected, select, busy, apply, skip }: {
         <summary>Preview reply draft</summary>
         <blockquote className="deck-draft">{draft.preview}</blockquote>
       </details>}
+      {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
       <div className="deck-controls">
-        <button className="deck-primary" disabled={busy} onClick={apply}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
-        <button disabled={busy} onClick={skip}>Skip</button>
+        <button className="deck-primary" disabled={approvalDisabled} onClick={apply}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
+        <button disabled={busy || refreshing} onClick={skip}>Skip</button>
+        {row.threadId && <button aria-disabled={refreshDisabled} onClick={() => { if (!refreshDisabled) refresh(); }}>
+          {refreshing ? 'Refreshing context…' : 'Refresh context'}
+        </button>}
       </div>
       <p className="deck-muted deck-small">{hold ? 'Review holds the archive until follow-up is complete.' : 'Review runs the checked items, then archives the reviewed mail.'} Skip moves this email to the end.</p>
     </div>

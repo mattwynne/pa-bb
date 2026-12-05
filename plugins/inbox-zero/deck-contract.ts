@@ -125,6 +125,11 @@ const message = z.object({
 });
 /** Card metadata. The quote comes from the preparing agent's excerpt. */
 export const mailCard = z.object({ message, sender: z.email().optional() });
+export const replyContext = z.object({
+  status: z.enum(['checked', 'partial', 'unavailable']),
+  drafts: z.array(message).max(10), sent: z.array(message).max(10),
+});
+export type ReplyContext = z.infer<typeof replyContext>;
 
 /** How the action row shows its GTD action. People are only those verified against GTD People notes. */
 export const actionDisplay = z.object({
@@ -152,7 +157,11 @@ const row = z.object({
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   mail: mailCard.optional(), revision: id.optional(),
   card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
-    items: z.array(preparedItem) }).optional(),
+    items: z.array(preparedItem), replies: replyContext.optional() }).optional(),
+  refresh: z.discriminatedUnion('status', [
+    z.object({ status: z.literal('working') }),
+    z.object({ status: z.literal('failed'), message: z.string().max(300) }),
+  ]).optional(),
   notice: z.string().max(300).optional(), detail: z.string().max(300).optional(), result: result.optional(),
 });
 export const automaticArchive = z.object({
@@ -181,11 +190,14 @@ export const submission = z.strictObject({
   selected: z.array(checklistId).max(10),
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
+export const refresh = skip.extend({ revision: id });
 export const revision = z.strictObject({ revision: id, proposal });
+export const refreshedRevision = revision.extend({ refreshId: id });
 export const deckRpc = {
   deckFolders: { input: z.null(), output: catalog },
   deckRead: { input: z.null(), output: view },
   deckStart: { input: mailbox, output: view },
   deckSubmit: { input: submission, output: view },
   deckSkip: { input: skip, output: view },
+  deckRefresh: { input: refresh, output: view },
 };

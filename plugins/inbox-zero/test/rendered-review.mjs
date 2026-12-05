@@ -30,6 +30,7 @@ const script = fileURLToPath(import.meta.url);
 const pkg = fileURLToPath(new URL('../', import.meta.url));
 const senderRouting = process.argv.includes('--sender-routing');
 const contextualUnsubscribe = process.argv.includes('--contextual-unsubscribe');
+const contextRefresh = process.argv.includes('--context-refresh');
 const contactAddress = process.argv.includes('--contact-address');
 const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
@@ -318,7 +319,20 @@ async function agent() {
             }
             if (evidence.context) assert.doesNotMatch(evidence.context.text, /https:|SYNTHETIC_LINK_TOKEN/);
           }
-          await tool(bridge, 'inbox_review_card', proposal);
+          const refresh = /^Context refresh \(data\): (.+)$/m.exec(prompt);
+          if (refresh) {
+            const { refreshId, revision, prior } = JSON.parse(refresh[1]);
+            const replies = JSON.parse(/^Verified direct Fastmail replies and drafts \(data\): (.+)$/m.exec(prompt)[1]);
+            assert.equal(conversationId, 'T3');
+            assert.match(prior.items.find(item => item.type === 'draft').body, /room key/);
+            if (replies.sent.length) {
+              assert.equal(replies.sent[0].id, 'Mexternal');
+              proposal.context = 'The sent reply covers the room key. The completed introduction project contains the arrival details. The meeting transcript could not be checked.';
+              proposal.items = [];
+              await tool(bridge, 'inbox_review_refreshed_card', { refreshId, revision, proposal });
+              text = 'I found the sent reply.';
+            } else text = 'Synthetic interrupted refresh.';
+          } else await tool(bridge, 'inbox_review_card', proposal);
         } else if (prompt.endsWith('Refresh the unsubscribe option.')) {
           const diagnostic = await tool(bridge, 'inbox_review_unsubscribe_evidence', { diagnosticsOnly: true });
           assert.deepEqual(JSON.parse(diagnostic.content[0].text), { status: 'available', context: null });
@@ -382,6 +396,7 @@ async function renderedReview() {
   const effects = join(root, 'effects.jsonl');
   const releasePage = join(root, 'release-review-page');
   const aliasVerified = join(root, 'alias-verified');
+  const externalReply = join(root, 'external-reply');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
@@ -552,8 +567,10 @@ export default bb => {
         contactSaved = true;
         return { state: 'confirmed' };
       },
-      inboxZeroReplySource: input => ({ source: { ...original(rows[2]), identity: source(input).identity, correspondent: sender.address } }),
-      inboxZeroReplyTrace: () => ({ drafts: [], sent: [], incomplete: false }),
+      inboxZeroReplySource: input => ({ source: { ...original(rowById.get(input.emailId)), identity: source(input).identity, correspondent: sender.address } }),
+      inboxZeroReplyTrace: async input => ({ drafts: [], incomplete: false,
+        sent: input.emailId === 'M3' && await stat(${JSON.stringify(externalReply)}).catch(() => undefined)
+          ? [original({ emailId: 'Mexternal', conversationId: 'Tsent', subject: 'Re: ' + subjects[2] })] : [] }),
       inboxZeroReplyDraft: async input => {
         await effect('draft', input);
         draftSaved = true;
@@ -883,6 +900,38 @@ export default bb => {
     await deck.getByText('The checklist was updated in the conversation.').waitFor();
     await deck.getByText('Preview reply draft').press('Enter');
     await deck.getByText(/We will collect the room key/).waitFor();
+    if (contextRefresh) {
+      const current = async () => (await readSession()).conversations.find(row => row.conversationId === 'T3');
+      const before = await current();
+      const writesBefore = await readFile(effects, 'utf8');
+      const refresh = deck.getByRole('button', { name: 'Refresh context', exact: true });
+      const apply = deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true });
+      await refresh.press('Enter');
+      await status.filter({ hasText: 'Refreshing context…' }).waitFor();
+      assert.ok(await apply.isDisabled());
+      await deck.getByRole('alert').filter({ hasText: 'The updated checklist could not be prepared.' }).waitFor();
+      assert.ok(await apply.isDisabled());
+      assert.equal((await current()).revision, before.revision);
+      await page.screenshot({ path: join(artifacts, 'context-refresh-error-desktop.png') });
+      await writeFile(externalReply, '');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await refresh.press('Enter');
+      await status.filter({ hasText: 'Refreshing context…' }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'context-refresh-running-narrow.png') });
+      await deck.getByText('Context refreshed. Review the updated checklist.').waitFor();
+      await deck.getByRole('link', { name: 'Sent reply: Re: ' + fixtures.subjects[2] }).waitFor();
+      await deck.getByText(/completed introduction project/).waitFor();
+      assert.equal(await deck.getByText('Preview reply draft').count(), 0);
+      const after = await current();
+      assert.notEqual(after.revision, before.revision);
+      assert.equal(after.threadId, before.threadId);
+      assert.equal(after.card.items.some(row => row.type === 'draft'), false);
+      assert.equal(await readFile(effects, 'utf8'), writesBefore);
+      assert.deepEqual(errors, []);
+      await page.screenshot({ path: join(artifacts, 'context-refresh-ready-narrow.png') });
+      console.log('Rendered synthetic context refresh passed. Screenshots: ' + artifacts);
+      return;
+    }
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: join(artifacts, 'review-chat-narrow.png') });
     // Stay narrow: a layout change remounts the panel, and a remount after the mailbox is clear starts a new pass.

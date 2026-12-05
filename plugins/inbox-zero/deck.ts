@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import type { automaticArchive, deckRpc, mailbox, Proposal, revision, skip, submission, View } from './deck-contract.ts';
+import type { automaticArchive, mailbox, Proposal, refresh, refreshedRevision, ReplyContext, revision, skip, submission, View } from './deck-contract.ts';
 import { preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
@@ -11,11 +11,16 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
 type Result = { status: 'done' | 'needs_you'; archiveHeld?: true; archiveState?: 'confirmed' | 'unconfirmed' | 'partial' | 'not_run'; sentence: string; items: ItemResult[]; automatic?: string };
+type Preparation = { source: MailSnapshot; contact?: ContactProof; replies: ReplyContext };
+type RefreshRequest = { id: string; requestedAt: number };
+type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
+  { status: 'sent'; preparation: Preparation; emailIds: string[] })) | { status: 'failed'; message: string };
 type Conversation = {
   conversationId: string; subject: string; emailIds: string[]; status: Status; round: number;
   startingIds?: string[]; screened?: number; moved?: number;
   threadId?: string; prep?: 'pending' | 'sent'; prompts?: number;
   source?: MailSnapshot; archiveAction?: ArchiveAction; contact?: ContactProof; candidateIds?: string[];
+  replies?: ReplyContext; refresh?: ContextRefresh;
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
   apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true };
   approvedRequestId?: string; result?: Result; archiveThread?: true; notice?: string; detail?: string;
@@ -54,6 +59,7 @@ export type DeckPorts = {
 export class DeckError extends Error {}
 
 const lookAhead = 2;
+const refreshTimeout = 5 * 60_000;
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
 const isOpen = (item: Conversation) => openStatuses.includes(item.status);
 const changedNotice = 'The email or related mail changed. Review prepared the card again.';
@@ -145,11 +151,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           ...(item.proposal.sender ? { sender: item.proposal.sender } : {}),
           ...(item.proposal.area ? { area: item.proposal.area } : {}),
           ...(item.proposal.project ? { project: item.proposal.project } : {}),
+          ...(item.replies ? { replies: item.replies } : {}),
           items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, item }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
               ...(item.type === 'custom' && item.operation.kind === 'follow_up' ? { blocksArchive: item.operation.blocksArchive } : {}),
               ...(preview ? { preview } : {}), ...(action ? { action } : {}) })),
         } } : {}),
+        ...(item.refresh ? { refresh: item.refresh.status === 'failed' ? item.refresh : { status: 'working' as const } } : {}),
         ...(item.result && item.revision ? { revision: item.revision } : {}),
         ...(item.notice ? { notice: item.notice } : {}),
         ...(item.detail ? { detail: item.detail } : {}),
@@ -158,9 +166,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     } };
   }
 
-  const target = (session: Session, item: Conversation): MailTarget => ({
+  const target = (session: Session, item: Conversation, emailIds = item.emailIds): MailTarget => ({
     accountId: session.mailbox.accountId, mailboxId: session.mailbox.mailboxId, conversationId: item.conversationId,
-    emailIds: item.emailIds, anchorId: item.emailIds.at(-1)!,
+    emailIds, anchorId: emailIds.at(-1)!,
   });
   const candidates = (session: Session, item: Conversation) => item.source
     // Subject and sender only: Review does not read the body for cards.
@@ -171,7 +179,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     item.status = 'preparing';
     item.prep = 'pending';
     item.notice = notice;
-    for (const key of ['source', 'contact', 'candidateIds', 'proposal', 'items', 'revision', 'apply'] as const) delete item[key];
+    for (const key of ['source', 'contact', 'replies', 'candidateIds', 'proposal', 'items', 'revision', 'apply', 'refresh'] as const) delete item[key];
   }
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
@@ -179,7 +187,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     item.emailIds = emailIds;
     if (!emailIds.length) {
       item.status = 'moved';
-      for (const key of ['source', 'proposal', 'items', 'revision', 'apply', 'notice'] as const) delete item[key];
+      for (const key of ['source', 'proposal', 'items', 'revision', 'apply', 'notice', 'refresh'] as const) delete item[key];
     }
   }
   function diagnose(session: Session, item: Conversation, stage: string, reason: string, outcome: 'blocked' | 'uncertain', emailId = item.emailIds[0]) {
@@ -245,7 +253,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return;
       }
       const item = lookup(session, input.conversationId);
-      if (session.phase !== 'active' || item?.status !== 'ready' || item.revision !== input.revision || !item.items || verifying.has(input.revision))
+      if (session.phase !== 'active' || item?.status !== 'ready' || item.revision !== input.revision || !item.items || item.refresh || verifying.has(input.revision))
         throw new DeckError('This card changed. Review the current checklist before applying it.');
       if (item.emailIds.some(emailId => store.held?.(session.mailbox.accountId, emailId)))
         throw new DeckError('An earlier review is holding this archive for a pending follow-up. Open its email thread.');
@@ -269,29 +277,51 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const session = state.session;
       const item = session?.id === input.sessionId ? lookup(session, input.conversationId) : undefined;
       if (!session || !item || !isOpen(item)) throw new DeckError('This email is no longer waiting for review.');
+      if (item.refresh && item.refresh.status !== 'failed') throw new DeckError('Wait for the context refresh to finish before skipping.');
       session.conversations = [...session.conversations.filter(row => row !== item), item];
     });
     wake();
     return view();
   }
 
-  async function verify(threadId: string, sessionId: string, conversationId: string, value: Proposal, revision?: string) {
+  function refreshCard(input: z.infer<typeof refresh>) {
+    edit(input.sessionId, input.conversationId, (item, session) => {
+      if (currentOf(session) !== item.conversationId || item.revision !== input.revision || !item.threadId || !item.proposal ||
+          verifying.has(input.revision)) throw new DeckError('This card changed. Read the current checklist before refreshing it.');
+      if (item.refresh && item.refresh.status !== 'failed') return;
+      item.refresh = { status: 'queued', id: randomUUID(), requestedAt: Date.now() };
+      delete item.notice;
+    });
+    wake();
+    return view();
+  }
+
+  async function verify(threadId: string, sessionId: string, conversationId: string, value: Proposal, revision?: string, refreshId?: string) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
     const expected = revision ? 'ready' : 'preparing';
-    if (!item?.source || item.status !== expected || (revision && item.revision !== revision) ||
-        (item.threadId && item.threadId !== threadId) || !await ports.matches(threadId, sessionId, conversationId))
-      throw new DeckError(revision ? 'This revision does not match the current card. Read it again.' : 'This thread does not have an active preparation.');
+    const requested = item?.refresh;
+    const refreshing = requested?.status === 'sent' && requested.id === refreshId ? requested : undefined;
+    // Owner corrections already in flight may finish before a queued refresh is dispatched.
+    const matchesCard = (current: Conversation) => current.status === expected && current.revision === revision &&
+      (refreshId ? current.refresh?.status === 'sent' && current.refresh.id === refreshId
+        : !current.refresh || current.refresh.status === 'queued');
+    const source = refreshing?.preparation.source ?? item?.source;
+    if (!item || !source || !matchesCard(item) || (item.threadId && item.threadId !== threadId))
+      throw new DeckError(revision ? 'This revision is no longer available for this update. Read the current card.' : 'This thread does not have an active preparation.');
     const nextRevision = randomUUID();
     const lock = revision ?? sessionId + '/' + conversationId;
     if (verifying.has(lock)) throw new DeckError('This checklist is already being verified.');
     verifying.add(lock);
     try {
-      const mail = target(session, item);
-      const items = await ports.review.prepare(mail, item.source, value, item.contact);
+      if (!await ports.matches(threadId, sessionId, conversationId)) throw new DeckError('This is not the current review thread.');
+      const mail = target(session, item, refreshing?.emailIds);
+      const contact = refreshing ? refreshing.preparation.contact : item.contact;
+      const replies = refreshing?.preparation.replies ?? item.replies;
+      const items = await ports.review.prepare(mail, source, value, contact, replies);
       const customRows = items.filter(row => row.type === 'custom');
       if (customRows.length) {
-        const decisions = await ports.validateCustom?.(session.projectId, nextRevision, mail, item.source, customRows);
+        const decisions = await ports.validateCustom?.(session.projectId, nextRevision, mail, source, customRows);
         for (const row of customRows) {
           row.validation = decisions?.get(row.id) ?? 'unavailable';
           if (row.validation !== 'verified') {
@@ -301,18 +331,23 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           }
         }
       }
-      const sender = value.sender && value.sender.address.toLowerCase() === item.source.mail.sender?.toLowerCase() ? value.sender : undefined;
-      return edit(sessionId, conversationId, (current) => {
-        if (current.status !== expected || !isDeepStrictEqual(current.source, item.source) ||
-            (revision && current.revision !== revision))
+      const sender = value.sender && value.sender.address.toLowerCase() === source.mail.sender?.toLowerCase() ? value.sender : undefined;
+      return edit(sessionId, conversationId, (current, session) => {
+        if (session.phase !== 'active' || !matchesCard(current) || !isDeepStrictEqual(current.source, item.source))
           throw new DeckError('This card changed. Read it again.');
+        if (refreshing) {
+          applyMembership(current, refreshing.emailIds);
+          Object.assign(current, { source, contact, replies });
+          current.subject = source.mail.message.subject;
+          delete current.refresh;
+        }
         current.threadId = threadId;
         current.proposal = { ...value, sender };
         current.items = items;
         current.revision = nextRevision;
         current.status = 'ready';
         delete current.prep;
-        if (revision) current.notice = 'The checklist was updated in the conversation.';
+        if (revision) current.notice = refreshing ? 'Context refreshed. Review the updated checklist.' : 'The checklist was updated in the conversation.';
         return { saved: true, revision: current.revision,
           items: items.map(({ id, label, available, problem }) => ({ id, label, available, ...(problem ? { problem } : {}) })) };
       });
@@ -324,6 +359,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     verify(threadId, identity.inboxReviewSession, identity.inboxReviewConversation, value);
   const revise = (threadId: string, identity: { inboxReviewSession: string; inboxReviewConversation: string }, input: z.infer<typeof revision>) =>
     verify(threadId, identity.inboxReviewSession, identity.inboxReviewConversation, input.proposal, input.revision);
+  const finishRefresh = (threadId: string, identity: { inboxReviewSession: string; inboxReviewConversation: string }, input: z.infer<typeof refreshedRevision>) =>
+    verify(threadId, identity.inboxReviewSession, identity.inboxReviewConversation, input.proposal, input.revision, input.refreshId);
 
   async function relatedOriginal(threadId: string, sessionId: string, conversationId: string, emailId: string) {
     const session = live(sessionId);
@@ -641,6 +678,18 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return parenting.done;
   }
 
+  async function preparation(session: Session, mail: MailTarget, source: MailSnapshot): Promise<Preparation> {
+    const [contact, replies] = await Promise.all([
+      session.skill === 'screener-triage' && source.mail.sender
+        ? ports.review.readContactProof(session.mailbox.accountId, source).catch(() => {
+          ports.diagnose('prepare_contact', 'unavailable');
+          return undefined;
+        }) : undefined,
+      ports.review.readReplyContext(mail, source),
+    ]);
+    return { source, contact, replies };
+  }
+
   async function launch(session: Session, initial: Conversation) {
     let item = initial;
     let stage = 'membership';
@@ -662,15 +711,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }
         throw error;
       }
-      const contact = session.skill === 'screener-triage' && source.mail.sender
-        ? await ports.review.readContactProof(session.mailbox.accountId, source).catch(() => {
-          ports.diagnose('prepare_contact', 'unavailable');
-          return undefined;
-        }) : undefined;
       stage = 'card_context';
+      const context = await preparation(session, target(session, item), source);
       const related = edit(session.id, item.conversationId, (live, current) => {
         if (live.status !== 'preparing') throw new DeckError('Preparation changed.');
-        Object.assign(live, { source, subject: source.mail.message.subject, ...(contact ? { contact } : {}) });
+        Object.assign(live, context, { subject: source.mail.message.subject });
         const found = candidates(current, live);
         live.candidateIds = found.map(row => row.emailId);
         // Record the dispatch before sending so a restart never sends it twice.
@@ -678,7 +723,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         live.prompts = (live.prompts ?? 0) + 1;
         return found;
       });
-      const prompt = preparePrompt(session.skill, session.mailbox.accountId, session.folder, item.conversationId, item.emailIds, related);
+      const prompt = preparePrompt(session.skill, session.mailbox.accountId, session.folder, item.conversationId, item.emailIds, related, context.replies);
       stage = 'thread_lookup';
       const existing = item.threadId ?? await ports.find(session.projectId, session.id, item.conversationId);
       if (existing) {
@@ -729,6 +774,53 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
     if (host.busy || host.pending.length) return;
     block('Preparation ended without a card. Open the thread to see what happened.', host.failed ? 'thread_failed' : 'card_missing');
+  }
+
+  function refreshFailed(session: Session, item: Conversation, request: RefreshRequest, reason: string, message: string) {
+    const current = read().session;
+    const active = current?.id === session.id ? lookup(current, item.conversationId)?.refresh : undefined;
+    if (!active || active.status === 'failed' || active.id !== request.id || disposed) return;
+    diagnose(session, item, 'context_refresh', reason, 'blocked');
+    edit(session.id, item.conversationId, live => { live.refresh = { status: 'failed', message }; });
+  }
+
+  async function refreshContext(session: Session, item: Conversation) {
+    const request = item.refresh;
+    if (!request || request.status === 'failed') return;
+    if (Date.now() - request.requestedAt >= refreshTimeout) {
+      refreshFailed(session, item, request, 'timeout', 'Refreshing context took too long. Try Refresh context again.');
+      return;
+    }
+    const threadId = item.threadId!;
+    try {
+      const host = await ports.state(threadId);
+      if (request.status === 'sent') {
+        if (host.archived || !host.busy && !host.pending.length && !verifying.has(item.revision!))
+          refreshFailed(session, item, request, host.failed ? 'thread_failed' : 'card_missing',
+            'The updated checklist could not be prepared. Open the conversation or try Refresh context again.');
+        return;
+      }
+      if (!host.archived && (host.busy || host.pending.length) || verifying.has(item.revision!)) return;
+      const emailIds = await members(session, item);
+      const mail = target(session, item, emailIds);
+      const context = emailIds.length ? await preparation(session, mail, await ports.review.readMail(mail)) : undefined;
+      if (!await ports.matches(threadId, session.id, item.conversationId) || !await ports.reopen(threadId))
+        throw new ReviewCheckError('context_refresh', 'thread_unverified');
+      const prompt = edit(session.id, item.conversationId, (live, current) => {
+        if (currentOf(current) !== item.conversationId || live.refresh?.status !== 'queued' || live.refresh.id !== request.id ||
+            !live.revision || verifying.has(live.revision)) return;
+        if (!context) return applyMembership(live, emailIds);
+        const related = candidates(current, { ...live, source: context.source });
+        live.candidateIds = related.map(row => row.emailId);
+        live.refresh = { ...request, status: 'sent', preparation: context, emailIds };
+        return preparePrompt(session.skill, session.mailbox.accountId, session.folder, item.conversationId, emailIds, related,
+          context.replies, { refreshId: request.id, revision: live.revision, prior: live.proposal! });
+      });
+      if (prompt) await ports.send(threadId, prompt);
+    } catch (error) {
+      refreshFailed(session, item, request, error instanceof ReviewCheckError ? error.reason : 'unavailable',
+        'Could not refresh this email’s context. Check the conversation and try Refresh context again.');
+    }
   }
 
   // Apply -----------------------------------------------------------------
@@ -876,6 +968,12 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     if (!session || disposed) return;
     if (session.phase === 'active') {
       scanFolder(session);
+      const current = lookup(session, currentOf(session) ?? '');
+      if (current?.refresh && current.refresh.status !== 'failed' && !launches.has(current.conversationId)) {
+        const refreshSession = session;
+        const run = refreshContext(refreshSession, current).finally(() => { launches.delete(current.conversationId); });
+        launches.set(current.conversationId, run);
+      }
       if (ports.cleanup && rules?.sessionId !== session.id) loadRules(session);
       else screenAhead(session);
       for (const item of windowOf(session)) {
@@ -904,7 +1002,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     return working;
   }
 
-  return { view, start, submit, skip: skipCard, publish, revise, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp,
+  return { view, start, submit, skip: skipCard, refresh: refreshCard, publish, revise, finishRefresh, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp,
     async dispose() {
       disposed = true;
       halt();

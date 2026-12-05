@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { personLinks } from 'bb-plugin-gtd/action-text-parser';
-import { bodyUnavailable, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal } from './deck-contract.ts';
+import { personLinks, splitContextLinks } from 'bb-plugin-gtd/action-text-parser';
+import { bodyUnavailable, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 import { conversation } from './folder-review.ts';
 import { completedText, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState } from './review-items.ts';
@@ -29,7 +29,8 @@ const inventory = z.object({
 const change = z.object({ outcome: z.enum(['saved_locally_pending_sync', 'unchanged', 'not_saved', 'uncertain']),
   reason: z.string().optional() });
 const replySource = z.object({ source: z.object({ identity: hash, receivedAt: original.shape.receivedAt, correspondent: z.email() }) });
-const replyTrace = z.object({ drafts: z.array(z.unknown()), sent: z.array(z.unknown()), incomplete: z.boolean() });
+const replyMessage = mailCard.shape.message;
+const replyTrace = z.object({ drafts: z.array(replyMessage).max(10), sent: z.array(replyMessage).max(10), incomplete: z.boolean() });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 const group = z.object({ name: z.string() });
 const contextCatalog = z.object({ source: z.string(), names: z.array(z.string()), colors: z.record(z.string(), z.string()).optional() });
@@ -123,6 +124,25 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     return { sources, mail: card.data };
   }
 
+  async function traceReply(read: Call, anchor: MailSnapshot['sources'][number]) {
+    const input = { accountId: anchor.accountId, emailId: anchor.emailId };
+    const { source: reply } = await read('inboxZeroReplySource', input, replySource);
+    if (reply.identity !== anchor.identity) throw new Stop('The email changed.', true);
+    return read('inboxZeroReplyTrace', { ...input, identity: anchor.identity, since: reply.receivedAt }, replyTrace);
+  }
+
+  async function readReplyContext(target: MailTarget, snapshot: MailSnapshot): Promise<ReplyContext> {
+    try {
+      const anchor = snapshot.sources.find(row => row.emailId === target.anchorId)!;
+      const { drafts, sent, incomplete } = await traceReply(verificationMail, anchor);
+      if (incomplete) diagnose('prepare_reply_context', 'partial');
+      return { status: incomplete ? 'partial' : 'checked', drafts, sent };
+    } catch {
+      diagnose('prepare_reply_context', 'unavailable');
+      return { status: 'unavailable', drafts: [], sent: [] };
+    }
+  }
+
   async function checkGtd(read: Call, items: ChecklistItem[]) {
     const targets = items.flatMap(item => item.type === 'project' ? [item.area] : item.type === 'action' ? [item.target] :
       item.type === 'custom' && item.operation.kind === 'link_conversation' ? [item.operation.project] :
@@ -176,7 +196,8 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   };
 
   /** Verify each proposed row while the card is prepared. Unverified rows are shown but cannot be selected. */
-  async function prepare(target: MailTarget, snapshot: MailSnapshot, proposal: Proposal, contact?: ContactProof): Promise<PreparedItem[]> {
+  async function prepare(target: MailTarget, snapshot: MailSnapshot, proposal: Proposal, contact?: ContactProof,
+    replies?: ReplyContext): Promise<PreparedItem[]> {
     const read: Call = (method, input, schema) => reviewCheck(method, () => verificationGtd(method, input, schema));
     const proposed = [...proposal.items];
     const hasRoute = proposed.some(item => item.type === 'route');
@@ -223,6 +244,12 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         } else if (item.type === 'draft') {
           const action = prepared.find(row => row.type === 'action');
           if (!action?.available) unavailable('Needs the GTD action.');
+          else {
+            const trace = replies ?? await readReplyContext(target, snapshot);
+            if (trace.sent.length) unavailable('A reply was already sent for this email.');
+            else if (trace.drafts.length) unavailable('A reply draft already exists for this email.');
+            else if (trace.status !== 'checked') unavailable('Existing Fastmail replies and drafts could not be fully checked.');
+          }
         } else if (item.type === 'contact') {
           if (!contact) unavailable('Fastmail Contacts could not be checked.');
           else if (contact.contact) unavailable('The sender is already a Fastmail contact.');
@@ -278,7 +305,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     }
     row.action!.people = await verifiedPeople(read, item);
     const actions = await read('readNoteActions', reference(item.target), noteActions);
-    if (actions.actions.some(action => action.text === (row.type === 'custom' ? exactActionText(item) : actionText(item)))) {
+    if (actions.actions.some(action => sameAction(action.text, item))) {
       row.available = false;
       row.problem = 'This action already exists.';
     }
@@ -317,10 +344,11 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   }
 
   const exactActionText = (item: Action) => actionText(item) + (item.context ? ' [[Contexts/' + item.context + ']]' : '');
+  const sameAction = (text: string, item: Action) => splitContextLinks(text).body === actionText(item);
   async function saveAction(owner: ReturnType<typeof reference>, item: Action, signal: AbortSignal) {
     const expected = exactActionText(item);
     const before = await gtd('readNoteActions', owner, noteActions);
-    if (before.actions.some(entry => entry.text === expected)) throw new Stop('This action already exists.', true);
+    if (before.actions.some(entry => sameAction(entry.text, item))) throw new Stop('This action already exists.', true);
     signal.throwIfAborted();
     const result = await gtd('changeNoteAction', { ...owner, operationId: randomUUID(),
       change: { operation: 'add', text: actionText(item), version: before.version, contexts: item.context ? [item.context] : [] },
@@ -355,7 +383,12 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     let active: PreparedItem | undefined;
     let archiveHeld = false;
     let archived = 0;
+    const ensureNoReply = async () => {
+      const trace = await traceReply(mail, anchor);
+      if (trace.incomplete || trace.sent.length || trace.drafts.length) throw new Stop('A reply or draft already exists, or the check was incomplete. Check Fastmail.', true);
+    };
     try {
+      if (ordered.some(row => row.type === 'draft')) await ensureNoReply();
       for (const row of ordered) {
         active = row;
         stage = row.type;
@@ -379,10 +412,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           done(row, 'Added to ' + (owner.kind === 'project' && ordered.some(entry => entry.type === 'project') ? 'the new project' : item.target.title) + '.');
         } else if (item.type === 'draft') {
           if (!owner || line === undefined) throw new Stop('The draft needs the GTD action.', true);
-          const { source: reply } = await mail('inboxZeroReplySource', replyAnchor, replySource);
-          if (reply.identity !== anchor.identity) throw new Stop('The email changed.', true);
-          const trace = await mail('inboxZeroReplyTrace', { ...replyAnchor, identity: anchor.identity, since: reply.receivedAt }, replyTrace);
-          if (trace.incomplete || trace.sent.length || trace.drafts.length) throw new Stop('A reply or draft already exists. Check Fastmail.', true);
+          await ensureNoReply();
           const result = await write(() => mail('inboxZeroReplyDraft', { ...replyAnchor, identity: anchor.identity, body: item.body },
             z.object({ confirmedDraftId: mailId.nullable(), outcome: z.enum(['confirmed', 'not_dispatched', 'uncertain']) })));
           if (result.outcome !== 'confirmed' || !result.confirmedDraftId) throw new Stop('The draft could not be confirmed. Check Fastmail Drafts before trying again.');
@@ -488,5 +518,5 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     }
   }
 
-  return { readMail, readRelated, readContactProof, unsubscribeEvidence: items.unsubscribeEvidence, prepare, execute };
+  return { readMail, readRelated, readContactProof, readReplyContext, unsubscribeEvidence: items.unsubscribeEvidence, prepare, execute };
 }

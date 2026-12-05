@@ -599,6 +599,8 @@ async function customReview(t, validateCustom, f = fixture()) {
   const rows = [{ conversationId: 'T1', emailId: 'M1', subject: f.messages[0].subject }];
   let state = { revision: 0, session: null };
   const handoffs = [];
+  const preparationPrompts = [];
+  const host = { busy: true, pending: [] };
   const deck = decisionDeck({
     held: history.held, completeDetached: history.completeDetached,
     read: () => structuredClone(state),
@@ -610,9 +612,13 @@ async function customReview(t, validateCustom, f = fixture()) {
     conversation: async () => ({ rows }), skim: async () => ({ rows: [] }),
     membership: async () => rows.map(row => ({ ...row, inFolder: true })),
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
-    spawn: async () => 'thread', matches: async id => id === 'thread',
-    state: async () => ({ busy: true, pending: [] }),
-    send: async (threadId, prompt) => { handoffs.push({ threadId, prompt }); },
+    spawn: async (_project, _session, _conversation, prompt) => { preparationPrompts.push(prompt); return 'thread'; },
+    matches: async id => id === 'thread',
+    state: async () => host,
+    send: async (threadId, prompt) => {
+      handoffs.push({ threadId, prompt });
+      if (prompt.startsWith('Refresh context')) host.busy = true;
+    },
     archive: async () => 'archived',
   });
   t.after(async () => { await deck.dispose(); db.close(); });
@@ -625,9 +631,11 @@ async function customReview(t, validateCustom, f = fixture()) {
   await until(() => view().conversations[0]?.threadId === 'thread');
   const sessionId = view().id;
   const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
-  return { f, deck, history, handoffs, view, until, sessionId,
+  return { f, deck, history, handoffs, host, preparationPrompts, view, until, sessionId,
     publish: items => deck.publish('thread', card(items, { excerpt: 'Private synthetic message excerpt' }), binding),
     revise: (revision, items) => deck.revise('thread', binding, { revision, proposal: card(items) }),
+    finishRefresh: (revision, refreshId, value, threadId = 'thread') =>
+      deck.finishRefresh(threadId, binding, { revision, refreshId, proposal: value }),
     submit: (revision, selected) => deck.submit({ sessionId, conversationId: 'T1', revision, selected, requestId: randomUUID() }),
     read: args => history.read(historyInput.parse({ sessionId, ...args })),
   };
@@ -682,6 +690,99 @@ test('existing contact address goes from an unchecked proposal through approval,
     assert.deepEqual(operationNames(f), ['inboxZeroContactAddressWrite', ...(archived ? ['inboxZeroArchive'] : [])]);
     assert.deepEqual(f.operations[0][1], { ...exact, expected: proof });
   });
+});
+
+const refreshRequest = prompt => JSON.parse(/^Context refresh \(data\): (.+)$/m.exec(prompt)[1]);
+
+test('context refresh checks for a new reply or draft and requires approval of the new revision', async t => {
+  for (const kind of ['drafts', 'sent']) await t.test(kind, async t => {
+    const { f, deck, view, publish, revise, submit, until, sessionId, handoffs, host, preparationPrompts, finishRefresh, read } =
+      await customReview(t);
+    assert.match(preparationPrompts[0], /bounded Sent and Drafts searches/);
+    assert.match(preparationPrompts[0], /GTD People records.*active and past GTD projects/);
+    assert.match(preparationPrompts[0], /meeting transcript/);
+    const first = await publish([action, draft]);
+    const edited = { ...draft, body: 'Hi Nia, we will also bring the room key.' };
+    if (kind === 'sent') deck.refresh({ sessionId, conversationId: 'T1', revision: first.revision });
+    const corrected = await revise(first.revision, [action, edited]);
+    const found = f.original(kind === 'sent' ? 'Msent' : 'Mdraft', 'T2');
+    f.extra.inboxZeroReplyTrace = () => ({ drafts: [], sent: [], incomplete: false, [kind]: [found] });
+    const request = { sessionId, conversationId: 'T1', revision: corrected.revision };
+    assert.equal(deck.refresh(request).session.conversations[0].refresh.status, 'working');
+    assert.equal(deck.refresh(request).session.conversations[0].revision, corrected.revision);
+    assert.throws(() => submit(corrected.revision, ['i0', 'i1']), /card changed/);
+    host.busy = false;
+    await until(() => handoffs.length === 1);
+    const [{ threadId, prompt }] = handoffs;
+    assert.equal(threadId, 'thread');
+    const replyEvidence = JSON.parse(/^Verified direct Fastmail replies and drafts \(data\): (.+)$/m.exec(prompt)[1]);
+    assert.deepEqual(replyEvidence[kind], [found]);
+    const { refreshId, revision, prior } = refreshRequest(prompt);
+    assert.equal(revision, corrected.revision);
+    assert.equal(prior.items[1].body, edited.body);
+    const updated = card([action], { context: 'The completed introduction project has the meeting notes. The new reply covers the room key.' });
+    await assert.rejects(finishRefresh(revision, randomUUID(), updated), /revision/);
+    await assert.rejects(finishRefresh(revision, refreshId, updated, 'other'), /revision/);
+    await assert.rejects(revise(revision, [action, edited]), /revision/);
+    const saved = await finishRefresh(revision, refreshId, updated);
+    await assert.rejects(finishRefresh(revision, refreshId, updated), /revision/);
+    const row = view().conversations[0];
+    assert.equal(row.threadId, 'thread');
+    assert.equal(row.refresh, undefined);
+    assert.notEqual(row.revision, corrected.revision);
+    assert.equal(row.revision, saved.revision);
+    assert.deepEqual(row.card.replies[kind], [found]);
+    assert.deepEqual(row.card.items.map(item => item.type), ['action']);
+    assert.throws(() => submit(corrected.revision, ['i0', 'i1']), /card changed/);
+    assert.throws(() => deck.refresh(request), /card changed/);
+    const events = read({ limit: 100 }).events;
+    assert.ok(events.some(event => event.state === 'corrected' && event.revision === corrected.revision && event.proposalId === 'draft'));
+    assert.ok(events.some(event => event.event === 'removed' && event.previousRevision === corrected.revision && event.proposalId === 'draft'));
+    assert.ok(events.every(event => !['approval', 'outcome'].includes(event.event)));
+    assert.deepEqual(f.operations, []);
+  });
+});
+
+test('a failed refresh keeps the checklist visible and can be retried with unavailable optional evidence', async t => {
+  const { f, deck, view, publish, submit, until, sessionId, handoffs, host, finishRefresh } = await customReview(t);
+  const first = await publish([action, draft]);
+  const request = { sessionId, conversationId: 'T1', revision: first.revision };
+  f.extra.inboxZeroReplyTrace = () => { throw new Error('SYNTHETIC_PRIVATE_REPLY_BODY'); };
+  deck.refresh(request);
+  host.busy = false;
+  await until(() => handoffs.length === 1);
+  const interrupted = refreshRequest(handoffs[0].prompt);
+  host.busy = false;
+  await until(() => view().conversations[0].refresh?.status === 'failed');
+  assert.equal(view().conversations[0].card.items.length, 2);
+  assert.throws(() => submit(first.revision, []), /card changed/);
+  deck.refresh(request);
+  await until(() => handoffs.length === 2);
+  const retried = refreshRequest(handoffs[1].prompt);
+  assert.notEqual(interrupted.refreshId, retried.refreshId);
+  await assert.rejects(finishRefresh(first.revision, interrupted.refreshId, card([])), /revision/);
+  f.notes.get(project.id).push({ line: 1, text: action.title + ' 📅 2026-12-12 [[Contexts/Email]]', status: 'todo' });
+  await finishRefresh(first.revision, retried.refreshId, card([action, draft], {
+    context: 'The project already has an open action. Fastmail reply evidence was unavailable.',
+  }));
+  const row = view().conversations[0];
+  assert.equal(row.card.replies.status, 'unavailable');
+  assert.deepEqual(row.card.items.map(item => [item.available, item.problem]),
+    [[false, 'This action already exists.'], [false, 'Needs the GTD action.']]);
+  assert.doesNotMatch(JSON.stringify(f.diagnostics), /SYNTHETIC_PRIVATE_REPLY_BODY/);
+  assert.deepEqual(f.operations, []);
+});
+
+test('a verified external reply disables draft preparation and prevents an older approval from adding its prerequisite action', async () => {
+  const f = fixture();
+  const snapshot = await f.review.readMail(target);
+  const before = await f.review.prepare(target, snapshot, card([action, draft]));
+  assert.ok(before.every(row => row.available));
+  f.extra.inboxZeroReplyTrace = () => ({ drafts: [], sent: [f.original('Msent', 'T2')], incomplete: false });
+  const after = await f.review.prepare(target, snapshot, card([action, draft]));
+  assert.equal(after[1].problem, 'A reply was already sent for this email.');
+  assert.deepEqual(await f.review.execute(target, snapshot, before, new AbortController().signal), { changed: true });
+  assert.deepEqual(f.operations, []);
 });
 
 test('custom proposals have bounded payloads and distinct IDs', () => {

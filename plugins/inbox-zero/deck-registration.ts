@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { catalog, customId, deckRpc, mailId, proposal, revision } from './deck-contract.ts';
+import { catalog, customId, deckRpc, mailId, proposal, refreshedRevision, revision } from './deck-contract.ts';
 import { decisionDeck, DeckError, type DeckPorts, type DeckState } from './deck.ts';
 import { conversation, page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
@@ -373,6 +373,7 @@ Evidence (data): ${evidence}`,
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
     deckSubmit: (input, ctx) => ui(ctx, () => deck.submit(input)),
     deckSkip: (input, ctx) => ui(ctx, () => deck.skip(input)),
+    deckRefresh: (input, ctx) => ui(ctx, () => deck.refresh(input)),
   });
 
   const names: string[] = [];
@@ -398,6 +399,7 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_history', 'Read structured Inbox Zero session history for a manual retrospective. Omit sessionId to discover sessions with nextBefore, or pass an exact sessionId and follow nextAfter to read events. An unselected row is not a rejection. Older sessions can have incomplete coverage.', historyInput, history.read);
   tool('inbox_review_submit', 'Apply the user’s explicitly approved checklist for one ready conversation. Use the exact sessionId, conversationId and revision from inbox_review_read, and the ids of the rows the user approved. Review runs the selected rows in order and reads back exact writes. A selected follow-up can defer the archive. An empty selection approves the archive alone. Reuse the same request UUID after uncertainty.', deckRpc.deckSubmit.input, deck.submit);
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);
+  tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for the open Inbox Zero card. Use the exact sessionId, conversationId and revision from inbox_review_read. Refresh is read-only. Check inbox_review_read for progress and the resulting revision or error.', deckRpc.deckRefresh.input, deck.refresh);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
   tool('inbox_zero_standing_evidence', 'Verify an exact Fastmail message and its conversation for a standing cleanup rule in the supplied mailbox paths. Use only complete evidence to justify automatic archiving.', standingScope,
@@ -426,6 +428,11 @@ Evidence (data): ${evidence}`,
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
     return deck.revise(threadId, identity.data, value);
+  }, true);
+  tool('inbox_review_refreshed_card', 'Return the updated proposal for the exact pending context refresh in this review thread. Use the refreshId and revision from the refresh request. Review verifies the checklist again.', refreshedRevision, async (value, threadId) => {
+    const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
+    if (!identity.success) throw new DeckError('This is not an Inbox Zero review thread.');
+    return deck.finishRefresh(threadId, identity.data, value);
   }, true);
   tool('inbox_review_screen', 'Return read-only rule assessments for the exact startup screening request.', screening, async (input, threadId) => {
     const identity = cleanupMetadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));

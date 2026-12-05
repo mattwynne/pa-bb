@@ -73,6 +73,7 @@ function harness(cleanup, { plain = false } = {}) {
         return { text: 'The supplier confirmed AC-724 shipped.' };
       },
       readContactProof: async () => undefined,
+      readReplyContext: async () => ({ status: 'checked', sent: [], drafts: [] }),
       prepare: async (_target, _source, value) => value.items.map((item, index) => ({ id: 'i' + index, type: item.type, item,
         label: 'Synthetic ' + item.type, detail: 'Synthetic detail', recommended: item.recommended, available: true })),
       execute: async (target, _current, selected, signal) => {

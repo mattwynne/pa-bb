@@ -37,6 +37,7 @@ function setup(world) {
         total: emailIds.length, context: [], incomplete: false,
       } }),
       readContactProof: async () => undefined,
+      readReplyContext: async () => ({ status: 'checked', sent: [], drafts: [] }),
       prepare: async (_target, _source, value) => value.items.map((item, index) => ({ id: 'i' + index, type: item.type, item,
         label: item.type === 'action' ? 'Add GTD action' : 'Add sender to Fastmail Contacts', detail: item.title ?? 'Synthetic sender',
         recommended: item.recommended, available: true })),

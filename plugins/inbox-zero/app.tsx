@@ -20,6 +20,8 @@ function statusLine(session: Session, current: Row | undefined): { text: string;
   const has = (value: Session['activity'][number]) => activity.includes(value);
   if (phase === 'switching') return { text: 'Finishing the current write before switching mailboxes…', working: true };
   if (phase === 'clear') return { text: folder + ' is clear. Review checks for new mail when you open it again.', working: false };
+  if (current?.refresh?.status === 'working') return { text: 'Refreshing context…', working: true };
+  if (current?.refresh?.status === 'failed') return { text: 'Context refresh needs attention.', working: false };
   if (current) return { text: has('applying') ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.', working: has('applying') };
   // The panel shows the email whose card is being prepared.
   if (waitingRow(session)) return { text: 'Preparing this card…', working: true };
@@ -217,11 +219,14 @@ function ReviewPanel() {
         <section aria-label="Current email" className="deck-conversation deck-card">
           <h2 ref={heading} tabIndex={-1}><bdi>{current.subject || '(No subject)'}</bdi></h2>
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
-          <ReviewCard key={current.revision} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
+          <ReviewCard key={current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
             selected={selected} select={ids => setSelection({ revision: current.revision!, ids })} busy={busy || readError}
             apply={() => apply({ ...current, revision: current.revision! }, selected)}
             skip={() => void perform('Skipping…', () => rpc.call('deckSkip', { sessionId: session.id, conversationId: current.conversationId }),
-              'Could not skip this email. Try again.')} />
+              'Could not skip this email. Try again.')}
+            refresh={() => void perform('Refreshing context…', () => rpc.call('deckRefresh', {
+              sessionId: session.id, conversationId: current.conversationId, revision: current.revision!,
+            }), 'The refresh request could not be confirmed. Check the card and try Refresh context again.')} />
         </section>
         {current.threadId && <ConversationChat key={current.threadId} threadId={current.threadId} />}
       </> : session.phase !== 'active' || needsYou > 0 && !working

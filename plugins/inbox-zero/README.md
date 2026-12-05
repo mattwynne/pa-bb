@@ -24,9 +24,11 @@ A selected judgment-based follow-up goes to the email's existing BB thread and a
 
 Open **Ask or change something** below the card to ask questions or request changes in the email's thread. The agent updates the card, and you approve it with the checklist.
 
+Preparation checks for relevant Sent mail, existing drafts, People records, GTD projects and actions, and linked reference material. Use **Refresh context** after sending a reply, saving a draft or updating an action outside Review. The same conversation gathers current evidence using the previous checklist and your corrections. Apply is available on the updated checklist once refresh finishes. If refresh fails, the previous checklist stays visible while you retry or skip.
+
 In the BB plugin log, filter by `stage=review_cleanup_…`, `stage=prepare_…` or `stage=checklist_…` to see the failed check, its reason and outcome. The session ID and opaque message value correlate entries for the same message within one plugin run.
 
-Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit` and `inbox_review_skip` for the same operations. Only choose a mailbox or apply a checklist at the user's request.
+Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_skip` and `inbox_review_refresh` for the same operations. Use the displayed session, conversation and revision when requesting a refresh, then read the card to see its progress or new revision. Choose a mailbox, refresh context or apply a checklist at the user's request.
 
 ### Manual session history
 
