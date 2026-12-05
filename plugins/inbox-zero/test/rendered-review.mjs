@@ -39,6 +39,10 @@ const nextProject = ref('project', fixtures.nextProject);
 const replyUrl = 'https://example.com/message';
 const excerpt = 'Can you confirm the details for our visit? [Quoted email text](https://example.com/quoted)';
 const consentAction = 'Sign [Example consent form](https://example.com/form) and send the PDF back to [[People/Alex Example]]';
+const customRows = ['Check the venue’s availability', 'Check whether the venue has a loading area'].map((effect, index) => ({
+  type: 'custom', id: '6b9fb8b2-d45b-42ba-8b7b-af1697de888' + index, evidenceIds: ['M2'],
+  operation: { kind: 'follow_up', intent: 'investigate', target: 'Synthetic venue', effect, blocksArchive: index === 0 },
+}));
 const example = index => ({
   context: [
     `A reply arrived. [Read the reply](${replyUrl})`,
@@ -54,6 +58,7 @@ const example = index => ({
     ...(index === 3 ? [{ type: 'draft', title: 'Confirm arrival and the loading entrance', recommended: true,
       body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' }] : []),
     ...(index === 1 ? [{ type: 'unsubscribe' }] : []),
+    ...(index === 2 ? customRows : []),
   ],
 });
 
@@ -182,6 +187,14 @@ async function checkStates({ page, base, artifacts }) {
     const list = page.getByRole('region', { name: 'Results' });
     await list.getByText('Archived the email. Unsubscribe: Finish on the website.').waitFor();
     await list.getByText('7 archived automatically by standing rules').waitFor();
+    snapshot = { ...snapshot, conversations: [...snapshot.conversations, row('Tpending', 'Venue follow-up', {
+      status: 'needs_you', result: { status: 'needs_you', archiveHeld: true,
+        sentence: 'Archive is waiting for the approved follow-up.',
+        items: [{ id: customRows[0].id, label: customRows[0].operation.effect, status: 'pending',
+          sentence: 'Waiting for follow-up in the email thread.' }] },
+    })] };
+    await list.getByText('Pending', { exact: true }).waitFor();
+    await list.getByText('Archive is waiting for the approved follow-up.', { exact: true }).waitFor();
     await shot('state-results');
     await shot('state-results', false);
     await page.getByRole('tab', { name: 'Review' }).press('Enter');
@@ -254,7 +267,16 @@ async function agent() {
         const preparation = /Fastmail evidence \(data\): (\{[^\n]+\})/.exec(prompt);
         const screening = /Call inbox_review_screen with requestId ([\da-f-]+)/.exec(prompt);
         let text = 'Synthetic review ready.';
-        if (screening) {
+        if (prompt.includes('Independently validate each candidate')) {
+          const revision = /^Revision: ([\da-f-]+)$/m.exec(prompt)[1];
+          const rows = JSON.parse(prompt.split('Candidates (data): ').at(-1));
+          const verdicts = { revision, decisions: rows.map(row => ({ rowId: row.id, verdict: 'verified' })) };
+          await assert.rejects(tool(bridge, 'inbox_review_validation_result', verdicts), /evidence read/);
+          await assert.rejects(tool(bridge, 'inbox_review_validation_evidence', { revision, emailId: 'M1' }), /outside/);
+          const evidence = await tool(bridge, 'inbox_review_validation_evidence', { revision, emailId: 'M2' });
+          assert.equal(JSON.parse(evidence.content[0].text).text, excerpt);
+          await tool(bridge, 'inbox_review_validation_result', verdicts);
+        } else if (screening) {
           const { candidates } = JSON.parse(prompt.split('Evidence (data): ').at(-1));
           await delay(1600);
           await tool(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: candidates.map(({ row }) =>
@@ -281,6 +303,13 @@ async function agent() {
           const read = await tool(bridge, 'inbox_review_read', {});
           const { current, conversations } = JSON.parse(read.content[0].text).session;
           const { revision } = conversations.find(row => row.conversationId === current);
+          const historical = await tool(bridge, 'inbox_review_history', { sessionId: JSON.parse(read.content[0].text).session.id, limit: 100 });
+          const events = JSON.parse(historical.content[0].text).events;
+          assert.equal(events.filter(row => row.event === 'validated' && customRows.some(custom => custom.id === row.proposalId) &&
+            row.state === 'verified').length, 2);
+          assert.equal(events.filter(row => row.event === 'approval' && customRows.some(custom => custom.id === row.proposalId) &&
+            row.state === 'unselected').length, 2);
+          assert.doesNotMatch(JSON.stringify(events), /volunteers arrive|read the reply/i);
           const proposal = example(3);
           proposal.items[1].body += ' We will collect the room key at the front desk.';
           await tool(bridge, 'inbox_review_revise', { revision, proposal });
@@ -657,6 +686,24 @@ export default bb => {
     await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
     await page.getByRole('heading', { name: fixtures.subjects[1] }).waitFor();
     await page.getByText(/^1 of 3 · 1 auto-archived$/).waitFor();
+    // Both independently validated custom controls appear on a real host.
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 960 });
+      const hold = checklist.getByRole('checkbox', { name: customRows[0].operation.effect, exact: true });
+      const other = checklist.getByRole('checkbox', { name: customRows[1].operation.effect, exact: true });
+      assert.equal(await hold.isChecked(), false);
+      assert.equal(await other.isChecked(), false);
+      await hold.press('Space');
+      assert.equal(await other.isChecked(), false);
+      await deck.getByRole('button', { name: 'Apply selected items', exact: true }).waitFor();
+      await deck.getByText('Review holds the archive until follow-up is complete.', { exact: false }).waitFor();
+      assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await page.screenshot({ path: join(artifacts, 'custom-checklist-' + width + '.png') });
+      await hold.press('Space');
+      await other.press('Space');
+      assert.equal(await hold.isChecked(), false);
+      await other.press('Space');
+    }
     // Second card: optional project creation.
     await checklist.getByRole('checkbox', { name: 'Create GTD project' }).press('Space');
     await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');

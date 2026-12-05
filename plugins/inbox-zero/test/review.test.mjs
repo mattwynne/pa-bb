@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { historyInput, historyMigration, reviewHistory } from '../review-history.ts';
 import { setImmediate } from 'node:timers/promises';
 import { decisionDeck } from '../deck.ts';
 import { deckRpc, proposal } from '../deck-contract.ts';
@@ -549,4 +551,184 @@ test('routing to Feed creates the contact with the sender name and covers a sele
   f.outcomes.groups = [{ name: 'Feed' }];
   const [routed] = await f.review.prepare(target, source, card([{ type: 'route', group: 'Paperwork' }]));
   assert.equal(routed.problem, 'The sender is already routed.');
+});
+
+const followUp = (id, effect, blocksArchive = false) => ({
+  type: 'custom', id, evidenceIds: ['M1'],
+  operation: { kind: 'follow_up', intent: 'investigate', target: 'Synthetic venue team', effect, blocksArchive },
+});
+
+async function customReview(t, validateCustom) {
+  const f = fixture();
+  const db = new DatabaseSync(':memory:');
+  db.exec(historyMigration);
+  const history = reviewHistory(db);
+  const rows = [{ conversationId: 'T1', emailId: 'M1', subject: f.messages[0].subject }];
+  let state = { revision: 0, session: null };
+  const handoffs = [];
+  const deck = decisionDeck({
+    held: history.held, completeDetached: history.completeDetached,
+    read: () => structuredClone(state),
+    save(next) { history.record(state.session, next.session); state = structuredClone(next); },
+  }, {
+    review: f.review, diagnose: () => {}, validateCustom,
+    folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
+    page: async () => ({ status: 'page', state: 'fixture', total: 1, rows }),
+    conversation: async () => ({ rows }), skim: async () => ({ rows: [] }),
+    membership: async () => rows.map(row => ({ ...row, inFolder: true })),
+    find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
+    spawn: async () => 'thread', matches: async id => id === 'thread',
+    state: async () => ({ busy: true, pending: [] }),
+    send: async (threadId, prompt) => { handoffs.push({ threadId, prompt }); },
+    archive: async () => 'archived',
+  });
+  t.after(async () => { await deck.dispose(); db.close(); });
+  const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
+  const until = async condition => {
+    for (let attempt = 0; attempt < 30 && !condition(); attempt++) { await deck.wake(); await setImmediate(); }
+    assert.ok(condition(), 'Review reached the expected state');
+  };
+  await deck.start(scope);
+  await until(() => view().conversations[0]?.threadId === 'thread');
+  const sessionId = view().id;
+  const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
+  return { f, deck, history, handoffs, view, until, sessionId,
+    publish: items => deck.publish('thread', card(items, { excerpt: 'Private synthetic message excerpt' }), binding),
+    revise: (revision, items) => deck.revise('thread', binding, { revision, proposal: card(items) }),
+    submit: (revision, selected) => deck.submit({ sessionId, conversationId: 'T1', revision, selected, requestId: randomUUID() }),
+    read: args => history.read(historyInput.parse({ sessionId, ...args })),
+  };
+}
+
+test('custom proposals have bounded payloads and distinct IDs', () => {
+  const row = followUp(randomUUID(), 'Check the venue schedule');
+  assert.throws(() => card([row, row]));
+  assert.throws(() => card([followUp(randomUUID(), 'x'.repeat(261))]));
+  assert.throws(() => card([{ ...row, recommended: true }]));
+  assert.throws(() => card([{ ...row, evidenceIds: ['M1', 'M1'] }]));
+  assert.equal(card([row, followUp(randomUUID(), 'Check the arrival time')]).items.length, 2);
+});
+
+test('two custom rows are approved independently, and a correction invalidates the old revision and verdict', async t => {
+  const checked = [];
+  const exact = { type: 'custom', id: randomUUID(), evidenceIds: ['M1'], operation: { kind: 'link_conversation', project } };
+  const manual = followUp(randomUUID(), 'Check the venue schedule');
+  const scenario = await customReview(t, async (_projectId, revision, mail, _snapshot, rows) => {
+    assert.deepEqual(mail.emailIds, ['M1']);
+    checked.push({ revision, rows: rows.map(row => row.id) });
+    return new Map(rows.map(row => [row.id, row.label === 'Check the other venue schedule' ? 'rejected' : 'verified']));
+  });
+  const { f, view, publish, revise, submit, until, read, handoffs, history, sessionId } = scenario;
+  correspondence(f);
+  const first = await publish([exact, manual]);
+  assert.deepEqual(view().conversations[0].card.items.map(row => [row.id, row.available, row.recommended]),
+    [[exact.id, true, false], [manual.id, true, false]]);
+  const second = await revise(first.revision, [followUp(manual.id, 'Check the other venue schedule'), exact]);
+  assert.notEqual(first.revision, second.revision);
+  assert.deepEqual(checked, [{ revision: first.revision, rows: [exact.id, manual.id] },
+    { revision: second.revision, rows: [manual.id, exact.id] }]);
+  assert.throws(() => submit(first.revision, [exact.id]), /card changed/);
+  assert.throws(() => submit(second.revision, [manual.id]), /cannot be applied/);
+  const readBack = [];
+  const correspondenceRead = f.extra.readCorrespondence;
+  f.extra.readCorrespondence = input => { readBack.push(input.id); return correspondenceRead(input); };
+  submit(second.revision, [exact.id]);
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['addCorrespondence', 'inboxZeroArchive']);
+  assert.deepEqual(readBack, [project.id, project.id], 'exact project read before and after write');
+  assert.deepEqual(handoffs, []);
+
+  const listing = history.read(historyInput.parse({ limit: 1 }));
+  assert.equal(listing.sessions[0].sessionId, sessionId);
+  assert.equal(listing.sessions[0].parentThreadId, 'parent');
+  const events = [];
+  for (let after; ;) {
+    const page = read({ after, limit: 2 });
+    events.push(...page.events);
+    if (page.nextAfter === null) break;
+    after = page.nextAfter;
+  }
+  assert.ok(events.some(row => row.event === 'revised' && row.proposalId === manual.id && row.state === 'corrected' &&
+    row.revision === second.revision && row.previousRevision === first.revision));
+  assert.deepEqual(events.filter(row => row.event === 'approval' && row.proposalId).map(row => [row.proposalId, row.state]),
+    [[manual.id, 'unselected'], [exact.id, 'approved']]);
+  assert.ok(events.some(row => row.event === 'outcome' && row.proposalId === exact.id && row.state === 'done'));
+  assert.doesNotMatch(JSON.stringify(events), /Private synthetic message|Check the other venue|Repair Café|nia@library/);
+});
+
+test('an approved judgment row stays pending in its email thread and holds archive until completion', async t => {
+  const { f, deck, view, publish, submit, until, sessionId, handoffs, history, read } = await customReview(t,
+    async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const blocking = followUp(randomUUID(), 'Check whether the organizer needs an updated schedule', true);
+  const separate = followUp(randomUUID(), 'Check the room setup');
+  const { revision } = await publish([blocking, separate]);
+  assert.deepEqual(handoffs, []);
+  submit(revision, [blocking.id]);
+  await until(() => view().conversations[0]?.result?.archiveHeld);
+  assert.equal(view().conversations[0].result.items[0].status, 'pending');
+  assert.equal(handoffs.length, 1);
+  assert.equal(handoffs[0].threadId, 'thread');
+  assert.ok(handoffs[0].prompt.includes(blocking.id));
+  assert.ok(!handoffs[0].prompt.includes(separate.id));
+  assert.equal(history.held(scope.accountId, 'M1'), true);
+  assert.deepEqual(operationNames(f), []);
+  await assert.rejects(deck.completeFollowUp('another-thread', sessionId, 'T1', revision, blocking.id), /review thread/);
+  await assert.rejects(deck.completeFollowUp('thread', sessionId, 'T1', randomUUID(), blocking.id), /not pending/);
+  await assert.rejects(deck.completeFollowUp('thread', sessionId, 'T1', revision, separate.id), /not pending/);
+  assert.deepEqual(await deck.completeFollowUp('thread', sessionId, 'T1', revision, blocking.id), { recorded: true, archiveQueued: true });
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['inboxZeroArchive']);
+  assert.equal(history.held(scope.accountId, 'M1'), false);
+  assert.deepEqual(read({}).events.filter(row => row.event === 'manual_follow_up').map(row => [row.proposalId, row.state]),
+    [[blocking.id, 'pending'], [blocking.id, 'done']]);
+});
+
+test('switching reviews preserves an archive hold and records later follow-up without writing mail', async t => {
+  const { f, deck, view, publish, submit, until, sessionId, history, read } = await customReview(t,
+    async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const one = followUp(randomUUID(), 'Check catering options', true);
+  const two = followUp(randomUUID(), 'Check accessibility options', true);
+  const { revision } = await publish([one, two]);
+  submit(revision, [one.id, two.id]);
+  await until(() => view().conversations[0]?.result?.archiveHeld);
+  await deck.start({ ...scope, mailboxId: 'earlier' });
+  await until(() => view().id !== sessionId && view().conversations[0]?.status === 'blocked');
+  assert.equal(deck.owns(scope.accountId, 'T1', 'M1'), true);
+  const confirm = id => deck.completeFollowUp('thread', sessionId, 'T1', revision, id);
+  assert.equal((await confirm(one.id)).archiveQueued, false);
+  assert.equal(history.held(scope.accountId, 'M1'), true);
+  assert.equal((await confirm(two.id)).archiveQueued, false);
+  assert.equal(history.held(scope.accountId, 'M1'), false);
+  assert.deepEqual(operationNames(f), []);
+  assert.ok(read({}).events.some(row => row.operation === 'archive' && row.state === 'manual_review_needed'));
+});
+
+test('a custom GTD action captures into its approved existing target and reads back the exact action', async t => {
+  const { f, view, publish, submit, until } = await customReview(t,
+    async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const id = randomUUID();
+  const title = 'Check the loading access';
+  const exact = { type: 'custom', id, evidenceIds: ['M1'],
+    operation: { kind: 'add_action', target: project, title, context: 'Email', due: '2026-12-12' } };
+  const { revision } = await publish([exact, followUp(randomUUID(), 'Check the schedule')]);
+  assert.equal(view().conversations[0].card.items[0].action.target.id, project.id);
+  submit(revision, [exact.id]);
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['changeNoteAction', 'inboxZeroArchive']);
+  assert.equal(f.operations[0][1].id, project.id);
+  assert.deepEqual(f.notes.get(project.id).map(row => row.text), [title + ' 📅 2026-12-12 [[Contexts/Email]]']);
+});
+
+test('a completed follow-up cannot release the archive after the approved GTD action changes', async t => {
+  const { f, deck, view, publish, submit, until, sessionId } = await customReview(t,
+    async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const pending = followUp(randomUUID(), 'Check the room setup', true);
+  const { revision } = await publish([action, pending]);
+  submit(revision, ['i0', pending.id]);
+  await until(() => view().conversations[0]?.result?.archiveHeld);
+  f.notes.get(project.id)[0].text = 'Unrelated change';
+  await deck.completeFollowUp('thread', sessionId, 'T1', revision, pending.id);
+  await until(() => view().conversations[0]?.result?.sentence === 'The archive could not be confirmed. Check Fastmail.');
+  assert.deepEqual(operationNames(f), ['changeNoteAction']);
+  assert.equal(view().conversations[0].result.archiveHeld, true);
 });

@@ -8,7 +8,7 @@ Review verifies each conversation's starting messages and screens them against t
 
 Each conversation has its own Personal thread with the normal BB provider and tools. The threads are grouped under an **Inbox Zero Review** thread in the sidebar. Archiving that thread or an email's thread does not stop the review: Review reopens a thread when it needs it again.
 
-Each card is a checklist of typed rows that Review has verified:
+Each card can include these typed rows:
 
 - **GTD**: create a project, add an action (Area or project, context, due date), save a reply draft that marks the action In progress, or link the conversation to a project's correspondence.
 - **Fastmail Contacts**: add the sender, or route the sender to the Paperwork or Feed contact group.
@@ -18,11 +18,21 @@ Each card is a checklist of typed rows that Review has verified:
 
 Rows are verified against the provider while the card is prepared. Rows Review could not verify are shown with the reason and cannot be selected. The apply button states what happens, for example **Apply 2 items and archive**. Review checks the email, its folder membership and related mail once, just before writing. If anything changed, it prepares the card again and says why. It then runs the selected rows in order, reads back each effect, and archives the reviewed messages. **Results** shows each row as done or needing you. A row that might have taken effect is never repeated automatically. **Skip** moves a card to the end of the review.
 
+Custom rows start unchecked and each has its own approval. A separate validator reads the exact email evidence and checks the target, supported operation, and displayed effect before a row can be selected. Revising the card requires fresh validation and approval. Review can add an exact GTD action or link the conversation to a verified project and read back the result.
+
+A selected judgment-based follow-up goes to the email's existing BB thread and appears as **Pending** in Results. If the row requires completion before archiving, Review holds the archive. Confirm completion in that thread so the agent can record it using `inbox_review_complete_follow_up`. Review checks the mail again before a deferred archive in the same session. If the mailbox review has since changed or the original mail changed, check the original and resolve the archive manually.
+
 Open **Ask or change something** below the card to ask questions or request changes in the email's thread. The agent updates the card, and you approve it with the checklist.
 
 In the BB plugin log, filter by `stage=review_cleanup_…`, `stage=prepare_…` or `stage=checklist_…` to see the failed check, its reason and outcome. The session ID and opaque message value correlate entries for the same message within one plugin run.
 
 Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit` and `inbox_review_skip` for the same operations. Only choose a mailbox or apply a checklist at the user's request.
+
+### Manual session history
+
+The installed `inbox-zero-retro` skill can discover `inbox_review_history` through connected Inbox Zero tools. Call it without a session ID to list recorded sessions and their parent threads, newest first. Pass `nextBefore` as `before` for the next list page. Pass the exact `sessionId` to read events in order, and pass `nextAfter` as `after` while it is present. Use the conversation, email and BB thread references to inspect an individual case when permission and context allow.
+
+Events describe saved proposals, revisions, validation, selection, outcomes and follow-up by row identity and operation category. An unselected row was left unchecked. Session history excludes raw email and draft text, attachment contents, credentials and free-text proposal details. Coverage begins when this feature observes a session. For earlier activity, use the retrospective skill's thread-based fallback. Retrospectives run on request.
 
 See the [iteration 005 spec](docs/iterations/005-one-review/spec.md) for the approval and recovery behavior. After building Inbox Zero, `node test/rendered-review.mjs` exercises synthetic data in disposable BB. Make Playwright available to Node and set `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` to the installed BB app and Chrome executable.
 

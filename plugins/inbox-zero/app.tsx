@@ -10,7 +10,7 @@ import './deck.css';
 type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
-const resultLabels: Record<string, string> = { done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved', not_run: 'Not run' };
+const resultLabels: Record<string, string> = { done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved', not_run: 'Not run', pending: 'Pending' };
 const tabKey = 'inbox-zero-review-tab';
 const finished = (row: Row) => ['done', 'needs_you', 'blocked', 'moved'].includes(row.status) && !row.result?.automatic;
 

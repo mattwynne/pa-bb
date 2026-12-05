@@ -34,6 +34,26 @@ const googleCalendar = z.strictObject({ provider: z.literal('google'), account: 
   query: calendarText.optional(), window: window.optional() }).describe('The Google Calendar of a connected Google account.');
 const response = z.enum(['accepted', 'tentative', 'declined']);
 
+const correspondenceItem = z.strictObject({ type: z.literal('correspondence'), ...recommended, project: projectTarget });
+const actionFields = {
+  title: singleLine, target: gtdTarget, context: singleLine.max(240).optional(), due: z.iso.date().optional(),
+};
+export const customId = z.uuid();
+export const customItem = z.strictObject({
+  type: z.literal('custom'), id: customId, recommended: z.literal(false).default(false),
+  evidenceIds: z.array(mailId).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
+  operation: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('link_conversation'), project: projectTarget }),
+    z.strictObject({ kind: z.literal('add_action'), ...actionFields }),
+    z.strictObject({
+      kind: z.literal('follow_up'), intent: z.enum(['investigate', 'prepare_reply', 'prepare_update', 'coordinate']),
+      target: singleLine.max(160), effect: singleLine.max(260), blocksArchive: z.boolean(),
+    }),
+  ]),
+}).describe('A distinct unchecked custom row. Preserve its UUID when correcting the same proposal.');
+export type CustomItem = z.infer<typeof customItem>;
+export const checklistId = z.union([z.string().regex(/^i[0-9]$/), customId]);
+
 export const checklistItem = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('project'), ...recommended, area: areaTarget, title: projectTitle,
     expectedId: z.string().min(1).max(1024) }).describe('Create a GTD project in the verified Area.'),
@@ -46,8 +66,7 @@ export const checklistItem = z.discriminatedUnion('type', [
     .describe('Save a Fastmail reply draft. Requires the action item. The draft is never sent.'),
   z.strictObject({ type: z.literal('contact'), ...recommended })
     .describe('Add the exact sender address to Fastmail Contacts.'),
-  z.strictObject({ type: z.literal('correspondence'), ...recommended, project: projectTarget })
-    .describe('Link this conversation to an existing GTD project’s correspondence.'),
+  correspondenceItem.describe('Link this conversation to an existing GTD project’s correspondence.'),
   z.strictObject({ type: z.literal('route'), ...recommended, group: z.enum(['Paperwork', 'Feed']) })
     .describe('Add the sender to the Paperwork or Feed contact group, creating the contact if needed.'),
   z.strictObject({ type: z.literal('unsubscribe'), ...recommended })
@@ -63,11 +82,12 @@ export const checklistItem = z.discriminatedUnion('type', [
     eventId: calendarId.describe('For Google, the event ID; an iCalendar UID ending in @google.com gives it without that suffix.'),
     response })
     .describe('Answer an invitation from the account that was actually invited, including Gmail invitations read in Fastmail.'),
+  customItem,
 ]);
 export type ChecklistItem = z.infer<typeof checklistItem>;
 export type ItemType = ChecklistItem['type'];
 // Rows run in this order when they are selected together, followed by the archive.
-export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'correspondence', 'contact', 'route', 'event', 'invitation', 'unsubscribe'];
+export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'correspondence', 'contact', 'route', 'event', 'invitation', 'unsubscribe', 'custom'];
 
 export const proposal = z.strictObject({
   context: instruction.max(1100),
@@ -79,9 +99,9 @@ export const proposal = z.strictObject({
   area: areaTarget.optional(),
   project: projectTarget.optional(),
   items: z.array(checklistItem).max(8).default([]),
-}).refine(value => new Set(value.items.map(item => item.type)).size === value.items.length &&
+}).refine(value => new Set(value.items.map(item => item.type === 'custom' ? item.id : item.type)).size === value.items.length &&
   (!value.items.some(item => item.type === 'draft') || value.items.some(item => item.type === 'action')),
-'Propose each item type at most once, and include the action with a reply draft.');
+'Use distinct custom row IDs, one row per typed action, and include the action with a reply draft.');
 export type Proposal = z.infer<typeof proposal>;
 
 // Reasons Fastmail gives when it cannot read a body as text. Standing rules use them; cards do not read bodies.
@@ -100,18 +120,18 @@ export const actionDisplay = z.object({
     href: z.string().regex(/^\/plugins\/gtd\/people\/[A-Za-z0-9_-]{1,12000}$/) })).max(20),
 });
 export type ActionDisplay = z.infer<typeof actionDisplay>;
-export const itemStatus = z.enum(['done', 'needs_you', 'not_run']);
+export const itemStatus = z.enum(['done', 'needs_you', 'not_run', 'pending']);
 const preparedItem = z.object({
-  id: z.string().regex(/^i[0-9]$/), type: z.string(), label: z.string().max(300), detail: z.string().max(600),
+  id: checklistId, type: z.string(), label: z.string().max(300), detail: z.string().max(600),
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
-  requires: z.string().optional(), preview: z.string().max(6000).optional(),
+  blocksArchive: z.boolean().optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
   action: actionDisplay.optional(),
 });
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
   items: z.array(z.object({ id: z.string(), label: z.string(), status: itemStatus, sentence: z.string().max(400) })),
-  automatic: z.string().max(400).optional(),
+  automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
 });
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
@@ -144,7 +164,7 @@ const view = z.object({
 export type View = z.output<typeof view>;
 export const submission = z.strictObject({
   sessionId: id, conversationId: mailId, requestId: id, revision: id,
-  selected: z.array(z.string().regex(/^i[0-9]$/)).max(10),
+  selected: z.array(checklistId).max(10),
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
 export const revision = z.strictObject({ revision: id, proposal });

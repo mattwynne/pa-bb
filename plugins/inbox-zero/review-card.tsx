@@ -101,6 +101,7 @@ export function ReviewCard({ row, selected, select, busy, apply, skip }: {
     // Clearing a row also clears the rows that depend on it.
     ? selected.filter(id => id !== item.id && card.items.find(other => other.id === id)?.requires !== item.type)
     : [...selected, item.id]);
+  const hold = card.items.some(item => item.blocksArchive && isOn(item));
   const draft = card.items.find(item => item.preview && isOn(item));
   return <>
     <Email mail={row.mail} sender={card.sender} excerpt={card.excerpt} />
@@ -123,10 +124,10 @@ export function ReviewCard({ row, selected, select, busy, apply, skip }: {
         <blockquote className="deck-draft">{draft.preview}</blockquote>
       </details>}
       <div className="deck-controls">
-        <button className="deck-primary" disabled={busy} onClick={apply}>{applyLabel(selected.length, row.emailCount)}</button>
+        <button className="deck-primary" disabled={busy} onClick={apply}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
         <button disabled={busy} onClick={skip}>Skip</button>
       </div>
-      <p className="deck-muted deck-small">Review runs the checked items in order, confirms each one, then archives the reviewed {row.emailCount === 1 ? 'email' : 'emails'}. Skip moves this email to the end.</p>
+      <p className="deck-muted deck-small">{hold ? 'Review holds the archive until follow-up is complete.' : 'Review runs the checked items, then archives the reviewed mail.'} Skip moves this email to the end.</p>
     </div>
   </>;
 }
