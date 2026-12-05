@@ -4,7 +4,7 @@ import { contextualPathBlocked, exactSenderSite, inspectPage, isWebsiteOperation
 import type { PageReview } from './page-review-contract.ts';
 import { keepsHostedFields, keepsHostedPath, type HostedRoute } from './provider-web.ts';
 import { manualGuidance, type Result } from './unsubscribe.ts';
-import { httpsTarget, isRedirect, sameOriginRedirect, WebFailure, type WebRequest, type WebResponse } from './web.ts';
+import { httpsTarget, isRedirect, maxHttpsTargetLength, sameOriginRedirect, WebFailure, type WebRequest, type WebResponse } from './web.ts';
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
 type Failure = (stage: string, category: string) => void;
@@ -12,8 +12,13 @@ type Form = Extract<ReturnType<typeof inspectPage>, { kind: 'form' }>;
 type Review = {
   recipient?: string; nativeApproval?: boolean; contextual?: boolean; exactWebsiteFormOnly?: boolean; stillReserved?: () => boolean;
   chooseList?: (choice: NonNullable<Form['choice']>) => Promise<AbortSignal | undefined>;
+  recordRedirect?: (destination: URL, previousVisits: number) => void;
+  previousVisits?: number;
 };
 const method = 'reviewed_web';
+export const reviewedVisitLimit = 5;
+export const redirectPending: Result = { status: 'needs_user', method, reason: 'reviewed_redirect_approval_required',
+  guidance: 'BB saved the new destination before visiting it. Ask BB to continue the unsubscribe for this exact message to review that destination.' };
 
 export function reviewTarget(message: Message) {
   const link = message.malformedOneClick ? message.manualListWeb : message.ambiguous ? undefined : message.web;
@@ -90,6 +95,30 @@ function preservedSelectors(expected: URLSearchParams, actual: URLSearchParams) 
     (key !== 'scope' && !listFields.test(normalizeField(key))) || actual.get(key) === value);
 }
 
+const opaque = (value: string) => /^[A-Za-z0-9_.~=-]{12,}$/.test(value) &&
+  (/[0-9A-Z_~=]/.test(value) || /^[a-f]{16,}$/.test(value));
+
+export function redirectDestinationAllowed(next: URL, initial: URL, listId?: string) {
+  if (next.origin === initial.origin || next.href.length > maxHttpsTargetLength || !contextualScopeAllowed(next, listId) ||
+      listScopeIssue(next.searchParams, initial, listId) || !preservedSelectors(initial.searchParams, next.searchParams))
+    return false;
+  if (pathScopeIssue(next, initial, listId)) return false;
+  const path = decodeURIComponent(next.pathname);
+  const sourceList = listPath.exec(decodeURIComponent(initial.pathname))?.[1];
+  if (sourceList && listPath.exec(path)?.[1] !== sourceList) return false;
+  const segments = path.split('/');
+  const endpoint = /^(?:unsubscribe|opt[-_]?out)(?:\.(?:html?|php|aspx?))?$/i;
+  if (!segments.some(part => endpoint.test(part))) return false;
+  const seen = new Set<string>();
+  for (const key of next.searchParams.keys()) {
+    const field = normalizeField(key);
+    if (seen.has(field) || personalFields.test(field)) return false;
+    seen.add(field);
+  }
+  const values = [...next.searchParams].filter(([key]) => !listFields.test(normalizeField(key))).map(([, value]) => value);
+  return [...segments.filter(part => !endpoint.test(part)), ...values].some(opaque);
+}
+
 function websiteOperationIssue(form: Form, initial: URL, current: URL, submitted: URLSearchParams) {
   if (form.method !== 'post' || !form.hiddenWebsiteOperation || form.fields.size !== 1 ||
       [...form.target.searchParams.keys()].some(isWebsiteOperation))
@@ -98,8 +127,6 @@ function websiteOperationIssue(form: Form, initial: URL, current: URL, submitted
   if (current.href !== initial.href || form.target.href !== initial.href) return 'website_action_query_changed';
   // Match the entire URL above. A nontrivial opaque component can live in
   // either the path or query, without relying on a provider's parameter names.
-  const opaque = (value: string) => /^[A-Za-z0-9_.~=-]{12,}$/.test(value) &&
-    (/[0-9A-Z_~=]/.test(value) || /^[a-f]{16,}$/.test(value));
   if (![...decodeURIComponent(initial.pathname).split('/'), ...initial.searchParams.values()].some(opaque))
     return 'website_target_unbound';
   if (new Set(submitted.keys()).size !== submitted.size) return 'duplicate_scope';
@@ -170,14 +197,22 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
     const issue = pathScopeIssue(initial, initial, listId) ?? listScopeIssue(initial.searchParams, initial, listId, hosted);
     if (issue)
       return stopped('reviewed_page_scope_unavailable', 'BB couldn’t tell whether this link was for just this list.', 'needs_user', issue);
+    signal.throwIfAborted();
     let page = await web(url, signal);
     opened = true;
     while (isRedirect(page.status)) {
       const next = page.location && httpsTarget(page.location, url);
-      if (next && next.origin !== url.origin)
+      const visits = (review?.previousVisits ?? 0) + visited.size;
+      if (next && next.origin !== url.origin) {
+        if (review?.recordRedirect && !review.exactWebsiteFormOnly && !hosted && visits < reviewedVisitLimit &&
+            redirectDestinationAllowed(next, initial, listId) && redirectDestinationAllowed(next, url, listId)) {
+          review.recordRedirect(next, visits);
+          return redirectPending;
+        }
         return stopped('reviewed_page_redirect_stopped',
           'The approved site redirected to a different website. BB stopped before visiting it and couldn’t confirm the unsubscribe.');
-      if (review?.exactWebsiteFormOnly || !next || visited.has(next.href) || visited.size >= 5 || pathScopeIssue(next, initial, listId) ||
+      }
+      if (review?.exactWebsiteFormOnly || !next || visited.has(next.href) || visits >= reviewedVisitLimit || pathScopeIssue(next, initial, listId) ||
           (review?.contextual && contextualPathBlocked(next)) ||
           listScopeIssue(next.searchParams, initial, listId, hosted) || !preservedSelectors(initial.searchParams, next.searchParams) ||
           (hosted && (!keepsHostedPath(hosted, initial, next, 'redirect') || next.search !== url.search || next.pathname === url.pathname)))

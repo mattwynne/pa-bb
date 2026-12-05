@@ -5,11 +5,12 @@ import { mailtoRequest, renderMessage, verifyListIdentity, verifyOneClick } from
 import { browserThreads } from './browser-thread.ts';
 import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema,
   unsubscribeMessage, type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
-import { listChoiceApproval, pageReviewApproval, pageReviewRenderer, recoveryApproval, type PageReview } from './page-review-contract.ts';
+import { listChoiceApproval, pageReviewApproval, pageReviewRenderer, recoveryApproval, redirectApproval, type PageReview } from './page-review-contract.ts';
 import { contextualNomination, unsubscribeReviewRpc } from './review-contract.ts';
 import { hostedUnsubscribe, linkCategory } from './provider-web.ts';
-import { completeGhostUnsubscribe, completeReviewedUnsubscribe, contextualScopeAllowed, pageReview, reviewTarget } from './reviewed-web.ts';
-import { httpsTarget, webRequest, type WebRequest } from './web.ts';
+import { completeGhostUnsubscribe, completeReviewedUnsubscribe, contextualScopeAllowed, pageReview, redirectDestinationAllowed,
+  redirectPending, reviewedVisitLimit, reviewTarget } from './reviewed-web.ts';
+import { httpsTarget, maxHttpsTargetLength, webRequest, type WebRequest } from './web.ts';
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
 type ExactMessage = { key: string; message: Message };
@@ -19,13 +20,19 @@ const pending: Result = { status: 'unverified', reason: 'prior_attempt_may_have_
 const pendingPage: Result = { ...pending, method: 'reviewed_web', guidance: manualGuidance };
 const reviewPending: Result = { status: 'needs_user', method: 'reviewed_web', reason: 'page_review_pending' };
 const reviewTtlMs = 10 * 60_000;
-const stoppedEvidence = z.strictObject({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/), oneClickAttempted: z.boolean(),
+const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const stoppedEvidence = z.strictObject({ fingerprint: hashSchema, oneClickAttempted: z.boolean(),
   recordedAt: z.number().int(), revision: z.uuid() });
+const redirectEvidence = z.strictObject({
+  fingerprint: hashSchema, sourceHash: hashSchema, recordedAt: z.number().int(),
+  destination: z.string().min(1).max(maxHttpsTargetLength), previousVisits: z.number().int().min(1).max(reviewedVisitLimit - 1),
+});
 const legacyStoppedReceipt = z.strictObject({
   status: z.literal('unverified'), method: z.literal('reviewed_web'), reason: z.literal('reviewed_form_stopped'),
   guidance: resultSchema.shape.guidance,
 });
-type Receipt = { raw: string; outcome: Result; stopped?: z.infer<typeof stoppedEvidence>; legacyStopped: boolean };
+type Receipt = { raw: string; outcome: Result; stopped?: z.infer<typeof stoppedEvidence>; legacyStopped: boolean;
+  redirect?: z.infer<typeof redirectEvidence> };
 type AttemptEvidence = { oneClickAttempted: boolean };
 const stoppedBeforeForm = (outcome: Result) => outcome.status === 'unverified' && outcome.method === 'reviewed_web' &&
   (outcome.reason === 'reviewed_form_stopped' || outcome.reason === 'reviewed_form_choice_skipped' ||
@@ -46,6 +53,8 @@ const recoveryGuidance = {
   evidence_changed: 'BB could not match the saved recovery evidence to this message and link.',
   prior_submission_possible: 'BB recorded an earlier one-click attempt. Check the subscription directly.',
   scope_unavailable: 'BB could not keep the unsubscribe limited to this recipient and list.',
+  redirect_approval_required: redirectPending.guidance!,
+  redirect_evidence_missing: 'This receipt did not preserve a reviewable redirect destination. BB cannot resume it or repeat the original visit, which may have changed your subscription. Check this list in subscription settings you already trust.',
 };
 
 export default function plugin(bb: BbPluginApi, ports: {
@@ -65,9 +74,9 @@ export default function plugin(bb: BbPluginApi, ports: {
   const save = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ?');
   const replace = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ? AND result = ?');
   const archive = db.prepare('INSERT INTO unsubscribe_recovery_history (recovery, target, previous_result) VALUES (?, ?, ?)');
-  const reserveRecovery = db.transaction((key: string, prior: string, reserved: string, id: string) => {
+  const reserveRecovery = db.transaction((key: string, prior: string, reserved: string, id: string, previousResult: string) => {
     if (replace.run(reserved, key, prior).changes !== 1) return false;
-    archive.run(id, key, prior);
+    archive.run(id, key, previousResult);
     return true;
   });
   const clear = db.prepare('DELETE FROM unsubscribe_receipts WHERE target = ?');
@@ -82,12 +91,12 @@ export default function plugin(bb: BbPluginApi, ports: {
   bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
     reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true), stoppedFormRecovery: z.literal(true),
     legacyStoppedFormRecovery: z.literal('website_approval'), reviewedWebsiteForm: z.literal('exact_target'),
-    contextualReview: z.literal(true), contextualEvidenceDiagnostics: z.literal(true),
+    contextualReview: z.literal(true), contextualEvidenceDiagnostics: z.literal(true), redirectReview: z.literal(true),
     activeAttempts: z.number().int(), pendingPageReviews: z.number().int(), pendingMailtoReviews: z.number().int(),
     pendingBrowserJobs: z.number().int() }) } }, {
     status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const,
       stoppedFormRecovery: true as const, legacyStoppedFormRecovery: 'website_approval' as const, reviewedWebsiteForm: 'exact_target' as const,
-      contextualReview: true as const, contextualEvidenceDiagnostics: true as const,
+      contextualReview: true as const, contextualEvidenceDiagnostics: true as const, redirectReview: true as const,
       activeAttempts, pendingPageReviews: pageReviews.size,
       pendingMailtoReviews: [...mailtoReviews.values()].filter(review => review.expiresAt > Date.now()).length,
       pendingBrowserJobs: browser.activeJobs() }),
@@ -102,10 +111,12 @@ export default function plugin(bb: BbPluginApi, ports: {
     const stored = JSON.parse(row.result);
     const outcome = resultSchema.parse(stored);
     return { raw: row.result, outcome, stopped: stoppedEvidence.safeParse(stored.stopped).data,
+      redirect: outcome.reason === redirectPending.reason ? redirectEvidence.safeParse(stored.redirect).data : undefined,
       legacyStopped: legacyStoppedReceipt.safeParse(stored).success };
   }
   const receipt = (key: string) => readReceipt(key)?.outcome;
   const fingerprint = ({ key, message }: ExactMessage) => createHash('sha256').update(key).update(message.raw).digest('hex');
+  const urlHash = (url: URL) => createHash('sha256').update(url.href).digest('hex');
   type Nomination = z.infer<typeof contextualNomination>;
   function nominatedLink(loaded: ExactMessage, nomination: Pick<Nomination, 'fingerprint' | 'link'>) {
     if (fingerprint(loaded) !== nomination.fingerprint) return;
@@ -122,6 +133,9 @@ export default function plugin(bb: BbPluginApi, ports: {
   }
 
   function recoveryReason(loaded: ExactMessage, prior: Receipt | undefined): keyof typeof recoveryGuidance {
+    if (prior?.outcome.reason === redirectPending.reason)
+      return !prior.redirect ? 'redirect_evidence_missing' : redirectDestination(loaded, prior) ? 'redirect_approval_required' : 'evidence_changed';
+    if (prior?.outcome.reason === 'reviewed_page_redirect_stopped') return 'redirect_evidence_missing';
     if (!prior || !stoppedBeforeForm(prior.outcome)) return 'no_stopped_form';
     const url = reviewTarget(loaded.message);
     if ((!prior.stopped && !prior.legacyStopped) || !url ||
@@ -146,6 +160,15 @@ export default function plugin(bb: BbPluginApi, ports: {
     // verification/marker refusal or explicit fallback responses (404, 405,
     // 410, 415) could lead here for mail advertising one-click.
     return prior.legacyStopped ? 'legacy_approval_required' : 'eligible';
+  }
+
+  function redirectDestination(loaded: ExactMessage, prior: Receipt) {
+    const evidence = prior.redirect;
+    const source = reviewTarget(loaded.message);
+    if (!evidence || !source || evidence.fingerprint !== fingerprint(loaded) || evidence.sourceHash !== urlHash(source)) return;
+    const destination = httpsTarget(evidence.destination);
+    if (destination?.href === evidence.destination && redirectDestinationAllowed(destination, source, loaded.message.listId))
+      return { source, destination, evidence };
   }
 
   function inspectReceipt(loaded: ExactMessage, prior?: Receipt) {
@@ -196,6 +219,7 @@ export default function plugin(bb: BbPluginApi, ports: {
   });
   async function withReceipt(loaded: ExactMessage, signal: AbortSignal, attempt: (stillReserved: () => boolean) => Promise<Result>, options: {
     prior?: Receipt; page?: boolean; evidence?: AttemptEvidence;
+    redirect?: () => Receipt['redirect'];
   } = {}): Promise<Result> {
     const { key } = loaded;
     const reservation = options.page ? pendingPage : pending;
@@ -205,15 +229,20 @@ export default function plugin(bb: BbPluginApi, ports: {
     activeAttempts++;
     try {
       signal.throwIfAborted();
-      admitted = options.prior ? reserveRecovery(key, options.prior.raw, reserved, id) : claim.run(key, reserved).changes === 1;
+      // Consume a redirect checkpoint before the destination request. History
+      // keeps the outcome and never copies the destination's private token.
+      admitted = options.prior ? reserveRecovery(key, options.prior.raw, reserved, id,
+        options.prior.redirect ? JSON.stringify(options.prior.outcome) : options.prior.raw)
+        : claim.run(key, reserved).changes === 1;
       if (!admitted) return receipt(key) ?? reservation;
       const outcome = await attempt(() => readReceipt(key)?.raw === reserved);
       // The existing browser child may complete while its spawn call returns.
       if (outcome.status === 'in_progress') return receipt(key) ?? outcome;
       const stopped = options.evidence && stoppedBeforeForm(outcome) ? { fingerprint: fingerprint(loaded),
         oneClickAttempted: options.evidence.oneClickAttempted, recordedAt: Date.now(), revision: id } : undefined;
-      const saved = JSON.stringify({ ...outcome, stopped });
-      if (options.prior) {
+      const redirect = options.redirect?.();
+      const saved = JSON.stringify({ ...outcome, stopped, redirect });
+      if (options.prior || redirect) {
         // Preserve the replacement and history even if the new visit stopped early.
         if (replace.run(saved, key, reserved).changes !== 1) return receipt(key) ?? reservation;
       } else if (['needs_user', 'unavailable'].includes(outcome.status)) clear.run(key);
@@ -277,8 +306,10 @@ export default function plugin(bb: BbPluginApi, ports: {
   async function askPage(context: PluginAgentToolContext, payload: PageReview) {
     const expiresAt = Date.now() + reviewTtlMs;
     const kind = payload.step?.kind;
-    const approval = kind === 'recovery' ? recoveryApproval : kind === 'list_choice' ? listChoiceApproval : pageReviewApproval;
-    const title = kind === 'recovery' ? 'Visit unsubscribe site again' : kind === 'list_choice' ? 'Confirm the list to unsubscribe from' : 'Review unsubscribe site';
+    const approval = kind === 'redirect' ? redirectApproval : kind === 'recovery' ? recoveryApproval
+      : kind === 'list_choice' ? listChoiceApproval : pageReviewApproval;
+    const title = kind === 'redirect' ? 'Review the new unsubscribe site' : kind === 'recovery' ? 'Visit unsubscribe site again'
+      : kind === 'list_choice' ? 'Confirm the list to unsubscribe from' : 'Review unsubscribe site';
     try {
       const result = await bb.ui.requestInput({
         threadId: context.threadId, rendererId: pageReviewRenderer,
@@ -325,21 +356,60 @@ export default function plugin(bb: BbPluginApi, ports: {
         guidance: 'The unsubscribe details changed while you were reviewing them. Ask BB to check the message again.' };
       const route = fresh.contextual ? undefined : hostedUnsubscribe(url);
       const reviewedRoute = route === 'sendgrid_group' && fresh.message.groupLink !== url.href ? undefined : route;
-      return await withReceipt(fresh, signal, stillReserved => completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal,
+      let redirect: Receipt['redirect'];
+      const fullApproval = !requested.data.originPluginId && !requested.data.retryOfRequestId;
+      const first = await withReceipt(fresh, signal, stillReserved => completeReviewedUnsubscribe(url, fresh.message.listId, web, failure, signal,
         reviewedRoute, {
           recipient: fresh.message.recipient,
-          nativeApproval: !requested.data.originPluginId && !requested.data.retryOfRequestId,
+          nativeApproval: fullApproval,
           contextual: fresh.contextual,
           exactWebsiteFormOnly: Boolean(recovering && stoppedAtWebsiteOperation(recovering.outcome)),
           stillReserved,
+          recordRedirect: fullApproval && !evidence.oneClickAttempted ? (destination, previousVisits) => {
+            redirect = { destination: destination.href, previousVisits, fingerprint: version,
+              sourceHash: urlHash(url), recordedAt: Date.now() };
+          } : undefined,
           chooseList: async choice => {
             if (!await askPage(context, pageReview(fresh.message, url, { kind: 'list_choice', ...choice }))) return;
             const choiceSignal = signalFor(context.signal);
             const current = await load(target, choiceSignal);
             if (!('error' in current) && fingerprint(current) === version && stillReserved()) return choiceSignal;
           },
-        }), { page: true, prior: recovering, evidence });
+        }), { page: true, prior: recovering, evidence, redirect: () => redirect });
+      if (first.reason !== redirectPending.reason) return first;
+      const checkpoint = readReceipt(reviewKey);
+      return checkpoint ? await continueRedirect(context, target, fresh, checkpoint) : first;
     } finally { pageReviews.delete(reviewKey); }
+  }
+
+  async function continueRedirect(context: PluginAgentToolContext, target: Target,
+    loaded: ExactMessage & { contextual: boolean }, prior: Receipt): Promise<Result> {
+    const checkpoint = redirectDestination(loaded, prior);
+    if (!checkpoint || readReceipt(loaded.key)?.raw !== prior.raw)
+      return { ...prior.outcome, guidance: recoveryGuidance.evidence_changed };
+    const { source, destination, evidence } = checkpoint;
+    if (!await askPage(context, pageReview(loaded.message, destination, { kind: 'redirect', sourceHost: source.hostname })))
+      return { ...redirectPending, reason: 'reviewed_redirect_not_approved',
+        guidance: 'BB skipped the new site. Ask BB to continue for this exact message if you want to review the destination again.' };
+    const signal = signalFor(context.signal);
+    const current = await load(target, signal, true);
+    const fresh = 'error' in current ? undefined : withApprovedContext(current);
+    if (!fresh || fresh.contextual !== loaded.contextual || !redirectDestination(fresh, prior))
+      return { ...redirectPending, reason: 'review_evidence_changed', guidance: recoveryGuidance.evidence_changed };
+    const route = hostedUnsubscribe(destination);
+    // A redirect alone cannot establish the independent footer/recipient
+    // evidence required by provider-specific automation.
+    return withReceipt(fresh, signal, stillReserved => completeReviewedUnsubscribe(destination, fresh.message.listId,
+      web, failure, signal, route, {
+        nativeApproval: true, contextual: true, previousVisits: evidence.previousVisits, stillReserved,
+        recipient: fresh.message.recipient,
+        chooseList: async choice => {
+          if (!await askPage(context, pageReview(fresh.message, destination, { kind: 'list_choice', ...choice }))) return;
+          const choiceSignal = signalFor(context.signal);
+          const current = await load(target, choiceSignal, true);
+          if (!('error' in current) && redirectDestination(withApprovedContext(current), prior) && stillReserved()) return choiceSignal;
+        },
+      }), { page: true, prior });
   }
   const verifyIdentity = (message: Message, signal: AbortSignal) =>
     (ports.verifyList ?? verifyListIdentity)(message.raw, signal, undefined, message.signedHeaders);
@@ -461,9 +531,9 @@ export default function plugin(bb: BbPluginApi, ports: {
   bb.agents.registerTool({
     name: 'email_unsubscribe',
     description: 'Unsubscribe from one exact Gmail or Fastmail message with BB review when needed, or inspect the saved outcome and link category without visiting the site.',
-    instructions: 'Use only for an explicit user request for the exact message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or ID. Use receiptOnly to explain a saved outcome or classify the link without visiting it. Set resumeApprovedWebsite only when the user freshly and explicitly asks to continue on the previously approved website for this exact email. BB can reuse a proven approval or show a recovery card. Let the user answer every native card. Do not open, paste, or independently fetch a reviewed message URL. If in_progress, link the existing browser child with @thread:<childThreadId> and wait for BB to deliver its result. Distinguish page_opened from confirmed and request_sent. For review or verification outcomes, use the plain-language guidance and keep technical diagnostics out of the default reply. Do not retry a request that may have taken effect or try another method automatically. If reviewedMailto is present, show its list ID, sending address and destination address. Pass its ID as mailtoReviewId in this thread with the same message and account only after separate, explicit approval to send that email. Follow the email-unsubscribe skill and any active triage workflow.',
+    instructions: 'Use only for an explicit user request for the exact message. Gmail takes the connected mailbox address. Fastmail takes the authenticated JMAP account address or ID. Use receiptOnly to explain a saved outcome or classify the link without visiting it. Set resumeApprovedWebsite only when the user freshly and explicitly asks to continue on the previously approved website for this exact email. A saved redirect can reopen approval for its exact destination. BB can also reuse a proven original website approval in a supported stopped-form recovery. Let the user answer every native card. Do not open, paste, or independently fetch a reviewed message URL. If in_progress, link the existing browser child with @thread:<childThreadId> and wait for BB to deliver its result. Distinguish page_opened from confirmed and request_sent. For review or verification outcomes, use the plain-language guidance and keep technical diagnostics out of the default reply. Do not retry a request that may have taken effect or try another method automatically. If reviewedMailto is present, show its list ID, sending address and destination address. Pass its ID as mailtoReviewId in this thread with the same message and account only after separate, explicit approval to send that email. Follow the email-unsubscribe skill and any active triage workflow.',
     parameters: targetSchema.safeExtend({ mailtoReviewId: mailtoReviewId.optional(),
-      resumeApprovedWebsite: z.literal(true).optional().describe('Continue after a stop when the user explicitly asks to resume on the previously approved website for this exact email.'),
+      resumeApprovedWebsite: z.literal(true).optional().describe('Continue after a stop when the user explicitly asks to resume the unsubscribe for this exact email.'),
       receiptOnly: z.boolean().optional().describe('Read the saved outcome and classify the link. Never visits the site, opens a review or sends mail.') })
       .refine(input => [input.receiptOnly, input.mailtoReviewId, input.resumeApprovedWebsite].filter(Boolean).length <= 1,
         { message: 'Choose one operation for this message.' }),
@@ -485,7 +555,16 @@ export default function plugin(bb: BbPluginApi, ports: {
             (!resumeApprovedWebsite && (recovery === 'eligible' || recovery === 'legacy_approval_required'));
           const fallback = recovery === 'website_approval_required' || (resumeApprovedWebsite && !canRecover && recovery !== 'no_stopped_form')
             ? { ...prior.outcome, guidance: recoveryGuidance[recovery] } : prior.outcome;
-          outcome = canRecover ? await reviewPage(context, target, loaded, fallback, evidence, prior,
+          if (recovery === 'redirect_approval_required' && resumeApprovedWebsite && prior.redirect) {
+            const requested = await interactiveRequest(context, signal);
+            if (!requested || requested.data.originPluginId || requested.data.retryOfRequestId ||
+                !(requested.createdAt > prior.redirect.recordedAt) || pageReviews.has(loaded.key)) outcome = prior.outcome;
+            else {
+              pageReviews.add(loaded.key);
+              try { outcome = await continueRedirect(context, target, loaded, prior); }
+              finally { pageReviews.delete(loaded.key); }
+            }
+          } else outcome = canRecover ? await reviewPage(context, target, loaded, fallback, evidence, prior,
             Boolean(resumeApprovedWebsite && recovery === 'approved_website')) : fallback;
         } else if (resumeApprovedWebsite) {
           outcome = { status: 'needs_user', method: 'reviewed_web', reason: 'review_evidence_missing',

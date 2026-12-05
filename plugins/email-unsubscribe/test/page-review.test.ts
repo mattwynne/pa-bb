@@ -934,7 +934,7 @@ test('recovery approval must match the exact card, fresh message and unchanged r
 
 test('uncertain and accepted requests cannot open a recovery card', async t => {
   for (const previous of [
-    ...['transport', 'reviewed_page_redirect_stopped', 'reviewed_form_confirmation_missing',
+    ...['transport', 'reviewed_form_confirmation_missing',
       'prior_attempt_may_have_run', 'reviewed_form_stopped_other'].map(reason => ({ ...legacyStopped, reason })),
     ...['transport', 'unexpected_post_response'].map(reason => ({ status: 'unverified', method: 'one_click', reason })),
     { status: 'request_sent', method: 'one_click', reason: 'one_click_accepted' },
@@ -1051,6 +1051,26 @@ test('receipt inspection distinguishes direct, unverified and tracking routes wi
 });
 
 const trackingLink = 'https://u12345.ct.sendgrid.net/ls/click?key=SYNTHETIC_LINK_TOKEN';
+const redirectedLink = 'https://lists.example.com/unsubscribe?key=SYNTHETIC_REDIRECT_TOKEN';
+
+test('a tracking redirect to a recognized SendGrid group still needs independent site approval', async t => {
+  const trackedGroup = trackingLink + '&group_id=12';
+  const directGroup = sendGridLink.replace('u12345.ct.sendgrid.net', 'sendgrid.net');
+  const fx = fixture({ link: trackedGroup, post: '', web: async (destination, _signal, body) =>
+    destination.href === trackedGroup ? { status: 302, location: directGroup, html: '' }
+      : { status: 200, html: body ? confirmation : hostedForm } });
+  t.after(fx.close);
+  const pending = fx.call();
+  fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+  const second = await fx.interaction();
+  assert.equal(pageReviewPayload.parse(second.payload).step?.kind, 'redirect');
+  assert.deepEqual(fx.requests, [trackedGroup]);
+  fx.host().behavior.submitInteraction(second.id, 'unsubscribe_at_redirect_destination');
+  assert.equal((await pending).status, 'confirmed');
+  assert.deepEqual(fx.requests, [trackedGroup, directGroup, new URL('/asm/unsubscribe/', directGroup).href]);
+  assert.match(fx.posts[0]!, /(?:^|&)group_id=12&/);
+});
+
 const contextualFooter = (link = trackingLink) =>
   `<h1>Climbing Club monthly newsletter</h1><p>New routes and events for December.</p>
    <p>Visit https://other.example/SYNTHETIC_ADDRESS or refer to SYNTHETIC_<span>LINK_TOKEN</span>.</p>
@@ -1082,7 +1102,6 @@ async function selectContextualRow(fx: ReturnType<typeof fixture>) {
 test('a contextual footer reaches native review and follows only an eligible redirect on the approved origin', async t => {
   for (const [location, expected] of [
     ['/unsubscribe?key=SYNTHETIC_LINK_TOKEN', 'sender_confirmed'],
-    ['https://lists.example.com/unsubscribe?key=SYNTHETIC_LINK_TOKEN', 'reviewed_page_redirect_stopped'],
     ['/preferences?key=SYNTHETIC_LINK_TOKEN', 'reviewed_page_redirect_stopped'],
     ['/checkout?key=SYNTHETIC_LINK_TOKEN', 'reviewed_page_redirect_stopped'],
   ]) await t.test(expected + ' ' + new URL(location!, trackingLink).pathname, async sub => {
@@ -1106,9 +1125,119 @@ test('a contextual footer reaches native review and follows only an eligible red
     assert.equal(result.reason, expected);
     assert.deepEqual(fx.requests, expected === 'sender_confirmed' ? [trackingLink, new URL(location!, trackingLink).href] : [trackingLink]);
     assert.deepEqual(fx.posts, []);
-    if (location?.startsWith('https:')) assert.match(result.guidance, /different website/);
     assert.doesNotMatch(JSON.stringify([inspection, review, result, fx.host().inspection.logEntries]), /SYNTHETIC_|https:/);
   });
+});
+
+test('a reviewed tracking GET saves the destination before a second native approval and never replays the tracker', async t => {
+  for (const mode of ['immediate', 'declined', 'reloaded', 'changed message', 'unverified'] as const) await t.test(mode, async sub => {
+    const fx = fixture({
+      footerOnly: true, post: '', html: contextualFooter(),
+      web: async (destination, _signal, body) => {
+        if (destination.href === trackingLink) return { status: 302, location: redirectedLink + '#discard', html: '' };
+        assert.equal(destination.href, redirectedLink);
+        if (!body) return { status: 200, htmlDocument: true, html: '<form method="post"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button>Unsubscribe</button></form>' };
+        return mode === 'unverified' ? { status: 202, html: '' } : { status: 200, html: confirmation };
+      },
+    });
+    sub.after(fx.close);
+    await selectContextualRow(fx);
+    const original = fx.call();
+    fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+    let card = await fx.interaction();
+    assert.deepEqual(pageReviewPayload.parse(card.payload).step, { kind: 'redirect', sourceHost: new URL(trackingLink).hostname });
+    assert.equal(pageReviewPayload.parse(card.payload).destinationHost, 'lists.example.com');
+    assert.deepEqual(fx.requests, [trackingLink]);
+    assert.equal(fx.saved()[0].redirect.destination, redirectedLink);
+    assert.equal((await fx.call({}, 'thr_other')).reason, 'reviewed_redirect_approval_required');
+    const inspection = await fx.call({ receiptOnly: true });
+    assert.equal(inspection.preflight.recovery, 'redirect_approval_required');
+    assert.doesNotMatch(JSON.stringify([card, inspection]), /https:|SYNTHETIC_/);
+    let pending = original;
+    if (mode === 'declined' || mode === 'reloaded') {
+      if (mode === 'declined') fx.host().behavior.cancelInteraction(card.id);
+      else await fx.reload();
+      assert.equal((await original).reason, 'reviewed_redirect_not_approved');
+      assert.equal((await fx.call()).reason, 'reviewed_redirect_approval_required');
+      fx.newRequest('retry');
+      assert.equal((await fx.call({ resumeApprovedWebsite: true })).reason, 'reviewed_redirect_approval_required');
+      assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+      fx.newRequest();
+      pending = fx.call({ resumeApprovedWebsite: true });
+      card = await fx.interaction();
+      assert.deepEqual(fx.requests, [trackingLink]);
+      if (mode === 'declined') {
+        fx.host().behavior.submitInteraction(card.id, 'unsubscribe'); // The old card's value conveys no authority here.
+        assert.equal((await pending).reason, 'reviewed_redirect_not_approved');
+        assert.deepEqual(fx.requests, [trackingLink]);
+        return;
+      }
+    }
+    if (mode === 'changed message') fx.changeSender();
+    fx.host().behavior.submitInteraction(card.id, 'unsubscribe_at_redirect_destination');
+    const result = await pending;
+    if (mode === 'changed message') {
+      assert.equal(result.reason, 'review_evidence_changed');
+      assert.deepEqual(fx.requests, [trackingLink]);
+      return;
+    }
+    const reason = mode === 'unverified' ? 'reviewed_form_confirmation_missing' : 'website_form_confirmed';
+    assert.equal(result.reason, reason);
+    fx.newRequest();
+    assert.equal((await fx.call({ resumeApprovedWebsite: true })).reason, reason);
+    assert.deepEqual(fx.requests, [trackingLink, redirectedLink, redirectedLink]);
+    assert.deepEqual(fx.posts, ['List-Unsubscribe=One-Click']);
+    assert.doesNotMatch(JSON.stringify([result, fx.saved(), fx.history(), fx.host().inspection.logEntries]), /https:|SYNTHETIC_/);
+  });
+});
+
+test('redirect review rejects unsafe, broader and repeated destinations, including a redirect after form submission', async t => {
+  for (const [location, caseName] of [
+    ['http://lists.example.com/unsubscribe?key=SYNTHETIC_REDIRECT_TOKEN', 'HTTP'],
+    ['https://127.0.0.1/unsubscribe?key=SYNTHETIC_REDIRECT_TOKEN', 'private address'],
+    [redirectedLink + '&scope=all', 'broader scope'],
+    [redirectedLink + '&list=other', 'new list'],
+    [redirectedLink + '&email=reader@example.org', 'address disclosure'],
+    [redirectedLink.replace('/unsubscribe', '/preferences'), 'preferences'],
+    [redirectedLink.replace('/unsubscribe', '/unsubscribe/all'), 'broad path'],
+    [redirectedLink.replace('/unsubscribe', '/track'), 'another tracker'],
+    [redirectedLink, 'second origin change'],
+    [redirectedLink, 'redirect after submit'],
+  ] as const) await t.test(caseName, async sub => {
+    const postRedirect = caseName === 'redirect after submit';
+    const secondRedirect = caseName === 'second origin change';
+    const fx = fixture({ link: trackingLink, post: '', web: async (destination, _signal, body) => {
+      if (destination.href === trackingLink) return { status: 302, location, html: '' };
+      if (postRedirect && !body) return { status: 200, html: approvedForm.replace('<form ', '<form method="post" ') };
+      return { status: 303, location: trackingLink, html: '' };
+    } });
+    sub.after(fx.close);
+    const result = fx.call();
+    fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe');
+    if (secondRedirect || postRedirect)
+      fx.host().behavior.submitInteraction((await fx.interaction()).id, 'unsubscribe_at_redirect_destination');
+    assert.equal((await result).reason, postRedirect ? 'reviewed_form_confirmation_missing' : 'reviewed_page_redirect_stopped');
+    assert.deepEqual(fx.requests, postRedirect ? [trackingLink, redirectedLink, 'https://lists.example.com/remove']
+      : secondRedirect ? [trackingLink, redirectedLink] : [trackingLink]);
+    assert.equal(fx.posts.length, postRedirect ? 1 : 0);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+    assert.doesNotMatch(JSON.stringify(fx.host().inspection.logEntries), /https:|SYNTHETIC_|reader@/);
+  });
+});
+
+test('pre-change redirect receipts cannot re-open either site', async t => {
+  const fx = fixture({ link: trackingLink, post: '' });
+  t.after(fx.close);
+  fx.seed({ status: 'unverified', method: 'reviewed_web', reason: 'reviewed_page_redirect_stopped' });
+  const inspection = await fx.call({ receiptOnly: true });
+  assert.equal(inspection.preflight.recovery, 'redirect_evidence_missing');
+  for (const input of [{}, { resumeApprovedWebsite: true }]) {
+    const result = await fx.call(input);
+    assert.equal(result.reason, 'reviewed_page_redirect_stopped');
+    if (input.resumeApprovedWebsite) assert.match(result.guidance, /may have changed your subscription/);
+  }
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  assert.deepEqual(fx.requests, []);
 });
 
 test('a contextual footer on the sender host still requires native approval', async t => {

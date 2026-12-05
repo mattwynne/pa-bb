@@ -74,7 +74,18 @@ list on that website. **Skip** closes the review before a visit.
 
 BB rereads the exact message and checks the approved URL before making a
 bounded HTTPS GET. The request uses a checked public address. Redirects can
-continue within the approved origin. BB stops before contacting another site.
+continue within the approved origin. If the reviewed GET redirects to an
+eligible unsubscribe endpoint on another origin, BB saves the exact
+destination privately and shows **Review the new unsubscribe site**. The card
+shows both website addresses. **Continue and unsubscribe** authorizes a
+visit and a supported unsubscribe on the new site. **Skip** leaves the new
+site unvisited. A fresh request to continue for the exact message can
+reopen that approval after a skip or reload. BB starts at the saved
+destination and uses the same public-address checks. Further changes of
+origin and cross-origin redirects after a form submission stop the flow.
+Older redirect-stop receipts lack the saved destination and cannot resume.
+BB does not repeat the original GET because it may already have changed
+the subscription.
 Page scripts and resources stay inactive and BB uses no browser profile. If the
 page offers a clearly identified GET or POST form for this list, BB can submit
 it once within the approved origin without entering personal details. An
