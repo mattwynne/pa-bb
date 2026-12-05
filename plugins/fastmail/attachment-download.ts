@@ -7,7 +7,7 @@ import { fastmailWebUserId, messageWebUrl } from './email-url.ts';
 const CORE = 'urn:ietf:params:jmap:core';
 const MAIL = 'urn:ietf:params:jmap:mail';
 const SUBMISSION = 'urn:ietf:params:jmap:submission';
-export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // Existing Drive upload ceiling.
+export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // Download bound; a later Drive upload is separate.
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const account = z.string().min(1).max(320).regex(/^[^\s\x00-\x1f\x7f]+$/);
 const mime = z.string().max(255).regex(/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/);
