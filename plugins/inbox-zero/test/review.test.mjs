@@ -342,6 +342,65 @@ test('preparation identifies a failed source check exactly once and never spawns
   }
 });
 
+test('Screener preparation offers an unchecked exact-message unsubscribe for an unwanted ticket promotion', async t => {
+  const f = fixture();
+  f.outcomes.sender = 'offers@recreation.example';
+  const subject = 'Climbing passes on sale until Friday';
+  const excerpt = 'Book by Friday for half-price climbing passes.';
+  f.messages[0] = { ...f.messages[0], subject, text: excerpt + '\nUnsubscribe from ticket offers.' };
+  const rows = [{ conversationId: 'T1', emailId: 'M1', subject }];
+  const inspected = [];
+  f.extra.unsubscribeReviewInspect = input => {
+    inspected.push(input);
+    return { candidate: { listId: 'tickets.recreation.example', listName: 'Ticket offers', method: 'one_click',
+      fingerprint: digest('tickets') }, reason: 'verified' };
+  };
+  let saved = { revision: 0, session: null };
+  let prompt;
+  const deck = decisionDeck({ read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } }, {
+    review: f.review, diagnose: () => {},
+    folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
+    page: async () => ({ status: 'page', state: 'fixture', total: 1, rows }),
+    conversation: async () => ({ rows }), skim: async () => ({ rows: [] }),
+    membership: async () => rows.map(row => ({ ...row, inFolder: true })),
+    find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
+    spawn: async (_project, _session, _conversation, input) => { prompt = input; return 'thread'; },
+    matches: async threadId => threadId === 'thread', state: async () => ({ busy: true, pending: [] }),
+    send: async () => {}, archive: async () => 'archived',
+  });
+  t.after(() => deck.dispose());
+  const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
+  const until = async condition => {
+    for (let attempt = 0; attempt < 20 && !condition(); attempt++) { await deck.wake(); await setImmediate(); }
+    assert.ok(condition(), 'Review reached the expected state');
+  };
+  await deck.start(scope);
+  await until(() => view().conversations[0]?.threadId === 'thread');
+  assert.match(prompt, /Load the screener-triage skill/);
+  assert.match(prompt, /unchecked row with recommended: false/);
+  assert.match(prompt, /comparable ticket promotions from the exact address that the user previously discarded/);
+  assert.match(prompt, /Lack of advance permission to unsubscribe does not prevent offering the row/);
+  assert.match(prompt, /"emailIds":\["M1"\]/);
+
+  // Stand in for a scout that found two comparable offers in Trash from the exact sender.
+  const sessionId = view().id;
+  const conversationId = 'T1';
+  await deck.publish('thread', proposal.parse({
+    context: 'This ticket offer expires Friday. Two earlier ticket offers from this exact address were discarded.',
+    excerpt, items: [{ type: 'unsubscribe', recommended: false }],
+  }), { inboxReviewSession: sessionId, inboxReviewConversation: conversationId });
+  const ready = view().conversations[0];
+  assert.equal(view().current, conversationId);
+  assert.deepEqual(inspected, [{ account: scope.accountId, emailId: 'M1' }]);
+  assert.deepEqual(ready.card.items, [{ id: 'i0', type: 'unsubscribe', label: 'Unsubscribe',
+    detail: 'Ticket offers · One-click unsubscribe', recommended: false, available: true }]);
+  assert.deepEqual(operationNames(f), []);
+
+  deck.submit({ sessionId, conversationId, revision: ready.revision, selected: [], requestId: randomUUID() });
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['inboxZeroArchive']);
+});
+
 // The synthetic Screener from the iteration 005 brief.
 const window = { after: '2026-12-01T08:00:00Z', before: '2026-12-20T08:00:00Z' };
 const fastmail = { provider: 'fastmail', calendarId: 'C1', query: 'Museum trip', windows: [window] };
