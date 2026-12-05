@@ -6,6 +6,8 @@ import { Socket } from 'node:net';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { pageReviewPayload } from '../page-review-contract.ts';
+import { unsubscribeReviewRpc } from '../review-contract.ts';
 import plugin from '../server.ts';
 import { createWebRequest, WebFailure, type WebRequest } from '../web.ts';
 
@@ -13,6 +15,8 @@ const url = 'https://email.example.net/unsubscribe?key=SYNTHETIC_LINK_TOKEN';
 const mailbox = 'reader@example.org';
 const target = { provider: 'fastmail', account: 'u10203040', emailId: 'Mfixture' };
 const threadId = 'thr_review';
+const reviewCaller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
+const reviewTarget = { account: target.account, emailId: target.emailId };
 const approvedForm = '<form action="/remove"><input type="hidden" name="key" value="SYNTHETIC_FORM_TOKEN"><button>Confirm unsubscribe</button></form>';
 const confirmation = '<h1>You have been unsubscribed.</h1>';
 
@@ -73,6 +77,7 @@ function fixture(options: { link?: string; footerOnly?: boolean; from?: string; 
   return {
     call, interaction, requests, posts, reads: () => reads, host: () => harness,
     changeMessage: (link: string) => { message = mime(link); },
+    changeSender: () => { message = mime(undefined, 'other@example.com'); },
     changeAccount: () => { account = 'other@example.org'; },
     automation: () => { dispatch = 'automation'; },
     newRequest: (source: typeof dispatch = 'user') => { dispatch = source; requestedAt = Date.now() + 1; },
@@ -1039,6 +1044,117 @@ test('receipt inspection distinguishes direct, unverified and tracking routes wi
     assert.doesNotMatch(JSON.stringify(inspection), /12345|group_id|SYNTHETIC_|sendgrid\.net/);
     assert.deepEqual(fx.requests, []);
     assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  }
+});
+
+const trackingLink = 'https://u12345.ct.sendgrid.net/ls/click?key=SYNTHETIC_LINK_TOKEN';
+const contextualFooter = (link = trackingLink) =>
+  `<h1>Climbing Club monthly newsletter</h1><p>New routes and events for December.</p>
+   <p>Visit https://other.example/SYNTHETIC_ADDRESS or refer to SYNTHETIC_<span>LINK_TOKEN</span>.</p>
+   <footer><p>To <strong>unsubscribe</strong> from this mailing list, click <a href="${link}">here</a>.</p></footer>`;
+
+async function contextualNominationFor(fx: ReturnType<typeof fixture>) {
+  const result = await fx.host().behavior.callRpc('unsubscribeReviewEvidence', reviewTarget, reviewCaller);
+  const { context } = unsubscribeReviewRpc.unsubscribeReviewEvidence.output.parse(result);
+  assert.ok(context);
+  assert.match(context.text, /Climbing Club monthly newsletter[\s\S]*unsubscribe from this mailing list, click\s*\[link 1\]\s*here/);
+  assert.doesNotMatch(JSON.stringify(context), /https:|sendgrid\.net|SYNTHETIC_/);
+  return { fingerprint: context.fingerprint, link: 1, kind: 'newsletter' as const };
+}
+
+async function selectContextualRow(fx: ReturnType<typeof fixture>) {
+  const nomination = await contextualNominationFor(fx);
+  const inspect = await fx.host().behavior.callRpc('unsubscribeReviewInspect', { ...reviewTarget, nomination }, reviewCaller);
+  const { candidate } = unsubscribeReviewRpc.unsubscribeReviewInspect.output.parse(inspect);
+  assert.equal(candidate?.method, 'website_review');
+  assert.ok(candidate);
+  assert.equal((await fx.call({ receiptOnly: true })).preflight.route, 'unavailable');
+  assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewApply', {
+    ...reviewTarget, nomination, fingerprint: candidate.fingerprint,
+  }, reviewCaller), { status: 'needs_user', reason: 'contextual_website_review_required' });
+  assert.deepEqual(fx.requests, []);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+}
+
+test('a contextual footer reaches native review and follows only an eligible redirect on the approved origin', async t => {
+  for (const [location, expected] of [
+    ['/unsubscribe?key=SYNTHETIC_LINK_TOKEN', 'sender_confirmed'],
+    ['https://lists.example.com/unsubscribe?key=SYNTHETIC_LINK_TOKEN', 'reviewed_page_redirect_stopped'],
+    ['/preferences?key=SYNTHETIC_LINK_TOKEN', 'reviewed_page_redirect_stopped'],
+    ['/checkout?key=SYNTHETIC_LINK_TOKEN', 'reviewed_page_redirect_stopped'],
+  ]) await t.test(expected + ' ' + new URL(location!, trackingLink).pathname, async sub => {
+    const fx = fixture({ footerOnly: true, post: '', html: contextualFooter(), web: async destination =>
+      destination.href === trackingLink ? { status: 302, location, html: '' } : { status: 200, html: confirmation } });
+    sub.after(fx.close);
+    await selectContextualRow(fx);
+    const inspection = await fx.call({ receiptOnly: true });
+    assert.equal(inspection.preflight.route, 'sendgrid_tracking');
+    assert.equal(inspection.preflight.hostedScopeAnchored, false);
+    assert.deepEqual(fx.requests, []);
+    assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+
+    const pending = fx.call();
+    const review = await fx.interaction();
+    assert.equal(review.rendererId, 'unsubscribe-page');
+    assert.equal(pageReviewPayload.parse(review.payload).destinationHost, new URL(trackingLink).hostname);
+    assert.deepEqual(fx.requests, []);
+    fx.host().behavior.submitInteraction(review.id, 'unsubscribe');
+    const result = await pending;
+    assert.equal(result.reason, expected);
+    assert.deepEqual(fx.requests, expected === 'sender_confirmed' ? [trackingLink, new URL(location!, trackingLink).href] : [trackingLink]);
+    assert.deepEqual(fx.posts, []);
+    if (location?.startsWith('https:')) assert.match(result.guidance, /different website/);
+    assert.doesNotMatch(JSON.stringify([inspection, review, result, fx.host().inspection.logEntries]), /SYNTHETIC_|https:/);
+  });
+});
+
+test('a contextual footer on the sender host still requires native approval', async t => {
+  const fx = fixture({ footerOnly: true, post: '', html: contextualFooter('https://example.com/leave?token=SYNTHETIC_LINK_TOKEN') });
+  t.after(fx.close);
+  await selectContextualRow(fx);
+  await fx.reload();
+  fx.newRequest('plugin');
+  assert.equal((await fx.call()).reason, 'contextual_website_review_required');
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+  fx.newRequest();
+  const pending = fx.call();
+  const review = await fx.interaction();
+  assert.deepEqual(fx.requests, []);
+  fx.host().behavior.submitInteraction(review.id, 'skip');
+  assert.equal((await pending).reason, 'review_not_approved');
+  assert.deepEqual(fx.requests, []);
+});
+
+test('a contextual Review row needs a nomination and rejects it when the original changes', async t => {
+  const fx = fixture({ footerOnly: true, post: '', html: contextualFooter() });
+  t.after(fx.close);
+  assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewInspect', reviewTarget, reviewCaller),
+    { candidate: null, reason: 'method_unavailable' });
+  const nomination = await contextualNominationFor(fx);
+  fx.changeSender();
+  assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewInspect', { ...reviewTarget, nomination }, reviewCaller),
+    { candidate: null, reason: 'method_unavailable' });
+  assert.deepEqual(fx.requests, []);
+  assert.deepEqual(fx.host().inspection.pendingInteractions, []);
+});
+
+test('whole-message evidence excludes purchase, preference, hidden, and conflicting footer destinations', async t => {
+  const checkout = '<h1>Your receipt</h1><p>Buy another pass <a href="https://example.com/checkout?key=SYNTHETIC_LINK_TOKEN">here</a>.</p>';
+  for (const html of [
+    checkout,
+    `<p>Manage the preferences for all email here: <a href="${trackingLink}">open</a></p>`,
+    `<div style="display: none">${contextualFooter()}</div>`,
+    `<details>${contextualFooter()}</details>`,
+    contextualFooter() + `<p><a href="${trackingLink}">Unsubscribe from all</a>.</p>`,
+    contextualFooter() + `<p>View your receipt <a href="${trackingLink}">here</a>.</p>`,
+  ]) {
+    const fx = fixture({ footerOnly: true, post: '', html });
+    t.after(fx.close);
+    assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewEvidence', reviewTarget, reviewCaller), { context: null });
+    assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewInspect', {
+      ...reviewTarget, nomination: { fingerprint: fx.fingerprint(), link: 1, kind: 'newsletter' },
+    }, reviewCaller), { candidate: null, reason: 'method_unavailable' });
+    assert.deepEqual(fx.requests, []);
   }
 });
 

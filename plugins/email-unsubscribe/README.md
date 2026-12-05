@@ -106,7 +106,15 @@ website approval.
 The tool reports `confirmed` when the
 site acknowledges removal. If the site doesn't confirm or BB has to stop, it
 reports what happened. The selective Inbox Zero RPC retains its existing
-exact-method flow without interactive page reviews.
+exact-method flow for verified list headers.
+
+For a footer-only Fastmail message, Inbox Zero's preparation agent can assess
+the full rendered text and nominate a numbered link. The evidence omits
+website addresses and link parameters. BB checks the nomination against the
+exact original and offers an unchecked row. Selecting it records the link
+choice locally. Ask BB to unsubscribe in that email's review conversation to
+see the website approval. BB checks the original again before visiting, and
+requires the website approval even when the link uses the sender's domain.
 
 ## Review an email unsubscribe request
 

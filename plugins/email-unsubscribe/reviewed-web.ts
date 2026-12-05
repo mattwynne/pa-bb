@@ -1,6 +1,6 @@
 import { getDomain } from 'tldts';
 import { formDiagnostics, recipientFields, type FormDiagnostics } from './form-diagnostics.ts';
-import { exactSenderSite, inspectPage, isWebsiteOperation, listFields, normalizeField, type renderMessage } from './message.ts';
+import { contextualPathBlocked, exactSenderSite, inspectPage, isWebsiteOperation, listFields, normalizeField, type renderMessage } from './message.ts';
 import type { PageReview } from './page-review-contract.ts';
 import { keepsHostedFields, keepsHostedPath, type HostedRoute } from './provider-web.ts';
 import { manualGuidance, type Result } from './unsubscribe.ts';
@@ -10,7 +10,7 @@ type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
 type Failure = (stage: string, category: string) => void;
 type Form = Extract<ReturnType<typeof inspectPage>, { kind: 'form' }>;
 type Review = {
-  recipient?: string; nativeApproval?: boolean; exactWebsiteFormOnly?: boolean; stillReserved?: () => boolean;
+  recipient?: string; nativeApproval?: boolean; contextual?: boolean; exactWebsiteFormOnly?: boolean; stillReserved?: () => boolean;
   chooseList?: (choice: NonNullable<Form['choice']>) => Promise<AbortSignal | undefined>;
 };
 const method = 'reviewed_web';
@@ -81,6 +81,10 @@ function pathScopeIssue(url: URL, initial: URL, listId?: string) {
   return undefined;
 }
 
+export function contextualScopeAllowed(url: URL, listId?: string) {
+  return !contextualPathBlocked(url) && !pathScopeIssue(url, url, listId) && !listScopeIssue(url.searchParams, url, listId);
+}
+
 function preservedSelectors(expected: URLSearchParams, actual: URLSearchParams) {
   return [...expected].every(([key, value]) =>
     (key !== 'scope' && !listFields.test(normalizeField(key))) || actual.get(key) === value);
@@ -110,6 +114,7 @@ function formRequest(form: Form, initial: URL, current: URL, page: WebResponse, 
   const operation = [...action.searchParams.keys(), ...form.fields.keys()].some(isWebsiteOperation);
   const pathIssue = pathScopeIssue(action, initial, listId);
   if (pathIssue) return pathIssue;
+  if (review?.contextual && contextualPathBlocked(action)) return 'unsupported_path';
   if (review?.exactWebsiteFormOnly && !operation) return 'website_form_changed';
   if (operation) {
     if (!review?.nativeApproval) return 'website_approval_missing';
@@ -168,8 +173,12 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
     let page = await web(url, signal);
     opened = true;
     while (isRedirect(page.status)) {
-      const next = sameOriginRedirect(page.location, url);
+      const next = page.location && httpsTarget(page.location, url);
+      if (next && next.origin !== url.origin)
+        return stopped('reviewed_page_redirect_stopped',
+          'The approved site redirected to a different website. BB stopped before visiting it and couldn’t confirm the unsubscribe.');
       if (review?.exactWebsiteFormOnly || !next || visited.has(next.href) || visited.size >= 5 || pathScopeIssue(next, initial, listId) ||
+          (review?.contextual && contextualPathBlocked(next)) ||
           listScopeIssue(next.searchParams, initial, listId, hosted) || !preservedSelectors(initial.searchParams, next.searchParams) ||
           (hosted && (!keepsHostedPath(hosted, initial, next, 'redirect') || next.search !== url.search || next.pathname === url.pathname)))
         return stopped('reviewed_page_redirect_stopped', 'The page tried to send BB somewhere it couldn’t use. BB couldn’t confirm the unsubscribe.');
@@ -222,6 +231,7 @@ export async function completeReviewedUnsubscribe(initial: URL, listId: string |
     if (submitted.status === 303 && !hosted && !form.websiteOperation) {
       const next = sameOriginRedirect(submitted.location, form.url);
       if (next && next.href !== form.url.href && !visited.has(next.href) &&
+          !(review?.contextual && contextualPathBlocked(next)) &&
           !pathScopeIssue(next, initial, listId) && !listScopeIssue(next.searchParams, initial, listId)) {
         const confirmation = await web(next, signal);
         if (confirmsRemoval(confirmation, inspectPage(confirmation.html, next, undefined, true))) return confirmed;

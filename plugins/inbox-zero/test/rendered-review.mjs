@@ -57,7 +57,6 @@ const example = index => ({
       target: index === 2 ? area : project, context: index === 1 ? 'Errands' : 'Email', due: '2026-12-12', recommended: true },
     ...(index === 3 ? [{ type: 'draft', title: 'Confirm arrival and the loading entrance', recommended: true,
       body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' }] : []),
-    ...(index === 1 ? [{ type: 'unsubscribe' }] : []),
     ...(index === 2 ? customRows : []),
   ],
 });
@@ -293,8 +292,22 @@ async function agent() {
             assert.equal(original.partial, conversationId === 'T1' ? true : undefined);
           }
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
-          await tool(bridge, 'inbox_review_card', conversationId.startsWith('B')
-            ? { context: 'Synthetic folder progress check.', items: [] } : example(number));
+          const proposal = conversationId.startsWith('B') ? { context: 'Synthetic folder progress check.', items: [] } : example(number);
+          if (conversationId === 'T1' || conversationId === 'T2') {
+            const read = await tool(bridge, 'inbox_review_unsubscribe_evidence', {});
+            const { context } = JSON.parse(read.content[0].text);
+            assert.ok(context);
+            assert.doesNotMatch(context.text, /https:|SYNTHETIC_LINK_TOKEN/);
+            // Stand in for the preparation model and use its actual tool contract.
+            if (conversationId === 'T1') {
+              assert.match(context.text, /Volunteer newsletter[\s\S]*stop this monthly newsletter[\s\S]*\[link 1\]/);
+              proposal.items.push({ type: 'unsubscribe', recommended: true,
+                nomination: { fingerprint: context.fingerprint, link: 1, kind: 'newsletter' } });
+            } else {
+              assert.match(context.text, /Payment receipt[\s\S]*your invoice/);
+            }
+          }
+          await tool(bridge, 'inbox_review_card', proposal);
         } else if (prompt.endsWith('What time does the project note give?')) {
           const read = await tool(bridge, 'inbox_review_read', {});
           assert.equal(JSON.parse(read.content[0].text).session.counts.finished, 2);
@@ -419,6 +432,15 @@ export default bb => {
     }
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
     await install('fastmail', `
+      unsubscribeMessage: ({ account: requested, emailId }) => {
+        if (requested !== account || !['M1', 'M2'].includes(emailId)) return { status: 'missing' };
+        const body = emailId === 'M1'
+          ? '<h1>Volunteer newsletter</h1><p>December rota and news.</p><p>To stop this monthly newsletter, <a href="https://tracking.example/visit?token=SYNTHETIC_LINK_TOKEN">click here</a>.</p>'
+          : '<h1>Payment receipt</h1><p>See <a href="https://billing.example/receipt?token=SYNTHETIC_LINK_TOKEN">your invoice</a>.</p>';
+        const mailbox = 'reader@example.org';
+        const mime = Buffer.from(['From: ' + sender.address, 'To: ' + mailbox, 'Content-Type: text/html', '', body].join('\\r\\n')).toString('base64');
+        return { status: 'ok', mailbox, mime };
+      },
       inboxZeroFolders: () => ({ accountId: account, folders: [
         { id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false },
         { id: 'broken', path: 'Unavailable folder', inbox: false },
@@ -524,12 +546,7 @@ export default bb => {
         return { outcome: 'saved_locally_pending_sync' };
       },
     `);
-    await install('email-unsubscribe', `
-      unsubscribeReviewInspect: ({ emailId }) => emailId === 'M1'
-        ? { candidate: { listId: 'volunteers.example', listName: 'Volunteer news', method: 'web', fingerprint: hash('list') }, reason: 'verified' }
-        : { candidate: null, reason: 'method_unavailable' },
-      unsubscribeReviewApply: async input => { await effect('unsubscribe', input); return { status: 'needs_user', reason: 'manual_browser_required' }; },
-    `);
+    await cli('plugin', 'install', fileURLToPath(new URL('../../email-unsubscribe', import.meta.url)), '--yes', '--json');
     await install('obsidian', `
       vaultLocations: () => ({ vaults: [{ id: 'synthetic', name: 'Synthetic vault', root: '' }], incomplete: false }),
       vaultInventory: async () => {
@@ -649,7 +666,11 @@ export default bb => {
     assert.ok(await action.isChecked());
     assert.equal(await contact.isChecked(), false);
     assert.equal(await unsubscribe.isChecked(), false);
-    await checklist.getByText('Volunteer news · Website only: you finish on the website').waitFor();
+    await checklist.getByText('Mailing list of this email · Website approval required').waitFor();
+    await unsubscribe.press('Space');
+    assert.equal(await unsubscribe.isChecked(), true);
+    await unsubscribe.press('Space');
+    assert.equal(await unsubscribe.isChecked(), false);
     assert.match(await contact.getAttribute('aria-describedby'), /details$/);
     await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).waitFor();
     await page.getByText('0 of 3 · 1 auto-archived', { exact: true }).waitFor();
@@ -667,6 +688,19 @@ export default bb => {
     await deck.getByRole('button', { name: 'Skip', exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: join(artifacts, 'review-checklist-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
+    if (process.argv.includes('--contextual-unsubscribe')) {
+      let receipt;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        receipt = (await readSession()).conversations.find(row => row.conversationId === 'T2');
+        if (receipt?.status === 'ready') break;
+        await delay(200);
+      }
+      assert.equal(receipt?.status, 'ready');
+      assert.equal(receipt.card.items.some(row => row.type === 'unsubscribe'), false);
+      assert.deepEqual(errors, []);
+      console.log('Verified the unchecked contextual unsubscribe and the transactional exclusion in disposable BB.');
+      return;
+    }
     await contact.press('Space');
     await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).waitFor();
     await action.press('Space');

@@ -25,14 +25,18 @@ const hiddenTags = new Set(['script', 'style', 'head', 'noscript', 'template', '
 const isElement = (node: Node): node is Element => 'tagName' in node;
 const attr = (node: Element, name: string) => node.attrs.find(item => item.name === name)?.value;
 const clean = (value: string) => value.replace(/\s+/g, ' ').trim();
+const messageBlocks = new Set(['address', 'article', 'blockquote', 'div', 'footer', 'h1', 'h2', 'h3', 'header',
+  'li', 'main', 'p', 'section', 'table', 'td', 'th', 'tr']);
 
-function visible(node: Node, includeHidden = false): Node[] {
+function visible(node: Node, includeHidden = false, skip?: (element: Element) => boolean): Node[] {
   const pending = [node];
   const nodes: Node[] = [];
   while (pending.length) {
     const next = pending.pop()!;
     if (!includeHidden && isElement(next) && (hiddenTags.has(next.tagName) || attr(next, 'hidden') !== undefined ||
-      attr(next, 'aria-hidden') === 'true' || /(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:[;\s!]|$))/i.test(attr(next, 'style') ?? ''))) continue;
+      attr(next, 'aria-hidden')?.toLowerCase() === 'true' ||
+      /(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:[;\s!]|$))/i.test(attr(next, 'style') ?? '') ||
+      skip?.(next))) continue;
     nodes.push(next);
     if ('childNodes' in next) for (let index = next.childNodes.length - 1; index >= 0; index--) pending.push(next.childNodes[index]!);
   }
@@ -48,6 +52,61 @@ export function exactSenderSite(senderHost: string | undefined, destinationHost:
 function label(node: Node) {
   const snippets = visible(node).filter((item): item is Tree.TextNode => item.nodeName === '#text');
   return clean(snippets.map(item => item.value).join(' '));
+}
+
+export function contextualPathBlocked(url: URL) {
+  try {
+    return /(?:^|\/)(?:checkout|cart|purchase|order|buy|(?:manage[-_])?(?:email[-_])?preferences|(?:unsubscribe|opt[-_]?out)[-_]?all)(?:[./_-]|$)/i
+      .test(decodeURIComponent(url.pathname));
+  } catch { return true; }
+}
+
+function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string | undefined) {
+  const nodes = visible(tree, false, element => attr(element, 'inert') !== undefined ||
+    element.tagName === 'details' && attr(element, 'open') === undefined ||
+    /(?:mso-hide\s*:\s*all|opacity\s*:\s*0(?:\.0+)?\s*(?:[;!]|$))/i.test(attr(element, 'style') ?? ''));
+  const anchors = nodes.filter(isElement).filter(node => node.tagName === 'a' && attr(node, 'href') !== undefined);
+  if (!anchors.length || anchors.length > 200) return;
+  const destinations = anchors.map(anchor => httpsTarget(attr(anchor, 'href') ?? ''));
+  const links = new Map<number, string>();
+  const markers = new Map<Node, string>();
+  for (const [index, anchor] of anchors.entries()) {
+    const url = destinations[index];
+    if (!url || contextualPathBlocked(url) || broaderLinks.has(url.href) ||
+      destinations.filter(other => other?.href === url.href).length !== 1 || !label(anchor)) continue;
+    let block: Node | null = anchor.parentNode;
+    while (block && isElement(block) && !messageBlocks.has(block.tagName) && block.tagName !== 'body') block = block.parentNode;
+    if (!block || broaderScope.test(label(block))) continue;
+    const number = index + 1;
+    links.set(number, url.href);
+    markers.set(anchor, ` [link ${number}] `);
+  }
+  if (!links.size) return;
+  // Provider URLs come only from href attributes. Also redact URL-like text
+  // and make the link markers distinguishable from sender-supplied text.
+  const tokenValues = [...new Set(destinations.flatMap(url => url ? [...url.searchParams.values()] : []))]
+    .filter(value => value.length >= 8).sort((a, b) => b.length - a.length);
+  if (tokenValues.length > 200 || tokenValues.reduce((size, value) => size + value.length, 0) > 8192) return;
+  const redact = (value: string) => {
+    let redacted = value.replace(/(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|www\.)\S+/gi, '[address removed]')
+      .replace(/\[\s*link\s+\d+\s*\]/gi, '[link marker removed]');
+    for (const token of tokenValues) redacted = redacted.replaceAll(token, '[link value removed]');
+    return redacted;
+  };
+  const parts: string[] = [];
+  let textRun = '';
+  for (const node of nodes) {
+    const marker = markers.get(node);
+    if (marker) {
+      parts.push(redact(textRun), marker);
+      textRun = '';
+    } else if (node.nodeName === '#text') textRun += (node as Tree.TextNode).value;
+    else if (isElement(node) && (messageBlocks.has(node.tagName) || node.tagName === 'br')) textRun += '\n';
+  }
+  parts.push(redact(textRun));
+  const text = ((subject ? redact(subject) + '\n\n' : '') + parts.join('')).trim();
+  if (text.length > 48_000) return;
+  return { text, links };
 }
 
 function unique<T>(items: T[]): T | undefined {
@@ -105,8 +164,10 @@ export async function renderMessage(mime: string, mailbox: string) {
   const groupLinks = new Set<string>();
   const broaderLinks = new Set<string>();
   const textLinks: string[] = [];
+  let tree: Tree.Document | undefined;
   if (message.html && message.html.length <= 256 * 1024) {
-    for (const link of visible(parse(message.html)).filter(isElement)) {
+    tree = parse(message.html);
+    for (const link of visible(tree).filter(isElement)) {
       if (link.tagName !== 'a') continue;
       const href = httpsTarget(attr(link, 'href') ?? '');
       if (!href) continue;
@@ -165,6 +226,9 @@ export async function renderMessage(mime: string, mailbox: string) {
     reviewedMail: countHeader('list-unsubscribe') === 1 && countHeader('list-id') === 1
       ? unique(strictUris.filter(link => /^mailto:/i.test(link))) : undefined,
     listId, listName, listWeb, listWebAmbiguous: !oneClickUrl && headerWeb.length > 1,
+    contextEvidence: () => tree && recipient && countHeader('from') === 1 && fromHost &&
+      !postCount && !countHeader('list-unsubscribe') && !footerLinks.length
+      ? contextEvidence(tree, broaderLinks, message.subject) : undefined,
     ambiguous: !oneClickUrl && (headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1)) };
 }
 

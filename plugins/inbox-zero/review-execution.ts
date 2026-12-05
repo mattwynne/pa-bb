@@ -190,7 +190,8 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       subject: snapshot.mail.message.subject, sender: snapshot.mail.sender, route };
     const prepared: PreparedItem[] = [];
     for (const [index, item] of proposed.entries()) {
-      const row: PreparedItem = { id: item.type === 'custom' ? item.id : 'i' + index, type: item.type, item, recommended: item.recommended,
+      const row: PreparedItem = { id: item.type === 'custom' ? item.id : 'i' + index, type: item.type, item,
+        recommended: item.type === 'unsubscribe' && item.nomination ? false : item.recommended,
         ...describe(item, proposal, snapshot.mail.sender), available: true };
       const action = item.type === 'action' ? item : customAction(item);
       if (action) {
@@ -483,5 +484,5 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     }
   }
 
-  return { readMail, readRelated, readContactProof, prepare, execute };
+  return { readMail, readRelated, readContactProof, unsubscribeEvidence: items.unsubscribeEvidence, prepare, execute };
 }

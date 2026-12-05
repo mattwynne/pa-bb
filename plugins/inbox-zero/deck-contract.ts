@@ -25,6 +25,11 @@ const projectTarget = gtdTarget.extend({ kind: z.literal('project') });
 const projectTitle = singleLine.max(240).refine(value =>
   !value.startsWith('.') && !/[<>:"/\\|?*#\[\]]/.test(value) && new TextEncoder().encode(value).length <= 252);
 const recommended = { recommended: z.boolean().default(false).describe('Select this item by default.') };
+const unsubscribeNomination = z.strictObject({
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  link: z.number().int().min(1).max(200),
+  kind: z.enum(['newsletter', 'recurring_promotion']),
+});
 const calendarText = z.string().trim().min(1).max(240).regex(/^[^\u0000-\u001f\u007f]+$/u);
 const calendarId = z.string().min(1).max(1024).regex(/^[^\u0000-\u001f\u007f]+$/u);
 const window = z.strictObject({ after: z.iso.datetime(), before: z.iso.datetime() }).describe('UTC search range, at most 31 days.');
@@ -69,8 +74,8 @@ export const checklistItem = z.discriminatedUnion('type', [
   correspondenceItem.describe('Link this conversation to an existing GTD project’s correspondence.'),
   z.strictObject({ type: z.literal('route'), ...recommended, group: z.enum(['Paperwork', 'Feed']) })
     .describe('Add the sender to the Paperwork or Feed contact group, creating the contact if needed.'),
-  z.strictObject({ type: z.literal('unsubscribe'), ...recommended })
-    .describe('Unsubscribe from the mailing list of this exact email. Website-only lists end with the owner finishing on the website.'),
+  z.strictObject({ type: z.literal('unsubscribe'), ...recommended, nomination: unsubscribeNomination.optional() })
+    .describe('Offer to unsubscribe from the exact email’s mailing list. An optional nomination refers to a link in the URL-free message evidence.'),
   z.strictObject({ type: z.literal('event'), ...recommended, calendar: z.discriminatedUnion('provider', [fastmailCalendar, googleCalendar]),
     eventId: calendarId.optional().describe('Change this existing event’s start time. Omit to add a new event.'),
     title: calendarText, start: z.iso.datetime({ local: true }).describe('New local start time.'),

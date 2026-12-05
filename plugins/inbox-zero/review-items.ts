@@ -32,9 +32,12 @@ const outcome = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'unc
 const links = z.object({ links: z.array(z.object({ url: z.string() })) });
 const correspondence = z.object({ active: links, archived: links, snoozed: links });
 const added = z.object({ state: z.string().optional(), code: z.string().optional() });
-const inspect = z.object({ candidate: z.object({ listId: z.string(), listName: z.string().optional(),
-  method: z.enum(['one_click', 'web', 'mailto']), fingerprint: hash }).nullable(), reason: z.string(),
+const inspect = z.object({ candidate: z.union([z.object({ listId: z.string(), listName: z.string().optional(),
+  method: z.enum(['one_click', 'web', 'mailto']), fingerprint: hash }),
+  z.object({ method: z.literal('website_review'), fingerprint: hash })]).nullable(), reason: z.string(),
   receipt: z.object({ status: z.string() }).optional() });
+const contextEvidence = z.object({ context: z.object({ fingerprint: hash, text: z.string().max(48_000),
+  links: z.array(z.number().int().min(1).max(200)).max(200) }).nullable() });
 const unsubscribed = z.object({ status: z.string(), reason: z.string() });
 const participants = z.array(z.object({ email: z.email(), name: z.string().optional() })).max(31);
 const fastmailEvent = z.object({ eventId: z.string(), calendarId: z.string(), calendarName: z.string(), title: z.string(),
@@ -78,6 +81,8 @@ export function describeProvider(item: Of<ProviderType>, context: Context): Pick
 export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call; google?: Call }) {
   const google = () => { if (!ports.google) throw new Error('Google Workspace is unavailable'); return ports.google; };
   const unsubscribe = () => { if (!ports.unsubscribe) throw new Error('Email Unsubscribe is unavailable'); return ports.unsubscribe; };
+  const unsubscribeEvidence = (accountId: string, emailId: string) =>
+    unsubscribe()('unsubscribeReviewEvidence', { account: accountId, emailId }, contextEvidence);
   const exact = (context: Context) => ({ accountId: context.accountId, emailId: context.emailId });
   const fastmailQuery = (calendar: { query: string; windows: { after: string; before: string }[] }) => ({ query: calendar.query, windows: calendar.windows });
   const googleQuery = (calendar: { account: string; calendarId: string; query?: string; window?: unknown }, eventId?: string) => ({
@@ -106,11 +111,16 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         return;
       }
       case 'unsubscribe': {
-        const result = await unsubscribe()('unsubscribeReviewInspect', { account: context.accountId, emailId: context.emailId }, inspect);
+        const result = await unsubscribe()('unsubscribeReviewInspect', { account: context.accountId, emailId: context.emailId,
+          ...(item.nomination ? { nomination: item.nomination } : {}) }, inspect);
         if (result.receipt) return off('An unsubscribe was already attempted for this email.');
         if (!result.candidate) return off(result.reason === 'identity_unverified' ? 'The mailing list could not be verified.'
-          : 'This email has no unsubscribe method Review can use.');
+          : item.nomination ? 'Review could not verify the proposed link in this email.' : 'This email has no unsubscribe method Review can use.');
         row.proof = result.candidate.fingerprint;
+        if (result.candidate.method === 'website_review') {
+          row.detail = 'Mailing list of this email · Website approval required';
+          return;
+        }
         const list = result.candidate.listName ?? result.candidate.listId;
         row.detail = list + ' · ' + (result.candidate.method === 'web' ? 'Website only: you finish on the website'
           : result.candidate.method === 'mailto' ? 'Sends an unsubscribe email' : 'One-click unsubscribe');
@@ -209,9 +219,12 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         return { sentence: 'Added to ' + item.group + '.' };
       }
       case 'unsubscribe': {
-        const result = await unsubscribe()('unsubscribeReviewApply', { account: context.accountId, emailId: context.emailId, fingerprint: row.proof! }, unsubscribed);
+        const result = await unsubscribe()('unsubscribeReviewApply', { account: context.accountId, emailId: context.emailId, fingerprint: row.proof!,
+          ...(item.nomination ? { nomination: item.nomination } : {}) }, unsubscribed, signal);
         if (result.status === 'confirmed' || result.status === 'request_sent') return { sentence: 'Unsubscribed.' };
         if (result.status === 'needs_user' && result.reason === 'review_evidence_changed') throw new Stop('The mailing list changed.', true);
+        if (result.status === 'needs_user' && result.reason === 'contextual_website_review_required')
+          return { sentence: 'Ask BB in this email’s review conversation to unsubscribe. BB will show the website for your approval.', needsYou: true };
         if (result.status === 'needs_user' && ['manual_browser_required', 'manual_confirmation'].includes(result.reason))
           return { sentence: 'Finish on the website.', needsYou: true };
         throw new Stop('The unsubscribe could not be confirmed. Check the list before trying again.');
@@ -238,5 +251,5 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
       }
     }
   }
-  return { verify, run };
+  return { verify, run, unsubscribeEvidence };
 }

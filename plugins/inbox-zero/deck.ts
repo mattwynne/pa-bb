@@ -342,6 +342,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return ports.review.readRelated(session.mailbox.accountId, { emailId, conversationId });
   }
 
+  async function unsubscribeEvidence(threadId: string, sessionId: string, conversationId: string) {
+    const session = live(sessionId);
+    const item = lookup(session, conversationId);
+    const emailId = item?.emailIds.at(-1);
+    if (!emailId || !item || !['preparing', 'ready'].includes(item.status) || !await ports.matches(threadId, sessionId, conversationId))
+      throw new DeckError('Use the active preparation conversation for this email.');
+    return ports.review.unsubscribeEvidence(session.mailbox.accountId, emailId);
+  }
+
   async function completeFollowUp(threadId: string, sessionId: string, conversationId: string, revision: string, rowId: string) {
     if (!await ports.matches(threadId, sessionId, conversationId)) throw new DeckError('Use this email’s review thread.');
     if (read().session?.id !== sessionId) {
@@ -895,7 +904,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     return working;
   }
 
-  return { view, start, submit, skip: skipCard, publish, revise, owns, wake, relatedOriginal, reviewOriginal, completeFollowUp,
+  return { view, start, submit, skip: skipCard, publish, revise, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp,
     async dispose() {
       disposed = true;
       halt();
