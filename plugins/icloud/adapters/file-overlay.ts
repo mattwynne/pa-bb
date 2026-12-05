@@ -156,6 +156,8 @@ export class FileOverlay {
     for (const path of [this.root, join(this.root, 'blobs'), join(this.root, 'stages')]) await this.directory(path);
     if (this.db.pragma('synchronous', { simple: true }) !== 2) throw new FileError('unavailable');
     this.db.exec(migrations);
+    if (!(this.db.pragma('table_info(icloud_note_overlay_heads)') as { name: string }[]).some(c => c.name === 'scan_note'))
+      this.db.exec('ALTER TABLE icloud_note_overlay_heads ADD COLUMN scan_note INTEGER NOT NULL DEFAULT 0');
     const priorUsage = this.db.prepare('SELECT scope, paths, bytes, staged_paths FROM icloud_note_overlay_usage ORDER BY scope').all() as Array<{ scope: string; paths: number; bytes: number; staged_paths: number }>;
     const priorTotals = this.db.prepare('SELECT receipts, receipt_bytes, recovery_bytes, staged_receipts FROM icloud_note_overlay_totals WHERE id = 1').get() as { receipts: number; receipt_bytes: number; recovery_bytes: number; staged_receipts: number } | undefined;
     const abandoned = (this.db.prepare('SELECT COUNT(*) AS count FROM icloud_note_overlay_reservations').get() as { count: number }).count;
@@ -505,7 +507,7 @@ export class FileOverlay {
       return { bytes: await this.loadBlob(row.hash), hash: row.hash, readAt: new Date(this.clock()).toISOString(), complete: true as const };
     });
   }
-  async commit(root: string, input: CommitInput, signal?: AbortSignal): Promise<FileReceipt> {
+  async commit(root: string, input: CommitInput, signal?: AbortSignal, scanNote = false): Promise<FileReceipt> {
     this.validate(input);
     // Fixed order: operation identity, then path, then synchronous quota SQL.
     // An unrelated operation ID never waits for another file's fsync.
@@ -535,6 +537,7 @@ export class FileOverlay {
         const hash = await this.blob(input.bytes);
         if (current) await this.blob(current.bytes);
         const copies = previous?.copies ?? JSON.stringify(copiesOf(await this.mirror.conflictCopies(root, input.path)));
+        if (scanNote && !previous && copies !== '[]') throw new FileError('conflict');
         if (signal?.aborted) throw new FileError('cancelled');
         await this.fault?.('before_head');
         const at = new Date(this.clock()).toISOString();
@@ -554,6 +557,7 @@ export class FileOverlay {
             this.ref('pending', 'incoming', oldConflict.token, input.mirrorId, oldConflict.incomingHash, size, false);
           }
           this.db.prepare('INSERT INTO icloud_note_overlay_heads(mirror_id, path, generation, hash, bytes, base, applied, journal, conflict, copies, queue_order, queued_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?) ON CONFLICT(mirror_id, path) DO UPDATE SET generation = excluded.generation, hash = excluded.hash, bytes = excluded.bytes, conflict = excluded.conflict, queue_order = CASE WHEN json_extract(icloud_note_overlay_heads.applied, \'$.generation\') = icloud_note_overlay_heads.generation THEN excluded.queue_order ELSE icloud_note_overlay_heads.queue_order END, queued_at = CASE WHEN json_extract(icloud_note_overlay_heads.applied, \'$.generation\') = icloud_note_overlay_heads.generation THEN excluded.queued_at ELSE icloud_note_overlay_heads.queued_at END').run(input.mirrorId, input.path, next, hash, nextBytes, base, previous?.applied ?? null, collision && JSON.stringify(collision), copies, next, this.clock());
+          if (scanNote) this.db.prepare('UPDATE icloud_note_overlay_heads SET scan_note=1 WHERE mirror_id=? AND path=?').run(input.mirrorId, input.path);
           this.db.prepare('INSERT INTO icloud_note_overlay_receipts(operation_id, mirror_id, path, digest, at, outcome, hash, previous_hash, quota_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(input.operationId, input.mirrorId, input.path, this.digest(input), at, receipt.outcome, hash, receipt.previousHash, this.digest(input).length + Buffer.byteLength(input.path) + input.mirrorId.length + 200);
           if (current) this.db.prepare('INSERT INTO icloud_note_overlay_recovery(operation_id, hash, bytes) VALUES (?, ?, ?)').run(input.operationId, current.hash, recoveryBytes);
           this.ref('pending', 'head', String(next), input.mirrorId, hash, nextBytes, true);
@@ -741,6 +745,23 @@ export class FileOverlay {
   }
   hasUnresolvedJournals(id: string) {
     return !!this.db.prepare('SELECT 1 FROM icloud_note_overlay_heads WHERE mirror_id = ? AND journal IS NOT NULL LIMIT 1').get(id);
+  }
+  unpublishedScanNote(id: string, path: string) {
+    return !!this.db.prepare('SELECT 1 FROM icloud_note_overlay_heads WHERE mirror_id=? AND path=? AND scan_note=1 AND applied IS NULL AND journal IS NULL AND conflict IS NULL').get(id, path);
+  }
+  scanNote(id: string, path: string) {
+    return !!this.db.prepare('SELECT 1 FROM icloud_note_overlay_heads WHERE mirror_id=? AND path=? AND scan_note=1').get(id, path);
+  }
+  scanConflicts(id: string, path?: string) {
+    const rows = this.db.prepare(`SELECT h.path, h.hash, h.conflict, g.published_at FROM icloud_note_overlay_heads h
+      JOIN icloud_note_overlay_generations g ON g.generation_id=h.generation
+      WHERE h.mirror_id=? AND scan_note=1 AND conflict IS NOT NULL AND journal IS NULL AND (? IS NULL OR h.path=?) ORDER BY h.path`)
+      .all(id, path ?? null, path ?? null) as Array<Pick<Head, 'path' | 'hash' | 'conflict'> & { published_at: number }>;
+    return rows.flatMap(row => {
+      const c = parse(row.conflict!, conflictSchema);
+      return c.incoming ? [{ path: row.path, token: c.token, logicalHash: row.hash, incomingHash: c.incoming.hash,
+        localModifiedMs: row.published_at, incomingModifiedMs: c.incoming.info.mtimeMs }] : [];
+    });
   }
   hasHead(id: string, path: string) { return !!this.head(id, path); }
   children(id: string, folder: string) {

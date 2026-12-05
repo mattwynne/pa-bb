@@ -263,7 +263,7 @@ export class FilesystemVault {
     return conflict;
   }
 
-  private async issueToken(root: string, target: Target, conflict: Conflict, manual: boolean) {
+  private async issueToken(root: string, target: Target, conflict: Conflict, manual: boolean): Promise<string> {
     const token = randomUUID();
     if (this.tokens.size >= 128) this.tokens.delete(this.tokens.keys().next().value!);
     this.tokens.set(token, { target, root, identity: await this.files.rootIdentity(root),

@@ -55,10 +55,34 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     }
   }
   cloudWriteReady(mirrorId: string) { return this.filesystem?.cloudWriteReady(mirrorId) ?? false; }
-  async sweepPermitted(mirrorId: string) {
+  async conflictPaths(mirrorId: string, revision: number, signal?: AbortSignal) {
     const catalog = await this.snapshot();
     const source = catalog.sources.find(source => source.id === mirrorId);
-    return source?.local.available && catalog.filesystem?.[mirrorId] === 'ready' && !source.preserveConflicts;
+    if (!source?.local.available || source.preserveConflicts) return [];
+    const mode = catalog.filesystem?.[mirrorId];
+    if (mode === 'legacy_conflict') {
+      const conflicts = await this.request('fileScanConflicts', { mirrorId, revision }, false, signal);
+      return conflicts.map(c => c.path);
+    }
+    return mode === 'ready' && this.filesystem ? this.filesystem.conflictPaths(mirrorId, revision, signal) : [];
+  }
+
+  async conflictVersions(mirrorId: string, revision: number, path: string) {
+    return this.route(mirrorId, files => files.conflictVersions(mirrorId, revision, path), async () => {
+      const [c] = await this.request('fileScanConflicts', { mirrorId, revision, path }, false);
+      if (!c) return null;
+      validateNotePath(path);
+      const local = await this.readFile(mirrorId, revision, path);
+      const incoming = await this.readFile(mirrorId, revision, path, c.token);
+      if (!('text' in local) || !('text' in incoming) || local.hash !== c.logicalHash || incoming.hash !== c.incomingHash)
+        throw new VaultError('conflict');
+      return { token: c.token, local: { text: local.text, hash: local.hash, modifiedMs: c.localModifiedMs },
+        icloud: { text: incoming.text, hash: incoming.hash, modifiedMs: c.incomingModifiedMs } };
+    });
+  }
+
+  keepNewest(mirrorId: string, revision: number, path: string) {
+    return this.route(mirrorId, files => files.keepNewest(mirrorId, revision, path), async () => { throw new VaultError('unsupported'); });
   }
 
   // Tell iCloud which path changed so it can send it now. Not awaited: if

@@ -196,6 +196,11 @@ an iCloud listing at the time of the check. A synced client can update later.
   before granting directory access. Pending and conflicted legacy mirrors
   remain on iCloud’s coordinated file interface, where existing operations can finish or be
   resolved. Historical receipts remain available.
+- During an ordinary two-way scan, Markdown edits can return a durable local save
+  receipt while rclone still owns the mirror. Reads reopen the saved version
+  across restart. If the scan delivers a different version, the existing
+  conflict sweeper reconciles the two texts and checks both versions again
+  before applying the result. Failed or outdated merges retain conflict evidence.
 - Sound initialized mirrors can be available while cloud sync runs or is
   paused, or while Apple is disconnected. The last-success timestamp is when
   a host sync operation returned successfully. Report it in the user's time

@@ -33,7 +33,7 @@ export class MirrorRuntime {
   readonly moves: FileMoves;
   private moving = false;
   readonly overlay: FileOverlay;
-  private readonly context = new AsyncLocalStorage<{ revision: number; mirrorId: string; localOnly?: true; staging?: boolean }>();
+  private readonly context = new AsyncLocalStorage<{ revision: number; mirrorId: string; localOnly?: true; staging?: boolean; scanPath?: string }>();
   private queue: Promise<void> = Promise.resolve();
   private turnsPending = 0;
   private nativeRunning = false;
@@ -56,6 +56,7 @@ export class MirrorRuntime {
   private accountHash: string | null = null;
   private accountType: 'iclouddrive' | 'alias' | null = null;
   private direct = new Set<string>();
+  private scanningNotes = new Set<string>();
   private canonicalHeld = new Set<string>();
   private offlineAuthorized = new Set<string>();
   private legacyWrites = new Map<string, number>();
@@ -253,6 +254,8 @@ export class MirrorRuntime {
     if (!this.ready || this.closed || !active || active.mirrorId !== id || active.revision !== this.revision || !this.members.has(id)) throw new CloudError('invalid_selection');
     const mirror = this.mirror(id);
     if (!mirror) throw new CloudError('source_changed');
+    if (active.scanPath && (this.moving || this.moves.blocked(id) ||
+        !this.scanningNotes.has(id) && !this.overlay.scanNote(id, active.scanPath))) throw new FileError('busy');
     if (active.localOnly && !exactIdentity) {
       this.verifyBoundRoot(mirror);
       if (active.staging && !this.canStage(id)) throw new FileError('busy');
@@ -326,6 +329,7 @@ export class MirrorRuntime {
         ['rebuild', 'initialization', 'configuration'].includes(this.mirror(id)?.blocker ?? '')) {
       return this.canStage(id) ? 'guarded' as const : 'read_only' as const;
     }
+    if (this.scanningNotes.has(id)) return 'guarded' as const;
     return this.overlay.filesystemGate(id);
   }
   private canStage(id: string) {
@@ -414,8 +418,12 @@ export class MirrorRuntime {
   async read(id: string, revision: number, path: string, incomingToken?: string) {
     return this.localAccess(id, revision, async root => {
       if (this.moving) throw new FileError('busy');
+      // A paused interrupted scan may await explicit Retry. Its acknowledged
+      // overlay-only bytes remain readable before any canonical application.
+      const mirror = this.mirror(id);
+      const pausedSave = mirror && !mirror.enabled && mirror.failure === 'interrupted' && !mirror.blocker && this.overlay.unpublishedScanNote(id, path);
       if (this.moves.blocked(id, path) || this.overlay.readUncertain(id, path) ||
-          (this.nativeBlocked.get(id) === 'uncertain' && this.overlay.hasHead(id, path))) throw new FileError('uncertain');
+          (this.nativeBlocked.get(id) === 'uncertain' && this.overlay.hasHead(id, path) && !pausedSave)) throw new FileError('uncertain');
       if (incomingToken === undefined) return this.overlay.read(root, id, path, this.mirror(id)?.blocker === 'rebuild');
       const bytes = await this.overlay.readIncoming(id, path, incomingToken);
       if (bytes === null) return { absent: true as const };
@@ -469,6 +477,15 @@ export class MirrorRuntime {
   async commit(revision: number, input: CommitInput) {
     if (this.moves.has(input.operationId)) throw new FileError('operation_reused');
     const id = input.mirrorId;
+    if (input.path.endsWith('.md') && !this.canStage(id) &&
+        (this.scanningNotes.has(id) || this.overlay.scanNote(id, input.path))) {
+      const result = await this.access(id, revision, root => {
+        // Recheck the scan or existing overlay head at the durable pointer transaction.
+        return this.context.run({ mirrorId: id, revision, scanPath: input.path }, () => this.overlay.commit(root, input, undefined, true));
+      }, { requireBinding: true });
+      this.wake();
+      return result;
+    }
     const result = await this.legacyWrite(id, () => this.canStage(id)
       ? this.localAccess(id, revision, root => {
         if (this.moving || this.overlay.beforeRun(id).some(head => head.path === input.path)) throw new FileError('busy');
@@ -482,7 +499,11 @@ export class MirrorRuntime {
     // semantic resolution operation identity. Canonicalize RPC input here.
     const semantic: Resolution = { operationId: input.operationId, token: input.token, expectedLogicalHash: input.expectedLogicalHash,
       expectedIncomingHash: input.expectedIncomingHash, choice: input.choice, ...(input.bytes === undefined ? {} : { bytes: input.bytes }) };
-    const result = await this.legacyWrite(id, () => this.access(id, revision, root => this.overlay.resolve(root, id, path, semantic)));
+    const apply = () => this.access(id, revision, root => {
+      if (this.canonicalHeld.has(id)) throw new FileError('busy');
+      return this.overlay.resolve(root, id, path, semantic);
+    });
+    const result = this.overlay.scanNote(id, path) ? await apply() : await this.legacyWrite(id, apply);
     this.wake(); return result;
   }
 
@@ -574,14 +595,17 @@ export class MirrorRuntime {
     });
   }
   idleFiles<T>(action: (signal: AbortSignal) => Promise<T>) { return this.turn(() => this.worker.withFiles(action)); }
-  private async nativeCommand(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2]) {
+  private async nativeCommand(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2], ordinary = false) {
     for (const mirror of this.state().mirrors) if (mirror.initialized && args.includes(this.localPath(mirror)) && this.moves.blocked(mirror.id)) throw new FileError('uncertain');
-    const direct = args[0] === 'bisync' ? this.state().mirrors.find(m => this.direct.has(m.id) && this.localPath(m) === args[2]) : undefined;
+    const mirror = args[0] === 'bisync' ? this.state().mirrors.find(m => this.localPath(m) === args[2]) : undefined;
+    const direct = mirror && this.direct.has(mirror.id) ? mirror : undefined;
     const run = async () => {
       if (direct) await this.local(direct, { interrupted: direct.blocker === 'rebuild' });
+      if (mirror && ordinary && (!direct || this.drainConsumer) && !mirror.blocker && !mirror.failure) this.scanningNotes.add(mirror.id);
       this.nativeRunning = true;
       try { return await this.worker.run(direct ? [...args, ...stageExcludes] : args, capture, report); }
       finally {
+        if (mirror) this.scanningNotes.delete(mirror.id);
         this.nativeRunning = false;
         await Promise.allSettled([...this.directoryReads]);
       }
@@ -611,7 +635,7 @@ export class MirrorRuntime {
       let commandEvidence: ReturnType<typeof evidence> = null;
       let commandId: string | null = null;
       try {
-        const output = await this.nativeCommand(args, capture, report);
+        const output = await this.nativeCommand(args, capture, report, !!baseline && args[args.indexOf('--workdir') + 1] === baseline && !args.includes('--resync'));
         if (id && baseline) {
           this.checkpoints.clearVerified(id);
           this.offlineAuthorized.delete(id);
@@ -726,10 +750,17 @@ export class MirrorRuntime {
       if (count >= 16 || performance.now() - start >= 1000) break;
       const mirror = this.mirror(item.mirrorId);
       if (!mirror || this.blocked.has(item.mirrorId) || this.nativeBlocked.has(item.mirrorId) || ['rebuild', 'initialization', 'configuration', 'capacity'].includes(mirror.blocker ?? '') || !(await this.availability(item.mirrorId)).available) continue;
+      let entered = false;
       try {
-        await this.worker.withFiles(() => this.overlay.apply(this.localPath(mirror), mirror.id, item.path));
+        await this.worker.withFiles(() => {
+          entered = true;
+          return this.overlay.apply(this.localPath(mirror), mirror.id, item.path);
+        });
         count++; this.lastMirror = mirror.id;
       } catch (error) {
+        // The startup prerequisite probe may still own a child. No file operation
+        // entered, so the durable head is ready for the next native turn.
+        if (!entered && error instanceof CloudError && error.category === 'busy' && this.overlay.scanNote(item.mirrorId, item.path)) continue;
         this.nativeBlocked.set(item.mirrorId, 'uncertain');
         this.diagnose('file_apply', error instanceof FileError ? error.category : error instanceof CloudError ? error.category : 'unavailable', { evidence: null, ...(error instanceof FileApplicationError ? { application: { stage: error.stage, outcome: error.outcome } } : { application: { stage: 'native_lock', outcome: 'uncertain' } }) });
       }

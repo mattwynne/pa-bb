@@ -1,3 +1,4 @@
+import { noteOperationId } from './operation-id.ts';
 import { addNoteSectionLink, editDatedNoteSectionLinks, firstSectionTask, moveNoteSectionLink, noteSection, replaceNoteSection, type DatedLinkEdit } from './note-section.ts';
 import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -823,7 +824,7 @@ export class Obsidian {
   private async clearPending(operationId: string) { await this.update(async () => {
     if (this.state.pending?.some(p => p.operationId === operationId)) await this.save({ ...this.state, pending: this.state.pending?.filter(p => p.operationId !== operationId) });
   }); }
-  private operationId() { const time = Math.floor(this.clock()).toString(16).padStart(12, '0'); return `${time.slice(0, 8)}-${time.slice(8)}-7${this.id().slice(15)}`; }
+  private operationId() { return noteOperationId(this.clock(), this.id()); }
   private async write(vaultId: string, path: string, expectedHash: string | null, prepare: (text: string) => string, create = false, signal?: AbortSignal, reader = '', requestedOperationId?: string, native = false, checkedRevision?: number) {
     if (signal?.aborted) throw new VaultError('cancelled');
     validPath(path); const { revision, source, catalog } = await this.source(vaultId);

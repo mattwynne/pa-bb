@@ -39,6 +39,9 @@ export const mirrorFileContract = {
       dependency: z.enum(['native_bisync_pending', 'cloud_evidence_unavailable', 'cloud_versions_changed', 'mirror_candidates_present', 'canonical_changed']).optional(),
     }),
   ])) },
+  fileScanConflicts: { input: z.object({ version, mirrorId: id, revision, path: path.optional() }).strict(), output: result(z.array(z.object({
+    path, token: z.string().uuid(), logicalHash: hash, incomingHash: hash, localModifiedMs: z.number(), incomingModifiedMs: z.number(),
+  }).strict())) },
   fileInspectConflict: { input: z.object(target).strict(), output: result(z.object({ token: z.string().uuid(), logicalHash: hash, incomingHash: hash.nullable(), incomingAbsent: z.boolean() }).strict().nullable()) },
   fileResolveConflict: { input: z.object({ ...target, operationId: z.string().uuid(), token: z.string().uuid(), expectedLogicalHash: hash, expectedIncomingHash: hash.nullable(), choice: z.enum(['keep_local', 'accept_incoming', 'replace']), base64: content.optional() }).strict(), output: result(z.object({ outcome: z.enum(['saved_locally_pending_sync', 'adopted_content', 'adopted_absence']), hash: hash.nullable() }).strict()) },
 } as const;

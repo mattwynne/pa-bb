@@ -19,7 +19,7 @@ import { ConflictSweeper, SweepTrigger, resolveNoteConflict, type Merge } from '
 import { agentMerge } from './adapters/conflict-merge.ts';
 import { fileMerge } from './adapters/file-conflict-merge.ts';
 import { validateNotePath } from './adapters/local-notes.ts';
-export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCatalog; files: VaultFiles; parser?: NoteParser; repository?: StateRepository; merge?: Merge }) {
+export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorCatalog; files?: VaultFiles; parser?: NoteParser; repository?: StateRepository; merge?: Merge }) {
   const diagnose = diagnosticLogger(message => bb.log.warn(message)); const parser = dependencies?.parser ?? new MarkdownNotes();
   const settings = bb.settings.define({
     desktopBinary: { type: 'string', label: 'Desktop executable override (optional)', description: 'Leave blank for automatic installation.' },
@@ -38,12 +38,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog: MirrorCa
   const admission = new Admission();
   // Sync conflicts resolve themselves: notes are merged, other files keep their newest version.
   const sweepStop = new AbortController();
-  const sweeper = new ConflictSweeper({
-    conflictPaths: async (...args) => await icloud.sweepPermitted(args[0]) ? icloud.conflictAccess().vault!.conflictPaths(...args) : [],
-    conflictVersions: (...args) => icloud.conflictAccess().vault!.conflictVersions(...args),
-    keepNewest: (...args) => icloud.conflictAccess().vault!.keepNewest(...args),
-    resolve: input => icloud.conflictAccess().vault!.resolve(input),
-  }, () => icloud.conflictAccess().targets, dependencies?.merge ?? agentMerge(bb), (outcome, kind) => {
+  const sweeper = new ConflictSweeper(icloud, () => icloud.conflictAccess().targets, dependencies?.merge ?? agentMerge(bb), (outcome, kind) => {
     const safe = /^[a-z_]{1,32}$/.test(outcome) ? outcome : 'unknown';
     if (['merged', 'kept_local', 'kept_icloud', 'kept_newest'].includes(safe)) bb.log.info(`Obsidian conflict_sweep ${safe} kind=${kind}`);
     else if (safe !== 'gone') bb.log.warn(`Obsidian conflict_sweep ${safe} kind=${kind}`);

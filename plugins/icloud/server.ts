@@ -344,6 +344,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       return fileAction(input.action === 'cleanup' ? 'file_cleanup_orphan' : 'file_verify_orphan',
         () => runtime!.orphanAction(input, context.experimental_signal));
     },
+    fileScanConflicts({ mirrorId, revision, path }, context) {
+      assertMirrorCaller(context);
+      return fileAction('file_inspect_conflict', () => runtime!.access(mirrorId, revision, async root => {
+        if (path && runtime!.overlay.scanNote(mirrorId, path)) await runtime!.overlay.inspect(mirrorId, path, root);
+        return runtime!.overlay.scanConflicts(mirrorId, path);
+      }));
+    },
     fileInspectConflict(input, context) { assertMirrorCaller(context); return fileAction('file_inspect_conflict', () => runtime!.access(input.mirrorId, input.revision, root => runtime!.overlay.inspect(input.mirrorId, input.path, root))); },
     fileResolveConflict({ version: _version, mirrorId, revision, path, base64, ...input }, context) {
       assertMirrorCaller(context);

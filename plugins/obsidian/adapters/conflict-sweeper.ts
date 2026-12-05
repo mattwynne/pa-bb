@@ -1,10 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { noteOperationId } from '../core/operation-id.ts';
 import { VaultError } from '../core/ports.ts';
 import type { FilesystemVault } from './filesystem-vault.ts';
 
 type Version = { text: string; modifiedMs: number };
 export type Merge = (input: { path: string; local: Version; icloud: Version }, signal: AbortSignal) => Promise<string>;
-type Vault = Pick<FilesystemVault, 'conflictPaths' | 'conflictVersions' | 'keepNewest' | 'resolve'>;
+type Vault = Pick<FilesystemVault, 'conflictPaths' | 'conflictVersions' | 'keepNewest'> & {
+  resolve(input: Parameters<FilesystemVault['resolve']>[0]): Promise<unknown>;
+};
 type Target = { mirrorId: string; revision: number };
 
 const lines = (text: string) => text.split(/\r?\n/);
@@ -67,7 +69,7 @@ export class ConflictSweeper {
         const kind = path.endsWith('.md') ? 'note' : 'file';
         let outcome: string;
         try { outcome = kind === 'note'
-          ? await resolveNoteConflict(this.vault, target, path, this.merge, signal, randomUUID())
+          ? await resolveNoteConflict(this.vault, target, path, this.merge, signal, noteOperationId())
           : await this.vault.keepNewest(target.mirrorId, target.revision, path); }
         catch (error) { outcome = error instanceof VaultError ? error.category : 'unavailable'; }
         if (!['merged', 'kept_local', 'kept_icloud', 'kept_newest', 'gone'].includes(outcome)) this.deferred.set(key, this.clock() + 60 * 60_000);
