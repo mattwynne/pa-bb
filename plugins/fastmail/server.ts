@@ -2,7 +2,7 @@ import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
 import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
-import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof } from './inbox-zero-commands.js';
+import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof, inboxZeroContactAddress, applyInboxZeroContactAddress } from './inbox-zero-commands.js';
 import { createConfiguredService } from './contact-groups.js';
 import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
@@ -351,7 +351,18 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       return run(call, carddav, () => inboxZeroRouting(call, carddav, address, capabilities.has('create_contact')));
     });
   }
+  function contactAddressCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string; contactId: string; existingAddress: string },
+    run: (call: Parameters<typeof inboxZeroContactAddress>[0], read: () => ReturnType<typeof inboxZeroContactAddress>) => Promise<T>) {
+    return reviewCommand(context, input, 'inbox_zero_contact_address', async ({ mail, call, capabilities }) => {
+      const { sender } = await mail.original({ accountId: input.accountId, emailId: input.emailId });
+      if (!sender) throw new Error('The exact original sender is unavailable.');
+      return run(call, () => inboxZeroContactAddress(call, input, sender, capabilities.has('update_contact')));
+    });
+  }
   bb.rpc.register(inboxZeroCommands, {
+    inboxZeroContactAddressState: (input, context) => contactAddressCommand(context, input, (_call, read) => read()),
+    inboxZeroContactAddressWrite: (input, context) => reviewWrite(() =>
+      contactAddressCommand(context, input, (call, read) => applyInboxZeroContactAddress(call, read, input, diagnose))),
     inboxZeroRouteState: (input, context) => routingCommand(context, input, (_call, _carddav, read) => read()),
     inboxZeroRouteWrite: (input, context) => reviewWrite(() =>
       routingCommand(context, input, (call, carddav, read) => applyInboxZeroRouting(call, carddav, read, input))),

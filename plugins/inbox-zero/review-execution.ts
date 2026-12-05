@@ -49,7 +49,7 @@ export type PreparedItem = {
   available: boolean; problem?: string; proof?: string; requires?: string; preview?: string; name?: string;
   data?: Record<string, unknown>; action?: ActionDisplay; validation?: 'verified' | 'rejected' | 'unavailable';
 };
-export type ItemResult = { id: string; label: string; status: 'done' | 'needs_you' | 'not_run' | 'pending'; sentence: string };
+export type ItemResult = { id: string; label: string; type?: ChecklistItem['type']; status: 'done' | 'needs_you' | 'not_run' | 'pending'; sentence: string };
 export type ArchiveAction = {
   owner: { kind: 'area' | 'project'; source: string; id: string }; expected: string; status: 'todo' | 'in_progress';
 };
@@ -68,7 +68,7 @@ const completed: Record<ChecklistItem['type'], string> = {
   contact: 'added the sender to Fastmail Contacts', custom: 'linked the conversation to the project', ...completedText,
 };
 const isProvider = (item: ChecklistItem): item is Extract<ChecklistItem, { type: ProviderType }> =>
-  (providerTypes as string[]).includes(item.type);
+  (providerTypes as readonly string[]).includes(item.type);
 
 export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string, reason: string) => void,
   verificationMail = mail, verificationGtd = gtd, providers: { unsubscribe?: Call; google?: Call } = {}) {
@@ -180,7 +180,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     const read: Call = (method, input, schema) => reviewCheck(method, () => verificationGtd(method, input, schema));
     const proposed = [...proposal.items];
     const hasRoute = proposed.some(item => item.type === 'route');
-    const group = proposal.senderRouting;
+    const group = proposed.some(item => item.type === 'contact_address') ? 'no_suggestion' : proposal.senderRouting;
     if (contact && !hasRoute && (group === 'Feed' || group === 'Paperwork'))
       proposed.push({ type: 'route', group, recommended: false });
     else if (!group && !hasRoute && contact?.available && !contact.contact && !proposed.some(item => item.type === 'contact'))
@@ -341,7 +341,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     const ordered = executionOrder.flatMap(type => selected.filter(row => row.type === type && !(routing && type === 'contact')));
     const covered = routing ? selected.filter(row => row.type === 'contact') : [];
     const results = new Map<string, ItemResult>([...ordered, ...covered].map(row => [row.id, { id: row.id, label: row.label, status: 'not_run', sentence: 'Not run.' }]));
-    const done = (row: PreparedItem, sentence: string) => results.set(row.id, { id: row.id, label: row.label, status: 'done', sentence });
+    const done = (row: PreparedItem, sentence: string) => results.set(row.id, { id: row.id, label: row.label, type: row.type, status: 'done', sentence });
     const anchor = current.sources.find(row => row.emailId === target.anchorId)!;
     const replyAnchor = { accountId: anchor.accountId, emailId: anchor.emailId };
     // A conditional write that reports a change before anything was confirmed re-prepares the card.

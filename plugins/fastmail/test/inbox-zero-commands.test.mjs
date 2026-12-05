@@ -1,12 +1,91 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyInboxZeroEvent, applyInboxZeroInvite, applyInboxZeroRouting, commandProof, inboxZeroEventState, inboxZeroInviteState, inboxZeroRouting } from '../inbox-zero-commands.ts';
+import { applyInboxZeroContactAddress, applyInboxZeroEvent, applyInboxZeroInvite, applyInboxZeroRouting, commandProof,
+  inboxZeroContactAddress, inboxZeroEventState, inboxZeroInviteState, inboxZeroRouting } from '../inbox-zero-commands.ts';
 
 const sender = 'events@example.org';
 const secondAddress = 'alternate@example.org';
 const guest = { email: 'guest@example.org' };
 const accountOwner = { email: 'organizer@example.org', roles: { owner: true } };
 const payload = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }] });
+
+const addressTarget = { accountId: 'u12345678', emailId: 'M1', contactId: 'C1', existingAddress: 'alex.old@example.com' };
+const newAddress = 'alex.new@example.com';
+function contactAddressFixture() {
+  const contact = { id: 'C1', kind: 'individual', name: 'Alex Rivera', emails: [{ email: addressTarget.existingAddress }],
+    notes: 'Preserve this note', phones: ['+1 555 0100'] };
+  const contacts = [contact];
+  const writes = [];
+  const diagnostics = [];
+  let behavior;
+  const call = async (method, input) => {
+    if (method === 'search_contacts') {
+      assert.deepEqual(input, { query: input.query, limit: 50 });
+      assert.ok([addressTarget.existingAddress, newAddress].includes(input.query));
+      return payload({ results: contacts.filter(row => row.emails.some(address => address.email.toLowerCase() === input.query)),
+        hasMore: behavior === 'incomplete' });
+    }
+    assert.equal(method, 'update_contact');
+    writes.push(input);
+    if (behavior === 'refused') return { ...payload('PRIVATE_SENTINEL'), isError: true };
+    contact.emails.push({ email: input.addEmails[0] });
+    if (behavior === 'lost_reply') throw new Error('PRIVATE_SENTINEL');
+    if (behavior === 'removed_old_address') contact.emails.shift();
+    return payload({ id: input.id });
+  };
+  const read = (canUpdate = true) => inboxZeroContactAddress(call, addressTarget, newAddress, canUpdate);
+  return { contact, contacts, read, writes, diagnostics, use: value => { behavior = value; },
+    apply: expected => applyInboxZeroContactAddress(call, read, { ...addressTarget, expected }, (...fields) => diagnostics.push(fields)) };
+}
+
+test('approved contact address sends one delta and verifies the exact record, even after a lost response', async () => {
+  for (const behavior of [undefined, 'lost_reply']) {
+    const fixture = contactAddressFixture();
+    const before = structuredClone(fixture.contact);
+    const state = await fixture.read();
+    assert.equal(state.status, 'ready');
+    assert.deepEqual(state.target, { name: 'Alex Rivera' });
+    assert.equal(state.sender, newAddress);
+    assert.equal((await fixture.read(false)).status, 'unavailable');
+    fixture.use(behavior);
+    assert.deepEqual(await fixture.apply(state.proof), { state: 'confirmed' });
+    assert.deepEqual(fixture.writes, [{ id: 'C1', addEmails: [newAddress] }]);
+    assert.deepEqual(fixture.contact, { ...before, emails: [...before.emails, { email: newAddress }] });
+    assert.equal((await fixture.read()).status, 'already_present');
+    assert.deepEqual(await fixture.apply(state.proof), { state: 'already_present' });
+    assert.equal(fixture.writes.length, 1);
+    assert.deepEqual(fixture.diagnostics, behavior ? [['inbox_zero_contact_address_write', 'unavailable']] : []);
+  }
+});
+
+test('contact address approval refuses ambiguous, changed, missing or incomplete contact evidence', async () => {
+  for (const change of ['duplicate', 'vanished', 'replaced', 'renamed', 'incomplete', 'address_in_use']) {
+    const fixture = contactAddressFixture();
+    const { proof } = await fixture.read();
+    if (change === 'duplicate') fixture.contacts.push({ ...fixture.contact, id: 'C2' });
+    if (change === 'vanished') fixture.contacts.pop();
+    if (change === 'replaced') fixture.contact.id = 'C2';
+    if (change === 'renamed') fixture.contact.name = 'Different Contact';
+    if (change === 'incomplete') fixture.use('incomplete');
+    if (change === 'address_in_use') fixture.contacts.push({ ...fixture.contact, id: 'C2', emails: [{ email: newAddress }] });
+    assert.deepEqual(await fixture.apply(proof), { state: change === 'incomplete' ? 'failed' : 'changed' }, change);
+    assert.deepEqual(fixture.writes, [], change);
+  }
+});
+
+test('unverified contact address writes are never retried and report bounded diagnostics', async () => {
+  for (const behavior of ['refused', 'removed_old_address']) {
+    const fixture = contactAddressFixture();
+    const { proof } = await fixture.read();
+    fixture.use(behavior);
+    assert.deepEqual(await fixture.apply(proof), { state: 'uncertain' });
+    assert.equal(fixture.writes.length, 1);
+    assert.deepEqual(fixture.diagnostics, [
+      ...(behavior === 'refused' ? [['inbox_zero_contact_address_write', 'tool_error']] : []),
+      ['inbox_zero_contact_address_readback', 'unverified'],
+    ]);
+  }
+});
 
 test('Fastmail event approval checks the exact state and verifies all requested invitee addresses', async () => {
   let writes = 0;

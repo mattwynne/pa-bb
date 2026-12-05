@@ -592,8 +592,7 @@ const followUp = (id, effect, blocksArchive = false) => ({
   operation: { kind: 'follow_up', intent: 'investigate', target: 'Synthetic venue team', effect, blocksArchive },
 });
 
-async function customReview(t, validateCustom) {
-  const f = fixture();
+async function customReview(t, validateCustom, f = fixture()) {
   const db = new DatabaseSync(':memory:');
   db.exec(historyMigration);
   const history = reviewHistory(db);
@@ -633,6 +632,57 @@ async function customReview(t, validateCustom) {
     read: args => history.read(historyInput.parse({ sessionId, ...args })),
   };
 }
+
+test('existing contact address goes from an unchecked proposal through approval, read-back and archive', async t => {
+  const item = { type: 'contact_address', contactId: 'C1', existingAddress: 'alex.old@example.com' };
+  assert.throws(() => card([{ ...item, recommended: true }]));
+  assert.throws(() => card([item, { type: 'contact' }]));
+  assert.throws(() => card([item, { type: 'route', group: 'Feed' }]));
+  for (const state of ['confirmed', 'already_present', 'failed', 'uncertain']) await t.test(state, async subtest => {
+    const f = fixture();
+    f.outcomes.contactAvailable = true;
+    f.outcomes.sender = 'alex.new@example.com';
+    const { view, publish, revise, submit, until } = await customReview(subtest, undefined, f);
+    const exact = { accountId: scope.accountId, emailId: 'M1', contactId: item.contactId, existingAddress: item.existingAddress };
+    const proof = digest(exact);
+    let status = 'already_present';
+    f.extra.inboxZeroContactAddressState = input => {
+      assert.deepEqual(input, exact);
+      return { sender: f.outcomes.sender, target: { name: 'Alex Rivera' }, status, proof };
+    };
+    f.extra.inboxZeroContactAddressWrite = input => {
+      f.operations.push(['inboxZeroContactAddressWrite', input]);
+      return { state };
+    };
+    const first = await publish([item]);
+    const [disabled] = view().conversations[0].card.items;
+    assert.equal(disabled.available, false);
+    assert.match(disabled.problem, /already on the contact/);
+    assert.throws(() => submit(first.revision, [disabled.id]), /cannot be applied/);
+    status = 'ready';
+    const second = await revise(first.revision, [item]);
+    const rows = view().conversations[0].card.items;
+    assert.equal(rows.length, 1, 'the automatic create-contact row is suppressed');
+    const [row] = rows;
+    assert.equal(row.available, true);
+    assert.equal(row.recommended, false);
+    assert.equal(row.label, 'Add address to existing contact');
+    assert.equal(row.detail, 'alex.new@example.com → Alex Rivera (alex.old@example.com)');
+    assert.deepEqual(f.operations, []);
+    submit(second.revision, [row.id]);
+    const archived = state === 'confirmed' || state === 'already_present';
+    await until(() => view().conversations[0]?.status === (archived ? 'done' : 'needs_you'));
+    const { result } = view().conversations[0];
+    assert.match(result.sentence, archived ? /archived the email/ : /The email was not archived/);
+    assert.equal(result.items[0].status, archived ? 'done' : 'needs_you');
+    assert.match(result.items[0].sentence, {
+      confirmed: /Added and verified/, already_present: /already on the contact/,
+      failed: /before saving/, uncertain: /Check Fastmail Contacts/,
+    }[state]);
+    assert.deepEqual(operationNames(f), ['inboxZeroContactAddressWrite', ...(archived ? ['inboxZeroArchive'] : [])]);
+    assert.deepEqual(f.operations[0][1], { ...exact, expected: proof });
+  });
+});
 
 test('custom proposals have bounded payloads and distinct IDs', () => {
   const row = followUp(randomUUID(), 'Check the venue schedule');

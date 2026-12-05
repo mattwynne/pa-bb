@@ -64,7 +64,7 @@ function Results({ session }: { session: Session }) {
         {row.result && row.result.items.length > 0 && <ul className="deck-item-results">
           {row.result.items.map(item => <li key={item.id}><span>{item.label}</span>
             <span className={'deck-badge deck-badge-' + item.status}>{resultLabels[item.status]}</span>
-            {item.status !== 'done' && <small className="deck-muted">{item.sentence}</small>}</li>)}
+            {(item.status !== 'done' || item.type === 'contact_address') && <small className="deck-muted">{item.sentence}</small>}</li>)}
         </ul>}
         {row.threadId && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
       </li>)}

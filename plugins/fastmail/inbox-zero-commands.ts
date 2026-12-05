@@ -12,6 +12,10 @@ const contact = z.object({ uid: id, name: id, emails: z.array(emailAddress).min(
 const routeState = z.object({ email: emailAddress, contact: contact.nullable(), groups: z.array(group).max(50),
   candidates: z.array(group).max(2), available: z.boolean(), proof });
 const routeOperation = z.strictObject({ group: z.enum(['Paperwork', 'Feed']).optional(), name: id.optional(), expected: proof });
+const contactTarget = exact.extend({ contactId: id, existingAddress: emailAddress });
+const contactAddressState = z.object({ sender: emailAddress, target: z.object({ name: id }).nullable(),
+  status: z.enum(['ready', 'already_present', 'target_unverified', 'address_in_use', 'unavailable']), proof });
+const contactAddressOutcome = z.object({ state: z.enum(['changed', 'confirmed', 'already_present', 'failed', 'uncertain']) });
 const participants = z.array(z.object({ email: emailAddress, name: id.optional() })).max(31);
 const calendarInput = z.strictObject({ query: id, windows: z.array(calendarWindow).min(1).max(2) });
 const event = z.object({
@@ -38,6 +42,8 @@ const inviteState = z.object({
 export const inboxZeroCommands = {
   inboxZeroRouteState: { input: exact, output: routeState },
   inboxZeroRouteWrite: { input: exact.extend(routeOperation.shape), output: outcome },
+  inboxZeroContactAddressState: { input: contactTarget, output: contactAddressState },
+  inboxZeroContactAddressWrite: { input: contactTarget.extend({ expected: proof }), output: contactAddressOutcome },
   inboxZeroEventState: { input: exact.extend(calendarInput.shape), output: calendarState.extend({ proof }) },
   inboxZeroEventWrite: { input: exact.extend(calendarInput.shape).extend(eventWrite.shape), output: outcome },
   inboxZeroInviteState: { input: exact.extend(inviteInput.shape), output: inviteState.extend({ proof }) },
@@ -50,13 +56,61 @@ export const commandProof = (value: unknown) => createHash('sha256').update(JSON
     ? Object.fromEntries(Object.entries(row).sort(([a], [b]) => a.localeCompare(b))) : row)).digest('hex');
 const compare = (value: string) => value.toLowerCase();
 const searchResult = z.object({
-  results: z.array(z.object({ id, name: z.string().optional(), emails: z.array(z.union([emailAddress, z.object({ email: emailAddress })])).optional() })).max(50),
+  results: z.array(z.object({ id, name: z.string().optional(), kind: z.string().optional(),
+    emails: z.array(z.union([emailAddress, z.object({ email: emailAddress })])).optional() })).max(50),
   hasMore: z.boolean(),
 });
 async function mcpContacts(call: Call, email: string) {
   const data = searchResult.parse(calendarPayload(await call('search_contacts', { query: email, limit: 50 })));
   if (data.hasMore) throw new Error('Contact search was incomplete.');
   return data.results.filter(row => row.emails?.some(address => compare(typeof address === 'string' ? address : address.email) === compare(email)));
+}
+
+export async function inboxZeroContactAddress(call: Call, input: z.infer<typeof contactTarget>, sender: string,
+  canUpdate: boolean): Promise<z.infer<typeof contactAddressState>> {
+  const matches = await mcpContacts(call, input.existingAddress);
+  const match = matches.length === 1 && matches[0].id === input.contactId ? matches[0] : undefined;
+  const name = id.safeParse(match?.name);
+  const target = match && (match.kind === undefined || match.kind === 'individual') && name.success ? { name: name.data } : null;
+  const addresses = (match?.emails ?? []).map(address => typeof address === 'string' ? address : address.email);
+  const present = addresses.some(address => compare(address) === compare(sender));
+  // Allow an address added since approval to count as satisfied, provided
+  // the verified contact and its other addresses still match.
+  const version = commandProof({ accountId: input.accountId, emailId: input.emailId, contactId: input.contactId,
+    existingAddress: input.existingAddress, sender, target, addresses: addresses.filter(address => compare(address) !== compare(sender)).sort() });
+  let status: z.infer<typeof contactAddressState>['status'];
+  if (!target) status = 'target_unverified';
+  else if (present) status = 'already_present';
+  else if (!canUpdate) status = 'unavailable';
+  else status = (await mcpContacts(call, sender)).length ? 'address_in_use' : 'ready';
+  return { sender, target, status, proof: version };
+}
+
+export async function applyInboxZeroContactAddress(call: Call, read: () => ReturnType<typeof inboxZeroContactAddress>,
+  input: { contactId: string; expected: string }, diagnose: (stage: string, category: string) => void): Promise<z.infer<typeof contactAddressOutcome>> {
+  let before;
+  try { before = await read(); }
+  catch {
+    diagnose('inbox_zero_contact_address_preflight', 'unavailable');
+    return { state: 'failed' };
+  }
+  if (before.proof !== input.expected) return { state: 'changed' };
+  if (before.status === 'already_present') return { state: 'already_present' };
+  if (before.status !== 'ready') return { state: 'changed' };
+  try {
+    const result = z.object({ isError: z.boolean().optional() }).parse(
+      await call('update_contact', { id: input.contactId, addEmails: [before.sender] }));
+    if (result.isError) diagnose('inbox_zero_contact_address_write', 'tool_error');
+  } catch {
+    diagnose('inbox_zero_contact_address_write', 'unavailable');
+  }
+  // Even a failed call may have applied the delta. Only read back, never replay.
+  try {
+    const after = await read();
+    if (after.proof === before.proof && after.status === 'already_present') return { state: 'confirmed' };
+  } catch { /* The outcome stays uncertain if the exact contact cannot be read. */ }
+  diagnose('inbox_zero_contact_address_readback', 'unverified');
+  return { state: 'uncertain' };
 }
 export async function inboxZeroRouting(call: Call, carddav: GroupService, email: string, canCreate: boolean): Promise<RoutingState> {
   const list = z.object({ groups: z.array(group), truncated: z.literal(false) }).parse(await carddav.execute({ action: 'list' }));

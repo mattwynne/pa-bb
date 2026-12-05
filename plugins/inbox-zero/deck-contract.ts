@@ -71,6 +71,10 @@ export const checklistItem = z.discriminatedUnion('type', [
     .describe('Save a Fastmail reply draft. Requires the action item. The draft is never sent.'),
   z.strictObject({ type: z.literal('contact'), ...recommended })
     .describe('Add the exact sender address to Fastmail Contacts.'),
+  z.strictObject({ type: z.literal('contact_address'), recommended: z.literal(false).default(false),
+    contactId: singleLine.describe('Exact Fastmail personal contact ID returned by search_contacts.'),
+    existingAddress: z.email().max(320).describe('One verified email address already on that contact.') })
+    .describe('Add the exact message sender address to the existing contact the owner identified.'),
   correspondenceItem.describe('Link this conversation to an existing GTD project’s correspondence.'),
   z.strictObject({ type: z.literal('route'), ...recommended, group: z.enum(['Paperwork', 'Feed']) })
     .describe('Add the sender to the Paperwork or Feed contact group, creating the contact if needed.'),
@@ -92,7 +96,7 @@ export const checklistItem = z.discriminatedUnion('type', [
 export type ChecklistItem = z.infer<typeof checklistItem>;
 export type ItemType = ChecklistItem['type'];
 // Rows run in this order when they are selected together, followed by the archive.
-export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'correspondence', 'contact', 'route', 'event', 'invitation', 'unsubscribe', 'custom'];
+export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'correspondence', 'contact', 'contact_address', 'route', 'event', 'invitation', 'unsubscribe', 'custom'];
 
 export const proposal = z.strictObject({
   context: instruction.max(1100),
@@ -108,7 +112,10 @@ export const proposal = z.strictObject({
   items: z.array(checklistItem).max(8).default([]),
 }).refine(value => new Set(value.items.map(item => item.type === 'custom' ? item.id : item.type)).size === value.items.length &&
   (!value.items.some(item => item.type === 'draft') || value.items.some(item => item.type === 'action')),
-'Use distinct custom row IDs, one row per typed action, and include the action with a reply draft.');
+'Use distinct custom row IDs, one row per typed action, and include the action with a reply draft.')
+  .refine(value => !value.items.some(item => item.type === 'contact_address') ||
+    !value.items.some(item => item.type === 'contact' || item.type === 'route'),
+  'An existing-contact address update cannot be combined with contact creation or sender routing.');
 export type Proposal = z.infer<typeof proposal>;
 
 // Reasons Fastmail gives when it cannot read a body as text. Standing rules use them; cards do not read bodies.
@@ -129,7 +136,7 @@ export const actionDisplay = z.object({
 export type ActionDisplay = z.infer<typeof actionDisplay>;
 export const itemStatus = z.enum(['done', 'needs_you', 'not_run', 'pending']);
 const preparedItem = z.object({
-  id: checklistId, type: z.string(), label: z.string().max(300), detail: z.string().max(600),
+  id: checklistId, type: z.string(), label: z.string().max(300), detail: z.string().max(1200),
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
   blocksArchive: z.boolean().optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
   action: actionDisplay.optional(),
@@ -137,7 +144,7 @@ const preparedItem = z.object({
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
-  items: z.array(z.object({ id: z.string(), label: z.string(), status: itemStatus, sentence: z.string().max(400) })),
+  items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400) })),
   automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
 });
 const row = z.object({

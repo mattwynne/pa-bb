@@ -7,8 +7,8 @@ import type { ChecklistItem } from './deck-contract.ts';
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
 export type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 type Of<T extends ChecklistItem['type']> = Extract<ChecklistItem, { type: T }>;
-export type ProviderType = 'correspondence' | 'route' | 'unsubscribe' | 'event' | 'invitation';
-export const providerTypes: ProviderType[] = ['correspondence', 'route', 'unsubscribe', 'event', 'invitation'];
+export const providerTypes = ['correspondence', 'route', 'contact_address', 'unsubscribe', 'event', 'invitation'] as const;
+export type ProviderType = typeof providerTypes[number];
 export type RouteState = { proof: string; contact: boolean; available: boolean; groups: string[]; candidates: string[] };
 export type Row = { item: ChecklistItem; label: string; detail: string; available: boolean; problem?: string;
   proof?: string; data?: Record<string, unknown> };
@@ -29,6 +29,9 @@ export class Stop extends Error {
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const outcome = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']), eventId: z.string().optional() });
+const contactAddressState = z.object({ sender: z.email(), target: z.object({ name: z.string().min(1).max(512) }).nullable(),
+  status: z.enum(['ready', 'already_present', 'target_unverified', 'address_in_use', 'unavailable']), proof: hash });
+const contactAddressOutcome = z.object({ state: z.enum(['changed', 'confirmed', 'already_present', 'failed', 'uncertain']) });
 const links = z.object({ links: z.array(z.object({ url: z.string() })) });
 const correspondence = z.object({ active: links, archived: links, snoozed: links });
 const added = z.object({ state: z.string().optional(), code: z.string().optional() });
@@ -62,6 +65,7 @@ const replies = { accepted: 'Accept invitation', tentative: 'Reply tentatively',
 const repliesDone = { accepted: 'accepted', tentative: 'replied tentatively to', declined: 'declined' } as const;
 export const completedText: Record<ProviderType, string> = {
   correspondence: 'linked the conversation to the project', route: 'routed the sender', unsubscribe: 'unsubscribed',
+  contact_address: 'verified the address on the existing Fastmail contact',
   event: 'updated the calendar', invitation: 'answered the invitation',
 };
 
@@ -70,6 +74,8 @@ export function describeProvider(item: Of<ProviderType>, context: Context): Pick
     case 'correspondence': return { label: 'Link conversation to project', detail: item.project.title + ' · GTD correspondence' };
     case 'route': return { label: 'Route sender to ' + item.group,
       detail: (context.sender ?? 'Sender') + ' · Future mail goes to ' + item.group + ' under your Fastmail rules.' };
+    case 'contact_address': return { label: 'Add address to existing contact',
+      detail: (context.sender ?? 'Sender address') + ' → ' + item.existingAddress };
     case 'unsubscribe': return { label: 'Unsubscribe', detail: 'Mailing list of this email' };
     case 'event': return { label: item.eventId ? 'Change event to ' + when(item.start) : 'Add event',
       detail: item.title + ' · ' + when(item.start) + ' · ' + (item.calendar.provider === 'google' ? 'Google Calendar ' + item.calendar.account : 'Fastmail calendar') };
@@ -109,6 +115,18 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         row.proof = state.proof;
         row.data = { contact: state.contact };
         if (!state.contact) row.detail += ' Creates a Fastmail contact.';
+        return;
+      }
+      case 'contact_address': {
+        const state = await ports.mail('inboxZeroContactAddressState', { ...exact(context), contactId: item.contactId,
+          existingAddress: item.existingAddress }, contactAddressState);
+        if (state.sender !== context.sender) return off('The sender address could not be verified.');
+        if (!state.target) return off('Fastmail could not find a unique match for this contact.');
+        row.detail = state.sender + ' → ' + state.target.name + ' (' + item.existingAddress + ')';
+        if (state.status === 'already_present') return off('This address is already on the contact.');
+        if (state.status === 'address_in_use') return off('This address is already on another Fastmail contact.');
+        if (state.status !== 'ready') return off('Fastmail cannot update this contact with the current connection.');
+        row.proof = state.proof;
         return;
       }
       case 'unsubscribe': {
@@ -218,6 +236,15 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
           ...(row.data?.contact ? {} : { name: context.name ?? context.sender! }) }, outcome, signal);
         checked(result, 'contact');
         return { sentence: 'Added to ' + item.group + '.' };
+      }
+      case 'contact_address': {
+        const result = await ports.mail('inboxZeroContactAddressWrite', { ...exact(context), contactId: item.contactId,
+          existingAddress: item.existingAddress, expected: row.proof! }, contactAddressOutcome, signal);
+        if (result.state === 'already_present') return { sentence: 'The address was already on the contact.' };
+        if (result.state === 'confirmed') return { sentence: 'Added and verified in Fastmail Contacts.' };
+        if (result.state === 'failed') throw new Stop('Fastmail could not verify the contact before saving.');
+        if (result.state === 'changed') throw new Stop('The contact or address changed before it could be updated.', true);
+        throw new Stop('The address update could not be confirmed. Check Fastmail Contacts before trying again.');
       }
       case 'unsubscribe': {
         const result = await unsubscribe()('unsubscribeReviewApply', { account: context.accountId, emailId: context.emailId, fingerprint: row.proof!,

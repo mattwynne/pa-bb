@@ -30,6 +30,8 @@ const script = fileURLToPath(import.meta.url);
 const pkg = fileURLToPath(new URL('../', import.meta.url));
 const senderRouting = process.argv.includes('--sender-routing');
 const contextualUnsubscribe = process.argv.includes('--contextual-unsubscribe');
+const contactAddress = process.argv.includes('--contact-address');
+const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
   const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
   return { kind, id, source: 'one', title, href: '/plugins/gtd/' + kind + 's/' + Buffer.from(JSON.stringify(['one', id])).toString('base64url') };
@@ -295,6 +297,10 @@ async function agent() {
           }
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
           const proposal = conversationId.startsWith('B') ? { context: 'Synthetic folder progress check.', items: [] } : example(number);
+          if (conversationId === 'T1' && contactAddress) {
+            const { contactId, existingAddress } = existingContact;
+            proposal.items.push({ type: 'contact_address', contactId, existingAddress });
+          }
           if (conversationId === 'T1' || conversationId === 'T2') {
             const read = await tool(bridge, 'inbox_review_unsubscribe_evidence', {});
             const evidence = JSON.parse(read.content[0].text);
@@ -405,6 +411,7 @@ import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = (method, input) => appendFile(${JSON.stringify(effects)}, JSON.stringify({ method, input }) + '\\n');
 const { account, sender, subjects, largeSubjects, pitchSubject } = ${JSON.stringify(fixtures)};
+const existingContact = ${JSON.stringify(existingContact)};
 const area = ${JSON.stringify(area)};
 const project = ${JSON.stringify(project)};
 const nextProject = ${JSON.stringify(nextProject)};
@@ -531,6 +538,20 @@ export default bb => {
         contactSaved = true;
         return { state: 'confirmed' };
       },
+      inboxZeroContactAddressState: input => {
+        if (input.accountId !== account || input.emailId !== 'M1' || input.contactId !== existingContact.contactId ||
+            input.existingAddress !== existingContact.existingAddress) throw new Error('Unexpected contact target');
+        return { sender: sender.address, target: { name: existingContact.name },
+          status: contactSaved ? 'already_present' : 'ready', proof: hash(existingContact) };
+      },
+      inboxZeroContactAddressWrite: async input => {
+        if (input.accountId !== account || input.emailId !== 'M1' || input.contactId !== existingContact.contactId ||
+            input.existingAddress !== existingContact.existingAddress || input.expected !== hash(existingContact) || contactSaved)
+          throw new Error('Unexpected contact address update');
+        await effect('contact_address', input);
+        contactSaved = true;
+        return { state: 'confirmed' };
+      },
       inboxZeroReplySource: input => ({ source: { ...original(rows[2]), identity: source(input).identity, correspondent: sender.address } }),
       inboxZeroReplyTrace: () => ({ drafts: [], sent: [], incomplete: false }),
       inboxZeroReplyDraft: async input => {
@@ -623,6 +644,7 @@ export default bb => {
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', ...(senderRouting ? ['--sender-routing'] : []),
+        ...(contactAddress ? ['--contact-address'] : []),
         ...(contextualUnsubscribe ? ['--contextual-unsubscribe'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
@@ -696,6 +718,33 @@ export default bb => {
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
     const chat = deck.locator('.deck-thread');
+    if (contactAddress) {
+      const address = checklist.getByRole('checkbox', { name: 'Add address to existing contact' });
+      assert.equal(await contact.count(), 0);
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        await checklist.getByText(fixtures.sender.address + ' → ' + existingContact.name + ' (' + existingContact.existingAddress + ')',
+          { exact: true }).waitFor();
+        assert.equal(await address.isChecked(), false);
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await address.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(artifacts, 'contact-address-' + width + '.png') });
+      }
+      await action.press('Space');
+      await address.press('Space');
+      assert.equal(await address.isChecked(), true);
+      await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
+      await deck.getByRole('tab', { name: 'Results', exact: true }).press('Enter');
+      await page.getByText('Added and verified in Fastmail Contacts.', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'contact-address-result.png') });
+      const applied = (await readSession()).conversations.find(row => row.conversationId === 'T1');
+      assert.equal(applied?.status, 'done');
+      const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(writes.filter(write => write.input.emailId === 'M1').map(write => write.method), ['contact_address', 'archive']);
+      assert.deepEqual(errors, []);
+      console.log('Verified the exact contact, keyboard approval and result in disposable BB. Screenshots: ' + artifacts);
+      return;
+    }
     if (contextualUnsubscribe) {
       const first = (await readSession()).conversations.find(row => row.conversationId === 'T1');
       assert.equal(await unsubscribe.isDisabled(), true);

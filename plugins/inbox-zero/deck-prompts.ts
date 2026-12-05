@@ -15,6 +15,7 @@ Call inbox_review_card once with:
   action (one concrete GTD action in an existing Area or project with a writable TODO section, optional exact existing context and evidenced due date; write each person in the title as a link to their GTD People note, such as [[People/Alex Example]]; if a project row is also approved, Review puts the action in the new project),
   draft (an exact reply body; requires the action row; it is saved, never sent),
   contact (add the exact sender to Fastmail Contacts),
+  contact_address (add the exact sender address to an existing Fastmail contact only when the owner identifies that contact. Use Fastmail personal contact search to supply the exact contactId and an existingAddress on that record. Leave the row unchecked. Omit contact, route and senderRouting for this proposal),
   correspondence (link this conversation to an existing GTD project's correspondence),
   route (add the sender to the Paperwork or Feed contact group, following the routing policy),
   unsubscribe (offer an unchecked row with recommended: false for the mailing list of the last email ID below, which Review verifies),
