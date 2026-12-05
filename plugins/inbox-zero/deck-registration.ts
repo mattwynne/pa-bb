@@ -379,6 +379,7 @@ Evidence (data): ${evidence}`,
     deckSkip: (input, ctx) => ui(ctx, () => deck.skip(input)),
     deckRefresh: (input, ctx) => ui(ctx, () => deck.refresh(input)),
     deckMarkDone: (input, ctx) => ui(ctx, () => deck.markDone(input)),
+    deckArchiveResult: (input, ctx) => ui(ctx, () => deck.archiveResult(input)),
   });
 
   const names: string[] = [];
@@ -406,6 +407,7 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);
   tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for the open Inbox Zero card. Use the exact sessionId, conversationId and revision from inbox_review_read. Refresh is read-only. Check inbox_review_read for progress and the resulting revision or error.', deckRpc.deckRefresh.input, deck.refresh);
   tool('inbox_review_mark_done', 'Only when the owner explicitly asks to mark an exact Needs you result done after handling it manually. Use its sessionId, conversationId and markDoneKey (as resultKey) from inbox_review_read. Marks the result Done after confirming its BB thread archive. Preserves the original operation outcomes and runs no provider actions. If the thread archive does not finish, Results keeps the action available.', deckRpc.deckMarkDone.input, deck.markDone);
+  tool('inbox_review_archive_result', 'Only when the owner explicitly asks to archive an exact Inbox Zero Review result. Use the sessionId, conversationId (or emailId for a standing-rule entry) and archiveResultKey (as resultKey) from inbox_review_read. Archives the associated BB conversation thread when present and hides the result only after confirmation. Preserves the original outcomes and Fastmail status. If the thread archive is busy, dependent or unconfirmed, the result remains visible for retry.', deckRpc.deckArchiveResult.input, deck.archiveResult);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
   tool('inbox_zero_standing_evidence', 'Verify an exact Fastmail message and its conversation for a standing cleanup rule in the supplied mailbox paths. Use only complete evidence to justify automatic archiving.', standingScope,

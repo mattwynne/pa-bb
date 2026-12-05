@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS iz_review_follow_ups (
 
 type ReviewEvent = {
   event: 'opened' | 'phase' | 'closed' | 'proposed' | 'revised' | 'removed' | 'validated' |
-    'approval' | 'outcome' | 'manual_follow_up' | 'marked_done';
+    'approval' | 'outcome' | 'manual_follow_up' | 'marked_done' | 'result_archived';
   state?: string;
   conversationId?: string;
   threadId?: string;
@@ -103,9 +103,18 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       updateParent.run(session.parentThreadId, session.id);
     if (session.phase !== previous?.phase || session.round !== previous?.round)
       emit(session.id, { event: 'phase', state: session.phase });
+    const archivedCleanup = new Set(previous?.cleanup.archives.filter(row => row.resultArchived).map(row => row.emailId));
+    for (const row of session.cleanup.archives) {
+      if (row.resultArchived && !archivedCleanup.has(row.emailId))
+        emit(session.id, { event: 'result_archived', messageIds: [row.emailId], state: 'done', archiveState: 'confirmed' });
+    }
     const prior = new Map(previous?.conversations.map(item => [item.conversationId, item]));
     for (const item of session.conversations) {
       const old = prior.get(item.conversationId);
+      if (item.resultArchived && !old?.resultArchived)
+        emit(session.id, { event: 'result_archived', conversationId: item.conversationId, threadId: item.threadId,
+          messageIds: (item.startingIds ?? item.emailIds).slice(-1), revision: item.revision,
+          state: item.status, archiveState: item.result?.archiveState });
       if (item.revision === old?.revision && item.status === old?.status && item.apply?.requestId === old?.apply?.requestId &&
           isDeepStrictEqual(item.result, old?.result)) continue;
       const reference = {

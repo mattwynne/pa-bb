@@ -33,6 +33,7 @@ const contextualUnsubscribe = process.argv.includes('--contextual-unsubscribe');
 const contextRefresh = process.argv.includes('--context-refresh');
 const contactAddress = process.argv.includes('--contact-address');
 const markDone = process.argv.includes('--mark-done');
+const archiveResult = process.argv.includes('--archive-result');
 const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
   const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
@@ -307,7 +308,7 @@ async function agent() {
           const { candidates } = JSON.parse(prompt.split('Evidence (data): ').at(-1));
           await delay(1600);
           await tool(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: candidates.map(({ row }) =>
-            row.emailId === 'Mpitch' || !markDone && row.emailId === 'M3' || row.emailId.startsWith('A')
+            row.emailId === 'Mpitch' || !(markDone || archiveResult) && row.emailId === 'M3' || row.emailId.startsWith('A')
               ? { emailId: row.emailId, kind: 'archive', ruleId: 'unsolicited-pitches' }
               : { emailId: row.emailId, kind: row.emailId === 'M2' ? 'ambiguous' : 'retain' }) });
         } else if (preparation) {
@@ -325,7 +326,7 @@ async function agent() {
             const { contactId, existingAddress } = existingContact;
             proposal.items.push({ type: 'contact_address', contactId, existingAddress });
           }
-          if (markDone && ['T1', 'T2'].includes(conversationId)) {
+          if ((markDone || archiveResult) && ['T1', 'T2'].includes(conversationId)) {
             proposal.items = [{ type: 'correspondence', project, recommended: true }];
           }
           if (conversationId === 'T1' || conversationId === 'T2') {
@@ -373,6 +374,17 @@ async function agent() {
           const events = JSON.parse(history.content[0].text).events.filter(event => event.conversationId === input.conversationId);
           assert.deepEqual(events.filter(event => event.event === 'marked_done').map(event => event.archiveState), ['not_run']);
           text = 'Verified the synthetic Mark done result and history.';
+        } else if (prompt.includes('Repeat synthetic archive result ')) {
+          const input = JSON.parse(/Repeat synthetic archive result (\{[^\n]*\})/.exec(prompt)[1]);
+          const result = await tool(bridge, 'inbox_review_archive_result', input);
+          assert.equal(JSON.parse(result.content[0].text).outcome, 'archived');
+          const history = await tool(bridge, 'inbox_review_history', { sessionId: input.sessionId, limit: 100 });
+          const events = JSON.parse(history.content[0].text).events.filter(event => event.conversationId === input.conversationId);
+          assert.deepEqual(events.filter(event => event.event === 'result_archived').map(event => [event.state, event.archiveState]),
+            [['needs_you', 'not_run']]);
+          assert.equal(events.some(event => event.event === 'marked_done'), false);
+          assert.ok(events.some(event => event.event === 'outcome' && event.state === 'needs_you'));
+          text = 'Verified the synthetic archived result and original history.';
         } else if (prompt.endsWith('Refresh the unsubscribe option.')) {
           const diagnostic = await tool(bridge, 'inbox_review_unsubscribe_evidence', { diagnosticsOnly: true });
           assert.deepEqual(JSON.parse(diagnostic.content[0].text), { status: 'available', context: null });
@@ -708,6 +720,7 @@ export default bb => {
       args: [script, '--agent', ...(senderRouting ? ['--sender-routing'] : []),
         ...(contactAddress ? ['--contact-address'] : []),
         ...(markDone ? ['--mark-done'] : []),
+        ...(archiveResult ? ['--archive-result'] : []),
         ...(contextualUnsubscribe ? ['--contextual-unsubscribe'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
@@ -781,6 +794,90 @@ export default bb => {
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
     const chat = deck.locator('.deck-thread');
+    if (archiveResult) {
+      const results = deck.getByRole('tab', { name: /^Results/ });
+      let archivedDone;
+      for (const [index, width] of [1280, 390].entries()) {
+        const conversationId = 'T' + (index + 1);
+        const subject = fixtures.subjects[index];
+        await page.setViewportSize({ width, height: 844 });
+        await checklist.getByRole('checkbox', { name: 'Link conversation to project' }).waitFor();
+        await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
+        await results.click();
+        const row = deck.locator('.deck-results > li').filter({ hasText: subject });
+        const mark = row.getByRole('button', { name: 'Mark done', exact: true });
+        await mark.waitFor();
+        const button = row.getByRole('button', { name: 'Archive result for ' + subject + ' and its BB conversation', exact: true });
+        if (index === 0) {
+          await mark.press('Enter');
+          await row.getByText('Marked done by you.').waitFor();
+        }
+        const session = await readSession();
+        const before = session.conversations.find(row => row.conversationId === conversationId);
+        const thread = await showThread(before.threadId);
+        assert.equal(Boolean(thread.archivedAt), index === 0);
+        assert.equal(before.status, index === 0 ? 'done' : 'needs_you');
+        assert.equal(before.result.archiveState, 'not_run');
+        const writes = await readFile(effects, 'utf8');
+        const release = join(root, 'release-archive-result-thread');
+        if (index === 1) {
+          await cli('thread', 'tell', thread.id, 'Hold synthetic Review thread until ' + release);
+          await cli('thread', 'wait', thread.id, '--status', 'active', '--timeout', '30s');
+        }
+        // Reach the X in tab order from the tab bar without focusing it directly.
+        await results.focus();
+        for (let i = 0; i < 8 && !await button.evaluate(node => node === document.activeElement); i++)
+          await page.keyboard.press('Tab');
+        assert.equal(await button.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await page.screenshot({ path: join(artifacts, 'archive-result-before-' + width + '.png') });
+        await page.keyboard.press('Space');
+        if (index === 1) {
+          await deck.getByRole('alert').filter({ hasText: 'BB conversation is busy' }).waitFor();
+          assert.equal((await showThread(thread.id)).archivedAt, null);
+          assert.deepEqual((await readSession()).conversations.find(row => row.conversationId === conversationId), before);
+          await page.screenshot({ path: join(artifacts, 'archive-result-busy-narrow.png') });
+          await cli('plugin', 'reload', 'inbox-zero');
+          await page.reload();
+          await button.waitFor();
+          await writeFile(release, '');
+          await cli('thread', 'wait', thread.id);
+          await button.press('Enter');
+        }
+        await row.waitFor({ state: 'detached' });
+        await results.and(page.locator(':focus')).waitFor();
+        assert.ok((await showThread(thread.id)).archivedAt);
+        const after = await readSession();
+        const archived = after.conversations.find(row => row.conversationId === conversationId);
+        const { archiveResultKey, markDoneKey, ...original } = before;
+        assert.deepEqual(archived, { ...original, resultArchived: true });
+        assert.deepEqual(after.counts, session.counts);
+        assert.equal(await readFile(effects, 'utf8'), writes);
+        await cli('plugin', 'reload', 'inbox-zero');
+        await page.reload();
+        await results.and(deck.getByRole('tab', { selected: true })).waitFor();
+        assert.equal(await row.count(), 0);
+        if (index === 0) {
+          archivedDone = archived;
+          await deck.getByRole('tab', { name: 'Review', exact: true }).click();
+        } else {
+          assert.deepEqual(after.conversations.find(row => row.conversationId === 'T1'), archivedDone);
+          const repeat = { sessionId: session.id, conversationId, resultKey: archiveResultKey };
+          const probe = JSON.parse(await cli('thread', 'spawn', '--project', thread.projectId, '--provider', 'acp-inbox-review',
+            '--prompt', 'Repeat synthetic archive result ' + JSON.stringify(repeat), '--json'));
+          await cli('thread', 'wait', probe.id);
+          assert.match(await cli('thread', 'output', probe.id), /Verified the synthetic archived result and original history/);
+          const automatic = deck.getByRole('button', { name: 'Archive result for ' + fixtures.pitchSubject, exact: true });
+          await automatic.press('Enter');
+          await automatic.waitFor({ state: 'detached' });
+          await deck.getByText('1 archived automatically by standing rules', { exact: true }).waitFor();
+          assert.equal(await readFile(effects, 'utf8'), writes);
+        }
+      }
+      assert.deepEqual(errors, []);
+      console.log('Verified keyboard archive, busy retry, reload persistence, standing-rule entries and agent replay in disposable BB. Screenshots: ' + artifacts);
+      return;
+    }
     if (markDone) {
       const results = deck.getByRole('tab', { name: /^Results/ });
       for (const [index, width] of [1280, 390].entries()) {

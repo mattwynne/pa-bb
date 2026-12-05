@@ -10,9 +10,12 @@ import './deck.css';
 type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
+type ArchiveTarget = Omit<Extract<z.input<typeof deckRpc.deckArchiveResult.input>, { conversationId: string }>, 'sessionId'> |
+  Omit<Extract<z.input<typeof deckRpc.deckArchiveResult.input>, { emailId: string }>, 'sessionId'>;
 const resultLabels: Record<string, string> = { done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved', not_run: 'Not run', pending: 'Pending' };
 const tabKey = 'inbox-zero-review-tab';
-const finished = (row: Row) => ['done', 'needs_you', 'blocked', 'moved'].includes(row.status) && !row.result?.automatic;
+const visibleResult = (row: Row) =>
+  ['done', 'needs_you', 'blocked', 'moved'].includes(row.status) && !row.result?.automatic && !row.resultArchived;
 
 /** One plain-language line for what Review is doing now. */
 function statusLine(session: Session, current: Row | undefined): { text: string; working: boolean } {
@@ -45,22 +48,37 @@ function Progress({ session }: { session: Session }) {
   </div>;
 }
 
-function Results({ session, busy, markDone }: { session: Session; busy: boolean; markDone: (conversationId: string, resultKey: string) => void }) {
-  const rows = session.conversations.filter(finished);
+function Results({ session, busy, markDone, archiveResult }: {
+  session: Session; busy: boolean; markDone: (conversationId: string, resultKey: string) => void;
+  archiveResult: (target: ArchiveTarget, button: HTMLButtonElement) => void;
+}) {
+  const rows = session.conversations.filter(visibleResult);
   const { cleanup } = session;
+  const automatic = cleanup.archives.filter(row => !row.resultArchived);
   const missing = cleanup.archived - cleanup.archives.length;
+  const archiveButton = (subject: string, target: ArchiveTarget, thread = false) => <button
+    className="deck-archive-result" type="button" aria-disabled={busy}
+    aria-label={'Archive result for ' + subject + (thread ? ' and its BB conversation' : '')}
+    title={thread ? 'Archive result and BB conversation' : 'Archive result'}
+    onClick={event => { if (!busy) archiveResult(target, event.currentTarget); }}>
+    <span aria-hidden="true">×</span>
+  </button>;
   return <section className="deck-conversation" aria-label="Results">
     {(cleanup.issue || cleanup.blocked > 0 || cleanup.uncertain > 0) && <p className="deck-error">
       {cleanup.issue && cleanup.issue + ' '}
       {cleanup.blocked > 0 && <>Standing cleanup could not verify {cleanup.blocked} {cleanup.blocked === 1 ? 'message' : 'messages'}; {cleanup.blocked === 1 ? 'it is' : 'they are'} left for review. </>}
       {cleanup.uncertain > 0 && <>{cleanup.uncertain} automatic {cleanup.uncertain === 1 ? 'archive or log entry is' : 'archives or log entries are'} unconfirmed. Check the Obsidian decision log.</>}
     </p>}
-    {!rows.length && !cleanup.archived && <p>No results yet.</p>}
+    {!rows.length && !cleanup.archived && <p>No results to show.</p>}
     {rows.length > 0 && <ul className="deck-results">
       {rows.map(row => <li key={row.conversationId}>
         <div className="deck-result-head">
-          <strong><bdi>{row.subject || '(No subject)'}</bdi></strong>
-          <span className={'deck-badge deck-badge-' + row.status}>{resultLabels[row.status]}</span>
+          <div className="deck-result-title">
+            <strong><bdi>{row.subject || '(No subject)'}</bdi></strong>
+            <span className={'deck-badge deck-badge-' + row.status}>{resultLabels[row.status]}</span>
+          </div>
+          {row.archiveResultKey && archiveButton(row.subject || '(No subject)',
+            { conversationId: row.conversationId, resultKey: row.archiveResultKey }, Boolean(row.threadId))}
         </div>
         <p>{row.result?.sentence ?? row.detail ?? (row.status === 'moved' ? 'Moved out of ' + session.folder + ' during review.' : '')}</p>
         {row.result?.markedDoneAt && <p role="status">Marked done by you.</p>}
@@ -77,12 +95,16 @@ function Results({ session, busy, markDone }: { session: Session; busy: boolean;
     </ul>}
     {cleanup.archived > 0 && <details open={!rows.length}>
       <summary>{cleanup.archived} archived automatically by standing rules</summary>
-      <ul className="deck-auto-archives">
-        {cleanup.archives.map(({ emailId, subject, ruleTitle }) => <li key={emailId}>
-          <bdi>{subject.trim() || '(No subject)'}</bdi>
-          {ruleTitle && <small className="deck-muted"><bdi>{ruleTitle}</bdi></small>}
+      {automatic.length > 0 && <ul className="deck-auto-archives">
+        {automatic.map(({ emailId, subject, ruleTitle, archiveResultKey }) => <li key={emailId} className="deck-result-head">
+          <div>
+            <bdi>{subject.trim() || '(No subject)'}</bdi>
+            {ruleTitle && <small className="deck-muted"><bdi>{ruleTitle}</bdi></small>}
+          </div>
+          {archiveResultKey && archiveButton(subject.trim() || '(No subject)', { emailId, resultKey: archiveResultKey })}
         </li>)}
-      </ul>
+      </ul>}
+      {!automatic.length && !missing && <p className="deck-muted">No standing-rule results to show.</p>}
       {missing > 0 && <p className="deck-muted">Subject details are unavailable for {missing} {missing === 1 ? 'archive' : 'archives'}.</p>}
     </details>}
   </section>;
@@ -105,10 +127,12 @@ function ReviewPanel() {
   const running = useRef(false);
   const checkedClear = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const resultsTab = useRef<HTMLButtonElement>(null);
+  const archivedButton = useRef<HTMLButtonElement | null>(null);
   const session = state?.session;
   const current = session?.conversations.find(row => row.conversationId === session.current);
   const busy = Boolean(request);
-  const needsYou = session?.conversations.filter(row => finished(row) && row.status !== 'done' && row.status !== 'moved').length ?? 0;
+  const needsYou = session?.conversations.filter(row => row.status === 'needs_you' || row.status === 'blocked').length ?? 0;
 
   function accept(next: State) {
     setState(previous => !previous || next.revision >= previous.revision ? next : previous);
@@ -164,6 +188,12 @@ function ReviewPanel() {
   useEffect(() => { if (state && !catalog) void loadFolders(); }, [Boolean(state), rpc]);
   useEffect(() => { if (session && catalog) setMailbox(session.mailbox.mailboxId); }, [session?.mailbox.mailboxId, Boolean(catalog)]);
   useEffect(() => { if (current && tab === 'review' && document.activeElement === document.body) heading.current?.focus(); }, [current?.conversationId]);
+  useEffect(() => {
+    if (archivedButton.current && !archivedButton.current.isConnected) {
+      archivedButton.current = null;
+      if (tab === 'results' && document.activeElement === document.body) resultsTab.current?.focus();
+    }
+  }, [state, tab]);
 
   function choose() {
     if (!catalog || !mailbox) return;
@@ -211,7 +241,7 @@ function ReviewPanel() {
       <div className="deck-tabs" role="tablist" aria-label="Review">
         <button role="tab" id="deck-tab-review" aria-selected={tab === 'review'} aria-controls="deck-panel"
           onClick={() => setTab('review')}>Review</button>
-        <button role="tab" id="deck-tab-results" aria-selected={tab === 'results'} aria-controls="deck-panel"
+        <button ref={resultsTab} role="tab" id="deck-tab-results" aria-selected={tab === 'results'} aria-controls="deck-panel"
           onClick={() => setTab('results')}>Results{needsYou > 0 && <span className="deck-count" aria-label={needsYou + ' need you'}>{needsYou}</span>}</button>
         {session.parentThreadId && <UrlLink className="deck-parent" href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Review threads</UrlLink>}
       </div>
@@ -220,6 +250,17 @@ function ReviewPanel() {
     {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
     {session && <div id="deck-panel" role="tabpanel" aria-labelledby={tab === 'review' ? 'deck-tab-review' : 'deck-tab-results'}>
       {tab === 'results' ? <Results session={session} busy={busy || readError || session.phase === 'switching'}
+        archiveResult={(target, button) => {
+          if (document.activeElement === button) archivedButton.current = button;
+          void perform('Archiving the result…', async () => {
+            const result = await rpc.call('deckArchiveResult', { sessionId: session.id, ...target });
+            if (result.outcome === 'busy') setError('The BB conversation is busy. Try the Archive result button again when it finishes.');
+            if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those before trying the Archive result button again.');
+            if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. Try the Archive result button again.');
+            if (result.outcome !== 'archived') archivedButton.current = null;
+            return result.view;
+          }, 'Could not confirm the result archive. Check Results and try again if the entry is still visible.');
+        }}
         markDone={(conversationId, resultKey) => void perform('Archiving the conversation in BB…', async () => {
           const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId, resultKey });
           if (result.outcome === 'busy') setError('The conversation is still running in BB. Try Mark done again when it finishes.');

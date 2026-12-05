@@ -12,7 +12,7 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
 type Result = NonNullable<NonNullable<View['session']>['conversations'][number]['result']>;
-type MarkDoneOutcome = z.output<typeof deckRpc.deckMarkDone.output>['outcome'];
+type ArchiveOutcome = z.output<typeof deckRpc.deckArchiveResult.output>['outcome'];
 type Preparation = { source: MailSnapshot; contact?: ContactProof; replies: ReplyContext };
 type RefreshRequest = { id: string; requestedAt: number };
 type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
@@ -31,8 +31,10 @@ type Conversation = {
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
   apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true };
   approvedRequestId?: string; result?: Result; recovery?: CorrespondenceRecovery; archiveThread?: true; notice?: string; detail?: string;
+  resultArchived?: true;
 };
-type Cleanup = { archived: number; archives: z.infer<typeof automaticArchive>[]; ambiguous: number; blocked: number; uncertain: number; issue?: string };
+type CleanupArchive = z.infer<typeof automaticArchive> & { resultArchived?: true };
+type Cleanup = { archived: number; archives: CleanupArchive[]; ambiguous: number; blocked: number; uncertain: number; issue?: string };
 type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolean };
 type Session = {
   id: string; mailbox: Mailbox; folder: string; skill: string; projectId: string; inbox: boolean;
@@ -54,7 +56,7 @@ export type DeckPorts = {
   spawn(projectId: string, sessionId: string, conversationId: string, prompt: string, subject: string, parentThreadId?: string): Promise<string>;
   /** Unarchive a thread Review needs again. Resolves true when the thread is open. */
   reopen(threadId: string): Promise<boolean>;
-  archive(threadId: string, sessionId: string, conversationId: string): Promise<MarkDoneOutcome>;
+  archive(threadId: string, sessionId: string, conversationId: string): Promise<ArchiveOutcome>;
   state(threadId: string): Promise<ThreadState>;
   matches(threadId: string, sessionId: string, conversationId: string): Promise<boolean>;
   send(threadId: string, prompt: string): Promise<void>;
@@ -101,6 +103,25 @@ function markDoneKey(item: Conversation) {
   ])).digest('hex');
 }
 
+function archiveResultKey(item: Conversation) {
+  if (item.result?.automatic || !['done', 'needs_you', 'blocked', 'moved'].includes(item.status)) return;
+  return createHash('sha256').update(JSON.stringify([
+    item.threadId, item.round, item.emailIds, item.startingIds, item.subject, item.status,
+    item.revision, item.approvedRequestId, item.apply?.requestId, item.result, item.detail,
+  ])).digest('hex');
+}
+
+function cleanupResultKey(round: number, emailId: string) {
+  return createHash('sha256').update(JSON.stringify([round, emailId])).digest('hex');
+}
+
+function resultControls(item: Conversation) {
+  if (item.resultArchived) return { resultArchived: true as const };
+  const archive = archiveResultKey(item);
+  const markDone = item.status === 'needs_you' ? markDoneKey(item) : undefined;
+  return { ...(archive ? { archiveResultKey: archive } : {}), ...(markDone ? { markDoneKey: markDone } : {}) };
+}
+
 function failedCorrespondence(item: Conversation) {
   if (item.result?.archiveState !== 'not_run' || !item.source) return;
   const unfinished = item.result.items.filter(row => row.status !== 'done');
@@ -129,7 +150,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   let parenting: { sessionId: string; done: Promise<string | undefined> } | undefined;
   const warnings = new Map<string, string>();
   const verifying = new Set<string>();
-  const markingDone = new Map<string, Promise<MarkDoneOutcome>>();
+  const resultTasks = new Map<string, { action: 'markDone' | 'archiveResult' | 'archiveThread'; done: Promise<ArchiveOutcome> }>();
+
+  function runResultTask(conversationId: string, action: 'markDone' | 'archiveResult' | 'archiveThread', work: () => Promise<ArchiveOutcome>) {
+    const done = Promise.resolve().then(work).finally(() => { resultTasks.delete(conversationId); });
+    resultTasks.set(conversationId, { action, done });
+    return done;
+  }
 
   function read(): DeckState {
     const state = store.read();
@@ -189,7 +216,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         moved: reviewable.filter(item => item.status === 'moved').length, complete: total !== null,
       },
       discovery: total !== null ? 'verified' : loadingError ? 'retrying' : 'loading',
-      activity, cleanup: session.cleanup,
+      activity, cleanup: { ...session.cleanup, archives: session.cleanup.archives.map(archive => ({
+        ...archive, ...(!archive.resultArchived ? { archiveResultKey: cleanupResultKey(session.round, archive.emailId) } : {}),
+      })) },
       conversations: session.conversations.filter(item => item.status !== 'found' || item.detail).map(item => ({
         conversationId: item.conversationId, subject: item.subject, status: item.status, emailCount: item.emailIds.length,
         ...(item.threadId ? { threadId: item.threadId } : {}),
@@ -209,7 +238,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         } } : {}),
         ...(item.refresh ? { refresh: item.refresh.status === 'failed' ? item.refresh : { status: 'working' as const } } : {}),
         ...(item.result && item.revision ? { revision: item.revision } : {}),
-        ...(item.status === 'needs_you' ? { markDoneKey: markDoneKey(item) } : {}),
+        ...resultControls(item),
         ...(item.notice ? { notice: item.notice } : {}),
         ...(item.detail ? { detail: item.detail } : {}),
         ...(item.result ? { result: item.result } : {}),
@@ -264,6 +293,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   /** Choose the mailbox. A different mailbox ends this review once any running write settles. The same mailbox checks for new mail when clear. */
   async function start(input: Mailbox) {
+    while (read().session?.phase === 'clear' && resultTasks.size)
+      await Promise.allSettled([...resultTasks.values()].map(task => task.done));
     const prior = read().session;
     // Preserve holds for failures recorded before Review captured correspondence receipts.
     if (prior?.conversations.some(item => !item.result?.archiveHeld && needsCorrespondenceHold(item))) {
@@ -292,7 +323,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const next = { mailbox: input, folder, projectId, inbox: inbox === true };
     halt();
     update(state => {
-      if (state.session && (execution || cleanupRun || markingDone.size || state.session.conversations.some(item => item.apply?.resumeArchive))) {
+      if (state.session && (execution || cleanupRun || resultTasks.size || state.session.conversations.some(item => item.apply?.resumeArchive))) {
         state.session.phase = 'switching';
         state.session.next = next;
       } else state.session = newSession(next);
@@ -378,7 +409,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const nextRevision = randomUUID();
     const lock = revision ?? sessionId + '/' + conversationId;
     if (verifying.has(lock)) throw new DeckError('This checklist is already being verified.');
-    if (markingDone.has(conversationId)) throw new DeckError('Review is marking this result done.');
+    if (resultTasks.has(conversationId)) throw new DeckError('Review is updating this result.');
     verifying.add(lock);
     try {
       if (!await ports.matches(threadId, sessionId, conversationId)) throw new DeckError('This is not the current review thread.');
@@ -458,6 +489,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         current.revision = nextRevision;
         current.status = 'ready';
         delete current.prep;
+        delete current.resultArchived;
         if (revision) current.notice = refreshing ? 'Context refreshed. Review the updated checklist.' : 'The checklist was updated in the conversation.';
         return { saved: true, revision: current.revision,
           items: items.map(({ id, label, available, problem }) => ({ id, label, available, ...(problem ? { problem } : {}) })) };
@@ -511,8 +543,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const result = edit(sessionId, conversationId, (item, session) => {
       const row = item.result?.items.find(row => row.id === rowId);
       if (item.threadId !== threadId || item.revision !== revision || item.status !== 'needs_you' || !row || row.status !== 'pending' ||
-          markingDone.has(conversationId))
+          resultTasks.has(conversationId))
         throw new DeckError('This exact follow-up is not pending. Read the current review result.');
+      // An explicitly confirmed follow-up updates the previous result.
+      delete item.resultArchived;
       row.status = 'done';
       row.sentence = 'Completion confirmed by the owner.';
       const open = item.result!.items.some(row => row.status !== 'done');
@@ -537,16 +571,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   async function markDone({ sessionId, conversationId, resultKey }: z.output<typeof deckRpc.deckMarkDone.input>) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (!item?.threadId || !item.result || markDoneKey(item) !== resultKey)
+    if (!item?.threadId || !item.result || item.resultArchived || markDoneKey(item) !== resultKey)
       throw new DeckError('This result changed. Open Results again.');
     if (item.result.markedDoneAt) return { view: view(), outcome: 'archived' as const };
-    const pending = markingDone.get(conversationId);
-    if (pending) return { outcome: await pending, view: view() };
+    const pending = resultTasks.get(conversationId);
+    if (pending) return { outcome: pending.action === 'markDone' ? await pending.done : 'busy' as const, view: view() };
     if (disposed || session.phase === 'switching' || item.revision && verifying.has(item.revision))
       throw new DeckError('Review is updating this conversation. Open Results again.');
 
     const threadId = item.threadId;
-    const run = (async () => {
+    const run = runResultTask(conversationId, 'markDone', async () => {
       const outcome = await ports.archive(threadId, sessionId, conversationId).catch(() => 'unconfirmed' as const);
       if (outcome !== 'archived') {
         if (outcome !== 'busy') ports.diagnose('review_thread_archive', outcome);
@@ -559,9 +593,50 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         current.result = { ...current.result!, status: 'done', markedDoneAt: Date.now() };
       });
       return outcome;
-    })().finally(() => { markingDone.delete(conversationId); });
-    markingDone.set(conversationId, run);
+    });
     return { outcome: await run, view: view() };
+  }
+
+  async function archiveResult(input: z.output<typeof deckRpc.deckArchiveResult.input>) {
+    const { sessionId, resultKey } = input;
+    const session = live(sessionId);
+    const archived = () => ({ outcome: 'archived' as const, view: view() });
+    if (disposed || session.phase === 'switching') throw new DeckError('Review is changing. Open Results again.');
+    if ('emailId' in input) {
+      const archive = session.cleanup.archives.find(row => row.emailId === input.emailId);
+      if (!archive || cleanupResultKey(session.round, archive.emailId) !== resultKey)
+        throw new DeckError('This result changed. Open Results again.');
+      if (!archive.resultArchived) update(state => {
+        state.session!.cleanup.archives.find(row => row.emailId === input.emailId)!.resultArchived = true;
+      });
+      return archived();
+    }
+
+    const { conversationId } = input;
+    const item = lookup(session, conversationId);
+    if (!item || archiveResultKey(item) !== resultKey) throw new DeckError('This result changed. Open Results again.');
+    if (item.resultArchived) return archived();
+    const pending = resultTasks.get(conversationId);
+    if (pending) return { outcome: pending.action === 'archiveResult' ? await pending.done : 'busy' as const, view: view() };
+    if (item.revision && verifying.has(item.revision))
+      throw new DeckError('Review is updating this conversation. Open Results again.');
+
+    const outcome = await runResultTask(conversationId, 'archiveResult', async () => {
+      if (item.threadId) {
+        const outcome = await ports.archive(item.threadId, sessionId, conversationId).catch(() => 'unconfirmed' as const);
+        if (outcome !== 'archived') {
+          if (outcome !== 'busy') ports.diagnose('review_thread_archive', outcome);
+          return outcome;
+        }
+      }
+      edit(sessionId, conversationId, current => {
+        if (archiveResultKey(current) !== resultKey) throw new DeckError('This result changed. Open Results again.');
+        current.resultArchived = true;
+        delete current.archiveThread;
+      });
+      return 'archived';
+    });
+    return { outcome, view: view() };
   }
 
   function owns(accountId: string, conversationId: string, emailId: string, mailboxIds: string[] = []) {
@@ -617,7 +692,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           throw new DeckError('The folder inventory changed.');
         }
         // A new message can replace an older result. Let an in-flight thread archive settle first.
-        while (markingDone.size && !signal.aborted) await Promise.allSettled(markingDone.values());
+        while (resultTasks.size && !signal.aborted) await Promise.allSettled([...resultTasks.values()].map(task => task.done));
         return save(current => {
           delete current.discovery.loadingError;
           addPage(current, next.rows);
@@ -1122,10 +1197,15 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
   }
 
   async function archiveThread(session: Session, item: Conversation) {
-    const outcome = await ports.archive(item.threadId!, session.id, item.conversationId);
-    if (outcome === 'busy') return;
-    edit(session.id, item.conversationId, live => { delete live.archiveThread; });
-    if (outcome !== 'archived') ports.diagnose('review_thread_archive', outcome);
+    if (resultTasks.has(item.conversationId)) return;
+    await runResultTask(item.conversationId, 'archiveThread', async () => {
+      const outcome = await ports.archive(item.threadId!, session.id, item.conversationId);
+      if (outcome !== 'busy') {
+        edit(session.id, item.conversationId, live => { delete live.archiveThread; });
+        if (outcome !== 'archived') ports.diagnose('review_thread_archive', outcome);
+      }
+      return outcome;
+    });
   }
 
   async function tick() {
@@ -1136,7 +1216,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
         applyNext(session);
         return;
       }
-      if (!execution && !cleanupRun && !markingDone.size && session.next) {
+      if (!execution && !cleanupRun && !resultTasks.size && session.next) {
         const next = session.next;
         update(state => { state.session = newSession(next); });
       }
@@ -1185,12 +1265,12 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     return working;
   }
 
-  return { view, start, submit, skip: skipCard, refresh: refreshCard, markDone, publish, revise, finishRefresh, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp,
+  return { view, start, submit, skip: skipCard, refresh: refreshCard, markDone, archiveResult, publish, revise, finishRefresh, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp,
     async dispose() {
       disposed = true;
       halt();
       execution?.controller.abort();
       await Promise.all([working, scan?.done, skimScan?.done, execution?.done, cleanupRun?.done, ...launches.values()]);
-      await Promise.allSettled(markingDone.values());
+      await Promise.allSettled([...resultTasks.values()].map(task => task.done));
     } };
 }

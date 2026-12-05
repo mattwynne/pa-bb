@@ -159,6 +159,7 @@ const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   markDoneKey: z.hash('sha256').optional(),
+  archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
   mail: mailCard.optional(), revision: id.optional(),
   card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
     items: z.array(preparedItem), replies: replyContext.optional() }).optional(),
@@ -182,7 +183,9 @@ const view = z.object({
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
     discovery: z.enum(['loading', 'retrying', 'verified']),
     activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying', 'switching'])),
-    cleanup: z.object({ archives: z.array(automaticArchive), archived: z.number().int().nonnegative(),
+    cleanup: z.object({ archives: z.array(automaticArchive.extend({
+      archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
+    })), archived: z.number().int().nonnegative(),
       ambiguous: z.number().int().nonnegative(), blocked: z.number().int().nonnegative(),
       uncertain: z.number().int().nonnegative(), issue: z.string().optional() }),
     conversations: z.array(row),
@@ -197,6 +200,8 @@ export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
 export const refresh = skip.extend({ revision: id });
 export const revision = z.strictObject({ revision: id, proposal });
 export const refreshedRevision = revision.extend({ refreshId: id });
+const resultKey = z.hash('sha256');
+const resultArchiveOutput = z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) });
 export const deckRpc = {
   deckFolders: { input: z.null(), output: catalog },
   deckRead: { input: z.null(), output: view },
@@ -205,7 +210,11 @@ export const deckRpc = {
   deckSkip: { input: skip, output: view },
   deckRefresh: { input: refresh, output: view },
   deckMarkDone: {
-    input: skip.extend({ resultKey: z.hash('sha256') }),
-    output: z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) }),
+    input: skip.extend({ resultKey }),
+    output: resultArchiveOutput,
+  },
+  deckArchiveResult: {
+    input: z.union([skip.extend({ resultKey }), z.strictObject({ sessionId: id, emailId: mailId, resultKey })]),
+    output: resultArchiveOutput,
   },
 };

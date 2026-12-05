@@ -1100,6 +1100,98 @@ test('Mark done records owner completion only after the exact BB archive is veri
   assert.deepEqual(operationNames(f), ['addCorrespondence']);
 });
 
+test('archiving a result preserves its original outcomes and coalesces exact retries', async t => {
+  const { f, deck, host, diagnostics, view, publish, submit, until, read, sessionId } = await customReview(t);
+  correspondence(f);
+  f.extra.addCorrespondence = input => {
+    f.operations.push(['addCorrespondence', input]);
+    return { state: 'uncertain', operationId: input.operationId };
+  };
+  const card = await publish([{ type: 'correspondence', project }]);
+  submit(card.revision, ['i0']);
+  await until(() => view().phase === 'clear');
+  const before = view().conversations[0];
+  const { counts } = view();
+  const input = { sessionId, conversationId: 'T1', resultKey: before.archiveResultKey };
+  const events = read({ limit: 100 }).events;
+  const attempts = [];
+  host.archive = async (...args) => {
+    attempts.push(args);
+    if (attempts.length === 1) return 'dependent';
+    if (attempts.length === 2) throw new Error('PRIVATE-SYNTHETIC-BB-ERROR');
+    return 'archived';
+  };
+  await assert.rejects(deck.archiveResult({ ...input, resultKey: '0'.repeat(64) }), /result changed/);
+  await assert.rejects(deck.archiveResult({ ...input, sessionId: randomUUID() }), /review changed/);
+  assert.deepEqual(attempts, []);
+  assert.equal((await deck.archiveResult(input)).outcome, 'dependent');
+  assert.equal((await deck.archiveResult(input)).outcome, 'unconfirmed');
+  assert.deepEqual(view().conversations[0], before);
+  assert.deepEqual(read({ limit: 100 }).events, events);
+  assert.deepEqual(diagnostics, [['review_thread_archive', 'dependent'], ['review_thread_archive', 'unconfirmed']]);
+  const first = deck.archiveResult(input);
+  const repeat = deck.archiveResult(input);
+  assert.equal((await deck.markDone({ ...input, resultKey: before.markDoneKey })).outcome, 'busy');
+  for (const result of await Promise.all([first, repeat, deck.archiveResult(input)]))
+    assert.equal(result.outcome, 'archived');
+  assert.equal((await deck.archiveResult(input)).outcome, 'archived');
+  assert.deepEqual(attempts, Array(3).fill(['thread', sessionId, 'T1']));
+  const after = view().conversations[0];
+  assert.equal(after.resultArchived, true);
+  assert.equal(after.archiveResultKey, undefined);
+  assert.equal(after.markDoneKey, undefined);
+  assert.equal(after.status, 'needs_you');
+  assert.deepEqual(after.result, before.result);
+  assert.deepEqual(view().counts, counts);
+  const history = read({ limit: 100 }).events;
+  assert.deepEqual(history.slice(0, -1), events);
+  assert.equal(history.at(-1).event, 'result_archived');
+  assert.equal(history.at(-1).state, 'needs_you');
+  assert.equal(history.at(-1).archiveState, 'not_run');
+  assert.deepEqual(operationNames(f), ['addCorrespondence']);
+  await deck.start(scope);
+  await until(() => view().phase === 'clear');
+  assert.deepEqual(view().conversations[0], after);
+});
+
+test('results without a BB conversation archive individually while preserving counts', async t => {
+  const sessionId = randomUUID();
+  let state = { revision: 0, session: {
+    id: sessionId, mailbox: scope, folder: 'Screener', phase: 'clear', round: 1, discovery: { total: 1 },
+    cleanup: { archived: 2, archives: [
+      { emailId: 'M2', subject: 'Synthetic pitch' }, { emailId: 'M3', subject: 'Other pitch' },
+    ], ambiguous: 0, blocked: 0, uncertain: 0 },
+    conversations: [{ conversationId: 'T1', emailIds: [], startingIds: ['M1'], status: 'moved', round: 1, subject: 'Synthetic moved mail' }],
+  } };
+  const db = new DatabaseSync(':memory:');
+  db.exec(historyMigration);
+  const history = reviewHistory(db);
+  history.record(null, state.session);
+  const deck = decisionDeck({
+    read: () => structuredClone(state),
+    save(next) { history.record(state.session, next.session); state = structuredClone(next); },
+  }, { archive: () => assert.fail('Threadless results must not call BB thread archive') });
+  t.after(async () => { await deck.dispose(); db.close(); });
+  const before = deck.view().session;
+  const results = [
+    { sessionId, conversationId: 'T1', resultKey: before.conversations[0].archiveResultKey },
+    { sessionId, emailId: 'M2', resultKey: before.cleanup.archives[0].archiveResultKey },
+  ];
+  for (const input of results) {
+    assert.equal((await deck.archiveResult(input)).outcome, 'archived');
+    assert.equal((await deck.archiveResult(input)).outcome, 'archived');
+  }
+  const after = deck.view().session;
+  assert.equal(after.conversations[0].resultArchived, true);
+  assert.equal(after.cleanup.archives[0].resultArchived, true);
+  assert.deepEqual(after.cleanup.archives[1], before.cleanup.archives[1]);
+  assert.equal(after.cleanup.archived, before.cleanup.archived);
+  assert.deepEqual(after.counts, before.counts);
+  const archived = history.read({ sessionId, limit: 100 }).events.filter(event => event.event === 'result_archived');
+  assert.deepEqual(archived.map(({ state, archiveState, messageIds }) => [state, archiveState, messageIds]),
+    [['moved', undefined, ['M1']], ['done', 'confirmed', ['M2']]]);
+});
+
 for (const busy of [false, true]) test(`a correspondence failure reopens with a new action after ${busy ? 'a busy write check' : 'receipt settlement'}`, async t => {
   const f = fixture();
   f.messages[0].subject = 'Synthetic\tinvoice';
