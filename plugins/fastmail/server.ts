@@ -1,7 +1,7 @@
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
-import { inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
+import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
 import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof } from './inbox-zero-commands.js';
 import { createConfiguredService } from './contact-groups.js';
 import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
@@ -607,7 +607,28 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     }
   }
   bb.rpc.register(fastmailUnsubscribeContract, {
-    unsubscribeMessage: (input, context) => unsubscribeAccess(context, 'read', (token, options) => fastmailUnsubscribeMessage(token, options, input)),
+    unsubscribeMessage: (input, context) => unsubscribeAccess(context, 'read', (token, options) => fastmailUnsubscribeMessage(token, {
+      ...options, diagnose,
+      verifyMcpAlias: connection.ready ? async ({ accountId, emailId, inboxId, alias }, signal) => {
+        const { ensureCurrent } = await verifyInboxZeroMcp(token, { accountId, emailId }, signal).catch(error =>
+          attachmentFail('unsubscribe_mcp_identity', error instanceof EmailUrlError ? error.category : 'message_unavailable'));
+        const call = async (method: 'list_labels' | 'list_identities') => {
+          ensureCurrent();
+          const response = await connection.callByName(method, {}, signal);
+          ensureCurrent();
+          return calendarPayload(response);
+        };
+        // Message visibility can be shared. Require the same unique system
+        // Inbox in both views before applying the MCP user's verified identity.
+        const inboxes = z.array(z.object({ id: z.string(), role: z.string().nullable().optional(),
+          parentId: z.string().nullable().optional() })).max(1000).parse(await call('list_labels'))
+          .filter(row => row.role === 'inbox');
+        if (inboxes.length !== 1 || inboxes[0]!.id !== inboxId || inboxes[0]!.parentId)
+          attachmentFail('unsubscribe_mcp_identity', 'inbox_mismatch');
+        const identities = z.array(z.object({ email: z.string().max(320) })).max(500).parse(await call('list_identities'));
+        return identities.filter(row => !row.email.includes('*') && row.email.toLowerCase() === alias.toLowerCase()).length === 1;
+      } : undefined,
+    }, input)),
     sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', (token, options) => fastmailSendUnsubscribe(token, options, input)),
   }, { experimental_discoverable: false });
   bb.rpc.register(rpcContract, {

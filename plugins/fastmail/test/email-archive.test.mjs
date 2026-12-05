@@ -143,6 +143,84 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
+test('contextual alias proof uses existing MCP reads only after independent account and exact message checks', async t => {
+  const mail = 'urn:ietf:params:jmap:mail';
+  const submission = 'urn:ietf:params:jmap:submission';
+  const accountId = 'u1234abcd';
+  const alias = 'private-alias@example.test';
+  const exact = { id: 'Mfixture', threadId: 'Tfixture', messageId: ['private-message@example.test'], receivedAt: '2026-01-02T12:00:00Z' };
+  const mime = Buffer.from('Subject: PRIVATE_UNSUBSCRIBE_MESSAGE\r\n\r\nSynthetic body.');
+  for (const [mode, expected, diagnostic, expectedCalls] of [
+    ['without_submission', alias, 'unsubscribe_jmap_identity capability_missing', ['read_email', 'list_labels', 'list_identities']],
+    ['denied', alias, 'unsubscribe_jmap_identity identity_method_denied', ['read_email', 'list_labels', 'list_identities']],
+    ['read_only', alias, '', []],
+    ['different_email', 'identity_unavailable', 'unsubscribe_mcp_identity source_message_mismatch', ['read_email']],
+    ['different_inbox', 'identity_unavailable', 'unsubscribe_mcp_identity inbox_mismatch', ['read_email', 'list_labels']],
+    ['ambiguous_identity', undefined, '', ['read_email', 'list_labels', 'list_identities']],
+  ]) await t.test(mode, async () => {
+    const h = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
+    const db = h.bb.storage.database();
+    db.prepare('CREATE TABLE fastmail_oauth (id INTEGER PRIMARY KEY, value TEXT NOT NULL)').run();
+    db.prepare('INSERT INTO fastmail_oauth VALUES (1, ?)').run(JSON.stringify({ tokens: { access_token: 'SECRET_MCP' } }));
+    const calls = [];
+    const tools = ['read_email', 'list_labels', 'list_identities'].map(name => ({ name, inputSchema: { type: 'object' } }));
+    const connect = () => ({ client: { connect: async () => {}, close: async () => {}, request: async () => ({ tools }),
+      callTool: async ({ name, arguments: args }) => {
+        calls.push(name);
+        if (name === 'read_email') {
+          assert.deepEqual(args, { id: exact.id });
+          return { structuredContent: mode === 'different_email' ? { ...exact, threadId: 'other' } : exact, content: [] };
+        }
+        if (name === 'list_labels') return { structuredContent: { items: [
+          { id: mode === 'different_inbox' ? 'other' : 'INBOX', role: 'inbox', parentId: null },
+        ] }, content: [] };
+        assert.equal(name, 'list_identities');
+        return { structuredContent: mode === 'ambiguous_identity' ? [{ email: alias }, { email: alias }] : [{ email: alias }], content: [] };
+      },
+    }, transport: { close: async () => {} } });
+    const hasSubmission = ['denied', 'read_only'].includes(mode);
+    await plugin(h.bb, connect, async (url, init) => {
+      assert.equal(init.headers.Authorization, 'Bearer SECRET_JMAP');
+      if (url.endsWith('/session')) return Response.json({
+        username: 'primary@example.test', apiUrl: 'https://api.fastmail.com/jmap/api/',
+        downloadUrl: 'https://download.fastmailusercontent.com/jmap/download/{accountId}/{blobId}/{name}?type={type}',
+        primaryAccounts: { [mail]: accountId }, accounts: { [accountId]: { isPersonal: true, isReadOnly: true,
+          accountCapabilities: { [mail]: {}, ...(hasSubmission ? { [submission]: {} } : {}) } } },
+      });
+      if (url.includes('/download/')) return new Response(mime);
+      const { using, methodCalls: [[method, args, tag]] } = JSON.parse(init.body);
+      assert.equal(args.accountId, accountId);
+      const response = payload => Response.json({ methodResponses: [[method, { accountId, ...payload }, tag]] });
+      if (method === 'Identity/get') {
+        assert.ok(hasSubmission);
+        assert.ok(using.includes(submission));
+        if (mode === 'denied') return Response.json({ methodResponses: [['error', { type: 'forbidden', description: 'PRIVATE_PROVIDER_ERROR' }, tag]] });
+        return response({ list: [{ id: 'identity', email: alias }], notFound: [] });
+      }
+      assert.ok(!using.includes(submission));
+      if (method === 'Mailbox/query') {
+        assert.deepEqual(args.filter, { role: 'inbox' });
+        return response({ ids: ['INBOX'] });
+      }
+      if (method === 'Mailbox/get') return response({ list: [{ id: 'SCREENER', role: null }], notFound: [] });
+      assert.equal(method, 'Email/get');
+      assert.deepEqual(args.ids, [exact.id]);
+      return response({ list: [{ ...exact, blobId: 'B1', size: mime.length, keywords: {}, mailboxIds: { SCREENER: true },
+        to: [{ email: alias }] }], notFound: [] });
+    });
+    try {
+      const result = await h.harness.behavior.callRpc('unsubscribeMessage', { account: accountId, emailId: exact.id, contextualRecipient: true },
+        { experimental_caller: { kind: 'plugin', pluginId: 'email-unsubscribe' } });
+      assert.equal(result.status, 'ok');
+      assert.equal(result.contextualRecipient, expected);
+      assert.deepEqual(calls, expectedCalls);
+      const logs = JSON.stringify(h.harness.inspection.logEntries);
+      if (diagnostic) assert.ok(logs.includes(diagnostic), diagnostic);
+      assert.doesNotMatch(logs, /SECRET_|PRIVATE_|example\.test|Mfixture|u1234abcd|https:/);
+    } finally { await h.harness.lifecycle.dispose(); }
+  });
+});
+
 test('Fastmail verifies archived bytes and binds a unique thread in the exact archive account', async () => {
   const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
   const caller = { experimental_caller: { kind: 'plugin', pluginId: 'msgvault' } };

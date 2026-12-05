@@ -119,6 +119,7 @@ function receivedAt(value: unknown): number {
 }
 class DownloadClient {
   token: string; options: SessionOptions; signal: AbortSignal; api = ''; accountId = ''; username = ''; template = '';
+  identityReadAvailable = false;
   submissionAvailable = false;
   constructor(token: string | undefined, options: SessionOptions) {
     if (!token || token.length > 8192 || /[\x00-\x20\x7f]/.test(token)) attachmentFail('attachment_config', 'token_missing_or_invalid');
@@ -158,8 +159,12 @@ class DownloadClient {
     const responses = data.methodResponses;
     if (!Array.isArray(responses) || responses.length !== 1 || !Array.isArray(responses[0]) || responses[0].length !== 3) return attachmentFail('attachment_metadata', 'invalid_response');
     const [name, result, callId] = responses[0];
-    if (name === 'error')
+    if (name === 'error') {
+      if (method === 'Identity/get' && callId === 'attachment' &&
+          ['forbidden', 'unknownMethod', 'accountNotSupportedByMethod'].includes(result?.type))
+        return attachmentFail('attachment_metadata', 'identity_method_denied');
       return attachmentFail('attachment_metadata', method === 'Email/query' && result?.type === 'anchorNotFound' ? 'anchor_missing' : 'provider_rejected');
+    }
     if (name !== method || callId !== 'attachment' || !object(result) || result.accountId !== this.accountId) return attachmentFail('attachment_metadata', 'invalid_response');
     return result;
   }
@@ -181,7 +186,8 @@ class DownloadClient {
     if (!account.safeParse(session.username).success) return attachmentFail('attachment_session', 'session_username_missing');
     if (session.accounts[aid].isPersonal !== true) return attachmentFail('attachment_session', 'personal_account_required');
     if (!object(session.accounts[aid].accountCapabilities?.[MAIL])) return attachmentFail('attachment_session', 'mail_access_missing');
-    this.submissionAvailable = object(session.accounts[aid].accountCapabilities?.[SUBMISSION]) && session.accounts[aid].isReadOnly === false;
+    this.identityReadAvailable = object(session.accounts[aid].accountCapabilities?.[SUBMISSION]);
+    this.submissionAvailable = this.identityReadAvailable && session.accounts[aid].isReadOnly === false;
     this.explicitWebUser = session.userId;
     this.accountId = aid; this.username = session.username; this.api = endpoint(session.apiUrl);
     if (typeof session.downloadUrl !== 'string' || session.downloadUrl.length > 2048) return attachmentFail('attachment_session', 'invalid_download_template');
@@ -393,7 +399,39 @@ export const fastmailUnsubscribeContract = {
   sendUnsubscribeMail: { input: unsubscribeSend, output: unsubscribeMailResult },
 };
 
-export async function fastmailUnsubscribeMessage(token: string | undefined, options: SessionOptions,
+type UnsubscribeReadOptions = SessionOptions & {
+  diagnose?: (stage: string, category: string) => void;
+  verifyMcpAlias?: (input: { accountId: string; emailId: string; inboxId: string; alias: string }, signal: AbortSignal) => Promise<boolean>;
+};
+
+async function contextualAlias(client: DownloadClient, emailId: string, alias: string, options: UnsubscribeReadOptions) {
+  if (client.identityReadAvailable) {
+    try {
+      const identities = z.array(z.object({ id, email: unsubscribeAddress })).max(100)
+        .parse((await client.call('Identity/get', { ids: null, properties: ['id', 'email'] }, [MAIL, SUBMISSION])).list);
+      return identities.filter(entry => entry.email.toLowerCase() === alias.toLowerCase()).length === 1 ? alias : undefined;
+    } catch (error) {
+      client.signal.throwIfAborted();
+      const category = error instanceof AttachmentError ? error.category : 'invalid_response';
+      options.diagnose?.('unsubscribe_jmap_identity', category);
+      if (category !== 'identity_method_denied' && category !== 'http_status=403') return 'identity_unavailable';
+    }
+  } else {
+    options.diagnose?.('unsubscribe_jmap_identity', 'capability_missing');
+  }
+  if (!options.verifyMcpAlias) return 'identity_unavailable';
+  try {
+    const response = await client.method('Mailbox/query', { filter: { role: 'inbox' }, limit: 2 }, [MAIL]);
+    const [inboxId] = z.tuple([id]).parse(response.ids);
+    return await options.verifyMcpAlias({ accountId: client.accountId, emailId, inboxId, alias }, client.signal) ? alias : undefined;
+  } catch (error) {
+    client.signal.throwIfAborted();
+    options.diagnose?.('unsubscribe_mcp_identity', error instanceof AttachmentError ? error.category : 'unavailable');
+    return 'identity_unavailable';
+  }
+}
+
+export async function fastmailUnsubscribeMessage(token: string | undefined, options: UnsubscribeReadOptions,
   input: z.infer<typeof unsubscribeTarget>): Promise<z.infer<typeof unsubscribeMessage>> {
   if (!token) return { status: 'account_missing' };
   const client = new DownloadClient(token, options);
@@ -427,21 +465,10 @@ export async function fastmailUnsubscribeMessage(token: string | undefined, opti
   const bytes = await bounded(await client.request(url, 'unsubscribe_mime'), email.size, client.signal, 'unsubscribe_mime');
   if (bytes.length !== email.size) attachmentFail('unsubscribe_message', 'size_mismatch');
   const to = z.tuple([z.object({ email: unsubscribeAddress })]).safeParse(email.to).data?.[0].email;
-  let contextualRecipient: string | undefined;
   // The exact message's To alone is sender-controlled. Corroborate a single
-  // non-primary address with Identity/get in this same authenticated account.
-  if (input.contextualRecipient && to && to.toLowerCase() !== mailbox.data.toLowerCase()) {
-    contextualRecipient = 'identity_unavailable';
-    if (client.submissionAvailable) {
-      try {
-        const identities = z.array(z.object({ id, email: unsubscribeAddress })).max(100)
-          .parse((await client.call('Identity/get', { ids: null, properties: ['id', 'email'] }, [MAIL, SUBMISSION])).list);
-        contextualRecipient = identities.filter(entry => entry.email.toLowerCase() === to.toLowerCase()).length === 1 ? to : undefined;
-      } catch {
-        client.signal.throwIfAborted();
-      }
-    }
-  }
+  // non-primary address against a verified identity of the authenticated account.
+  const contextualRecipient = input.contextualRecipient && to && to.toLowerCase() !== mailbox.data.toLowerCase()
+    ? await contextualAlias(client, input.emailId, to, options) : undefined;
   options.ensureCurrent();
   return { status: 'ok', mailbox: mailbox.data, mime: bytes.toString('base64'), ...(contextualRecipient ? { contextualRecipient } : {}) };
 }
