@@ -6,6 +6,7 @@ import { preparePrompt, taskPrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupProgress, CleanupTarget, startupCleanup } from './startup-cleanup.ts';
 import type { Approval, MailSnapshot, reviewExecution } from './review-execution.ts';
+import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 type Scope = z.infer<typeof scope>;
 type Card = z.infer<typeof card>;
@@ -60,7 +61,7 @@ export type DeckPorts = {
   send(threadId: string, prompt: string): Promise<void>;
   cancel(threadId: string, queuedMessageId: string): Promise<void>;
   stop(threadId: string): Promise<void>;
-  diagnose(stage: string, reason: string): void;
+  diagnose: Diagnose;
   review: ReturnType<typeof reviewExecution>;
 };
 export class DeckError extends Error {}
@@ -87,6 +88,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   let cleanupRun: { controller: AbortController; done: Promise<void> } | undefined;
   let rules: { sessionId: string; loaded: Awaited<ReturnType<NonNullable<DeckPorts['cleanup']>['load']>> } | undefined;
   const inFlightSpawns = new Set<string>();
+  const preparationWarnings = new Map<string, string>();
   let execution: { controller: AbortController; done: Promise<void> } | undefined;
   const lookup = (session: Session, conversationId: string) => session.items.find(item => item.conversationId === conversationId);
   const latest = (session: Session, id: string) => session.results.filter(result => result.conversationId === id).at(-1);
@@ -407,7 +409,20 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   async function publish(threadId: string, value: Card, identity?: { inboxReviewSession: string; inboxReviewConversation: string }) {
     if (identity && !await ports.matches(threadId, identity.inboxReviewSession, identity.inboxReviewConversation))
       throw new DeckError('This card does not match the preparation thread.');
-    if ('defaults' in value) await ports.review.checkTargets(value);
+    if ('defaults' in value) {
+      try { await ports.review.checkTargets(value, undefined, true); }
+      catch (error) {
+        const session = store.read().session;
+        const item = session?.items.find(row => row.phase === 'preparing' && (row.threadId === threadId ||
+          !row.threadId && identity?.inboxReviewSession === session.id && identity.inboxReviewConversation === row.conversationId));
+        if (session?.phase === 'active' && item && !disposed)
+          diagnosePreparation(session, item, error instanceof ReviewCheckError ? error.stage : 'proposal_targets',
+            error instanceof ReviewCheckError ? error.reason : 'unavailable', 'blocked');
+        if (error instanceof ReviewCheckError && (error.reason === 'unavailable' || error.reason === 'invalid_response'))
+          throw new DeckError('GTD evidence is unavailable. Check the configured GTD source.');
+        throw new DeckError('The review operation could not be confirmed. Refresh the deck before trying again.');
+      }
+    }
     return update(state => {
       const session = state.session;
       const candidate = identity && session?.id === identity.inboxReviewSession ? lookup(session, identity.inboxReviewConversation) : undefined;
@@ -548,7 +563,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const cleanup = ports.cleanup;
     if (!startup || !cleanup || startup.stage === 'first_card' || startup.stage === 'done') return false;
     if (cleanupRun || session.phase !== 'active') return true;
-    const target: CleanupTarget = { ...session.scope, folder: session.folder, inbox: session.inbox === true, projectId: session.projectId,
+    const target: CleanupTarget = { ...session.scope, sessionId: session.id, folder: session.folder, inbox: session.inbox === true, projectId: session.projectId,
       rows: session.items.flatMap(item => (item.startingIds ?? item.emailIds)
         .map(emailId => ({ emailId, conversationId: item.conversationId, subject: item.subject, archived: !item.emailIds.includes(emailId) }))) };
     if (startup.stage === 'folder' && session.discovery?.total === null && rules?.sessionId === session.id) {
@@ -599,9 +614,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }));
       }
       if (!signal.aborted) save((_live, progress) => { progress.stage = 'first_card'; });
-    })().catch(() => {
+    })().catch(error => {
       if (signal.aborted) return;
-      ports.diagnose('review_cleanup', 'unavailable');
+      if (!(error instanceof ReviewCheckError && error.stage === 'rule_screen'))
+        ports.diagnose('review_cleanup', 'unavailable');
       save((_live, progress) => {
         progress.issue = 'Standing cleanup did not finish. Check the connection and decision log.';
         progress.stage = 'first_card';
@@ -626,10 +642,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (!session.discovery || !item.emailIds.length) return item.emailIds;
     const eligible = new Set<string>();
     for (let offset = 0; offset < item.emailIds.length; offset += pageSize) {
-      const rows = await ports.membership(session.scope, item.emailIds.slice(offset, offset + pageSize));
+      const batch = item.emailIds.slice(offset, offset + pageSize);
+      const rows = await reviewCheck('membership', () => ports.membership(session.scope, batch), batch[0]);
       for (const row of rows) {
         if (!row.inFolder) continue;
-        if (row.conversationId !== item.conversationId) throw new DeckError('Fastmail changed the conversation grouping.');
+        if (row.conversationId !== item.conversationId)
+          throw new ReviewCheckError('membership', 'conversation_mismatch', row.emailId);
         eligible.add(row.emailId);
       }
     }
@@ -647,8 +665,21 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
   }
 
+  const preparationKey = (session: Session, item: Item) => session.id + ':' + item.conversationId;
+  function diagnosePreparation(session: Session, item: Item, stage: string, reason: string,
+    outcome: 'blocked' | 'uncertain', emailId = item.emailIds[0]) {
+    const key = preparationKey(session, item);
+    const failure = stage + '/' + reason;
+    if (!emailId || preparationWarnings.get(key) === failure) return;
+    preparationWarnings.set(key, failure);
+    ports.diagnose('prepare_' + stage, reason, { sessionId: session.id, emailId, outcome });
+  }
+
   async function spawn(session: Session, initial: Item) {
     let item = initial;
+    let stage = 'thread_lookup';
+    const key = preparationKey(session, item);
+    preparationWarnings.delete(key);
     inFlightSpawns.add(item.conversationId);
     update(state => { lookup(checked(state, session.id), item.conversationId)!.phase = 'preparing'; });
     try {
@@ -679,7 +710,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         } catch (error) {
           if (disposed || store.read().session?.phase !== 'active' || !session.discovery) throw error;
           // A message can leave after the membership read but before the original is read.
-          const remaining = await members(session, item);
+          let remaining: string[];
+          try { remaining = await members(session, item); }
+          catch (recheck) {
+            if (!(recheck instanceof ReviewCheckError)) throw recheck;
+            throw new ReviewCheckError('membership_recheck', recheck.reason, recheck.emailId);
+          }
           if (remaining.length === item.emailIds.length) throw error;
           update(state => {
             const current = lookup(checked(state, session.id), item.conversationId)!;
@@ -689,19 +725,25 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           return;
         }
       }
-      catch {
-        update(state => {
+      catch (error) {
+        const blocked = update(state => {
           const current = lookup(checked(state, session.id), item.conversationId)!;
           current.phase = disposed || state.session?.phase === 'stopped' ? 'waiting' : 'blocked';
           if (current.phase === 'blocked') current.detail = 'Could not verify the original Fastmail messages.';
+          return current.phase === 'blocked';
         });
-        if (!disposed) ports.diagnose('prepare_source', 'unavailable');
+        if (blocked) {
+          const check = error instanceof ReviewCheckError ? error : undefined;
+          diagnosePreparation(session, item, check?.stage ?? 'source', check?.reason ?? 'unavailable', 'blocked', check?.emailId);
+          preparationWarnings.delete(key);
+        }
         return;
       }
       if (disposed || store.read().session?.phase !== 'active') {
         update(state => { lookup(checked(state, session.id), item.conversationId)!.phase = 'waiting'; });
         return;
       }
+      stage = 'card_context';
       const related = update(state => {
         const current = checked(state, session.id);
         const preparing = lookup(current, item.conversationId)!;
@@ -712,6 +754,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return related;
       });
       const prompt = preparePrompt(session.skill, session.scope.accountId, session.folder, item.conversationId, item.emailIds, related);
+      stage = 'thread_spawn';
       const threadId = found ?? await ports.spawn(session.projectId, session.id, item.conversationId, prompt,
         source.mail.message.subject, session.parentThreadId ?? undefined);
       update(state => {
@@ -720,20 +763,24 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (!found) current.visible = true;
       });
       if (found) {
-        if (!await ports.matches(threadId, session.id, item.conversationId)) throw new Error('Preparation thread changed');
+        stage = 'thread_binding';
+        if (!await ports.matches(threadId, session.id, item.conversationId))
+          throw new ReviewCheckError(stage, 'thread_mismatch');
+        stage = 'thread_send';
         if (store.read().session?.phase === 'active' && !disposed) await ports.send(threadId, prompt);
       }
-    } catch {
-      ports.diagnose('prepare_spawn', 'unconfirmed');
+    } catch (error) {
+      if (!disposed) diagnosePreparation(session, item, stage,
+        error instanceof ReviewCheckError ? error.reason : 'unconfirmed', 'uncertain');
       // The durable preparing state makes reconciliation look up metadata, never replay the spawn.
     } finally { inFlightSpawns.delete(item.conversationId); }
   }
 
   async function settlePreparation(session: Session, item: Item) {
     if (inFlightSpawns.has(item.conversationId)) return;
-    const threadId = item.threadId ?? await ports.find(session.projectId, session.id, item.conversationId);
+    const threadId = item.threadId ?? await reviewCheck('thread_lookup', () => ports.find(session.projectId, session.id, item.conversationId));
     if (threadId && !item.threadId) update(state => { lookup(checked(state, session.id), item.conversationId)!.threadId = threadId; });
-    const host = threadId ? await ports.state(threadId) : undefined;
+    const host = threadId ? await reviewCheck('thread_state', () => ports.state(threadId)) : undefined;
     if (threadId && host?.owned.length && store.read().session?.phase === 'stopped') {
       for (const queued of host.owned) await ports.cancel(threadId, queued);
       return;
@@ -748,9 +795,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         current.detail = !threadId ? 'Thread creation could not be verified.'
           : state.session?.phase === 'stopped' ? 'Preparation stopped before the card was ready.'
           : 'Preparation ended without a card. Open the thread to see what happened.';
-        ports.diagnose('prepare_finish', !threadId ? 'thread_unverified' : 'card_missing');
+        if (!preparationWarnings.has(preparationKey(session, item)) && state.session?.phase !== 'stopped')
+          diagnosePreparation(session, item, 'finish', !threadId ? 'thread_unverified' : host?.failed ? 'thread_failed' : 'card_missing',
+            threadId ? 'blocked' : 'uncertain');
       }
     });
+    preparationWarnings.delete(preparationKey(session, item));
   }
 
   async function settleLane(session: Session, lane: Lane) {
@@ -927,7 +977,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     snapshot = store.read().session;
     if (!snapshot || disposed) return;
     const tasks = snapshot.items.filter(item => item.phase === 'preparing')
-      .map(item => settlePreparation(snapshot, item).catch(() => ports.diagnose('prepare_reconcile', 'unavailable')));
+      .map(item => settlePreparation(snapshot, item).catch(error => {
+        if (!disposed) diagnosePreparation(snapshot, item, 'reconcile_' + (error instanceof ReviewCheckError ? error.stage : 'thread'),
+          error instanceof ReviewCheckError ? error.reason : 'unavailable', 'uncertain');
+      }));
     if (snapshot.lane) tasks.push(settleLane(snapshot, snapshot.lane).catch(() => ports.diagnose('execution_reconcile', 'unavailable')));
     await Promise.all(tasks);
     const readySession = store.read().session;

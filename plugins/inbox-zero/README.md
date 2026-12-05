@@ -12,6 +12,8 @@ Use the conversation below the checklist for questions and follow-ups, or select
 
 **Stop** stops screening, preparation, and skimming, cancels unsent decisions, and lets any in-flight archive or running decision settle. Archiving the active **Inbox Zero Review** parent in BB also stops the review. BB may interrupt agent turns when it archives their threads. Select **Resume** to continue the same review and reopen its parent and pending email threads as needed. After an interruption, check the thread and its current effects before repeating a decision marked **Needs you**.
 
+In the BB plugin log, filter by `stage=review_cleanup_…` or `stage=prepare_…` to see the failed check, its reason and outcome. The session ID and opaque message value correlate entries for the same message within one plugin run. An uncertain outcome still requires verification before retrying.
+
 Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_stop` and `inbox_review_resume` for the same operations. Only start a live review or queue a decision at the user's request.
 
 See the [iteration 004 spec](docs/iterations/004-one-email-at-a-time/spec.md) for the approval and recovery behavior. After building Inbox Zero, `node test/rendered-review.mjs` exercises synthetic data in disposable BB. Make Playwright available to Node and set `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` to the installed BB app and Chrome executable.

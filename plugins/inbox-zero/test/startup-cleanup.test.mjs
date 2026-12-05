@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startupCleanup } from '../startup-cleanup.ts';
+import { reviewDiagnostics } from '../review-diagnostics.ts';
 
 const rulePath = 'Rules/Pitches.md';
 const config = { vaultId: 'synthetic', rulesFolder: 'Rules', logFolder: 'Journal' };
 const target = { accountId: 'account', mailboxId: 'inbox', folder: 'Inbox', inbox: true,
+  sessionId: '91eae2eb-bf61-41a0-87ee-393756281317',
   projectId: 'personal', rows: [{ emailId: 'Mpitch', conversationId: 'Tpitch', subject: 'Generic service pitch' }] };
 const scope = { accountId: target.accountId, emailId: 'Mpitch', mailboxIds: ['inbox'] };
 const hash = 'a'.repeat(64);
@@ -15,7 +17,7 @@ const rule = { text, hash, headings: ['When it matches', 'What to do'].map(title
 
 function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', prior = '', malformed = false,
   changed = false, recipients = [{ email: 'OWNER@example.test' }], attachments = [{ name: 'Pitch.PDF' }],
-  recovered, membership } = {}) {
+  recovered, membership, mailboxes = ['inbox'], empty = false, failure, decisions, outcomeSave = save } = {}) {
   const events = [];
   const logs = [];
   let mailReads = 0;
@@ -30,9 +32,11 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
         { text: journal, hash, properties: {}, headings: [] });
       if (method === 'noteEvidence') return schema.parse({ receipt: null });
       assert.equal(method, 'inboxZeroAppendDecision');
-      events.push(input.text.includes('execution pending') ? 'pending' : 'outcome');
-      if (save === 'saved_locally_pending_sync') journal += '\n' + input.text;
-      return schema.parse({ operationId: input.operationId, outcome: save });
+      const pending = input.text.includes('execution pending');
+      events.push(pending ? 'pending' : 'outcome');
+      const outcome = pending ? save : outcomeSave;
+      if (outcome === 'saved_locally_pending_sync') journal += '\n' + input.text;
+      return schema.parse({ operationId: input.operationId, outcome });
     },
     mail: async (method, input, schema) => {
       if (method === 'inboxZeroReviewMetadata') {
@@ -41,17 +45,18 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
       }
       const metadataOnly = method === 'inboxZeroStandingMetadata';
       events.push(metadataOnly ? 'metadata' : 'mail');
+      if (failure === method) throw new Error('SYNTHETIC_PRIVATE_RPC_PAYLOAD');
       assert.ok(metadataOnly || method === 'inboxZeroEvidence');
       assert.equal(input.accountId, target.accountId);
-      return schema.parse({ ...scope, identity: hash, version: !metadataOnly && ++mailReads > 1 && changed ? 'b'.repeat(64) : hash,
+      return schema.parse({ ...scope, mailboxIds: mailboxes, identity: hash, version: !metadataOnly && ++mailReads > 1 && changed ? 'b'.repeat(64) : hash,
         standingMetadata: { to: recipients, attachments },
-        sender: 'sales@example.test', messages: [{ id: scope.emailId, text: 'Generic marketing pitch', subject: 'Pitch',
-          receivedAt: '2026-12-04T12:00:00Z', url: 'https://app.fastmail.com/mail/synthetic' }], coverage: { incomplete: false } });
+        sender: 'sales@example.test', messages: empty ? [] : [{ id: scope.emailId, text: 'Generic marketing pitch', subject: 'Pitch',
+          receivedAt: '2026-12-04T12:00:00Z', url: 'https://app.fastmail.com/mail/synthetic' }], coverage: { incomplete: empty } });
     },
     screen: async (_target, _config, candidates) => {
       assert.equal(candidates[0].rules[0].id, 'pitches');
       events.push('screen');
-      return [{ emailId: scope.emailId, kind: 'archive', ruleId: 'pitches' }];
+      return decisions ?? [{ emailId: scope.emailId, kind: 'archive', ruleId: 'pitches' }];
     },
     apply: async (_target, _candidate, input) => {
       assert.deepEqual(input.paths, ['Inbox']);
@@ -61,7 +66,7 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
     },
     recover: async () => recovered,
     serialize: work => work(),
-    diagnose: (...fields) => logs.push(fields),
+    diagnose: reviewDiagnostics(message => logs.push(message)),
   });
   const signal = new AbortController().signal;
   return { events, logs, async run() {
@@ -78,6 +83,42 @@ test('interactive preview rule applies only after confirmed pending save and a f
     { emailId: 'Mpitch', subject: 'Pitch', ruleTitle: 'Pitches' },
   ]);
   assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', 'archive', 'outcome']);
+});
+
+test('standing failures log one safe, exact-message reason and preserve their outcome', async () => {
+  for (const [options, stage, reason, outcome] of [
+    [{ mailboxes: [] }, 'standing_metadata', 'mailbox_membership_missing', 'blocked'],
+    [{ empty: true }, 'conversation_evidence', 'no_readable_body', 'blocked'],
+    [{ failure: 'inboxZeroEvidence' }, 'conversation_evidence', 'unavailable', 'blocked'],
+    [{ decisions: [] }, 'rule_result', 'missing_decision', 'blocked'],
+    [{ decisions: [{ emailId: scope.emailId, kind: 'archive', ruleId: 'SYNTHETIC_PRIVATE_RULE' }] }, 'rule_result', 'archive_rule_mismatch', 'blocked'],
+    [{ save: 'uncertain' }, 'log_pending', 'save_unconfirmed', 'blocked'],
+    [{ changed: true }, 'archive_recheck', 'message_evidence_changed', 'blocked'],
+    [{ archive: 'uncertain' }, 'archive_apply', 'uncertain', 'uncertain'],
+    [{ outcomeSave: 'uncertain' }, 'log_outcome', 'save_unconfirmed', 'uncertain'],
+  ]) {
+    const f = fixture(options);
+    const progress = await f.run();
+    assert.equal(progress.reduce((total, step) => total + (step[outcome] ?? 0), 0), 1);
+    assert.equal(f.events.includes('archive'), outcome === 'uncertain');
+    assert.equal(f.logs.length, 1);
+    assert.match(f.logs[0], new RegExp('stage=review_cleanup_' + stage + ' reason=' + reason + ' outcome=' + outcome +
+      ' session=' + target.sessionId + ' message=[a-f0-9]{24}$'));
+    assert.doesNotMatch(f.logs[0], /SYNTHETIC_PRIVATE_|Mpitch|example\.test|Pitch/);
+  }
+});
+
+test('cleanup and preparation share an opaque message value within a session', () => {
+  const logs = [];
+  const diagnose = reviewDiagnostics(message => logs.push(message));
+  const scope = { sessionId: target.sessionId, emailId: 'PRIVATE_PROVIDER_ID', outcome: 'blocked' };
+  diagnose('review_cleanup_conversation_evidence', 'no_readable_body', scope);
+  diagnose('prepare_conversation_evidence', 'no_readable_body', scope);
+  diagnose('prepare_conversation_evidence', 'no_readable_body', { ...scope, emailId: 'OTHER_PROVIDER_ID' });
+  const values = logs.map(log => log.match(/message=([a-f0-9]{24})$/)[1]);
+  assert.equal(values[0], values[1]);
+  assert.notEqual(values[0], values[2]);
+  assert.doesNotMatch(logs.join('\n'), /PROVIDER_ID/);
 });
 
 test('scope, missing hard-filter evidence, journal conflict, and provider uncertainty preserve eligible mail', async () => {

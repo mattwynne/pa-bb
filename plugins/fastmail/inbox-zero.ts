@@ -80,8 +80,8 @@ export const inboxZeroMailContract = {
   inboxZeroArchivePreview: { input: exact.extend({ mailboxId: id }), output: observedSource.extend({
     before: z.array(z.string()).max(128), after: z.array(z.string()).max(128), removed: z.string(),
   }) },
-  inboxZeroEvidence: { input: exact.extend({ standing: z.literal(true).optional() }), output: observedSource.extend({
-    messages: z.array(evidence).min(1).max(evidenceLimit), coverage, sender: z.email().optional(), standingMetadata: standingMetadata.optional(),
+  inboxZeroEvidence: { input: exact.extend({ standing: z.literal(true).optional(), reportEmpty: z.literal(true).optional() }), output: observedSource.extend({
+    messages: z.array(evidence).max(evidenceLimit), coverage, sender: z.email().optional(), standingMetadata: standingMetadata.optional(),
   }) },
   inboxZeroStandingMetadata: { input: exact, output: observedSource.extend({
     sender: z.email().optional(), standingMetadata,
@@ -347,7 +347,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       const paths = (ids: string[]) => ids.map(id => boxes.get(id)?.path ?? invalid('mailbox_unavailable'));
       return { ...input, mailboxIds, identity, version, before: paths(mailboxIds), after: paths(remaining), removed: removed.path };
     },
-    async evidence({ standing, ...input }: z.infer<typeof inboxZeroMailContract.inboxZeroEvidence.input>) {
+    async evidence({ standing, reportEmpty, ...input }: z.infer<typeof inboxZeroMailContract.inboxZeroEvidence.input>) {
       const client = await connect(input.accountId);
       const { state, primary, rows, total, version, mailboxIds, identity } = await observation(client, input, standing);
       const preferred = [...rows].sort((a, b) => Number(b.id === input.emailId) - Number(a.id === input.emailId) ||
@@ -380,7 +380,9 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       }
       messages.sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || a.id.localeCompare(b.id));
       const incomplete = messages.length !== total;
-      if (incomplete) diagnose('inbox_zero_evidence', 'incomplete_body');
+      // Only Review callers that classify empty evidence themselves can receive it.
+      if (!messages.length && !reportEmpty) invalid('incomplete_body');
+      if (incomplete && messages.length && !(standing && reportEmpty)) diagnose('inbox_zero_evidence', 'incomplete_body');
       return { ...input, mailboxIds, version, identity, messages, coverage: { total, incomplete },
         ...(standing ? { standingMetadata: standingMetadata.parse(primary) } : {}),
         ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mailCard, mailId, proposal, type ChoiceId } from './deck-contract.ts';
+import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const source = z.object({ accountId: mailId, emailId: mailId, identity: hash, version: hash, mailboxIds: z.array(mailId).max(128) });
@@ -46,7 +47,8 @@ function excerpt(text: string) {
   return text.trim().replace(/\s+/gu, ' ').slice(0, 560);
 }
 
-export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string, reason: string) => void) {
+export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string, reason: string) => void,
+  verificationMail = mail, verificationGtd = gtd) {
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }) {
     const { emailId, conversationId } = candidate;
     const detail = await mail('inboxZeroEvidence', { accountId, emailId }, evidence);
@@ -61,34 +63,51 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     const { accountId, mailboxId, emailIds } = target;
     const anchor = { accountId, emailId: target.anchorId };
     const [detail, metadata, sources] = await Promise.all([
-      mail('inboxZeroEvidence', anchor, evidence),
-      mail('inboxZeroOriginal', anchor, z.object({ original, sender: z.email().optional() })),
+      reviewCheck('conversation_evidence', () => verificationMail('inboxZeroEvidence', { ...anchor, reportEmpty: true }, evidence), anchor.emailId),
+      reviewCheck('original_metadata', () => verificationMail('inboxZeroOriginal', anchor, z.object({ original, sender: z.email().optional() })), anchor.emailId),
       Promise.all(emailIds.map(emailId =>
-        mail('inboxZeroArchivePreview', { accountId, emailId, mailboxId }, source))),
+        reviewCheck('archive_preview', () => verificationMail('inboxZeroArchivePreview', { accountId, emailId, mailboxId }, source), emailId))),
     ]);
-    const selected = sources.find(row => row.emailId === anchor.emailId);
-    if (!isDeepStrictEqual(selected, source.parse(detail)) || sources.some(row => row.version !== detail.version) ||
-        sources.some((row, index) => row.accountId !== accountId || row.emailId !== emailIds[index] || !row.mailboxIds.includes(mailboxId)) ||
-        metadata.original.id !== anchor.emailId || metadata.sender !== detail.sender ||
-        new URL(metadata.original.url).pathname.split('/').at(-1)?.split('.')[0] !== target.conversationId) {
-      throw new Error('Mail evidence changed');
+    if (!detail.messages.length) throw new ReviewCheckError('conversation_evidence', 'no_readable_body', anchor.emailId);
+    if (detail.accountId !== accountId || detail.emailId !== anchor.emailId)
+      throw new ReviewCheckError('conversation_evidence', 'source_mismatch', anchor.emailId);
+    for (const [index, row] of sources.entries()) {
+      const emailId = emailIds[index];
+      if (row.accountId !== accountId || row.emailId !== emailId)
+        throw new ReviewCheckError('archive_preview', 'source_mismatch', emailId);
+      if (!row.mailboxIds.includes(mailboxId))
+        throw new ReviewCheckError('archive_preview', 'mailbox_membership_missing', emailId);
+      if (row.version !== detail.version)
+        throw new ReviewCheckError('archive_preview', 'evidence_version_mismatch', emailId);
     }
+    const selected = sources.find(row => row.emailId === anchor.emailId);
+    if (!isDeepStrictEqual(selected, source.parse(detail)))
+      throw new ReviewCheckError('archive_preview', 'evidence_source_mismatch', anchor.emailId);
+    if (metadata.original.id !== anchor.emailId || metadata.sender !== detail.sender)
+      throw new ReviewCheckError('original_metadata', 'source_mismatch', anchor.emailId);
+    const url = z.url().safeParse(metadata.original.url);
+    if (!url.success || new URL(url.data).pathname.split('/').at(-1)?.split('.')[0] !== target.conversationId)
+      throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', anchor.emailId);
     const { messages, coverage, sender } = detail;
     const prepare = ({ text, ...message }: (typeof messages)[number]) => ({ ...message, excerpt: excerpt(text) });
-    return { sources, mail: mailCard.parse({
+    const card = mailCard.safeParse({
       message: { ...metadata.original, excerpt: excerpt(messages.find(row => row.id === anchor.emailId)?.text ?? '') },
       ...(sender ? { sender } : {}), total: coverage.total, incomplete: coverage.incomplete || coverage.total > 13,
       context: messages.filter(row => row.id !== anchor.emailId).slice(-12).map(prepare),
-    }) };
+    });
+    if (!card.success) throw new ReviewCheckError('card_evidence', 'invalid_response', anchor.emailId);
+    return { sources, mail: card.data };
   }
 
-  async function checkTargets(value: Proposal, selected?: ChoiceId[]) {
+  async function checkTargets(value: Proposal, selected?: ChoiceId[], preparing = false) {
+    const read: Call = preparing ? (method, input, schema) =>
+      reviewCheck(method, () => verificationGtd(method, input, schema)) : gtd;
     const { area, project, action, create } = value;
     const creating = create && (!selected || selected.includes('project'));
     const capturing = action && (!selected || selected.includes('action'));
     const targets = selected ? [creating ? area : capturing ? value[action.destination] : undefined] : [area, project];
     if (!targets.some(Boolean)) return;
-    const listed = await gtd('browseInventory', { includeAreas: targets.some(target => target?.kind === 'area'), fresh: true }, inventory);
+    const listed = await read('browseInventory', { includeAreas: targets.some(target => target?.kind === 'area'), fresh: true }, inventory);
     for (const target of targets) {
       if (!target) continue;
       const group = target.kind === 'area' ? listed.areas : listed.projects;
@@ -97,7 +116,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       const expected = Buffer.from(JSON.stringify([target.source, target.id])).toString('base64url');
       if (group?.source.id !== target.source || !records?.some(row => row.id === target.id && row.title === target.title) ||
           route !== expected || !target.href.startsWith(target.kind === 'area' ? '/plugins/gtd/areas/' : '/plugins/gtd/projects/'))
-        throw new Error('GTD target changed');
+        throw new ReviewCheckError('gtd_target', 'target_mismatch');
     }
     const { scope, obsidian } = listed.projects.source;
     const projectFolder = [obsidian?.root, scope].filter(Boolean).join('/');
@@ -105,16 +124,16 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         (!listed.projects.complete || area?.source !== listed.projects.source.id ||
           create.expectedId !== projectFolder + '/' + create.title + '.md' ||
           listed.projects.projects.some(item => item.id === create.expectedId || item.title === create.title))) {
-      throw new Error('Project destination changed');
+      throw new ReviewCheckError('project_destination', 'destination_mismatch');
     }
     if (capturing && action.context) {
-      const contexts = await gtd('listContexts', null, z.object({ source: z.string(), names: z.array(z.string()) }));
+      const contexts = await read('listContexts', null, z.object({ source: z.string(), names: z.array(z.string()) }));
       if (contexts.source !== value[action.destination]?.source || !contexts.names.includes(action.context)) {
-        throw new Error('GTD context is unavailable');
+        throw new ReviewCheckError('gtd_context', 'context_mismatch');
       }
     }
     if (action && !selected) {
-      await gtd('readNoteActions', reference(value[action.destination]!), noteActions);
+      await read('readNoteActions', reference(value[action.destination]!), noteActions);
     }
   }
 

@@ -5,6 +5,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mailId, type automaticArchive } from './deck-contract.ts';
 import type { Membership } from './folder-review.ts';
+import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const properties = z.record(z.string(), z.unknown());
@@ -49,7 +50,7 @@ type AutomaticArchive = z.infer<typeof automaticArchive>;
 export type CleanupProgress = { stage: 'rules' | 'folder' | 'screening' | 'first_card' | 'done';
   screened: number; total: number | null; archived: number; automaticArchives?: AutomaticArchive[];
   ambiguous?: number; blocked: number; uncertain: number; issue?: string };
-export type CleanupTarget = { accountId: string; mailboxId: string; folder: string; inbox: boolean;
+export type CleanupTarget = { sessionId: string; accountId: string; mailboxId: string; folder: string; inbox: boolean;
   projectId: string; rows: (Membership & { archived?: boolean })[] };
 type Rpc = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>,
   schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
@@ -88,6 +89,22 @@ function logLine(emailId: string, operationId: string, detail: string) {
   return '- ' + new Date().toISOString() + ' · Fastmail message `' + emailId + '` · operation `' + operationId + '` · ' + detail;
 }
 
+function archiveReason(status: string) {
+  switch (status) {
+    case 'already_logged': case 'already_claimed': case 'scope_changed': case 'changed':
+    case 'uncertain': case 'skipped': case 'retryable': case 'permanent':
+      return status;
+    default: return 'unconfirmed';
+  }
+}
+
+function checkScope(stage: string, target: CleanupTarget, emailId: string, value: z.infer<typeof metadata>) {
+  if (value.accountId !== target.accountId || value.emailId !== emailId)
+    throw new ReviewCheckError(stage, 'source_mismatch');
+  if (!value.mailboxIds.includes(target.mailboxId))
+    throw new ReviewCheckError(stage, 'mailbox_membership_missing');
+}
+
 export function startupCleanup(ports: {
   config(): Promise<CleanupConfig | null>; notes: Rpc; mail: Rpc;
   screen: (target: CleanupTarget, config: CleanupConfig, candidates: CleanupCandidate[], signal: AbortSignal) => Promise<ScreenResult>;
@@ -96,7 +113,7 @@ export function startupCleanup(ports: {
     status: string; operationId: string; journal: Journal;
   } | undefined>;
   serialize: <T>(work: () => Promise<T>) => Promise<T>;
-  diagnose: (stage: string, reason: string) => void;
+  diagnose: Diagnose;
 }) {
   const { notes, mail, diagnose } = ports;
   async function load(target: CleanupTarget, signal: AbortSignal) {
@@ -117,11 +134,14 @@ export function startupCleanup(ports: {
       (!filters['match-mailboxes'] || filters['match-mailboxes'].some(path => path === 'Inbox' ? target.inbox : path === target.folder))) };
   }
 
-  async function read(target: CleanupTarget, emailId: string, signal: AbortSignal) {
-    const value = await mail('inboxZeroEvidence', { accountId: target.accountId, emailId, standing: true }, evidence, signal);
-    if (value.accountId !== target.accountId || value.emailId !== emailId || !value.mailboxIds.includes(target.mailboxId) ||
-        value.coverage.incomplete || value.messages.filter(message => message.id === emailId).length !== 1)
-      throw new Error('Incomplete mail evidence');
+  async function read(target: CleanupTarget, emailId: string, signal: AbortSignal, stage: string) {
+    const value = await reviewCheck(stage, () =>
+      mail('inboxZeroEvidence', { accountId: target.accountId, emailId, standing: true, reportEmpty: true }, evidence, signal));
+    checkScope(stage, target, emailId, value);
+    if (!value.messages.length) throw new ReviewCheckError(stage, 'no_readable_body');
+    if (value.coverage.incomplete) throw new ReviewCheckError(stage, 'incomplete_body');
+    if (value.messages.filter(message => message.id === emailId).length !== 1)
+      throw new ReviewCheckError(stage, 'message_evidence_mismatch');
     return value;
   }
 
@@ -148,7 +168,6 @@ export function startupCleanup(ports: {
         await append(address, journal.hash, logLine(emailId, operationId, 'archive result · ' + status));
       return true;
     } catch {
-      diagnose('review_cleanup_log', 'outcome_unconfirmed');
       return false;
     }
   }
@@ -162,11 +181,12 @@ export function startupCleanup(ports: {
       const journalName = date + ' Inbox Zero.md';
       const oldName = 'Inbox Zero ' + date + '.md';
       const address = { vaultId: config.vaultId, path: config.logFolder + '/' + journalName };
-      const listing = await notes('listChildren', { vaultId: config.vaultId, folder: config.logFolder }, children, signal);
-      if (listing.incomplete) throw new Error('Incomplete decision log inventory');
+      const listing = await reviewCheck('log_inventory', () => notes('listChildren', { vaultId: config.vaultId, folder: config.logFolder }, children, signal));
+      if (listing.incomplete) throw new ReviewCheckError('log_inventory', 'incomplete');
       const names = new Set(listing.entries.filter(entry => entry.kind === 'markdown').map(entry => entry.name));
-      const old = names.has(oldName) ? await notes('inboxZeroReadNote', { ...address, path: config.logFolder + '/' + oldName }, note, signal) : null;
-      let journal = names.has(journalName) ? await notes('inboxZeroReadNote', address, note, signal) : null;
+      const readLog = (journal: Journal) => reviewCheck('log_read', () => notes('inboxZeroReadNote', journal, note, signal));
+      const old = names.has(oldName) ? await readLog({ ...address, path: config.logFolder + '/' + oldName }) : null;
+      let journal = names.has(journalName) ? await readLog(address) : null;
       // The journal is shared with independent standing runs. Unstructured older entries are treated conservatively.
       const mention = new RegExp('(?:^|[^A-Za-z0-9_-])' + emailId + '(?:$|[^A-Za-z0-9_-])');
       const hasDecision = (text: string) => text.split(/\r?\n/).some(line => mention.test(line) &&
@@ -175,29 +195,37 @@ export function startupCleanup(ports: {
       signal.throwIfAborted();
       if (!journal) {
         const operationId = randomUUID();
-        const created = await notes('createNote', { ...address, operationId, text: '# Inbox Zero · ' + date + '\n' }, saved);
+        const created = await reviewCheck('log_create', () => notes('createNote', { ...address, operationId, text: '# Inbox Zero · ' + date + '\n' }, saved));
         if (created.operationId !== operationId || created.outcome !== 'saved_locally_pending_sync')
-          throw new Error('Decision log creation unconfirmed');
-        journal = await notes('inboxZeroReadNote', address, note, signal);
+          throw new ReviewCheckError('log_create', 'save_unconfirmed');
+        journal = await readLog(address);
       }
       const operationId = randomUUID();
       const paths = [target.inbox ? 'Inbox' : target.folder];
-      await append(address, journal.hash, logLine(emailId, operationId,
+      const pending = logLine(emailId, operationId,
         'execution pending · archive · mailbox ' + JSON.stringify(paths[0]) + ' · rule ' + rule.id +
-        ' (' + JSON.stringify(rule.path) + ') · clear interactive standing rule match · unsubscribe not attempted'));
+        ' (' + JSON.stringify(rule.path) + ') · clear interactive standing rule match · unsubscribe not attempted');
+      try { await append(address, journal.hash, pending); }
+      catch { throw new ReviewCheckError('log_pending', 'save_unconfirmed'); }
       let status = 'blocked';
+      let failure: ReviewCheckError | undefined;
       try {
-        const freshRules = await load(target, signal);
-        const fresh = await read(target, emailId, signal);
-        if (isDeepStrictEqual(fresh, candidate.evidence) && isDeepStrictEqual(freshRules?.config, config) &&
+        const freshRules = await reviewCheck('rules_recheck', () => load(target, signal));
+        const fresh = await read(target, emailId, signal, 'evidence_recheck');
+        const evidenceChanged = !isDeepStrictEqual(fresh, candidate.evidence);
+        if (!evidenceChanged && isDeepStrictEqual(freshRules?.config, config) &&
             isDeepStrictEqual(freshRules?.rules.filter(rule => applies(rule, fresh) !== false), candidate.rules)) {
           signal.throwIfAborted();
-          ({ status } = await ports.apply(target, candidate, { emailId, paths, operationId }, address));
-        } else status = 'changed';
-      } catch {
-        if (!signal.aborted) diagnose('review_cleanup_recheck', 'unavailable');
+          ({ status } = await reviewCheck('archive_apply', () => ports.apply(target, candidate, { emailId, paths, operationId }, address)));
+        } else {
+          status = 'changed';
+          failure = new ReviewCheckError('archive_recheck',
+            evidenceChanged ? 'message_evidence_changed' : 'rule_configuration_changed');
+        }
+      } catch (error) {
+        failure = error instanceof ReviewCheckError ? error : new ReviewCheckError('archive_recheck', 'unavailable');
       }
-      return { status, logFailed: !await logOutcome(address, emailId, operationId, status) };
+      return { status, failure, logFailed: !await logOutcome(address, emailId, operationId, status) };
     });
   }
 
@@ -207,6 +235,9 @@ export function startupCleanup(ports: {
     const hasFilters = rules.some(({ filters }) => filters['match-from'] || filters['match-to'] || filters['match-attachment-extension']);
     const applicable = (source: z.infer<typeof metadata>) => rules.map(rule => ({ rule, match: applies(rule, source) }));
     const hasArchive = (matches: ReturnType<typeof applicable>) => matches.some(({ rule, match }) => rule.action === 'archive' && match !== false);
+    const failure = (emailId: string, stage: string, reason: string, outcome: 'blocked' | 'uncertain' | 'ambiguous' = 'blocked') => {
+      if (!signal.aborted) diagnose('review_cleanup_' + stage, reason, { sessionId: target.sessionId, emailId, outcome });
+    };
     for (let offset = offsetStart; offset < target.rows.length; offset += 5) {
       if (signal.aborted) return;
       const batch = target.rows.slice(offset, offset + 5);
@@ -216,65 +247,91 @@ export function startupCleanup(ports: {
       let uncertain = 0;
       const observed = await Promise.allSettled(batch.map(async row => {
         if (row.archived) return;
-        const prior = await ports.recover(target, row.emailId);
+        const prior = await reviewCheck('archive_recovery', () => ports.recover(target, row.emailId));
         if (prior) {
           const logged = await ports.serialize(() => logOutcome(prior.journal, row.emailId, prior.operationId, prior.status));
           if (prior.status !== 'confirmed') {
-            if (!logged || prior.status === 'uncertain') uncertain++;
+            const isUncertain = !logged || prior.status === 'uncertain';
+            if (isUncertain) uncertain++;
             else blocked++;
+            failure(row.emailId, logged ? 'archive_recovery' : 'log_outcome',
+              logged ? archiveReason(prior.status) : 'save_unconfirmed', isUncertain ? 'uncertain' : 'blocked');
             return;
           }
-          const membership = await mail('inboxZeroReviewMetadata', { accountId: target.accountId, mailboxId: target.mailboxId,
-            emailIds: [row.emailId], skim: true }, z.object({ rows: z.array(z.object({
+          const membership = await reviewCheck('recovery_membership', () => mail('inboxZeroReviewMetadata', {
+            accountId: target.accountId, mailboxId: target.mailboxId, emailIds: [row.emailId], skim: true }, z.object({ rows: z.array(z.object({
               emailId: mailId, conversationId: mailId, inFolder: z.boolean(),
               skim: z.object({ subject: z.string().max(400) }).optional(),
-            })) }), signal);
+            })) }), signal));
           if (membership.rows.length === 1 && membership.rows[0].emailId === row.emailId &&
-              membership.rows[0].conversationId === row.conversationId && !membership.rows[0].inFolder) {
+              membership.rows[0].conversationId === row.conversationId) {
+            if (membership.rows[0].inFolder) throw new ReviewCheckError('recovery_membership', 'still_in_folder');
+            if (!logged) failure(row.emailId, 'log_outcome', 'save_unconfirmed', 'uncertain');
             report({ uncertain: Number(!logged) }, { emailId: row.emailId, subject: membership.rows[0].skim?.subject ?? '' });
-          } else blocked++;
+          } else throw new ReviewCheckError('recovery_membership', 'source_mismatch');
           return;
         }
-        const { accountId, mailboxId } = target;
+        const { accountId } = target;
         const { emailId } = row;
         if (hasFilters) {
-          const source = await mail('inboxZeroStandingMetadata', { accountId, emailId }, metadata, signal);
-          if (source.accountId !== accountId || source.emailId !== emailId || !source.mailboxIds.includes(mailboxId))
-            throw new Error('Unverified mailbox scope');
+          const source = await reviewCheck('standing_metadata', () => mail('inboxZeroStandingMetadata', { accountId, emailId }, metadata, signal));
+          checkScope('standing_metadata', target, emailId, source);
           const matches = applicable(source);
           if (!hasArchive(matches)) return;
-          if (matches.some(entry => entry.match === null)) { blocked++; return; }
+          if (matches.some(entry => entry.match === null))
+            throw new ReviewCheckError('rule_filters', 'metadata_incomplete');
         }
-        const original = await read(target, emailId, signal);
+        const original = await read(target, emailId, signal, 'conversation_evidence');
         const matches = applicable(original);
         if (!hasArchive(matches)) return;
-        if (matches.some(entry => entry.match === null)) { blocked++; return; }
+        if (matches.some(entry => entry.match === null))
+          throw new ReviewCheckError('rule_filters', 'evidence_incomplete');
         return { row, evidence: original, rules: matches.filter(entry => entry.match).map(entry => entry.rule) };
       }));
-      for (const result of observed) {
+      for (const [index, result] of observed.entries()) {
         if (result.status === 'fulfilled' && result.value) candidates.push(result.value);
-        if (result.status === 'rejected' && !signal.aborted) blocked++;
+        if (result.status === 'rejected' && !signal.aborted) {
+          blocked++;
+          const error = result.reason instanceof ReviewCheckError ? result.reason : undefined;
+          failure(batch[index].emailId, error?.stage ?? 'observation', error?.reason ?? 'unavailable');
+        }
       }
       if (signal.aborted) return;
       let decisions: ScreenResult = [];
       if (candidates.length) {
-        decisions = await ports.screen(target, config, candidates, signal);
+        try { decisions = await ports.screen(target, config, candidates, signal); }
+        catch {
+          for (const { row } of candidates) failure(row.emailId, 'rule_screen', 'unavailable');
+          throw new ReviewCheckError('rule_screen', 'unavailable');
+        }
       }
       for (const candidate of candidates) {
         if (signal.aborted) return;
-        const matches = decisions.filter(row => row.emailId === candidate.row.emailId);
+        const { emailId } = candidate.row;
+        const matches = decisions.filter(row => row.emailId === emailId);
         const decision = matches.length === 1 ? matches[0] : undefined;
         if (decision?.kind !== 'archive') {
-          if (decision?.kind === 'ambiguous') ambiguous++;
-          else if (decision?.kind !== 'retain') blocked++;
+          if (decision?.kind === 'ambiguous') {
+            ambiguous++;
+            failure(emailId, 'rule_result', 'ambiguous', 'ambiguous');
+          } else if (decision?.kind !== 'retain') {
+            blocked++;
+            failure(emailId, 'rule_result', decision ? 'unavailable' : matches.length ? 'duplicate_decision' : 'missing_decision');
+          }
           continue;
         }
         const rule = candidate.rules.find(rule => rule.id === decision.ruleId && rule.action === 'archive');
-        if (!rule) { blocked++; continue; }
+        if (!rule) {
+          blocked++;
+          failure(emailId, 'rule_result', 'archive_rule_mismatch');
+          continue;
+        }
         try {
           const result = await archive(target, config, candidate, rule, signal);
+          if (result.logFailed) failure(emailId, 'log_outcome', 'save_unconfirmed', 'uncertain');
+          else if (result.status !== 'confirmed') failure(emailId, result.failure?.stage ?? 'archive_apply',
+            result.failure?.reason ?? archiveReason(result.status), result.status === 'uncertain' ? 'uncertain' : 'blocked');
           if (result.status === 'confirmed') {
-            const { emailId } = candidate.row;
             const message = candidate.evidence.messages.find(message => message.id === emailId)!;
             const ruleTitle = posix.basename(rule.path, '.md').trim().slice(0, 400);
             report({ uncertain: Number(result.logFailed) }, {
@@ -282,8 +339,12 @@ export function startupCleanup(ports: {
             });
           } else if (result.status === 'uncertain' || result.logFailed) uncertain++;
           else blocked++;
-        } catch {
-          if (!signal.aborted) { blocked++; diagnose('review_cleanup_apply', 'unconfirmed'); }
+        } catch (error) {
+          if (!signal.aborted) {
+            blocked++;
+            failure(emailId, error instanceof ReviewCheckError ? error.stage : 'archive_apply',
+              error instanceof ReviewCheckError ? error.reason : 'unavailable');
+          }
         }
       }
       report({ screened: offset + batch.length, ambiguous, blocked, uncertain });

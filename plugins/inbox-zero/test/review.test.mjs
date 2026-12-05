@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { decisionDeck } from '../deck.ts';
 import { deckRpc, proposal, submission } from '../deck-contract.ts';
 import { reviewExecution } from '../review-execution.ts';
+import { reviewDiagnostics } from '../review-diagnostics.ts';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const reference = (kind, title) => {
@@ -71,6 +72,7 @@ function fixture() {
         break;
       default: assert.fail(method);
     }
+    if (input.emailId === 'M1' && outcomes.evidenceOverride) value = outcomes.evidenceOverride(method, value);
     return schema.parse(value);
   };
   const gtd = async (method, input, schema) => {
@@ -221,6 +223,58 @@ function deckFixture(f) {
   };
   return { deck, ready, view, input, threads, prompts, store, archives, promotions, archivedThreads, ports };
 }
+
+test('after folder discovery, blocked preparation identifies the failed prerequisite exactly once', async () => {
+  for (const [operation, change, stage, reason] of [
+    ['inboxZeroArchivePreview', value => ({ ...value, version: 'b'.repeat(64) }), 'archive_preview', 'evidence_version_mismatch'],
+    ['inboxZeroArchivePreview', value => ({ ...value, mailboxIds: [] }), 'archive_preview', 'mailbox_membership_missing'],
+    ['inboxZeroOriginal', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD'); }, 'original_metadata', 'unavailable'],
+    ['inboxZeroOriginal', () => ({ original: 'SYNTHETIC_PRIVATE_INVALID_PAYLOAD' }), 'original_metadata', 'invalid_response'],
+    ['inboxZeroEvidence', value => ({ ...value, messages: [], coverage: { total: 1, incomplete: true } }), 'conversation_evidence', 'no_readable_body'],
+  ]) {
+    const f = fixture();
+    f.outcomes.evidenceOverride = (method, value) => method === operation ? change(value) : value;
+    const { deck, view, threads, ports } = deckFixture(f);
+    const logs = [];
+    ports.diagnose = reviewDiagnostics(message => logs.push(message));
+    await deck.start(scope);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await deck.wake();
+      await setImmediate();
+      if (view().rows.some(row => row.conversationId === 'T1' && row.status === 'blocked')) break;
+    }
+    const session = view();
+    assert.equal(session.rows.find(row => row.conversationId === 'T1').status, 'blocked');
+    assert.equal(threads.has('T1'), false);
+    assert.deepEqual(f.operations, []);
+    await deck.wake();
+    const relevant = logs.filter(log => log.includes('stage=prepare_' + stage));
+    assert.equal(relevant.length, 1);
+    assert.match(relevant[0], new RegExp('stage=prepare_' + stage + ' reason=' + reason +
+      ' outcome=blocked session=' + session.id + ' message=[a-f0-9]{24}$'));
+    assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE_|M1|nia@|Loading entrance/);
+    await deck.dispose();
+  }
+});
+
+test('an unverified proposal destination is logged once for its preparation message', async () => {
+  const f = fixture();
+  const { deck, view, ports } = deckFixture(f);
+  const logs = [];
+  ports.diagnose = reviewDiagnostics(message => logs.push(message));
+  await deck.start(scope);
+  await deck.wake();
+  await deck.wake();
+  const proposal = card({ project: reference('project', 'SYNTHETIC_PRIVATE_DESTINATION') });
+  for (let attempt = 0; attempt < 2; attempt++)
+    await assert.rejects(deck.publish('T1', proposal), /review operation could not be confirmed/);
+  await deck.wake();
+  assert.equal(view().rows.find(row => row.conversationId === 'T1').status, 'blocked');
+  assert.equal(logs.filter(log => log.includes('stage=prepare_gtd_target reason=target_mismatch outcome=blocked')).length, 1);
+  assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE_DESTINATION|M1/);
+  assert.deepEqual(f.operations, []);
+  await deck.dispose();
+});
 
 test('archive stops only the bound parent and allows an authorized checklist to drain', async () => {
   const f = fixture();

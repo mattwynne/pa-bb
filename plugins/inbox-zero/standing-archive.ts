@@ -20,7 +20,7 @@ type Receipt = z.infer<typeof receipt>;
 type Mail = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, schema: T) => Promise<z.output<T>>;
 
 export function standingArchive(db: ReturnType<BbPluginApi['storage']['database']>, mail: Mail,
-  owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[]) => boolean) {
+  owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[]) => boolean, reviewMail = mail) {
   const query = db.prepare('SELECT body FROM standing_archive_v1 WHERE email_id = ?');
   const save = db.prepare('INSERT INTO standing_archive_v1 VALUES (?, ?) ON CONFLICT(email_id) DO UPDATE SET body = excluded.body');
   function previous(emailId: string, includeLegacy = true): Receipt | undefined {
@@ -41,7 +41,8 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
   async function dispatch(prior: Receipt, reconcile: boolean) {
     save.run(prior.plan.emailId, JSON.stringify({ ...prior, status: 'pending' }));
     try {
-      const status = await mail('inboxZeroArchive', { ...prior.plan, filing: 'standing', operationId: prior.operationId, reconcile }, outcome);
+      const status = await (prior.journal ? reviewMail : mail)('inboxZeroArchive',
+        { ...prior.plan, filing: 'standing', operationId: prior.operationId, reconcile }, outcome);
       save.run(prior.plan.emailId, JSON.stringify({ ...prior, status }));
       return { status };
     } catch {
@@ -61,7 +62,7 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
       if (prior.status === 'pending' || prior.status === 'uncertain') return dispatch(prior, true);
       if (prior.status !== 'queued') return { status: prior.status };
     }
-    const { conversationId, ...observed } = await mail('inboxZeroStandingSource', { emailId: input.emailId, paths: input.paths,
+    const { conversationId, ...observed } = await (review ? reviewMail : mail)('inboxZeroStandingSource', { emailId: input.emailId, paths: input.paths,
       ...(review ? { accountId: review.accountId } : {}) },
       plan.extend({ conversationId: mailId }));
     if (observed.emailId !== input.emailId) throw new Error('Unexpected standing archive evidence');

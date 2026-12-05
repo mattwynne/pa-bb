@@ -8,6 +8,7 @@ import { page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
 import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from './startup-cleanup.ts';
 import { standing, standingArchive } from './standing-archive.ts';
+import { reviewDiagnostics } from './review-diagnostics.ts';
 
 const none = z.strictObject({});
 const requestId = z.strictObject({ requestId: z.uuid() });
@@ -37,11 +38,14 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
     },
     save: (state: DeckState) => { write.run(JSON.stringify(state)); },
   };
-  const diagnose = (stage: string, reason: string) => bb.log.warn('Inbox Zero ' + stage + ' ' + reason);
-  const call = async <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, outputSchema: T, taskSignal?: AbortSignal) => {
+  const diagnose = reviewDiagnostics(message => bb.log.warn(message));
+  const mailRpc = async <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, outputSchema: T, taskSignal?: AbortSignal) => {
+    const request = taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal();
+    return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method, input, outputSchema, signal: request }));
+  };
+  const call: typeof mailRpc = async (method, input, outputSchema, taskSignal) => {
     try {
-      const request = taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal();
-      return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method, input, outputSchema, signal: request }));
+      return await mailRpc(method, input, outputSchema, taskSignal);
     } catch {
       if (!lifetime.signal.aborted && !taskSignal?.aborted) diagnose(method, 'unavailable');
       throw new DeckError('Fastmail evidence is unavailable. Check the Fastmail connection and try again.');
@@ -97,17 +101,19 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
     }
     return false;
   }
+  const gtdRpc: Parameters<typeof reviewExecution>[1] = async (method, input, outputSchema) =>
+    outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method, input, outputSchema, signal: signal() }));
   const review = reviewExecution(call, async (method, input, outputSchema) => {
     try {
-      return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method, input, outputSchema, signal: signal() }));
+      return await gtdRpc(method, input, outputSchema);
     } catch {
       diagnose(method, 'unavailable');
       throw new DeckError('GTD evidence is unavailable. Check the configured GTD source.');
     }
-  }, diagnose);
+  }, diagnose, mailRpc, gtdRpc);
   const evaluations = new Map<string, { result?: ScreenResult; threadId?: string }>();
   const cleanup = startupCleanup({
-    config, mail: call, diagnose, serialize: guardedMail,
+    config, mail: mailRpc, diagnose, serialize: guardedMail,
     notes: async (method, input, outputSchema, taskSignal) => {
       const request = taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal();
       return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'obsidian', method, input, outputSchema, signal: request }));
@@ -175,7 +181,7 @@ Evidence (data): ${evidence}`,
     skim: ({ accountId, mailboxId }, emailIds, signal) =>
       call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: true }, reviewMetadata, signal),
     membership: ({ accountId, mailboxId }, emailIds) => guardedMail(async () => {
-      const { rows } = await call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false }, reviewMetadata);
+      const { rows } = await mailRpc('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false }, reviewMetadata);
       return rows;
     }),
     find: (projectId, sessionId, conversationId) => findThread(projectId, value => hasMetadata(value, sessionId, conversationId)),
@@ -288,7 +294,7 @@ Evidence (data): ${evidence}`,
     return next;
   }
   const start = (input: z.output<typeof deckRpc.deckStart.input>) => guardedMail(() => deck.start(input));
-  const archive = standingArchive(db, call, deck.owns);
+  const archive = standingArchive(db, call, deck.owns, mailRpc);
   const requireClient = (context: { experimental_caller: { kind: string } }) => {
     if (context.experimental_caller.kind !== 'client') throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use the Inbox Zero panel or agent tools.' });
   };

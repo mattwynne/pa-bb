@@ -261,7 +261,7 @@ async function fixture({ filing = false } = {}) {
           ...(input.properties.includes('attachments') ? { attachments: [{ name: 'Synthetic.PDF' }] } : {}),
           ...(input.properties.includes('messageId') ? { messageId: ['anchor@example.org'], inReplyTo: null, references: null } : {}),
           ...(input.fetchTextBodyValues ? { textBody: [{ partId: '1.1', type: 'text/plain' }],
-            bodyValues: { '1.1': { value: 'SYNTHETIC_PRIVATE_BODY', isTruncated: mode === 'truncated' && id === 'M6', isEncodingProblem: false } } } : {}),
+            bodyValues: { '1.1': { value: mode === 'empty' ? '  ' : 'SYNTHETIC_PRIVATE_BODY', isTruncated: mode === 'truncated' && id === 'M6', isEncodingProblem: false } } } : {}),
         })),
       });
       case 'Email/set': {
@@ -311,6 +311,19 @@ test('review mail is caller checked, scoped in newest order and cites exact pers
     const original = await f.call('inboxZeroOriginal', { accountId, emailId });
     assert.equal(original.original.url, read.messages[0].url);
     assert.equal(original.original.text, undefined);
+  } finally { await f.close(); }
+});
+
+test('empty readable evidence reaches the opted-in Review caller, and legacy callers still fail closed', async () => {
+  const f = await fixture();
+  try {
+    f.mode('empty');
+    const result = await f.call('inboxZeroEvidence', { accountId, emailId, reportEmpty: true });
+    assert.deepEqual(result.messages, []);
+    assert.deepEqual(result.coverage, { total: 1, incomplete: true });
+    assert.deepEqual(f.log, []);
+    await assert.rejects(f.call('inboxZeroEvidence', { accountId, emailId }), /evidence is unavailable/);
+    assert.deepEqual(f.log, ['Fastmail inbox_zero_evidence incomplete_body']);
   } finally { await f.close(); }
 });
 
