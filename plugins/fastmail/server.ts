@@ -1,4 +1,5 @@
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
+import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
 import { inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
 import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent } from './inbox-zero-commands.js';
@@ -53,6 +54,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   const emailUrlSources = new EmailUrlSources();
   let configuration = new AbortController();
   const completionJobs = completionHistoryJobs();
+  const trashJobs = trashBalanceJobs();
   let downloading = false;
   const activeAttachments = new Set<Promise<void>>();
   const activeReviewWrites = new Set<Promise<unknown>>();
@@ -70,6 +72,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   settings.onChange(next => {
     configuration.abort(); configuration = new AbortController();
     void completionJobs.cancel();
+    void trashJobs.cancel();
     emailUrlSources.clear();
     jmapConfigured = Boolean(next.jmapApiToken);
     carddavConfigured = Boolean(next.carddavUsername?.trim() && next.carddavAppPassword);
@@ -254,7 +257,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   bb.onDispose(async () => {
     lifetime.abort();
     await connection.shutdown();
-    await Promise.allSettled([...activeAttachments, ...activeReviewWrites, completionJobs.cancel()]);
+    await Promise.allSettled([...activeAttachments, ...activeReviewWrites, completionJobs.cancel(), trashJobs.cancel()]);
   });
   // Selection is synchronous in BB 0.45; discovery registers provider schemas at
   // connection time and fresh sessions see only the current grant's catalog.
@@ -423,6 +426,30 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     inboxZeroCompletionHistoryCancel: ({ job }, context) =>
       inboxZeroAccess(context, 'completion_history_cancel', async () => {
         await completionJobs.cancel(job);
+        return null;
+      }),
+    inboxZeroTrashBalanceStart: ({ accountId, cutoffs }, context) =>
+      inboxZeroAccess(context, 'trash_balance_start', async (_mail, token, _, values) => {
+        const { imapUsername: username, imapAppPassword: password } = values;
+        if (!token || !username || !password) return { status: 'unavailable', reason: 'settings' } as const;
+        const configured = configuration.signal;
+        return trashJobs.start(JSON.stringify([accountId, cutoffs]), async jobSignal => {
+          const signal = AbortSignal.any([jobSignal, lifetime.signal, configured]);
+          const mail = inboxZeroMail(token, jmapFetch ?? fetch, signal, diagnose);
+          try {
+            return await mail.trashBalance(accountId, cutoffs, { username, password, signal });
+          } catch (error) {
+            const category = error instanceof JmapLabelError || error instanceof EmailUrlError ? error.category : 'unknown';
+            diagnose('trash_balance_start', category);
+            return { status: 'unavailable', reason: category === 'account_mismatch' ? 'identity' : 'read_failed' };
+          }
+        });
+      }),
+    inboxZeroTrashBalanceRead: ({ job }, context) =>
+      inboxZeroAccess(context, 'trash_balance_read', async () => trashJobs.read(job)),
+    inboxZeroTrashBalanceCancel: ({ job }, context) =>
+      inboxZeroAccess(context, 'trash_balance_cancel', async () => {
+        await trashJobs.cancel(job);
         return null;
       }),
     inboxZeroArchivePoll: (input, context) => inboxZeroAccess(context, 'inbox_zero_archive_poll', (mail, _, signal, values) => {

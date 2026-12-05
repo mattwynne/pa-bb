@@ -3,6 +3,8 @@ import { Duplex } from 'node:stream';
 import { test } from 'node:test';
 import { completionHistory, completionKey, completionPoll, firstCompletion } from '../inbox-zero-completion.ts';
 import { scanCompletionCopies, archiveDateFailure } from '../archive-savedate.ts';
+import { trashBalance } from '../inbox-zero-trash.ts';
+import { JmapLabelError } from '../jmap-labels.ts';
 
 const at = time => Date.parse('2024-12-01T' + time + 'Z');
 const receipt = at('10:00:00');
@@ -105,7 +107,7 @@ test('JMAP live polling uses the union and gives simultaneous membership one key
   assert.deepEqual(result.added, [{ key: completionKey('u123', 'Mboth'), role: 'unknown' }]);
 });
 
-function socketFixture({ n = 4150, change = false, omit = false, wrong = false } = {}) {
+function socketFixture({ n = 4150, change = false, omit = false, wrong = false, noModseq = false } = {}) {
   let examinations = 0;
   return () => {
     const socket = new Duplex({ read() {}, write(chunk, _encoding, done) {
@@ -118,7 +120,7 @@ function socketFixture({ n = 4150, change = false, omit = false, wrong = false }
       else if (wire === 'EXAMINE "Trash" (CONDSTORE)') {
         examinations++;
         lines = [`* ${n} EXISTS`, '* OK [UIDVALIDITY 9]', `* OK [UIDNEXT ${n + 100}]`,
-          `* OK [HIGHESTMODSEQ ${change ? examinations : 1}]`, `* OK [MAILBOXID (${wrong ? 'a' : 't'})]`];
+          `* OK [HIGHESTMODSEQ ${noModseq ? 0 : change ? examinations : 1}]`, `* OK [MAILBOXID (${wrong ? 'a' : 't'})]`];
         completion = 'OK [READ-ONLY]';
       } else if (wire.startsWith('FETCH ')) {
         const match = /^FETCH (\d+):(\d+) \(UID EMAILID SAVEDATE INTERNALDATE FLAGS\)$/.exec(wire);
@@ -144,9 +146,80 @@ test('historical metadata scan pages thousands of read-only copies and bounds fa
   assert.equal(output.copies.size, 4148);
   assert.equal(output.copies.get('M1').length, 2);
   assert.equal(output.deleted, 1);
+  assert.deepEqual([...output.deletedIds], ['M3']);
   for (const [options, category] of [[{ change: true }, 'mailbox_changed'], [{ omit: true }, 'incomplete_fetch'],
-    [{ wrong: true }, 'mailbox_mismatch'], [{ n: 50_001 }, 'coverage_limit']]) {
+    [{ wrong: true }, 'mailbox_mismatch'], [{ n: 50_001 }, 'coverage_limit'], [{ noModseq: true }, 'snapshot_unverified']]) {
     await assert.rejects(scanCompletionCopies(input, 'trash', socketFixture(options)), error => archiveDateFailure(error).category === category);
+  }
+});
+
+function balanceFixture({ identity = true, short = false, changed = false, transient = false, deletedVisible = true } = {}) {
+  const copies = new Map([
+    ['Mrepeat', [date(trashAt), date(archiveAt), date(undefined)]],
+    ['Mlater', [date(trashAt)]],
+    ['Mundated', [date(undefined)]],
+    ['Mfallback', [date(receipt)]],
+    ['Mmismatch', [{ ...date(archiveAt), internal: receipt - 1000 }]],
+    ['Mfuture', [date(Date.now() + 86400000)]],
+  ]);
+  const deletedIds = new Set(['Mrepeat', 'Mdeleted']);
+  let snapshots = 0, scans = 0;
+  const client = { accountId: 'u123', matchesLogin: (login, exact) => identity && login === imap.username && exact,
+    async mailboxes() { return { boxes }; },
+    async call(method, args) {
+      if (method === 'Email/query') {
+        assert.deepEqual(args, { filter: { inMailbox: 't' }, collapseThreads: false, limit: 0, calculateTotal: true });
+        snapshots++;
+        return { queryState: changed ? String(snapshots) : 'stable', ids: [], position: 0,
+          total: copies.size + Number(deletedVisible) };
+      }
+      assert.equal(method, 'Email/get');
+      assert.deepEqual(args.properties, ['id', 'mailboxIds', 'receivedAt']);
+      if (transient && scans === 1) throw new JmapLabelError('trash_balance_receipts', 'transport', 'PRIVATE CONTENT');
+      const notFound = args.ids.filter(id => (short && id === 'Mlater') || (!deletedVisible && id === 'Mdeleted'));
+      return { list: args.ids.filter(id => !notFound.includes(id)).map(id => ({
+        id, mailboxIds: { t: true, a: true }, receivedAt: new Date(receipt).toISOString(),
+      })), notFound };
+    },
+  };
+  return { client, scans: () => scans, async scan(options, role) {
+    scans++;
+    assert.equal(role, 'trash');
+    assert.equal(options.mailboxId, 't');
+    return { copies, deleted: 2, deletedIds };
+  } };
+}
+
+test('Trash balance uses the first trustworthy Trash copy, includes cutoff equality and ignores deleted copies', async () => {
+  for (const deletedVisible of [true, false]) {
+    const f = balanceFixture({ deletedVisible });
+    const { asOf, ...result } = await trashBalance(f.client,
+      [receipt, archiveAt - 1, archiveAt, trashAt - 1, trashAt], imap, assert.fail, f.scan);
+    assert.ok(asOf > trashAt);
+    assert.deepEqual(result, {
+      status: 'verified', distinct: 6, copies: 8, deletedCopies: 2, dated: 2, ambiguous: 3,
+      missing: 1, firstSavedAt: archiveAt, lastSavedAt: trashAt, minimums: [null, null, 1, 1, 2],
+    });
+    assert.doesNotMatch(JSON.stringify(result), /Mrepeat|Mdeleted|SECRET/);
+  }
+});
+
+test('Trash retries a transient read and refuses incomplete membership or mismatched login without leaking results', async () => {
+  const attempts = [
+    [{ transient: true }, 'verified', undefined, 2],
+    [{ short: true }, 'unavailable', 'changed', 2],
+    [{ changed: true }, 'unavailable', 'changed', 2],
+    [{ identity: false }, 'unavailable', 'identity', 0],
+  ];
+  for (const [options, status, reason, scans] of attempts) {
+    const f = balanceFixture(options);
+    const diagnostics = [];
+    const result = await trashBalance(f.client, [receipt, trashAt], imap, (...args) => diagnostics.push(args), f.scan);
+    assert.equal(result.status, status);
+    if (reason) assert.deepEqual(result, { status, reason });
+    assert.equal(f.scans(), scans);
+    assert.ok(diagnostics.length);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE CONTENT|Mlater|SECRET|login@example/);
   }
 });
 

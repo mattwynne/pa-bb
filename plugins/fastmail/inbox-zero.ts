@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { Jmap, JmapLabelError } from './jmap-labels.ts';
 import { archivePoll, arrivalCounts, inboxZeroFlowContract, readArchiveCycles, type ReadArchiveDates } from './inbox-zero-flow.ts';
 import { completionHistory, completionPoll, inboxZeroCompletionContract } from './inbox-zero-completion.ts';
+import { inboxZeroTrashContract, trashBalance } from './inbox-zero-trash.ts';
 import { messageWebUrl } from './email-url.ts';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
@@ -47,6 +48,7 @@ const rawBody = observed.extend({
 export const inboxZeroMailContract = {
   ...inboxZeroFlowContract,
   ...inboxZeroCompletionContract,
+  ...inboxZeroTrashContract,
   inboxZeroCounts: { input: z.null(), output: account.extend({ counts }) },
   inboxZeroFolders: { input: z.null(), output: account.extend({ folders: z.array(box).max(2048) }) },
   inboxZeroRelated: { input: exact.extend({ query: z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/) }),
@@ -168,6 +170,9 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     },
     async completionHistory(accountId: string, range: Parameters<typeof completionHistory>[1], imap: Parameters<typeof completionHistory>[2]) {
       return completionHistory(await connect(accountId), range, imap, diagnose);
+    },
+    async trashBalance(accountId: string, cutoffs: number[], imap: Parameters<typeof trashBalance>[2]) {
+      return trashBalance(await connect(accountId), cutoffs, imap, diagnose);
     },
     async arrivalCounts({ accountId, ranges }: z.infer<typeof inboxZeroFlowContract.inboxZeroArrivalCounts.input>) {
       return arrivalCounts(await connect(accountId), ranges, diagnose);

@@ -4,8 +4,10 @@ import { z } from 'zod';
 import { completionStore } from './completion-store.ts';
 import { completionBounds, completionCursor, completionHistory, completionHistoryPage, completionHistoryStart, completionPoll } from './completion-contract.ts';
 import { samplePeriod } from './history-contract.ts';
+import { trashBackfillCommands } from './trash-backfill.ts';
+import type { folderHistory } from './history.ts';
 
-export function registerCompletion(bb: BbPluginApi, sources: () => { id: string }[]) {
+export function registerCompletion(bb: BbPluginApi, { sources, trash }: ReturnType<typeof folderHistory>) {
   const store = completionStore(bb.storage);
   const lifetime = new AbortController();
   const currentSource = () => sources().find(row => row.id.startsWith('fastmail:'))?.id;
@@ -46,7 +48,8 @@ export function registerCompletion(bb: BbPluginApi, sources: () => { id: string 
     await Promise.allSettled([collection, backfill]);
   });
 
-  bb.cli.register(defineCli({ name: 'inbox-zero', summary: 'Manage Inbox Zero completion history', commands: {
+  bb.cli.register(defineCli({ name: 'inbox-zero', summary: 'Manage Inbox Zero Mail flow history', commands: {
+    ...trashBackfillCommands(bb, trash, currentSource),
     'backfill-completions': cliCommand({
       summary: 'Reconstruct first surviving Archive or Trash saves before the live cutover',
       positionals: [

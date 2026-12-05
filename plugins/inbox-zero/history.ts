@@ -1,6 +1,7 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { archiveBackfill, archiveProvenance, distinctArchive, folderCounts, historyRpc, parseHistory, folderNames, samplePeriod, type Counts } from './history-contract.ts';
+import { trashHistory } from './trash-history.ts';
 
 const importSource = 'imported';
 const countSnapshot = z.strictObject({ accountId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/), counts: folderCounts });
@@ -38,6 +39,7 @@ export function folderHistory(storage: BbPluginApi['storage']) {
     return (db.prepare('SELECT account FROM inbox_zero_history_binding WHERE backfill = ?')
       .get(importSource) as { account: string } | undefined)?.account;
   }
+  const trash = trashHistory(db, boundAccount);
   function record(source: string, period: number, capturedAt: number, counts: Counts) {
     return db.prepare('INSERT OR IGNORE INTO inbox_zero_folder_history VALUES (?, ?, ?, ?)')
       .run(source, period, capturedAt, JSON.stringify(counts)).changes === 1;
@@ -74,6 +76,7 @@ export function folderHistory(storage: BbPluginApi['storage']) {
       { archiveOffset: number; distinctAsOf: string } | undefined;
   }
   return {
+    trash,
     applyDistinctArchive(input: unknown) {
       const { source, asOf, observations } = distinctArchive.parse(input);
       db.exec('BEGIN IMMEDIATE');
@@ -135,19 +138,23 @@ export function folderHistory(storage: BbPluginApi['storage']) {
       }
     },
     sources() {
-      const rows = db.prepare(`SELECT series.*, json_extract(bounds.provenance, '$.asOf') AS archiveAsOf
+      const rows = db.prepare(`SELECT series.*, json_extract(bounds.provenance, '$.asOf') AS archiveAsOf,
+        json_extract(trash.evidence, '$.asOf') AS trashAsOf
         FROM (SELECT CASE WHEN source = 'imported' THEN COALESCE(?, source) ELSE source END AS id,
           MIN(captured_at) AS first, MAX(captured_at) AS last FROM inbox_zero_folder_history GROUP BY id) series
-        LEFT JOIN inbox_zero_archive_bounds bounds ON bounds.source = series.id ORDER BY last DESC, id`)
-        .all(boundAccount() ?? null) as { id: string; first: number; last: number; archiveAsOf: string | null }[];
-      return historyRpc.historySources.output.parse(rows.map(({ archiveAsOf, ...series }) =>
-        archiveAsOf ? { ...series, archiveAsOf, archiveOffset: calibration(series.id)?.archiveOffset } : series));
+        LEFT JOIN inbox_zero_archive_bounds bounds ON bounds.source = series.id
+        LEFT JOIN inbox_zero_trash_history trash ON trash.source = series.id ORDER BY last DESC, id`)
+        .all(boundAccount() ?? null) as { id: string; first: number; last: number; archiveAsOf: string | null; trashAsOf: number | null }[];
+      return historyRpc.historySources.output.parse(rows.map(({ archiveAsOf, trashAsOf, ...series }) => ({
+        ...series, ...(archiveAsOf ? { archiveAsOf, archiveOffset: calibration(series.id)?.archiveOffset } : {}),
+        ...(trashAsOf !== null ? { trashAsOf } : {}),
+      })));
     },
     read({ source, from, to, limit = 10000 }: z.infer<typeof historyRpc.historyRead.input>) {
       const combined = source === boundAccount();
       const query = db.prepare(`SELECT captured_at AS capturedAt, counts FROM inbox_zero_folder_history
         WHERE source = ? AND captured_at >= ? AND captured_at < ? ORDER BY captured_at LIMIT ?`);
-      type Sample = { capturedAt: number; counts: Counts; historical?: true; archiveLowerBound?: number; archiveDistinctEmails?: number; archiveEstimate?: number };
+      type Sample = z.infer<typeof historyRpc.historyRead.output>['samples'][number];
       const samples = new Map<number, Sample>();
       for (const id of combined ? [importSource, source] : [source]) {
         for (const row of query.all(id, from, to, limit + 1) as { capturedAt: number; counts: string }[]) {
@@ -180,8 +187,16 @@ export function folderHistory(storage: BbPluginApi['storage']) {
           }
         }
       }
+      const trashProvenance = trash.evidence(source);
+      if (trashProvenance && page.length) {
+        for (const { at, lowerBound } of trash.read(source, from, page[page.length - 1].capturedAt)) {
+          const sample = samples.get(at);
+          if (sample && sample.counts.Trash == null) sample.trashReconstruction = { lowerBound, asOf: trashProvenance.asOf };
+        }
+      }
       return { ...anchor, samples: page, truncated: sorted.length > limit,
-        ...(evidence ? { archiveProvenance: archiveProvenance.parse(JSON.parse(evidence.provenance)) } : {}) };
+        ...(evidence ? { archiveProvenance: archiveProvenance.parse(JSON.parse(evidence.provenance)) } : {}),
+        ...(trashProvenance ? { trashProvenance } : {}) };
     },
     collect(snapshot: z.infer<typeof countSnapshot>, capturedAt: number) {
       if (Object.values(snapshot.counts).every(value => value === null)) return false;
@@ -253,7 +268,7 @@ export function registerFolderHistory(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: 'inbox_zero_folder_history',
     parameters: z.strictObject({ range: historyRpc.historyRead.input.optional() }),
-    description: 'List account timelines (latest first), or read one over [from,to) in epoch milliseconds. The bound account includes its backfill. archiveEstimate is the chart estimate: archiveDistinctEmails plus the same-account archiveOffset. distinctAsOf dates the deduplicated reconstruction. The legacy archiveLowerBound counts copies. archiveProvenance describes that original audit. counts contains measurements and nulls. If truncated, continue from the last capturedAt + 1 with the same to. Legacy source imported reads the original backfill.',
+    description: 'List account timelines or read one over [from,to) in epoch milliseconds. counts contains direct measurements. trashReconstruction.lowerBound counts distinct surviving system Trash messages with verified save dates at or before that sample. Missing Trash values are unknown. trashProvenance gives the scan time, live cutover and evidence counts. archiveEstimate is archiveDistinctEmails plus the same-account archiveOffset. distinctAsOf dates that reconstruction. archiveLowerBound counts copies and archiveProvenance describes the original Archive audit. If truncated, continue from the last capturedAt + 1 with the same to. The bound account includes the backfill. Source imported reads the original history.',
     execute: ({ range }) => JSON.stringify(range ? history.read(range) : history.sources()),
   });
   bb.agents.registerTool({

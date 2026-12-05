@@ -1,13 +1,19 @@
-import { folderNames, type Counts } from './history-contract.ts';
+import type { z } from 'zod';
+import { folderNames, type Counts, type historyRpc } from './history-contract.ts';
 import { vancouverDate, type HistoryRange } from './vancouver.ts';
 
 export type Folder = keyof Counts;
-export type Observation = { capturedAt: number; counts: Counts; archiveEstimate?: number; historical?: true };
+export type Observation = z.infer<typeof historyRpc.historyRead.output>['samples'][number];
 
 const day = 86_400_000;
 
 export function chartValue(sample: Observation, folder: Folder) {
-  return sample.counts[folder] ?? (folder === 'Archive' ? sample.archiveEstimate ?? null : null);
+  return sample.counts[folder] ?? (folder === 'Archive' ? sample.archiveEstimate ?? null
+    : folder === 'Trash' ? trashLowerBound(sample)?.lowerBound ?? null : null);
+}
+
+export function trashLowerBound(sample: Observation) {
+  return sample.counts.Trash == null ? sample.trashReconstruction : undefined;
 }
 
 export function stackSample(sample: Observation, shown: readonly Folder[]) {
@@ -118,7 +124,9 @@ export function previousFolderComparison(samples: readonly Observation[], period
     const readings = byFolder.get(folder)!;
     const match = readings[sampleLowerBound(readings, sample.capturedAt - duration + 1) - 1];
     if (!match) return undefined;
+    if (folder === 'Trash' && trashLowerBound(sample)?.asOf !== trashLowerBound(match)?.asOf) return undefined;
     const count = chartValue(match, folder)!;
-    return { capturedAt: match.capturedAt, count, delta: current - count };
+    const archiveEstimated = folder === 'Archive' && match.counts.Archive === null;
+    return { capturedAt: match.capturedAt, count, delta: current - count, ...(archiveEstimated ? { archiveEstimated } : {}) };
   };
 }

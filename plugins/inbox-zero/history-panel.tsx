@@ -208,7 +208,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
         {quantity.format(window.usable)} of {quantity.format(window.distinct)} surviving messages across both folders.
       </p>)}
       <p>Cycle time includes verified save dates in the selected range. Historical pairs come from surviving Archive mail before live poll coverage. Entries timed by polls use the same observation windows as Archive throughput.</p>
-      <p>Each rate uses the Vancouver calendar days its evidence covers. The stacked chart shows folder populations at saved observations, including calibrated historical Archive estimates where available. Trash balances begin with the first Trash observation. The end of the selected range is exclusive.</p>
+      <p>Each rate uses the Vancouver calendar days its evidence covers. The stacked chart uses saved folder observations and calibrated historical Archive estimates. The dashed Trash band is a lower bound based on surviving messages with verified save dates. Purged, restored or moved messages can be missing. The end of the selected range is exclusive.</p>
     </details>}
   </main>;
 }
@@ -225,7 +225,7 @@ function useFolderSamples(rpc: ReturnType<typeof useRpc<typeof historyRpc>>, ser
   const cache = useRef<{ identity: string; from: number; to: number; samples: FolderSamples }>(undefined);
   const [result, setResult] = useState<{ key: string; samples?: FolderSamples }>();
   const source = series?.id;
-  const identity = [source, series?.first, series?.archiveAsOf, series?.archiveOffset].join('/');
+  const identity = [source, series?.first, series?.archiveAsOf, series?.archiveOffset, series?.trashAsOf].join('/');
   const start = Math.max(firstNeeded, series?.first ?? firstNeeded);
   const end = Math.min(to, (series?.last ?? to) + 1);
   const empty = from >= end || start >= end;

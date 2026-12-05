@@ -160,5 +160,55 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await page.goto(address + '/' + selectionPath({ kind: 'custom', bounds: empty }));
   await page.getByText('No folder observations in this range.').waitFor();
   assert.equal(await chart.count(), 0);
+  const asOf = Date.parse('2026-05-31T20:00:00Z');
+  const trashRows = [
+    ['2026-04-15T17:00:00Z', null], ['2026-04-29T17:00:00Z', 4],
+    ['2026-05-03T18:00:00Z', 6], ['2026-05-17T18:00:00Z', 8], ['2026-05-31T18:00:00Z', null],
+  ].map(([at, lowerBound], index) => ({
+    capturedAt: Date.parse(at),
+    counts: { Inbox: 52, Archive: 30, Paperwork: 5, Feed: 4, Screener: 2, Trash: index === 4 ? 42 : null },
+    ...(lowerBound === null ? {} : { trashReconstruction: { asOf, lowerBound } }),
+  }));
+  await page.route('**/api/v1/plugins/inbox-zero/rpc/historySources', route => route.fulfill({ json: {
+    ok: true, result: [{ id: 'fastmail:u12345678', first: trashRows[0].capturedAt, last: trashRows.at(-1).capturedAt, trashAsOf: asOf }],
+  } }));
+  await page.route('**/api/v1/plugins/inbox-zero/rpc/historyRead', route => {
+    const { from, to } = route.request().postDataJSON();
+    return route.fulfill({ json: { ok: true, result: {
+      samples: trashRows.filter(row => row.capturedAt >= from && row.capturedAt < to), truncated: false,
+    } } });
+  });
+  await page.setViewportSize({ width: 1380, height: 1080 });
+  await page.goto(mayPath);
+  const trash = folder('Trash');
+  await trash.getByText('42', { exact: true }).waitFor();
+  await delta('Trash').getByText('— vs prior').waitFor();
+  assert.equal(await trash.getByText('Lower bound', { exact: true }).count(), 0);
+  assert.equal(await chart.locator('.iz-history-band[data-provenance="lower-bound"]').count(), 1);
+  assert.equal(await chart.locator('path[stroke-dasharray="3 2"]').count(), 1);
+  await chart.press('ArrowLeft');
+  await trash.getByText('8', { exact: true }).waitFor();
+  await trash.getByText('Lower bound', { exact: true }).waitFor();
+  await page.locator('.iz-history-time').getByText(/Trash lower bound · survivors verified 2026-05-31 13:00:00 UTC−07:00/).waitFor();
+  await page.screenshot({ path: join(artifacts, 'trash-balance-desktop.png') });
+
+  await page.setViewportSize({ width: 390, height: 1080 });
+  await page.mouse.move(0, 0);
+  await page.goto(address + '/All');
+  await trash.getByText('42', { exact: true }).waitFor();
+  await page.locator('.iz-history-time').getByText(/^Latest/).waitFor();
+  await trash.focus();
+  await page.keyboard.press('Tab');
+  await chart.and(page.locator(':focus-visible')).waitFor();
+  await page.keyboard.press('ArrowLeft');
+  await trash.getByText('8', { exact: true }).waitFor();
+  await trash.getByText('Lower bound', { exact: true }).waitFor();
+  assert.ok(await page.locator('.iz-history').evaluate(main => main.scrollWidth <= main.clientWidth + 1));
+  await page.screenshot({ path: join(artifacts, 'trash-balance-narrow.png') });
+  for (let i = 0; i < 3; i++) await chart.press('ArrowLeft');
+  await trash.getByText('Count unavailable').waitFor({ state: 'attached' });
+  assert.equal(await trash.getByText('Lower bound', { exact: true }).count(), 0);
+  await chart.press('Escape');
+  await trash.getByText('42', { exact: true }).waitFor();
   console.log('Rendered synthetic Mail flow at desktop and narrow widths. Screenshots: ' + artifacts);
 }

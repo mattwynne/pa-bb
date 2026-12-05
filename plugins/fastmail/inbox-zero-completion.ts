@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { archiveDateFailure, completionSaveDates, scanCompletionCopies, type CompletionCopy } from './archive-savedate.ts';
+import { archiveDateFailure, completionSaveDates, earliestVerifiedSave, scanCompletionCopies } from './archive-savedate.ts';
 import { Jmap, JmapLabelError } from './jmap-labels.ts';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,255}$/);
@@ -74,7 +74,7 @@ export const completionKey = (accountId: string, message: string) =>
 function reject(stage: string, category: string): never {
   throw new JmapLabelError(stage, category, 'Fastmail completion evidence is unavailable.', true);
 }
-function failure(error: unknown) {
+export function historyFailure(error: unknown) {
   if (error instanceof JmapLabelError) return { stage: error.stage, category: error.category };
   if (error instanceof z.ZodError) return { stage: 'completion_response', category: 'invalid_response' };
   return archiveDateFailure(error);
@@ -87,14 +87,14 @@ async function readBoxes(client: Jmap): Promise<Boxes> {
   return { archive: archive.id, trash: trash.id };
 }
 const member = (row: Receipt, mailbox: string) => Object.hasOwn(row.mailboxIds, mailbox);
-async function receipts(client: Jmap, ids: string[]) {
-  const response = await client.call('Email/get', { ids, properties: ['id', 'mailboxIds', 'receivedAt'] }, 'completion_receipts');
+export async function historyReceipts(client: Jmap, ids: string[], stage = 'completion_receipts', allowMissing = false) {
+  const response = await client.call('Email/get', { ids, properties: ['id', 'mailboxIds', 'receivedAt'] }, stage);
   const rows = z.object({ list: z.array(receipt).max(ids.length), notFound: z.array(id).max(ids.length) }).parse(response);
   const remaining = new Set(ids);
   if (rows.list.some(row => !remaining.delete(row.id)) || rows.notFound.some(id => !remaining.delete(id)) || remaining.size) {
-    reject('completion_receipts', 'invalid_response');
+    reject(stage, 'invalid_response');
   }
-  if (rows.notFound.length) reject('completion_receipts', 'membership_changed');
+  if (!allowMissing && rows.notFound.length) reject(stage, 'membership_changed');
   return rows.list;
 }
 
@@ -120,8 +120,8 @@ export async function completionPoll(client: Jmap, { cursor: prior, previousStar
       response = await client.call('Email/queryChanges', { ...query, sinceQueryState: prior.state, maxChanges: changeLimit,
         calculateTotal: true }, 'completion_changes');
     } catch (error) {
-      if (!['cannotCalculateChanges', 'tooManyChanges'].includes(failure(error).category)) throw error;
-      diagnose('completion_changes', failure(error).category);
+      if (!['cannotCalculateChanges', 'tooManyChanges'].includes(historyFailure(error).category)) throw error;
+      diagnose('completion_changes', historyFailure(error).category);
     }
     if (response) {
       const checkedAt = Date.now();
@@ -132,7 +132,7 @@ export async function completionPoll(client: Jmap, { cursor: prior, previousStar
         reject('completion_changes', 'invalid_response');
       }
       const rows: Receipt[] = [];
-      for (let offset = 0; offset < addedIds.length; offset += 50) rows.push(...await receipts(client, addedIds.slice(offset, offset + 50)));
+      for (let offset = 0; offset < addedIds.length; offset += 50) rows.push(...await historyReceipts(client, addedIds.slice(offset, offset + 50)));
       if (rows.some(row => !folders.some(role => member(row, boxes[role])))) reject('completion_changes', 'membership_changed');
       const dated = await Promise.all(folders.map(async role => {
         if (!imap || !client.matchesLogin(imap.username, true) || previousStartedAt >= startedAt) return new Map<string, number>();
@@ -141,7 +141,7 @@ export async function completionPoll(client: Jmap, { cursor: prior, previousStar
           return await completionSaveDates({ ...imap, mailboxId: boxes[role], candidates,
             window: { after: previousStartedAt, checkedAt } }, role);
         } catch (error) {
-          const info = failure(error);
+          const info = historyFailure(error);
           diagnose(info.stage, info.category);
           return new Map<string, number>();
         }
@@ -180,7 +180,7 @@ export async function completionPoll(client: Jmap, { cursor: prior, previousStar
   reject('completion_baseline', 'incomplete_baseline');
 }
 
-const retryable = new Set(['membership_changed', 'mailbox_changed', 'incomplete_fetch', 'transport',
+export const retryableHistoryFailures = new Set(['membership_changed', 'mailbox_changed', 'incomplete_fetch', 'transport',
   'http_status=429', 'http_status=502', 'http_status=503', 'http_status=504']);
 
 export async function completionHistory(client: Jmap, range: { from: number; to: number }, imap: Imap,
@@ -193,9 +193,9 @@ export async function completionHistory(client: Jmap, range: { from: number; to:
     try {
       return { status: 'verified', ...await readHistory(client, range, imap, scan) };
     } catch (error) {
-      const info = failure(error);
+      const info = historyFailure(error);
       diagnose(info.stage, info.category);
-      if (attempt || imap.signal.aborted || !retryable.has(info.category)) {
+      if (attempt || imap.signal.aborted || !retryableHistoryFailures.has(info.category)) {
         const reason = info.category === 'coverage_limit' ? 'coverage_limit'
           : ['mailbox_changed', 'membership_changed'].includes(info.category) ? 'changed' : 'read_failed';
         return { status: 'unavailable', reason };
@@ -226,23 +226,15 @@ async function readHistory(client: Jmap, range: { from: number; to: number }, im
   const ids = [...new Set([...archive.keys(), ...trash.keys()])];
   let usable = 0, ambiguous = 0, missing = 0;
   const entries: z.infer<typeof snapshot>['entries'] = [];
-  function earliest(copies: CompletionCopy[] | undefined, received: number) {
-    let saved = Infinity;
-    for (const copy of copies ?? []) {
-      if (copy.internal === Math.floor(received / 1000) * 1000 && copy.saved !== undefined &&
-        copy.saved > received && copy.saved + 1000 <= checkedAt) saved = Math.min(saved, copy.saved);
-    }
-    return Number.isFinite(saved) ? saved : undefined;
-  }
   for (let offset = 0; offset < ids.length; offset += 400) {
     const reads = [];
     for (let start = offset; start < Math.min(ids.length, offset + 400); start += 50) {
       const batch = ids.slice(start, start + 50);
       reads.push((async () => {
-        try { return await receipts(client, batch); }
+        try { return await historyReceipts(client, batch); }
         catch (error) {
-          if (!retryable.has(failure(error).category) || imap.signal.aborted) throw error;
-          return receipts(client, batch);
+          if (!retryableHistoryFailures.has(historyFailure(error).category) || imap.signal.aborted) throw error;
+          return historyReceipts(client, batch);
         }
       })());
     }
@@ -255,7 +247,9 @@ async function readHistory(client: Jmap, range: { from: number; to: number }, im
         }
         const received = Date.parse(row.receivedAt);
         if (!Number.isFinite(received)) reject('completion_history_receipts', 'invalid_response');
-        const { savedAt, role } = firstCompletion({ archive: earliest(a, received), trash: earliest(t, received) }, Boolean(a), Boolean(t));
+        const { savedAt, role } = firstCompletion({
+          archive: earliestVerifiedSave(a, received, checkedAt), trash: earliestVerifiedSave(t, received, checkedAt),
+        }, Boolean(a), Boolean(t));
         if (savedAt === undefined) {
           if (a?.some(copy => copy.saved !== undefined) || t?.some(copy => copy.saved !== undefined)) ambiguous++;
           else missing++;
@@ -277,36 +271,32 @@ async function readHistory(client: Jmap, range: { from: number; to: number }, im
 
 type JobResult = z.infer<typeof history>;
 
-export function completionHistoryJobs() {
-  let current: { job: string; request: string; expiresAt: number; controller: AbortController;
-    result: JobResult | undefined; running: Promise<void> } | undefined;
+export function historyJobs<Result>(reusable: (result: Result) => boolean) {
+  type Job = { job: string; request: string; expiresAt: number; controller: AbortController;
+    result?: Result | { status: 'unavailable'; reason: 'read_failed' }; running: Promise<void>; reusable: boolean };
+  let current: Job | undefined;
 
-  function start(request: string, read: (signal: AbortSignal) => Promise<JobResult>):
+  function start(request: string, read: (signal: AbortSignal) => Promise<Result>):
     z.infer<typeof inboxZeroCompletionContract.inboxZeroCompletionHistoryStart.output> {
     if (current && current.expiresAt > Date.now()) {
-      if (!current.result || (current.request === request && current.result.status === 'verified')) {
+      if (!current.result || (current.request === request && current.reusable)) {
         return current.request === request ? { status: 'started', job: current.job } : { status: 'unavailable', reason: 'changed' };
       }
     }
     const job = randomUUID();
     const controller = new AbortController();
-    const entry = { job, request, controller, expiresAt: Infinity, result: undefined as JobResult | undefined,
-      running: Promise.resolve() };
+    const entry: Job = { job, request, controller, expiresAt: Infinity, running: Promise.resolve(), reusable: false };
     current = entry;
     entry.running = Promise.resolve().then(() => read(AbortSignal.any([controller.signal, AbortSignal.timeout(230_000)])))
-      .then(result => { entry.result = result; }, () => { entry.result = { status: 'unavailable', reason: 'read_failed' }; })
+      .then(result => { entry.result = result; entry.reusable = reusable(result); },
+        () => { entry.result = { status: 'unavailable', reason: 'read_failed' }; })
       .finally(() => { entry.expiresAt = Date.now() + 5 * 60_000; });
     return { status: 'started', job };
   }
 
-  function page(job: string, offset: number): z.infer<typeof historyJobState> {
-    if (current?.job !== job || current.expiresAt <= Date.now()) return { status: 'unavailable', reason: 'changed' };
-    const result = current.result;
-    if (!result) return { status: 'running' };
-    if (result.status === 'unavailable') return result;
-    const { entries, status: _, ...evidence } = result;
-    if (offset > entries.length) return { status: 'unavailable', reason: 'read_failed' };
-    return { status: 'page', ...evidence, offset, total: entries.length, entries: entries.slice(offset, offset + 1000) };
+  function read(job: string) {
+    if (current?.job !== job || current.expiresAt <= Date.now()) return { status: 'unavailable', reason: 'changed' } as const;
+    return current.result ?? { status: 'running' } as const;
   }
 
   async function cancel(job?: string) {
@@ -317,5 +307,16 @@ export function completionHistoryJobs() {
     if (current === entry) current = undefined;
   }
 
-  return { start, page, cancel };
+  return { start, read, cancel };
+}
+
+export function completionHistoryJobs() {
+  const { start, read, cancel } = historyJobs<JobResult>(result => result.status === 'verified');
+  return { start, cancel, page(job: string, offset: number): z.infer<typeof historyJobState> {
+    const result = read(job);
+    if (result.status !== 'verified') return result;
+    const { entries, status: _, ...evidence } = result;
+    if (offset > entries.length) return { status: 'unavailable', reason: 'read_failed' };
+    return { status: 'page', ...evidence, offset, total: entries.length, entries: entries.slice(offset, offset + 1000) };
+  } };
 }

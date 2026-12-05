@@ -90,8 +90,16 @@ function readCopy(line: string) {
 
 export type CompletionCopy = Pick<ReturnType<typeof readCopy>, 'saved' | 'internal'>;
 export const completionCopyLimit = 50_000;
+export function earliestVerifiedSave(copies: CompletionCopy[] | undefined, received: number, checkedAt: number) {
+  let saved = Infinity;
+  for (const copy of copies ?? []) {
+    if (copy.internal === Math.floor(received / 1000) * 1000 && copy.saved !== undefined &&
+      copy.saved > received && copy.saved + 1000 <= checkedAt) saved = Math.min(saved, copy.saved);
+  }
+  return Number.isFinite(saved) ? saved : undefined;
+}
 type ArchiveReader = {
-  scan: () => Promise<{ copies: Map<string, CompletionCopy[]>; deleted: number }>;
+  scan: () => Promise<{ copies: Map<string, CompletionCopy[]>; deleted: number; deletedIds: Set<string> }>;
   search: (keys: string, limit?: number) => Promise<string[]>;
   readCopies: (uids: string[], requireUndeleted?: boolean) => Promise<ReturnType<typeof readCopy>[]>;
 };
@@ -168,6 +176,7 @@ async function examineArchive<T>(options: ArchiveAccess, timeout: number, open: 
         const snapshot = completionSnapshot(selected);
         if (snapshot.count > completionCopyLimit) throw new ImapError('read_failed', stage, 'coverage_limit');
         const copies = new Map<string, CompletionCopy[]>();
+        const deletedIds = new Set<string>();
         let lastUid = 0;
         let deleted = 0;
         for (let start = 1; start <= snapshot.count; start += 100) {
@@ -189,7 +198,11 @@ async function examineArchive<T>(options: ArchiveAccess, timeout: number, open: 
               throw new ImapError('read_failed', stage, 'mailbox_changed');
             }
             lastUid = uid;
-            if (row.deleted) { deleted++; continue; }
+            if (row.deleted) {
+              deleted++;
+              deletedIds.add(row.email);
+              continue;
+            }
             const group = copies.get(row.email) ?? [];
             group.push({ saved: row.saved, internal: row.internal });
             copies.set(row.email, group);
@@ -200,7 +213,7 @@ async function examineArchive<T>(options: ArchiveAccess, timeout: number, open: 
           snapshot.uidNext !== final.uidNext || snapshot.modseq !== final.modseq) {
           throw new ImapError('read_failed', 'completion_imap_confirm', 'mailbox_changed');
         }
-        return { copies, deleted };
+        return { copies, deleted, deletedIds };
       },
       async search(keys, limit = maxCopiesPerBatch) {
       stage = 'archive_imap_search';
@@ -334,7 +347,7 @@ function completionSnapshot(lines: string[]) {
   const count = Number(single(/^\* (0|[1-9]\d{0,9}) EXISTS$/i));
   const uidValidity = Number(single(/^\* OK \[UIDVALIDITY ([1-9]\d{0,9})\](?: |$)/i));
   const uidNext = Number(single(/^\* OK \[UIDNEXT ([1-9]\d{0,9})\](?: |$)/i));
-  const modseq = single(/^\* OK \[HIGHESTMODSEQ ([0-9]{1,20})\](?: |$)/i);
+  const modseq = single(/^\* OK \[HIGHESTMODSEQ ([1-9][0-9]{0,19})\](?: |$)/i);
   if (uidValidity > 0xffffffff || uidNext > 0xffffffff) {
     throw new ImapError('read_failed', 'completion_imap_snapshot', 'snapshot_unverified');
   }

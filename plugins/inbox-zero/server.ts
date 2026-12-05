@@ -110,7 +110,7 @@ export default async function inboxZero(bb: BbPluginApi) {
     return scope && rulesFolder && logFolder ? { vaultId: scope.vaultId, rulesFolder, logFolder } : null;
   });
   const history = registerFolderHistory(bb);
-  const completion = registerCompletion(bb, history.sources);
+  const completion = registerCompletion(bb, history);
   registerMailFlow(bb, history.sources, completion);
 
   async function readOrSave(changes: Partial<z.infer<typeof config>>, folderOnly = false) {

@@ -222,7 +222,7 @@ test('matches each reading to its own earlier sample, skipping only that folderâ
   const latest = chartRow(7 * day, { Inbox: 52, Feed: 5, Paperwork: 80 });
   assert.deepEqual(compare(pinned, 'Inbox'), { capturedAt: capturedAt - 8 * day, count: 75, delta: -15 });
   assert.deepEqual(compare(latest, 'Inbox'), { capturedAt: capturedAt - 3 * day, count: 68, delta: -16 });
-  assert.deepEqual(compare(pinned, 'Archive'), { capturedAt: capturedAt - 9 * day, count: 20_010, delta: 40 });
+  assert.deepEqual(compare(pinned, 'Archive'), { capturedAt: capturedAt - 9 * day, count: 20_010, delta: 40, archiveEstimated: true });
   assert.deepEqual(compare(pinned, 'Feed'), { capturedAt: capturedAt - 8 * day, count: 0, delta: 0 });
   assert.deepEqual(compare(latest, 'Feed'), { capturedAt: capturedAt - 8 * day, count: 0, delta: 5 });
   assert.equal(compare(latest, 'Screener'), undefined);
