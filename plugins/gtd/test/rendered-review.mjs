@@ -214,7 +214,7 @@ try {
       { line: 2, text: 'Book the room', status: 'done', complete: true },
       { line: 3, text: 'Pack the tools', status: 'todo', complete: false },
     ];
-    let refuseAction = false, failProjectActions = false, releaseProjectName;
+    let refuseAction = false, rejectActionSave = false, failProjectActions = false, releaseProjectName;
     let conversionRequests = 0, removedAction;
     const conversionUndo = 'd4b5ed18-7bf0-42f4-9983-e6f06e9ac119';
     const firstThreadTitle = () => mode === 'area-relationship-review' && reviewCreations.length > 1
@@ -483,10 +483,12 @@ try {
           { state: 'invalid_section' } : { state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People', relationships };
       }
       if (method === 'changeNoteAction') {
+        assert.match(input.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         const projectActions = mode === 'project-actions-list' || mode === 'action-contexts';
         assert.equal(input.kind, projectActions ? 'project' : 'area');
         assert.equal(input.id, projectActions ? projectId : 'Areas/Learning.md');
-        if (refuseAction) result = { outcome: 'not_saved', reason: 'changed' };
+        if (rejectActionSave) result = { outcome: 'not_saved' };
+        else if (refuseAction) result = { outcome: 'not_saved', reason: 'changed' };
         else {
           const { change } = input;
           const previousStatus = areaActions.find(action => action.line === change.line)?.status;
@@ -1560,6 +1562,11 @@ try {
       assert.equal(await draft.inputValue(), 'Check the supplies');
       await draft.focus();
       await page.screenshot({ path: join(artifacts, `area-actions-add-${width}.png`) });
+      rejectActionSave = true;
+      await draft.press('Enter');
+      await actions.getByRole('alert').getByText('Could not save the action. Check the TODO section in Obsidian.').waitFor();
+      assert.equal(await draft.inputValue(), 'Check the supplies');
+      rejectActionSave = false;
       refuseAction = true;
       await draft.press('Enter');
       await actions.getByRole('alert').getByText(/Area note changed/).waitFor();

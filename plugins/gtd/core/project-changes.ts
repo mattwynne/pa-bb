@@ -1,5 +1,5 @@
 import { posix } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { noteEvidence, ObsidianBackend, readVaultInventory, relativeFolder, vaultOptions, type ProjectEvidence } from '../adapters/obsidian.ts';
@@ -9,6 +9,7 @@ import { projectActionInput, projectName, reference } from '../contract.ts';
 import { noteSaveReceipt } from '../contract.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from './project-emoji.ts';
+import { noteOperationId as operationId } from './operation-id.ts';
 
 export const changeNames = [
   'gtd_browse_area_targets',
@@ -36,10 +37,6 @@ function localFieldHash(value: unknown) {
   return createHash('sha256').update(JSON.stringify({ value })).digest('hex');
 }
 const planLifetime = 7 * 86400000;
-function operationId(now = Date.now()) {
-  const time = now.toString(16).padStart(12, '0');
-  return `${time.slice(0, 8)}-${time.slice(8)}-7${randomUUID().slice(15)}`;
-}
 export const browseInput = z
   .object({ folder: relativeFolder.optional(), offset: z.number().int().min(0).max(5000).optional() })
   .strict();

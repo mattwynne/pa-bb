@@ -189,12 +189,18 @@ test('GTD creation and conversion return the final ID and retain save and undo b
   });
   assert.deepEqual(areaCreated, { state: 'created', id: 'Projects/🅿️ Check road signs.md' });
   const convert = { source, id: f.action.id, kind: 'area', line: 1, version: digest(f.action.original), name: 'Renew parking permit' };
-  const result = await f.tool('gtd_create_project_from_action', { ...convert, operationId: randomUUID() });
+  const result = await f.tool('gtd_create_project_from_action', convert);
   assert.equal(result.state, 'converted');
   assert.equal(result.id, 'Projects/🅿️ Renew parking permit.md');
   assert.equal(f.action.read().trim(), '');
-  assert.deepEqual(await f.tool('gtd_restore_converted_action', { undoToken: result.undoToken, operationId: randomUUID() }), { state: 'restored' });
+  assert.deepEqual(await f.tool('gtd_restore_converted_action', { undoToken: result.undoToken }), { state: 'restored' });
   assert.equal(f.action.read(), f.action.original);
+  const created = f.history.find(row => row.method === 'createNote' && row.input.path === 'Projects/Renew parking permit.md');
+  const actionWrites = f.history.filter(row => row.method === 'writeNoteSection');
+  assert.equal(actionWrites.length, 2);
+  for (const write of [created, ...actionWrites]) {
+    assert.match(write?.input.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
   assert.deepEqual(await f.tool('gtd_create_project_from_action', { ...convert, operationId: randomUUID() }), { state: 'exists' });
 });
 

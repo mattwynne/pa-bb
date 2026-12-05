@@ -41,6 +41,36 @@ test('uncertain reply persists operation identity across restart and inspection 
   const restarted = new Obsidian(catalog, files, new MarkdownNotes(), state, randomUUID, Date.now, () => {}); await restarted.start();
   const status = await restarted.status({ vaultId: 'one', path: 'Launch.md' }); assert.equal(status.receipts.length, 1); assert.equal(status.uncertainOperations.length, 0); assert.equal(files.notes.get('one/Launch.md')?.match(/Once/g)?.length, 1);
 });
+test('checked section saves distinguish a rejected write from a lost reply', async () => {
+  const { service, files, state, logs } = await setup();
+  const target = { vaultId: 'one', path: 'Tasks.md', heading: 'TODO' };
+  const original = '## TODO\n\n- [ ] Send outline\n';
+  files.notes.set('one/Tasks.md', original);
+  const before = await service.readNoteSection(target);
+  const change = { ...target, expectedHash: before.hash, text: '- [/] Send outline\n' };
+  const rejectedId = randomUUID();
+  const commit = files.commit.bind(files);
+  files.commit = async input => {
+    assert.equal(input.operationId, rejectedId);
+    throw new VaultError('invalid_path', 'private-path-sentinel');
+  };
+  assert.deepEqual(await service.writeNoteSection({ ...change, operationId: rejectedId }),
+    { operationId: rejectedId, outcome: 'not_saved' });
+  assert.equal(files.notes.get('one/Tasks.md'), original);
+  assert.equal(state.value.pending?.length, 0);
+  const lostReplyId = randomUUID();
+  files.commit = async input => {
+    assert.equal(input.operationId, lostReplyId);
+    await commit(input);
+    throw new VaultError('uncertain', 'private-reply-sentinel');
+  };
+  assert.deepEqual(await service.writeNoteSection({ ...change, operationId: lostReplyId }),
+    { operationId: lostReplyId, outcome: 'uncertain' });
+  assert.deepEqual(state.value.pending?.map(row => row.operationId), [lostReplyId]);
+  assert.equal((await service.status({ ...target, operationId: lostReplyId })).receipts[0]?.operationId, lostReplyId);
+  assert.match(files.notes.get('one/Tasks.md')!, /- \[\/\] Send outline/);
+  assert.deepEqual(logs, ['rpc invalid_path', 'rpc uncertain']);
+});
 test('removal during a pending read discards late content and revokes receipt access', async () => {
   const { service, files } = await setup(); const entered = gate(); const release = gate(); const read = files.read.bind(files);
   files.read = async (...args) => { const result = await read(...args); entered.resolve(); await release.promise; return result; };

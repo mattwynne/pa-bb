@@ -16,6 +16,8 @@ test('the Actions view reads active projects and Areas and preserves context suf
   const sections = new Map([[project.id, section], [area, '- [/] Replace the filter']]);
   const hash = 'a'.repeat(64);
   const attempted: string[] = [];
+  let savedOperationId: string | undefined;
+  let rejectSave = false;
   let failArea = false;
   let limitProject = false;
   const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Life' }, sdk: { plugins: {
@@ -47,6 +49,8 @@ test('the Actions view reads active projects and Areas and preserves context suf
       }
       assert.equal(method, 'writeNoteSection');
       assert.equal(input.expectedHash, hash);
+      savedOperationId = input.operationId;
+      if (rejectSave) return { operationId: input.operationId, outcome: 'not_saved' };
       sections.set(input.path, input.text);
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
     },
@@ -124,6 +128,10 @@ test('the Actions view reads active projects and Areas and preserves context suf
     const edit = (fields: object) => harness.behavior.callRpc('changeNoteAction', {
       ...project, operationId: randomUUID(), change: { operation: 'edit', line: 3, version: hash, ...fields },
     });
+    rejectSave = true;
+    assert.deepEqual(await edit({ text: 'Measure the oak' }), { outcome: 'not_saved' });
+    assert.equal(sections.get(project.id), section);
+    rejectSave = false;
     await edit({ text: 'Measure the oak' });
     assert.match(sections.get(project.id)!, /\[\/\] Measure the oak \[\[Contexts\/Deep Work\]\]/);
     assert.match(sections.get(project.id)!, /^- \[X\] Buy timber/);
@@ -134,8 +142,10 @@ test('the Actions view reads active projects and Areas and preserves context suf
     assert.match(sections.get(project.id)!, /\[x\] Measure the oak \[\[Contexts\/Deep Work\]\] \[\[Contexts\/Anna\]\]/);
     assert.deepEqual((await browse()).actions.filter(action => action.next).map(action => splitActionContexts(action.text).body),
       ['Pick up the tools', 'Replace the filter']);
-    await agentRead('gtd_edit_action', { ...project, line: 3, version: hash,
+    const edited = await agentRead('gtd_edit_action', { ...project, line: 3, version: hash,
       text: 'Measure the oak [[Contexts/Deep Work]] [[Contexts/Anna]]', contexts: [] });
+    assert.match(edited.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(edited.operationId, savedOperationId);
     assert.equal(sections.get(project.id)!.split('\n')[2], '- [x] Measure the oak');
     await harness.behavior.callRpc('changeNoteAction', { ...project, operationId: randomUUID(),
       change: { operation: 'add', text: 'Bring a tape measure', contexts: ['Errands', 'Anna'] } });

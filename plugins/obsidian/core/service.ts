@@ -748,6 +748,8 @@ export class Obsidian {
         return { operationId, outcome: 'not_saved' as const };
       if (error instanceof VaultError && error.category === 'conflict')
         return { operationId, outcome: 'not_saved' as const, reason: 'changed' as const };
+      if (error instanceof VaultError && error.category === 'invalid_path')
+        return { operationId, outcome: 'not_saved' as const };
       if (error instanceof VaultError && ['invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit'].includes(error.category))
         return { operationId, outcome: 'not_saved' as const, reason: 'invalid_section' as const };
       return { operationId, outcome: started ? 'uncertain' as const : 'not_saved' as const };

@@ -224,17 +224,21 @@ export const rpcContract = defineRpcContract({
     ]),
   },
   createProjectFromAction: {
-    input: versionedAction.extend({ name: projectName, operationId: z.uuid() }),
+    input: versionedAction.extend({ name: projectName, operationId: z.uuid().optional() }),
     output: z.discriminatedUnion('state', [
       z.object({ state: z.literal('converted'), ...createdProject, undoToken: z.uuid() }).strict(),
       z.object({ state: z.literal('action_kept'), ...createdProject }).strict(),
       z.object({ state: z.literal('removal_unconfirmed'), ...createdProject, operationId: z.uuid() }).strict(),
-      z.object({ state: z.enum(['changed', 'has_details', 'no_area', 'exists', 'blocked', 'uncertain']) }).strict(),
+      z.object({ state: z.literal('uncertain'), operationId: z.uuid() }).strict(),
+      z.object({ state: z.enum(['changed', 'has_details', 'no_area', 'exists', 'blocked']) }).strict(),
     ]),
   },
   undoActionProjectRemoval: {
-    input: z.object({ undoToken: z.uuid(), operationId: z.uuid() }).strict(),
-    output: z.object({ state: z.enum(['restored', 'changed', 'unavailable', 'uncertain']) }).strict(),
+    input: z.object({ undoToken: z.uuid(), operationId: z.uuid().optional() }).strict(),
+    output: z.discriminatedUnion('state', [
+      z.object({ state: z.literal('uncertain'), operationId: z.uuid() }).strict(),
+      z.object({ state: z.enum(['restored', 'changed', 'unavailable']) }).strict(),
+    ]),
   },
   readAreaActions: { input: reference, output: actionsSnapshot },
   changeAreaAction: { input: areaActionInput, output: actionChangeResult },

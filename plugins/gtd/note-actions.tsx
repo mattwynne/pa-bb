@@ -10,6 +10,7 @@ import { ContextPicker, useContexts } from './context-controls.tsx';
 import { ActionText } from './action-text.tsx';
 import { useActionPeople } from './action-people.ts';
 import { actionContexts, splitActionContexts, withActionContexts } from './core/contexts.ts';
+import { noteOperationId } from './core/operation-id.ts';
 
 type Snapshot = z.output<typeof rpcContract.readNoteActions.output>;
 type Change = z.input<typeof rpcContract.changeNoteAction.input>['change'];
@@ -117,7 +118,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
     setPending(true);
     setError('');
     setNotice('');
-    const operationId = crypto.randomUUID();
+    const operationId = noteOperationId();
     try {
       const result = await client.current.call('changeNoteAction', { kind, source, id, change, operationId });
       if (result.outcome === 'saved_locally_pending_sync' || result.outcome === 'unchanged') {
@@ -240,7 +241,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
     if (!mounted.current) return;
     saving.current = true;
     setPending(true);
-    const operationId = crypto.randomUUID();
+    const operationId = noteOperationId();
     void client.current.call('undoActionProjectRemoval', { undoToken, operationId }).catch(() => ({ state: 'uncertain' } as const))
       .then(result => {
         if (result.state === 'restored') toast.success('Action restored');
@@ -262,7 +263,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
     saving.current = true;
     setPending(true);
     setProjectError('');
-    const operationId = crypto.randomUUID();
+    const operationId = noteOperationId();
     const result = await client.current.call('createProjectFromAction', { kind, source, id, line, version, name, operationId })
       .catch(() => ({ state: 'uncertain' } as const));
     saving.current = false;

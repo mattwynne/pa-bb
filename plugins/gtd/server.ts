@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
+import { noteOperationId } from './core/operation-id.ts';
 import { nameActionProject } from './core/action-project-name.ts';
 import { leadingEmoji, type askGtdHelper } from './core/project-emoji.ts';
 import { actionBrowseSurfaces, actionBrowseToolNames, actionCommands, registerActionTools } from './core/action-tools.ts';
@@ -588,21 +589,25 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         }
         const ensureCurrent = () => currentCreationScope(selection.key, signal);
         const conversion = await renames.withAreas(input.source, areaIds, async (): Promise<z.output<ActionProjectConversion['output']>> => {
+          const createOperationId = input.operationId ?? noteOperationId();
           const result = await backend.createProject({
-            source: input.source, areaIds, name: input.name, operationId: input.operationId,
+            source: input.source, areaIds, name: input.name, operationId: createOperationId,
           }, signal, async () => {
             if ((await backend.readActions(input, signal)).hash !== hash) throw new ActionChangedError();
             await ensureCurrent();
           });
-          if (result.state === 'uncertain' || result.state === 'blocked')
-            diagnose('action_project_create', result.state === 'uncertain' ? 'uncertain' : 'not_saved');
-          if (result.state === 'uncertain') invalidate();
+          if (result.state === 'uncertain') {
+            diagnose('action_project_create', 'uncertain');
+            invalidate();
+            return { state: 'uncertain', operationId: createOperationId };
+          }
+          if (result.state === 'blocked') diagnose('action_project_create', 'not_saved');
           if (result.state !== 'created') return { state: result.state };
 
           let operationId: string | undefined;
           try {
             await ensureCurrent();
-            operationId = randomUUID();
+            operationId = noteOperationId();
             const receipt = await backend.writeActions(input, { text: prepared.text, expectedHash: hash, operationId }, signal);
             if (receipt.operationId !== operationId || receipt.outcome === 'uncertain') throw new GtdError('source_unavailable');
             if (receipt.outcome === 'saved_locally_pending_sync') {
@@ -636,7 +641,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         return { state: 'blocked' };
       }
     });
-  const undoActionProjectRemoval = ({ undoToken, operationId }: z.output<ActionProjectUndo['input']>, signal: AbortSignal) =>
+  const undoActionProjectRemoval = ({ undoToken, operationId = noteOperationId() }: z.output<ActionProjectUndo['input']>, signal: AbortSignal) =>
     withWrite(async (): Promise<z.output<ActionProjectUndo['output']>> => {
       const undo = actionRemovals.get(undoToken);
       actionRemovals.delete(undoToken);
@@ -658,7 +663,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         return { state: receipt.reason === 'changed' ? 'changed' : 'unavailable' };
       } catch (error) {
         diagnose('actions_write', writing ? 'uncertain' : safeError(error, signal).code);
-        return { state: writing ? 'uncertain' : 'unavailable' };
+        return writing ? { state: 'uncertain', operationId } : { state: 'unavailable' };
       }
     });
   const readActions = async (input: ActionTarget, signal: AbortSignal) => {
@@ -697,7 +702,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         if (updated.text.length > standardTextLimit) return { outcome: 'not_saved', reason: 'invalid_section' } as const;
         if ((await configured(folder)).key !== selection.key) throw new GtdError('source_unavailable');
         if (closing || signal.aborted) throw new GtdError('cancelled');
-        operationId = requestId ?? randomUUID();
+        operationId = requestId ?? noteOperationId();
         const result = await backend.writeActions(input, { text: updated.text, expectedHash: hash, operationId }, signal);
         if (result.operationId !== operationId) throw new GtdError('source_unavailable');
         if (result.outcome !== 'saved_locally_pending_sync') diagnose('actions_write', result.reason ?? result.outcome);
@@ -724,7 +729,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     try {
       const result = await actionPorts.change({ ...input, ...change }, signal, operationId, offerUndo);
       const { outcome } = result;
-      if (outcome === 'not_saved') return { outcome, reason: result.reason === 'nested_actions' || result.reason === 'busy' ? 'unavailable' : result.reason };
+      if (outcome === 'not_saved') {
+        const { reason } = result;
+        return reason ? { outcome, reason: reason === 'nested_actions' || reason === 'busy' ? 'unavailable' : reason } : { outcome };
+      }
       if (outcome === 'saved_locally_pending_sync' && 'completionVersion' in result && result.completionVersion)
         return { outcome, completionVersion: result.completionVersion,
           ...(result.previousStatus === 'in_progress' ? { previousStatus: result.previousStatus } : {}) };
@@ -1268,9 +1276,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   registerActionWorkflow(actionWorkflowNames[1], rpcContract.suggestActionProjectName.input,
     `Suggest a project name from a selected action. ${versionedTarget} No note is changed.`, suggestActionProjectName);
   registerActionWorkflow(actionWorkflowNames[2], rpcContract.createProjectFromAction.input,
-    `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name and a fresh operation UUID. Inspect any unconfirmed outcome before retrying.`, createProjectFromAction);
+    `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.`, createProjectFromAction);
   registerActionWorkflow(actionWorkflowNames[3], rpcContract.undoActionProjectRemoval.input,
-    'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token and a fresh operation UUID. Restoring the action keeps the new project.', undoActionProjectRemoval);
+    'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.', undoActionProjectRemoval);
   const createProjectNoteTool = 'gtd_create_project_note';
   const prefixEmojiTool = 'gtd_prefix_project_emoji';
   const runPrefix = (input: z.infer<typeof reference>, signal: AbortSignal) => withWrite(async () => {
