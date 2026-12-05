@@ -5,7 +5,6 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc, gtdTarget } from './deck-contract.ts';
-import { unavailableBodyDetail } from './deck-contract.ts';
 
 export type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['conversations'][number];
 type Card = NonNullable<Row['card']>;
@@ -37,26 +36,12 @@ function Sender({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Card
   </div>;
 }
 
-export function Email({ mail, sender }: { mail: NonNullable<Row['mail']>; sender?: Card['sender'] }) {
+/** Sender, the agent's quote of the relevant lines, and the original. Review does not read the body itself. */
+export function Email({ mail, sender, excerpt }: { mail: NonNullable<Row['mail']>; sender?: Card['sender']; excerpt?: string }) {
   return <>
     <Sender mail={mail} sender={sender} />
-    {mail.message.partial && <p className="deck-muted">Partial email excerpt. Open the original for the full message.</p>}
-    {mail.bodyUnavailable && <p className="deck-muted">{unavailableBodyDetail[mail.bodyUnavailable]}</p>}
-    {mail.message.excerpt && <blockquote>{mail.message.excerpt}</blockquote>}
-    <div className="deck-mail-links">
-      <UrlLink href={mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
-      {mail.total > 1 && <details>
-        <summary>{mail.total} messages in this conversation</summary>
-        {mail.incomplete && <p className="deck-muted">Some messages are only available in Fastmail.</p>}
-        <ul className="deck-thread-context">
-          {mail.context.map(message => <li key={message.id}>
-            <UrlLink href={message.url} target="_blank" rel="noreferrer">{message.subject || '(No subject)'}</UrlLink>
-            {message.partial && <p className="deck-muted">Partial email excerpt</p>}
-            {message.excerpt && <p>{message.excerpt}</p>}
-          </li>)}
-        </ul>
-      </details>}
-    </div>
+    {excerpt && <blockquote className="deck-excerpt">{excerpt}</blockquote>}
+    <UrlLink href={mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
   </>;
 }
 
@@ -94,7 +79,7 @@ export function ReviewCard({ row, selected, select, busy, apply, skip }: {
     : [...selected, item.id]);
   const draft = card.items.find(item => item.preview && isOn(item));
   return <>
-    <Email mail={row.mail} sender={card.sender} />
+    <Email mail={row.mail} sender={card.sender} excerpt={card.excerpt} />
     {(card.area || card.project) && <div className="deck-mentions" aria-label="GTD" role="group">
       {card.area && <GtdMention target={card.area} />}
       {card.project && <GtdMention target={card.project} />}

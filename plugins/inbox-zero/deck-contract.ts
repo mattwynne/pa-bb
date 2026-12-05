@@ -69,6 +69,8 @@ export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'corres
 
 export const proposal = z.strictObject({
   context: instruction.max(1100),
+  excerpt: z.string().trim().min(1).max(600).optional()
+    .describe('A short verbatim quote of the most relevant lines of the sender’s message. Skip forward headers, signatures and quoted history.'),
   sender: z.strictObject({ address: z.email().max(320), name: singleLine.optional(),
     avatar: z.string().max(100000).regex(/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/).optional(),
   }).optional(),
@@ -80,22 +82,13 @@ export const proposal = z.strictObject({
 'Propose each item type at most once, and include the action with a reply draft.');
 export type Proposal = z.infer<typeof proposal>;
 
-export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit', 'no_readable_body']);
-export const unavailableBodyDetail: Record<z.infer<typeof bodyUnavailable>, string> = {
-  no_visible_html: 'Fastmail returned HTML with no readable text. Open the original to review it.',
-  incomplete_html: 'Fastmail returned incomplete HTML with no readable excerpt. Open the original to review it.',
-  body_fetch_limit: 'The Fastmail body exceeded the download limit. Open the original to review it.',
-  text_limit: 'The email body exceeded the review text limit. Open the original to review it.',
-  no_readable_body: 'Fastmail returned no readable text for this email. Open the original to review it.',
-};
+// Reasons Fastmail gives when it cannot read a body as text. Standing rules use them; cards do not read bodies.
+export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit', 'body_parts_limit', 'no_readable_body']);
 const message = z.object({
   id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }),
-  excerpt: z.string().max(600), partial: z.literal(true).optional(),
 });
-export const mailCard = z.object({
-  message, sender: z.email().optional(), total: z.number().int().positive(),
-  context: z.array(message).max(12), incomplete: z.boolean(), bodyUnavailable: bodyUnavailable.optional(),
-});
+/** Card metadata. The quote comes from the preparing agent's excerpt. */
+export const mailCard = z.object({ message, sender: z.email().optional() });
 
 export const itemStatus = z.enum(['done', 'needs_you', 'not_run']);
 const preparedItem = z.object({
@@ -113,7 +106,7 @@ const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   mail: mailCard.optional(), revision: id.optional(),
-  card: z.object({ context: z.string(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
+  card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
     items: z.array(preparedItem) }).optional(),
   notice: z.string().max(300).optional(), detail: z.string().max(300).optional(), result: result.optional(),
 });

@@ -21,6 +21,8 @@ function statusLine(session: Session, current: Row | undefined): { text: string;
   if (phase === 'switching') return { text: 'Finishing the current write before switching mailboxes…', working: true };
   if (phase === 'clear') return { text: folder + ' is clear. Review checks for new mail when you open it again.', working: false };
   if (current) return { text: has('applying') ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.', working: has('applying') };
+  // The panel shows the email whose card is being prepared.
+  if (waitingRow(session)) return { text: 'Preparing this card…', working: true };
   if (has('rules')) return { text: 'Loading standing rules…', working: true };
   if (has('applying')) return { text: 'Applying your decision…', working: true };
   if (has('screening')) return { text: 'Screening emails with your standing rules…', working: true };
@@ -229,9 +231,12 @@ function ReviewPanel() {
   </main>;
 }
 
+const waitingRow = (session: Session) => session.phase === 'active'
+  ? session.conversations.find(row => ['screening', 'preparing'].includes(row.status) && row.mail) : undefined;
+
 function WaitingEmail({ session }: { session: Session }) {
   // Show the email whose card is being prepared, so waiting has context.
-  const next = session.conversations.find(row => ['screening', 'preparing'].includes(row.status) && row.mail);
+  const next = waitingRow(session);
   if (!next?.mail) return null;
   return <section aria-label="Next email" className="deck-conversation deck-card deck-pending">
     <h2><bdi>{next.subject || '(No subject)'}</bdi></h2>

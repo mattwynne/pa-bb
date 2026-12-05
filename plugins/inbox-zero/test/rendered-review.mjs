@@ -43,6 +43,7 @@ const example = index => ({
     'The Area already coordinates the volunteer team. The venue still needs a project.',
     'The project note confirms that volunteers arrive at 9:30 and use the loading entrance.',
   ][index - 1],
+  excerpt: 'Can you confirm the details for our visit?',
   sender: fixtures.sender, area, ...(index === 2 ? {} : { project }),
   items: [
     ...(index === 2 ? [{ type: 'project', area, title: nextProject.title, expectedId: nextProject.id }] : []),
@@ -60,26 +61,31 @@ async function checkStates({ page, base, artifacts }) {
   const status = page.locator('.deck-activity');
   const id = randomUUID();
   const mail = (subject, extra = {}) => ({ message: { id: 'M' + subject.length, subject, receivedAt: '2026-12-04T17:00:00Z',
-    url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=12345678', excerpt: extra.excerpt ?? '' }, sender: extra.sender ?? 'news@club.example',
-    total: 1, context: [], incomplete: false, ...(extra.bodyUnavailable ? { bodyUnavailable: extra.bodyUnavailable } : {}) });
+    url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=12345678' }, sender: extra.sender ?? 'news@club.example' });
   const row = (conversationId, subject, rest) => ({ conversationId, subject, emailCount: 1, ...rest });
   const item = (index, type, label, detail, rest = {}) => ({ id: 'i' + index, type, label, detail, recommended: true, available: true, ...rest });
   const cards = {
-    newsletter: row('Ta', 'Club news: December', { status: 'ready', revision: randomUUID(), mail: mail('Club news: December', { bodyUnavailable: 'no_visible_html' }),
-      card: { context: 'A monthly newsletter you have never opened. The list offers one-click unsubscribe.', items: [
+    newsletter: row('Ta', 'Club news: December', { status: 'ready', revision: randomUUID(), mail: mail('Club news: December'),
+      card: { context: 'A monthly newsletter you have never opened. The list offers one-click unsubscribe.',
+        excerpt: 'December news: the winter social, new route maps and the AGM date.', items: [
         item(0, 'unsubscribe', 'Unsubscribe', 'Club news · One-click unsubscribe')] } }),
     trip: row('Tb', 'Museum trip moved to 11:00', { status: 'ready', revision: randomUUID(),
-      mail: mail('Museum trip moved to 11:00', { sender: 'office@school.example', excerpt: 'The museum trip on Thursday now starts at 11:00 instead of 10:00.' }),
-      card: { context: 'The school moved Thursday’s museum trip. It is already in the Family calendar and the **School trips** project.', project,
+      mail: mail('Museum trip moved to 11:00', { sender: 'office@school.example' }),
+      card: { excerpt: 'The museum trip on Thursday now starts at 11:00 instead of 10:00.', context: 'The school moved Thursday’s museum trip. It is already in the Family calendar and the **School trips** project.', project,
         items: [item(0, 'event', 'Change event to 11:00', 'Museum trip · Thu, Dec 10, 10:00 → 11:00 · Family'),
           item(1, 'action', 'Add GTD action', 'Pack lunch for the 11:00 start · In ' + project.title + ' · Due 2026-12-09'),
           item(2, 'correspondence', 'Link conversation to project', project.title + ' · GTD correspondence'),
           item(3, 'contact', 'Add sender to Fastmail Contacts', 'office@school.example', { available: false, recommended: false,
             problem: 'The sender is already a Fastmail contact.' })] } }),
     invite: row('Tc', 'Invitation: Planning @ Fri Dec 11', { status: 'ready', revision: randomUUID(),
-      mail: mail('Invitation: Planning @ Fri Dec 11', { sender: 'host@example.test', excerpt: 'You have been invited to Planning.' }),
-      card: { context: 'The invitation is for your Gmail address, so Review answers from that Google account.',
+      mail: mail('Invitation: Planning @ Fri Dec 11', { sender: 'host@example.test' }),
+      card: { excerpt: 'You have been invited to Planning.', context: 'The invitation is for your Gmail address, so Review answers from that Google account.',
         items: [item(0, 'invitation', 'Accept invitation', 'Planning · Fri, Dec 11, 09:00 · as me@gmail.example · Google Calendar')] } }),
+    // An Apple Mail forward: text split around six inline images, plus a PDF. The agent chose the quote.
+    forward: row('Td', 'Fwd: Allotment rota', { status: 'ready', revision: randomUUID(), mail: mail('Fwd: Allotment rota', { sender: 'sam@example.test' }),
+      card: { context: 'Sam forwarded the allotment society’s spring rota (PDF attached).',
+        excerpt: 'Hi all, the spring rota is attached.\nPlease pick two Saturdays by Friday.', items: [
+          item(0, 'action', 'Add GTD action', 'Pick two Saturdays on the allotment rota · In ' + project.title + ' · Due 2026-12-11')] } }),
   };
   const session = (rest = {}) => ({ id, mailbox: { accountId: fixtures.account, mailboxId: 'screener' }, folder: 'Screener', phase: 'active',
     current: null, counts: { total: 12, finished: 4, automatic: 2, moved: 0, complete: true }, discovery: 'verified', activity: [],
@@ -122,7 +128,8 @@ async function checkStates({ page, base, artifacts }) {
         for (const id of ['Link conversation to project', 'Add GTD action']) await page.getByRole('checkbox', { name: id }).press('Space');
         await page.getByRole('button', { name: 'Archive', exact: true }).waitFor();
       }
-      if (name === 'newsletter') await page.getByText('Fastmail returned HTML with no readable text. Open the original to review it.').waitFor();
+      await page.locator('.deck-excerpt').filter({ hasText: card.card.excerpt.split('\n')[0] }).waitFor();
+      assert.equal(await page.getByText(/no readable text/).count(), 0);
     }
     const results = { ...cards.newsletter, status: 'needs_you', result: { status: 'needs_you',
       sentence: 'Archived the email. Unsubscribe: Finish on the website.', items: [{ id: 'i0', label: 'Unsubscribe', status: 'needs_you', sentence: 'Finish on the website.' }] } };
@@ -132,6 +139,13 @@ async function checkStates({ page, base, artifacts }) {
         { id: 'i0', label: 'Change event to 11:00', status: 'done', sentence: 'Moved to Thu, Dec 10, 11:00.' }] } };
     const invite = { ...cards.invite, status: 'done', result: { status: 'done', sentence: 'Answered the invitation and archived the email.',
       items: [{ id: 'i0', label: 'Accept invitation', status: 'done', sentence: 'You accepted the invitation.' }] } };
+    // The panel shows the email whose card is being prepared.
+    snapshot = session({ activity: ['screening', 'preparing'], conversations: [{ ...cards.forward, status: 'preparing', card: undefined, revision: undefined }] });
+    await status.filter({ hasText: 'Preparing this card…' }).waitFor();
+    await page.getByRole('heading', { name: 'Fwd: Allotment rota' }).waitFor();
+    assert.equal(await page.getByText('Screening emails with your standing rules…').count(), 0);
+    await shot('state-preparing');
+    await shot('state-preparing', false);
     snapshot = session({ phase: 'switching', activity: ['switching', 'applying'], conversations: [{ ...cards.trip, status: 'applying' }] });
     await status.filter({ hasText: 'Finishing the current write before switching mailboxes…' }).waitFor();
     await shot('state-switching');
@@ -527,7 +541,8 @@ export default bb => {
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     const startButton = page.getByRole('button', { name: 'Start review' });
     await startButton.waitFor().catch(async error => { await page.screenshot({ path: join(artifacts, 'debug-start.png') }); console.log(await page.locator('.deck').innerText().catch(() => 'no deck')); throw error; });
-    assert.equal(await mailbox.inputValue(), 'screener');
+    // Screener is the default once Fastmail mailboxes load.
+    await page.waitForFunction(() => document.querySelector('.deck select')?.value === 'screener');
     await page.getByText('Review goes through the mailbox oldest first.', { exact: false }).waitFor();
     await page.screenshot({ path: join(artifacts, 'first-run-desktop.png') });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -554,7 +569,8 @@ export default bb => {
     await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).waitFor();
     await page.getByText('0 of 3 · 1 auto-archived', { exact: true }).waitFor();
     await deck.getByText('A reply arrived. Read the reply', { exact: true }).waitFor();
-    await deck.getByText('Partial email excerpt. Open the original for the full message.', { exact: true }).waitFor();
+    await deck.locator('.deck-excerpt').getByText('Can you confirm the details for our visit?').waitFor();
+    assert.equal(await deck.getByText(/no readable text|Partial email excerpt/).count(), 0);
     assert.equal(await page.locator('.prompt-mention-pill svg').count(), 2);
     const chat = deck.locator('.deck-thread');
     assert.equal(await chat.evaluate(node => node.open), false, 'chat starts collapsed');
@@ -650,6 +666,10 @@ export default bb => {
     await page.screenshot({ path: join(artifacts, 'review-automatic-results-narrow.png') });
     await page.getByRole('tab', { name: 'Review' }).press('Enter');
     await page.setViewportSize({ width: 1280, height: 960 });
+    // The resize remounts the panel, which checks the clear mailbox for new mail first.
+    await status.filter({ hasText: 'Automatic only is clear.' }).waitFor();
+    await mailbox.and(page.locator(':enabled')).waitFor();
+    await page.waitForTimeout(1500);
     await mailbox.selectOption('broken');
     await page.getByRole('button', { name: 'Switch to Unavailable folder' }).press('Enter');
     await status.filter({ hasText: 'Could not read Unavailable folder. Retrying…' }).waitFor();

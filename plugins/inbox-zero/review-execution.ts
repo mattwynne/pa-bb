@@ -4,6 +4,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { bodyUnavailable, executionOrder, mailCard, mailId, type ChecklistItem, type Proposal } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
+import { conversation } from './folder-review.ts';
 import { completedText, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState } from './review-items.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -49,7 +50,6 @@ export type ItemResult = { id: string; label: string; status: 'done' | 'needs_yo
 export type Outcome = { changed: true } | { result: { status: 'done' | 'needs_you'; sentence: string; items: ItemResult[] } };
 
 const reference = ({ kind, source, id }: Target) => ({ kind, source, id });
-const excerpt = (text: string) => text.trim().replace(/\s+/gu, ' ').slice(0, 560);
 const list = (values: string[]) => new Intl.ListFormat('en', { type: 'conjunction' }).format(values);
 const completed: Record<ChecklistItem['type'], string> = {
   project: 'created the GTD project', action: 'added the GTD action', draft: 'saved the reply draft',
@@ -79,45 +79,32 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     return { ...message, sender: detail.sender ?? null };
   }
 
+  /** Card metadata and source fingerprints. Cards do not read message bodies; the agent supplies the quote. */
   async function readMail(target: MailTarget): Promise<MailSnapshot> {
     const { accountId, mailboxId, emailIds } = target;
     const anchor = { accountId, emailId: target.anchorId };
-    const [detail, metadata, sources] = await Promise.all([
-      reviewCheck('conversation_evidence', () => verificationMail('inboxZeroEvidence', { ...anchor, reportEmpty: true }, evidence), anchor.emailId),
+    const [metadata, sources] = await Promise.all([
       reviewCheck('original_metadata', () => verificationMail('inboxZeroOriginal', anchor, z.object({ original, sender: z.email().optional() })), anchor.emailId),
       Promise.all(emailIds.map(emailId =>
         reviewCheck('archive_preview', () => verificationMail('inboxZeroArchivePreview', { accountId, emailId, mailboxId }, source), emailId))),
     ]);
-    if (detail.accountId !== accountId || detail.emailId !== anchor.emailId)
-      throw new ReviewCheckError('conversation_evidence', 'source_mismatch', anchor.emailId);
+    const version = sources.find(row => row.emailId === anchor.emailId)?.version;
     for (const [index, row] of sources.entries()) {
       const emailId = emailIds[index];
       if (row.accountId !== accountId || row.emailId !== emailId)
         throw new ReviewCheckError('archive_preview', 'source_mismatch', emailId);
       if (!row.mailboxIds.includes(mailboxId))
         throw new ReviewCheckError('archive_preview', 'mailbox_membership_missing', emailId);
-      if (row.version !== detail.version)
+      // Every reviewed message carries the same conversation version.
+      if (row.version !== version)
         throw new ReviewCheckError('archive_preview', 'evidence_version_mismatch', emailId);
     }
-    const selected = sources.find(row => row.emailId === anchor.emailId);
-    if (!isDeepStrictEqual(selected, source.parse(detail)))
-      throw new ReviewCheckError('archive_preview', 'evidence_source_mismatch', anchor.emailId);
-    if (metadata.original.id !== anchor.emailId || metadata.sender !== detail.sender)
+    if (metadata.original.id !== anchor.emailId)
       throw new ReviewCheckError('original_metadata', 'source_mismatch', anchor.emailId);
     const url = z.url().safeParse(metadata.original.url);
     if (!url.success || new URL(url.data).pathname.split('/').at(-1)?.split('.')[0] !== target.conversationId)
       throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', anchor.emailId);
-    const { messages, coverage, sender } = detail;
-    const body = messages.find(row => row.id === anchor.emailId);
-    // HTML-only or unreadable bodies still get a card. The owner can open the original.
-    const unavailable = body ? undefined : detail.bodyUnavailable ?? 'no_readable_body';
-    const prepare = ({ text, ...message }: (typeof messages)[number]) => ({ ...message, excerpt: excerpt(text) });
-    const card = mailCard.safeParse({
-      message: { ...metadata.original, excerpt: excerpt(body?.text ?? ''), ...(body?.partial ? { partial: true } : {}) },
-      ...(sender ? { sender } : {}), total: coverage.total, incomplete: coverage.incomplete || coverage.total > 13,
-      ...(unavailable ? { bodyUnavailable: unavailable } : {}),
-      context: messages.filter(row => row.id !== anchor.emailId).slice(-12).map(prepare),
-    });
+    const card = mailCard.safeParse({ message: metadata.original, ...(metadata.sender ? { sender: metadata.sender } : {}) });
     if (!card.success) throw new ReviewCheckError('card_evidence', 'invalid_response', anchor.emailId);
     return { sources, mail: card.data };
   }
@@ -224,15 +211,14 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     return item.title + (item.due ? ' 📅 ' + item.due : '');
   }
 
-  async function afterDraft(target: MailTarget, before: MailSnapshot, confirmedDraftId: string) {
+  /** A saved draft changes the conversation version. Accept only that: same messages, identities and folder membership. */
+  async function afterDraft(target: MailTarget, before: MailSnapshot) {
     const after = await readMail(target);
     if (isDeepStrictEqual(before.sources, after.sources)) return after;
-    const { mail } = after;
-    const old = before.mail;
-    if (mail.incomplete || old.incomplete || mail.total !== old.total + 1 ||
-        !mail.context.some(message => message.id === confirmedDraftId) ||
-        !isDeepStrictEqual(mail.context.filter(message => message.id !== confirmedDraftId), old.context) ||
-        !isDeepStrictEqual(mail.message, old.message) ||
+    const { rows } = await mail('inboxZeroReviewConversation', { accountId: target.accountId, mailboxId: target.mailboxId,
+      order: 'oldest', before: new Date().toISOString(), conversationId: target.conversationId }, conversation);
+    if (!isDeepStrictEqual(rows.map(row => row.emailId).sort(), [...target.emailIds].sort()) ||
+        !isDeepStrictEqual(after.mail, before.mail) ||
         !isDeepStrictEqual(after.sources.map(({ version: _, ...row }) => row), before.sources.map(({ version: _, ...row }) => row)))
       throw new Stop('The conversation changed after the draft was saved.');
     return after;
@@ -310,7 +296,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           const updated = await gtd('readNoteActions', owner, noteActions);
           if (updated.actions.filter(entry => entry.text === expected && entry.status === 'in_progress').length !== 1)
             throw new Stop('The draft was saved, but the action state could not be read back.');
-          archiveSource = await afterDraft(target, current, result.confirmedDraftId);
+          archiveSource = await afterDraft(target, current);
           done(row, 'Saved in Fastmail Drafts. The action is In progress.');
         } else if (item.type === 'contact') {
           const state = await readContactProof(target.accountId, current, signal);

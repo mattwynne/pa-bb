@@ -47,10 +47,15 @@ function fixture() {
     if (extra[method]) return call(extra, method, input, schema);
     const own = input.emailId === 'M1' ? messages : [{ ...original(input.emailId, 'T2'), text: 'Synthetic follow-up.' }];
     const source = { accountId: input.accountId, emailId: input.emailId, mailboxIds,
-      identity: digest(input.emailId), version: digest(own) };
+      identity: digest(input.emailId ?? null), version: digest(own) };
     let value;
     switch (method) {
+      case 'inboxZeroReviewConversation':
+        value = { rows: messages.filter(message => ['M1', 'Mnew'].includes(message.id))
+          .map(message => ({ emailId: message.id, conversationId: 'T1', subject: message.subject })) };
+        break;
       case 'inboxZeroEvidence':
+        outcomes.evidenceReads = (outcomes.evidenceReads ?? 0) + 1;
         value = { ...source, messages: own, sender: outcomes.sender, coverage: { total: own.length, incomplete: false } };
         break;
       case 'inboxZeroOriginal':
@@ -260,21 +265,22 @@ test('uncertain capture, missing read-back, and draft or archive race leave the 
   }
 });
 
-test('HTML-only or unreadable bodies still produce a card with the reason', async () => {
+test('cards read no message bodies: an unreadable body still gets a card with the agent excerpt', async () => {
   const f = fixture();
   f.outcomes.evidenceOverride = (method, value) => method === 'inboxZeroEvidence'
-    ? { ...value, messages: [], coverage: { total: 1, incomplete: true }, bodyUnavailable: 'no_visible_html' } : value;
+    ? { ...value, messages: [], coverage: { total: 1, incomplete: true }, bodyUnavailable: 'body_parts_limit' } : value;
   const snapshot = await f.review.readMail(target);
-  assert.equal(snapshot.mail.bodyUnavailable, 'no_visible_html');
-  assert.equal(snapshot.mail.message.excerpt, '');
-  f.outcomes.evidenceOverride = (method, value) => method === 'inboxZeroEvidence'
-    ? { ...value, messages: [], coverage: { total: 1, incomplete: true } } : value;
-  assert.equal((await f.review.readMail(target)).mail.bodyUnavailable, 'no_readable_body');
+  assert.equal(f.outcomes.evidenceReads, undefined, 'Review does not read the body for a card');
+  assert.deepEqual(Object.keys(snapshot.mail).sort(), ['message', 'sender']);
+  assert.deepEqual(Object.keys(snapshot.mail.message).sort(), ['id', 'receivedAt', 'subject', 'url']);
+  const value = card([action], { excerpt: 'Can you confirm the arrival time and loading entrance?' });
+  assert.equal(value.excerpt, 'Can you confirm the arrival time and loading entrance?');
+  assert.equal((await f.review.prepare(target, snapshot, value))[0].available, true);
 });
 
 test('preparation identifies a failed source check exactly once and never spawns a thread', async () => {
   for (const [operation, change, stage, reason] of [
-    ['inboxZeroArchivePreview', value => ({ ...value, version: 'b'.repeat(64) }), 'archive_preview', 'evidence_version_mismatch'],
+    ['inboxZeroArchivePreview', value => ({ ...value, mailboxIds: [] }), 'archive_preview', 'mailbox_membership_missing'],
     ['inboxZeroOriginal', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD'); }, 'original_metadata', 'unavailable'],
     ['inboxZeroOriginal', () => ({ original: 'SYNTHETIC_PRIVATE_INVALID_PAYLOAD' }), 'original_metadata', 'invalid_response'],
   ]) {

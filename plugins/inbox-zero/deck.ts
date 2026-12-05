@@ -136,6 +136,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         ...(item.source ? { mail: item.source.mail } : {}),
         ...(item.revision && item.items && item.proposal && item.status === 'ready' ? { revision: item.revision, card: {
           context: item.proposal.context,
+          ...(item.proposal.excerpt ? { excerpt: item.proposal.excerpt } : {}),
           ...(item.proposal.sender ? { sender: item.proposal.sender } : {}),
           ...(item.proposal.area ? { area: item.proposal.area } : {}),
           ...(item.proposal.project ? { project: item.proposal.project } : {}),
@@ -155,8 +156,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     emailIds: item.emailIds, anchorId: item.emailIds.at(-1)!,
   });
   const candidates = (session: Session, item: Conversation) => item.source
-    ? relatedCandidates(session.discovery.skim, item.conversationId, item.source.mail.message.subject,
-      item.source.mail.message.excerpt, item.source.mail.sender) : [];
+    // Subject and sender only: Review does not read the body for cards.
+    ? relatedCandidates(session.discovery.skim, item.conversationId, item.source.mail.message.subject, '', item.source.mail.sender) : [];
   const newCandidates = (session: Session, item: Conversation) =>
     candidates(session, item).some(candidate => !item.candidateIds?.includes(candidate.emailId));
   function reprepare(item: Conversation, notice = changedNotice) {

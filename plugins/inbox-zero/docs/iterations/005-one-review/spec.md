@@ -40,9 +40,11 @@ On approval, Review's executor:
 
 A row that cannot be confirmed ends as *Needs you*, and later rows and the archive are not run. Uncertain writes are never replayed, including after a restart.
 
-## HTML-only mail
+## Message bodies
 
-Fastmail evidence uses a visible-text rendition of HTML-only messages. When no readable text is available, the card shows the reason and links the original instead of blocking.
+Cards do not read message bodies. The preparing agent supplies an optional excerpt: a short verbatim quote of the most relevant lines, without forward headers, signatures or quoted history. Review shows it as the card's quote and does not verify it. Review still checks message IDs, folder membership, version and identity fingerprints and the original link.
+
+Standing rules keep Review's own reader, because the screening agent has no tools. Fastmail reads every text part of a message, skipping image, audio and video parts, up to 500 parts. HTML-only parts use their visible text. A body that still can't be read reports a specific reason, such as `body_parts_limit`, and the email goes to review.
 
 ## Acceptance checks
 

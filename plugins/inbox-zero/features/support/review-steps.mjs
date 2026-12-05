@@ -15,7 +15,7 @@ const rows = [
 const screener = { accountId: 'u12345678', mailboxId: 'screener' };
 const race = { kind: 'project', source: 'vault', id: 'Projects/Race.md', title: 'Race',
   href: '/plugins/gtd/projects/' + Buffer.from(JSON.stringify(['vault', 'Projects/Race.md'])).toString('base64url') };
-const card = { context: 'The race entry is confirmed.', items: [
+const card = { context: 'The race entry is confirmed.', excerpt: 'Your entry for the 10K is confirmed.', items: [
   { type: 'action', title: 'Pick up race bib', target: race, recommended: true },
   { type: 'contact', recommended: false },
 ] };
@@ -150,6 +150,7 @@ Then('the receipt card shows the revised checklist with a notice', function () {
   const current = row(this, 'Treceipt');
   assert.equal(current.card.items.length, 1);
   assert.equal(current.card.items[0].detail, 'Collect race bib on Friday');
+  assert.equal(current.card.excerpt, 'Your entry for the 10K is confirmed.');
   assert.match(current.notice, /updated/);
 });
 Then('the earlier approval is refused', function () {
