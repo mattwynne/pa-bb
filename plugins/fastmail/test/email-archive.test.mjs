@@ -73,13 +73,17 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
   let junk = false;
   let downloaded = 0;
   let sent = 0;
+  let identityMode = 'verified';
+  let identityReads = 0;
+  let submissionAvailable = true;
   await plugin(host.bb, () => assert.fail('No MCP connection is needed'), async (url, options) => {
     assert.equal(options.headers.Authorization, 'Bearer SECRET_JMAP');
     if (url.endsWith('/session')) return Response.json({
       username: 'primary@example.test', apiUrl: 'https://api.fastmail.com/jmap/api/',
       downloadUrl: 'https://download.fastmailusercontent.com/jmap/download/{accountId}/{blobId}/{name}?type={type}',
       primaryAccounts: { [mail]: 'A1' },
-      accounts: { A1: { isPersonal: true, isReadOnly: false, accountCapabilities: { [mail]: {}, [submission]: {} } } },
+      accounts: { A1: { isPersonal: true, isReadOnly: false,
+        accountCapabilities: { [mail]: {}, ...(submissionAvailable ? { [submission]: {} } : {}) } } },
     });
     if (url.includes('/download/')) { downloaded++; return new Response(mime); }
     const { methodCalls } = JSON.parse(options.body);
@@ -97,8 +101,14 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
         ['Email/set', { accountId: 'A1', updated: { D2: null } }, 'send'],
       ] });
     }
-    const values = method === 'Email/get' ? [{ id: 'M1', blobId: 'B1', size: mime.length, keywords: {}, mailboxIds: { F1: true } }]
-      : method === 'Identity/get' ? [{ id: 'I1', email: 'primary@example.test' }]
+    const alias = { id: 'I2', email: 'private-alias@example.test' };
+    if (method === 'Identity/get') identityReads++;
+    if (method === 'Identity/get' && args.properties && identityMode === 'other_account')
+      return Response.json({ methodResponses: [[method, { accountId: 'A2', list: [alias], notFound: [] }, tag]] });
+    const values = method === 'Email/get' ? [{ id: 'M1', blobId: 'B1', size: mime.length, keywords: {}, mailboxIds: { F1: true },
+      ...(args.properties.includes('to') ? { to: [{ email: alias.email }] } : {}) }]
+      : method === 'Identity/get' ? [{ id: 'I1', email: 'primary@example.test' },
+        ...(identityMode === 'verified' ? [alias] : identityMode === 'duplicate' ? [alias, { ...alias, id: 'I3' }] : [])]
       : args.ids === null ? [{ id: 'D1', role: 'drafts' }, { id: 'S1', role: 'sent' }]
       : [{ id: 'F1', role: junk ? 'junk' : 'inbox' }];
     return Response.json({ methodResponses: [[method, { accountId: 'A1', list: values, notFound: [] }, tag]] });
@@ -108,13 +118,28 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
     await assert.rejects(host.harness.behavior.callRpc('unsubscribeMessage', input), { code: 'forbidden' });
     assert.deepEqual(await invoke('unsubscribeMessage', { ...input, account: 'A2' }), { status: 'account_missing' });
     assert.deepEqual(await invoke('unsubscribeMessage', input), { status: 'ok', mailbox: 'primary@example.test', mime: mime.toString('base64') });
+    assert.equal(identityReads, 0);
+    for (const [mode, proof] of [['verified', 'private-alias@example.test'], ['missing', undefined],
+      ['duplicate', undefined], ['other_account', 'identity_unavailable']]) {
+      identityMode = mode;
+      const read = await invoke('unsubscribeMessage', { ...input, contextualRecipient: true });
+      assert.equal(read.contextualRecipient, proof);
+    }
+    assert.equal(identityReads, 4);
+    submissionAvailable = false;
+    const limited = await invoke('unsubscribeMessage', { ...input, contextualRecipient: true });
+    assert.equal(limited.contextualRecipient, 'identity_unavailable');
+    assert.equal(identityReads, 4);
+    submissionAvailable = true;
     junk = true;
     assert.deepEqual(await invoke('unsubscribeMessage', input), { status: 'ineligible' });
     assert.deepEqual(await invoke('sendUnsubscribeMail',
       { account: 'A1', from: 'primary@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }),
       { status: 'request_sent', draftMayRemain: false });
-    assert.deepEqual([downloaded, sent], [1, 1]);
-    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /SECRET_JMAP|PRIVATE_UNSUBSCRIBE_MESSAGE|primary@example/);
+    assert.deepEqual(await invoke('sendUnsubscribeMail',
+      { account: 'A1', from: 'private-alias@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }), { status: 'needs_user' });
+    assert.deepEqual([downloaded, sent], [6, 1]);
+    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /SECRET_JMAP|PRIVATE_UNSUBSCRIBE_MESSAGE|primary@example|private-alias/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 

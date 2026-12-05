@@ -37,7 +37,7 @@ const inspect = z.object({ candidate: z.union([z.object({ listId: z.string(), li
   z.object({ method: z.literal('website_review'), fingerprint: hash })]).nullable(), reason: z.string(),
   receipt: z.object({ status: z.string() }).optional() });
 const contextEvidence = z.object({ context: z.object({ fingerprint: hash, text: z.string().max(48_000),
-  links: z.array(z.number().int().min(1).max(200)).max(200) }).nullable() });
+  links: z.array(z.number().int().min(1).max(200)).max(200) }).nullable(), status: z.string().optional() });
 const unsubscribed = z.object({ status: z.string(), reason: z.string() });
 const participants = z.array(z.object({ email: z.email(), name: z.string().optional() })).max(31);
 const fastmailEvent = z.object({ eventId: z.string(), calendarId: z.string(), calendarName: z.string(), title: z.string(),
@@ -81,8 +81,8 @@ export function describeProvider(item: Of<ProviderType>, context: Context): Pick
 export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call; google?: Call }) {
   const google = () => { if (!ports.google) throw new Error('Google Workspace is unavailable'); return ports.google; };
   const unsubscribe = () => { if (!ports.unsubscribe) throw new Error('Email Unsubscribe is unavailable'); return ports.unsubscribe; };
-  const unsubscribeEvidence = (accountId: string, emailId: string) =>
-    unsubscribe()('unsubscribeReviewEvidence', { account: accountId, emailId }, contextEvidence);
+  const unsubscribeEvidence = (accountId: string, emailId: string, diagnosticsOnly?: true) =>
+    unsubscribe()('unsubscribeReviewEvidence', { account: accountId, emailId, ...(diagnosticsOnly ? { diagnosticsOnly } : {}) }, contextEvidence);
   const exact = (context: Context) => ({ accountId: context.accountId, emailId: context.emailId });
   const fastmailQuery = (calendar: { query: string; windows: { after: string; before: string }[] }) => ({ query: calendar.query, windows: calendar.windows });
   const googleQuery = (calendar: { account: string; calendarId: string; query?: string; window?: unknown }, eventId?: string) => ({

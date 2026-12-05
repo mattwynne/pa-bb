@@ -4,7 +4,7 @@ import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
 import PostalMime, { addressParser } from 'postal-mime';
 import { parse as parseDomain } from 'tldts';
 import { z } from 'zod';
-import { httpsTarget } from './web.ts';
+import { httpsTarget, maxHttpsTargetLength } from './web.ts';
 
 export const mailboxAddress = z.email().max(320);
 const managedKeys = ['list-unsubscribe', 'list-unsubscribe-post'] as const;
@@ -61,13 +61,21 @@ export function contextualPathBlocked(url: URL) {
   } catch { return true; }
 }
 
-function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string | undefined) {
+export const contextStatuses = ['available', 'html_missing', 'html_limit', 'recipient_unverified', 'identity_unavailable',
+  'sender_unverified', 'unsubscribe_header_present', 'direct_footer_present', 'no_visible_links',
+  'anchor_limit', 'link_length_limit', 'links_filtered', 'redaction_limit', 'text_limit'] as const;
+type ContextEvidence = { status: 'available'; text: string; links: Map<number, string> } |
+  { status: Exclude<typeof contextStatuses[number], 'available'> };
+
+function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string | undefined): ContextEvidence {
   const nodes = visible(tree, false, element => attr(element, 'inert') !== undefined ||
     element.tagName === 'details' && attr(element, 'open') === undefined ||
     /(?:mso-hide\s*:\s*all|opacity\s*:\s*0(?:\.0+)?\s*(?:[;!]|$))/i.test(attr(element, 'style') ?? ''));
   const anchors = nodes.filter(isElement).filter(node => node.tagName === 'a' && attr(node, 'href') !== undefined);
-  if (!anchors.length || anchors.length > 200) return;
-  const destinations = anchors.map(anchor => httpsTarget(attr(anchor, 'href') ?? ''));
+  if (!anchors.length) return { status: 'no_visible_links' };
+  if (anchors.length > 200) return { status: 'anchor_limit' };
+  const hrefs = anchors.map(anchor => attr(anchor, 'href') ?? '');
+  const destinations = hrefs.map(href => httpsTarget(href));
   const links = new Map<number, string>();
   const markers = new Map<Node, string>();
   for (const [index, anchor] of anchors.entries()) {
@@ -81,12 +89,13 @@ function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string 
     links.set(number, url.href);
     markers.set(anchor, ` [link ${number}] `);
   }
-  if (!links.size) return;
+  if (!links.size) return { status: hrefs.some(href => href.length > maxHttpsTargetLength) ? 'link_length_limit' : 'links_filtered' };
   // Provider URLs come only from href attributes. Also redact URL-like text
   // and make the link markers distinguishable from sender-supplied text.
   const tokenValues = [...new Set(destinations.flatMap(url => url ? [...url.searchParams.values()] : []))]
     .filter(value => value.length >= 8).sort((a, b) => b.length - a.length);
-  if (tokenValues.length > 200 || tokenValues.reduce((size, value) => size + value.length, 0) > 8192) return;
+  if (tokenValues.length > 200 || tokenValues.reduce((size, value) => size + value.length, 0) > 8192)
+    return { status: 'redaction_limit' };
   const redact = (value: string) => {
     let redacted = value.replace(/(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|www\.)\S+/gi, '[address removed]')
       .replace(/\[\s*link\s+\d+\s*\]/gi, '[link marker removed]');
@@ -105,8 +114,8 @@ function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string 
   }
   parts.push(redact(textRun));
   const text = ((subject ? redact(subject) + '\n\n' : '') + parts.join('')).trim();
-  if (text.length > 48_000) return;
-  return { text, links };
+  if (text.length > 48_000) return { status: 'text_limit' };
+  return { status: 'available', text, links };
 }
 
 function unique<T>(items: T[]): T | undefined {
@@ -143,7 +152,7 @@ function listUris(value: string) {
   return uris;
 }
 
-export async function renderMessage(mime: string, mailbox: string) {
+export async function renderMessage(mime: string, mailbox: string, contextualRecipient?: string) {
   const raw = Buffer.from(mime, 'base64');
   if (!raw.length || raw.length > 2 * 1024 * 1024) return null;
   const message = await PostalMime.parse(raw, { maxNestingDepth: 12, maxHeadersSize: 64 * 1024 });
@@ -196,6 +205,9 @@ export async function renderMessage(mime: string, mailbox: string) {
   const recipient = deliveryHeaders.length
     ? delivered?.trim().toLowerCase() === primary ? mailbox : undefined
     : to.some(address => address?.toLowerCase() === primary) ? mailbox : undefined;
+  const contextualAlias = mailboxAddress.safeParse(contextualRecipient).data?.toLowerCase();
+  const ownsAlias = contextualAlias && to.length === 1 && to[0]?.toLowerCase() === contextualAlias &&
+    (!deliveryHeaders.length || delivered?.trim().toLowerCase() === contextualAlias);
   const countHeader = (key: string) => message.headers.filter(item => item.key.replace(/^[ \t]+|[ \t]+$/g, '') === key).length;
   const postCount = countHeader('list-unsubscribe-post');
   const strictUris = listUris(listHeader ?? '');
@@ -218,6 +230,15 @@ export async function renderMessage(mime: string, mailbox: string) {
   const mailboxFrom = fromHeader && countHeader('from') === 1 ? unique(addressParser(fromHeader)) : undefined;
   const from = mailboxAddress.safeParse(mailboxFrom && 'address' in mailboxFrom ? mailboxFrom.address : undefined).data;
   const fromHost = from ? httpsTarget(`https://${from.split('@')[1]}`)?.hostname : undefined;
+  function readContext(): ContextEvidence {
+    if (!tree) return { status: message.html ? 'html_limit' : 'html_missing' };
+    if (!recipient && !ownsAlias) return { status: contextualRecipient === 'identity_unavailable'
+      ? 'identity_unavailable' : 'recipient_unverified' };
+    if (!fromHost) return { status: 'sender_unverified' };
+    if (postCount || countHeader('list-unsubscribe')) return { status: 'unsubscribe_header_present' };
+    if (footerLinks.length) return { status: 'direct_footer_present' };
+    return contextEvidence(tree, broaderLinks, message.subject);
+  }
   return { raw, web: listWeb ?? (!headerWeb.length ? footer : undefined),
     fromHost, footer, groupLink, broaderLinks, mail, recipient, oneClick: Boolean(oneClickUrl), malformedOneClick: postCount > 0 && !oneClickUrl, signedHeaders,
     // Malformed one-click metadata may still name one unambiguous page for a manual GET.
@@ -226,9 +247,7 @@ export async function renderMessage(mime: string, mailbox: string) {
     reviewedMail: countHeader('list-unsubscribe') === 1 && countHeader('list-id') === 1
       ? unique(strictUris.filter(link => /^mailto:/i.test(link))) : undefined,
     listId, listName, listWeb, listWebAmbiguous: !oneClickUrl && headerWeb.length > 1,
-    contextEvidence: () => tree && recipient && countHeader('from') === 1 && fromHost &&
-      !postCount && !countHeader('list-unsubscribe') && !footerLinks.length
-      ? contextEvidence(tree, broaderLinks, message.subject) : undefined,
+    contextEvidence: readContext,
     ambiguous: !oneClickUrl && (headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1)) };
 }
 

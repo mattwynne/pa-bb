@@ -375,9 +375,10 @@ export async function fastmailArchiveConversation(token: string | undefined, opt
 
 const unsubscribeMimeLimit = 2 * 1024 * 1024;
 const unsubscribeAddress = z.email().max(320);
-const unsubscribeTarget = z.object({ account, emailId: id }).strict();
+const unsubscribeTarget = z.object({ account, emailId: id, contextualRecipient: z.literal(true).optional() }).strict();
 const unsubscribeMessage = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('ok'), mailbox: unsubscribeAddress, mime: z.string().max(3 * 1024 * 1024) }),
+  z.object({ status: z.literal('ok'), mailbox: unsubscribeAddress, mime: z.string().max(3 * 1024 * 1024),
+    contextualRecipient: z.union([unsubscribeAddress, z.literal('identity_unavailable')]).optional() }),
   z.object({ status: z.enum(['account_missing', 'missing', 'ineligible', 'too_large']) }),
 ]);
 const unsubscribeSend = z.object({
@@ -401,11 +402,12 @@ export async function fastmailUnsubscribeMessage(token: string | undefined, opti
   if (!mailbox.success || (identity.accountId !== input.account && mailbox.data.toLowerCase() !== input.account.toLowerCase()))
     return { status: 'account_missing' };
   const response = await client.method('Email/get', {
-    ids: [input.emailId], properties: ['id', 'blobId', 'size', 'keywords', 'mailboxIds'],
+    ids: [input.emailId], properties: ['id', 'blobId', 'size', 'keywords', 'mailboxIds', ...(input.contextualRecipient ? ['to'] : [])],
   }, [MAIL]);
   const flags = z.record(z.string(), z.literal(true));
   const metadata = z.object({
-    list: z.array(z.object({ id, blobId: id, size: z.number().int().positive(), keywords: flags, mailboxIds: flags })).max(1),
+    list: z.array(z.object({ id, blobId: id, size: z.number().int().positive(), keywords: flags, mailboxIds: flags,
+      to: z.unknown().optional() })).max(1),
     notFound: z.array(id).max(1),
   }).parse(response);
   if (!metadata.list.length && metadata.notFound[0] === input.emailId) return { status: 'missing' };
@@ -424,8 +426,24 @@ export async function fastmailUnsubscribeMessage(token: string | undefined, opti
   const url = client.downloadUrl(email.blobId, 'message.eml', 'message/rfc822');
   const bytes = await bounded(await client.request(url, 'unsubscribe_mime'), email.size, client.signal, 'unsubscribe_mime');
   if (bytes.length !== email.size) attachmentFail('unsubscribe_message', 'size_mismatch');
+  const to = z.tuple([z.object({ email: unsubscribeAddress })]).safeParse(email.to).data?.[0].email;
+  let contextualRecipient: string | undefined;
+  // The exact message's To alone is sender-controlled. Corroborate a single
+  // non-primary address with Identity/get in this same authenticated account.
+  if (input.contextualRecipient && to && to.toLowerCase() !== mailbox.data.toLowerCase()) {
+    contextualRecipient = 'identity_unavailable';
+    if (client.submissionAvailable) {
+      try {
+        const identities = z.array(z.object({ id, email: unsubscribeAddress })).max(100)
+          .parse((await client.call('Identity/get', { ids: null, properties: ['id', 'email'] }, [MAIL, SUBMISSION])).list);
+        contextualRecipient = identities.filter(entry => entry.email.toLowerCase() === to.toLowerCase()).length === 1 ? to : undefined;
+      } catch {
+        client.signal.throwIfAborted();
+      }
+    }
+  }
   options.ensureCurrent();
-  return { status: 'ok', mailbox: mailbox.data, mime: bytes.toString('base64') };
+  return { status: 'ok', mailbox: mailbox.data, mime: bytes.toString('base64'), ...(contextualRecipient ? { contextualRecipient } : {}) };
 }
 
 export async function fastmailSendUnsubscribe(token: string | undefined, options: SessionOptions,

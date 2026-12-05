@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { contextStatuses } from './message.ts';
 import { resultSchema } from './unsubscribe.ts';
 
 const target = z.strictObject({
@@ -14,8 +15,10 @@ const candidate = z.strictObject({
   method: z.enum(['one_click', 'web', 'mailto']), fingerprint,
 });
 export const unsubscribeReviewRpc = {
-  unsubscribeReviewEvidence: { input: target, output: z.strictObject({
+  unsubscribeReviewEvidence: { input: target.extend({ diagnosticsOnly: z.literal(true).optional() }), output: z.strictObject({
     context: z.strictObject({ fingerprint, text: z.string().max(48_000), links: z.array(link).max(200) }).nullable(),
+    status: z.enum([...contextStatuses, 'account_missing', 'missing', 'ineligible', 'too_large',
+      'provider_read_unavailable', 'mime_parse_unavailable', 'cancelled']),
   }) },
   unsubscribeReviewInspect: {
     input: target.extend({ nomination: contextualNomination.optional() }), output: z.strictObject({

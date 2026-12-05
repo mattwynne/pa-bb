@@ -5,6 +5,7 @@ import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
 
 const maxPageBytes = 256 * 1024;
+export const maxHttpsTargetLength = 8192;
 
 export class WebFailure extends Error {
   constructor(readonly reason: 'address_blocked' | 'transport' | 'response_limit', readonly sent: boolean) {
@@ -13,7 +14,7 @@ export class WebFailure extends Error {
 }
 
 export function httpsTarget(value: string, base?: URL) {
-  if (!value || value.length > 8192 || /[\u0000-\u0020\x7f\\]/.test(value)) return null;
+  if (!value || value.length > maxHttpsTargetLength || /[\u0000-\u0020\x7f\\]/.test(value)) return null;
   try {
     const url = new URL(value, base);
     if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;

@@ -29,6 +29,7 @@ const fixtures = {
 const script = fileURLToPath(import.meta.url);
 const pkg = fileURLToPath(new URL('../', import.meta.url));
 const senderRouting = process.argv.includes('--sender-routing');
+const contextualUnsubscribe = process.argv.includes('--contextual-unsubscribe');
 const ref = (kind, title) => {
   const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
   return { kind, id, source: 'one', title, href: '/plugins/gtd/' + kind + 's/' + Buffer.from(JSON.stringify(['one', id])).toString('base64url') };
@@ -296,20 +297,37 @@ async function agent() {
           const proposal = conversationId.startsWith('B') ? { context: 'Synthetic folder progress check.', items: [] } : example(number);
           if (conversationId === 'T1' || conversationId === 'T2') {
             const read = await tool(bridge, 'inbox_review_unsubscribe_evidence', {});
-            const { context } = JSON.parse(read.content[0].text);
-            assert.ok(context);
-            assert.doesNotMatch(context.text, /https:|SYNTHETIC_LINK_TOKEN/);
+            const evidence = JSON.parse(read.content[0].text);
             // Stand in for the preparation model and use its actual tool contract.
-            if (conversationId === 'T1') {
-              assert.match(context.text, /Volunteer newsletter[\s\S]*stop this monthly newsletter[\s\S]*\[link 1\]/);
+            if (conversationId === 'T1' && contextualUnsubscribe) {
+              assert.deepEqual(evidence, { status: 'recipient_unverified', context: null });
+              proposal.items.push({ type: 'unsubscribe', recommended: false });
+            } else if (conversationId === 'T1') {
+              assert.match(evidence.context.text, /Volunteer newsletter[\s\S]*stop this monthly newsletter[\s\S]*\[link 1\]/);
               if (senderRouting) proposal.senderRouting = 'Feed';
               proposal.items.push({ type: 'unsubscribe', recommended: true,
-                nomination: { fingerprint: context.fingerprint, link: 1, kind: 'newsletter' } });
+                nomination: { fingerprint: evidence.context.fingerprint, link: 1, kind: 'newsletter' } });
             } else {
-              assert.match(context.text, /Payment receipt[\s\S]*your invoice/);
+              assert.match(evidence.context.text, /Payment receipt[\s\S]*your invoice/);
             }
+            if (evidence.context) assert.doesNotMatch(evidence.context.text, /https:|SYNTHETIC_LINK_TOKEN/);
           }
           await tool(bridge, 'inbox_review_card', proposal);
+        } else if (prompt.endsWith('Refresh the unsubscribe option.')) {
+          const diagnostic = await tool(bridge, 'inbox_review_unsubscribe_evidence', { diagnosticsOnly: true });
+          assert.deepEqual(JSON.parse(diagnostic.content[0].text), { status: 'available', context: null });
+          const evidence = await tool(bridge, 'inbox_review_unsubscribe_evidence', {});
+          const { context } = JSON.parse(evidence.content[0].text);
+          assert.match(context.text, /Ticket offers[\s\S]*unsubscribe from this mailing list[\s\S]*\[link 1\]/);
+          assert.doesNotMatch(context.text, /https:|SYNTHETIC_LINK_TOKEN/);
+          const read = await tool(bridge, 'inbox_review_read', {});
+          const { current, conversations } = JSON.parse(read.content[0].text).session;
+          const { revision } = conversations.find(row => row.conversationId === current);
+          const proposal = example(1);
+          proposal.items.push({ type: 'unsubscribe', recommended: false,
+            nomination: { fingerprint: context.fingerprint, link: 1, kind: 'recurring_promotion' } });
+          await tool(bridge, 'inbox_review_revise', { revision, proposal });
+          text = 'I refreshed the unsubscribe option.';
         } else if (prompt.endsWith('What time does the project note give?')) {
           const read = await tool(bridge, 'inbox_review_read', {});
           assert.equal(JSON.parse(read.content[0].text).session.counts.finished, 2);
@@ -357,6 +375,7 @@ async function renderedReview() {
   const home = join(root, 'home');
   const effects = join(root, 'effects.jsonl');
   const releasePage = join(root, 'release-review-page');
+  const aliasVerified = join(root, 'alias-verified');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
@@ -434,14 +453,22 @@ export default bb => {
     }
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
     await install('fastmail', `
-      unsubscribeMessage: ({ account: requested, emailId }) => {
+      unsubscribeMessage: async ({ account: requested, emailId, contextualRecipient }) => {
         if (requested !== account || !['M1', 'M2'].includes(emailId)) return { status: 'missing' };
+        const aliasFixture = emailId === 'M1' && ${contextualUnsubscribe};
         const body = emailId === 'M1'
-          ? '<h1>Volunteer newsletter</h1><p>December rota and news.</p><p>To stop this monthly newsletter, <a href="https://tracking.example/visit?token=SYNTHETIC_LINK_TOKEN">click here</a>.</p>'
+          ? aliasFixture
+            ? '<h1>Ticket offers</h1><p>December climbing passes.</p><p>To unsubscribe from this mailing list, <a href="https://tracking.example/visit?token=SYNTHETIC_LINK_TOKEN&data=' + 'x'.repeat(5400) + '">click here</a>.</p>'
+            : '<h1>Volunteer newsletter</h1><p>December rota and news.</p><p>To stop this monthly newsletter, <a href="https://tracking.example/visit?token=SYNTHETIC_LINK_TOKEN">click here</a>.</p>'
           : '<h1>Payment receipt</h1><p>See <a href="https://billing.example/receipt?token=SYNTHETIC_LINK_TOKEN">your invoice</a>.</p>';
         const mailbox = 'reader@example.org';
-        const mime = Buffer.from(['From: ' + sender.address, 'To: ' + mailbox, 'Content-Type: text/html', '', body].join('\\r\\n')).toString('base64');
-        return { status: 'ok', mailbox, mime };
+        const alias = 'tickets-alias@example.org';
+        const delivery = aliasFixture ? ['X-Delivered-to: ' + alias, 'X-Resolved-to: ' + mailbox] : [];
+        const mime = Buffer.from(['From: ' + sender.address, 'To: ' + (aliasFixture ? alias : mailbox),
+          ...delivery, 'Content-Type: text/html', '', body].join('\\r\\n')).toString('base64');
+        const verified = aliasFixture && contextualRecipient &&
+          await stat(${JSON.stringify(aliasVerified)}).then(() => true, () => false);
+        return { status: 'ok', mailbox, mime, ...(verified ? { contextualRecipient: alias } : {}) };
       },
       inboxZeroFolders: () => ({ accountId: account, folders: [
         { id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false },
@@ -595,7 +622,8 @@ export default bb => {
       { vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' });
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
-      args: [script, '--agent', ...(senderRouting ? ['--sender-routing'] : [])],
+      args: [script, '--agent', ...(senderRouting ? ['--sender-routing'] : []),
+        ...(contextualUnsubscribe ? ['--contextual-unsubscribe'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
@@ -667,6 +695,25 @@ export default bb => {
     const action = checklist.getByRole('checkbox', { name: 'Add GTD action' });
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
+    const chat = deck.locator('.deck-thread');
+    if (contextualUnsubscribe) {
+      const first = (await readSession()).conversations.find(row => row.conversationId === 'T1');
+      assert.equal(await unsubscribe.isDisabled(), true);
+      assert.equal(first.card.items.find(row => row.type === 'unsubscribe').available, false);
+      await writeFile(aliasVerified, '');
+      await cli('plugin', 'reload', 'email-unsubscribe', '--json');
+      const beforeRevision = (await readSession()).conversations.find(row => row.conversationId === 'T1');
+      assert.equal(beforeRevision.revision, first.revision);
+      await chat.locator('summary').press('Enter');
+      const composer = chat.locator('[contenteditable=true]');
+      await composer.fill('Refresh the unsubscribe option.');
+      await composer.press('Enter');
+      await checklist.getByText('Mailing list of this email · Website approval required').waitFor();
+      const revised = (await readSession()).conversations.find(row => row.conversationId === 'T1');
+      assert.notEqual(revised.revision, first.revision);
+      assert.equal(revised.card.items.find(row => row.type === 'unsubscribe').available, true);
+      await chat.locator('summary').press('Enter');
+    }
     if (senderRouting) {
       const feed = checklist.getByRole('checkbox', { name: 'Route sender to Feed' });
       await feed.waitFor();
@@ -712,7 +759,6 @@ export default bb => {
     await deck.locator('.deck-excerpt').getByText('Can you confirm the details for our visit?').waitFor();
     assert.equal(await deck.getByText(/no readable text|Partial email excerpt/).count(), 0);
     await checkActionText(page, checklist.locator('.deck-check').filter({ has: page.getByRole('checkbox', { name: 'Add GTD action' }) }), '2026-12-12');
-    const chat = deck.locator('.deck-thread');
     assert.equal(await chat.evaluate(node => node.open), false, 'chat starts collapsed');
     await page.screenshot({ path: join(artifacts, 'review-card-desktop.png') });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -722,7 +768,7 @@ export default bb => {
     await deck.getByRole('button', { name: 'Skip', exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: join(artifacts, 'review-checklist-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
-    if (process.argv.includes('--contextual-unsubscribe')) {
+    if (contextualUnsubscribe) {
       let receipt;
       for (let attempt = 0; attempt < 30; attempt++) {
         receipt = (await readSession()).conversations.find(row => row.conversationId === 'T2');
@@ -732,7 +778,7 @@ export default bb => {
       assert.equal(receipt?.status, 'ready');
       assert.equal(receipt.card.items.some(row => row.type === 'unsubscribe'), false);
       assert.deepEqual(errors, []);
-      console.log('Verified the unchecked contextual unsubscribe and the transactional exclusion in disposable BB.');
+      console.log('Verified ready-card revision after reload, unchecked contextual unsubscribe and transactional exclusion in disposable BB.');
       return;
     }
     await contact.press('Space');

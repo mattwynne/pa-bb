@@ -21,9 +21,11 @@ const approvedForm = '<form action="/remove"><input type="hidden" name="key" val
 const confirmation = '<h1>You have been unsubscribed.</h1>';
 
 function fixture(options: { link?: string; footerOnly?: boolean; from?: string; to?: string; post?: string; html?: string;
+  contextualRecipient?: string; deliveryHeaders?: readonly string[];
   verified?: boolean; dkim?: boolean; web?: WebRequest } = {}) {
   const mime = (link = options.link ?? url, from = options.from ?? 'offers@example.com') => Buffer.from([
     `From: ${from}`, `To: ${options.to ?? mailbox}`,
+    ...(options.deliveryHeaders ?? []),
     ...(options.dkim ? ['DKIM-Signature: v=1; d=example.com; s=synthetic'] : []),
     ...(options.footerOnly ? [] : [`List-Unsubscribe: <${link}>`]),
     ...(options.post === '' ? [] : [`List-Unsubscribe-Post: ${options.post ?? 'List-Unsubscribe=One-Click'}`]),
@@ -50,7 +52,8 @@ function fixture(options: { link?: string; footerOnly?: boolean; from?: string; 
     harness.sdk.stub('plugins.callRpc', ({ method }) => {
       assert.equal(method, 'unsubscribeMessage');
       reads++;
-      return { status: 'ok', mailbox: account, mime: message };
+      return { status: 'ok', mailbox: account, mime: message, ...(options.contextualRecipient
+        ? { contextualRecipient: options.contextualRecipient } : {}) };
     });
   }
   stubHost();
@@ -1125,6 +1128,72 @@ test('a contextual footer on the sender host still requires native approval', as
   assert.deepEqual(fx.requests, []);
 });
 
+test('an exact Fastmail alias is eligible only with account proof, and status-only reads omit all message evidence', async t => {
+  const alias = 'private-alias@example.org';
+  const deliveryHeaders = [`X-Delivered-to: ${alias}`, `X-Resolved-to: ${mailbox}`];
+  const tracking = trackingLink + '&data=' + 'x'.repeat(5400);
+  const html = contextualFooter(tracking);
+  for (const [proof, headers, status] of [
+    [undefined, deliveryHeaders, 'recipient_unverified'],
+    ['identity_unavailable', deliveryHeaders, 'identity_unavailable'],
+    ['different@example.org', deliveryHeaders, 'recipient_unverified'],
+    [alias, ['Delivered-To: different@example.org', ...deliveryHeaders], 'recipient_unverified'],
+    [alias, deliveryHeaders, 'available'],
+  ] as const) await t.test(status, async sub => {
+    const fx = fixture({ footerOnly: true, post: '', to: alias, html, deliveryHeaders: headers, contextualRecipient: proof });
+    sub.after(fx.close);
+    assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewEvidence',
+      { ...reviewTarget, diagnosticsOnly: true }, reviewCaller), { status, context: null });
+    if (status === 'available') {
+      await selectContextualRow(fx);
+      const inspection = await fx.call({ receiptOnly: true });
+      assert.equal(inspection.preflight.verifiedRecipient, false);
+      const pending = fx.call();
+      const card = await fx.interaction();
+      fx.host().behavior.submitInteraction(card.id, 'skip');
+      assert.equal((await pending).reason, 'review_not_approved');
+    }
+    assert.deepEqual(fx.requests, []);
+    assert.doesNotMatch(JSON.stringify(fx.host().inspection.logEntries), /private-alias|example\.org|SYNTHETIC_/);
+  });
+});
+
+test('context diagnostics distinguish HTML, headers, sender, and link limits', async t => {
+  for (const [options, status] of [
+    [{ html: '<p>No link</p>' }, 'no_visible_links'],
+    [{ html: '' }, 'html_missing'],
+    [{ html: 'x'.repeat(262145) }, 'html_limit'],
+    [{ html: contextualFooter(), footerOnly: false }, 'unsubscribe_header_present'],
+    [{ html: contextualFooter(), from: 'Invalid' }, 'sender_unverified'],
+    [{ html: contextualFooter(trackingLink + '&data=' + 'x'.repeat(8200)) }, 'link_length_limit'],
+    [{ html: contextualFooter(trackingLink + '&data=' + 'x'.repeat(4500)) +
+      '<p><a href="https://other.example/news?data=' + 'y'.repeat(4500) + '">Read more</a></p>' }, 'redaction_limit'],
+    [{ html: '<p>' + 'x'.repeat(48_001) + '</p>' + contextualFooter() }, 'text_limit'],
+  ] as const) {
+    const fx = fixture({ footerOnly: true, post: '', ...options });
+    t.after(fx.close);
+    assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewEvidence',
+      { ...reviewTarget, diagnosticsOnly: true }, reviewCaller), { status, context: null });
+    assert.deepEqual(fx.requests, []);
+  }
+});
+
+test('the context diagnostic distinguishes a failed exact read and a failed MIME parse without exposing either', async t => {
+  const fx = fixture();
+  t.after(fx.close);
+  const host = fx.host();
+  const read = () => host.behavior.callRpc('unsubscribeReviewEvidence', { ...reviewTarget, diagnosticsOnly: true }, reviewCaller);
+  host.sdk.stub('plugins.callRpc', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_ERROR'); });
+  assert.deepEqual(await read(), { status: 'provider_read_unavailable', context: null });
+  host.sdk.stub('plugins.callRpc', () => ({ status: 'missing' }));
+  assert.deepEqual(await read(), { status: 'missing', context: null });
+  host.sdk.stub('plugins.callRpc', () => ({ status: 'ok', mailbox,
+    mime: Buffer.from('Subject: ' + 'SYNTHETIC_PRIVATE_HEADER'.repeat(4000) + '\r\n\r\n').toString('base64') }));
+  assert.deepEqual(await read(), { status: 'mime_parse_unavailable', context: null });
+  assert.doesNotMatch(JSON.stringify(host.inspection.logEntries), /SYNTHETIC_PRIVATE|example\.org/);
+  assert.deepEqual(fx.requests, []);
+});
+
 test('a contextual Review row needs a nomination and rejects it when the original changes', async t => {
   const fx = fixture({ footerOnly: true, post: '', html: contextualFooter() });
   t.after(fx.close);
@@ -1150,7 +1219,10 @@ test('whole-message evidence excludes purchase, preference, hidden, and conflict
   ]) {
     const fx = fixture({ footerOnly: true, post: '', html });
     t.after(fx.close);
-    assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewEvidence', reviewTarget, reviewCaller), { context: null });
+    const result = unsubscribeReviewRpc.unsubscribeReviewEvidence.output.parse(
+      await fx.host().behavior.callRpc('unsubscribeReviewEvidence', reviewTarget, reviewCaller));
+    assert.equal(result.context, null);
+    assert.ok(['no_visible_links', 'links_filtered'].includes(result.status));
     assert.deepEqual(await fx.host().behavior.callRpc('unsubscribeReviewInspect', {
       ...reviewTarget, nomination: { fingerprint: fx.fingerprint(), link: 1, kind: 'newsletter' },
     }, reviewCaller), { candidate: null, reason: 'method_unavailable' });

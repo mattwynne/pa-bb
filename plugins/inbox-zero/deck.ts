@@ -342,13 +342,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return ports.review.readRelated(session.mailbox.accountId, { emailId, conversationId });
   }
 
-  async function unsubscribeEvidence(threadId: string, sessionId: string, conversationId: string) {
+  async function unsubscribeEvidence(threadId: string, sessionId: string, conversationId: string, diagnosticsOnly?: true) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
     const emailId = item?.emailIds.at(-1);
     if (!emailId || !item || !['preparing', 'ready'].includes(item.status) || !await ports.matches(threadId, sessionId, conversationId))
       throw new DeckError('Use the active preparation conversation for this email.');
-    return ports.review.unsubscribeEvidence(session.mailbox.accountId, emailId);
+    return ports.review.unsubscribeEvidence(session.mailbox.accountId, emailId, diagnosticsOnly);
   }
 
   async function completeFollowUp(threadId: string, sessionId: string, conversationId: string, revision: string, rowId: string) {

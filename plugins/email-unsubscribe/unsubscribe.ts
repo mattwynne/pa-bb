@@ -14,7 +14,8 @@ export const mailtoReviewId = z.uuid();
 const mailtoReviewSchema = z.object({ id: mailtoReviewId, listId: z.string().min(1).max(253), from: mailboxAddress, to: mailboxAddress });
 
 export const messageSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('ok'), mailbox: z.email().max(320), mime: z.base64().max(3 * 1024 * 1024) }),
+  z.object({ status: z.literal('ok'), mailbox: z.email().max(320), mime: z.base64().max(3 * 1024 * 1024),
+    contextualRecipient: z.union([mailboxAddress, z.literal('identity_unavailable')]).optional() }),
   z.object({ status: z.enum(['account_missing', 'missing', 'ineligible', 'too_large']) }),
 ]);
 export const mailResultSchema = z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']), draftMayRemain: z.boolean().optional() });
