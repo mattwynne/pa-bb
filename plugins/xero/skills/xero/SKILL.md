@@ -29,6 +29,8 @@ Use the plugin's `xero_*` tools. Start with `xero_list_tenants` and select the o
 
 ## Payments and reconciliation
 
+For an end-to-end reconciliation session or bank-line email investigation, use the [reconciliation skill](../xero-reconciliation/SKILL.md). Inspect `xero_reconciliation_policy({})` and read its exact private Obsidian reference before applying bespoke accounting treatment. If policy is unavailable, continue safe research and ask for decisions that depend on it; do not invent defaults. See the [policy-note guide](../../references/reconciliation-policy.md).
+
 - `xero_create_payment` **records an existing payment**, not a new bank transfer. It does not send money, email an invoice or reconcile a bank-feed line.
 - Check existing payments and remaining balance first. Match an existing payment instead of paying twice. For partial or split settlements, apply only the verified amount for that line, not the whole bill repeatedly.
 - The focused payment helper is limited to verified same-currency accounts. The general API caller supports Xero's cross-currency Payment fields. For an explicitly requested recording, verify bill currency, bank currency, amount due and existing payments; use Amount in bill currency and BankAmount in bank currency. When using BankAmount, let Xero calculate the rate rather than supplying an unrelated old CurrencyRate. Inspect the returned payment, bill balance and bank amount. If recording is not authorized or provider behavior is unclear, use the [two-currency manual handoff](../../references/cross-currency-payments.md). Never put a bank-currency withdrawal into the bill-currency Amount field.

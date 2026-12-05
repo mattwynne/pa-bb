@@ -19,7 +19,7 @@ For development, install `plugins/xero` from a permanent local checkout through 
 2. Open the Xero plugin in BB. Copy its exact **redirect URI** into the Xero app's OAuth redirect URIs. Configure an HTTPS `BB_APP_URL` for remote access; HTTP is accepted only on localhost. BB derives the address; tools cannot override it.
 3. In BB's **Configuration**, save the app's client ID and client secret. These are app credentials, not your Xero password. Never paste credentials, OAuth codes or callback responses into chat or logs.
 4. Choose the permissions below, then **Connect Xero**. Sign in at Xero, select the intended organisation or practice, and approve the requested access.
-5. For an organisation, choose **Check access** for a harmless `/Organisation` read. For a practice, request a documented practice API read instead; an Accounting check would not establish practice access. A discovered connection alone does not prove API access. Start a fresh BB conversation to discover the tools and bundled skill.
+5. For an organisation, choose **Check access** for a harmless `/Organisation` read. For a practice, request a documented practice API read instead; an Accounting check would not establish practice access. A discovered connection alone does not prove API access. Start a fresh BB conversation to discover the tools and bundled skills.
 
 One login can connect several organisations or practices, depending on its scopes. This plugin owns its connection and does not import another tool's credentials or refresh tokens.
 
@@ -63,6 +63,12 @@ The general caller supports all HTTP methods, full JSON fields, XML/text bodies,
 
 Uploads use explicitly requested regular files on the BB server, not the browser computer. Downloads are saved byte-for-byte into current-thread storage on the BB server with new private filenames and SHA-256 receipts, without returning binary/base64 content to the model. Request/transfer size is bounded to 20 MiB; provider limits can be smaller. Normal tool text is bounded to 48,000 characters; use filtering, paging, schema fragments or `downloadName` rather than treating truncated output as complete.
 
+## Reconciliation workflow and private policies
+
+The bundled [xero-reconciliation skill](skills/xero-reconciliation/SKILL.md) guides bank-line triage, narrow email/document searches, duplicate checks, approved record preparation and precise manual matching instructions. It uses available connected email tools, distinguishes archive coverage from current mail, and asks rather than guessing missing accounting decisions. Final Xero reconciliation clicks remain manual.
+
+Optionally set **Reconciliation policy note (Obsidian)** in Configuration to `connection-id/mirror-relative/path/to/Accounting policies.md`. The assistant can discover the exact address through Obsidian and inspect or change the pointer with `xero_reconciliation_policy`. This setting stores only an address: it does not create/read the note, verify access, authorize changes or require Reconnect. The skill reads that private note before applying organisation-specific treatment. Keep vendor, tax, reimbursement and intake policies there—not in this reusable plugin. See the [policy-note guide](references/reconciliation-policy.md) for nested vaults, multiple organisations and missing-note handling.
+
 ## Bank Rec browser snapshots
 
 In **Bank reconciliation snapshots**, select an organisation and download its private bookmarklet installer. Open the HTML in your normally signed-in browser, install its bookmark, and click it on Xero’s Reconcile tab to download visible statement lines as JSON. Import that JSON with the settings file picker; the assistant can list/read it by account and capture time. No automated login, browser profile, password manager or financial clicks are involved.
@@ -90,7 +96,7 @@ Accounting `/BankTransactions` is the ledger, not the interactive unreconciled b
 
 - **Sign-in cancelled/expired:** reconnect. State expires after five minutes and is consumed once. If exchange succeeded but connection discovery failed, refresh connections rather than replaying the callback.
 - **Access rejected:** check granted scopes, app eligibility, country/subscription and Xero user role. Request additional permissions through Configuration and Reconnect only when intended.
-- **Client changed:** restore that client's settings or reconnect. Configuration changes invalidate pending sign-in and in-flight authorization, not silently migrate an existing grant.
+- **Client changed:** restore that client's settings or reconnect. OAuth/access configuration changes invalidate pending sign-in and in-flight authorization, not silently migrate an existing grant. Changing only the policy-note reference leaves authorization and verified reads intact.
 - **Disconnect:** confirms removal of locally stored login tokens/connections and pending sign-in. Imported Bank Rec snapshots are retained; reconnect to the same organisation to view/remove them. It leaves Xero records, documents and other integrations unchanged. Remove the app in Xero's Connected apps to revoke provider access too. See the separate billing caveat above.
 
 Client secrets use BB's protected settings. Login tokens and hashed short-lived OAuth state live in the plugin-owned BB database; protect and back up BB's private data directory. Refresh rotation is serialized, and stale callbacks/reads cannot resurrect a disconnected connection. Other tools' token files and browser profiles are untouched.

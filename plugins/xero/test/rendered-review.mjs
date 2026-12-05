@@ -18,7 +18,7 @@ const root = await mkdtemp(join(tmpdir(), 'xero-bb-review-')), source = join(roo
 const port = Number(process.env.BB_REVIEW_PORT ?? 43028), base = `http://127.0.0.1:${port}`;
 const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'), BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_APP_URL: base, BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
 await mkdir(env.HOME); await mkdir(source);
-for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
+for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'reconciliation-policy.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
 await cp(join(pkg, 'server.ts'), join(source, 'production.ts'));
 await symlink(join(pkg, 'node_modules'), join(source, 'node_modules'));
 await writeFile(join(source, 'server.ts'), `
@@ -53,6 +53,10 @@ let browser;
 try {
   await eventually(() => fetch(base).then(r => r.ok).catch(() => false), Boolean);
   await cli('plugin', 'install', source, '--yes', '--json');
+  const installed = JSON.parse(await cli('plugin', 'list', '--json'));
+  const xero = installed.plugins.find(plugin => plugin.id === 'xero');
+  assert.deepEqual(xero.capabilities.filter(item => item.kind === 'skill').map(item => item.id).sort(), ['xero', 'xero-reconciliation']);
+  assert.ok(xero.capabilities.some(item => item.kind === 'agent-tool' && item.id === 'xero_reconciliation_policy'));
   const config = await (await fetch(base + '/api/v1/system/config')).json();
   assert.ok((await fetch(base + '/api/v1/settings/general', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...config.generalSettings, onboardingCompletedAt: new Date().toISOString() }) })).ok);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
@@ -89,6 +93,24 @@ try {
   await page.setViewportSize({ width: 390, height: 880 }); await screen('first-run-narrow');
   const copy = region().getByRole('button', { name: 'Copy Xero callback URL' }); await copy.focus();
   assert.ok(await copy.evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
+  const policy = page.getByRole('textbox', { name: 'Reconciliation policy note (Obsidian)', exact: true });
+  await policy.waitFor(); assert.equal(await policy.inputValue(), '');
+  await policy.focus(); assert.ok(await policy.evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
+  const policyNote = 'mirror-a/Notebooks/Business/Reference/Accounting policies.md';
+  await policy.fill(policyNote); await policy.press('Tab');
+  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => value.includes(policyNote));
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 960 }); await policy.scrollIntoViewIfNeeded();
+    assert.ok(await policy.evaluate(el => el.getBoundingClientRect().right <= window.innerWidth));
+    if (artifacts) await page.screenshot({ path: join(artifacts, 'policy-settings-' + width + '.png') });
+  }
+  await policy.fill('mirror-a/../Policies.md'); await policy.press('Tab');
+  await eventually(() => policy.getAttribute('aria-invalid'), value => value === 'true');
+  assert.ok((await cli('plugin', 'config', 'xero', '--json')).includes(policyNote), 'invalid input retains the stored reference');
+  if (artifacts) await page.screenshot({ path: join(artifacts, 'policy-settings-invalid-narrow.png') });
+  await policy.fill(''); await policy.press('Tab');
+  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => !value.includes(policyNote));
+  await page.reload(); assert.equal(await policy.inputValue(), '');
   await cli('plugin', 'config', 'xero', 'set', 'clientId', 'EXAMPLE_CLIENT');
   await cli('plugin', 'config', 'xero', 'set', 'clientSecret', 'SECRET_CLIENT');
   await page.reload(); await region().getByRole('button', { name: 'Connect Xero', exact: true }).click();
@@ -162,7 +184,7 @@ try {
   await region().getByRole('button', { name: 'Disconnect', exact: true }).click(); await region().getByRole('heading', { name: 'Get started' }).waitFor(); assert.ok(confirmed);
   assert.equal((await rpc('status')).connected, false);
   const logs = await cli('plugin', 'logs', 'xero', '-n', '15'); assert.match(logs, /Xero accounting_read transport/); assert.doesNotMatch(logs, /SECRET|PRIVATE_ACCOUNT/);
-  console.log('Verified real BB: first-run, pending provider consent, connected, verified read, Bank Rec installer download/file import/duplicate and currency failure/local removal, empty, error/recovery and disconnect confirmation; desktop/narrow, keyboard activation, safe bounded logs. Synthetic provider only.');
+  console.log('Verified real BB: optional native policy setting/save/clear/validation recovery, first-run, pending provider consent, connected, verified read, Bank Rec installer download/file import/duplicate and currency failure/local removal, empty, error/recovery and disconnect confirmation; desktop/narrow, keyboard activation, safe bounded logs. Synthetic provider only.');
 } catch (error) {
   console.error('Review artifacts and disposable data:', root);
   console.error((await readFile(join(root, 'bb.log'), 'utf8')).split('\n').slice(-12).join('\n'));

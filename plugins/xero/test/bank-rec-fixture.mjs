@@ -9,7 +9,7 @@ export function capture(overrides = {}) {
     lines: Array.from({ length: 2 }, (_, i) => ({ date: '12 Sep 2026', payee: 'Example Vendor', spent: '10.00', received: null, reference: 'CARD-123', text: '12 Sep 2026 Example Vendor Spent 10.00 CARD-123', x: 100, y: 100 + i * 70, width: 480, height: 57 })), ...overrides };
 }
 export async function recWorld() {
-  const host = createFakePluginHost({ pluginId: 'xero', agentSkillIds: ['xero'], appUrl: 'https://bb.example', settings: { clientId: 'CLIENT', clientSecret: 'SECRET_CLIENT' } });
+  const host = createFakePluginHost({ pluginId: 'xero', agentSkillIds: ['xero', 'xero-reconciliation'], appUrl: 'https://bb.example', settings: { clientId: 'CLIENT', clientSecret: 'SECRET_CLIENT' } });
   let mode = 'ok', onAccounts = async () => {}; const calls = [];
   await plugin(host.bb, { fetcher: async (url, init) => {
     calls.push({ url: String(url), method: init.method ?? 'GET' });
