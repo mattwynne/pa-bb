@@ -18,7 +18,22 @@ const root = await mkdtemp(join(tmpdir(), 'xero-bb-review-')), source = join(roo
 const port = Number(process.env.BB_REVIEW_PORT ?? 43028), base = `http://127.0.0.1:${port}`;
 const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'), BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_APP_URL: base, BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
 await mkdir(env.HOME); await mkdir(source);
-for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'reconciliation-policy.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
+const obsidianSource = join(root, 'obsidian'); await mkdir(obsidianSource);
+await writeFile(join(obsidianSource, 'package.json'), JSON.stringify({ name: 'bb-plugin-obsidian', version: '0.0.0', type: 'module', bb: { name: 'Obsidian fixture', description: 'Synthetic vault catalog for Xero settings review.', branding: { icon: 'Book' }, server: './server.ts' } }));
+await symlink(join(pkg, 'node_modules'), join(obsidianSource, 'node_modules'));
+await writeFile(join(obsidianSource, 'server.ts'), `
+import { z } from 'zod';
+export default async bb => {
+  let mode = 'empty';
+  bb.rpc.register({ vaultLocations: { input: z.null(), output: z.object({ vaults: z.array(z.object({ id: z.string(), root: z.string(), name: z.string() })), incomplete: z.boolean() }) }, fixtureMode: { input: z.enum(['available', 'empty', 'partial', 'failure']), output: z.null() } }, {
+    vaultLocations: () => {
+      if (mode === 'failure') throw new Error('SECRET PRIVATE_VAULT');
+      return { vaults: mode === 'available' ? [{ id: 'mirror-a', root: 'Notebooks/Business', name: 'Business' }, { id: 'mirror-a', root: 'Notebooks/Personal', name: 'Personal' }] : [], incomplete: mode === 'partial' };
+    }, fixtureMode: value => { mode = value; return null; },
+  });
+};
+`);
+for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'reconciliation-policy.ts', 'policy-vaults.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
 await cp(join(pkg, 'server.ts'), join(source, 'production.ts'));
 await symlink(join(pkg, 'node_modules'), join(source, 'node_modules'));
 await writeFile(join(source, 'server.ts'), `
@@ -34,7 +49,7 @@ export default async bb => {
     if (String(url).includes('/Accounts')) return Response.json({ Accounts: [${JSON.stringify(bankFixture)}] });
     return Response.json({ Organisations: [{ Name: 'Example organisation' }] });
   } });
-  bb.rpc.register({ fixtureMode: { input: z.enum(['connected', 'failure', 'empty', 'practice']), output: z.null() }, fixtureGrant: { input: z.string(), output: z.null() } }, { fixtureMode: input => { mode = input; return null; }, fixtureGrant: input => { grant = input; return null; } });
+  bb.rpc.register({ fixtureMode: { input: z.enum(['connected', 'failure', 'empty', 'practice']), output: z.null() }, fixtureGrant: { input: z.string(), output: z.null() }, fixtureLegacyNote: { input: z.string(), output: z.null() } }, { fixtureMode: input => { mode = input; return null; }, fixtureGrant: input => { grant = input; return null; }, fixtureLegacyNote: async note => { await bb.storage.kv.set('policy-setting-v2', { legacyNote: note }); return null; } });
 };
 `);
 const fd = openSync(join(root, 'bb.log'), 'w', 0o600);
@@ -46,12 +61,13 @@ async function eventually(read, condition) {
   throw new Error('Timed out waiting for BB state');
 }
 const input = join(root, 'input.json');
-async function rpc(method, value = null) {
-  await writeFile(input, JSON.stringify(value)); const response = JSON.parse(await cli('plugin', 'rpc', 'call', 'xero', method, '--input-file', input, '--json')); return response?.result ?? response;
+async function rpc(method, value = null, pluginId = 'xero') {
+  await writeFile(input, JSON.stringify(value)); const response = JSON.parse(await cli('plugin', 'rpc', 'call', pluginId, method, '--input-file', input, '--json')); return response?.result ?? response;
 }
 let browser;
 try {
   await eventually(() => fetch(base).then(r => r.ok).catch(() => false), Boolean);
+  await cli('plugin', 'install', obsidianSource, '--yes', '--json');
   await cli('plugin', 'install', source, '--yes', '--json');
   const installed = JSON.parse(await cli('plugin', 'list', '--json'));
   const xero = installed.plugins.find(plugin => plugin.id === 'xero');
@@ -93,24 +109,49 @@ try {
   await page.setViewportSize({ width: 390, height: 880 }); await screen('first-run-narrow');
   const copy = region().getByRole('button', { name: 'Copy Xero callback URL' }); await copy.focus();
   assert.ok(await copy.evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
-  const policy = page.getByRole('textbox', { name: 'Reconciliation policy note (Obsidian)', exact: true });
+  const policy = page.getByRole('textbox', { name: 'Policy note path', exact: true });
+  const vaultPicker = page.getByRole('button', { name: 'Policy vault', exact: true });
   await policy.waitFor(); assert.equal(await policy.inputValue(), '');
+  await page.getByText('No Obsidian vaults are currently listed.', { exact: false }).waitFor();
+  await vaultPicker.focus(); await page.keyboard.press('Enter');
+  await page.getByRole('menuitem', { name: 'Choose a vault…', exact: true }).waitFor();
+  assert.equal(await page.getByRole('menuitem').count(), 1, 'empty catalog has no fabricated vault');
+  await page.keyboard.press('Escape');
+  await rpc('fixtureMode', 'available', 'obsidian'); await cli('plugin', 'reload', 'xero', '--json'); await page.reload();
+  await vaultPicker.click(); await page.getByRole('menuitem', { name: 'Business', exact: true }).click();
+  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => JSON.parse(value).values.reconciliationPolicyVault === 'mirror-a/Notebooks/Business');
+  assert.equal(await vaultPicker.innerText(), 'Business');
   await policy.focus(); assert.ok(await policy.evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
-  const policyNote = 'mirror-a/Notebooks/Business/Reference/Accounting policies.md';
+  const policyNote = 'Reference/Accounting policies.md';
   await policy.fill(policyNote); await policy.press('Tab');
-  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => value.includes(policyNote));
+  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => JSON.parse(value).values.reconciliationPolicyNote === policyNote);
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 960 }); await policy.scrollIntoViewIfNeeded();
     assert.ok(await policy.evaluate(el => el.getBoundingClientRect().right <= window.innerWidth));
     if (artifacts) await page.screenshot({ path: join(artifacts, 'policy-settings-' + width + '.png') });
   }
-  await policy.fill('mirror-a/../Policies.md'); await policy.press('Tab');
+  await policy.fill('../Policies.md'); await policy.press('Tab');
   await eventually(() => policy.getAttribute('aria-invalid'), value => value === 'true');
   assert.ok((await cli('plugin', 'config', 'xero', '--json')).includes(policyNote), 'invalid input retains the stored reference');
   if (artifacts) await page.screenshot({ path: join(artifacts, 'policy-settings-invalid-narrow.png') });
+  // A pre-picker address converts on reload without changing its target.
+  const legacyNote = 'mirror-a/Notebooks/Business/' + policyNote;
+  await cli('plugin', 'config', 'xero', 'set', 'reconciliationPolicyVault', '__none__');
+  await cli('plugin', 'config', 'xero', 'set', 'reconciliationPolicyNote', legacyNote);
+  await rpc('fixtureLegacyNote', legacyNote); await cli('plugin', 'reload', 'xero', '--json'); await page.reload();
+  await eventually(() => policy.inputValue(), value => value === policyNote);
+  assert.equal(await vaultPicker.innerText(), 'Business');
+  for (const mode of ['failure', 'partial', 'empty']) {
+    await rpc('fixtureMode', mode, 'obsidian'); await cli('plugin', 'reload', 'xero', '--json'); await page.reload();
+    await eventually(() => vaultPicker.innerText(), value => value.includes('Business') && value.includes('not currently listed'));
+    assert.equal(await policy.inputValue(), policyNote, 'discovery does not erase the saved note');
+    if (artifacts) await page.screenshot({ path: join(artifacts, 'policy-vault-' + mode + '-narrow.png') });
+  }
+  await rpc('fixtureMode', 'available', 'obsidian'); await cli('plugin', 'reload', 'xero', '--json'); await page.reload();
   await policy.fill(''); await policy.press('Tab');
-  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => !value.includes(policyNote));
+  await eventually(() => cli('plugin', 'config', 'xero', '--json'), value => JSON.parse(value).values.reconciliationPolicyNote === '');
   await page.reload(); assert.equal(await policy.inputValue(), '');
+  assert.equal(await vaultPicker.innerText(), 'Business', 'clearing a note does not erase the vault choice');
   await cli('plugin', 'config', 'xero', 'set', 'clientId', 'EXAMPLE_CLIENT');
   await cli('plugin', 'config', 'xero', 'set', 'clientSecret', 'SECRET_CLIENT');
   await page.reload(); await region().getByRole('button', { name: 'Connect Xero', exact: true }).click();
@@ -184,7 +225,7 @@ try {
   await region().getByRole('button', { name: 'Disconnect', exact: true }).click(); await region().getByRole('heading', { name: 'Get started' }).waitFor(); assert.ok(confirmed);
   assert.equal((await rpc('status')).connected, false);
   const logs = await cli('plugin', 'logs', 'xero', '-n', '15'); assert.match(logs, /Xero accounting_read transport/); assert.doesNotMatch(logs, /SECRET|PRIVATE_ACCOUNT/);
-  console.log('Verified real BB: optional native policy setting/save/clear/validation recovery, first-run, pending provider consent, connected, verified read, Bank Rec installer download/file import/duplicate and currency failure/local removal, empty, error/recovery and disconnect confirmation; desktop/narrow, keyboard activation, safe bounded logs. Synthetic provider only.');
+  console.log('Verified real BB: named native vault picker, vault-relative note save/clear, legacy conversion, discovery outage/partial/empty recovery, validation, first-run, pending provider consent, connected, verified read, Bank Rec installer download/file import/duplicate and currency failure/local removal, empty, error/recovery and disconnect confirmation; desktop/narrow, keyboard activation, safe bounded logs. Synthetic provider only.');
 } catch (error) {
   console.error('Review artifacts and disposable data:', root);
   console.error((await readFile(join(root, 'bb.log'), 'utf8')).split('\n').slice(-12).join('\n'));

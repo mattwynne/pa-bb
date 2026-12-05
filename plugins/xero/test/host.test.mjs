@@ -7,9 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // Synthetic public SDK fixtures only. No real account, credentials or Xero calls.
 const TENANT = '11111111-1111-4111-8111-111111111111', INVOICE = '33333333-3333-4333-8333-333333333333';
+const policyCatalog = { vaults: [{ id: 'mirror-a', root: 'Notebooks/Business', name: 'Business' }, { id: 'mirror-b', root: '', name: 'Personal' }], incomplete: false };
 const scopes = 'offline_access accounting.invoices accounting.contacts.read accounting.settings.read accounting.payments accounting.attachments accounting.banktransactions.read accounting.reports.banksummary.read accounting.reports.trialbalance.read accounting.reports.profitandloss.read accounting.reports.balancesheet.read';
 async function world(settings = { clientId: 'CLIENT', clientSecret: 'SECRET_CLIENT' }, appUrl = 'https://bb.example', hostOptions = {}) {
-  const host = createFakePluginHost({ pluginId: 'xero', agentSkillIds: ['xero', 'xero-reconciliation'], appUrl, settings, ...hostOptions });
+  const host = createFakePluginHost({ pluginId: 'xero', agentSkillIds: ['xero', 'xero-reconciliation'], appUrl, settings, ...hostOptions,
+    sdk: { plugins: { callRpc: async () => policyCatalog }, ...hostOptions.sdk } });
+  await hostOptions.setup?.(host);
   const calls = []; let mode = 'ok', now = Date.now();
   await plugin(host.bb, { clock: () => now, fetcher: async (url, init) => {
     calls.push({ url: String(url), init });
@@ -34,12 +37,12 @@ test('stock BB settings, protected client secret, OAuth callback and actual orga
   try {
     assert.equal(w.calls.length, 0); assert.equal((await w.rpc('status')).connected, false);
     assert.equal((await w.rpc('status')).redirectUri, 'https://bb.example/api/v1/plugins/xero/http/callback');
-    assert.deepEqual((await w.selected()).tools.map(t => t.name), ['xero_reconciliation_policy', 'xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema']);
+    assert.deepEqual((await w.selected()).tools.map(t => t.name), ['xero_list_policy_vaults', 'xero_reconciliation_policy', 'xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema']);
     const response = await w.connect(); assert.equal(response.status, 303); assert.equal(response.headers.get('location'), '/settings/plugins/xero');
     assert.equal(response.headers.get('cache-control'), 'no-store'); assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
     const status = await w.rpc('status'); assert.equal(status.connected, true); assert.equal(status.organisations[0].tenantName, 'Example organisation');
     assert.equal(status.organisations[0].checkedAt, null); assert.doesNotMatch(JSON.stringify(status), /SECRET/);
-    assert.equal((await w.selected()).tools.length, 16); assert.deepEqual((await w.selected()).skills.map(s => s.name ?? s), ['xero', 'xero-reconciliation']);
+    assert.equal((await w.selected()).tools.length, 17); assert.deepEqual((await w.selected()).skills.map(s => s.name ?? s), ['xero', 'xero-reconciliation']);
     await w.rpc('check', { tenantId: TENANT }); assert.ok((await w.rpc('status')).organisations[0].checkedAt);
     assert.equal(w.calls.at(-1).init.method, 'GET');
   } finally { await w.close(); }
@@ -52,12 +55,12 @@ test('policy setting is agent-accessible without login and shares persisted UI s
     return JSON.parse(result.content[0].text);
   };
   try {
-    assert.deepEqual(await call({}), { note: '', reference: null, noteAccess: 'not_checked' });
+    assert.deepEqual(await call({}), { note: '', reference: null, noteAccess: 'not_checked', vault: null, path: '', configuration: 'no_note' });
     const note = 'mirror-a/Notebooks/Business/Reference/Accounting policies.md';
     const result = await call({ note });
     assert.deepEqual(result.reference, { vaultId: 'mirror-a', path: 'Notebooks/Business/Reference/Accounting policies.md' });
     assert.equal(result.noteAccess, 'not_checked'); assert.equal((await call({})).note, note);
-    await w.host.harness.behavior.setSettings({ reconciliationPolicyNote: 'mirror-b/Policies.md' });
+    await w.host.harness.behavior.setSettings({ reconciliationPolicyVault: 'mirror-b', reconciliationPolicyNote: 'Policies.md' });
     assert.equal((await call({})).note, 'mirror-b/Policies.md');
     for (const invalid of ['../Policies.md', 'mirror-a/../Policies.md', 'https://example.test/Policies.md']) {
       await assert.rejects(w.host.harness.behavior.setSettings({ reconciliationPolicyNote: invalid }));
@@ -66,14 +69,96 @@ test('policy setting is agent-accessible without login and shares persisted UI s
     }
     await call({ note: '' }); assert.equal((await call({})).reference, null); assert.equal(w.calls.length, 0);
     assert.equal((await w.rpc('status')).configured, true, 'policy writes preserve client settings');
-    assert.deepEqual(w.host.harness.sdk.callsTo('plugins.callRpc'), [], 'saving never reads or edits Obsidian');
+    assert.equal(w.host.harness.sdk.callsTo('plugins.callRpc').length, 1, 'only startup vault discovery; saving never reads or edits a note');
+  } finally { await w.close(); }
+});
+test('vault discovery and paired agent settings resolve a nested logical vault without asking for a full reference', async () => {
+  const w = await world();
+  const call = async (name, input) => w.host.harness.behavior.callAgentTool(name, input);
+  try {
+    const listed = JSON.parse((await call('xero_list_policy_vaults', {})).content[0].text);
+    assert.equal(listed.incomplete, false); assert.equal(listed.nextPage, null);
+    const business = listed.vaults.find(vault => vault.name === 'Business');
+    const set = await call('xero_reconciliation_policy', { vault: business.selection, path: 'Areas/Company/Policies.md' });
+    assert.notEqual(set.isError, true);
+    const saved = JSON.parse(set.content[0].text);
+    assert.deepEqual(saved.reference, { vaultId: 'mirror-a', path: 'Notebooks/Business/Areas/Company/Policies.md' });
+    assert.equal(saved.path, 'Areas/Company/Policies.md'); assert.equal(saved.noteAccess, 'not_checked');
+    const bad = await call('xero_reconciliation_policy', { vault: 'unknown', path: 'Policies.md' });
+    assert.equal(bad.isError, true);
+    assert.equal(JSON.parse((await call('xero_reconciliation_policy', {})).content[0].text).note, saved.note);
+    assert.equal(w.calls.length, 0); assert.equal(w.host.harness.sdk.callsTo('plugins.callRpc').length, 1);
+  } finally { await w.close(); }
+});
+test('agent vault choices paginate the same complete catalog offered by Configuration', async () => {
+  const vaults = Array.from({ length: 25 }, (_, index) => ({ id: `mirror-${index}`, root: '', name: `Vault ${index}` }));
+  const w = await world(undefined, undefined, { sdk: { plugins: { callRpc: async () => ({ vaults, incomplete: false }) } } });
+  try {
+    const read = async page => JSON.parse((await w.host.harness.behavior.callAgentTool('xero_list_policy_vaults', { page })).content[0].text);
+    const first = await read(1), second = await read(first.nextPage);
+    assert.equal(first.vaults.length, 20); assert.equal(first.incomplete, false); assert.equal(second.vaults.length, 5); assert.equal(second.nextPage, null);
+    assert.equal(new Set([...first.vaults, ...second.vaults].map(v => v.selection)).size, 25);
+  } finally { await w.close(); }
+});
+test('legacy full references migrate to a named vault and relative path while preserving the exact note target', async () => {
+  const note = 'mirror-a/Notebooks/Business/Areas/Policies.md';
+  const w = await world({ reconciliationPolicyNote: note, clientId: 'CLIENT', clientSecret: 'SECRET_CLIENT' });
+  try {
+    const result = JSON.parse((await w.host.harness.behavior.callAgentTool('xero_reconciliation_policy', {})).content[0].text);
+    assert.equal(result.note, note); assert.equal(result.vault, 'mirror-a/Notebooks/Business'); assert.equal(result.path, 'Areas/Policies.md');
+    assert.equal(result.configuration, 'configured'); assert.equal(w.calls.length, 0); assert.equal((await w.rpc('status')).configured, true);
+  } finally { await w.close(); }
+});
+test('an unavailable legacy vault is retained, while incomplete new paths never become legacy connection IDs after restart', async () => {
+  const legacy = 'mirror-a/Notebooks/Business/Policies.md';
+  const unavailable = { plugins: { callRpc: async () => { throw new Error('SECRET PRIVATE_VAULT'); } } };
+  const w = await world({ reconciliationPolicyNote: legacy }, undefined, { sdk: unavailable });
+  try {
+    const result = JSON.parse((await w.host.harness.behavior.callAgentTool('xero_reconciliation_policy', {})).content[0].text);
+    assert.equal(result.note, legacy); assert.equal(result.configuration, 'legacy_reference');
+    assert.deepEqual(result.reference, { vaultId: 'mirror-a', path: 'Notebooks/Business/Policies.md' });
+    assert.doesNotMatch(JSON.stringify(w.host.harness.inspection.logEntries), /SECRET|PRIVATE_VAULT/);
+  } finally { await w.close(); }
+  const fresh = await world({ reconciliationPolicyNote: 'Areas/New policies.md' }, undefined, {
+    setup: async host => host.bb.storage.kv.set('policy-setting-v2', { legacyNote: legacy }),
+  });
+  try {
+    const result = JSON.parse((await fresh.host.harness.behavior.callAgentTool('xero_reconciliation_policy', {})).content[0].text);
+    assert.equal(result.reference, null); assert.equal(result.configuration, 'choose_vault');
+  } finally { await fresh.close(); }
+});
+test('saved named vault survives unavailable, partial and completely empty discovery without being retargeted', async () => {
+  for (const catalog of [null, { vaults: [], incomplete: true }, { vaults: [], incomplete: false }]) {
+    const w = await world({ reconciliationPolicyVault: 'mirror-a/Notebooks/Business', reconciliationPolicyNote: 'Policies.md' }, undefined, {
+      sdk: { plugins: { callRpc: async () => { if (catalog === null) throw new Error('SECRET PRIVATE_VAULT'); return catalog; } } },
+      setup: async host => { await host.bb.storage.kv.set('policy-vaults-v1', policyCatalog.vaults); await host.bb.storage.kv.set('policy-setting-v2', { legacyNote: '' }); },
+    });
+    try {
+      const result = JSON.parse((await w.host.harness.behavior.callAgentTool('xero_reconciliation_policy', {})).content[0].text);
+      assert.deepEqual(result.reference, { vaultId: 'mirror-a', path: 'Notebooks/Business/Policies.md' });
+      const list = JSON.parse((await w.host.harness.behavior.callAgentTool('xero_list_policy_vaults', {})).content[0].text);
+      assert.equal(list.vaults[0].listed, false);
+    } finally { await w.close(); }
+  }
+});
+test('a legacy address paired with a different vault is a safe configuration error, never a retargeted read', async () => {
+  const legacy = 'mirror-a/Notebooks/Business/PRIVATE_POLICY.md';
+  const w = await world({ reconciliationPolicyVault: 'mirror-b', reconciliationPolicyNote: legacy }, undefined, {
+    setup: async host => host.bb.storage.kv.set('policy-setting-v2', { legacyNote: legacy }),
+  });
+  try {
+    const result = await w.host.harness.behavior.callAgentTool('xero_reconciliation_policy', {});
+    assert.equal(result.isError, true);
+    const logs = JSON.stringify(w.host.harness.inspection.logEntries);
+    assert.match(logs, /Xero reconciliation_policy configuration/); assert.doesNotMatch(logs + JSON.stringify(result), /PRIVATE_POLICY/);
+    assert.equal(w.calls.length, 0); assert.equal(w.host.harness.sdk.callsTo('plugins.callRpc').length, 1);
   } finally { await w.close(); }
 });
 test('changing only policy preserves pending sign-in, verified reads and the reference across disconnect', async () => {
   const w = await world();
   try {
     const { url } = await w.rpc('beginConnect');
-    await w.host.harness.behavior.setSettings({ reconciliationPolicyNote: 'mirror-a/Policies.md' });
+    await w.host.harness.behavior.setSettings({ reconciliationPolicyVault: 'mirror-a/Notebooks/Business', reconciliationPolicyNote: 'Policies.md' });
     const response = await w.host.harness.behavior.fetchHttp('GET', '/callback?state=' + new URL(url).searchParams.get('state') + '&code=SECRET_CODE');
     assert.equal(response.status, 303);
     await w.rpc('check', { tenantId: TENANT }); const before = await w.rpc('status'), calls = w.calls.length;
@@ -87,7 +172,7 @@ test('changing only policy preserves pending sign-in, verified reads and the ref
   } finally { await w.close(); }
 });
 test('policy storage failures are bounded and uncertain setting writes are not retried', async () => {
-  const host = createFakePluginHost({ pluginId: 'xero', agentSkillIds: ['xero', 'xero-reconciliation'] });
+  const host = createFakePluginHost({ pluginId: 'xero', agentSkillIds: ['xero', 'xero-reconciliation'], sdk: { plugins: { callRpc: async () => policyCatalog } } });
   const define = host.bb.settings.define.bind(host.bb.settings); let failRead = false, failWrite = false, writes = 0;
   host.bb.settings.define = descriptors => {
     const handle = define(descriptors);
@@ -105,13 +190,13 @@ test('policy storage failures are bounded and uncertain setting writes are not r
     failRead = true;
     let result = await host.harness.behavior.callAgentTool('xero_reconciliation_policy', {});
     assert.equal(result.isError, true); failRead = false; failWrite = true;
-    result = await host.harness.behavior.callAgentTool('xero_reconciliation_policy', { note: 'mirror-a/Private policy.md' });
+    result = await host.harness.behavior.callAgentTool('xero_reconciliation_policy', { vault: 'mirror-b', path: 'Private policy.md' });
     assert.equal(result.isError, true); assert.equal(writes, 1);
     const logs = JSON.stringify(host.harness.inspection.logEntries);
     assert.match(logs, /Xero reconciliation_policy storage/); assert.doesNotMatch(logs + JSON.stringify(result), /SECRET|PRIVATE_NOTE|Private policy/);
     failWrite = false;
     result = await host.harness.behavior.callAgentTool('xero_reconciliation_policy', {});
-    assert.equal(JSON.parse(result.content[0].text).note, 'mirror-a/Private policy.md'); assert.equal(writes, 1);
+    assert.equal(JSON.parse(result.content[0].text).note, 'mirror-b/Private policy.md'); assert.equal(writes, 1);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 test('failed callback has a safe recovery link and never reflects callback data', async () => {
@@ -208,11 +293,11 @@ test('built handlers save original downloads using the current BB-server thread 
 test('disconnect removes only plugin connection and pending authorization, not provider records', async () => {
   const w = await world();
   try {
-    await w.connect(); const { url } = await w.rpc('beginConnect'); const count = w.calls.length;
+    await w.connect(); const { url } = await w.rpc('beginConnect'); const count = w.calls.length, rpcCount = w.host.harness.sdk.callsTo('plugins.callRpc').length;
     await w.rpc('disconnect'); assert.equal((await w.rpc('status')).connected, false); assert.equal(w.calls.length, count);
     const response = await w.host.harness.behavior.fetchHttp('GET', '/callback?state=' + new URL(url).searchParams.get('state') + '&code=SECRET_CODE');
     assert.equal(response.status, 400); assert.equal((await w.rpc('status')).connected, false);
-    assert.deepEqual(w.host.harness.sdk.callsTo('plugins.callRpc'), []);
+    assert.equal(w.host.harness.sdk.callsTo('plugins.callRpc').length, rpcCount, 'disconnect calls no other integration');
   } finally { await w.close(); }
 });
 test('missing client configuration and insecure remote callback fail before network', async () => {
