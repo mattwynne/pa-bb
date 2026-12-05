@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { nameActionProject } from './core/action-project-name.ts';
-import { leadingEmoji } from './core/project-emoji.ts';
+import { leadingEmoji, type askGtdHelper } from './core/project-emoji.ts';
 import { actionBrowseSurfaces, actionBrowseToolNames, actionCommands, registerActionTools } from './core/action-tools.ts';
 import { actionToolNames, changeActions, listActions, openActions, prepareActionProject, type ActionChange, type ActionTarget } from './core/actions.ts';
 import { splitActionContexts } from './core/contexts.ts';
@@ -66,7 +66,8 @@ export function formatAreas(page: AreaPage): string {
 }
 export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Promise<BackendSelection>; selectAreas?: () => Promise<AreaBackendSelection>;
   chooseEmoji?: (title: string, signal: AbortSignal) => Promise<string>; avatarFetch?: typeof fetch;
-  publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink }, reactivationClock = Date.now) {
+  publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
+  askActionThreadTitle?: typeof askGtdHelper }, reactivationClock = Date.now) {
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
   try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
   // BB only honours a saved select value that is still offered. Keep offering
@@ -818,7 +819,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     enteredWrites.add(task);
     try { return await task; } finally { enteredWrites.delete(task); }
   };
-  const threads = threadActions(bb, select, selectAreas);
+  const threads = threadActions(bb, select, selectAreas, dependencies?.askActionThreadTitle);
   const changes = projectChanges(bb, async () => {
     const config = await settings.get();
     return { ...config, automaticReactivation: !closing && config.automaticReactivation };

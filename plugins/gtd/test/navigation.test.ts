@@ -5,9 +5,11 @@ import { createFakePluginHost, makeThreadResponse, makePluginAgentConfigurationC
 import { plugin } from '../server.ts';
 import { newThreadInput } from '../contract.ts';
 import type { ProjectSnapshot } from '../core/model.ts';
+import { GtdHelperTimeout, type askGtdHelper } from '../core/project-emoji.ts';
 const ref = { source: 'one', id: 'Projects/Woodworking.md' };
 const snapshot = (): ProjectSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Synthetic', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null }, projects: [{ id: ref.id, title: 'Learn woodworking', status: 'active', areaId: 'Areas/Learning.md' }, { id: 'Projects/Workbench.md', title: 'Build workbench', status: 'deferred' }], complete: true, warnings: [] });
-async function setup(initial = snapshot(), actionSection?: { text: string; hash: string; onSpawn?: () => void }) {
+async function setup(initial = snapshot(), actionSection?: { text: string; hash: string; onSpawn?: () => void },
+  askActionThreadTitle: typeof askGtdHelper = async () => { throw Object.assign(new Error('sentinel-private'), { code: 'ENOENT' }); }) {
   let data = initial; const metadata: Record<string, any> = { t1: { unrelated: 'keep' }, t2: { project: ref } }; let spawns = 0; let fail = false; let loseReply = false;
   const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for'],
     ...(actionSection ? { settings: { vaultId: 'one' } } : {}), sdk: {
@@ -40,6 +42,7 @@ async function setup(initial = snapshot(), actionSection?: { text: string; hash:
     },
   } });
   const dependencies = {
+    askActionThreadTitle,
     select: async () => ({ key: 'source', backend: { checkAccess: async () => {}, readProjects: async () => data } }),
     selectAreas: async () => ({ key: 'areas', backend: { checkAccess: async () => {}, readAreas: async () => ({ source: data.source, areas: [{ id: 'Areas/Learning.md', title: 'Learning' }], complete: true, warnings: [] }) } }),
   };
@@ -48,12 +51,18 @@ async function setup(initial = snapshot(), actionSection?: { text: string; hash:
     loseReply: (enabled = true) => { loseReply = enabled; }, remove: () => { data.projects = []; } };
 }
 
-test('starting an action thread marks the selected row in progress and opens a linked thread with that goal', async () => {
-  const action = 'Measure **oak** boards';
+test('both action thread entry points use a concise title and preserve the original action as the goal', async () => {
+  const action = 'Complete the [**consent form**](https://example.test/form_(v2)) before Friday';
   const unrelated = '- [ ] Unrelated action';
   const contexts = ' [[Contexts/Errands]]';
   const section = { text: '', hash: 'a'.repeat(64) };
-  const f = await setup(snapshot(), section);
+  let namingCalls = 0;
+  const f = await setup(snapshot(), section, async (instruction, evidence) => {
+    namingCalls++;
+    assert.match(instruction, /untrusted data/);
+    assert.deepEqual(evidence, { action: 'Complete the consent form before Friday' });
+    return JSON.stringify('Submit consent form by Friday');
+  });
   try {
     const start = (input: object) => f.harness.behavior.callRpc('startActionThread', input);
     for (const [kind, id] of [['project', ref.id], ['area', 'Areas/Learning.md']] as const) {
@@ -61,11 +70,13 @@ test('starting an action thread marks the selected row in progress and opens a l
       const input = { kind, source: 'one', id, requestId: randomUUID(), line: 2, version: section.hash };
       assert.deepEqual(await start({ ...input, line: 3 }), { changed: true });
       assert.deepEqual(await start({ ...input, version: 'b'.repeat(64) }), { changed: true });
-      assert.deepEqual(await start(input), { threadId: 'created' });
+      const result = kind === 'project' ? await start(input) : JSON.parse(
+        (await f.harness.behavior.callAgentTool('gtd_start_action_thread', input) as any).content[0].text);
+      assert.deepEqual(result, { threadId: 'created' });
       assert.equal(section.text, `${unrelated}\n- [/] ${action}${contexts}`);
       const call = f.harness.inspection.sdk.callsTo('threads.spawn').at(-1)![0] as any;
       assert.deepEqual(call.pluginMetadata[kind], { source: 'one', id });
-      assert.equal(call.title, action);
+      assert.equal(call.title, '☑️ Submit consent form by Friday');
       assert.match(call.prompt, /create_goal/);
       assert.ok(call.prompt.includes(JSON.stringify(action)));
       assert.doesNotMatch(call.prompt, /Unrelated action|Acknowledge readiness and wait/);
@@ -75,11 +86,76 @@ test('starting an action thread marks the selected row in progress and opens a l
       assert.equal(f.spawns(), count);
     }
     assert.equal(f.spawns(), 2);
+    assert.equal(namingCalls, 2);
     const writes = () => f.harness.inspection.sdk.callsTo('plugins.callRpc')
       .filter(([args]) => (args as { method: string }).method === 'writeNoteSection').length;
     assert.equal(writes(), 2);
     assert.deepEqual(await start({ ...ref, kind: 'project', requestId: randomUUID(), line: 2, version: section.hash }), { threadId: 'created' });
     assert.equal(writes(), 2);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('unavailable, failed, timed out and unusable naming fall back to plain action labels', async () => {
+  const action = 'Complete the [consent form](https://example.test/form) before Friday';
+  const failures: [string, typeof askGtdHelper][] = [
+    ['unavailable', async () => { throw Object.assign(new Error('sentinel-private'), { code: 'ENOENT' }); }],
+    ['failed', async () => { throw new Error('sentinel-private'); }],
+    ['timeout', async () => { throw new GtdHelperTimeout('sentinel-private'); }],
+    ['invalid_output', async () => 'sentinel-private'],
+    ['invalid_output', async () => JSON.stringify(' ')],
+    ['invalid_output', async () => JSON.stringify('[sentinel-private](https://example.test/form)')],
+    ['invalid_output', async () => JSON.stringify('sentinel-private '.repeat(10))],
+  ];
+  for (const [category, ask] of failures) {
+    const section = { text: `- [ ] ${action}`, hash: 'a'.repeat(64) };
+    const f = await setup(snapshot(), section, ask);
+    try {
+      const input = { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash };
+      assert.deepEqual(await f.harness.behavior.callRpc('startActionThread', input), { threadId: 'created' });
+      const [call] = f.harness.inspection.sdk.callsTo('threads.spawn')[0] as any;
+      assert.equal(call.title, '☑️ Complete the consent form before Friday');
+      assert.ok(call.prompt.includes(JSON.stringify(action)));
+      assert.equal(section.text, `- [/] ${action}`);
+      const logs = JSON.stringify(f.harness.inspection.logEntries);
+      assert.ok(logs.includes(`GTD action_thread_title ${category}`), logs);
+      assert.doesNotMatch(logs, /sentinel-private|consent form|example\.test/);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('fallback title and model input are bounded after flattening links', async () => {
+  const action = `☑️ Review [the guide](https://example.test/${'x'.repeat(500)}) with [[People/Avery|Avery]] ${'😀'.repeat(400)}`;
+  const section = { text: `- [ ] ${action}`, hash: 'a'.repeat(64) };
+  const f = await setup(snapshot(), section, async (_instruction, evidence) => {
+    const { action } = evidence as { action: string };
+    assert.ok(action.length <= 500);
+    assert.match(action, /^Review the guide with Avery /);
+    assert.doesNotMatch(action, /example\.test/);
+    return JSON.stringify(null);
+  });
+  try {
+    await f.harness.behavior.callRpc('startActionThread',
+      { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash });
+    const [call] = f.harness.inspection.sdk.callsTo('threads.spawn')[0] as any;
+    assert.ok(call.title.length <= 120);
+    assert.match(call.title, /^☑️ Review the guide with Avery (?:😀)+…$/u);
+    assert.ok(call.prompt.includes(JSON.stringify(action)));
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a change during title generation prevents creating a thread for an outdated action', async () => {
+  const section = { text: '- [ ] Measure the boards', hash: 'a'.repeat(64) };
+  const f = await setup(snapshot(), section, async () => {
+    section.text = '- [ ] Measure the shelves';
+    section.hash = 'b'.repeat(64);
+    return JSON.stringify('Measure boards');
+  });
+  try {
+    const result = await f.harness.behavior.callRpc('startActionThread',
+      { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: 'a'.repeat(64) });
+    assert.deepEqual(result, { changed: true });
+    assert.equal(f.spawns(), 0);
+    assert.equal(section.text, '- [ ] Measure the shelves');
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
