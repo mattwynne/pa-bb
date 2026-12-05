@@ -431,9 +431,11 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
             const complete = [preferred, alternative].find(completeBody);
             content = complete ? { text: complete.text } : htmlExcerpt(preferred) ?? htmlExcerpt(alternative);
             if (!fallback) reason = 'body_fetch_limit';
+            else if ([plain, preferred, alternative].some(body => body.tooManyParts)) reason = 'body_parts_limit';
             else if ([plain, preferred, alternative].some(body => body.text.length > evidenceTextLimit)) reason = 'text_limit';
             else if (preferred.incomplete && preferred.html || alternative.incomplete && alternative.html) reason = 'incomplete_html';
             else if (preferred.html || alternative.html) reason = 'no_visible_html';
+            else reason = 'no_readable_body';
           }
           const size = content ? Buffer.byteLength(content.text) : 0;
           if (!row || !content || size > remaining) {

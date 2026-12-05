@@ -211,7 +211,7 @@ test('Archive polling uses the dedicated opt-in, checks the JMAP login and reche
   }
 });
 
-async function fixture({ filing = false, mime, plain, htmlTruncated = false, changeOnHtml, oversizeBatch = false } = {}) {
+async function fixture({ filing = false, mime, plain, htmlTruncated = false, changeOnHtml, oversizeBatch = false, parts } = {}) {
   let mailboxIds = filing ? { inbox: true, school: true } : { inbox: true, work: true };
   let keywords = { $flagged: true };
   let mode = 'ordinary';
@@ -288,7 +288,11 @@ async function fixture({ filing = false, mime, plain, htmlTruncated = false, cha
           ...(input.properties.includes('to') ? { to: [{ email: 'recipient@example.test' }] } : {}),
           ...(input.properties.includes('attachments') ? { attachments: [{ name: 'Synthetic.PDF' }] } : {}),
           ...(input.properties.includes('messageId') ? { messageId: ['anchor@example.org'], inReplyTo: null, references: null } : {}),
-          ...(input.fetchTextBodyValues && html !== undefined && id === emailId ? {
+          ...(input.fetchTextBodyValues && parts && id === emailId ? {
+            textBody: parts.map(([partId, type]) => part(partId, type)),
+            ...(input.fetchHTMLBodyValues ? { htmlBody: parts.map(([partId, type]) => part(partId, type)) } : {}),
+            bodyValues: Object.fromEntries(parts.filter(([, , text]) => text !== undefined).map(([partId, , text]) => [partId, value(text)])),
+          } : input.fetchTextBodyValues && html !== undefined && id === emailId ? {
             textBody: [plain ? plainPart : htmlPart], ...(input.fetchHTMLBodyValues ? { htmlBody: [htmlPart] } : {}),
             bodyValues: { ...(plain ? { '1.1': value(plain.text, plain.truncated, plain.encodingProblem) } : {}),
               ...(!plain || input.fetchHTMLBodyValues ? { '1.2': value(html.slice(0, input.maxBodyValueBytes),
@@ -429,9 +433,10 @@ test('empty readable evidence reaches the opted-in Review caller, and legacy cal
     const result = await f.call('inboxZeroEvidence', { accountId, emailId, reportEmpty: true });
     assert.deepEqual(result.messages, []);
     assert.deepEqual(result.coverage, { total: 1, incomplete: true });
+    assert.equal(result.bodyUnavailable, 'no_readable_body');
     assert.deepEqual(f.log, []);
     await assert.rejects(f.call('inboxZeroEvidence', { accountId, emailId }), /evidence is unavailable/);
-    assert.deepEqual(f.log, ['Fastmail inbox_zero_evidence incomplete_body']);
+    assert.deepEqual(f.log, ['Fastmail inbox_zero_evidence no_readable_body']);
   } finally { await f.close(); }
 });
 
@@ -521,5 +526,37 @@ test('standing screening includes exact To and file names and a changed thread p
     const fresh = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
     assert.equal(await f.call('inboxZeroArchive', { ...input, threadVersion: fresh.version }), 'confirmed');
     assert.equal(f.writes, 1);
+  } finally { await f.close(); }
+});
+
+// Apple Mail forwards split the text around each inline image. The PDF is an attachment, not a body part.
+const appleForward = [
+  ['1', 'text/plain', 'Begin forwarded message:\n\nFrom: Robin Example <robin@example.test>\nSubject: Allotment rota'],
+  ['2', 'image/png'], ['3', 'text/plain', 'Hi all, the spring rota is attached.'],
+  ['4', 'image/jpeg'], ['5', 'text/plain', 'Please pick two Saturdays by Friday.'],
+  ['6', 'image/png'], ['7', 'text/plain', 'Thanks,'], ['8', 'image/png'], ['9', 'text/plain', 'Robin'],
+  ['10', 'image/gif'], ['11', 'text/plain', 'Allotment society'], ['12', 'image/png'], ['13', 'text/plain', 'Plot 14'],
+];
+
+test('an Apple Mail forward with inline images between text parts gives standing rules its full text', async () => {
+  const f = await fixture({ parts: appleForward });
+  try {
+    const result = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true, reportEmpty: true });
+    assert.equal(result.bodyUnavailable, undefined);
+    assert.deepEqual(result.coverage, { total: 1, incomplete: false });
+    const [message] = result.messages;
+    assert.equal(message.partial, undefined);
+    assert.equal(message.text, appleForward.flatMap(([, type, text]) => type === 'text/plain' ? [text] : []).join('\n\n'));
+    assert.doesNotMatch(f.log.join('\n'), /Robin|allotment/i);
+  } finally { await f.close(); }
+});
+
+test('a body beyond the part bound is reported with its reason instead of being dropped', async () => {
+  const parts = Array.from({ length: 501 }, (_, i) => [String(i + 1), i % 2 ? 'image/png' : 'text/plain', i % 2 ? undefined : 'Line ' + i]);
+  const f = await fixture({ parts });
+  try {
+    const result = await f.call('inboxZeroEvidence', { accountId, emailId, reportEmpty: true });
+    assert.deepEqual(result.messages, []);
+    assert.equal(result.bodyUnavailable, 'body_parts_limit');
   } finally { await f.close(); }
 });

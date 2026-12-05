@@ -3,9 +3,11 @@ import { z } from 'zod';
 
 export const bodyFetchLimit = 128 * 1024;
 export const evidenceTextLimit = 12_000;
-export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit']);
+export const bodyPartLimit = 500;
+export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit', 'body_parts_limit', 'no_readable_body']);
 
-export const bodyParts = z.array(z.object({ partId: z.string().min(1).max(128), type: z.string() })).max(8);
+// The count is checked in bodyText so an unusually long body reports a reason instead of being dropped.
+export const bodyParts = z.array(z.object({ partId: z.string().min(1).max(128), type: z.string().max(255) })).max(10_000);
 export const bodyValues = z.record(z.string().min(1).max(128), z.unknown());
 const bodyValue = z.object({ value: z.string().max(bodyFetchLimit), isTruncated: z.boolean(), isEncodingProblem: z.boolean() });
 
@@ -44,6 +46,8 @@ export function bodyText(parts: z.infer<typeof bodyParts> | undefined, values: z
   const text: string[] = [];
   let incomplete = !parts?.length;
   let html = false;
+  // Mail clients split text around inline images (Apple Mail signatures, for example). Read every text part.
+  if (parts && parts.length > bodyPartLimit) return { text: '', incomplete: true, html, tooManyParts: true };
   for (const { partId, type } of parts ?? []) {
     if (type.startsWith('image/') || type.startsWith('audio/') || type.startsWith('video/')) continue;
     const value = bodyValue.safeParse(values[partId]).data;
@@ -59,7 +63,7 @@ export function bodyText(parts: z.infer<typeof bodyParts> | undefined, values: z
     incomplete ||= value.isTruncated;
   }
   const joined = text.join('\n\n');
-  return { text: joined, incomplete, html };
+  return { text: joined, incomplete, html, tooManyParts: false };
 }
 
 type BodyText = ReturnType<typeof bodyText>;
