@@ -6,10 +6,12 @@ Open **Review** and choose a **Mailbox**. Screener is selected by default, or In
 
 Review verifies each conversation's starting messages and screens them against the configured Obsidian rules. The board follows mailbox order and prepares the current slot and up to two ahead.
 
-- **Up next** lists queued conversations. **Preparing** shows screening, checklist preparation and ready cards awaiting their turn.
+- **Up next** lists queued conversations. **Preparing** shows screening, checklist preparation, blocked preparations and ready cards awaiting their turn.
 - **Now** picks the first ready conversation in queue order and keeps it open while earlier conversations finish preparing. It offers **Apply**, **Skip**, **Refresh context** and the email's chat. **Skip** moves the card to the end of the queue.
-- **Applying** shows **Needs you** first, followed by approved checklist work and active follow-ups. The tab count is the number of conversations that need the owner.
+- **Applying** shows approved checklist work, active follow-ups and any issues that remain from that work.
 - **Done** keeps finished rows and their outcomes. **Archive** confirms the associated BB chat archive before removing the row from the board.
+
+**Needs you** flags a conversation in its current tab. Each tab shows its conversation count and a separate count when any of those conversations need attention.
 
 Progress counts standing-rule archives and conversations that moved out of the mailbox. Review archives the BB chat for a moved conversation when it can verify the archive. Preparation agents quote the relevant lines and link the original. Standing-rule checks read every text part, including HTML-only mail and messages split around inline images. If a body still can't be read, the email goes to review and the log names the reason.
 
@@ -27,7 +29,7 @@ Rows are verified against the provider during preparation. The card explains una
 
 Custom rows start unchecked and each has its own approval. A separate validator reads the exact email evidence and checks the target, supported operation, and displayed effect before a row can be selected. Revising the card requires fresh validation and approval. Review can add an exact GTD action or link the conversation to a verified project and read back the result.
 
-A selected judgment-based follow-up runs in the email's BB thread. The agent records its exact outcome and summary with `inbox_review_report_follow_up`. A reply that still needs review or sending, an uncertain effect, or a follow-up that ended without an outcome appears under **Needs you**. The row shows what happened and what to do next. **Mark done** moves manually handled work to Done and preserves the original outcomes. To confirm an outstanding follow-up after handling it, use the email's BB chat. The agent can record that explicit confirmation with `inbox_review_complete_follow_up`.
+A selected judgment-based follow-up runs in the email's BB thread. The agent records its exact outcome and summary with `inbox_review_report_follow_up`. A reply that still needs review or sending, an uncertain effect, or a follow-up that ended without an outcome carries the **Needs you** flag in **Applying**. The row shows what happened and what to do next. **Mark done** moves manually handled work to Done and preserves the original outcomes. To confirm an outstanding follow-up after handling it, use the email's BB chat. The agent can record that explicit confirmation with `inbox_review_complete_follow_up`.
 
 When a selected row requires completion before archiving, Review holds the mailbox archive. It rechecks evidence and any action dependency before releasing that archive in the same review. If the session ended or the original changed, check the original and resolve the archive manually.
 

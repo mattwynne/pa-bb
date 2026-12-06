@@ -181,8 +181,9 @@ async function checkStates({ page, base, artifacts }) {
     const interrupted = row('Tcontact', 'Interrupted contact write', { lane: 'applying', status: 'needs_you',
       attention: { reason: 'The contact save could not be confirmed.', nextStep: 'Check Fastmail Contacts before trying again.' } });
     const pending = row('Tpending', 'Venue follow-up', { lane: 'applying', status: 'needs_you', work: 'follow_up' });
-    const blocked = row('Tblocked', 'Missing preparation', { lane: 'applying', status: 'blocked',
-      attention: { reason: 'Preparation ended without a card.', nextStep: 'Open the BB conversation to handle the email.' } });
+    const blocked = row('Tblocked', 'Unverified venue email', { lane: 'preparing', status: 'blocked',
+      attention: { reason: 'Could not verify the original Fastmail messages.', nextStep: 'Check the original in Fastmail and handle it manually.' },
+      mail: mail('Unverified venue email'), markDoneKey: '3'.repeat(64) });
     const done = row('Tdone', 'Research finished', { lane: 'done', status: 'done', archiveResultKey: '2'.repeat(64),
       result: { status: 'done', sentence: 'Archived the email.', items: [
         { id: customRows[0].id, label: 'Check the venue’s availability', status: 'done', sentence: 'The venue has a November slot.' },
@@ -198,16 +199,16 @@ async function checkStates({ page, base, artifacts }) {
       screening,
       { ...cards.trip, lane: 'preparing' },
     ];
-    snapshot = session({ activity: ['screening', 'applying'], attentionCount: 3,
+    snapshot = session({ current: cards.invite.conversationId, activity: ['screening', 'applying'], attentionCount: 3,
       counts: { total: 9, finished: 5, automatic: 1, moved: 1, complete: true },
-      conversations: [...queue, pending, draft, interrupted, blocked, done, moved, automatic, archived] });
+      conversations: [...queue, cards.invite, pending, draft, interrupted, blocked, done, moved, automatic, archived] });
     const tabs = page.getByRole('tablist', { name: 'Review board' });
     const panel = page.getByRole('tabpanel');
     const tab = name => tabs.getByRole('tab', { name, exact: true });
     const selectedTab = name => tabs.getByRole('tab', { name, exact: true, selected: true }).and(page.locator(':focus'));
-    const applyingName = 'Applying 4, Needs you 3';
-    const preparingName = 'Preparing 2, preparation in progress';
-    await tab('Now 0').focus();
+    const applyingName = 'Applying 3, Needs you 2';
+    const preparingName = 'Preparing 3, Needs you 1, preparation in progress';
+    await tab('Now 1').focus();
     await page.keyboard.press('Home');
     await selectedTab('Up next 2').waitFor();
     await panel.getByText('Later newsletter', { exact: true }).waitFor();
@@ -219,6 +220,14 @@ async function checkStates({ page, base, artifacts }) {
     await panel.getByText('Fwd: Allotment rota', { exact: true }).waitFor();
     await panel.getByText('Screening', { exact: true }).waitFor();
     await panel.getByText('Ready and waiting').waitFor();
+    const blockedRow = panel.getByRole('listitem').filter({ hasText: blocked.subject });
+    await blockedRow.getByText('Needs you', { exact: true }).waitFor();
+    await blockedRow.getByText('Preparation stopped', { exact: true }).waitFor();
+    await blockedRow.getByText(blocked.attention.reason).waitFor();
+    await blockedRow.getByText(blocked.attention.nextStep).waitFor();
+    await blockedRow.getByRole('link', { name: 'Open original in Fastmail' }).waitFor();
+    await blockedRow.getByRole('button', { name: 'Mark done', exact: true }).waitFor();
+    assert.doesNotMatch(await blockedRow.innerText(), /Approved|Applying|Outcome details|Archived/);
     await tab(preparingName).locator('.deck-spinner').waitFor();
     snapshot = { ...snapshot, activity: ['preparing', 'applying'], conversations: snapshot.conversations.map(row =>
       row === screening ? { ...row, status: 'preparing' } : row) };
@@ -227,14 +236,15 @@ async function checkStates({ page, base, artifacts }) {
     await shot('board-preparing');
     await tab(preparingName).focus();
     await page.keyboard.press('ArrowRight');
-    await selectedTab('Now 0').waitFor();
-    await panel.getByText('No decision is ready.').waitFor();
+    await selectedTab('Now 1').waitFor();
+    await panel.getByRole('heading', { name: cards.invite.subject }).waitFor();
+    assert.ok(await panel.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).isEnabled());
     await page.keyboard.press('ArrowRight');
     await selectedTab(applyingName).waitFor();
-    await panel.getByRole('heading', { name: 'Needs you' }).waitFor();
+    assert.equal(await panel.getByText('Needs you', { exact: true }).count(), 2);
     await panel.getByText(draft.attention.nextStep).waitFor();
     await panel.getByText(interrupted.attention.nextStep).waitFor();
-    await panel.getByText(blocked.attention.reason).waitFor();
+    assert.equal(await panel.getByText(blocked.subject, { exact: true }).count(), 0);
     await panel.getByText('Follow-up in progress').waitFor();
     assert.equal(await panel.getByText('Moved email').count(), 0);
     assert.equal(await panel.getByText('Generic unsolicited service pitch').count(), 0);
@@ -242,10 +252,11 @@ async function checkStates({ page, base, artifacts }) {
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
       assert.equal(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth), true);
-      for (const [name, count] of [['Up next 2', '2'], [preparingName, '2'], ['Now 0', '0'], [applyingName, '4'], ['Done 1', '1']]) {
+      for (const [name, count] of [['Up next 2', '2'], [preparingName, '3'], ['Now 1', '1'], [applyingName, '3'], ['Done 1', '1']]) {
         assert.equal(await tab(name).locator('.deck-count:not(.deck-count-attention)').innerText(), count);
       }
-      assert.equal(await tab(applyingName).locator('.deck-count-attention').innerText(), '3');
+      assert.equal(await tab(preparingName).locator('.deck-count-attention').innerText(), '1');
+      assert.equal(await tab(applyingName).locator('.deck-count-attention').innerText(), '2');
       const spinner = tab(preparingName).locator('.deck-spinner');
       assert.ok(await spinner.isVisible());
       assert.equal(await spinner.evaluate(node => getComputedStyle(node).animationName), 'deck-spin');
@@ -267,8 +278,9 @@ async function checkStates({ page, base, artifacts }) {
     await panel.getByText('The venue has a November slot.').waitFor();
     await shot('board-done');
 
-    snapshot = session({ activity: ['applying'], conversations: [queue[3], pending] });
-    await tab('Preparing 1').click();
+    snapshot = session({ activity: ['applying'], attentionCount: 1, conversations: [queue[3], blocked, pending] });
+    const idlePreparingName = 'Preparing 2, Needs you 1';
+    await tab(idlePreparingName).click();
     await panel.getByText('Ready and waiting').waitFor();
     await tab('Applying 1').click();
     await panel.getByText('Follow-up in progress').waitFor();
@@ -276,11 +288,19 @@ async function checkStates({ page, base, artifacts }) {
       await page.setViewportSize({ width, height: 844 });
       const count = tab('Applying 1').locator('.deck-count');
       await count.getByText('1', { exact: true }).waitFor();
-      assert.equal(await tab('Preparing 1').locator('.deck-spinner').count(), 0);
+      assert.equal(await tab(idlePreparingName).locator('.deck-spinner').count(), 0);
       assert.deepEqual(await count.allTextContents(), ['1']);
       assert.equal(await tab('Applying 1').locator('.deck-count-attention').count(), 0);
       await page.screenshot({ path: join(artifacts, 'board-ready-and-applying-' + width + '.png') });
     }
+    const failedRefresh = { ...cards.invite, refresh: { status: 'failed', message: 'The updated checklist could not be prepared.' },
+      attention: { reason: 'The updated checklist could not be prepared.', nextStep: 'Open the BB conversation to check the current evidence.' } };
+    snapshot = session({ current: failedRefresh.conversationId, attentionCount: 1, conversations: [failedRefresh] });
+    await tab('Now 1, Needs you 1').click();
+    await panel.getByText('Needs you', { exact: true }).waitFor();
+    await panel.getByRole('alert').filter({ hasText: failedRefresh.refresh.message }).waitFor();
+    assert.ok(await panel.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).isDisabled());
+
     await tab('Done 0').click();
     snapshot = session({ phase: 'switching', activity: ['switching'], conversations: [] });
     await status.filter({ hasText: 'Finishing the current write before switching mailboxes…' }).waitFor();

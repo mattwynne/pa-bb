@@ -73,6 +73,7 @@ label.deck-check, .deck-check:not(:has(input:disabled)) .deck-check-content > la
 .deck-results { list-style: none; padding: 0; display: grid; }
 .deck-results > li { border-top: 1px solid var(--border); padding-block: 10px; display: grid; gap: 6px; overflow-wrap: anywhere; }
 .deck-result-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; }
+.deck-row-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .deck-secondary { min-height: 32px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 6px;
   background: var(--background); color: var(--foreground); font: inherit; cursor: pointer; }
 .deck-secondary:not([aria-disabled="true"]):hover { background: var(--accent); }

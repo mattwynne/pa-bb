@@ -131,6 +131,10 @@ function activeFollowUp(item: Conversation, rowId?: string) {
 }
 
 function attentionFor(item: Conversation): Row['attention'] {
+  if (item.status === 'ready' && item.refresh?.status === 'failed') return {
+    reason: item.refresh.message,
+    nextStep: 'Open the BB conversation to check the current evidence.',
+  };
   if (item.status === 'blocked') return {
     reason: item.detail ?? 'Review could not prepare a checklist.',
     nextStep: item.threadId ? 'Open the BB conversation to inspect the preparation and handle the email.' :
@@ -158,8 +162,11 @@ function laneFor(item: Conversation, current: string | undefined): Row['lane'] {
   if (item.resultArchived || item.result?.automatic || item.status === 'moved') return null;
   if (item.conversationId === current) return 'now';
   if (item.status === 'found') return 'up_next';
-  if (isOpen(item)) return 'preparing';
-  return item.status === 'done' ? 'done' : 'applying';
+  if (item.status === 'done') return 'done';
+  // A blocked preparation may retain an earlier approval after a card was invalidated.
+  // The saved needs_you status is written by application and follow-up handling.
+  if (item.status === 'applying' || item.status === 'needs_you') return 'applying';
+  return 'preparing';
 }
 
 function failedCorrespondence(item: Conversation) {
@@ -268,7 +275,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const current = currentOf(session);
     const conversations: Row[] = session.conversations.map(item => {
       const lane = laneFor(item, current);
-      const attention = lane === 'applying' ? attentionFor(item) : undefined;
+      const attention = lane ? attentionFor(item) : undefined;
       const work = item.apply ? item.apply.resumeArchive ? 'archive' : item.apply.started ? 'running' : 'queued' :
         activeFollowUp(item) ? 'follow_up' : undefined;
       return {
@@ -665,10 +672,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const session = live(sessionId);
     const item = lookup(session, conversationId);
     if (!item || item.resultArchived || markDoneKey(item) !== resultKey)
-      throw new DeckError('This result changed. Open Applying again.');
+      throw new DeckError('This result changed. Refresh Review.');
     if (!item.result?.markedDoneAt) {
       if (disposed || session.phase === 'switching' || item.revision && verifying.has(item.revision) || resultTasks.has(conversationId))
-        throw new DeckError('Review is updating this conversation. Open Applying again.');
+        throw new DeckError('Review is updating this conversation. Try again once it finishes.');
       edit(sessionId, conversationId, current => {
         current.status = 'done';
         current.result = { ...(current.result ?? { sentence: current.detail ?? 'Handled manually.', items: [] }),

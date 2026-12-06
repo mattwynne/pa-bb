@@ -16,7 +16,9 @@ const tabs = [
 type Tab = typeof tabs[number][0];
 const tabKey = 'inbox-zero-review-tab';
 const resultLabels = { done: 'Done', needs_you: 'Needs you', not_run: 'Not run', pending: 'Follow-up' };
-const preparationLabels = { screening: 'Screening', preparing: 'Preparing checklist', ready: 'Ready and waiting' };
+const preparationLabels: Partial<Record<Row['status'], string>> = {
+  screening: 'Screening', preparing: 'Preparing checklist', ready: 'Ready and waiting', blocked: 'Preparation stopped',
+};
 const workLabels = { queued: 'Approved and queued', running: 'Applying checklist', follow_up: 'Follow-up in progress', archive: 'Checking the deferred archive' };
 const subjectOf = (row: Row) => row.subject || '(No subject)';
 
@@ -67,34 +69,38 @@ function ItemOutcomes({ row }: { row: Row }) {
     </ul>;
 }
 
+function AttentionBadge() {
+  return <span className="deck-badge deck-badge-needs_you">Needs you</span>;
+}
+
+function AttentionDetails({ attention }: { attention: NonNullable<Row['attention']> }) {
+  return <>
+    <p>{attention.reason}</p>
+    {attention.nextStep !== attention.reason && <p>{attention.nextStep}</p>}
+  </>;
+}
+
 function BoardRows({ session, tab, busy, markDone, archiveResult }: {
   session: Session; tab: Exclude<Tab, 'now'>; busy: boolean;
   markDone: (row: Row, button: HTMLButtonElement) => void;
   archiveResult: (row: Row, button: HTMLButtonElement) => void;
 }) {
   const rows = session.conversations.filter(row => row.lane === tab);
-  if (tab === 'up_next' || tab === 'preparing') {
-    if (!rows.length) return <p className="deck-muted">{tab === 'up_next' ? 'No queued conversations.' : 'No conversations are being prepared.'}</p>;
-    return <ul className="deck-results">
-      {rows.map(row => <li key={row.conversationId}>
-        <strong><bdi>{subjectOf(row)}</bdi></strong>
-        {tab === 'preparing' && <p className="deck-muted">{preparationLabels[row.status as keyof typeof preparationLabels]}</p>}
-        {(row.threadId || row.mail) && <ConversationLinks row={row} />}
-      </li>)}
-    </ul>;
-  }
+  const empty = { up_next: 'No queued conversations.', preparing: 'No conversations are being prepared.',
+    applying: 'No approved work in progress or waiting for you.', done: 'No finished conversations.' };
+  if (!rows.length) return <p className="deck-muted">{empty[tab]}</p>;
   if (tab === 'done') {
-    if (!rows.length) return <p className="deck-muted">No finished conversations.</p>;
     return <ul className="deck-results">
       {rows.map(row => <li key={row.conversationId}>
         <div className="deck-result-head">
-          <strong><bdi>{subjectOf(row)}</bdi></strong>
+          <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
           <button className="deck-secondary" type="button" aria-disabled={busy}
             aria-label={'Archive result for ' + subjectOf(row)}
             title={row.threadId ? 'Archive the BB conversation and remove this row from Done' : 'Remove this row from Done'}
             onClick={event => { if (!busy) archiveResult(row, event.currentTarget); }}>Archive</button>
         </div>
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
+        {row.attention && <AttentionDetails attention={row.attention} />}
         {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail) && <details>
           <summary>Outcome details</summary>
           {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
@@ -104,39 +110,23 @@ function BoardRows({ session, tab, busy, markDone, archiveResult }: {
       </li>)}
     </ul>;
   }
-  const needs = rows.filter(row => row.attention);
-  const applying = rows.filter(row => !row.attention);
-  return <div className="deck-conversation">
-    {needs.length > 0 && <section aria-labelledby="deck-needs-you">
-      <h2 id="deck-needs-you">Needs you</h2>
-      <ul className="deck-results">
-        {needs.map(row => <li key={row.conversationId}>
-          <strong><bdi>{subjectOf(row)}</bdi></strong>
-          <p>{row.attention?.reason}</p>
-          {row.attention?.nextStep !== row.attention?.reason && <p>{row.attention?.nextStep}</p>}
-          {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
-          {row.result?.items.length ? <details>
-            <summary>Outcome details</summary>
-            <ItemOutcomes row={row} />
-          </details> : null}
-          <ConversationLinks row={row} />
-          {row.markDoneKey && <div>
-            <button className="deck-secondary" type="button" aria-disabled={busy}
-              onClick={event => { if (!busy) markDone(row, event.currentTarget); }}>Mark done</button>
-          </div>}
-        </li>)}
-      </ul>
-    </section>}
-    {applying.length > 0 && <ul className="deck-results" aria-label="Approved work">
-      {applying.map(row => <li key={row.conversationId}>
-        <strong><bdi>{subjectOf(row)}</bdi></strong>
-        {row.work && <p>{workLabels[row.work]}</p>}
+  return <ul className="deck-results" aria-label={tab === 'applying' ? 'Approved work' : undefined}>
+    {rows.map(row => <li key={row.conversationId}>
+      <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
+      {tab === 'preparing' && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
+      {row.attention && <AttentionDetails attention={row.attention} />}
+      {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
+      {tab === 'applying' && (row.attention && row.result?.items.length ? <details>
+        <summary>Outcome details</summary>
         <ItemOutcomes row={row} />
-        <ConversationLinks row={row} />
-      </li>)}
-    </ul>}
-    {!rows.length && <p className="deck-muted">No approved work in progress or waiting for you.</p>}
-  </div>;
+      </details> : <ItemOutcomes row={row} />)}
+      <ConversationLinks row={row} />
+      {row.markDoneKey && <div>
+        <button className="deck-secondary" type="button" aria-disabled={busy}
+          onClick={event => { if (!busy) markDone(row, event.currentTarget); }}>Mark done</button>
+      </div>}
+    </li>)}
+  </ul>;
 }
 
 function ReviewPanel() {
@@ -164,11 +154,13 @@ function ReviewPanel() {
   const session = state?.session;
   const current = session?.conversations.find(row => row.conversationId === session.current);
   const busy = Boolean(request);
-  const needsYou = session?.attentionCount ?? 0;
   const preparing = session?.activity.includes('screening') || session?.activity.includes('preparing');
   const laneCounts = { up_next: 0, preparing: 0, now: 0, applying: 0, done: 0 };
-  for (const { lane } of session?.conversations ?? []) {
-    if (lane) laneCounts[lane]++;
+  const attentionCounts = { ...laneCounts };
+  for (const { lane, attention } of session?.conversations ?? []) {
+    if (!lane) continue;
+    laneCounts[lane]++;
+    if (attention) attentionCounts[lane]++;
   }
 
   function accept(next: State) {
@@ -289,14 +281,14 @@ function ReviewPanel() {
       }}>
         {tabs.map(([id, label]) => {
           const count = laneCounts[id];
-          const showAttention = id === 'applying' && needsYou > 0;
+          const needsYou = attentionCounts[id];
           const showSpinner = id === 'preparing' && preparing;
-          const name = `${label} ${count}${showAttention ? `, Needs you ${needsYou}` : ''}${showSpinner ? ', preparation in progress' : ''}`;
+          const name = `${label} ${count}${needsYou ? `, Needs you ${needsYou}` : ''}${showSpinner ? ', preparation in progress' : ''}`;
           return <button key={id} type="button" role="tab" id={'deck-tab-' + id} aria-selected={tab === id}
             aria-label={name} aria-controls="deck-panel" tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
             {label}
             <span className="deck-count" aria-hidden="true">{count}</span>
-            {showAttention && <span className="deck-count deck-count-attention" aria-hidden="true">{needsYou}</span>}
+            {needsYou > 0 && <span className="deck-count deck-count-attention" aria-hidden="true">{needsYou}</span>}
             {showSpinner && <span className="deck-spinner" aria-hidden="true" />}
           </button>;
         })}
@@ -325,10 +317,14 @@ function ReviewPanel() {
           void perform('Marking the conversation done…', async () => {
             const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId: row.conversationId, resultKey: row.markDoneKey! });
             return result.view;
-          }, 'Could not mark this conversation done. Check Applying before trying again.');
+          }, 'Could not confirm that you marked this conversation done. Check Done before trying again.');
         }} /> : current?.card && current.mail && current.revision ? <>
         <section aria-label="Current email" className="deck-conversation deck-card">
-          <h2 ref={heading} tabIndex={-1}><bdi>{current.subject || '(No subject)'}</bdi></h2>
+          <div className="deck-row-title">
+            <h2 ref={heading} tabIndex={-1}><bdi>{subjectOf(current)}</bdi></h2>
+            {current.attention && <AttentionBadge />}
+          </div>
+          {current.attention && current.refresh?.status !== 'failed' && <AttentionDetails attention={current.attention} />}
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
           <ReviewCard key={current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
             selected={selected} select={ids => setSelection({ revision: current.revision!, ids })} busy={busy || readError}

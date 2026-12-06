@@ -310,7 +310,7 @@ test('cards read no message bodies: an unreadable body still gets a card with th
   assert.equal((await f.review.prepare(target, snapshot, value))[0].available, true);
 });
 
-test('preparation identifies a failed source check exactly once and never spawns a thread', async () => {
+test('a failed source check stays in Preparing while the next conversation reaches Now', async () => {
   for (const [operation, change, stage, reason] of [
     ['inboxZeroArchivePreview', value => ({ ...value, mailboxIds: [] }), 'archive_preview', 'mailbox_membership_missing'],
     ['inboxZeroOriginal', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD'); }, 'original_metadata', 'unavailable'],
@@ -321,34 +321,64 @@ test('preparation identifies a failed source check exactly once and never spawns
     const logs = [];
     let saved = { revision: 0, session: null };
     const spawned = [];
-    const rows = [{ conversationId: 'T1', emailId: 'M1', subject: 'Loading entrance' }];
+    const rows = [
+      { conversationId: 'T1', emailId: 'M1', subject: 'Loading entrance' },
+      { conversationId: 'T2', emailId: 'M2', subject: 'Venue date' },
+    ];
     const deck = decisionDeck({ read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } }, {
       review: f.review, diagnose: reviewDiagnostics(message => logs.push(message)),
       folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
-      page: async () => ({ status: 'page', state: 'fixture', total: 1, rows }),
-      conversation: async () => ({ rows }), skim: async () => ({ rows: [] }),
-      membership: async () => rows.map(row => ({ ...row, inFolder: true })),
+      page: async () => ({ status: 'page', state: 'fixture', total: 2, rows }),
+      conversation: async (_mailbox, _before, id) => ({ rows: rows.filter(row => row.conversationId === id) }),
+      skim: async () => ({ rows: [] }),
+      membership: async (_mailbox, ids) => rows.filter(row => ids.includes(row.emailId)).map(row => ({ ...row, inFolder: true })),
       find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
       spawn: async (...args) => { spawned.push(args); return 'thread'; },
-      matches: async () => true, state: async () => ({ busy: false, pending: [] }), send: async () => {},
+      matches: async () => true, state: async () => ({ busy: true, pending: [] }), send: async () => {},
       archive: async () => 'archived',
     });
     await deck.start(scope);
-    for (let attempt = 0; attempt < 20 && !deck.view().session.conversations.some(row => row.status === 'blocked'); attempt++) {
+    for (let attempt = 0; attempt < 20 && (spawned.length === 0 || !deck.view().session.conversations.some(row => row.status === 'blocked')); attempt++) {
       await deck.wake();
       await setImmediate();
     }
+    assert.deepEqual(spawned.map(args => args[2]), ['T2']);
+    await deck.publish('thread', card(), { inboxReviewSession: deck.view().session.id, inboxReviewConversation: 'T2' });
     const view = deckRpc.deckRead.output.parse(deck.view()).session;
-    assert.equal(view.conversations[0].status, 'blocked');
-  assert.equal(view.conversations[0].lane, 'applying');
-  assert.equal(view.attentionCount, 1);
-  assert.match(view.conversations[0].attention.nextStep, /Fastmail/);
-    assert.deepEqual(spawned, []);
+    const [blocked, ready] = view.conversations;
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.lane, 'preparing');
+    assert.equal(blocked.attention.reason, 'Could not verify the original Fastmail messages.');
+    assert.match(blocked.attention.nextStep, /Fastmail/);
+    assert.equal(view.attentionCount, 1);
+    assert.equal(view.current, 'T2');
+    assert.equal(ready.lane, 'now');
+    assert.ok(ready.card);
+    assert.deepEqual(view.activity, []);
+    assert.deepEqual(view.counts, { total: 2, finished: 1, automatic: 0, moved: 0, complete: true });
+    assert.equal(blocked.work, undefined);
+    assert.equal(blocked.result, undefined);
+    assert.equal(blocked.card, undefined);
+    assert.equal(saved.session.conversations[0].approvedRequestId, undefined);
+    assert.deepEqual(operationNames(f), []);
     await deck.wake();
     const relevant = logs.filter(log => log.includes('stage=prepare_' + stage));
     assert.equal(relevant.length, 1, logs.join('\n'));
     assert.match(relevant[0], new RegExp('stage=prepare_' + stage + ' reason=' + reason + ' outcome=blocked session=' + view.id + ' message=[a-f0-9]{24}$'));
     assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE|M1\b/);
+    // Legacy blocked rows can retain an approval ID from an invalidated card.
+    saved.session.conversations[0].approvedRequestId = randomUUID();
+    const legacy = deck.view().session.conversations[0];
+    assert.equal(legacy.lane, 'preparing');
+    assert.equal(legacy.result, undefined);
+    const manuallyDone = await deck.markDone({ sessionId: view.id, conversationId: 'T1', resultKey: legacy.markDoneKey });
+    const resolved = manuallyDone.view.session.conversations[0];
+    assert.equal(resolved.lane, 'done');
+    assert.equal(resolved.attention, undefined);
+    assert.ok(resolved.result.markedDoneAt);
+    assert.deepEqual(resolved.result.items, []);
+    assert.equal(resolved.result.archiveState, undefined);
+    assert.deepEqual(operationNames(f), []);
     await deck.dispose();
   }
 });
@@ -775,7 +805,10 @@ test('a failed refresh keeps the checklist visible and can be retried with unava
   const interrupted = refreshRequest(handoffs[0].prompt);
   host.busy = false;
   await until(() => view().conversations[0].refresh?.status === 'failed');
-  assert.equal(view().conversations[0].card.items.length, 2);
+  const failed = view().conversations[0];
+  assert.equal(failed.card.items.length, 2);
+  assert.equal(failed.lane, 'now');
+  assert.equal(failed.attention.reason, failed.refresh.message);
   assert.throws(() => submit(first.revision, []), /card changed/);
   deck.refresh(request);
   await until(() => handoffs.length === 2);
@@ -1329,6 +1362,8 @@ test('Mark done records manual handling independently of BB archive and preserve
   await until(() => view().phase === 'clear');
   const before = view().conversations[0];
   assert.equal(before.status, 'needs_you');
+  assert.equal(before.lane, 'applying');
+  assert.ok(before.attention);
   assert.equal(before.result.archiveState, 'not_run');
   const mark = { sessionId, conversationId: 'T1', resultKey: before.markDoneKey };
   const originalEvents = read({ limit: 100 }).events;
