@@ -1077,14 +1077,21 @@ async function customReview(t, validateCustom, f = fixture()) {
 
 test('explicit Cc resumes the approved commands through lost replies and restart', async t => {
   const f = fixture();
-  const from = 'organizer@example.org';
+  const from = 'bookings@example.org';
   const cc = ['coordinator@example.org'];
-  const value = { ...draft, cc };
+  const value = { ...draft, cc, body: 'Hi Nia, I would like to introduce our coordinator.' };
+  const sent = { ...f.original('Msent'), receivedAt: '2026-12-01T18:00:00Z', text: draft.body };
+  f.messages.push(sent);
+  f.extra.inboxZeroReplyTrace = () => ({ drafts: [], sent: [sent], incomplete: false });
   const envelope = { mode: 'explicit_cc', from, to: [f.outcomes.sender], cc };
   const proof = digest(envelope);
+  const preparations = [];
   const draftAttempts = [], editAttempts = [];
   let acceptedDraft, acceptedEdit, canAcknowledge = false, archived = false;
-  f.extra.prepareReplyDraft = () => ({ state: 'ready', envelope, proof });
+  f.extra.prepareReplyDraft = input => {
+    preparations.push(input);
+    return { state: 'ready', envelope, proof };
+  };
   f.extra.saveReplyDraft = input => {
     draftAttempts.push(input);
     if (acceptedDraft) { assert.deepEqual(input, acceptedDraft); return 'accepted'; }
@@ -1119,10 +1126,15 @@ test('explicit Cc resumes the approved commands through lost replies and restart
   };
   const review = await customReview(t, undefined, f);
   const live = () => review.view().conversations[0];
-  const { revision } = await review.publish([action, value]);
+  const initial = await review.publish([action]);
+  const { revision } = await review.revise(initial.revision, [action, value]);
   const row = live().card.items.find(row => row.type === 'draft');
   assert.deepEqual(row.draftEnvelope, envelope);
+  assert.equal(row.available, true);
   assert.equal(row.recommended, false);
+  assert.deepEqual(preparations, [{ accountId: scope.accountId, emailId: 'M1', threadId: 'T1',
+    identity: digest('M1'), mode: 'explicit_cc', cc, body: value.body, format: 'text' }]);
+  assert.equal(draftAttempts.length, 0);
   assert.throws(() => review.submit(revision, [row.id]), /cannot be applied together/);
   review.submit(revision, ['i0', row.id]);
   await review.until(() => editAttempts.length === 3, 150);

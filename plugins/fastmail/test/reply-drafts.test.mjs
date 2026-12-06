@@ -10,6 +10,7 @@ const emailId = 'Moriginal';
 const threadId = 'Tvenue';
 const capability = 'urn:ietf:params:jmap:mail';
 const from = 'organizer@example.org';
+const alias = 'booking@example.org';
 const venue = 'venue@example.org';
 const coordinator = 'coordinator@example.org';
 const others = 'volunteer@example.org';
@@ -18,14 +19,16 @@ const body = 'We will arrive at 9:30.';
 const requestId = '596fcb27-6e2e-4618-a3ac-ecd092935f6b';
 const addr = (...emails) => emails.map(email => ({ email }));
 
-function fixture(t, { lost = false, mutate = row => row, pause = false } = {}) {
+function fixture(t, { lost = false, mutate = row => row, pause = false, inbound = from,
+  ccInbound = coordinator, identities = [from, alias], incomplete = false } = {}) {
   const db = new DatabaseSync(':memory:');
   const original = {
     id: emailId, blobId: 'Boriginal', threadId, subject: 'Room booking', receivedAt: originalAt,
     mailboxIds: { inbox: true }, keywords: {}, messageId: ['original@example.org'], inReplyTo: null,
-    from: addr('office@example.org'), replyTo: addr(venue), to: addr(from, others), cc: addr(coordinator), bcc: null,
+    from: addr('office@example.org'), replyTo: addr(venue), to: addr(inbound, others), cc: addr(ccInbound), bcc: null,
   };
   const created = [];
+  const sent = [];
   const writes = [];
   const diagnostics = [];
   let hidden = pause;
@@ -40,30 +43,36 @@ function fixture(t, { lost = false, mutate = row => row, pause = false } = {}) {
     let value;
     if (method === 'Mailbox/get') value = { list: ['inbox', 'drafts', 'sent', 'archive'].map(box) };
     else if (method === 'Email/get') value = {
-      list: args.ids.map(id => [original, ...created].find(row => row.id === id)), notFound: [],
+      list: args.ids.map(id => [original, ...created, ...sent].find(row => row.id === id)), notFound: [],
     };
     else {
       assert.equal(method, 'Email/query');
-      const ids = !hidden && args.filter.inMailbox === 'drafts' ? created.map(row => row.id) : [];
-      value = { ids, total: ids.length };
+      const rows = { drafts: hidden ? [] : created, sent }[args.filter.inMailbox] ?? [];
+      const ids = rows.filter(row => row.inReplyTo.includes(args.filter.header[1])).map(row => row.id);
+      value = { ids, total: ids.length + Number(incomplete && args.filter.inMailbox === 'sent') };
     }
     return Response.json({ methodResponses: [[method, { ...value, accountId }, tag]] });
   }
   const connection = {
     list: () => [{ name: 'draft_email', inputSchema: { properties: Object.fromEntries(
-      ['mode', 'emailId', 'from', 'body', 'format', 'replyAll', 'cc'].map(key => [key, {}])) } }],
+      ['mode', 'emailId', 'from', 'body', 'format', 'replyAll', 'to', 'cc'].map(key => [key, {}])) } }],
     async getDefaultSendingAddress() { return from; },
     async callByName(name, args) {
+      if (name === 'list_identities')
+        return { content: [], structuredContent: { identities: addr(...identities) } };
       if (name === 'read_email') {
-        assert.equal(args.id, 'Mdraft');
-        return { content: [], structuredContent: { id: 'Mdraft', isDraft: true, bodyText: body } };
+        assert.equal(args.includeQuotedText, false);
+        const message = sent.find(row => row.id === args.id);
+        if (!message) assert.equal(args.id, 'Mdraft');
+        return { content: [], structuredContent: { id: args.id, isDraft: !message, bodyText: message ? message.bodyText : body } };
       }
       assert.equal(name, 'draft_email');
       writes.push(args);
       const { replyAll, cc } = args;
       created.push(mutate({ ...original, id: 'Mdraft', blobId: 'Bdraft', receivedAt: new Date().toISOString(),
         mailboxIds: { drafts: true }, keywords: { $draft: true }, messageId: ['draft@example.org'], inReplyTo: original.messageId,
-        from: addr(from), to: replyAll ? addr(venue, others) : addr(venue), cc: replyAll ? addr(coordinator) : cc ?? null }));
+        from: addr(args.from), to: args.to ?? (replyAll ? addr(venue, others) : addr(venue)),
+        cc: replyAll ? addr(coordinator) : cc ?? null }));
       if (lost) throw new Error('synthetic private provider detail');
       return { content: [], structuredContent: { id: 'Mdraft' } };
     },
@@ -80,6 +89,11 @@ function fixture(t, { lost = false, mutate = row => row, pause = false } = {}) {
   t.after(async () => { for (const close of instances) await close(); db.close(); });
   return {
     start, writes, diagnostics, release: () => { hidden = false; db.exec('UPDATE reply_draft_commands SET retry_at = 0'); },
+    addSent({ cc = null, bodyText = 'Confirmed the room booking.' } = {}) {
+      sent.push({ ...original, id: 'Msent' + sent.length, blobId: 'Bsent', receivedAt: '2026-01-02T00:00:00Z',
+        mailboxIds: { sent: true }, messageId: ['sent' + sent.length + '@example.org'], inReplyTo: original.messageId,
+        from: addr(inbound), to: addr(venue), cc, bodyText });
+    },
     async input(mode) {
       const { source } = await inboxZeroReply('synthetic', jmap, AbortSignal.timeout(4000), { accountId, emailId });
       return { accountId, emailId, threadId, identity: source.identity, mode, body, format: 'text',
@@ -105,10 +119,56 @@ for (const mode of ['reply', 'explicit_cc', 'reply_all']) {
     assert.deepEqual(queue.inspect('not-consumer', requestId), { state: 'not_found' });
     await queue.wake();
     assert.deepEqual(f.writes, [{ mode: 'reply', emailId, from, body, format: 'text', replyAll: mode === 'reply_all',
-      ...(mode === 'explicit_cc' ? { cc: addr(coordinator) } : {}) }]);
+      ...(mode === 'explicit_cc' ? { to: addr(venue), cc: addr(coordinator) } : {}) }]);
     assert.deepEqual(queue.inspect('consumer', requestId), {
       state: 'confirmed', draft: { emailId: 'Mdraft', threadId, url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mdraft?u=12345678' },
     });
+  });
+}
+
+test('an introduction after a sent reply uses the verified inbound alias and exact To and Cc', async t => {
+  const f = fixture(t, { inbound: alias });
+  f.addSent();
+  f.addSent({ cc: addr(coordinator) });
+  const { queue } = f.start();
+  const draft = { ...await f.input('explicit_cc'), body: 'I would like to introduce our coordinator.' };
+  const prepared = await queue.prepare(draft, AbortSignal.timeout(4000));
+  assert.deepEqual(prepared.envelope, { mode: 'explicit_cc', from: alias, to: [venue], cc: [coordinator] });
+  assert.deepEqual(f.writes, []);
+  assert.equal(queue.save('consumer', { requestId, draft: { ...draft, from: alias }, proof: prepared.proof }), 'accepted');
+  await queue.wake();
+  assert.deepEqual(f.writes, [{ mode: 'reply', emailId, from: alias, body: draft.body,
+    format: 'text', replyAll: false, to: addr(venue), cc: addr(coordinator) }]);
+  assert.equal(queue.inspect('consumer', requestId).state, 'confirmed');
+  assert.deepEqual(await queue.prepare(draft, AbortSignal.timeout(4000)), { state: 'existing_reply' });
+});
+
+test('equivalent sent work blocks preparation and a duplicate appearing before dispatch blocks the save', async t => {
+  const f = fixture(t, { inbound: alias });
+  const { queue } = f.start();
+  const draft = await f.input('explicit_cc');
+  const { proof } = await queue.prepare(draft, AbortSignal.timeout(4000));
+  f.addSent({ cc: addr(coordinator), bodyText: draft.body });
+  assert.deepEqual(await queue.prepare(draft, AbortSignal.timeout(4000)), { state: 'existing_reply' });
+  assert.equal(queue.save('consumer', { requestId, draft: { ...draft, from: alias }, proof }), 'accepted');
+  await queue.wake();
+  assert.equal(queue.inspect('consumer', requestId).state, 'needs_attention');
+  assert.deepEqual(f.writes, []);
+});
+
+for (const [label, options, reason] of [
+  ['unverified inbound alias', { identities: [from] }, 'no_recipient_identity'],
+  ['multiple inbound identities', { ccInbound: alias }, 'ambiguous_recipient_identity'],
+  ['incomplete sent history', { incomplete: true }, 'reply_history_incomplete'],
+]) {
+  test(label + ' keeps the explicit Cc draft unavailable', async t => {
+    const f = fixture(t, { inbound: alias, ...options,
+      ...(label === 'multiple inbound identities' ? { inbound: from } : {}) });
+    const { queue } = f.start();
+    assert.deepEqual(await queue.prepare(await f.input('explicit_cc'), AbortSignal.timeout(4000)), { state: 'unavailable' });
+    assert.equal(f.diagnostics[0][1], reason);
+    assert.doesNotMatch(JSON.stringify(f.diagnostics), /@example|9:30/);
+    assert.deepEqual(f.writes, []);
   });
 }
 

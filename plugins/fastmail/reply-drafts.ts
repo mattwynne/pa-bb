@@ -64,7 +64,7 @@ export function draftArguments(input: Request, to: Envelope) {
   return {
     mode: 'reply', emailId: input.emailId, from: to.from, body: input.body, format: input.format,
     replyAll: input.mode === 'reply_all',
-    ...(input.mode === 'explicit_cc' ? { cc: to.cc.map(email => ({ email })) } : {}),
+    ...(input.mode === 'explicit_cc' ? { to: to.to.map(email => ({ email })), cc: to.cc.map(email => ({ email })) } : {}),
   };
 }
 
@@ -73,22 +73,39 @@ function supportsDraft(connection: Connection, args: Record<string, unknown>) {
   return Boolean(properties && typeof properties === 'object' && Object.keys(args).every(key => Object.hasOwn(properties, key)));
 }
 
-// The provider returns the newly composed text separately from quoted history.
-function matchesBody(response: unknown, id: string, body: string) {
+function structuredValues(response: unknown) {
   const result = z.object({ isError: z.boolean().optional(), structuredContent: z.unknown(),
     content: z.array(z.object({ type: z.string(), text: z.string().optional() })).max(8) }).safeParse(response).data;
-  if (!result || result.isError) return false;
+  if (!result || result.isError) return [];
   const values: unknown[] = result.structuredContent === undefined ? [] : [result.structuredContent];
   for (const part of result.content) {
     if (part.type !== 'text' || !part.text || part.text.length > 65536) continue;
-    try { values.push(JSON.parse(part.text)); } catch { /* No draft evidence. */ }
+    try { values.push(JSON.parse(part.text)); } catch { /* Provider text without structured evidence. */ }
   }
-  const normalize = (text: string) => text.replace(/\r\n/g, '\n').trim();
-  const draft = z.object({ id: z.literal(id), isDraft: z.literal(true), bodyText: z.string().max(20000) });
-  return values.length > 0 && values.every(value => {
-    const parsed = draft.safeParse(value);
-    return parsed.success && normalize(parsed.data.bodyText) === normalize(body);
-  });
+  return values;
+}
+
+const normalizeBody = (text: string) => text.replace(/\r\n/g, '\n').trim();
+// The provider returns the newly composed text separately from quoted history.
+function composedBody(response: unknown, emailId: string, isDraft: boolean) {
+  const schema = z.object({ id: z.literal(emailId), isDraft: z.literal(isDraft), bodyText: z.string().max(20000) });
+  const bodies = structuredValues(response).map(value => schema.safeParse(value).data?.bodyText).map(body =>
+    body && !/\[Message truncated\b/i.test(body) ? normalizeBody(body) : undefined);
+  const [body] = bodies;
+  return bodies.every(value => value === body) ? body : undefined;
+}
+
+const sendingIdentities = z.array(z.object({ email: address })).min(1).max(256);
+function verifiedMcpSenders(response: unknown) {
+  const results = structuredValues(response).map(value =>
+    (Array.isArray(value) ? sendingIdentities.safeParse(value).data :
+      z.object({ identities: sendingIdentities }).safeParse(value).data?.identities)
+      ?.map(({ email }) => email));
+  const [first] = results;
+  if (!first) return undefined;
+  const senders = new Set(first);
+  if (results.every(result => result && new Set(result).size === senders.size && result.every(email => senders.has(email))))
+    return senders;
 }
 
 type Row = {
@@ -119,17 +136,55 @@ export function replyDrafts(bb: BbPluginApi, connection: Connection,
   let active: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  async function plan(input: Request, { reply, bind }: Access) {
+  const unavailable = (stage: string, reason: string) => {
+    diagnose(stage, reason);
+    return { state: 'unavailable' as const };
+  };
+
+  async function plan(input: Request, { reply, bind, signal }: Access) {
     if (reply.source.identity !== input.identity || reply.threadId !== input.threadId) return { state: 'changed' as const };
     const guard = await bind();
-    const selected = input.from ?? (await connection.getDefaultSendingAddress())?.toLowerCase();
-    const identities = await reply.sendingAddresses();
-    if (!selected || !identities.has(selected)) return { state: 'unavailable' as const };
+    guard();
+    // For explicit Cc use the verified identities of the account that will create the draft.
+    // The exact anchor binding above ties that MCP connection to the JMAP message.
+    const identities = input.mode === 'explicit_cc'
+      ? verifiedMcpSenders(await connection.callByName('list_identities', {}, signal))
+      : await reply.sendingAddresses();
+    if (!identities?.size) return unavailable('reply_draft_identity', 'sending_identities_unavailable');
+    let selected = input.from;
+    if (!selected && input.mode === 'explicit_cc') {
+      const matches = new Set([...reply.originalRecipients.to, ...reply.originalRecipients.cc].filter(email => identities.has(email)));
+      if (matches.size !== 1) return unavailable('reply_draft_identity', matches.size ? 'ambiguous_recipient_identity' : 'no_recipient_identity');
+      [selected] = matches;
+    }
+    selected ??= (await connection.getDefaultSendingAddress())?.toLowerCase();
+    if (!selected || !identities.has(selected)) return unavailable('reply_draft_identity', 'unverified_sender');
     const recipients = draftRecipients(reply, selected, input);
-    if (!recipients || !supportsDraft(connection, draftArguments(input, recipients))) return { state: 'unavailable' as const };
+    if (!recipients) return unavailable('reply_draft_envelope', 'ambiguous_recipients');
+    if (!supportsDraft(connection, draftArguments(input, recipients))) return unavailable('reply_draft_envelope', 'draft_capability_unavailable');
     guard();
     const proof = digest([input.accountId, input.emailId, input.threadId, input.identity, recipients, input.format, input.body]);
     return { state: 'ready' as const, envelope: recipients, proof, guard };
+  }
+
+  async function eligibility(input: Request, current: Access, checked: { envelope: Envelope; guard(): void }) {
+    if (input.mode !== 'explicit_cc') {
+      const { drafts, sent, incomplete } = await current.reply.trace(current.reply.source.receivedAt);
+      return drafts.length || sent.length ? 'existing_reply' : incomplete ? 'unavailable' : 'ready';
+    }
+    const { from, to, cc } = checked.envelope;
+    const history = await current.reply.explicitReplyHistory(from, to, cc);
+    if (history.hasDraft) return 'existing_reply';
+    if (history.incomplete) return 'unavailable';
+    let unreadable = false;
+    for (const id of history.sentIds) {
+      checked.guard();
+      const response = await connection.callByName('read_email', { id, includeQuotedText: false }, current.signal);
+      const body = composedBody(response, id, false);
+      if (body === normalizeBody(input.body)) return 'existing_reply';
+      if (body === undefined) unreadable = true;
+    }
+    return unreadable ? 'unavailable' : 'ready';
   }
 
   async function process(row: Row) {
@@ -142,9 +197,9 @@ export function replyDrafts(bb: BbPluginApi, connection: Connection,
     if (checked.state !== 'ready') return 'retry';
 
     if (time === null) {
-      const trace = await current.reply.trace(current.reply.source.receivedAt);
-      if (trace.drafts.length || trace.sent.length) return 'conflict';
-      if (trace.incomplete) return 'retry';
+      const eligible = await eligibility(input, current, checked);
+      if (eligible === 'existing_reply') return 'conflict';
+      if (eligible !== 'ready') return 'retry';
       checked.guard();
       time = Date.now();
       // Once this commits, only read-back is safe, even if the process stops here.
@@ -160,7 +215,7 @@ export function replyDrafts(bb: BbPluginApi, connection: Connection,
     if (match.state !== 'matched') return 'retry';
     if (!emailId) {
       const response = await connection.callByName('read_email', { id: match.draft.emailId, includeQuotedText: false }, current.signal);
-      if (!matchesBody(response, match.draft.emailId, input.body)) return 'retry';
+      if (composedBody(response, match.draft.emailId, true) !== normalizeBody(input.body)) return 'retry';
     }
     checked.guard();
     return match.draft;
@@ -215,9 +270,10 @@ export function replyDrafts(bb: BbPluginApi, connection: Connection,
         const current = await access(input, signal);
         const checked = await plan(input, current);
         if (checked.state !== 'ready') return checked;
-        const { drafts, sent, incomplete } = await current.reply.trace(current.reply.source.receivedAt);
-        if (drafts.length || sent.length) return { state: 'existing_reply' };
-        if (incomplete) return { state: 'unavailable' };
+        const state = await eligibility(input, current, checked);
+        checked.guard();
+        if (state === 'unavailable') return unavailable('reply_draft_prepare', 'reply_history_incomplete');
+        if (state !== 'ready') return { state };
         return { state: 'ready', envelope: checked.envelope, proof: checked.proof };
       } catch {
         diagnose('reply_draft_prepare', 'unavailable');

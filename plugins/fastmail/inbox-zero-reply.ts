@@ -41,6 +41,8 @@ const invalid = (category: string): never => {
 const addressOf = (values: z.infer<typeof addresses>) => values?.length === 1 ? values[0].email.toLowerCase() : undefined;
 const recipients = (values: z.infer<typeof addresses>) => [...new Set((values ?? []).map(value => value.email.toLowerCase()))].sort();
 const addressedTo = (row: Message, address: string) => [...recipients(row.to), ...recipients(row.cc)].includes(address);
+const exactAddresses = (actual: z.infer<typeof addresses>, expected: string[]) =>
+  isDeepStrictEqual((actual ?? []).map(value => value.email.toLowerCase()).sort(), [...expected].sort());
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function copies(rows: z.infer<typeof candidate>[], preferredId?: string) {
   const chosen = new Map<string, z.infer<typeof candidate>>();
@@ -101,6 +103,20 @@ export async function inboxZeroReply(token: string | undefined, fetcher: typeof 
     threadId: incoming.threadId,
     originalRecipients: { to: recipients(incoming.to), cc: recipients(incoming.cc) },
     sendingAddresses,
+    async explicitReplyHistory(from: string, to: string[], cc: string[]) {
+      if (!draftsBox || !sentBox) return invalid('reply_folders_unavailable');
+      const [drafts, sent] = await Promise.all([
+        query(source.rfcId, source.receivedAt, draftsBox), query(source.rfcId, source.receivedAt, sentBox),
+      ]);
+      const repliesToAnchor = (row: Message) => row.inReplyTo?.length === 1 && row.inReplyTo[0] === source.rfcId;
+      return {
+        // A competing draft makes it unsafe to reconcile a lost draft receipt.
+        hasDraft: drafts.rows.some(repliesToAnchor),
+        sentIds: sent.rows.filter(row => repliesToAnchor(row) && addressOf(row.from) === from &&
+          exactAddresses(row.to, to) && exactAddresses(row.cc, cc)).map(row => row.id),
+        incomplete: drafts.incomplete || sent.incomplete,
+      };
+    },
     async matchingDraft(from: string, to: string[], cc: string[], after: number, expectedId?: string) {
       if (!draftsBox || !sentBox) return invalid('reply_folders_unavailable');
       const page = await query(source.rfcId, source.receivedAt, draftsBox, true);
@@ -109,8 +125,6 @@ export async function inboxZeroReply(token: string | undefined, fetcher: typeof 
       if (!replies.length) return { state: 'waiting' as const };
       if (replies.length !== 1) return { state: 'conflict' as const };
       const [row] = replies;
-      const exactAddresses = (actual: z.infer<typeof addresses>, expected: string[]) =>
-        isDeepStrictEqual((actual ?? []).map(value => value.email.toLowerCase()).sort(), [...expected].sort());
       if (expectedId && row.id !== expectedId || !archiveSafeCandidate(row) || !row.mailboxIds[draftsBox] ||
           row.mailboxIds[sentBox] || !row.keywords.$draft || row.messageId?.length !== 1 || addressOf(row.from) !== from ||
           row.bcc === undefined || row.bcc?.length || !exactAddresses(row.to, to) || !exactAddresses(row.cc, cc) ||
