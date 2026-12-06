@@ -17,7 +17,7 @@ import { useDestinations } from './use-destinations.ts';
 import { DestinationAvatars, DestinationName, DestinationOption } from './journal-destination.tsx';
 import { journalDialogGestures, useComposerViewport, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
 import { PreparedReview } from './journal-review.tsx';
-import { reviewAccess, useGalleryShare } from './use-gallery-share.ts';
+import { canCancelReview, reviewAccess, useGalleryShare } from './use-gallery-share.ts';
 import './journal.css';
 
 type Status = z.infer<typeof rpcContract.status.output>;
@@ -146,7 +146,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
     photos[0].library !== pending.gallery.library || JSON.stringify(photos.map(photo => photo.asset.id)) !== JSON.stringify(pending.gallery.ids) ||
     title.trim() !== pending.gallery.title || words.trim() !== pending.gallery.words));
   const access = useMemo(() => pending && review ? reviewAccess(pending, review) : undefined, [pending, review]);
-  const canCancel = Boolean(review && !['approving', 'approved', 'cancelled', 'cancelling', 'approval_unknown'].includes(decision ?? ''));
+  const canCancel = Boolean(review && canCancelReview(decision));
   const canApprove = Boolean(review && ready?.token === review.review && ready.ready && !expired && !mismatch &&
     !accountUnavailable && !disconnected && !sharing.checkingStatus && decision === null);
   useLayoutEffect(() => {
@@ -259,7 +259,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
     </header>
     <div ref={body} className="pa-journal__sheet-body" hidden={choosing}>
       {review && access ? <PreparedReview key={review.review} rpc={rpc} access={access} review={review} total={pending!.gallery.ids.length}
-        disabled={expired || mismatch || disconnected || Boolean(decision)} onReady={imagesReady} />
+        disabled={expired || mismatch || disconnected || Boolean(decision)} decisionPending={decision !== null} onReady={imagesReady} />
         : <figure className="pa-journal__cover"><Preview photo={cover} /></figure>}
       {!review && rest.length > 0 && <ul className="pa-journal__strip" aria-label="Other photos in this gallery">
         {rest.map(photo => <li key={photoIdentity(photo)}><Preview photo={photo} /></li>)}
@@ -287,7 +287,9 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       {review && accountUnavailable && <p className="pa-journal__note" role="alert">Couldn’t check the Grain account. Sharing is disabled until the connection recovers.</p>}
       {note && <p className="pa-journal__note" role="alert">{note}</p>}
       {review && decision && <p className="pa-journal__note" role="status">{decision === 'approving' || decision === 'approved'
-        ? 'Starting the reviewed share…' : decision === 'cancelling' || decision === 'cancelled' ? 'Cancelling review…' : 'Waiting to confirm this share’s status…'}</p>}
+        ? 'Starting the reviewed share…' : decision === 'cancelling' || decision === 'cancelled' ? 'Cancelling review…'
+          : decision === 'approval_unknown_pending' ? 'You can try cancelling this same review. Approval won’t be retried.'
+            : 'Waiting to confirm this share’s status…'}</p>}
       {pending && (disconnected || decision === 'approval_unknown' || decision === 'cancel_unknown') &&
         <button type="button" className="pa-journal__quiet" disabled={sharing.checkingStatus} onClick={sharing.check}>Check this share’s status</button>}
       {sharing.checkingStatus && <p className="pa-journal__note" role="status">Checking this share’s status…</p>}
@@ -300,7 +302,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
         {destinationError} <button className="pa-journal__quiet" type="button" onClick={refresh}>Try again</button>
       </p>}
       {accountHandle && !list && !destinationError && <p className="pa-journal__destination-detail" role="status">Loading Grain destinations…</p>}
-      {(pending || (accountHandle && list)) && <button ref={chooser} type="button" className="pa-journal__destination-picker"
+      {(pending || uncertain || (accountHandle && list)) && <button ref={chooser} type="button" className="pa-journal__destination-picker"
         disabled={locked} aria-disabled={saving || undefined} aria-describedby={destination ? audienceId : undefined}
         data-destination={destination?.kind} onClick={openChooser}>
         <span className="pa-journal__destination-label">Post to</span>

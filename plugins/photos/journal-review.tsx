@@ -44,8 +44,9 @@ function PreparedPhoto({ rpc, access, photo, total, disabled, onReady }: {
   </figure>;
 }
 
-export function PreparedReview({ rpc, access, review, total, disabled, onReady }: {
+export function PreparedReview({ rpc, access, review, total, disabled, decisionPending, onReady }: {
   rpc: Rpc; access: Access; review: Review; total: number; disabled: boolean;
+  decisionPending: boolean;
   onReady(token: string, ready: boolean): void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -71,7 +72,9 @@ export function PreparedReview({ rpc, access, review, total, disabled, onReady }
       if (next) { event.preventDefault(); next.focus(); }
     }}>Review these images</h3>
     <p>{review.message}</p>
-    <p className="pa-journal__destination-detail">These are the JPEGs that will be shared. Nothing has been uploaded.</p>
+    <p className="pa-journal__destination-detail">{decisionPending
+      ? 'These are the prepared JPEGs for this share. Its outcome is not yet confirmed.'
+      : 'These are the JPEGs that will be shared. Nothing has been uploaded.'}</p>
     {review.photos.map(item => <PreparedPhoto key={item.photo} rpc={rpc} access={access} photo={item.photo}
       total={total} disabled={disabled} onReady={ready} />)}
     <p className="pa-journal__destination-detail" role="status">

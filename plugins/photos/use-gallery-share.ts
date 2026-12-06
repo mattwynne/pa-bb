@@ -12,7 +12,26 @@ export type GalleryDraft = {
   destination: Destination; handle: string; photos: Selection[];
   originalJob?: string;
 };
-type Decision = 'approving' | 'cancelling' | 'approved' | 'cancelled' | 'approval_unknown' | 'cancel_unknown' | null;
+type Decision = 'approving' | 'cancelling' | 'approved' | 'cancelled' | 'approval_unknown' | 'approval_unknown_pending' | 'cancel_unknown' | null;
+
+export function receiptCheck(draft: GalleryDraft, job: string = crypto.randomUUID()): GalleryDraft {
+  return { ...draft, originalJob: draft.originalJob ?? draft.gallery.job,
+    gallery: { ...draft.gallery, job, checkOnly: true } };
+}
+
+export function uncertainOutcome(previous: boolean, checkOnly: boolean, state: 'shared' | 'not_sent' | 'failed' | 'uncertain') {
+  return state === 'shared' || state === 'not_sent' ? false : previous || checkOnly || state === 'uncertain';
+}
+
+export function pendingReviewDecision(decision: Decision, sameReview: boolean): Decision {
+  // A possibly stale read permits a one-use cancellation attempt, never an
+  // approval retry or an inference that publication did not happen.
+  return decision === 'approval_unknown' && sameReview ? 'approval_unknown_pending' : decision;
+}
+
+export function canCancelReview(decision: Decision) {
+  return decision === null || decision === 'cancel_unknown' || decision === 'approval_unknown_pending';
+}
 
 export function reviewAccess(draft: GalleryDraft, review: Review) {
   return { job: draft.gallery.job, review: review.review, expectedAccount: draft.gallery.expectedAccount,
@@ -37,6 +56,7 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
   const [pollAttempt, setPollAttempt] = useState(0);
   const started = useRef<string | undefined>(undefined);
   const operation = useRef<string | undefined>(undefined);
+  const uncertainApproval = useRef<string | undefined>(undefined);
   const reviewRef = useRef(review);
   const decisionRef = useRef(decision);
   const onSharedRef = useRef(onShared);
@@ -52,6 +72,8 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
       setCheckingStatus(false);
       if (value.state === 'review') {
         hadReview = true;
+        const sameReview = value.job === draft.gallery.job && value.review === uncertainApproval.current;
+        setDecision(old => pendingReviewDecision(old, sameReview));
         setReview(old => old?.review === value.review ? old : value);
         setSending(false);
       } else {
@@ -82,15 +104,16 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
         return; // Keep the same draft, review and job for a read-only status check.
       }
       current.current = undefined;
+      uncertainApproval.current = undefined;
+      setUncertain(old => uncertainOutcome(old, Boolean(draft.gallery.checkOnly), result.state));
       setPending(undefined); setReview(undefined); setDecision(null); setDisconnected(false); setMissing(false);
       if (operation.current === draft.gallery.job) operation.current = undefined;
       if (result.state === 'shared') { setLast(undefined); onSharedRef.current(draft.destination, result.url); }
       else if (result.state === 'not_sent') {
-        setUncertain(false); setLast(undefined);
+        setLast(undefined);
         setNote('BB found no posting attempt for this gallery. You can share it again.');
       } else {
         setNote(result.message); setLast(draft);
-        setUncertain(old => old || result.state === 'uncertain');
         setPrepareAgain(hadReview && result.state === 'failed');
       }
     })().catch(() => {
@@ -112,8 +135,14 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
 
   return {
     pending, last, review, decision, sending, progress, note, setNote, uncertain, disconnected, checkingStatus, prepareAgain,
-    start(draft: GalleryDraft) {
+    start(requested: GalleryDraft) {
       if (current.current) return;
+      // Even a caller supplying edited fields cannot turn an unresolved
+      // publication into another write after a failed receipt read.
+      const draft = uncertain ? last && receiptCheck(last, requested.gallery.job) : requested;
+      if (!draft) return;
+      if (draft.gallery.checkOnly) setUncertain(true);
+      uncertainApproval.current = undefined;
       current.current = draft;
       setPending(draft); setNote(''); setDisconnected(false); setMissing(false); setPrepareAgain(false); setDecision(null);
       setSending(true); setProgress(draft.gallery.checkOnly ? 'Checking the share…' : 'Checking the destination…');
@@ -123,8 +152,8 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
       if (missing && draft) {
         // Only five explicit missing-job replies select this recovery. The user
         // requests a receipt check; checkOnly cannot upload or publish anything.
-        const check = { ...draft, originalJob: draft.originalJob ?? draft.gallery.job,
-          gallery: { ...draft.gallery, job: crypto.randomUUID(), checkOnly: true } };
+        setUncertain(true); setLast(draft);
+        const check = receiptCheck(draft);
         current.current = check; setPending(check); setReview(undefined); setDecision(null);
         setSending(true); setProgress('Checking the saved share receipt…'); setMissing(false);
       } else { setCheckingStatus(true); setPollAttempt(value => value + 1); }
@@ -133,6 +162,8 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
     async decide(action: 'approve' | 'cancel') {
       const draft = current.current, held = reviewRef.current;
       if (!draft || !held || operation.current) return;
+      if (action === 'approve' && (decisionRef.current !== null || uncertainApproval.current === held.review)) return;
+      if (action === 'cancel' && !canCancelReview(decisionRef.current)) return;
       operation.current = draft.gallery.job;
       setDecision(action === 'approve' ? 'approving' : 'cancelling'); setNote('');
       try {
@@ -140,11 +171,12 @@ export function useGalleryShare(rpc: Rpc, onShared: (destination: Destination, u
         if (current.current?.gallery.job !== draft.gallery.job) return;
         if (result.ok) setDecision(action === 'approve' ? 'approved' : 'cancelled');
         else {
-          setDecision(null);
+          setDecision(uncertainApproval.current === held.review ? 'approval_unknown_pending' : null);
           setNote(action === 'cancel' ? `BB couldn’t confirm cancellation. ${result.error}` : result.error);
         }
       } catch {
         if (current.current?.gallery.job === draft.gallery.job) {
+          if (action === 'approve') uncertainApproval.current = held.review;
           setDecision(action === 'approve' ? 'approval_unknown' : 'cancel_unknown');
           setNote(action === 'approve'
             ? 'BB couldn’t confirm approval. Check this share’s status before taking another action.'

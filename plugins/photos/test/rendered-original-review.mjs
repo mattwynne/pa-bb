@@ -46,6 +46,7 @@ try {
     let account = { state: 'signed_in', handle: 'person.example.test' };
     let activeAccount = accountDid, lastDestination = destinations[1].id;
     let mode = 'review', job, phase, holdPreparing = false, readFailures = false, failCancel = false, loseApproval = false;
+    let dropApprovalBeforeProcessing = false, rejectCancel = false, receiptFailures = 0, uploadTransitions = 0;
     let readAttempts = new Map(), progressFailures = 0, expire = false, allowExpiryTermination = false;
     let imageGate;
     const asset = i => ({ id: `photo-${i}`, created: '2026-12-01T12:00:00Z', added: null, width: 4000, height: 3000,
@@ -74,7 +75,9 @@ try {
         starts.push(input); readAttempts = new Map(); expire = false; allowExpiryTermination = false;
         const now = await page.evaluate(() => Date.now());
         job = { input, token: randomUUID(), expires: now + (mode === 'expiry' ? 15_000 : 300_000) };
-        phase = mode === 'normal' || input.checkOnly ? 'shared' : mode === 'uncertain' ? 'uncertain' : holdPreparing ? 'preparing' : 'review';
+        if (input.checkOnly && receiptFailures > 0) {
+          receiptFailures--; phase = 'receipt_auth'; account = { state: 'expired' };
+        } else phase = mode === 'normal' || input.checkOnly ? 'shared' : mode === 'uncertain' ? 'uncertain' : holdPreparing ? 'preparing' : 'review';
         result = { ok: true };
       } else if (method === 'galleryProgress') {
         assert.equal(input.job, job.input.job); polls.push(input.job);
@@ -88,7 +91,7 @@ try {
               : phase === 'missing' ? { state: 'missing' }
               : phase === 'uncertain' ? { state: 'uncertain', message: 'BB couldn’t confirm the share. Check its status before sharing again.' }
                 : { state: 'failed', message: phase === 'expired' ? 'The photo review expired. Prepare the gallery again to review the images.'
-                  : phase === 'account' ? 'Sign in to Grain again in Photos settings.' : 'Photo review was cancelled. Nothing was uploaded or posted.' };
+                  : phase === 'account' || phase === 'receipt_auth' ? 'Sign in to Grain again in Photos settings.' : 'Photo review was cancelled. Nothing was uploaded or posted.' };
       } else if (method === 'galleryReviewImage' || method === 'galleryReview') {
         assert.equal(input.job, job.input.job); assert.equal(input.review, job.token);
         assert.equal(input.library, job.input.library); assert.deepEqual(input.ids, job.input.ids); assert.equal(input.expectedAccount, accountDid);
@@ -101,12 +104,15 @@ try {
               width: dimensions[input.photo - 1][0], height: dimensions[input.photo - 1][1] };
         } else {
           decisions.push(input);
+          if (input.action === 'approve' && dropApprovalBeforeProcessing) { dropApprovalBeforeProcessing = false; return route.abort('failed'); }
           if (activeAccount !== accountDid || account.handle !== 'person.example.test') { phase = 'account'; result = { ok: false, error: 'Sign in to Grain again in Photos settings.' }; }
           else if (input.action === 'cancel' && failCancel) { failCancel = false; return route.abort('failed'); }
+          else if (input.action === 'cancel' && rejectCancel) { rejectCancel = false; result = { ok: false, error: 'Synthetic cancellation could not be confirmed.' }; }
           else {
             assert.equal(phase, 'review', 'review decision must be one-use');
             assert.equal(expire, false, 'expired reviews cannot publish');
             phase = input.action === 'approve' ? 'uploading' : 'cancelled';
+            if (input.action === 'approve') uploadTransitions++;
             if (input.action === 'approve' && loseApproval) { loseApproval = false; return route.abort('failed'); }
             result = { ok: true };
           }
@@ -205,6 +211,40 @@ try {
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     await journal.getByRole('button', { name: 'Make a gallery' }).click(); await preserved();
 
+    // P2: the approval never reached the server. A same-token read permits
+    // cancellation only; neither automatic nor manual approval is retried.
+    await startReview(); await loaded();
+    const droppedJob = job.input.job, droppedToken = job.token, droppedStarts = starts.length;
+    const uploadsBeforeDrop = uploadTransitions, decisionsBeforeDrop = decisions.length;
+    dropApprovalBeforeProcessing = true;
+    await primary().click();
+    await dialog.getByText('BB couldn’t confirm approval. Check this share’s status before taking another action.', { exact: true }).waitFor();
+    await dialog.getByText('You can try cancelling this same review. Approval won’t be retried.', { exact: true }).waitFor();
+    const recoveredCancel = dialog.getByRole('button', { name: 'Cancel review', exact: true });
+    assert.equal(await recoveredCancel.isEnabled(), true);
+    assert.equal(await primary().isDisabled(), true);
+    assert.equal(await dialog.getByText('These are the JPEGs that will be shared. Nothing has been uploaded.', { exact: true }).count(), 0,
+      'a possibly stale review read cannot prove that nothing was uploaded');
+    await dialog.getByText('These are the prepared JPEGs for this share. Its outcome is not yet confirmed.', { exact: true }).waitFor();
+    assert.equal(phase, 'review'); assert.equal(uploadTransitions, uploadsBeforeDrop);
+    assert.equal(decisions.length, decisionsBeforeDrop + 1);
+    assert.equal(reads.at(-1).job, droppedJob); assert.equal(reads.at(-1).review, droppedToken);
+    await shot('dropped-approval-cancellable');
+    failCancel = true;
+    await recoveredCancel.click();
+    await dialog.getByText('BB couldn’t confirm cancellation. Check the status or try cancelling this same review again.', { exact: true }).waitFor();
+    assert.equal(await primary().isDisabled(), true); assert.equal(phase, 'review');
+    rejectCancel = true;
+    await recoveredCancel.click();
+    await dialog.getByText('BB couldn’t confirm cancellation. Synthetic cancellation could not be confirmed.', { exact: true }).waitFor();
+    assert.equal(await primary().isDisabled(), true, 'a refused cancellation must not re-enable the uncertain approval');
+    await shot('dropped-approval-cancel-failed');
+    await finishCancel(); await preserved();
+    assert.equal(starts.length, droppedStarts); assert.equal(uploadTransitions, uploadsBeforeDrop);
+    assert.deepEqual(decisions.slice(decisionsBeforeDrop).map(row => row.action), ['approve', 'cancel', 'cancel', 'cancel']);
+    assert.ok(decisions.slice(decisionsBeforeDrop).every(row => row.job === droppedJob && row.review === droppedToken));
+    await shot('dropped-approval-cancelled');
+
     // A successful RPC containing a corrupt JPEG is still not a loaded review.
     readFailures = true; await startReview();
     for (const position of [1, 2]) await dialog.getByRole('button', { name: `Retry photo ${position}`, exact: true }).waitFor();
@@ -275,12 +315,38 @@ try {
     phase = 'missing';
     await dialog.getByRole('button', { name: 'Check share status', exact: true }).waitFor();
     const originalInput = { ...job.input };
+    const readsBeforeReceipt = reads.length;
+    receiptFailures = 1;
     await dialog.getByRole('button', { name: 'Check share status', exact: true }).click();
-    await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByText('Sign in to Grain again in Photos settings.', { exact: true }).waitFor();
     assert.equal(starts.length, beforeMissing + 1); assert.equal(starts.at(-1).checkOnly, true);
+    // P1: this lookup failed before the receipt was inspected. It cannot
+    // release the original draft or authorize another publication.
+    for (const control of [dialog.getByLabel('Title', { exact: true }), dialog.getByPlaceholder('What was the story?'), dialog.getByRole('button', { name: /^Post to/ })])
+      assert.equal(await control.isDisabled(), true);
+    await preserved();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await dialog.getByRole('link', { name: 'Sign in to Grain again', exact: true }).waitFor();
+    await shot('receipt-auth-failed-locked');
+    lastDestination = destinations[1].id; // A changed default must not replace the original public destination.
+    account = { state: 'signed_in', handle: 'person.example.test' };
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    const retryReceipt = dialog.getByRole('button', { name: 'Check share status', exact: true });
+    await retryReceipt.and(dialog.locator('button:enabled')).waitFor();
+    for (const control of [dialog.getByLabel('Title', { exact: true }), dialog.getByPlaceholder('What was the story?'), dialog.getByRole('button', { name: /^Post to/ })])
+      assert.equal(await control.isDisabled(), true, 'reconnecting cannot unlock an unresolved publication');
+    await dialog.getByText('Public — anyone can see', { exact: true }).waitFor();
+    await shot('receipt-reconnected-locked');
+    await retryReceipt.click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(starts.length, beforeMissing + 2); assert.equal(starts.at(-1).checkOnly, true);
     assert.notEqual(starts.at(-1).job, publicJob);
-    for (const key of ['library', 'ids', 'destination', 'expectedAccount', 'expectedVisibility', 'title', 'words'])
-      assert.deepEqual(starts.at(-1)[key], originalInput[key]);
+    for (const receiptInput of starts.slice(beforeMissing)) {
+      assert.equal(receiptInput.checkOnly, true);
+      for (const key of ['library', 'ids', 'destination', 'expectedAccount', 'expectedVisibility', 'title', 'words'])
+        assert.deepEqual(receiptInput[key], originalInput[key]);
+    }
+    assert.equal(reads.length, readsBeforeReceipt, 'failed receipt recovery does not prepare or review another gallery');
     assert.equal(decisions.length, beforeApproval + 1, 'lost approval is never automatically retried');
 
     // Preview-only sharing adds no review; uncertain outcomes still require checkOnly.
@@ -300,7 +366,9 @@ try {
     assert.equal(await page.evaluate(() => window.reviewUrls.created.every(url => window.reviewUrls.revoked.includes(url))), true);
     reports.push({ width, starts: starts.length, decisions: decisions.length, reviewedJpegHashes: heldHashes,
       states: ['preparing', 'review loading/ready', 'same-job approval/upload', 'cancel failed/confirmed/draft preserved', 'RPC/decode error and retry',
-        'connection loss/same-job recovery', 'expiry/prepare-again', 'account/selection mismatch', 'public review/keyboard approval', 'lost approval/missing job/receipt reconciliation', 'ordinary preview', 'uncertain/checkOnly', 'keyboard', 'Blob URL cleanup'], errors });
+        'connection loss/same-job recovery', 'expiry/prepare-again', 'account/selection mismatch', 'public review/keyboard approval', 'lost approval/missing job/receipt reconciliation',
+        'failed receipt auth/reconnect/exact checkOnly lock', 'approval dropped before processing/same-review cancellation/zero upload',
+        'ordinary preview', 'uncertain/checkOnly', 'keyboard', 'Blob URL cleanup'], errors });
     console.log(`Original review ${width}px passed: ${reports.at(-1).states.join(', ')}`);
     await page.unrouteAll({ behavior: 'ignoreErrors' }); await context.unrouteAll({ behavior: 'ignoreErrors' }); await context.close();
   }
