@@ -79,7 +79,7 @@ export type DeckPorts = {
 };
 export class DeckError extends Error {}
 
-const lookAhead = 2;
+const lookAhead = 5;
 const refreshTimeout = 5 * 60_000;
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
 const isOpen = (item: Conversation) => openStatuses.includes(item.status);

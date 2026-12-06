@@ -2,15 +2,17 @@ Feature: Inbox Zero Review
   One review queues conversations from one Fastmail mailbox oldest first. Each email gets a typed checklist.
   Review runs the approved rows itself, confirms each one and then archives the email.
 
-  Scenario: Decisions advance while the next two conversations prepare
-    Given the Screener contains the race receipt, club newsletter, school reply and club AGM
+  Scenario: Decisions advance while the next five conversations prepare
+    Given the Screener contains eight conversations
     When I open Review on Screener
-    Then exactly three email threads have started preparing
+    Then only the first six conversations have started preparing
     When the race receipt and club newsletter cards are ready
     Then the race receipt is current
+    And the next five conversations are in Preparing
     When I apply the race receipt checklist with its recommended rows
     Then the club newsletter is current before the first write runs
-    And the club AGM starts preparing
+    And the bike service reminder enters Preparing while the community event stays Up next
+    And the next five conversations are in Preparing
     When the receipt write finishes
     Then the receipt result shows each row as done and the email as archived
     When I archive the receipt from Done
@@ -30,11 +32,11 @@ Feature: Inbox Zero Review
     Then the prepared threads are recovered by metadata without duplicates
 
   Scenario: A ready card can advance ahead of an unfinished conversation
-    Given the Screener contains the race receipt, club newsletter, school reply and club AGM
+    Given the Screener contains eight conversations
     When I open Review on Screener
     And the newsletter preparation finishes before the receipt
     Then only the newsletter is in Now
-    And the club AGM is still up next
+    And the bike service reminder is still Up next
     When the school reply preparation finishes
     And the receipt preparation finishes
     And I restart the plugin

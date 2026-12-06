@@ -5,12 +5,18 @@ import { setImmediate } from 'node:timers/promises';
 import { decisionDeck } from '../../deck.ts';
 import { deckRpc } from '../../deck-contract.ts';
 
-const rows = [
+const screenerRows = [
   { conversationId: 'Treceipt', emailId: 'Mreceipt', subject: 'Race entry receipt' },
   { conversationId: 'Tnewsletter', emailId: 'Mnewsletter', subject: 'Running club newsletter' },
   { conversationId: 'Tschool', emailId: 'Mschool', subject: 'School office reply' },
   { conversationId: 'Tagm', emailId: 'Magm', subject: 'Club AGM agenda' },
   { conversationId: 'Treceipt', emailId: 'MreceiptReply', subject: 'Re: Race entry receipt' },
+];
+const extraRows = [
+  { conversationId: 'Tvolunteer', emailId: 'Mvolunteer', subject: 'Volunteer rota' },
+  { conversationId: 'Tlibrary', emailId: 'Mlibrary', subject: 'Library notice' },
+  { conversationId: 'Tbike', emailId: 'Mbike', subject: 'Bike service reminder' },
+  { conversationId: 'Tcommunity', emailId: 'Mcommunity', subject: 'Community event' },
 ];
 const screener = { accountId: 'u12345678', mailboxId: 'screener' };
 const race = { kind: 'project', source: 'vault', id: 'Projects/Race.md', title: 'Race',
@@ -20,7 +26,7 @@ const card = { context: 'The race entry is confirmed.', excerpt: 'Your entry for
   { type: 'contact', recommended: false },
 ] };
 
-function setup(world) {
+function setup(world, rows = screenerRows) {
   let saved = { revision: 0, session: null };
   world.store = { read: () => structuredClone(saved), save: next => { saved = structuredClone(next); } };
   world.threads = new Map();
@@ -102,6 +108,7 @@ function approval(world, id) {
 }
 
 Given('the Screener contains the race receipt, club newsletter, school reply and club AGM', function () { setup(this); });
+Given('the Screener contains eight conversations', function () { setup(this, [...screenerRows, ...extraRows]); });
 Given('a ready review', async function () {
   setup(this);
   await this.deck.start(screener);
@@ -112,14 +119,19 @@ When('I open Review on Screener', async function () {
   await this.deck.start(screener);
   await settle(this);
 });
-Then('exactly three email threads have started preparing', function () {
-  assert.deepEqual([...this.threads.keys()], ['Treceipt', 'Tnewsletter', 'Tschool']);
-  assert.ok(['Treceipt', 'Tnewsletter', 'Tschool'].every(id => row(this, id).status === 'preparing'));
-  assert.deepEqual(session(this).counts, { total: 4, finished: 0, automatic: 0, moved: 0, complete: true });
-  assert.equal(row(this, 'Tagm').lane, 'up_next');
+Then('only the first six conversations have started preparing', function () {
+  const preparing = ['Treceipt', 'Tnewsletter', 'Tschool', 'Tagm', 'Tvolunteer', 'Tlibrary'];
+  assert.deepEqual([...this.threads.keys()], preparing);
+  assert.deepEqual(session(this).conversations.filter(item => item.lane === 'preparing').map(item => item.conversationId), preparing);
+  assert.deepEqual(session(this).counts, { total: 8, finished: 0, automatic: 0, moved: 0, complete: true });
+  assert.equal(row(this, 'Tbike').lane, 'up_next');
+  assert.equal(row(this, 'Tcommunity').lane, 'up_next');
 });
 When('the race receipt and club newsletter cards are ready', async function () { await ready(this, 'Treceipt', 'Tnewsletter'); });
 Then('the race receipt is current', function () { assert.equal(session(this).current, 'Treceipt'); });
+Then('the next five conversations are in Preparing', function () {
+  assert.equal(session(this).conversations.filter(item => item.lane === 'preparing').length, 5);
+});
 When('I apply the race receipt checklist with its recommended rows', async function () {
   this.afterFirst = this.deck.submit(approval(this, 'Treceipt'));
   await settle(this);
@@ -130,7 +142,12 @@ Then('the club newsletter is current before the first write runs', function () {
   assert.equal(session(this).attentionCount, 0);
   assert.deepEqual(this.writes, []);
 });
-Then('the club AGM starts preparing', function () { assert.ok(this.threads.has('Tagm')); });
+Then('the bike service reminder enters Preparing while the community event stays Up next', function () {
+  assert.equal(row(this, 'Tbike').lane, 'preparing');
+  assert.ok(this.threads.has('Tbike'));
+  assert.equal(row(this, 'Tcommunity').lane, 'up_next');
+  assert.equal(this.threads.has('Tcommunity'), false);
+});
 When('the receipt write finishes', async function () {
   this.hold.resolve();
   await settle(this);
@@ -183,9 +200,10 @@ When('I restart the plugin', async function () {
   await settle(this);
 });
 Then('the prepared threads are recovered by metadata without duplicates', function () {
-  assert.equal(this.threads.size, 3);
-  assert.ok(['Treceipt', 'Tnewsletter', 'Tschool'].every(id => row(this, id).threadId === 'thread-' + id));
-  assert.ok(['Treceipt', 'Tnewsletter', 'Tschool'].every(id => row(this, id).status === 'preparing'));
+  const expected = ['Treceipt', 'Tnewsletter', 'Tschool', 'Tagm'];
+  assert.deepEqual([...this.threads.keys()], expected);
+  assert.ok(expected.every(id => row(this, id).threadId === 'thread-' + id));
+  assert.ok(expected.every(id => row(this, id).status === 'preparing'));
   assert.doesNotMatch(JSON.stringify(this.warnings), /synthetic-secret/);
 });
 When('the newsletter preparation finishes before the receipt', async function () { await ready(this, 'Tnewsletter'); });
@@ -193,9 +211,9 @@ Then('only the newsletter is in Now', function () {
   assert.equal(session(this).current, 'Tnewsletter');
   assert.deepEqual(session(this).conversations.filter(item => item.lane === 'now').map(item => item.conversationId), ['Tnewsletter']);
 });
-Then('the club AGM is still up next', function () {
-  assert.equal(row(this, 'Tagm').lane, 'up_next');
-  assert.equal(this.threads.has('Tagm'), false);
+Then('the bike service reminder is still Up next', function () {
+  assert.equal(row(this, 'Tbike').lane, 'up_next');
+  assert.equal(this.threads.has('Tbike'), false);
 });
 When('the school reply preparation finishes', async function () { await ready(this, 'Tschool'); });
 When('the receipt preparation finishes', async function () { await ready(this, 'Treceipt'); });

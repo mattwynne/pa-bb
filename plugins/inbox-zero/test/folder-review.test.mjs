@@ -167,7 +167,7 @@ test('one oldest-first review accounts for every starting conversation and check
       assert.deepEqual(deckRpc.deckRead.output.parse(h.deck.view()).session.conversations
         .find(row => row.conversationId === id).card.otherMessages, reviewed.card.otherMessages);
     }
-    assert.ok(session.conversations.filter(row => ['screening', 'preparing', 'ready'].includes(row.status)).length <= 3);
+    assert.ok(session.conversations.filter(row => ['screening', 'preparing', 'ready'].includes(row.status)).length <= 6);
     const request = h.decision();
     const accepted = await h.deck.submit(request);
     assert.notEqual(accepted.session.current, id, 'the next card appears as soon as the decision is accepted');
@@ -356,7 +356,7 @@ test('changing the mailbox during a running write lets it settle, then starts th
 test('archiving the parent or an email thread never stops the review; Review reopens what it needs', async () => {
   const h = harness(undefined, { plain: true });
   await h.deck.start(scope);
-  await h.until(() => h.threads.size === 3);
+  await h.until(() => h.threads.size === 6);
   assert.ok([...h.threads.values()].every(thread => thread.parent === 'review-parent'));
   assert.equal(h.parents.length, 1, 'concurrent launches create the parent once');
   // BB archives the parent and cascades to its email threads.
@@ -369,9 +369,8 @@ test('archiving the parent or an email thread never stops the review; Review reo
   assert.match(h.threads.get('T3').prompt, /Prepare one Inbox Zero Review checklist/);
   await h.ready();
   await h.deck.submit(h.decision());
-  await h.until(() => h.threads.has('T4'));
+  await h.until(() => h.threads.has('T7') && h.writes.length === 1);
   assert.ok(h.reopened.includes('review-parent'));
-  assert.equal(h.writes.length, 1);
   await h.deck.dispose();
 });
 
