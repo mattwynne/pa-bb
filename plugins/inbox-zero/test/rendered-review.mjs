@@ -1293,15 +1293,27 @@ export default bb => {
     await status.filter({ hasText: 'Unavailable folder is clear.' }).waitFor();
     await mailbox.selectOption('large');
     await page.getByRole('button', { name: 'Switch to Synthetic folder' }).press('Enter');
-    await page.getByRole('heading', { name: fixtures.largeSubjects[0] }).waitFor();
+    const largeCards = ['B1', 'B2', 'B3'].map((id, index) => ({ id, subject: fixtures.largeSubjects[index] }));
+    const [cedar, stadium, ceramics] = largeCards;
+    const heading = card => page.getByRole('heading', { name: card.subject, exact: true });
+    await heading(cedar).or(heading(stadium)).waitFor();
+    const firstLargeCard = (await readSession()).current;
+    assert.ok([cedar.id, stadium.id].includes(firstLargeCard));
     await page.getByText(/^0 of \d+ found so far$/).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-card-before-later-page-desktop.png') });
     await writeFile(releasePage, '');
     await page.getByText(/^\d of 4/).waitFor();
-    await deck.getByRole('button', { name: 'Skip', exact: true }).press('Enter');
-    await page.getByRole('heading', { name: fixtures.largeSubjects[1] }).waitFor();
-    await deck.getByRole('button', { name: 'Archive 55 emails', exact: true }).press('Enter');
-    await page.getByRole('heading', { name: fixtures.largeSubjects[2] }).waitFor();
+    await deck.getByRole('tab', { name: boardTabName('Preparing') }).press('Enter');
+    for (const card of largeCards.filter(card => card.id !== firstLargeCard)) {
+      await deck.getByRole('listitem').filter({ hasText: card.subject }).getByText('Ready and waiting', { exact: true }).waitFor();
+    }
+    await deck.getByRole('tab', { name: boardTabName('Now') }).press('Enter');
+    for (const card of firstLargeCard === cedar.id ? [cedar, stadium] : [stadium, cedar]) {
+      await heading(card).waitFor();
+      const action = card === cedar ? 'Skip' : 'Archive 55 emails';
+      await deck.getByRole('button', { name: action, exact: true }).press('Enter');
+    }
+    await heading(ceramics).waitFor();
     await page.getByText(/^[12] of 4/).waitFor();
     const logs = await cli('plugin', 'logs', 'inbox-zero');
     assert.match(logs, /inboxZeroReviewPage unavailable/);
