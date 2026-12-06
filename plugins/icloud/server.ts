@@ -380,9 +380,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       assertPhotosCaller(context);
       return readPhotos('photo_albums', photos => photos.albums(library, context.experimental_signal));
     },
-    photoVersionTickets({ library, ids, version }, context) {
+    photoVersionTickets({ library, ids, version, refreshMissingPreviews }, context) {
       assertPhotosCaller(context);
-      return readPhotos('photo_version_tickets', photos => photos.tickets(library, ids, version, context.experimental_signal));
+      return readPhotos('photo_version_tickets', photos => photos.tickets(library, ids, version, context.experimental_signal, refreshMissingPreviews));
     },
     mirrorDirectoryCapabilities(_input, context) { assertMirrorCaller(context); return runtime ? { mirrorDirectoryGrantVersion: 1 as const } : {}; },
     mirrorDirectory({ mirrorId, revision }, context) { return mirrorAccess('mirror_directory', context, owner => owner.mirrorDirectory(mirrorId, revision)); },

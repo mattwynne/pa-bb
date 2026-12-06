@@ -175,5 +175,5 @@ export function materialize(asset: AssetRecord, master: MasterRecord | null) {
     height: (rotated ? dimensions?.width : dimensions?.height) ?? null,
     versions: metadata,
   };
-  return { value, versions };
+  return { value, versions, originalOrientation: orientation !== null && orientation >= 1 && orientation <= 8 ? orientation : null };
 }

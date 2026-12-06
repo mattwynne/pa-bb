@@ -150,8 +150,18 @@ medium, large, and original resources. Tickets issued for a version last at
 least ten minutes. The local `/photo-version` route streams up to six concurrent
 downloads, refreshes rejected signed links once, and uses Apple's media type
 or the resource's declared type when the CDN sends a generic type. Resource
-sizes and available versions come from Apple. The existing browse and
-`/photo-download` APIs remain available.
+sizes and available versions come from Apple. For selected sharing preparation,
+callers can set `refreshMissingPreviews: true` on `photoVersionTickets`. A
+missing large or medium resource then triggers bounded asset and master metadata
+lookups; the refreshed result, including confirmed absence, is cached for up to
+one minute and invalidated by index changes. Use the same opt-in on subsequent
+medium or original requests to use the refreshed metadata. The optional
+`originalOrientations` result maps each selected ID to an EXIF orientation (1–8)
+or null. It prefers the master's original orientation, then the asset's. A
+consumer preparing an original should use embedded EXIF when present, otherwise
+this value, and apply orientation once. It must not rotate twice when they
+disagree. Ordinary callers omit the option and retain the existing behavior.
+The existing browse and `/photo-download` APIs remain available.
 
 The reader decrypts a read-only snapshot of the saved rclone config and uses
 rclone's cached CloudKit endpoint. CloudKit database requests are serialized

@@ -39,6 +39,7 @@ export class PhotoPrimitives {
   private albumLists = new Map<string, Catalog<Album[]>>();
   private albumCounts = new Map<string, { total: number; expires: number }>();
   private albumAssets = new Map<string, Map<string, CachedAsset>>();
+  private refreshed = new Map<string, { snapshot: string; value: IndexedAsset; master: string; expires: number }>();
   private originRequested = false;
   private jobs = new Map<string, Promise<void>>();
   private running = new Set<Promise<void>>();
@@ -64,6 +65,7 @@ export class PhotoPrimitives {
     this.albumLists.clear();
     this.albumCounts.clear();
     this.albumAssets.clear();
+    this.refreshed.clear();
     await Promise.all(this.running);
   }
 
@@ -380,7 +382,7 @@ export class PhotoPrimitives {
     });
   }
 
-  async tickets(library: string, ids: string[], version: PhotoVersion, request?: AbortSignal) {
+  async tickets(library: string, ids: string[], version: PhotoVersion, request?: AbortSignal, refreshMissingPreviews = false) {
     const { scope, zone, signal } = await this.zoned(library, request);
     const assets = new Map<string, { value: IndexedAsset; master: string }>();
     const cache = this.albumAssets.get(scope);
@@ -391,21 +393,70 @@ export class PhotoPrimitives {
       const cached = cache?.get(id);
       if (cached && cached.expires > this.now()) assets.set(id, { value: cached.value, master: cached.asset.master });
     }
-    const missing = [...new Set(ids)].filter(id => !assets.has(id));
+    // Tie the short-lived overlay to both the index checkpoint and its records.
+    // A deletion, replacement generation, or delta invalidates it before reuse.
+    const snapshot = (id: string) => JSON.stringify([this.index.state(scope), this.index.assetRecord(scope, id),
+      this.index.masterRecord(scope, this.index.masterFor(scope, id) ?? '')]);
+    const key = (id: string) => JSON.stringify([scope, id]);
+    const attempted = new Set<string>();
+    if (refreshMissingPreviews) {
+      for (const id of new Set(ids)) {
+        const saved = this.refreshed.get(key(id));
+        if (saved && saved.expires > this.now() && saved.snapshot === snapshot(id)) assets.set(id, saved);
+        else this.refreshed.delete(key(id));
+      }
+      if (version === 'large' || version === 'medium') {
+        const selected = [...new Set(ids)].filter(id => assets.has(id) && !assets.get(id)!.value.versions[version] && !this.refreshed.has(key(id)));
+        if (selected.length) {
+          selected.forEach(id => attempted.add(id));
+          const before = new Map(selected.map(id => [id, snapshot(id)]));
+          const rows = await this.cloud.lookup(zone, selected, signal);
+          signal.throwIfAborted();
+          const projected = this.project(scope, rows);
+          const masters = await this.cloud.lookup(zone, [...new Set(projected.assets.map(row => row.master))], signal);
+          signal.throwIfAborted();
+          const projectedMasters = this.project(scope, masters).masters;
+          const byMaster = new Map(projectedMasters.map(row => [row.id, row]));
+          if (binding(await this.cloud.binding(), library) !== scope) throw new CloudError('interrupted');
+          signal.throwIfAborted();
+          for (const id of selected) {
+            if (before.get(id) !== snapshot(id)) throw new CloudError('interrupted');
+            const asset = projected.assets.find(row => row.id === id);
+            const master = asset && byMaster.get(asset.master);
+            // Missing/deleted records are not evidence of absent renditions.
+            if (!asset || !master) { assets.delete(id); continue; }
+            const entry = { snapshot: before.get(id)!, value: materialize(asset, master), master: asset.master, expires: this.now() + refreshInterval };
+            this.refreshed.delete(key(id));
+            this.refreshed.set(key(id), entry);
+            if (this.refreshed.size > 2_000) this.refreshed.delete(this.refreshed.keys().next().value!);
+            assets.set(id, entry);
+          }
+        }
+      }
+    }
+    const missing = [...new Set(ids)].filter(id => !assets.has(id) && !attempted.has(id));
     if (missing.length) {
+      const before = refreshMissingPreviews ? new Map(missing.map(id => [id, snapshot(id)])) : null;
       const records = await this.cloud.lookup(zone, missing, signal);
       signal.throwIfAborted();
       const page = this.project(scope, records);
       const masters = await this.cloud.lookup(zone, page.assets.map(asset => asset.master), signal);
       signal.throwIfAborted();
+      if (before) {
+        if (binding(await this.cloud.binding(), library) !== scope) throw new CloudError('interrupted');
+        signal.throwIfAborted();
+        if (missing.some(id => before.get(id) !== snapshot(id))) throw new CloudError('interrupted');
+      }
       for (const entry of this.cacheAssets(scope, page.assets, this.project(scope, masters).masters)) {
         assets.set(entry.asset.id, { value: entry.value, master: entry.asset.master });
       }
     }
-    return { tickets: this.versions.mint(new Map(ids.map(id => {
+    signal.throwIfAborted();
+    const tickets = this.versions.mint(new Map(ids.map(id => {
       const entry = assets.get(id);
       const resource = entry?.value.versions[version];
       return [id, entry && resource ? { scope, zone, asset: id, master: entry.master, resource } : null];
-    })), version) };
+    })), version);
+    return refreshMissingPreviews ? { tickets, originalOrientations: Object.fromEntries(ids.map(id => [id, assets.get(id)?.value.originalOrientation ?? null])) } : { tickets };
   }
 }

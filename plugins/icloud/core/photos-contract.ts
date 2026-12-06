@@ -63,7 +63,7 @@ export const photosContract = {
     output: success({ albums: z.array(z.object({ id: recordId, name: z.string(), kind: z.enum(['smart', 'album', 'folder']), parent: recordId.nullable(), count: size })) }),
   },
   photoVersionTickets: {
-    input: z.object({ ...library, ids: z.array(recordId).min(1).max(200), version: photoVersion }).strict(),
-    output: success({ tickets: z.record(recordId, id.nullable()) }),
+    input: z.object({ ...library, ids: z.array(recordId).min(1).max(200), version: photoVersion, refreshMissingPreviews: z.boolean().optional() }).strict(),
+    output: success({ tickets: z.record(recordId, id.nullable()), originalOrientations: z.record(recordId, z.number().int().min(1).max(8).nullable()).optional() }),
   },
 };
