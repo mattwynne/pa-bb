@@ -118,6 +118,7 @@ export const proposal = z.strictObject({
     !value.items.some(item => item.type === 'contact' || item.type === 'route'),
   'An existing-contact address update cannot be combined with contact creation or sender routing.');
 export type Proposal = z.infer<typeof proposal>;
+export const preparationCard = proposal.safeExtend({ recheckKey: z.hash('sha256').optional() });
 
 // Reasons Fastmail gives when it cannot read a body as text. Standing rules use them; cards do not read bodies.
 export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit', 'body_parts_limit', 'no_readable_body']);
@@ -172,6 +173,8 @@ const row = z.object({
   chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   markDoneKey: z.hash('sha256').optional(),
+  recheckKey: z.hash('sha256').optional(),
+  recheck: z.object({ status: z.enum(['queued', 'working', 'recovered', 'failed']) }).optional(),
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
   mail: mailCard.optional(), revision: id.optional(),
   card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
@@ -212,6 +215,7 @@ export const submission = z.strictObject({
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
 export const refresh = skip.extend({ revision: id });
+export const recheck = skip.extend({ recheckKey: z.hash('sha256') });
 export const revision = z.strictObject({ revision: id, proposal });
 export const refreshedRevision = revision.extend({ refreshId: id });
 const resultKey = z.hash('sha256');

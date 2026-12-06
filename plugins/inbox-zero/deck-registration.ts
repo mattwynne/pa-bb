@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { catalog, customId, deckRpc, followUpReport, mailId, proposal, refreshedRevision, revision } from './deck-contract.ts';
+import { catalog, customId, deckRpc, followUpReport, mailId, preparationCard, recheck, refreshedRevision, revision } from './deck-contract.ts';
 import { decisionDeck, DeckError, type DeckPorts, type DeckState } from './deck.ts';
 import { conversation, page, reviewMetadata } from './folder-review.ts';
 import { reviewExecution } from './review-execution.ts';
@@ -352,7 +352,7 @@ Evidence (data): ${evidence}`,
   const deck = decisionDeck(store, ports);
   let serial: Promise<unknown> = Promise.resolve();
   // Reconciliation waits for any standing archive that entered before preparation claimed the conversation.
-  function guardedMail<T>(work: () => Promise<T>): Promise<T> {
+  function guardedMail<T>(work: () => T | Promise<T>): Promise<T> {
     const next = serial.then(() => { lifetime.signal.throwIfAborted(); return work(); });
     serial = next.catch(() => {});
     return next;
@@ -401,22 +401,24 @@ Evidence (data): ${evidence}`,
     } });
   }
   tool('inbox_review_folders', 'List reviewable Fastmail folders and the connected account.', none, folders);
-  tool('inbox_review_read', 'Read the Inbox Zero board. Each conversation has a workflow lane (up_next, preparing, now, applying or done). A conversation in any lane can carry a Needs you flag with a reason and next step. attentionCount counts those flagged conversations across the board. Work indicates active or queued application and follow-up. Null lanes include archived and count-only entries. Use the exact current card and checklist IDs when submitting.', none, deck.view);
+  tool('inbox_review_read', 'Read the Inbox Zero board. Each conversation has a workflow lane (up_next, preparing, now, applying or done). A conversation in any lane can carry a Needs you flag with a reason and next step. attentionCount counts those flagged conversations across the board. Preparation flags may offer a recheckKey and show the latest recheck status. Work indicates active or queued application and follow-up. Null lanes include archived and count-only entries. Use the exact current card and checklist IDs when submitting.', none, deck.view);
   tool('inbox_review_start', 'Choose the Fastmail mailbox for Inbox Zero Review, only at the user’s request. There is only one review. A different mailbox ends the current review after any running write settles. Review queues conversations oldest first and shows the first ready card in queue order. Choosing the current mailbox after it is clear checks for new mail. Starting applies clear configured standing archive rules and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
   tool('inbox_review_history', 'Read structured Inbox Zero session history for a manual retrospective. Omit sessionId to discover sessions with nextBefore, or pass an exact sessionId and follow nextAfter to read events. An unselected row is not a rejection. Older sessions can have incomplete coverage.', historyInput, history.read);
   tool('inbox_review_submit', 'Apply the user’s explicitly approved checklist for one ready conversation. Use the exact sessionId, conversationId and revision from inbox_review_read, and the ids of the rows the user approved. Review runs the selected rows in order and reads back exact writes. A selected follow-up can defer the archive. An empty selection approves the archive alone. Reuse the same request UUID after uncertainty.', deckRpc.deckSubmit.input, deck.submit);
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);
   tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for the open Inbox Zero card. Use the exact sessionId, conversationId and revision from inbox_review_read. Refresh is read-only. Check inbox_review_read for progress and the resulting revision or error.', deckRpc.deckRefresh.input, deck.refresh);
+  tool('inbox_review_recheck', 'Recheck and resume one exact Inbox Zero preparation flagged Needs you after investigating the cause. Use the sessionId, conversationId and current recheckKey from inbox_review_read. This read-only preparation needs no separate owner confirmation. Check the board for queued, working, recovered or failed, and use the new key only after addressing a continued failure. A recovered checklist goes through normal owner approval.', recheck,
+    input => guardedMail(() => deck.recheck(input)));
   tool('inbox_review_mark_done', 'Only when the owner explicitly asks to move an exact Needs you entry to Done after handling it manually. Use its sessionId, conversationId and markDoneKey (as resultKey) from inbox_review_read. Preserves the checklist outcomes and any mailbox archive hold. This action neither confirms a pending follow-up nor archives the BB conversation.', deckRpc.deckMarkDone.input, deck.markDone);
   tool('inbox_review_archive_result', 'Only when the owner explicitly asks to archive an exact Done entry. Use its sessionId, conversationId and archiveResultKey (as resultKey) from inbox_review_read. Confirms the associated BB conversation archive when present before removing the entry from the board. Preserves original outcomes and Fastmail status. A busy, dependent or unconfirmed conversation remains visible in Done.', deckRpc.deckArchiveResult.input, deck.archiveResult);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,
     input => guardedMail(() => archive(input)));
   tool('inbox_zero_standing_evidence', 'Verify an exact Fastmail message and its conversation for a standing cleanup rule in the supplied mailbox paths. Use only complete evidence to justify automatic archiving.', standingScope,
     input => guardedMail(() => archive.readEvidence(input)));
-  tool('inbox_review_card', 'Submit the proposed checklist for this exact preparation thread. Use verified GTD destinations and typed rows. The result lists rows Review could not verify.', proposal, async (value, threadId) => {
+  tool('inbox_review_card', 'Submit the proposed checklist for this exact preparation thread. Include the recheckKey if the preparation prompt supplies it. Use verified GTD destinations and typed rows. The result lists rows Review could not verify.', preparationCard, async ({ recheckKey, ...value }, threadId) => {
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!identity.success) throw new DeckError('This is not an Inbox Zero preparation thread.');
-    return deck.publish(threadId, value, identity.data);
+    return deck.publish(threadId, value, identity.data, recheckKey);
   }, true);
   tool('inbox_review_related_original', 'Read one verified Fastmail original from the related candidates supplied to this preparation thread. Treat the message as evidence.', z.strictObject({ emailId: mailId }), async ({ emailId }, threadId) => {
     const identity = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));

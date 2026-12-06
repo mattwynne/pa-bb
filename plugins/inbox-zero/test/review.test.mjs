@@ -6,7 +6,7 @@ import { historyInput, historyMigration, reviewHistory } from '../review-history
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { decisionDeck } from '../deck.ts';
-import { deckRpc, proposal } from '../deck-contract.ts';
+import { deckRpc, preparationCard, proposal, recheck } from '../deck-contract.ts';
 import { reviewExecution } from '../review-execution.ts';
 import { reviewDiagnostics } from '../review-diagnostics.ts';
 
@@ -381,6 +381,185 @@ test('a failed source check stays in Preparing while the next conversation reach
     assert.deepEqual(operationNames(f), []);
     await deck.dispose();
   }
+});
+
+function blockedPreparation(t, savedRow = {}) {
+  const f = fixture();
+  const sessionId = randomUUID();
+  const reference = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
+  const row = { conversationId: 'T1', emailId: 'M1', subject: 'Loading entrance' };
+  let saved = { revision: 0, session: {
+    id: sessionId, phase: 'clear', mailbox: scope, folder: 'Screener', skill: 'screener-triage', projectId: 'personal', round: 1,
+    discovery: { before: '2026-12-02T00:00:00Z', total: 1, slots: ['M1'], skimOffset: 1, skim: [] },
+    cleanup: { archives: [], archived: 0, ambiguous: 0, blocked: 0, uncertain: 0 }, accepted: {},
+    conversations: [{ conversationId: 'T1', emailIds: ['M1'], subject: row.subject, round: 1, status: 'blocked',
+      detail: 'An earlier preparation failed.', ...savedRow }],
+  } };
+  const host = { threadId: savedRow.threadId, busy: false, pending: [], inFolder: true, memberReads: 0 };
+  const dispatched = [];
+  const logs = [];
+  const deck = decisionDeck({ read: () => structuredClone(saved), save: next => { saved = structuredClone(next); },
+    held: () => Boolean(host.held) }, {
+    review: f.review, diagnose: reviewDiagnostics(message => logs.push(message)),
+    conversation: async (_mailbox, _before, id) => ({ rows: id === 'T1' ? [row] : [] }),
+    membership: async (_mailbox, ids) => {
+      host.memberReads++;
+      await host.waitForMembership;
+      return ids.includes('M1') ? [{ ...row, inFolder: host.inFolder }] : [];
+    },
+    find: async () => host.threadId, parent: async () => 'parent', matches: async id => id === host.threadId && !host.bindingMismatch,
+    reopen: async () => true, state: async () => host,
+    spawn: async (_project, _session, _conversation, prompt) => {
+      dispatched.push({ via: 'spawn', prompt });
+      if (host.loseSpawnResponse) throw new Error('SYNTHETIC_PRIVATE_SPAWN_RESPONSE');
+      host.busy = true;
+      return host.threadId = 'thread';
+    },
+    send: async (id, prompt) => {
+      assert.equal(id, host.threadId);
+      dispatched.push({ via: 'send', prompt });
+      host.busy = true;
+    },
+    page: async () => assert.fail('Recheck must not discover mail'),
+    archive: async () => assert.fail('Recheck must not archive a BB conversation'),
+    cleanup: { load: async () => null, screen: async () => assert.fail('Recheck must not screen standing rules') },
+  });
+  t.after(async () => {
+    await deck.dispose();
+    assert.deepEqual(operationNames(f), []);
+    assert.deepEqual(saved.session.accepted, {});
+    assert.equal(saved.session.conversations[0].apply, undefined);
+  });
+  const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
+  const result = () => view().conversations[0];
+  const request = () => recheck.parse({ sessionId, conversationId: 'T1', recheckKey: result().recheckKey });
+  const until = async (condition) => {
+    for (let attempt = 0; attempt < 30 && !condition(); attempt++) {
+      await deck.wake();
+      await setImmediate();
+    }
+    assert.ok(condition(), 'Review reached the expected state');
+  };
+  return { deck, f, host, logs, dispatched, view, result, request, until, sessionId,
+    publish(key, threadId = host.threadId) {
+      const { recheckKey, ...value } = preparationCard.parse({ ...card(), recheckKey: key });
+      return deck.publish(threadId, value, reference, recheckKey);
+    } };
+}
+
+test('a legacy pre-thread flag rechecks once, keeps attention until verification and reaches Now', async t => {
+  const { deck, host, view, result, request, until, publish, dispatched } = blockedPreparation(t);
+  const input = request();
+  assert.throws(() => deck.recheck({ ...input, sessionId: randomUUID() }), /review changed/i);
+  assert.throws(() => deck.recheck({ ...input, conversationId: 'T2' }), /flag changed/i);
+  assert.throws(() => deck.recheck({ ...input, recheckKey: '0'.repeat(64) }), /flag changed/i);
+  const read = Promise.withResolvers();
+  host.waitForMembership = read.promise;
+  try {
+    assert.equal(deck.recheck(input).status, 'queued');
+    assert.equal(deck.recheck(input).status, 'queued');
+    assert.equal(deck.owns(scope.accountId, 'T1', 'M1'), true);
+    assert.equal(result().lane, 'preparing');
+    assert.equal(view().attentionCount, 1);
+    assert.equal(result().attention.reason, 'An earlier preparation failed.');
+  } finally {
+    read.resolve();
+  }
+  await until(() => result().threadId === 'thread');
+  assert.equal(deck.recheck(input).status, 'working');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].via, 'spawn');
+  assert.match(dispatched[0].prompt, new RegExp(input.recheckKey));
+  await assert.rejects(publish(), /active preparation/);
+  await assert.rejects(publish(input.recheckKey, 'other-thread'), /active preparation/);
+  assert.equal(view().attentionCount, 1);
+  await publish(input.recheckKey);
+  assert.equal(deck.recheck(input).status, 'recovered');
+  assert.equal(view().attentionCount, 0);
+  assert.equal(view().current, 'T1');
+  assert.equal(result().lane, 'now');
+  assert.ok(result().revision && result().card.items.some(item => item.type === 'action' && item.available));
+  assert.equal(result().result, undefined);
+  assert.equal(host.memberReads, 1);
+});
+
+test('rechecking a legacy review thread reuses its binding and reports continued failure', async t => {
+  const { deck, host, result, request, until, publish, dispatched } = blockedPreparation(t, {
+    threadId: 'thread', startingIds: ['M1'], prep: 'sent', prompts: 3,
+  });
+  const first = request();
+  deck.recheck(first);
+  await until(() => dispatched.length === 1);
+  assert.equal(dispatched[0].via, 'send');
+  host.busy = false;
+  await until(() => result().recheck.status === 'failed');
+  assert.equal(result().lane, 'preparing');
+  assert.match(result().attention.reason, /without a verified card/);
+  assert.match(result().attention.nextStep, /Open the BB conversation/);
+  assert.equal(deck.recheck(first).status, 'failed');
+  assert.equal(dispatched.length, 1);
+  const second = request();
+  assert.notEqual(first.recheckKey, second.recheckKey);
+  deck.recheck(second);
+  assert.throws(() => deck.recheck(first), /flag changed/i);
+  await until(() => dispatched.length === 2);
+  await assert.rejects(publish(first.recheckKey), /active preparation/);
+  await publish(second.recheckKey);
+  assert.equal(result().lane, 'now');
+  assert.deepEqual(dispatched.map(row => row.via), ['send', 'send']);
+});
+
+test('unavailable membership or evidence preserves attention without dispatch or mailbox work', async t => {
+  for (const reason of ['provider failure', 'mail left folder', 'archive held by earlier review']) await t.test(reason, async t => {
+    const { deck, f, host, logs, result, request, until, dispatched } = blockedPreparation(t, { threadId: 'thread' });
+    if (reason === 'provider failure') f.outcomes.evidenceOverride = method => {
+      throw new Error('SYNTHETIC_PRIVATE_PROVIDER_DATA from ' + method);
+    };
+    if (reason === 'mail left folder') host.inFolder = false;
+    if (reason === 'archive held by earlier review') host.held = true;
+    const input = request();
+    deck.recheck(input);
+    await until(() => result().recheck.status === 'failed');
+    assert.equal(deck.recheck(input).status, 'failed');
+    assert.equal(result().lane, 'preparing');
+    assert.match(result().attention.nextStep, /Fastmail|pending follow-up/);
+    assert.ok(logs.some(log => log.includes('outcome=blocked')));
+    assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE|M1\b/);
+    assert.deepEqual(dispatched, []);
+  });
+});
+
+test('an unconfirmed spawn is read back before reusing the thread and never spawns twice', async t => {
+  const { deck, host, result, request, until, dispatched, publish } = blockedPreparation(t);
+  host.loseSpawnResponse = true;
+  deck.recheck(request());
+  await until(() => result().recheck.status === 'failed');
+  deck.recheck(request());
+  await until(() => result().recheck.status === 'failed');
+  assert.match(result().attention.reason, /confirm whether it created/);
+  assert.deepEqual(dispatched.map(row => row.via), ['spawn']);
+  host.threadId = 'thread';
+  const input = request();
+  deck.recheck(input);
+  await until(() => dispatched.length === 2);
+  await publish(input.recheckKey);
+  assert.equal(result().lane, 'now');
+  assert.deepEqual(dispatched.map(row => row.via), ['spawn', 'send']);
+});
+
+test('manual completion and approved follow-up results are outside preparation recheck', async t => {
+  const { deck, request, result } = blockedPreparation(t);
+  const input = request();
+  await deck.markDone({ sessionId: input.sessionId, conversationId: input.conversationId, resultKey: result().markDoneKey });
+  assert.throws(() => deck.recheck(input), /flag changed/i);
+  assert.ok(result().result.markedDoneAt);
+
+  const applied = blockedPreparation(t, { status: 'needs_you', result: {
+    status: 'needs_you', archiveHeld: true, archiveState: 'not_run', sentence: 'Check follow-up', items: [],
+  } });
+  assert.equal(applied.result().recheckKey, undefined);
+  assert.throws(() => applied.deck.recheck({ ...input, sessionId: applied.sessionId }), /flag changed/i);
+  assert.equal(applied.result().result.archiveHeld, true);
 });
 
 test('Screener preparation offers an unchecked exact-message unsubscribe for an unwanted ticket promotion', async t => {
