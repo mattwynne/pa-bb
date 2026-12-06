@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import plugin from '../dist/server.js';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // Synthetic public SDK fixtures only. No real account, credentials or Xero calls.
@@ -37,12 +37,12 @@ test('stock BB settings, protected client secret, OAuth callback and actual orga
   try {
     assert.equal(w.calls.length, 0); assert.equal((await w.rpc('status')).connected, false);
     assert.equal((await w.rpc('status')).redirectUri, 'https://bb.example/api/v1/plugins/xero/http/callback');
-    assert.deepEqual((await w.selected()).tools.map(t => t.name), ['xero_list_policy_vaults', 'xero_reconciliation_policy', 'xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema']);
+    assert.deepEqual((await w.selected()).tools.map(t => t.name), ['xero_list_policy_vaults', 'xero_reconciliation_policy', 'xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_extract_pdf_text']);
     const response = await w.connect(); assert.equal(response.status, 303); assert.equal(response.headers.get('location'), '/settings/plugins/xero');
     assert.equal(response.headers.get('cache-control'), 'no-store'); assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
     const status = await w.rpc('status'); assert.equal(status.connected, true); assert.equal(status.organisations[0].tenantName, 'Example organisation');
     assert.equal(status.organisations[0].checkedAt, null); assert.doesNotMatch(JSON.stringify(status), /SECRET/);
-    assert.equal((await w.selected()).tools.length, 17); assert.deepEqual((await w.selected()).skills.map(s => s.name ?? s), ['xero', 'xero-reconciliation']);
+    assert.equal((await w.selected()).tools.length, 21); assert.deepEqual((await w.selected()).skills.map(s => s.name ?? s), ['xero', 'xero-reconciliation']);
     await w.rpc('check', { tenantId: TENANT }); assert.ok((await w.rpc('status')).organisations[0].checkedAt);
     assert.equal(w.calls.at(-1).init.method, 'GET');
   } finally { await w.close(); }
@@ -317,4 +317,27 @@ test('general API tool forwards explicit writes without extra approval but still
     const result = await w.host.harness.behavior.callAgentTool('xero_request', { tenantId: TENANT, path: 'https://evil.example' });
     assert.equal(result.isError, true); assert.equal(w.calls.length, n + 1);
   } finally { await w.close(); }
+});
+test('evidence and PDF text tools run through the built handler with thread storage and bounded diagnostics', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'xero-host-evidence-')), outside = await mkdtemp(join(tmpdir(), 'xero-host-outside-'));
+  const w = await world(undefined, undefined, { sdk: { system: { config: async () => ({ primaryHostId: 'host-fixture' }) }, threads: { storageLocation: async () => ({ hostId: 'host-fixture', storageRootPath: root }) } } });
+  try {
+    await w.connect();
+    const input = { tenantId: TENANT, source: { provider: 'gmail', account: 'books@example.test', emailId: 'PRIVATE_MESSAGE_ID', readTool: 'gworkspace_get_gmail_message_content' },
+      from: 'Acme Workshop <billing@acme.example>', to: 'books@example.test', date: '2026-12-01', subject: 'Receipt', messageId: '<r@acme.example>', bodyText: 'PRIVATE_RECEIPT_BODY Total CAD 105.00', bodyCoverage: 'complete_message_text' };
+    const saved = await w.host.harness.behavior.callAgentTool('xero_attach_email_evidence', input);
+    assert.notEqual(saved.isError, true); const result = JSON.parse(saved.content[0].text);
+    assert.equal(result.uploaded, false); assert.ok(result.saved.filePath.startsWith(root));
+    const extracted = await w.host.harness.behavior.callAgentTool('xero_extract_pdf_text', { filePath: result.saved.filePath });
+    assert.match(extracted.content[0].text, /COPY OF EMAIL RECEIPT/); assert.match(extracted.content[0].text, /PRIVATE_RECEIPT_BODY/);
+    await writeFile(join(outside, 'other.pdf'), '%PDF-1.7 PRIVATE_OUTSIDE');
+    const refused = await w.host.harness.behavior.callAgentTool('xero_extract_pdf_text', { filePath: join(outside, 'other.pdf') });
+    assert.equal(refused.isError, true); assert.match(refused.content[0].text, /this thread’s BB-server storage/);
+    w.fail();
+    const failed = await w.host.harness.behavior.callAgentTool('xero_attach_email_evidence', { ...input, invoiceId: INVOICE, idempotencyKey: '55555555-5555-4555-8555-555555555555' });
+    assert.equal(failed.isError, true);
+    const logs = JSON.stringify(w.host.harness.inspection.logEntries);
+    assert.match(logs, /Xero pdf_extract input/); assert.match(logs, /Xero accounting_read transport/);
+    assert.doesNotMatch(logs, /PRIVATE|SECRET|acme\.example|books@example|xero-host-/);
+  } finally { await w.close(); await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
 });

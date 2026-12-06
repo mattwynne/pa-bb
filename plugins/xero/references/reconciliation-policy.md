@@ -37,5 +37,22 @@ Record only confirmed decisions, with enough scope to apply them safely:
 - Personal funding, reimbursements, loans and transfer-fee treatment.
 - Receipt/invoice intake, attachment and email-disposal preferences.
 - Open questions, one-off exceptions, and each standing rule's confirmation date/source.
+- Optionally, a **standing batch authorization** for reconciliation sessions (see below).
 
-Historical Xero coding and email receipts can inform a proposal; neither automatically establishes policy. A confirmed accounting rule does not itself authorize financial or email mutations. The assistant asks before creating/editing this note, uses Obsidian's version-checked edits, and verifies the outcome. Keep credentials out of the note. Never copy its bespoke contents into public skills, tests, screenshots, logs or documentation.
+Historical Xero coding and email receipts can inform a proposal; neither automatically establishes policy. A confirmed accounting rule does not itself authorize financial or email mutations; only an explicit standing batch authorization does, within its stated scope.
+
+## Standing batch authorization
+
+A person who wants every reconciliation session to work through qualifying lines, rather than beginning with a read-only review, can record that authority in the note. Give it a clear heading, such as `Standing batch authorization`, inside the organisation's section, and state:
+
+- The organisation (name and tenant ID) and the bank accounts it covers.
+- The named actions, for example: search email for each line; create supplier bills as `AUTHORISED`; attach the receipt, or statement-line support where the policy allows it; archive the source email from a named mailbox or label.
+- What stays manual, for example: `Leave OK, Reconcile and Remove & Redo to me`.
+- Any limits, such as an amount ceiling, accounts excluded, or line types to ask about.
+- When and by whom it was confirmed.
+
+A synthetic example:
+
+> **Standing batch authorization (Example Co, tenant 11111111-…; confirmed 2026-12-01 by the owner).** For reconciliation sessions on the CAD Operating account: search email per line, create AUTHORISED bills when the receipt and coding are clear, attach the receipt or statement-line support, and archive the source email from the Receipts label. Ask before anything over CAD 1,000. Leave OK, Reconcile and Remove & Redo to me.
+
+When the assistant reads such a section completely, it proceeds under it in a reconciliation session the person starts for that organisation, without a separate read-only review. It still applies every evidence, duplicate and verification check, asks when a line falls outside the stated scope or policy, and never records payments or performs final bank matching. Without such a section, or if the note cannot be read completely, the review-first default applies. The person can withdraw or narrow it at any time by editing the note or saying so in the session; an instruction in the session takes precedence. The assistant asks before creating/editing this note, uses Obsidian's version-checked edits, and verifies the outcome. Keep credentials out of the note. Never copy its bespoke contents into public skills, tests, screenshots, logs or documentation.

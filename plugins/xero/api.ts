@@ -145,9 +145,13 @@ export function createApi({ connection, fetcher = fetch, signal, save }: { conne
       const combined = AbortSignal.any([signal, callerSignal ?? signal]); combined.throwIfAborted();
       let httpStatus: number | null = null;
       try {
-      const response = await providerFetch(fetcher, url, { method, headers, body, signal: combined }, stage, mutation, mutation ? [] : [304]);
-      httpStatus = response.status;
-      const bytes = await responseBytes(response, stage); auth.ensure(); combined.throwIfAborted();
+      const exchange = async () => {
+        const response = await providerFetch(fetcher, url, { method, headers, body, signal: combined }, stage, mutation, mutation ? [] : [304]);
+        httpStatus = response.status; return { response, bytes: await responseBytes(response, stage) };
+      };
+      const tenantScoped = Boolean(input.tenantId && input.api !== 'identity' && family.authentication !== 'client_credentials');
+      const { response, bytes } = tenantScoped ? await connection.slot(input.tenantId!, exchange, combined) : await exchange();
+      auth.ensure(); combined.throwIfAborted();
       const responseHeaders = Object.fromEntries(['etag', 'last-modified', 'retry-after'].flatMap(name => { const value = response.headers.get(name); return value && value.length <= 2000 ? [[name, value]] : []; }));
       const receipt = { api: input.api, operationId: op?.id ?? null, httpStatus: response.status, responseHeaders, ...(key ? { idempotencyKey: key, idempotencyDeclared: op?.parameters.some(p => p.name.toLowerCase() === 'idempotency-key') ?? false } : {}), verification: mutation ? 'provider_response_only' : 'single_response_not_complete_inventory' };
       if (response.status === 204 || response.status === 304 || method === 'HEAD' || !bytes.length) return { ...receipt, data: null };

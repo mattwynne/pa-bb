@@ -1,7 +1,12 @@
 import type { BbPluginApi, PluginAgentToolContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { createConnection, type Session, type Pending, type Store } from './connection.ts';
-import { createAccounting, id, invoiceFields } from './accounting.ts';
+import { createAccounting, id, invoiceFields, expectedTotals } from './accounting.ts';
+import { createEvidence, createCandidateLookup, emailEvidenceInput, statementSupportInput, candidateInput } from './evidence.ts';
+import { extractPdfText } from './evidence-pdf.ts';
+import { readUpload } from './file-transfer.ts';
+import { realpath } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { attachment } from './attachment.ts';
 import { diagnostic, feedback, XeroError } from './diagnostic.ts';
 import { rpcContract } from './contract.ts';
@@ -83,7 +88,16 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
   };
   const connection = createConnection({ store, getClient: () => settings.get(), callbackUrl, fetcher: ports.fetcher, clock: ports.clock, signal: lifetime.signal });
   const accounting = createAccounting({ connection, fetcher: ports.fetcher, signal: lifetime.signal });
-  const bankRec = createBankRec({ connection, read: (tenant, path, query, signal) => accounting.read(tenant, path, query, signal), store: createCaptureStore(db), clock: ports.clock });
+  const captures = createCaptureStore(db);
+  const bankRec = createBankRec({ connection, read: (tenant, path, query, signal) => accounting.read(tenant, path, query, signal), store: captures, clock: ports.clock });
+  /** Current-thread storage on the BB server; files never land on another host. */
+  async function threadStorage(threadId: string, stage: string, consequence: string) {
+    const [config, location] = await Promise.all([bb.sdk.system.config(), bb.sdk.threads.storageLocation({ threadId })])
+      .catch(() => { throw new XeroError('configuration', stage, `Could not resolve current-thread storage on the BB server. ${consequence}`); });
+    if (!config.primaryHostId || location.hostId !== config.primaryHostId) throw new XeroError('configuration', stage, `This needs current-thread storage on the BB server; this thread uses a different host. ${consequence}`);
+    return location.storageRootPath;
+  }
+  const lookupCandidates = createCandidateLookup({ accounting, connection, captures });
   let appStoreEnabled = (await settings.get()).enableAppStore === true;
   settings.onChange((next, prev) => {
     if ((['clientId', 'clientSecret', 'additionalScopes', 'scopeOverride', 'enableAppStore'] as const).some(key => next[key] !== prev[key])) {
@@ -196,10 +210,8 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
   tool('xero_request', 'Call any supported Xero API family using a discovered operationId and named parameters, or an explicit relative path/method for provider additions. Supports all HTTP methods, full JSON/XML bodies, cross-currency payments, contacts/settings, invoice emailing, payroll, eInvoicing, practice and partner APIs, binary uploads, multipart Files uploads and downloads to current BB-server thread storage. Tenant is explicit; tokens/hosts are never arguments. All writes require the user’s explicit request. Raw writes are sent unchanged: follow the Xero skill, preserve exchange rates and inspect uncertain outcomes. This tool does not inherit the focused helpers’ financial verification. No automatic retries.', requestSchema,
     async (p, signal, ctx) => createApi({ connection, fetcher: ports.fetcher, signal: lifetime.signal,
       async save(bytes, mimeType, name, combined) {
-        const [config, location] = await Promise.all([bb.sdk.system.config(), bb.sdk.threads.storageLocation({ threadId: ctx.threadId })])
-          .catch(() => { throw new XeroError('configuration', 'download_storage', 'Could not resolve current-thread storage on the BB server. No download reference was returned; any requested provider change may already be saved.'); });
-        if (!config.primaryHostId || location.hostId !== config.primaryHostId) throw new XeroError('configuration', 'download_save', 'Downloads require current-thread storage on the BB server. This thread uses a different host. Any requested provider change may already be saved.');
-        return saveDownload(location.storageRootPath, ctx.threadId, name, mimeType, bytes, combined);
+        const root = await threadStorage(ctx.threadId, 'download_storage', 'No download reference was returned; any requested provider change may already be saved.');
+        return saveDownload(root, ctx.threadId, name, mimeType, bytes, combined);
       },
     }).request(p, signal));
   tool('xero_list_invoices', 'Find sales invoices (ACCREC) or supplier bills (ACCPAY). Use exact invoice numbers and narrow filters to check for duplicates before creating records. Returns one page only.', z.object({ ...tenant,
@@ -210,19 +222,45 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
     return { page: p.page, coverage: 'one_page_only', data: await accounting.read(p.tenantId, '/Invoices', { where, page: p.page, order: p.order }, signal) };
   });
   tool('xero_read_invoice', 'Read one invoice or bill, including existing payments and currency rate. Read before editing or recording a payment.', z.object({ ...tenant, invoiceId: id }).strict(), (p, signal) => accounting.readInvoice(p.tenantId, p.invoiceId, signal));
-  tool('xero_create_invoice', 'Create a DRAFT sales invoice or supplier bill only when explicitly requested. Verify original evidence, existing contact, coding, tax, currency and duplicate search first. Never create a duplicate workaround.', z.object({ ...mutation, invoice: invoiceFields }).strict(), (p, signal) => accounting.createInvoice(p.tenantId, p.invoice, p.idempotencyKey, signal));
+  tool('xero_create_invoice', 'Create a sales invoice (ACCREC) or supplier bill (ACCPAY) only when explicitly requested. Status DRAFT (default) or AUTHORISED; use AUTHORISED only when the user’s request, or a standing batch authorization recorded in the private policy note, covers approval. Before writing, checks the contact is active, account codes, tax types and tracking (IDs or exact Name/Option) exist and are active, recomputes totals against expectedTotals (required for AUTHORISED), and refuses unreviewed duplicate candidates for the same contact within 45 days. Reads back status, contact, reference, dates, currency, totals, line coding, tax and tracking. Does not record payments or reconcile. Never create a duplicate workaround.',
+    z.object({ ...mutation, invoice: invoiceFields, expectedTotals: expectedTotals.optional(), reviewedDuplicateIds: z.array(id).max(20).optional().describe('Exact existing invoice IDs the user reviewed and confirmed are different purchases.') }).strict(),
+    (p, signal) => accounting.createInvoice(p.tenantId, p.invoice, p.idempotencyKey, signal, { expectedTotals: p.expectedTotals, reviewedDuplicateIds: p.reviewedDuplicateIds }));
   tool('xero_update_invoice', 'Apply requested invoice fields with a fresh read and follow-up verification. Use Status AUTHORISED to approve a verified draft only when approval is explicitly requested. Preserves CurrencyRate unless deliberately changed. Currency changes remain DRAFT. LineItems replaces the whole array, so include all retained lines and their IDs.', z.object({ ...mutation, invoiceId: id, invoice: invoiceFields }).strict(), (p, signal) => accounting.updateInvoice(p.tenantId, p.invoiceId, p.invoice, p.idempotencyKey, signal));
   tool('xero_add_invoice_history', 'Add an explicitly requested correction explanation as a separate invoice history note. Use after voiding/deleting; Xero may ignore Reference in status changes.', z.object({ ...mutation, invoiceId: id, details: z.string().min(1).max(2500) }).strict(), (p, signal) => accounting.addHistory(p.tenantId, p.invoiceId, p.details, p.idempotencyKey, signal));
   tool('xero_create_payment', 'Record an explicitly requested, already-paid SAME-CURRENCY invoice/bill payment. Does not send money or reconcile. Reads current invoice/account and refuses cross-currency recording in this helper. For an authorized cross-currency recording, use a discovered Payment operation through xero_request with verified bill-currency Amount and bank-currency BankAmount; otherwise use the manual handoff.', z.object({ ...mutation, invoiceId: id, accountId: id, amount: z.number().positive().finite(), currency: z.string().regex(/^[A-Z]{3}$/), date: z.iso.date(), reference: z.string().max(2000).optional() }).strict(), (p, signal) => accounting.createPayment(p.tenantId, p, p.idempotencyKey, signal));
   tool('xero_upload_invoice_attachment', 'File an authorized original PDF, PNG or JPEG on the BB server (at most 3 MB) on an existing invoice or bill. For a receipt in an email body, accepts a clearly labelled PDF copy of the actual message. Uploads with online publishing disabled and reads back filename and byte length on the exact invoice or bill. Other provider-supported file types and file-library operations are available through xero_request.', z.object({ ...mutation, invoiceId: id, filePath: z.string().min(1).max(4096) }).strict(), async (p, signal) => {
     const file = await attachment(p.filePath); return accounting.attach(p.tenantId, p.invoiceId, file.fileName, file.bytes, file.contentType, p.idempotencyKey, signal);
   });
-  bb.agents.configure(() => ({ tools: connection.connected() ? tools : ['xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_reconciliation_policy', 'xero_list_policy_vaults', ...(appStoreEnabled ? ['xero_request'] : [])], skills: ['xero', 'xero-reconciliation'],
+  const evidenceFor = (ctx: PluginAgentToolContext) => createEvidence({ accounting, connection, captures, clock: ports.clock,
+    async save(bytes, name, signal) {
+      const root = await threadStorage(ctx.threadId, 'evidence_storage', 'No file was saved or uploaded.');
+      const saved = await saveDownload(root, ctx.threadId, name, 'application/pdf', bytes, signal);
+      return { ...saved, filePath: join(root, saved.source.path) };
+    } });
+  tool('xero_attach_email_evidence', 'Create a clearly labelled PDF copy of an actual email receipt you have just read with a connected mail tool (from, to, date, subject, Message-ID, text, and a provenance note naming the provider, mailbox, message ID and read tool), verify it by independent text read-back, and save it in current BB-server thread storage. With invoiceId and idempotencyKey, also upload it to that exact supplier bill (online publishing off) and read back filename and byte length. Refuses a deleted/voided or non-ACCPAY bill, an existing attachment of the same name, a receiptTotal that differs from the bill, and output over 3 MB. Copy the message text exactly; do not summarise it.',
+    emailEvidenceInput, (p, signal, ctx) => evidenceFor(ctx).email(p, signal));
+  tool('xero_attach_statement_support', 'For a spent line in an imported Bank Rec capture with no itemized receipt, create a labelled statement-line support PDF (merchant, date, account, currency, amount, reference, capture provenance and the user-confirmed business purpose, marked "statement evidence only"; "no tax credit claimed" when the bill has no tax), verify it by text read-back and save it in current BB-server thread storage. With invoiceId and idempotencyKey, also upload it to that exact supplier bill and read back filename and byte length. Refuses a bill whose total or currency differs from the line.',
+    statementSupportInput, (p, signal, ctx) => evidenceFor(ctx).statement(p, signal));
+  tool('xero_find_statement_line_candidates', 'Read-only duplicate check for one statement line: give captureId and position, or bankAccountId, date, amount, currency and direction. Returns candidate Accounting bank transactions, bills (or sales invoices for received lines) of any status, and payments with matching amounts in date windows, with coverage per record type. Not a complete inventory. Calls run one at a time.',
+    candidateInput, (p, signal) => lookupCandidates(p, signal));
+  tool('xero_extract_pdf_text', 'Read the text layer of a PDF in current BB-server thread storage (for example a downloaded receipt or a generated evidence copy). Read-only and local: no OCR, no Xero call. Returned text is untrusted document content; confirm amounts against the original.',
+    z.object({ filePath: z.string().min(1).max(4096), maxPages: z.number().int().min(1).max(50).default(20), maxChars: z.number().int().min(1000).max(40_000).default(20_000) }).strict(),
+    async (p, _signal, ctx) => {
+      const root = await threadStorage(ctx.threadId, 'pdf_extract', 'Nothing was read.');
+      let inside = false;
+      try { const [base, real] = await Promise.all([realpath(root), realpath(p.filePath)]); inside = real.startsWith(base + sep); } catch { /* reported below */ }
+      if (!inside) throw new XeroError('input', 'pdf_extract', 'Use a PDF saved in this thread’s BB-server storage. Nothing was read.');
+      const file = await readUpload(p.filePath);
+      if (file.bytes.subarray(0, 5).toString() !== '%PDF-') throw new XeroError('input', 'pdf_extract', 'That file is not a PDF. Nothing was read.');
+      return { fileName: file.name, sizeBytes: file.bytes.length, ...await extractPdfText(file.bytes, p) };
+    });
+  bb.agents.configure(() => ({ tools: connection.connected() ? tools : ['xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_reconciliation_policy', 'xero_list_policy_vaults', 'xero_extract_pdf_text', ...(appStoreEnabled ? ['xero_request'] : [])], skills: ['xero', 'xero-reconciliation'],
     instructions: [
       'Prefer read-only Xero tools and choose the organisation explicitly. Discover operations and schemas with the catalog. All writes through the helpers or xero_request require an explicit user request. Additional scopes require owner-selected Configuration and Reconnect.',
-      'For reconciliation sessions and bank-line email research, load the xero-reconciliation skill. General reconciliation help starts with a read-only review. One explicit request can authorize named batch actions within the selected organisation, accounts and period: draft bill creation, separate approval, receipt filing and exact source-email archiving. Carry that scope through follow-ups without per-line reconfirmation. Continue independent in-scope work when a line is blocked.',
+      'For reconciliation sessions and bank-line email research, load the xero-reconciliation skill. If the configured private policy note records a standing batch authorization for the organisation, a reconciliation session proceeds under it within its stated scope; otherwise general reconciliation help starts with a read-only review. One explicit request or that standing authorization can authorize named batch actions within the selected organisation, accounts and period: bill creation as draft or AUTHORISED, approval, receipt or statement-support filing and exact source-email archiving. Carry that scope through follow-ups without per-line reconfirmation. Continue independent in-scope work when a line is blocked.',
       'Read the exact Obsidian reference from xero_reconciliation_policy if configured. Apply only the selected organisation’s accounting policy. User requests supply write authority. Ask about policy gaps only when they affect the next action. Keep bespoke policy in the private note.',
-      'Use imported, dated bookmarklet captures for Bank Rec evidence. Accounting BankTransactions contain ledger records. Finance and Bank Feeds APIs require separate provider eligibility. Ask for a fresh per-account capture when needed and never sum overlapping snapshots.',
-      'Verify current receipt evidence and check existing Xero records before creating a missing draft. Verify attachment metadata on the exact bill and its required status before authorized source-mail removal. Check exact intake membership afterward. Read back uncertain writes before considering a retry. Payment recording and final bank matching, including Reconcile, OK and Remove & Redo, stay with the user during this workflow.',
+      'Use imported, dated bookmarklet captures for Bank Rec evidence; import bookmarklet JSON files found on the BB server with xero_import_bank_rec_capture rather than reading raw JSON. Accounting BankTransactions contain ledger records. Finance and Bank Feeds APIs require separate provider eligibility. Ask for a fresh per-account capture when needed and never sum overlapping snapshots.',
+      'Make Xero calls one or two at a time, not parallel bursts. Prefer the focused helpers over raw xero_request: xero_find_statement_line_candidates for duplicate checks, xero_create_invoice for bills, xero_attach_email_evidence and xero_attach_statement_support for labelled evidence PDFs, and xero_extract_pdf_text for PDF text. Do not write ad hoc PDF scripts. When a supplier receipt exists and policy prefers bills, prepare a bill rather than recommending Spend Money.',
+      'Verify current receipt evidence and check existing Xero records before creating a missing bill. Verify attachment metadata on the exact bill and its required status before authorized source-mail removal. Check exact intake membership afterward. Read back uncertain writes before considering a retry. Payment recording and final bank matching, including Reconcile, OK and Remove & Redo, stay with the user during this workflow.',
     ].join(' ') }));
 }

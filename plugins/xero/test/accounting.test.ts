@@ -86,12 +86,12 @@ test('transport errors and failed verification never retry a possibly-applied wr
     }); assert.equal(writes, 1);
   }
 });
-test('creation requires original currency/contact/date and remains draft, then reads back', async () => {
+test('creation requires original currency/contact/date and approval evidence before any request', async () => {
   const w = accountingWorld();
   await assert.rejects(w.accounting.createInvoice(TENANT, { Type: 'ACCPAY' }, KEY));
   const fields = { Type: 'ACCPAY' as const, Contact: { ContactID: OTHER }, LineItems: [{ Description: 'Consulting', Quantity: 1, UnitAmount: 100, AccountCode: '200' }], Date: '2026-01-01', CurrencyCode: 'USD' };
-  await assert.rejects(w.accounting.createInvoice(TENANT, { ...fields, Status: 'AUTHORISED' }, KEY));
-  const result = await w.accounting.createInvoice(TENANT, fields, KEY); assert.equal(result.Status, 'DRAFT'); assert.equal(w.writes().length, 1);
+  await assert.rejects(w.accounting.createInvoice(TENANT, { ...fields, Status: 'AUTHORISED' }, KEY), /expectedTotals/);
+  assert.equal(w.calls.length, 0); // Full creation paths are covered in create-invoice.test.ts.
 });
 test('same-currency existing payment recording verifies invoice and refuses cross-currency or overpayment', async () => {
   const w = accountingWorld(), input = { invoiceId: INVOICE, accountId: ACCOUNT, amount: 40, currency: 'USD', date: '2026-01-01' };

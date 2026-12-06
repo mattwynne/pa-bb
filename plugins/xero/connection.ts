@@ -33,6 +33,7 @@ export async function responseJson(response: Response, stage: string): Promise<u
     throw new XeroError('transport', stage, 'The Xero response was interrupted. Any requested change may already be saved. Inspect the record before retrying.');
   } finally { reader.releaseLock(); }
 }
+export const MAX_TENANT_CONCURRENCY = 4;
 export async function providerFetch(fetcher: typeof fetch, url: string | URL, init: RequestInit, stage: string, mutation = false, acceptedStatuses: readonly number[] = []) {
   let response: Response;
   try { response = await fetcher(url, { ...init, redirect: 'error', signal: AbortSignal.any([init.signal ?? AbortSignal.timeout(30_000), AbortSignal.timeout(30_000)]) }); }
@@ -55,6 +56,25 @@ export function createConnection({ store, getClient, callbackUrl, fetcher = fetc
   store: Store; getClient(): Promise<Client>; callbackUrl(): string; fetcher?: typeof fetch; clock?: () => number; signal: AbortSignal;
 }) {
   let revision = 0, tail: Promise<unknown> = Promise.resolve();
+  // Xero allows five concurrent calls per organisation. Queue beyond four so parallel agent tool calls cannot burst into 429s.
+  const active = new Map<string, number>(), waiting = new Map<string, (() => void)[]>();
+  async function slot<T>(tenantId: string, run: () => Promise<T>, callerSignal?: AbortSignal): Promise<T> {
+    if ((active.get(tenantId) ?? 0) >= MAX_TENANT_CONCURRENCY) {
+      await new Promise<void>((resolve, reject) => {
+        const queue = waiting.get(tenantId) ?? []; waiting.set(tenantId, queue);
+        const abort = () => { const index = queue.indexOf(go); if (index >= 0) queue.splice(index, 1); reject(new XeroError('transport', 'request_queue', 'The Xero request was cancelled while waiting for a free connection slot. No request was sent.')); };
+        const go = () => { callerSignal?.removeEventListener('abort', abort); resolve(); };
+        if (callerSignal?.aborted) return abort();
+        callerSignal?.addEventListener('abort', abort, { once: true }); queue.push(go);
+      });
+    } else active.set(tenantId, (active.get(tenantId) ?? 0) + 1);
+    try { return await run(); }
+    finally {
+      const next = waiting.get(tenantId)?.shift();
+      if (next) next(); // hand the slot over without releasing it
+      else { const count = (active.get(tenantId) ?? 1) - 1; if (count > 0) active.set(tenantId, count); else active.delete(tenantId); }
+    }
+  }
   let applicationToken: { token: string; expiresAt: number; revision: number } | null = null;
   // Xero rotates refresh tokens. Serialize OAuth and refresh so concurrent tools never race a rotation.
   async function exclusive<T>(run: () => Promise<T>): Promise<T> {
@@ -93,6 +113,7 @@ export function createConnection({ store, getClient, callbackUrl, fetcher = fetc
     return parsed.data.filter(t => ['ORGANISATION', 'PRACTICE'].includes(t.tenantType));
   }
   return {
+    slot,
     connected: () => Boolean(store.get()),
     list: () => store.get()?.tenants ?? [],
     scopes: () => store.get()?.scopes ?? [],

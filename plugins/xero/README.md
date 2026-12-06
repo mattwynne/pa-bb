@@ -83,10 +83,14 @@ Connecting grants provider permissions, **not blanket consent to change records*
 
 The focused helpers provide additional checks:
 
-- Create invoices/bills as DRAFT with an existing contact, explicit date/currency and source-backed lines.
+- Create invoices/bills as DRAFT, or directly AUTHORISED when the request authorizes approval. Creation checks the contact, account codes, tax types and tracking are active, recomputes totals against the evidence (required for AUTHORISED), refuses unreviewed duplicate candidates for the same contact, and reads back status, contact, reference, dates, currency, totals, line coding, tax and tracking.
 - Read before updating, preserve CurrencyRate unless deliberately changed, keep currency changes DRAFT and read back the result. Reference-only edits check currency, rate, dates, totals and payment state.
 - Record verified same-currency payments with invoice/account/balance checks and a narrow duplicate check. This records an existing payment; it does not send bank money.
 - Read back correction history and verify focused attachment uploads by name and byte length. That is not a cryptographic verification of provider-stored contents.
+- Produce labelled evidence PDFs in current thread storage: a copy of an email receipt (headers, Message-ID, text and a provenance note naming the provider, mailbox, message and read tool) or statement-line support from an imported capture row with a user-confirmed business purpose. Each PDF's text is read back with an independent parser before it is saved, and it can be uploaded to an exact supplier bill with the same filename and length check. The email copy is made from text the assistant read with a connected mail tool; it is not the provider's original message file, and says so.
+- Look up candidate bank transactions, bills or invoices of any status, and payments for one statement line, as a read-only duplicate check with stated coverage.
+- Read the text layer of a PDF in current thread storage. PDF rendering and text extraction use lockfile-pinned npm packages bundled into the plugin, not system tools; there is no OCR.
+- Queue Xero calls beyond four in flight per organisation, below Xero's concurrency limit. This does not pace the per-minute limit; avoid large bursts.
 
 **Those helper defaults are not limits on the general API.** It can send invoices, create/update contacts, enable payment accounts, use other supported invoice statuses, and record cross-currency payments with full provider fields. It sends the requested payload unchanged and does **not** inherit the helpers' automatic exchange-rate, duplicate or financial read-back checks. Read the bundled [Xero skill](skills/xero/SKILL.md), verify the source and current record, preserve untouched financial fields, and read back consequential changes. For cross-currency payments, distinguish bill-currency `Amount` from bank-currency `BankAmount`; use the [manual handoff](references/cross-currency-payments.md) when recording is not authorized or the provider behavior is unclear.
 
