@@ -32,22 +32,26 @@ export const emailArchiveContract = {
 
 export class MailReadError extends Error {
   constructor(readonly category: 'authorization' | 'rate_limited' | 'provider_rejected' | 'size_limit' | 'invalid_response'
-    | 'transport' | 'body_read' | 'raw_missing' | 'raw_invalid') {
+    | 'transport' | 'body_read' | 'raw_missing' | 'raw_invalid' | 'message_mismatch') {
     super('Gmail archive read failed.');
   }
 }
 
-export async function readGmailJson(response: Response, limit: number) {
+export async function readGmailJson(response: Response, limit: number, signal?: AbortSignal) {
   const reader = response.body?.getReader();
   if (!reader) throw new MailReadError('invalid_response');
   const chunks: Uint8Array[] = [];
   let size = 0;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
+    signal?.throwIfAborted();
     while (true) {
       const result = await reader.read().catch(error => {
         if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
         throw new MailReadError('body_read');
       });
+      signal?.throwIfAborted();
       if (result.done) break;
       size += result.value.length;
       if (size > limit) throw new MailReadError('size_limit');
@@ -55,7 +59,7 @@ export async function readGmailJson(response: Response, limit: number) {
     }
     try { return JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown; }
     catch { throw new MailReadError('invalid_response'); }
-  } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+  } finally { signal?.removeEventListener('abort', cancel); cancel(); reader.releaseLock(); }
 }
 
 export function gmailArchive(access: (subject: string) => Promise<string>, request = fetch) {
@@ -75,7 +79,9 @@ export function gmailArchive(access: (subject: string) => Promise<string>, reque
     throw new MailReadError([401, 403].includes(response.status) ? 'authorization'
       : response.status === 429 ? 'rate_limited' : 'provider_rejected');
   }
-  async function readMessage(accountId: string, messageId: string, signal: AbortSignal): Promise<{ status: 'ok'; bytes: Buffer; threadId?: string } | { status: 'missing' | 'too_large' }> {
+  async function readMessage(accountId: string, messageId: string, signal: AbortSignal, exact?: { maxBytes: number }): Promise<{ status: 'ok'; bytes: Buffer; threadId?: string } | { status: 'missing' | 'too_large' }> {
+    const limit = exact?.maxBytes ?? maxMimeBytes;
+    signal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
     const response = await get(accountId, 'messages/' + encodeURIComponent(messageId), new URLSearchParams({ format: 'raw' }), signal);
     if (response.status === 404) {
       void response.body?.cancel().catch(() => {});
@@ -83,25 +89,29 @@ export function gmailArchive(access: (subject: string) => Promise<string>, reque
     }
     if (!response.ok) rejected(response);
     let body: unknown;
-    try { body = await readGmailJson(response, maxRawChars + 64 * 1024); }
+    try { body = await readGmailJson(response, Math.ceil(limit * 4 / 3) + 4 + 64 * 1024, signal); }
     catch (error) {
       if (error instanceof MailReadError && error.category === 'size_limit') return { status: 'too_large' };
       throw error;
     }
     const message = gmailMessage.safeParse(body);
-    if (!message.success || message.data.id !== messageId) throw new MailReadError('invalid_response');
+    if (!message.success) throw new MailReadError('invalid_response');
+    if (message.data.id !== messageId) throw new MailReadError(exact ? 'message_mismatch' : 'invalid_response');
     const encoded = message.data.raw;
     if (encoded == null || encoded === '') throw new MailReadError('raw_missing');
     if (typeof encoded !== 'string') throw new MailReadError('raw_invalid');
     // Look for an invalid character without matching the entire MIME payload.
     const unpadded = encoded.replace(/={1,2}$/, '');
     if (!unpadded || invalidRawCharacter.test(unpadded)) throw new MailReadError('raw_invalid');
+    if (Math.floor(unpadded.length * 3 / 4) > limit) return { status: 'too_large' };
     const mime = Buffer.from(unpadded, 'base64url');
-    if (!mime.length) throw new MailReadError('raw_invalid');
-    if (mime.length > maxMimeBytes) return { status: 'too_large' };
+    const padding = '='.repeat((4 - unpadded.length % 4) % 4);
+    if (!mime.length || (exact && (mime.toString('base64url') !== unpadded || (encoded !== unpadded && encoded !== unpadded + padding))))
+      throw new MailReadError('raw_invalid');
     return { status: 'ok', bytes: mime, threadId: message.data.threadId };
   }
   return {
+    readMessage,
     async page(accountId: string, token: string | null, signal: AbortSignal): Promise<z.infer<typeof page>> {
       const query = new URLSearchParams({ maxResults: '25', includeSpamTrash: 'true' });
       if (token) query.set('pageToken', token);

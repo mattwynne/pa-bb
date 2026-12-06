@@ -1,0 +1,46 @@
+{
+  "name": "bb-plugin-email-export",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22",
+    "bb": ">=0.50.1",
+    "bbPluginSdk": ">=0.6.157 <1"
+  },
+  "bb": {
+    "name": "Email Export",
+    "description": "Export one selected Gmail or Fastmail message as a searchable PDF.",
+    "branding": {
+      "icon": "FileText"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "dependencies": {
+    "@zone-eu/mailsplit": "5.4.31",
+    "css-tree": "3.2.1",
+    "image-size": "2.3.0",
+    "libmime": "5.6.5",
+    "parse5": "8.1.1",
+    "pdf-lib": "1.17.1",
+    "unpdf": "2.2.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/css-tree": "2.3.11",
+    "@types/node": "22.20.5",
+    "better-sqlite3": "13.0.3",
+    "cron-parser": "5.5.0",
+    "hono": "4.13.22",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "typecheck": "tsc --noEmit && bb plugin types --check",
+    "test": "node --test test/*.test.mjs"
+  }
+}

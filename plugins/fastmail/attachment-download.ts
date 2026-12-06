@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { saveOriginal, safeAttachmentName } from './attachment-file.ts';
-import { fastmailWebUserId, messageWebUrl } from './email-url.ts';
+import { fastmailWebUserId, matchesEmailReadEvidence, messageWebUrl, type EmailReadEvidence } from './email-url.ts';
 
 const CORE = 'urn:ietf:params:jmap:core';
 const MAIL = 'urn:ietf:params:jmap:mail';
@@ -154,7 +154,7 @@ class DownloadClient {
     try { const v = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); if (object(v)) return v; } catch { /* fixed diagnostic below */ }
     return attachmentFail(stage, 'invalid_response');
   }
-  async method(method: string, properties: Json, using: string[]) {
+  async method(method: string, properties: Json, using: string[], verifyExport = false) {
     const data = await this.json(this.api, 'attachment_metadata', { using: [CORE, ...using], methodCalls: [[method, { accountId: this.accountId, ...properties }, 'attachment']] });
     const responses = data.methodResponses;
     if (!Array.isArray(responses) || responses.length !== 1 || !Array.isArray(responses[0]) || responses[0].length !== 3) return attachmentFail('attachment_metadata', 'invalid_response');
@@ -163,9 +163,12 @@ class DownloadClient {
       if (method === 'Identity/get' && callId === 'attachment' &&
           ['forbidden', 'unknownMethod', 'accountNotSupportedByMethod'].includes(result?.type))
         return attachmentFail('attachment_metadata', 'identity_method_denied');
+      if (verifyExport && callId === 'attachment' && ['forbidden', 'accountNotSupportedByMethod'].includes(result?.type))
+        return attachmentFail('attachment_metadata', 'mail_access_missing');
       return attachmentFail('attachment_metadata', method === 'Email/query' && result?.type === 'anchorNotFound' ? 'anchor_missing' : 'provider_rejected');
     }
-    if (name !== method || callId !== 'attachment' || !object(result) || result.accountId !== this.accountId) return attachmentFail('attachment_metadata', 'invalid_response');
+    if (name !== method || callId !== 'attachment' || !object(result)) return attachmentFail('attachment_metadata', 'invalid_response');
+    if (result.accountId !== this.accountId) return attachmentFail('attachment_metadata', verifyExport ? 'account_mismatch' : 'invalid_response');
     return result;
   }
   async call(method: string, properties: Json, using: string[]) {
@@ -321,21 +324,58 @@ export async function fastmailArchivePage(token: string | undefined, options: Se
 
 export async function fastmailArchiveMessage(token: string | undefined, options: SessionOptions, accountId: string, messageId: string): Promise<z.infer<typeof archiveRaw>> {
   const client = await archiveSession(token, options, accountId);
-  const response = await client.method('Email/get', { ids: [messageId], properties: ['id', 'blobId', 'size'] }, [MAIL]);
+  const original = await readOriginalMime(client, messageId, maxMimeBytes, 'archive');
+  return original.status === 'ok' ? { status: 'ok', mime: original.bytes.toString('base64') } : original;
+}
+
+async function readOriginalMime(client: DownloadClient, messageId: string, limit: number, operation: 'archive' | 'export', source?: EmailReadEvidence) {
+  const properties = ['id', 'blobId', 'size', ...(source ? ['threadId', 'messageId', 'receivedAt'] : [])];
+  const response = await client.method('Email/get', { ids: [messageId], properties }, [MAIL], operation === 'export');
   const metadata = z.object({
-    list: z.array(z.object({ id, blobId: id, size: z.number().int().positive() })).max(1),
+    list: z.array(z.object({ id, blobId: id, size: z.number().int().positive() }).passthrough()).max(1),
     notFound: z.array(id).max(1),
   }).parse(response);
-  if (!metadata.list.length && metadata.notFound[0] === messageId) return { status: 'missing' };
+  if (!metadata.list.length && metadata.notFound[0] === messageId) return { status: 'missing' } as const;
   const email = metadata.list[0];
-  if (!email || email.id !== messageId || metadata.notFound.length) attachmentFail('archive_message', 'invalid_response');
-  if (email.size > maxMimeBytes) return { status: 'too_large' };
+  if (!email || email.id !== messageId || metadata.notFound.length || (source && !matchesEmailReadEvidence(email, source)))
+    attachmentFail(operation + '_message', operation === 'export' ? 'message_identity_mismatch' : 'invalid_response');
+  if (email.size > limit) return { status: 'too_large' } as const;
   const url = client.downloadUrl(email.blobId, 'message.eml', 'message/rfc822');
-  const blob = await client.request(url, 'archive_mime');
-  const bytes = await bounded(blob, email.size, client.signal, 'archive_mime');
-  if (bytes.length !== email.size) attachmentFail('archive_mime', 'size_mismatch');
-  options.ensureCurrent();
-  return { status: 'ok', mime: bytes.toString('base64') };
+  const stage = operation + '_mime';
+  const blob = await client.request(url, stage);
+  if (operation === 'export') {
+    const declaredLength = blob.headers.get('content-length');
+    const encoding = blob.headers.get('content-encoding');
+    if ((encoding && encoding.toLowerCase() !== 'identity') ||
+        (declaredLength !== null && declaredLength !== String(email.size))) {
+      void blob.body?.cancel().catch(() => {});
+      attachmentFail(stage, 'size_mismatch');
+    }
+  }
+  const bytes = await bounded(blob, email.size, client.signal, stage);
+  if (bytes.length !== email.size) attachmentFail(stage, 'size_mismatch');
+  client.options.ensureCurrent();
+  return { status: 'ok', bytes } as const;
+}
+
+const maxExportBytes = 4 * 1024 * 1024;
+const exportInput = z.object({ account: z.union([id, z.email().max(320)]), messageId: id }).strict();
+const exportOutput = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ok'), mailbox: account, accountId: id, messageId: id,
+    mime: z.string().min(4).max(Math.ceil(maxExportBytes / 3) * 4) }).strict(),
+  z.object({ status: z.enum(['access_missing', 'selection_unverified', 'mismatch', 'missing', 'malformed', 'too_large', 'unavailable', 'cancelled']) }).strict(),
+]);
+export const fastmailExportContract = { emailExportOriginalV1: { input: exportInput, output: exportOutput } };
+
+export async function fastmailExportOriginal(token: string | undefined, options: SessionOptions,
+  input: z.infer<typeof exportInput>, source: EmailReadEvidence): Promise<z.infer<typeof exportOutput>> {
+  const client = new DownloadClient(token, options);
+  const identity = await client.open();
+  if (input.account !== identity.accountId && input.account !== identity.account)
+    attachmentFail('export_account', 'account_mismatch');
+  const original = await readOriginalMime(client, input.messageId, maxExportBytes, 'export', source);
+  return original.status === 'ok' ? { status: 'ok', mailbox: identity.account, accountId: identity.accountId,
+    messageId: input.messageId, mime: original.bytes.toString('base64') } : original;
 }
 
 // The JMAP header filter supplies candidates. Only an exact match to the imported

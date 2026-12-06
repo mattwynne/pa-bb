@@ -30,8 +30,8 @@ export class EmailUrlError extends Error {
   }
 }
 function fail(stage: string, category: string): never { throw new EmailUrlError(stage, category); }
-type Evidence = { id: string; threadId: string; messageId: string[]; receivedAt: string };
-function evidence(v: unknown): Evidence | null {
+export type EmailReadEvidence = { id: string; threadId: string; messageId: string[]; receivedAt: string };
+function evidence(v: unknown): EmailReadEvidence | null {
   if (!object(v) || !validId(v.id) || !validId(v.threadId) || !Array.isArray(v.messageId) ||
     !v.messageId.length || v.messageId.length > 16 || v.messageId.some((s: unknown) => typeof s !== 'string' || !s || s.length > 998 || /[\x00-\x20\x7f]/.test(s)) ||
     typeof v.receivedAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(v.receivedAt) || !Number.isFinite(Date.parse(v.receivedAt))) return null;
@@ -40,7 +40,7 @@ function evidence(v: unknown): Evidence | null {
 // Receipts come only from actual successful provider calls, never agent-supplied
 // metadata. Retain no bodies, subjects, addresses, mailbox names or credentials.
 export class EmailUrlSources {
-  private entries = new Map<string, { value: Evidence; revision: number; at: number }>();
+  private entries = new Map<string, { value: EmailReadEvidence; revision: number; at: number }>();
   private now: () => number;
   constructor(now = Date.now) { this.now = now; }
   observe(name: string, args: Json, result: unknown, revision: number) {
@@ -64,7 +64,7 @@ export class EmailUrlSources {
       if (this.entries.size > 256) this.entries.delete(this.entries.keys().next().value!);
     }
   }
-  get(emailId: string, revision: number): Evidence {
+  get(emailId: string, revision: number): EmailReadEvidence {
     const entry = this.entries.get(emailId);
     if (!entry || entry.revision !== revision || this.now() - entry.at >= 600_000) return fail('email_url_source', 'source_missing');
     return structuredClone(entry.value);
@@ -169,7 +169,11 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
   };
 }
 
-export async function resolveEmailUrl(token: string | undefined, input: unknown, source: Evidence, options: ReadOptions) {
+export function matchesEmailReadEvidence(value: unknown, source: EmailReadEvidence) {
+  return isDeepStrictEqual(evidence(value), source);
+}
+
+export async function resolveEmailUrl(token: string | undefined, input: unknown, source: EmailReadEvidence, options: ReadOptions) {
   const parsed = emailUrlSchema.safeParse(input);
   if (!parsed.success || source.id !== parsed.data.emailId) return fail('email_url_arguments', 'invalid_arguments');
   const client = await openPrimaryMail(token, options);

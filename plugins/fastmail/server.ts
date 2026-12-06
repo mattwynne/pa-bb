@@ -18,6 +18,7 @@ import { contactGroupSchema, runContactGroups } from './contact-groups-tool.js';
 import { EmailUrlError, EmailUrlSources, emailUrlSchema, resolveEmailUrl } from './email-url.js';
 import { fastmailCorrespondence, fastmailCorrespondenceContract } from './correspondence.js';
 import { AttachmentError, attachmentFail, attachmentDownloadSchema, attachmentStatus, downloadAttachment, MAX_ATTACHMENT_BYTES } from './attachment-download.js';
+import { fastmailExportContract, fastmailExportOriginal } from './attachment-download.js';
 import { archiveDateFailure, archiveSaveDates, imapAppPassword, imapUsername, scanArchiveSaveDates } from './archive-savedate.js';
 
 // Optional fake transport keeps host-level tests off the real Fastmail endpoint.
@@ -605,6 +606,38 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     emailArchiveAccounts: (_, context) => archiveRead(context, 'accounts', fastmailArchiveAccounts),
     emailArchivePage: ({ accountId, cursor }, context) => archiveRead(context, 'page', (token, options) => fastmailArchivePage(token, options, accountId, cursor)),
     emailArchiveMessage: ({ accountId, messageId }, context) => archiveRead(context, 'message', (token, options) => fastmailArchiveMessage(token, options, accountId, messageId)),
+  }, { experimental_discoverable: false });
+  bb.rpc.register(fastmailExportContract, {
+    async emailExportOriginalV1(input, context) {
+      if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'email-export')
+        throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Email Export can read this original message.' });
+      const signal = AbortSignal.any([context.experimental_signal, lifetime.signal, configuration.signal, AbortSignal.timeout(45_000)]);
+      try {
+        signal.throwIfAborted();
+        const { jmapApiToken } = await settings.get();
+        if (!jmapApiToken) attachmentFail('export_account', 'token_missing_or_invalid');
+        const revision = connection.revision;
+        const ensureCurrent = () => {
+          signal.throwIfAborted();
+          if (!connection.ready || connection.revision !== revision) attachmentFail('export_selection', 'connection_changed');
+        };
+        ensureCurrent();
+        const evidence = emailUrlSources.get(input.messageId, revision);
+        const result = await fastmailExportOriginal(jmapApiToken, { fetch: jmapFetch, signal, ensureCurrent }, input, evidence);
+        ensureCurrent();
+        if (result.status !== 'ok') diagnose('export_mime', result.status);
+        return result;
+      } catch (error) {
+        const reason = error instanceof AttachmentError || error instanceof EmailUrlError ? error.category : 'unknown';
+        const status = signal.aborted ? 'cancelled'
+          : ['token_missing_or_invalid', 'primary_account_missing', 'personal_account_required', 'mail_access_missing', 'http_status=401', 'http_status=403'].includes(reason) ? 'access_missing'
+          : ['source_missing', 'connection_changed'].includes(reason) ? 'selection_unverified'
+          : ['account_mismatch', 'message_identity_mismatch'].includes(reason) ? 'mismatch'
+          : error instanceof z.ZodError || ['invalid_response', 'size_mismatch', 'size_limit'].includes(reason) ? 'malformed' : 'unavailable';
+        diagnose(error instanceof AttachmentError ? error.stage : 'export_selection', status);
+        return { status } as const;
+      }
+    },
   }, { experimental_discoverable: false });
   async function unsubscribeAccess<T>(context: ArchiveContext, stage: 'read' | 'send',
     run: (token: string | undefined, options: { fetch?: typeof fetch; signal: AbortSignal; ensureCurrent: () => void }) => Promise<T>) {

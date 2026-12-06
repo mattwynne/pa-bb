@@ -3,6 +3,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { docsSuggestionFailureMessage, docsSuggestions, docsSuggestionsInput } from './docs-suggestions.js';
 import { emailArchiveContract, gmailArchive, MailReadError } from './email-archive.js';
+import { gmailExportContract, gmailExportOriginal } from './email-export.js';
 import { gmailConversationInput, gmailConversationTarget, gmailCorrespondence, gmailCorrespondenceContract } from './gmail-correspondence.js';
 import { gmailUnsubscribe, gmailUnsubscribeContract } from './gmail-unsubscribe.js';
 import { CalendarError, inboxZeroCalendar, inboxZeroCalendarContract } from './inbox-zero-calendar.js';
@@ -191,6 +192,14 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
     emailArchiveAccounts: (_, context) => archiveRead(context, 'accounts', async () => (await auth.list()).map(({ subject, email }: { subject: string; email: string }) => ({ id: subject, email }))),
     emailArchivePage: ({ accountId, cursor }, context) => archiveRead(context, 'page', signal => archive.page(accountId, cursor, signal)),
     emailArchiveMessage: ({ accountId, messageId }, context) => archiveRead(context, 'message', signal => archive.message(accountId, messageId, signal)),
+  }, { experimental_discoverable: false });
+  const exportOriginal = gmailExportOriginal(auth, ports.gmailFetch, (stage, status) => bb.log.warn(`Google Workspace ${stage} ${status}`));
+  bb.rpc.register(gmailExportContract, {
+    emailExportOriginalV1(input, context) {
+      if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'email-export')
+        throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Email Export can read this original message.' });
+      return exportOriginal(input, AbortSignal.any([context.experimental_signal, lifetime.signal, AbortSignal.timeout(45_000)]));
+    },
   }, { experimental_discoverable: false });
   bb.rpc.register(rpcContract, {
     async status() {
