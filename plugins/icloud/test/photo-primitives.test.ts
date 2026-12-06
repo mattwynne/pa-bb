@@ -1012,3 +1012,93 @@ test('master deletion suppresses another usable preview in the same selection', 
     assert.equal(result.tickets['asset-1'], null);
   } finally { await f.primitives.cancel(); db.close(); }
 });
+
+test('negative asset and master evidence survives unrelated index checkpoints and can recover', async () => {
+  const { projectRecords } = await import('../adapters/icloud-photo-records.ts');
+  for (const target of ['asset', 'master'] as const) for (const change of ['finish', 'delta'] as const) for (const version of ['original', 'medium'] as const) {
+    const db = new Database(':memory:'), index = new PhotoIndex(db);
+    const scope = JSON.stringify([session.account, library]);
+    let deleted = true, lookups = 0;
+    const first = asset(0, { resJPEGMedRes: { size: 5 } });
+    const sibling = asset(1, { masterRef: { recordName: 'master-0' }, resJPEGMedRes: { size: 5 } });
+    const f = fixture(db, handler((path, body) => {
+      if (path.endsWith('changes/database')) return zones();
+      if (path.endsWith('/batch')) return count(2);
+      if (path.endsWith('changes/zone')) return emptyChanges();
+      if (path.endsWith('records/query')) return Response.json({ records: [first, sibling, master(0)], syncToken: 'seed' });
+      lookups++;
+      return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => {
+        if (recordName === 'asset-0') return deleted && target === 'asset' ? { recordName, recordType: 'CPLAsset', deleted: true } : first;
+        if (recordName === 'asset-1') return sibling;
+        return deleted && target === 'master' ? { recordName, recordType: 'CPLMaster', deleted: true } : master(0);
+      }) });
+    }));
+    try {
+      await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+      assert.equal((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0'], null);
+      const state = index.state(scope)!;
+      if (change === 'finish') index.finish(scope, state, new Date(Date.parse(state.updated!) + 1000).toISOString(), 2);
+      else index.apply(scope, state, projectRecords([asset(2), master(2)]), { ...state, token: 'unrelated-delta' });
+      const id = target === 'master' ? 'asset-1' : 'asset-0';
+      const before = lookups;
+      assert.equal((await f.primitives.tickets(library, [id], version, undefined, true)).tickets[id], null);
+      assert.ok(lookups > before);
+      // A further checkpoint makes the negative state require another exact read.
+      const next = index.state(scope)!;
+      index.finish(scope, next, new Date(Date.parse(next.updated!) + 1000).toISOString(), 2);
+      deleted = false;
+      assert.ok((await f.primitives.tickets(library, [id], version, undefined, true)).tickets[id]);
+    } finally { await f.primitives.cancel(); db.close(); }
+  }
+});
+
+test('capacity rejects only new evidence and recovers through targeted revalidation', async () => {
+  const { projectRecords } = await import('../adapters/icloud-photo-records.ts');
+  const db = new Database(':memory:'), index = new PhotoIndex(db);
+  const scope = JSON.stringify([session.account, library]);
+  let lookups = 0;
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0, { resJPEGLargeRes: { size: 1 } })], syncToken: 'seed' });
+    lookups++;
+    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName.startsWith('asset-') ? asset(Number(recordName.slice(6))) : master(Number(recordName.slice(7)))) });
+  }));
+  try {
+    await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+    const state = index.state(scope)!;
+    index.apply(scope, state, projectRecords(Array.from({ length: 2000 }, (_, i) => asset(i + 1))), state);
+    const entries = (f.primitives as any).refreshed as Map<string, unknown>;
+    for (let i = 1; i <= 2000; i++) entries.set(JSON.stringify([scope, `asset-${i}`]), { state: 'incomplete', snapshot: 'old', expires: 0 });
+    assert.ok((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0']);
+    assert.equal(lookups, 0);
+    await assert.rejects(f.primitives.tickets(library, ['new-asset'], 'large', undefined, true), /capacity/);
+    assert.ok((await f.primitives.tickets(library, ['asset-1'], 'original', undefined, true)).tickets['asset-1']);
+    // Removing a formerly indexed negative record is authoritative and frees a slot.
+    const current = index.state(scope)!;
+    index.apply(scope, current, { assets: [], masters: [], deletedAssets: ['asset-2'], deletedMasters: [], deletedUnknown: [] }, current);
+    await assert.rejects(f.primitives.tickets(library, ['new-asset'], 'large', undefined, true), error => !(error instanceof Error && /capacity/.test(error.message)));
+    assert.ok((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0']);
+  } finally { await f.primitives.cancel(); db.close(); }
+});
+
+test('master capacity failure retains an asset deletion already observed in the batch', async () => {
+  const db = new Database(':memory:');
+  const scope = JSON.stringify([session.account, library]);
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(2);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0), asset(1), master(1)], syncToken: 'seed' });
+    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0'
+      ? { recordName, recordType: 'CPLAsset', deleted: true } : asset(1)) });
+  }));
+  try {
+    await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+    const fences = (f.primitives as any).deletedMasters as Map<string, unknown>;
+    for (let i = 0; i < 2000; i++) fences.set(JSON.stringify([scope, `other-master-${i}`]), { snapshot: 'old', expires: 0 });
+    await assert.rejects(f.primitives.tickets(library, ['asset-0', 'asset-1'], 'large', undefined, true), /capacity/);
+    assert.equal((await f.primitives.tickets(library, ['asset-0'], 'original', undefined, true)).tickets['asset-0'], null);
+  } finally { await f.primitives.cancel(); db.close(); }
+});

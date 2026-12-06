@@ -42,7 +42,8 @@ export class PhotoPrimitives {
   private albumAssets = new Map<string, Map<string, CachedAsset>>();
   private refreshed = new Map<string, RefreshEntry>();
   private deletedMasters = new Map<string, { snapshot: string; expires: number }>();
-  private refreshCapacityExceeded = false;
+  private pendingRefreshSlots = 0;
+  private pendingMasterSlots = 0;
   private originRequested = false;
   private jobs = new Map<string, Promise<void>>();
   private running = new Set<Promise<void>>();
@@ -70,7 +71,6 @@ export class PhotoPrimitives {
     this.albumAssets.clear();
     this.refreshed.clear();
     this.deletedMasters.clear();
-    this.refreshCapacityExceeded = false;
     await Promise.all(this.running);
   }
 
@@ -405,20 +405,15 @@ export class PhotoPrimitives {
       this.index.masterRecord(scope, this.index.masterFor(scope, id) ?? '')]);
     const key = (id: string) => JSON.stringify([scope, id]);
     if (refreshMissingPreviews) {
-      if (this.refreshCapacityExceeded) throw new CloudError('capacity');
       const masterKey = (id: string) => JSON.stringify([scope, id]);
       const masterSnapshot = (id: string) => JSON.stringify([this.index.state(scope), this.index.masterRecord(scope, id)]);
-      const masterFence = (id: string) => {
-        const k = masterKey(id), saved = this.deletedMasters.get(k);
-        if (saved && saved.snapshot !== masterSnapshot(id)) { this.deletedMasters.delete(k); return undefined; }
-        return saved;
-      };
+      const masterFence = (id: string) => this.deletedMasters.get(masterKey(id));
       const savedEntries = new Map<string, RefreshEntry>();
       const recheck = new Set<string>();
       for (const id of new Set(ids)) {
         const saved = this.refreshed.get(key(id));
-        if (saved && saved.snapshot === snapshot(id) && (saved.expires > this.now() || saved.state !== 'ready')) {
-          if (saved.expires <= this.now()) recheck.add(id);
+        if (saved && (saved.state !== 'ready' || (saved.snapshot === snapshot(id) && saved.expires > this.now()))) {
+          if (saved.state !== 'ready' && (saved.expires <= this.now() || saved.snapshot !== snapshot(id))) recheck.add(id);
           savedEntries.set(id, saved);
           if (saved.state === 'ready') assets.set(id, saved);
           else assets.delete(id);
@@ -427,7 +422,7 @@ export class PhotoPrimitives {
       for (const id of new Set(ids)) {
         const master = assets.get(id)?.master ?? this.index.masterFor(scope, id) ?? cache?.get(id)?.asset.master;
         const fence = master && masterFence(master);
-        if (fence) { if (fence.expires <= this.now()) recheck.add(id); else assets.delete(id); }
+        if (fence) { if (fence.expires <= this.now() || fence.snapshot !== masterSnapshot(master!)) recheck.add(id); else assets.delete(id); }
       }
       const selected = [...new Set(ids)].filter(id => {
         const saved = savedEntries.get(id);
@@ -439,65 +434,96 @@ export class PhotoPrimitives {
         return (version === 'large' || version === 'medium') && !assets.get(id)!.value.versions[version];
       });
       if (selected.length) {
-        const before = new Map(selected.map(id => [id, snapshot(id)]));
-        const masterFences = new Map(this.deletedMasters);
-        const priorAsset = (id: string) => { const saved = savedEntries.get(id); return saved?.state === 'ready' ? saved.assetRecord : this.index.assetRecord(scope, id) ?? cache?.get(id)?.asset ?? null; };
-        const priorMaster = (id: string) => {
-          for (const entry of savedEntries.values()) if (entry.state === 'ready' && entry.master === id) return entry.masterRecord;
-          return this.index.masterRecord(scope, id) ?? [...(cache?.values() ?? [])].find(entry => entry.master?.id === id)?.master ?? null;
-        };
-        const remember = (record: string, field: string, url: unknown) => this.versions.remember(scope, record, field, url);
-        const rows = await this.cloud.lookup(zone, selected, signal);
-        signal.throwIfAborted();
-        const projected = projectRecords(rows, undefined, priorAsset, priorMaster);
-        const masterRows = await this.cloud.lookup(zone, [...new Set(projected.assets.map(row => row.master))], signal);
-        signal.throwIfAborted();
-        const projectedMasters = projectRecords(masterRows, undefined, priorAsset, priorMaster);
-        const byMaster = new Map(projectedMasters.masters.map(row => [row.id, row]));
-        const assetRows = new Map(rows.map(row => [row.recordName, row]));
-        const mastersById = new Map(masterRows.map(row => [row.recordName, row]));
-        if (binding(await this.cloud.binding(), library) !== scope) throw new CloudError('interrupted');
-        signal.throwIfAborted();
-        if (selected.some(id => before.get(id) !== snapshot(id) || this.refreshed.get(key(id)) !== savedEntries.get(id))) throw new CloudError('interrupted');
-        if (projected.assets.some(asset => this.deletedMasters.get(masterKey(asset.master)) !== masterFences.get(masterKey(asset.master)))) throw new CloudError('interrupted');
-        for (const master of [...projectedMasters.deletedMasters, ...projectedMasters.deletedUnknown]) {
-          this.versions.forget(scope, [], [master]);
-          const k = masterKey(master);
-          if (!this.deletedMasters.has(k) && this.deletedMasters.size >= 2_000) { this.refreshCapacityExceeded = true; throw new CloudError('capacity'); }
-          this.deletedMasters.set(k, { snapshot: masterSnapshot(master), expires: this.now() + refreshInterval });
-          for (const [cachedKey, entry] of this.refreshed) {
-            if (entry.state === 'ready' && entry.master === master && JSON.parse(cachedKey)[0] === scope) this.refreshed.delete(cachedKey);
-          }
+        // Reserve space before provider reads can discover evidence that must
+        // not be discarded. An absent, uncached asset will be looked up again.
+        for (const [entryKey, entry] of this.refreshed) {
+          if (entry.state === 'ready') continue;
+          const [entryScope, entryId] = JSON.parse(entryKey) as [string, string];
+          if (entryScope === scope && selected.includes(entryId)) continue;
+          if (this.index.state(entryScope)?.updated && !this.index.get(entryScope, entryId) && !this.albumAssets.get(entryScope)?.has(entryId)) this.refreshed.delete(entryKey);
         }
-        for (const id of selected) {
-          const asset = projected.assets.find(row => row.id === id);
-          const master = asset && byMaster.get(asset.master);
-          const deleted = projected.deletedAssets.includes(id) || projected.deletedUnknown.includes(id) ||
-            (!!asset && (projectedMasters.deletedMasters.includes(asset.master) || projectedMasters.deletedUnknown.includes(asset.master)));
-          const common = { snapshot: before.get(id)!, expires: this.now() + refreshInterval };
-          let entry: RefreshEntry;
-          if (deleted || !asset || !master) {
-            entry = { ...common, state: deleted ? 'deleted' : 'incomplete' };
-            this.versions.forget(scope, [id], asset && deleted ? [asset.master] : []);
-            assets.delete(id);
-          } else {
-            const assetRow = assetRows.get(id)!;
-            const masterRow = mastersById.get(asset.master)!;
-            const value = materialize(asset, master);
-            entry = { ...common, state: 'ready', value, master: asset.master, assetRecord: asset, masterRecord: master };
-            const fence = masterFence(asset.master);
-            if (fence && fence.expires <= this.now()) this.deletedMasters.delete(masterKey(asset.master));
-            projectRecords([assetRow, masterRow], remember, priorAsset, priorMaster);
-            assets.set(id, entry);
+        const needed = selected.filter(id => !this.refreshed.has(key(id))).length;
+        while (this.refreshed.size + this.pendingRefreshSlots + needed > 2_000) {
+          const ready = [...this.refreshed].find(([, entry]) => entry.state === 'ready');
+          if (!ready) throw new CloudError('capacity');
+          this.refreshed.delete(ready[0]);
+        }
+        this.pendingRefreshSlots += needed;
+        let masterNeeded = 0;
+        try {
+          const before = new Map(selected.map(id => [id, snapshot(id)]));
+          const masterFences = new Map(this.deletedMasters);
+          const priorAsset = (id: string) => { const saved = savedEntries.get(id); return saved?.state === 'ready' ? saved.assetRecord : this.index.assetRecord(scope, id) ?? cache?.get(id)?.asset ?? null; };
+          const priorMaster = (id: string) => {
+            for (const entry of savedEntries.values()) if (entry.state === 'ready' && entry.master === id) return entry.masterRecord;
+            return this.index.masterRecord(scope, id) ?? [...(cache?.values() ?? [])].find(entry => entry.master?.id === id)?.master ?? null;
+          };
+          const remember = (record: string, field: string, url: unknown) => this.versions.remember(scope, record, field, url);
+          const rows = await this.cloud.lookup(zone, selected, signal);
+          signal.throwIfAborted();
+          const projected = projectRecords(rows, undefined, priorAsset, priorMaster);
+          const masterIds = [...new Set(projected.assets.map(row => row.master))];
+          masterNeeded = masterIds.filter(id => !this.deletedMasters.has(masterKey(id))).length;
+          if (this.deletedMasters.size + this.pendingMasterSlots + masterNeeded > 2_000) {
+            masterNeeded = 0;
+            if (binding(await this.cloud.binding(), library) !== scope) throw new CloudError('interrupted');
+            signal.throwIfAborted();
+            if (selected.some(id => before.get(id) !== snapshot(id) || this.refreshed.get(key(id)) !== savedEntries.get(id))) throw new CloudError('interrupted');
+            // Asset deletions have already been observed, so retain them even
+            // when there is no room to look up the remaining masters.
+            for (const id of selected) if (projected.deletedAssets.includes(id) || projected.deletedUnknown.includes(id)) {
+              this.versions.forget(scope, [id], []);
+              this.refreshed.set(key(id), { snapshot: before.get(id)!, expires: this.now() + refreshInterval, state: 'deleted' });
+            }
+            throw new CloudError('capacity');
           }
-          this.refreshed.delete(key(id));
-          if (this.refreshed.size >= 2_000) {
-            const disposable = [...this.refreshed].find(([, value]) => value.state === 'ready');
-            if (disposable) this.refreshed.delete(disposable[0]);
-            else { this.refreshCapacityExceeded = true; throw new CloudError('capacity'); }
+          this.pendingMasterSlots += masterNeeded;
+          const masterRows = await this.cloud.lookup(zone, masterIds, signal);
+          signal.throwIfAborted();
+          const projectedMasters = projectRecords(masterRows, undefined, priorAsset, priorMaster);
+          const byMaster = new Map(projectedMasters.masters.map(row => [row.id, row]));
+          const assetRows = new Map(rows.map(row => [row.recordName, row]));
+          const mastersById = new Map(masterRows.map(row => [row.recordName, row]));
+          if (binding(await this.cloud.binding(), library) !== scope) throw new CloudError('interrupted');
+          signal.throwIfAborted();
+          if (selected.some(id => before.get(id) !== snapshot(id) || this.refreshed.get(key(id)) !== savedEntries.get(id))) throw new CloudError('interrupted');
+          if (projected.assets.some(asset => this.deletedMasters.get(masterKey(asset.master)) !== masterFences.get(masterKey(asset.master)))) throw new CloudError('interrupted');
+          for (const master of [...projectedMasters.deletedMasters, ...projectedMasters.deletedUnknown]) {
+            this.versions.forget(scope, [], [master]);
+            const k = masterKey(master);
+            this.deletedMasters.set(k, { snapshot: masterSnapshot(master), expires: this.now() + refreshInterval });
+            for (const [cachedKey, entry] of this.refreshed) {
+              if (entry.state === 'ready' && entry.master === master && JSON.parse(cachedKey)[0] === scope) this.refreshed.delete(cachedKey);
+            }
           }
-          this.refreshed.set(key(id), entry);
-          savedEntries.set(id, entry);
+          for (const id of selected) {
+            const asset = projected.assets.find(row => row.id === id);
+            const master = asset && byMaster.get(asset.master);
+            const deleted = projected.deletedAssets.includes(id) || projected.deletedUnknown.includes(id) ||
+              (!!asset && (projectedMasters.deletedMasters.includes(asset.master) || projectedMasters.deletedUnknown.includes(asset.master)));
+            const common = { snapshot: before.get(id)!, expires: this.now() + refreshInterval };
+            let entry: RefreshEntry;
+            if (deleted || !asset || !master) {
+              entry = { ...common, state: deleted ? 'deleted' : 'incomplete' };
+              this.versions.forget(scope, [id], asset && deleted ? [asset.master] : []);
+              assets.delete(id);
+            } else {
+              const assetRow = assetRows.get(id)!;
+              const masterRow = mastersById.get(asset.master)!;
+              const value = materialize(asset, master);
+              entry = { ...common, state: 'ready', value, master: asset.master, assetRecord: asset, masterRecord: master };
+              const fence = masterFence(asset.master);
+              if (fence) this.deletedMasters.delete(masterKey(asset.master));
+              projectRecords([assetRow, masterRow], remember, priorAsset, priorMaster);
+              assets.set(id, entry);
+            }
+            this.refreshed.delete(key(id));
+            this.refreshed.set(key(id), entry);
+            savedEntries.set(id, entry);
+          }
+        } finally {
+          this.pendingRefreshSlots -= needed;
+          this.pendingMasterSlots -= masterNeeded;
         }
       }
       for (const id of new Set(ids)) {
