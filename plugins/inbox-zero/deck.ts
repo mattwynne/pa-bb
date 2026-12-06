@@ -33,6 +33,7 @@ type Conversation = {
   spawnUnconfirmed?: true;
   recheck?: PreparationRecheck;
   preparationNextStep?: string;
+  originalLink?: { emailId: string; url: string };
   source?: MailSnapshot; archiveAction?: ArchiveAction; archiveGtd?: ArchiveGtd[]; contact?: ContactProof; candidateIds?: string[];
   replies?: ReplyContext; refresh?: ContextRefresh;
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
@@ -149,7 +150,7 @@ function activeFollowUp(item: Conversation, rowId?: string) {
   return rowId ? item.followUps?.[rowId]?.active === true : Object.values(item.followUps ?? {}).some(row => row.active);
 }
 
-function attentionFor(item: Conversation): Row['attention'] {
+function attentionFor(item: Conversation, recheckKey: string | undefined): Row['attention'] {
   if (item.status === 'ready' && item.refresh?.status === 'failed') return {
     reason: item.refresh.message,
     nextStep: 'Open the BB conversation to check the current evidence.',
@@ -157,8 +158,9 @@ function attentionFor(item: Conversation): Row['attention'] {
   const checking = pendingRecheck(item);
   if (item.status === 'blocked' || checking) return {
     reason: item.detail ?? 'Review could not prepare a checklist.',
-    nextStep: checking ? 'Check the recheck status on the Review board for the outcome.' :
-      item.preparationNextStep ?? (item.threadId ? 'Open the BB conversation to inspect the preparation and handle the email.' :
+    nextStep: checking ? 'The card updates when the recheck finishes.' :
+      item.preparationNextStep ?? (recheckKey ? 'Recheck preparation to try again.' :
+        item.threadId ? 'Open the BB conversation to inspect the preparation and handle the email.' :
         'Check the original in Fastmail and handle it manually.'),
   };
   if ((item.status !== 'needs_you' && !item.apply?.resumeArchive) || item.result?.markedDoneAt) return;
@@ -298,10 +300,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const skimById = new Map(session.discovery.skim?.map(row => [row.emailId, row]));
     const conversations: Row[] = session.conversations.map(item => {
       const lane = laneFor(item, current);
-      const attention = lane ? attentionFor(item) : undefined;
+      const recheckKey = session.phase !== 'switching' ? preparationRecheckKey(item) : undefined;
+      const attention = lane ? attentionFor(item, recheckKey) : undefined;
       const work = item.apply ? item.apply.resumeArchive ? 'archive' : item.apply.started ? 'running' : 'queued' :
         activeFollowUp(item) ? 'follow_up' : item.archiveGtd?.length && !item.result?.archiveState ? 'gtd' : undefined;
-      const recheckKey = session.phase !== 'switching' ? preparationRecheckKey(item) : undefined;
       // The displayed original already has its own verified date. Use the existing mailbox skim for the rest.
       const otherMessages = item.status === 'ready' ? item.emailIds.flatMap(id => {
         const metadata = skimById.get(id);
@@ -313,7 +315,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         lane, ...(work ? { work } : {}), ...(attention ? { attention } : {}),
         ...(item.chatArchive ? { chatArchive: item.chatArchive } : {}),
         ...(item.threadId ? { threadId: item.threadId } : {}),
-        ...(item.source ? { mail: item.source.mail } : {}),
+        ...(item.source ? { mail: item.source.mail } :
+          item.originalLink && item.originalLink.emailId === item.emailIds.at(-1) ? { sourceUrl: item.originalLink.url } : {}),
         ...(item.revision && item.items && item.proposal && item.status === 'ready' ? { revision: item.revision, card: {
           context: item.proposal.context,
           ...(otherMessages.length ? { otherMessages } : {}),
@@ -375,6 +378,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
     if (countMoved) item.moved = (item.moved ?? 0) + item.emailIds.length - emailIds.length;
+    if (!isDeepStrictEqual(item.emailIds, emailIds)) delete item.originalLink;
     item.emailIds = emailIds;
     if (!emailIds.length) {
       item.status = 'moved';
@@ -1090,6 +1094,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       live.status = 'blocked';
       live.detail = detail;
       live.preparationNextStep = nextStep;
+      if (reason === 'mailbox_membership_missing' && stage === 'membership') delete live.originalLink;
+      if (reason === 'thread_mismatch') {
+        delete live.threadId;
+        live.spawnUnconfirmed = true;
+      }
       const request = pendingRecheck(live);
       if (request) live.recheck = { key: request.key, status: 'failed' };
       return true;
@@ -1129,7 +1138,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       stage = 'source';
       let source: MailSnapshot;
-      try { source = await ports.review.readMail(target(session, item)); }
+      try {
+        source = await ports.review.readMail(target(session, item), originalLink => save(live => {
+          if (live.emailIds.at(-1) === originalLink.emailId) live.originalLink = originalLink;
+        }));
+      }
       catch (error) {
         // A message can leave after the membership read.
         if (request) throw error;
@@ -1152,7 +1165,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           const host = await ports.state(existing);
           if (host.busy || host.pending.length)
             return fail('thread_busy', 'The BB review conversation still has active or queued work.',
-              'Wait for that conversation to finish, then recheck from another conversation.');
+              'Wait for that conversation to finish, then recheck preparation.');
         }
         stage = 'thread_reopen';
         if (!await ports.reopen(existing)) throw new ReviewCheckError(stage, 'unconfirmed');
@@ -1194,8 +1207,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         diagnose(session, item, stage, check?.reason ?? 'unconfirmed', 'uncertain');
       } else if (stage === 'membership' || stage === 'source') {
         const unstable = check?.reason === 'read_unstable';
+        const detail = unstable ? 'The conversation kept changing while Review was preparing the card.'
+          : check?.stage === 'archive_preview' ? 'Review could not check how to archive the selected Fastmail messages.'
+          : check?.stage === 'conversation_evidence' ? 'Review could not verify which Fastmail messages belong to this conversation.'
+          : 'Could not verify the original Fastmail messages.';
         failPreparation(session, item, check?.stage ?? stage, check?.reason ?? 'unavailable',
-          unstable ? 'The conversation kept changing while Review was preparing the card.' : 'Could not verify the original Fastmail messages.',
+          detail,
           unstable ? 'Recheck preparation to read the conversation again.' :
             request ? 'Check the original messages and mailbox in Fastmail, then recheck preparation.' : undefined, check?.emailId);
       } else {

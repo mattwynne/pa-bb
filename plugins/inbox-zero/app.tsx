@@ -19,6 +19,7 @@ const resultLabels = { done: 'Done', needs_you: 'Needs you', not_run: 'Not run',
 const preparationLabels: Partial<Record<Row['status'], string>> = {
   screening: 'Screening', preparing: 'Preparing checklist', ready: 'Ready and waiting', blocked: 'Preparation stopped',
 };
+const recheckLabels = { queued: 'Recheck queued.', working: 'Rechecking preparation…', recovered: 'Recheck complete.', failed: 'Recheck stopped.' };
 const workLabels = { queued: 'Approved and queued', running: 'Applying checklist', follow_up: 'Follow-up in progress', archive: 'Checking the deferred archive', gtd: 'Waiting for GTD before archiving' };
 const subjectOf = (row: Row) => row.subject || '(No subject)';
 
@@ -52,9 +53,10 @@ function Progress({ session }: { session: Session }) {
 }
 
 function ConversationLinks({ row }: { row: Row }) {
+  const sourceUrl = row.sourceUrl ?? row.mail?.message.url;
   return <div className="deck-row-links">
     {row.threadId && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
-    {row.mail && <UrlLink href={row.mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>}
+    {sourceUrl && <UrlLink href={sourceUrl} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>}
   </div>;
 }
 
@@ -87,8 +89,9 @@ function AttentionDetails({ attention }: { attention: NonNullable<Row['attention
   </>;
 }
 
-function BoardRows({ session, tab, busy, markDone, archiveResult }: {
+function BoardRows({ session, tab, busy, recheck, markDone, archiveResult }: {
   session: Session; tab: Exclude<Tab, 'now'>; busy: boolean;
+  recheck: (row: Row, button: HTMLButtonElement) => void;
   markDone: (row: Row, button: HTMLButtonElement) => void;
   archiveResult: (row: Row, button: HTMLButtonElement) => void;
 }) {
@@ -109,7 +112,7 @@ function BoardRows({ session, tab, busy, markDone, archiveResult }: {
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
         <DraftLink row={row} />
         {row.attention && <AttentionDetails attention={row.attention} />}
-        {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail) && <details>
+        {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail || row.sourceUrl) && <details>
           <summary>Outcome details</summary>
           {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
           <ItemOutcomes row={row} />
@@ -119,22 +122,28 @@ function BoardRows({ session, tab, busy, markDone, archiveResult }: {
     </ul>;
   }
   return <ul className="deck-results" aria-label={tab === 'applying' ? 'Approved work' : undefined}>
-    {rows.map(row => <li key={row.conversationId}>
-      <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
-      {tab === 'preparing' && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
-      {row.attention && <AttentionDetails attention={row.attention} />}
-      {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
-      <DraftLink row={row} />
-      {tab === 'applying' && (row.attention && row.result?.items.length ? <details>
-        <summary>Outcome details</summary>
-        <ItemOutcomes row={row} />
-      </details> : <ItemOutcomes row={row} />)}
-      <ConversationLinks row={row} />
-      {row.markDoneKey && <div>
-        <button className="deck-secondary" type="button" aria-disabled={busy}
-          onClick={event => { if (!busy) markDone(row, event.currentTarget); }}>Mark done</button>
-      </div>}
-    </li>)}
+    {rows.map(row => {
+      const rechecking = row.recheck?.status === 'queued' || row.recheck?.status === 'working';
+      return <li key={row.conversationId}>
+        <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
+        {tab === 'preparing' && !rechecking && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
+        {row.attention && <AttentionDetails attention={row.attention} />}
+        {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
+        <DraftLink row={row} />
+        {tab === 'applying' && (row.attention && row.result?.items.length ? <details>
+          <summary>Outcome details</summary>
+          <ItemOutcomes row={row} />
+        </details> : <ItemOutcomes row={row} />)}
+        <ConversationLinks row={row} />
+        {(row.recheckKey || rechecking || row.markDoneKey) && <div className="deck-row-actions">
+          {(row.recheckKey || rechecking) && <button className="deck-primary" type="button" aria-disabled={busy || rechecking}
+            onClick={event => { if (!busy && !rechecking && row.recheckKey) recheck(row, event.currentTarget); }}>Recheck</button>}
+          {row.markDoneKey && <button className="deck-secondary" type="button" aria-disabled={busy}
+            onClick={event => { if (!busy) markDone(row, event.currentTarget); }}>Mark done</button>}
+        </div>}
+        {row.recheck && <p className="deck-muted" role="status">{recheckLabels[row.recheck.status]}</p>}
+      </li>;
+    })}
   </ul>;
 }
 
@@ -311,6 +320,13 @@ function ReviewPanel() {
     {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
     {session && <div id="deck-panel" role="tabpanel" aria-labelledby={'deck-tab-' + tab} tabIndex={0}>
       {tab !== 'now' ? <BoardRows session={session} tab={tab} busy={busy || readError || session.phase === 'switching'}
+        recheck={(row, button) => {
+          if (document.activeElement === button) removedButton.current = button;
+          void perform('Requesting a recheck…', async () => {
+            const result = await rpc.call('deckRecheck', { sessionId: session.id, conversationId: row.conversationId, recheckKey: row.recheckKey! });
+            return result.view;
+          }, 'Could not confirm the recheck request. Check the card for its current status.');
+        }}
         archiveResult={(row, button) => {
           if (document.activeElement === button) removedButton.current = button;
           void perform('Archiving the result…', async () => {

@@ -36,6 +36,7 @@ const ticketCalendar = process.argv.includes('--ticket-calendar');
 const markDone = process.argv.includes('--mark-done');
 const archiveResult = process.argv.includes('--archive-result');
 const queueOrder = process.argv.includes('--queue-order');
+const preparationRecheck = process.argv.includes('--preparation-recheck');
 const gtdArchiveGate = process.argv.includes('--gtd-archive-gate');
 const gtdHandoff = process.argv.includes('--gtd-handoff');
 const explicitCc = process.argv.includes('--explicit-cc');
@@ -493,6 +494,14 @@ async function agent() {
               : { emailId: row.emailId, kind: row.emailId === 'M2' ? 'ambiguous' : 'retain' }) });
         } else if (preparation) {
           const { conversationId, emailIds } = JSON.parse(preparation[1]);
+          const recheck = /include recheckKey "([a-f0-9]{64})"/.exec(prompt);
+          if (recheck && preparationRecheck) {
+            const release = process.argv[process.argv.indexOf('--recheck-card-release') + 1];
+            for (let attempt = 0; attempt < 120; attempt++) {
+              if (await readFile(release).then(() => true, () => false)) break;
+              await delay(250);
+            }
+          }
           const number = Number(conversationId.slice(1));
           if (conversationId === 'T1' || conversationId === 'T2') {
             const read = await tool(bridge, 'inbox_review_original', { emailId: emailIds[0] });
@@ -561,7 +570,7 @@ async function agent() {
               await tool(bridge, 'inbox_review_refreshed_card', { refreshId, revision, proposal });
               text = 'I found the sent reply.';
             } else text = 'Synthetic interrupted refresh.';
-          } else await tool(bridge, 'inbox_review_card', proposal);
+          } else await tool(bridge, 'inbox_review_card', recheck ? { ...proposal, recheckKey: recheck[1] } : proposal);
         } else if (followUp) {
           const { revision, rowId } = JSON.parse(followUp[1]);
           const release = process.argv[process.argv.indexOf('--follow-up-release') + 1];
@@ -663,6 +672,7 @@ async function renderedReview() {
   const externalReply = join(root, 'external-reply');
   const followUpRelease = join(root, 'release-approved-follow-up');
   const preparationRelease = join(root, 'release-preparation');
+  const recheckCardRelease = join(root, 'release-recheck-card');
   const gtdRelease = join(root, 'release-gtd-command');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
@@ -822,7 +832,11 @@ export default bb => {
       },
       inboxZeroEvidence: mailEvidence,
       readMailEvidence: mailEvidence,
-      previewArchive: input => ({ ...source(input), conversationId: rowById.get(input.emailId).conversationId }),
+      previewArchive: async input => {
+        if (${preparationRecheck} && input.emailId === 'M1' && !await stat(${JSON.stringify(preparationRelease)}).catch(() => undefined))
+          throw new Error('SYNTHETIC_PRIVATE_ARCHIVE_PREVIEW');
+        return { ...source(input), conversationId: rowById.get(input.emailId).conversationId };
+      },
       readMailConversation: input => {
         const conversationId = rowById.get(input.emailId).conversationId;
         const memberIds = all.filter(row => row.conversationId === conversationId).map(row => row.emailId);
@@ -989,6 +1003,7 @@ export default bb => {
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--follow-up-release', followUpRelease, ...(senderRouting ? ['--sender-routing'] : []),
         ...(queueOrder ? ['--queue-order', '--preparation-release', preparationRelease] : []),
+        ...(preparationRecheck ? ['--preparation-recheck', '--recheck-card-release', recheckCardRelease] : []),
         ...(contactAddress ? ['--contact-address'] : []),
         ...(ticketCalendar ? ['--ticket-calendar'] : []),
         ...(markDone ? ['--mark-done'] : []),
@@ -1060,6 +1075,44 @@ export default bb => {
     await page.keyboard.press('Enter');
     await status.filter({ hasText: 'Loading standing rules…' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-loading-desktop.png') });
+    if (preparationRecheck) {
+      const preparing = deck.getByRole('tab', { name: boardTabName('Preparing') });
+      await preparing.click();
+      const row = deck.getByRole('listitem').filter({ hasText: fixtures.subjects[0] });
+      const button = row.getByRole('button', { name: 'Recheck', exact: true });
+      await row.getByText('Review could not check how to archive the selected Fastmail messages.', { exact: true }).waitFor();
+      const original = row.getByRole('link', { name: 'Open original in Fastmail' });
+      assert.equal(await original.getAttribute('href'), 'https://app.fastmail.com/mail/Archive/T1.M1?u=12345678');
+      assert.equal(await row.getByRole('link', { name: 'Open conversation in BB' }).count(), 0);
+      await row.getByRole('button', { name: 'Mark done', exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'recheck-blocked-desktop.png') });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await original.focus();
+      await page.keyboard.press('Tab');
+      await button.and(page.locator(':focus')).waitFor();
+      await page.keyboard.press('Enter');
+      await row.getByRole('status').filter({ hasText: 'Recheck stopped.' }).waitFor();
+      assert.equal(await button.evaluate(node => node === document.activeElement), true);
+      assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await page.screenshot({ path: join(artifacts, 'recheck-failed-narrow.png') });
+      await deck.getByRole('tab', { name: 'Now 1', exact: true }).waitFor();
+      await writeFile(preparationRelease, '');
+      await page.keyboard.press('Enter');
+      await row.getByRole('status').filter({ hasText: 'Rechecking preparation' }).waitFor();
+      assert.equal(await button.getAttribute('aria-disabled'), 'true');
+      await writeFile(recheckCardRelease, '');
+      await row.getByRole('status').filter({ hasText: 'Recheck complete.' }).waitFor();
+      await preparing.and(page.locator(':focus')).waitFor();
+      const verified = (await readSession()).conversations.find(row => row.conversationId === 'T1');
+      assert.equal(verified.status, 'ready');
+      assert.ok(verified.threadId && verified.card);
+      assert.equal(verified.result, undefined);
+      assert.equal(await row.getByRole('link', { name: 'Open conversation in BB' }).getAttribute('href'), '/threads/' + verified.threadId);
+      assert.doesNotMatch(await cli('plugin', 'logs', 'inbox-zero'), /SYNTHETIC_PRIVATE_ARCHIVE_PREVIEW/);
+      assert.deepEqual(errors, []);
+      console.log('Verified native preparation Recheck, source links and keyboard focus in disposable BB. Screenshots: ' + artifacts);
+      return;
+    }
     if (queueOrder) {
       const first = page.getByRole('heading', { name: fixtures.subjects[0], exact: true });
       const second = page.getByRole('heading', { name: fixtures.subjects[1], exact: true });

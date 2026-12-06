@@ -358,6 +358,7 @@ Evidence (data): ${evidence}`,
     return next;
   }
   const start = (input: z.output<typeof deckRpc.deckStart.input>) => guardedMail(() => deck.start(input));
+  const recheckPreparation = (input: z.output<typeof recheck>) => guardedMail(() => deck.recheck(input));
   const archive = standingArchive(db, call, deck.owns, mailRpc);
   const requireClient = (context: { experimental_caller: { kind: string } }) => {
     if (context.experimental_caller.kind !== 'client') throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use the Inbox Zero panel or agent tools.' });
@@ -385,6 +386,7 @@ Evidence (data): ${evidence}`,
     deckSubmit: (input, ctx) => ui(ctx, () => deck.submit(input)),
     deckSkip: (input, ctx) => ui(ctx, () => deck.skip(input)),
     deckRefresh: (input, ctx) => ui(ctx, () => deck.refresh(input)),
+    deckRecheck: (input, ctx) => ui(ctx, () => recheckPreparation(input)),
     deckMarkDone: (input, ctx) => ui(ctx, () => deck.markDone(input)),
     deckArchiveResult: (input, ctx) => ui(ctx, () => deck.archiveResult(input)),
   });
@@ -414,7 +416,7 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);
   tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for the open Inbox Zero card. Use the exact sessionId, conversationId and revision from inbox_review_read. Refresh is read-only. Check inbox_review_read for progress and the resulting revision or error.', deckRpc.deckRefresh.input, deck.refresh);
   tool('inbox_review_recheck', 'Recheck and resume one exact Inbox Zero preparation flagged Needs you after investigating the cause. Use the sessionId, conversationId and current recheckKey from inbox_review_read. This read-only preparation needs no separate owner confirmation. Check the board for queued, working, recovered or failed, and use the new key only after addressing a continued failure. A recovered checklist goes through normal owner approval.', recheck,
-    input => guardedMail(() => deck.recheck(input)));
+    recheckPreparation);
   tool('inbox_review_mark_done', 'Only when the owner explicitly asks to move an exact Needs you entry to Done after handling it manually. Use its sessionId, conversationId and markDoneKey (as resultKey) from inbox_review_read. Preserves the checklist outcomes and any mailbox archive hold. This action neither confirms a pending follow-up nor archives the BB conversation.', deckRpc.deckMarkDone.input, deck.markDone);
   tool('inbox_review_archive_result', 'Only when the owner explicitly asks to archive an exact Done entry. Use its sessionId, conversationId and archiveResultKey (as resultKey) from inbox_review_read. Confirms the associated BB conversation archive when present before removing the entry from the board. Preserves original outcomes and Fastmail status. A busy, dependent or unconfirmed conversation remains visible in Done.', deckRpc.deckArchiveResult.input, deck.archiveResult);
   tool('inbox_zero_standing_archive', 'Archive one exact Fastmail message only under the Inbox Zero standing cleanup skill with explicit apply authorization, a verified matching rule and a confirmed pending Obsidian log entry. Yields to review ownership. Reuse the same operation ID to inspect uncertainty.', standing,

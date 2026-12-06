@@ -155,16 +155,37 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     return { ...message, sender: detail.sender ?? null };
   }
 
+  async function readOriginal(target: MailTarget) {
+    const { accountId, anchorId: emailId, conversationId } = target;
+    const metadata = await reviewCheck('original_metadata', () => verificationMail('inboxZeroOriginal', { accountId, emailId },
+      source.extend({ original, sender: z.email().optional() })), emailId);
+    if (metadata.accountId !== accountId || metadata.emailId !== emailId || metadata.original.id !== emailId)
+      throw new ReviewCheckError('original_metadata', 'source_mismatch', emailId);
+    const card = mailCard.safeParse({ message: metadata.original, ...(metadata.sender ? { sender: metadata.sender } : {}) });
+    if (!card.success) throw new ReviewCheckError('card_evidence', 'invalid_response', emailId);
+    if (new URL(card.data.message.url).pathname.split('/').at(-1) !== conversationId + '.' + emailId)
+      throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', emailId);
+    return { identity: metadata.identity, mail: card.data };
+  }
+
   /** Card metadata and source fingerprints. Cards do not read message bodies; the agent supplies the quote. */
-  async function readMail(target: MailTarget): Promise<MailSnapshot> {
+  async function readMail(target: MailTarget, rememberOriginal?: (link: { emailId: string; url: string }) => void): Promise<MailSnapshot> {
     const { accountId, mailboxId, emailIds } = target;
     const anchor = { accountId, emailId: target.anchorId };
+    const originalRead = readOriginal(target).then(metadata => {
+      rememberOriginal?.({ emailId: metadata.mail.message.id, url: metadata.mail.message.url });
+      return metadata;
+    });
     const [metadata, conversation, previews] = await Promise.all([
-      reviewCheck('original_metadata', () => verificationMail('inboxZeroOriginal', anchor, source.extend({ original, sender: z.email().optional() })), anchor.emailId),
+      originalRead,
       reviewCheck('conversation_evidence', () => verificationMail('readMailConversation', anchor, conversationSource), anchor.emailId),
       Promise.all(emailIds.map(emailId =>
         reviewCheck('archive_preview', () => verificationMail('previewArchive', { accountId, emailId, mailboxId }, previewSource), emailId))),
-    ]);
+    ]).catch(async error => {
+      // A failed preview can finish before the exact original read. Keep that verified link on the flagged card.
+      if (rememberOriginal) await originalRead.catch(() => {});
+      throw error;
+    });
     const members = new Set(conversation.memberIds);
     if (conversation.accountId !== accountId || conversation.emailId !== anchor.emailId ||
         conversation.conversationId !== target.conversationId || members.size !== conversation.memberIds.length ||
@@ -178,17 +199,11 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         throw new ReviewCheckError('archive_preview', 'mailbox_membership_missing', emailId);
     }
     const exactAnchor = previews.find(row => row.emailId === anchor.emailId);
-    if (metadata.accountId !== accountId || metadata.emailId !== anchor.emailId || metadata.original.id !== anchor.emailId ||
-        metadata.identity !== exactAnchor?.identity || conversation.identity !== exactAnchor.identity ||
+    if (metadata.identity !== exactAnchor?.identity || conversation.identity !== exactAnchor.identity ||
         !isDeepStrictEqual(conversation.mailboxIds, exactAnchor.mailboxIds))
       throw new ReviewCheckError('original_metadata', 'source_mismatch', anchor.emailId);
     const sources = previews.map(({ conversationId: _, ...row }) => ({ ...row, version: conversation.version }));
-    const url = z.url().safeParse(metadata.original.url);
-    if (!url.success || new URL(url.data).pathname.split('/').at(-1)?.split('.')[0] !== target.conversationId)
-      throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', anchor.emailId);
-    const card = mailCard.safeParse({ message: metadata.original, ...(metadata.sender ? { sender: metadata.sender } : {}) });
-    if (!card.success) throw new ReviewCheckError('card_evidence', 'invalid_response', anchor.emailId);
-    return { sources, mail: card.data, memberIds: [...members].sort() };
+    return { sources, mail: metadata.mail, memberIds: [...members].sort() };
   }
 
   async function traceReply(read: Call, anchor: MailSnapshot['sources'][number]) {

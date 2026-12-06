@@ -13,6 +13,8 @@ Review verifies each conversation's starting messages and screens them against t
 
 **Needs you** flags a conversation in its current tab. Each tab shows its conversation count and a separate count when any of those conversations need attention.
 
+When preparation stops, the card shows what happened and links to the original in Fastmail and the BB conversation when Review has verified them. Choose **Recheck** to try preparation again. Approve the resulting checklist in Now. Choose **Mark done** after handling the email yourself.
+
 Progress counts standing-rule archives and conversations that moved out of the mailbox. Review archives the BB chat for a moved conversation when it can verify the archive. Preparation agents quote the relevant lines and link the original. Standing-rule checks read every text part, including HTML-only mail and messages split around inline images. If a body still can't be read, the email goes to review and the log names the reason.
 
 Each conversation has its own Personal thread with the normal BB provider and tools. The threads are grouped under an **Inbox Zero Review** thread in the sidebar. Archiving that thread or an email's thread does not stop the review: Review reopens a thread when it needs it again.

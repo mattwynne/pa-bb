@@ -106,7 +106,7 @@ function fixture() {
         break;
       default: assert.fail(method);
     }
-    if (input.emailId === 'M1' && outcomes.evidenceOverride) value = outcomes.evidenceOverride(method, value);
+    if (input.emailId === 'M1' && outcomes.evidenceOverride) value = await outcomes.evidenceOverride(method, value);
     return schema.parse(value);
   };
   const gtd = async (method, input, schema, signal) => {
@@ -375,14 +375,20 @@ test('cards read no message bodies: an unreadable body still gets a card with th
 test('a failed source check stays in Preparing while the next conversation reaches Now', async () => {
   for (const [operation, change, stage, reason] of [
     ['previewArchive', value => ({ ...value, mailboxIds: [] }), 'archive_preview', 'mailbox_membership_missing'],
+    ['previewArchive', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD'); }, 'archive_preview', 'unavailable'],
     ['readMailConversation', value => ({ ...value, memberIds: ['Mmissing'] }), 'conversation_evidence', 'source_mismatch'],
     ['readMailConversation', () => { throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD' }); },
       'conversation_evidence', 'read_unstable'],
     ['inboxZeroOriginal', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD'); }, 'original_metadata', 'unavailable'],
     ['inboxZeroOriginal', () => ({ original: 'SYNTHETIC_PRIVATE_INVALID_PAYLOAD' }), 'original_metadata', 'invalid_response'],
+    ['inboxZeroOriginal', value => ({ ...value, original: { ...value.original,
+      url: value.original.url.replace('T1.M1', 'T1.Mother') } }), 'original_metadata', 'conversation_link_mismatch'],
   ]) {
     const f = fixture();
-    f.outcomes.evidenceOverride = (method, value) => method === operation ? change(value) : value;
+    f.outcomes.evidenceOverride = async (method, value) => {
+      if (operation === 'previewArchive' && reason === 'unavailable' && method === 'inboxZeroOriginal') await setImmediate();
+      return method === operation ? change(value) : value;
+    };
     const logs = [];
     let saved = { revision: 0, session: null };
     const spawned = [];
@@ -413,13 +419,19 @@ test('a failed source check stays in Preparing while the next conversation reach
     const [blocked, ready] = view.conversations;
     assert.equal(blocked.status, 'blocked');
     assert.equal(blocked.lane, 'preparing');
+    assert.equal(blocked.sourceUrl, operation === 'inboxZeroOriginal' ? undefined : f.messages[0].url);
+    assert.equal(blocked.threadId, undefined);
+    assert.equal(saved.session.conversations[0].source, undefined);
     if (reason === 'read_unstable') {
       assert.equal(blocked.attention.reason, 'The conversation kept changing while Review was preparing the card.');
       assert.match(blocked.attention.nextStep, /Recheck preparation/);
       assert.ok(blocked.recheckKey);
     } else {
-      assert.equal(blocked.attention.reason, 'Could not verify the original Fastmail messages.');
-      assert.match(blocked.attention.nextStep, /Fastmail/);
+      const expected = stage === 'archive_preview' ? 'Review could not check how to archive the selected Fastmail messages.'
+        : stage === 'conversation_evidence' ? 'Review could not verify which Fastmail messages belong to this conversation.'
+        : 'Could not verify the original Fastmail messages.';
+      assert.equal(blocked.attention.reason, expected);
+      assert.match(blocked.attention.nextStep, /Recheck preparation/);
     }
     assert.equal(view.attentionCount, 1);
     assert.equal(view.current, 'T2');
@@ -446,6 +458,7 @@ test('a failed source check stays in Preparing while the next conversation reach
     const resolved = manuallyDone.view.session.conversations[0];
     assert.equal(resolved.lane, 'done');
     assert.equal(resolved.attention, undefined);
+    assert.equal(resolved.sourceUrl, blocked.sourceUrl);
     assert.ok(resolved.result.markedDoneAt);
     assert.deepEqual(resolved.result.items, []);
     assert.equal(resolved.result.archiveState, undefined);
@@ -527,7 +540,7 @@ test('a legacy pre-thread flag rechecks once, keeps attention until verification
   const read = Promise.withResolvers();
   host.waitForMembership = read.promise;
   try {
-    assert.equal(deck.recheck(input).status, 'queued');
+    assert.equal(deckRpc.deckRecheck.output.parse(deck.recheck(input)).status, 'queued');
     assert.equal(deck.recheck(input).status, 'queued');
     assert.equal(deck.owns(scope.accountId, 'T1', 'M1'), true);
     assert.equal(result().lane, 'preparing');
@@ -582,7 +595,8 @@ test('rechecking a legacy review thread reuses its binding and reports continued
 
 test('unavailable membership or evidence preserves attention without dispatch or mailbox work', async t => {
   for (const reason of ['provider failure', 'mail left folder', 'archive held by earlier review']) await t.test(reason, async t => {
-    const { deck, f, host, logs, result, request, until, dispatched } = blockedPreparation(t, { threadId: 'thread' });
+    const { deck, f, host, logs, result, request, until, dispatched } = blockedPreparation(t, { threadId: 'thread',
+      originalLink: { emailId: 'M1', url: fixture().messages[0].url } });
     if (reason === 'provider failure') f.outcomes.evidenceOverride = method => {
       throw new Error('SYNTHETIC_PRIVATE_PROVIDER_DATA from ' + method);
     };
@@ -593,11 +607,22 @@ test('unavailable membership or evidence preserves attention without dispatch or
     await until(() => result().recheck.status === 'failed');
     assert.equal(deck.recheck(input).status, 'failed');
     assert.equal(result().lane, 'preparing');
+    assert.equal(result().sourceUrl, reason === 'mail left folder' ? undefined : f.messages[0].url);
     assert.match(result().attention.nextStep, /Fastmail|pending follow-up/);
     assert.ok(logs.some(log => log.includes('outcome=blocked')));
     assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE|M1\b/);
     assert.deepEqual(dispatched, []);
   });
+});
+
+test('a recheck hides a BB conversation when its Review binding no longer matches', async t => {
+  const { deck, host, result, request, until, dispatched } = blockedPreparation(t, { threadId: 'thread' });
+  host.bindingMismatch = true;
+  deck.recheck(request());
+  await until(() => result().recheck.status === 'failed');
+  assert.equal(result().threadId, undefined);
+  assert.match(result().sourceUrl, /T1\.M1/);
+  assert.deepEqual(dispatched, []);
 });
 
 test('an unconfirmed spawn is read back before reusing the thread and never spawns twice', async t => {

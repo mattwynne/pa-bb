@@ -172,6 +172,7 @@ const preparedItem = z.object({
   action: actionDisplay.optional(), archiveAfterGtd: z.literal('accepted').optional(),
   draftEnvelope: draftEnvelope.optional(), eventSource: eventSourceDisplay.optional(),
 });
+const recheckStatus = z.enum(['queued', 'working', 'recovered', 'failed']);
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
@@ -191,9 +192,9 @@ const row = z.object({
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   markDoneKey: z.hash('sha256').optional(),
   recheckKey: z.hash('sha256').optional(),
-  recheck: z.object({ status: z.enum(['queued', 'working', 'recovered', 'failed']) }).optional(),
+  recheck: z.object({ status: recheckStatus }).optional(),
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
-  mail: mailCard.optional(), revision: id.optional(),
+  mail: mailCard.optional(), sourceUrl: url.optional(), revision: id.optional(),
   card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
     otherMessages: z.array(messageDate).optional(),
     items: z.array(preparedItem), replies: replyContext.optional() }).optional(),
@@ -246,6 +247,7 @@ export const deckRpc = {
   deckSubmit: { input: submission, output: view },
   deckSkip: { input: skip, output: view },
   deckRefresh: { input: refresh, output: view },
+  deckRecheck: { input: recheck, output: z.object({ status: recheckStatus, view }) },
   deckMarkDone: {
     input: skip.extend({ resultKey }),
     output: z.object({ view, outcome: z.literal('done') }),
