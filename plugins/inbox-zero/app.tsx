@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, UrlLink, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc } from './deck-contract.ts';
-import { ConversationChat, Email, ReviewCard, type Row } from './review-card.tsx';
+import { ConversationChat, ReviewCard, type Row } from './review-card.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import './history.css';
 import './deck.css';
@@ -10,12 +10,15 @@ import './deck.css';
 type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
-type ArchiveTarget = Omit<Extract<z.input<typeof deckRpc.deckArchiveResult.input>, { conversationId: string }>, 'sessionId'> |
-  Omit<Extract<z.input<typeof deckRpc.deckArchiveResult.input>, { emailId: string }>, 'sessionId'>;
-const resultLabels: Record<string, string> = { done: 'Done', needs_you: 'Needs you', blocked: 'Blocked', moved: 'Moved', not_run: 'Not run', pending: 'Pending' };
+const tabs = [
+  ['up_next', 'Up next'], ['preparing', 'Preparing'], ['now', 'Now'], ['applying', 'Applying'], ['done', 'Done'],
+] as const;
+type Tab = typeof tabs[number][0];
 const tabKey = 'inbox-zero-review-tab';
-const visibleResult = (row: Row) =>
-  ['done', 'needs_you', 'blocked', 'moved'].includes(row.status) && !row.result?.automatic && !row.resultArchived;
+const resultLabels = { done: 'Done', needs_you: 'Needs you', not_run: 'Not run', pending: 'Follow-up' };
+const preparationLabels = { screening: 'Screening', preparing: 'Preparing checklist', ready: 'Ready and waiting' };
+const workLabels = { queued: 'Approved and queued', running: 'Applying checklist', follow_up: 'Follow-up in progress', archive: 'Checking the deferred archive' };
+const subjectOf = (row: Row) => row.subject || '(No subject)';
 
 /** One plain-language line for what Review is doing now. */
 function statusLine(session: Session, current: Row | undefined): { text: string; working: boolean } {
@@ -26,8 +29,6 @@ function statusLine(session: Session, current: Row | undefined): { text: string;
   if (current?.refresh?.status === 'working') return { text: 'Refreshing context…', working: true };
   if (current?.refresh?.status === 'failed') return { text: 'Context refresh needs attention.', working: false };
   if (current) return { text: has('applying') ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.', working: has('applying') };
-  // The panel shows the email whose card is being prepared.
-  if (waitingRow(session)) return { text: 'Preparing this card…', working: true };
   if (has('rules')) return { text: 'Loading standing rules…', working: true };
   if (has('applying')) return { text: 'Applying your decision…', working: true };
   if (has('screening')) return { text: 'Screening emails with your standing rules…', working: true };
@@ -48,61 +49,94 @@ function Progress({ session }: { session: Session }) {
   </div>;
 }
 
-function Results({ session, busy, markDone, archiveResult }: {
-  session: Session; busy: boolean; markDone: (conversationId: string, resultKey: string) => void;
-  archiveResult: (target: ArchiveTarget, button: HTMLButtonElement) => void;
+function ConversationLinks({ row }: { row: Row }) {
+  return <div className="deck-row-links">
+    {row.threadId && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
+    {row.mail && <UrlLink href={row.mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>}
+  </div>;
+}
+
+function ItemOutcomes({ row }: { row: Row }) {
+  if (!row.result?.items.length) return null;
+  return <ul className="deck-item-results">
+      {row.result.items.map(item => <li key={item.id}>
+        <span>{item.label}</span>
+        <span className={'deck-badge deck-badge-' + item.status}>{item.followUpOutcome === 'unconfirmed' ? 'Unconfirmed' : resultLabels[item.status]}</span>
+        <small className="deck-muted">{item.sentence}{item.nextStep && ' ' + item.nextStep}</small>
+      </li>)}
+    </ul>;
+}
+
+function BoardRows({ session, tab, busy, markDone, archiveResult }: {
+  session: Session; tab: Exclude<Tab, 'now'>; busy: boolean;
+  markDone: (row: Row, button: HTMLButtonElement) => void;
+  archiveResult: (row: Row, button: HTMLButtonElement) => void;
 }) {
-  const rows = session.conversations.filter(visibleResult);
-  const { cleanup } = session;
-  const automatic = cleanup.archives.filter(row => !row.resultArchived);
-  const missing = cleanup.archived - cleanup.archives.length;
-  const archiveButton = (subject: string, target: ArchiveTarget, thread = false) => <button
-    className="deck-archive-result" type="button" aria-disabled={busy}
-    aria-label={'Archive result for ' + subject + (thread ? ' and its BB conversation' : '')}
-    title={thread ? 'Archive result and BB conversation' : 'Archive result'}
-    onClick={event => { if (!busy) archiveResult(target, event.currentTarget); }}>
-    <span aria-hidden="true">×</span>
-  </button>;
-  return <section className="deck-conversation" aria-label="Results">
-    {!rows.length && !cleanup.archived && <p>No results to show.</p>}
-    {rows.length > 0 && <ul className="deck-results">
+  const rows = session.conversations.filter(row => row.lane === tab);
+  if (tab === 'up_next' || tab === 'preparing') {
+    if (!rows.length) return <p className="deck-muted">{tab === 'up_next' ? 'No queued conversations.' : 'No conversations are being prepared.'}</p>;
+    return <ul className="deck-results">
+      {rows.map(row => <li key={row.conversationId}>
+        <strong><bdi>{subjectOf(row)}</bdi></strong>
+        {tab === 'preparing' && <p className="deck-muted">{preparationLabels[row.status as keyof typeof preparationLabels]}</p>}
+        {(row.threadId || row.mail) && <ConversationLinks row={row} />}
+      </li>)}
+    </ul>;
+  }
+  if (tab === 'done') {
+    if (!rows.length) return <p className="deck-muted">No finished conversations.</p>;
+    return <ul className="deck-results">
       {rows.map(row => <li key={row.conversationId}>
         <div className="deck-result-head">
-          <div className="deck-result-title">
-            <strong><bdi>{row.subject || '(No subject)'}</bdi></strong>
-            <span className={'deck-badge deck-badge-' + row.status}>{resultLabels[row.status]}</span>
-          </div>
-          {row.archiveResultKey && archiveButton(row.subject || '(No subject)',
-            { conversationId: row.conversationId, resultKey: row.archiveResultKey }, Boolean(row.threadId))}
+          <strong><bdi>{subjectOf(row)}</bdi></strong>
+          <button className="deck-secondary" type="button" aria-disabled={busy}
+            aria-label={'Archive result for ' + subjectOf(row)}
+            title={row.threadId ? 'Archive the BB conversation and remove this row from Done' : 'Remove this row from Done'}
+            onClick={event => { if (!busy) archiveResult(row, event.currentTarget); }}>Archive</button>
         </div>
-        <p>{row.result?.sentence ?? row.detail ?? (row.status === 'moved' ? 'Moved out of ' + session.folder + ' during review.' : '')}</p>
-        {row.result?.markedDoneAt && <p role="status">Marked done by you.</p>}
-        {row.result && row.result.items.length > 0 && <ul className="deck-item-results">
-          {row.result.items.map(item => <li key={item.id}><span>{item.label}</span>
-            <span className={'deck-badge deck-badge-' + item.status}>{resultLabels[item.status]}</span>
-            {(item.status !== 'done' || item.type === 'contact_address') && <small className="deck-muted">{item.sentence}</small>}</li>)}
-        </ul>}
-        {row.threadId && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
-        {row.markDoneKey && <div className="deck-controls">
-          <button type="button" disabled={busy} onClick={() => markDone(row.conversationId, row.markDoneKey!)}>Mark done</button>
-        </div>}
+        <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
+        {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail) && <details>
+          <summary>Outcome details</summary>
+          {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
+          <ItemOutcomes row={row} />
+          <ConversationLinks row={row} />
+        </details>}
+      </li>)}
+    </ul>;
+  }
+  const needs = rows.filter(row => row.attention);
+  const applying = rows.filter(row => !row.attention);
+  return <div className="deck-conversation">
+    {needs.length > 0 && <section aria-labelledby="deck-needs-you">
+      <h2 id="deck-needs-you">Needs you</h2>
+      <ul className="deck-results">
+        {needs.map(row => <li key={row.conversationId}>
+          <strong><bdi>{subjectOf(row)}</bdi></strong>
+          <p>{row.attention?.reason}</p>
+          {row.attention?.nextStep !== row.attention?.reason && <p>{row.attention?.nextStep}</p>}
+          {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
+          {row.result?.items.length ? <details>
+            <summary>Outcome details</summary>
+            <ItemOutcomes row={row} />
+          </details> : null}
+          <ConversationLinks row={row} />
+          {row.markDoneKey && <div>
+            <button className="deck-secondary" type="button" aria-disabled={busy}
+              onClick={event => { if (!busy) markDone(row, event.currentTarget); }}>Mark done</button>
+          </div>}
+        </li>)}
+      </ul>
+    </section>}
+    {applying.length > 0 && <ul className="deck-results" aria-label="Approved work">
+      {applying.map(row => <li key={row.conversationId}>
+        <strong><bdi>{subjectOf(row)}</bdi></strong>
+        {row.work && <p>{workLabels[row.work]}</p>}
+        <ItemOutcomes row={row} />
+        <ConversationLinks row={row} />
       </li>)}
     </ul>}
-    {cleanup.archived > 0 && <details open={!rows.length}>
-      <summary>{cleanup.archived} archived automatically by standing rules</summary>
-      {automatic.length > 0 && <ul className="deck-auto-archives">
-        {automatic.map(({ emailId, subject, ruleTitle, archiveResultKey }) => <li key={emailId} className="deck-result-head">
-          <div>
-            <bdi>{subject.trim() || '(No subject)'}</bdi>
-            {ruleTitle && <small className="deck-muted"><bdi>{ruleTitle}</bdi></small>}
-          </div>
-          {archiveResultKey && archiveButton(subject.trim() || '(No subject)', { emailId, resultKey: archiveResultKey })}
-        </li>)}
-      </ul>}
-      {!automatic.length && !missing && <p className="deck-muted">No standing-rule results to show.</p>}
-      {missing > 0 && <p className="deck-muted">Subject details are unavailable for {missing} {missing === 1 ? 'archive' : 'archives'}.</p>}
-    </details>}
-  </section>;
+    {!rows.length && <p className="deck-muted">No approved work in progress or waiting for you.</p>}
+  </div>;
 }
 
 function ReviewPanel() {
@@ -115,19 +149,22 @@ function ReviewPanel() {
   const [readError, setReadError] = useState(false);
   const [folderError, setFolderError] = useState(false);
   // BB can remount the panel when its layout changes; keep the chosen tab for this browser session.
-  const [tab, setTabState] = useState<'review' | 'results'>(() => sessionStorage.getItem(tabKey) === 'results' ? 'results' : 'review');
-  const setTab = (value: 'review' | 'results') => { sessionStorage.setItem(tabKey, value); setTabState(value); };
+  const [tab, setTabState] = useState<Tab>(() => {
+    const saved = sessionStorage.getItem(tabKey);
+    return tabs.find(([id]) => id === saved)?.[0] ?? (saved === 'results' ? 'applying' : 'now');
+  });
+  const setTab = (value: Tab) => { sessionStorage.setItem(tabKey, value); setTabState(value); };
   const [selection, setSelection] = useState<{ revision: string; ids: string[] }>();
   const requests = useRef(new Map<string, string>());
   const running = useRef(false);
   const checkedClear = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
-  const resultsTab = useRef<HTMLButtonElement>(null);
-  const archivedButton = useRef<HTMLButtonElement | null>(null);
+  const tablist = useRef<HTMLDivElement>(null);
+  const removedButton = useRef<HTMLButtonElement | null>(null);
   const session = state?.session;
   const current = session?.conversations.find(row => row.conversationId === session.current);
   const busy = Boolean(request);
-  const needsYou = session?.conversations.filter(row => row.status === 'needs_you' || row.status === 'blocked').length ?? 0;
+  const needsYou = session?.attentionCount ?? 0;
 
   function accept(next: State) {
     setState(previous => !previous || next.revision >= previous.revision ? next : previous);
@@ -182,18 +219,18 @@ function ReviewPanel() {
   }, [rpc]);
   useEffect(() => { if (state && !catalog) void loadFolders(); }, [Boolean(state), rpc]);
   useEffect(() => { if (session && catalog) setMailbox(session.mailbox.mailboxId); }, [session?.mailbox.mailboxId, Boolean(catalog)]);
-  useEffect(() => { if (current && tab === 'review' && document.activeElement === document.body) heading.current?.focus(); }, [current?.conversationId]);
+  useEffect(() => { if (current && tab === 'now' && document.activeElement === document.body) heading.current?.focus(); }, [current?.conversationId]);
   useEffect(() => {
-    if (archivedButton.current && !archivedButton.current.isConnected) {
-      archivedButton.current = null;
-      if (tab === 'results' && document.activeElement === document.body) resultsTab.current?.focus();
+    if (removedButton.current && !removedButton.current.isConnected) {
+      removedButton.current = null;
+      if (document.activeElement === document.body) tablist.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus();
     }
   }, [state, tab]);
 
   function choose() {
     if (!catalog || !mailbox) return;
     void perform(session ? 'Changing mailbox…' : 'Starting review…', () => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: mailbox }),
-      'Could not change the mailbox. Check the Fastmail connection and try again.').then(ok => { if (ok) setTab('review'); });
+      'Could not change the mailbox. Check the Fastmail connection and try again.').then(ok => { if (ok) setTab('now'); });
   }
   function apply(row: Row & { revision: string }, ids: string[]) {
     if (!session) return;
@@ -202,7 +239,7 @@ function ReviewPanel() {
     requests.current.set(key, requestId);
     void perform('Sending your decision…', () => rpc.call('deckSubmit', {
       sessionId: session.id, conversationId: row.conversationId, requestId, revision: row.revision, selected: ids,
-    }), 'Your decision could not be confirmed. Check Results before trying again.').then(ok => { if (ok) requests.current.delete(key); });
+    }), 'Your decision could not be confirmed. Check Applying before trying again.').then(ok => { if (ok) requests.current.delete(key); });
   }
 
   const line = session ? statusLine(session, current) : undefined;
@@ -233,36 +270,49 @@ function ReviewPanel() {
     {folderError && <p className="deck-error" role="alert">Could not load Fastmail mailboxes. Check the Fastmail connection.</p>}
     {catalog && !catalog.folders.length && <p>No Fastmail mailboxes are available for review.</p>}
     {session && <>
-      <div className="deck-tabs" role="tablist" aria-label="Review">
-        <button role="tab" id="deck-tab-review" aria-selected={tab === 'review'} aria-controls="deck-panel"
-          onClick={() => setTab('review')}>Review</button>
-        <button ref={resultsTab} role="tab" id="deck-tab-results" aria-selected={tab === 'results'} aria-controls="deck-panel"
-          onClick={() => setTab('results')}>Results{needsYou > 0 && <span className="deck-count" aria-label={needsYou + ' need you'}>{needsYou}</span>}</button>
+      <div className="deck-tabs" role="tablist" aria-label="Review board" ref={tablist} onKeyDown={event => {
+        const index = tabs.findIndex(([id]) => id === tab);
+        const destination = {
+          ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          Home: 0, End: tabs.length - 1,
+        }[event.key];
+        if (destination === undefined) return;
+        event.preventDefault();
+        const id = tabs[destination][0];
+        setTab(id);
+        tablist.current?.querySelector<HTMLButtonElement>('#deck-tab-' + id)?.focus();
+      }}>
+        {tabs.map(([id, label]) => <button key={id} type="button" role="tab" id={'deck-tab-' + id} aria-selected={tab === id}
+          aria-controls="deck-panel" tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
+          {label}{id === 'applying' && needsYou > 0 && <span className="deck-count" aria-label={needsYou + ' need you'}>{needsYou}</span>}
+        </button>)}
+      </div>
+      <div className="deck-review-progress">
+        <Progress session={session} />
         {session.parentThreadId && <UrlLink className="deck-parent" href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Review threads</UrlLink>}
       </div>
-      <Progress session={session} />
     </>}
     {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
-    {session && <div id="deck-panel" role="tabpanel" aria-labelledby={tab === 'review' ? 'deck-tab-review' : 'deck-tab-results'}>
-      {tab === 'results' ? <Results session={session} busy={busy || readError || session.phase === 'switching'}
-        archiveResult={(target, button) => {
-          if (document.activeElement === button) archivedButton.current = button;
+    {session && <div id="deck-panel" role="tabpanel" aria-labelledby={'deck-tab-' + tab} tabIndex={0}>
+      {tab !== 'now' ? <BoardRows session={session} tab={tab} busy={busy || readError || session.phase === 'switching'}
+        archiveResult={(row, button) => {
+          if (document.activeElement === button) removedButton.current = button;
           void perform('Archiving the result…', async () => {
-            const result = await rpc.call('deckArchiveResult', { sessionId: session.id, ...target });
-            if (result.outcome === 'busy') setError('The BB conversation is busy. Try the Archive result button again when it finishes.');
-            if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those before trying the Archive result button again.');
-            if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. Try the Archive result button again.');
-            if (result.outcome !== 'archived') archivedButton.current = null;
+            const result = await rpc.call('deckArchiveResult', { sessionId: session.id, conversationId: row.conversationId, resultKey: row.archiveResultKey! });
+            if (result.outcome === 'busy') setError('The BB conversation is busy. Try Archive again when it finishes.');
+            if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those before trying Archive again.');
+            if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. The entry is still in Done.');
+            if (result.outcome !== 'archived') removedButton.current = null;
             return result.view;
-          }, 'Could not confirm the result archive. Check Results and try again if the entry is still visible.');
+          }, 'Could not confirm the result archive. Check Done before trying again.');
         }}
-        markDone={(conversationId, resultKey) => void perform('Archiving the conversation in BB…', async () => {
-          const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId, resultKey });
-          if (result.outcome === 'busy') setError('The conversation is still running in BB. Try Mark done again when it finishes.');
-          if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those or archive the conversation in BB, then try Mark done again.');
-          if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. Try Mark done again.');
-          return result.view;
-        }, 'Could not mark this result done. Check the current result and try again.')} /> : current?.card && current.mail && current.revision ? <>
+        markDone={(row, button) => {
+          if (document.activeElement === button) removedButton.current = button;
+          void perform('Marking the conversation done…', async () => {
+            const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId: row.conversationId, resultKey: row.markDoneKey! });
+            return result.view;
+          }, 'Could not mark this conversation done. Check Applying before trying again.');
+        }} /> : current?.card && current.mail && current.revision ? <>
         <section aria-label="Current email" className="deck-conversation deck-card">
           <h2 ref={heading} tabIndex={-1}><bdi>{current.subject || '(No subject)'}</bdi></h2>
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
@@ -276,25 +326,9 @@ function ReviewPanel() {
             }), 'The refresh request could not be confirmed. Check the card and try Refresh context again.')} />
         </section>
         {current.threadId && <ConversationChat key={current.threadId} threadId={current.threadId} />}
-      </> : session.phase !== 'active' || needsYou > 0 && !working
-        ? needsYou > 0 && <p>{needsYou} {needsYou === 1 ? 'conversation needs' : 'conversations need'} you. <button className="deck-link" onClick={() => setTab('results')}>Open Results</button></p>
-        : <WaitingEmail session={session} />}
+      </> : <p className="deck-muted">No decision is ready.</p>}
     </div>}
   </main>;
-}
-
-const waitingRow = (session: Session) => session.phase === 'active'
-  ? session.conversations.find(row => ['screening', 'preparing'].includes(row.status) && row.mail) : undefined;
-
-function WaitingEmail({ session }: { session: Session }) {
-  // Show the email whose card is being prepared, so waiting has context.
-  const next = waitingRow(session);
-  if (!next?.mail) return null;
-  return <section aria-label="Next email" className="deck-conversation deck-card deck-pending">
-    <h2><bdi>{next.subject || '(No subject)'}</bdi></h2>
-    {next.notice && <p className="deck-notice">{next.notice}</p>}
-    <Email mail={next.mail} />
-  </section>;
 }
 
 function NavigationIcon({ className, children }: { className?: string; children: ReactNode }) {

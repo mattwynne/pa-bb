@@ -106,12 +106,19 @@ async function checkStates({ page, base, artifacts }) {
             newProject: 'Allotment spring season', due: '2026-12-11', people: [] } })] } }),
   };
   const session = (rest = {}) => ({ id, mailbox: { accountId: fixtures.account, mailboxId: 'screener' }, folder: 'Screener', phase: 'active',
-    current: null, counts: { total: 12, finished: 4, automatic: 2, moved: 0, complete: true }, discovery: 'verified', activity: [],
+    current: null, attentionCount: 0, counts: { total: 12, finished: 4, automatic: 2, moved: 0, complete: true }, discovery: 'verified', activity: [],
     cleanup: { archives: [{ emailId: 'A1', subject: 'Generic unsolicited service pitch', ruleTitle: 'Unsolicited pitches' }],
       archived: 7, ambiguous: 0, blocked: 0, uncertain: 0 }, conversations: [], ...rest });
   let snapshot = session({ counts: { total: 0, finished: 0, automatic: 0, moved: 0, complete: false }, activity: ['rules', 'discovering'] });
   let revision = 0;
-  const respond = route => route.fulfill({ json: { ok: true, result: deckRpc.deckRead.output.parse({ revision: ++revision, session: snapshot }) } });
+  const respond = route => {
+    const conversations = snapshot.conversations.map(row => ({
+      lane: row.conversationId === snapshot.current ? 'now' : 'preparing', ...row,
+    }));
+    return route.fulfill({ json: { ok: true, result: deckRpc.deckRead.output.parse({
+      revision: ++revision, session: { ...snapshot, conversations },
+    }) } });
+  };
   await page.route(rpc('deckRead'), respond);
   // A remount in a clear state checks for new mail; keep that in the mocked review.
   await page.route(rpc('deckStart'), respond);
@@ -131,7 +138,8 @@ async function checkStates({ page, base, artifacts }) {
       await page.getByRole('heading', { name: card.subject }).waitFor();
       await status.filter({ hasText: name === 'trip' ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.' }).waitFor();
       await page.getByText('4 of 12 · 7 auto-archived', { exact: true }).waitFor();
-      const apply = page.getByRole('button', { name: name === 'trip' ? 'Apply 3 items and archive' : 'Apply 1 item and archive', exact: true });
+      const apply = page.locator('.deck button.deck-primary').filter({ hasText: name === 'trip'
+        ? /^Apply 3 items and archive$/ : /^Apply 1 item and archive$/ });
       await apply.waitFor();
       assert.ok(await page.getByRole('button', { name: 'Skip', exact: true }).isVisible());
       await shot('card-' + name);
@@ -164,62 +172,83 @@ async function checkStates({ page, base, artifacts }) {
       await page.locator('.deck-excerpt').filter({ hasText: card.card.excerpt.split('\n')[0] }).waitFor();
       assert.equal(await page.getByText(/no readable text/).count(), 0);
     }
-    const results = { ...cards.newsletter, status: 'needs_you', result: { status: 'needs_you',
-      sentence: 'Archived the email. Unsubscribe: Finish on the website.', items: [{ id: 'i0', label: 'Unsubscribe', status: 'needs_you', sentence: 'Finish on the website.' }] } };
-    const trip = { ...cards.trip, status: 'done', result: { status: 'done', sentence: 'Added the GTD action, linked the conversation to the project, updated the calendar, and archived the email.',
-      items: [{ id: 'i1', label: 'Add GTD action', status: 'done', sentence: 'Added to ' + project.title + '.' },
-        { id: 'i2', label: 'Link conversation to project', status: 'done', sentence: 'Linked.' },
-        { id: 'i0', label: 'Change event to 11:00', status: 'done', sentence: 'Moved to Thu, Dec 10, 11:00.' }] } };
-    const invite = { ...cards.invite, status: 'done', result: { status: 'done', sentence: 'Answered the invitation and archived the email.',
-      items: [{ id: 'i0', label: 'Accept invitation', status: 'done', sentence: 'You accepted the invitation.' }] } };
-    // The panel shows the email whose card is being prepared.
-    snapshot = session({ activity: ['screening', 'preparing'], conversations: [{ ...cards.forward, status: 'preparing', card: undefined, revision: undefined }] });
-    await status.filter({ hasText: 'Preparing this card…' }).waitFor();
-    await page.getByRole('heading', { name: 'Fwd: Allotment rota' }).waitFor();
-    assert.equal(await page.getByText('Screening emails with your standing rules…').count(), 0);
-    await shot('state-preparing');
-    await shot('state-preparing', false);
-    snapshot = session({ phase: 'switching', activity: ['switching', 'applying'], conversations: [{ ...cards.trip, status: 'applying' }] });
+    const draft = row('Tdraft', 'Draft awaits send', { lane: 'applying', status: 'needs_you',
+      attention: { reason: 'Saved in Fastmail Drafts.', nextStep: 'Review and send the reply in Fastmail Drafts.' },
+      mail: mail('Draft awaits send'), markDoneKey: '1'.repeat(64) });
+    const interrupted = row('Tcontact', 'Interrupted contact write', { lane: 'applying', status: 'needs_you',
+      attention: { reason: 'The contact save could not be confirmed.', nextStep: 'Check Fastmail Contacts before trying again.' } });
+    const pending = row('Tpending', 'Venue follow-up', { lane: 'applying', status: 'needs_you', work: 'follow_up' });
+    const blocked = row('Tblocked', 'Missing preparation', { lane: 'applying', status: 'blocked',
+      attention: { reason: 'Preparation ended without a card.', nextStep: 'Open the BB conversation to handle the email.' } });
+    const done = row('Tdone', 'Research finished', { lane: 'done', status: 'done', archiveResultKey: '2'.repeat(64),
+      result: { status: 'done', sentence: 'Archived the email.', items: [
+        { id: customRows[0].id, label: 'Check the venue’s availability', status: 'done', sentence: 'The venue has a November slot.' },
+      ] } });
+    const moved = row('Tmoved', 'Moved email', { lane: null, status: 'moved', chatArchive: 'archived' });
+    const queue = [
+      row('Tqueued', 'Club newsletter', { lane: 'up_next', status: 'found' }),
+      row('Tlater', 'Later newsletter', { lane: 'up_next', status: 'found' }),
+      { ...cards.forward, lane: 'preparing', status: 'preparing', card: undefined, revision: undefined },
+      { ...cards.trip, lane: 'preparing' },
+    ];
+    snapshot = session({ activity: ['screening', 'preparing', 'applying'], attentionCount: 3,
+      counts: { total: 9, finished: 5, automatic: 1, moved: 1, complete: true },
+      conversations: [...queue, pending, draft, interrupted, blocked, done, moved] });
+    const tabs = page.getByRole('tablist', { name: 'Review board' });
+    const panel = page.getByRole('tabpanel', { name: /Up next|Preparing|Now|Applying|Done/ });
+    const selectedTab = name => tabs.getByRole('tab', { name, exact: name !== 'Applying', selected: true }).and(page.locator(':focus'));
+    await tabs.getByRole('tab', { name: 'Now' }).focus();
+    await page.keyboard.press('Home');
+    await selectedTab('Up next').waitFor();
+    await panel.getByText('Later newsletter', { exact: true }).waitFor();
+    assert.deepEqual(await panel.getByRole('listitem').allTextContents(), ['Club newsletter', 'Later newsletter']);
+    await shot('board-up-next');
+    await tabs.getByRole('tab', { name: 'Up next' }).focus();
+    await page.keyboard.press('ArrowRight');
+    await selectedTab('Preparing').waitFor();
+    await panel.getByText('Fwd: Allotment rota', { exact: true }).waitFor();
+    await panel.getByText('Ready and waiting').waitFor();
+    await shot('board-preparing');
+    await tabs.getByRole('tab', { name: 'Preparing' }).focus();
+    await page.keyboard.press('ArrowRight');
+    await selectedTab('Now').waitFor();
+    await panel.getByText('No decision is ready.').waitFor();
+    await page.keyboard.press('ArrowRight');
+    await selectedTab('Applying').waitFor();
+    await panel.getByRole('heading', { name: 'Needs you' }).waitFor();
+    assert.equal(await tabs.getByRole('tab', { name: /Applying/ }).locator('.deck-count').innerText(), '3');
+    await panel.getByText(draft.attention.nextStep).waitFor();
+    await panel.getByText(interrupted.attention.nextStep).waitFor();
+    await panel.getByText(blocked.attention.reason).waitFor();
+    await panel.getByText('Follow-up in progress').waitFor();
+    assert.equal(await panel.getByText('Moved email').count(), 0);
+    assert.equal(await panel.getByText('Generic unsolicited service pitch').count(), 0);
+    await page.getByText('5 of 9 · 7 auto-archived · 1 moved', { exact: true }).waitFor();
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.equal(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await page.screenshot({ path: join(artifacts, 'board-applying-' + width + '.png') });
+    }
+    await tabs.getByRole('tab', { name: /Applying/ }).focus();
+    await page.keyboard.press('End');
+    await selectedTab('Done').waitFor();
+    await page.keyboard.press('Tab');
+    assert.equal(await panel.evaluate(node => node === document.activeElement), true);
+    await page.keyboard.press('Tab');
+    const archive = panel.getByRole('button', { name: 'Archive result for Research finished' });
+    assert.equal(await archive.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
+    assert.equal(await panel.getByText('The venue has a November slot.').isVisible(), false);
+    await panel.getByText('Outcome details', { exact: true }).press('Enter');
+    await panel.getByText('The venue has a November slot.').waitFor();
+    await shot('board-done');
+
+    snapshot = session({ phase: 'switching', activity: ['switching'], conversations: [] });
     await status.filter({ hasText: 'Finishing the current write before switching mailboxes…' }).waitFor();
-    await shot('state-switching');
-    const cleanup = { ...session().cleanup, issue: 'Synthetic standing cleanup issue.', blocked: 1, uncertain: 2 };
-    snapshot = session({ phase: 'clear', counts: { total: 3, finished: 3, automatic: 1, moved: 0, complete: true },
-      cleanup, conversations: [results, trip, invite] });
+    await panel.getByText('No finished conversations.').waitFor();
+    snapshot = session({ phase: 'clear' });
     await status.filter({ hasText: 'Screener is clear. Review checks for new mail when you open it again.' }).waitFor();
     assert.equal(await status.locator('.deck-spinner').count(), 0);
-    await page.getByText('1 conversation needs you.').waitFor();
-    await shot('state-clear');
-    await page.getByRole('button', { name: 'Open Results' }).press('Enter');
-    const tab = page.getByRole('tab', { name: /Results/ });
-    assert.equal(await tab.getAttribute('aria-selected'), 'true');
-    const list = page.getByRole('region', { name: 'Results' });
-    const newsletterResult = list.getByRole('listitem').filter({ hasText: 'Archived the email. Unsubscribe: Finish on the website.' });
-    await newsletterResult.getByText('Club news: December', { exact: true }).waitFor();
-    await newsletterResult.getByText('Needs you', { exact: true }).first().waitFor();
-    await list.getByText('7 archived automatically by standing rules').waitFor();
-    assert.equal(await list.locator('.deck-error').count(), 0);
-    snapshot = { ...snapshot, conversations: [...snapshot.conversations, row('Tpending', 'Venue follow-up', {
-      status: 'needs_you', result: { status: 'needs_you', archiveHeld: true,
-        sentence: 'Archive is waiting for the approved follow-up.',
-        items: [{ id: customRows[0].id, label: customRows[0].operation.effect, status: 'pending',
-          sentence: 'Waiting for follow-up in the email thread.' }] },
-    })] };
-    await list.getByText('Pending', { exact: true }).waitFor();
-    await list.getByText('Archive is waiting for the approved follow-up.', { exact: true }).waitFor();
-    const saveReason = 'The iCloud mirror was busy before Obsidian started saving the project link.';
-    const failedLink = { ...cards.trip, conversationId: 'Tfailed', subject: 'Synthetic invoice', status: 'needs_you', card: undefined,
-      result: { status: 'needs_you', archiveHeld: true, archiveState: 'not_run', sentence: saveReason + ' The email was not archived.',
-        items: [{ id: 'i2', label: 'Link conversation to project', status: 'needs_you', sentence: saveReason }] } };
-    snapshot = { ...snapshot, conversations: [...snapshot.conversations, failedLink] };
-    await list.getByText(saveReason, { exact: true }).waitFor();
-    await shot('correspondence-failure');
-    await shot('correspondence-failure', false);
-    await shot('state-results');
-    await shot('state-results', false);
-    snapshot = session({ cleanup: { ...cleanup, archives: [], archived: 0 } });
-    await list.getByText('No results to show.', { exact: true }).waitFor();
-    assert.equal(await list.locator('.deck-error').count(), 0);
-    await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    await tabs.getByRole('tab', { name: 'Now' }).press('Enter');
     const retry = { ...cards.trip, revision: randomUUID(),
       card: { ...cards.trip.card, items: [cards.trip.card.items[1], { ...cards.trip.card.items[2], required: true, recommended: false }] } };
     snapshot = session({ current: retry.conversationId, conversations: [retry] });
@@ -301,6 +330,7 @@ async function agent() {
       if (method === 'session/prompt') {
         const prompt = params.prompt.map(block => block.text ?? '').join('\n');
         const preparation = /Fastmail evidence \(data\): (\{[^\n]+\})/.exec(prompt);
+        const followUp = /^Approved row \(data\): (.+)$/m.exec(prompt);
         const screening = /Call inbox_review_screen with requestId ([\da-f-]+)/.exec(prompt);
         let text = 'Synthetic review ready.';
         if (prompt.includes('Independently validate each candidate')) {
@@ -368,6 +398,16 @@ async function agent() {
               text = 'I found the sent reply.';
             } else text = 'Synthetic interrupted refresh.';
           } else await tool(bridge, 'inbox_review_card', proposal);
+        } else if (followUp) {
+          const { revision, rowId } = JSON.parse(followUp[1]);
+          const release = process.argv[process.argv.indexOf('--follow-up-release') + 1];
+          for (let attempt = 0; attempt < 120; attempt++) {
+            if (await readFile(release).then(() => true, () => false)) break;
+            await delay(250);
+          }
+          await tool(bridge, 'inbox_review_report_follow_up', { revision, rowId, outcome: 'done',
+            summary: 'The venue confirmed a Saturday opening.' });
+          text = 'The venue confirmed a Saturday opening.';
         } else if (prompt.includes('Hold synthetic Review thread until ')) {
           const release = /Hold synthetic Review thread until (\/\S+)/.exec(prompt)[1];
           for (let attempt = 0; attempt < 120; attempt++) {
@@ -377,7 +417,7 @@ async function agent() {
         } else if (prompt.includes('Repeat synthetic Mark done ')) {
           const input = JSON.parse(/Repeat synthetic Mark done (\{[^\n]*\})/.exec(prompt)[1]);
           const result = await tool(bridge, 'inbox_review_mark_done', input);
-          assert.equal(JSON.parse(result.content[0].text).outcome, 'archived');
+          assert.equal(JSON.parse(result.content[0].text).outcome, 'done');
           const history = await tool(bridge, 'inbox_review_history', { sessionId: input.sessionId, limit: 100 });
           const events = JSON.parse(history.content[0].text).events.filter(event => event.conversationId === input.conversationId);
           assert.deepEqual(events.filter(event => event.event === 'marked_done').map(event => event.archiveState), ['not_run']);
@@ -389,8 +429,8 @@ async function agent() {
           const history = await tool(bridge, 'inbox_review_history', { sessionId: input.sessionId, limit: 100 });
           const events = JSON.parse(history.content[0].text).events.filter(event => event.conversationId === input.conversationId);
           assert.deepEqual(events.filter(event => event.event === 'result_archived').map(event => [event.state, event.archiveState]),
-            [['needs_you', 'not_run']]);
-          assert.equal(events.some(event => event.event === 'marked_done'), false);
+            [['done', 'not_run']]);
+          assert.equal(events.some(event => event.event === 'marked_done'), true);
           assert.ok(events.some(event => event.event === 'outcome' && event.state === 'needs_you'));
           text = 'Verified the synthetic archived result and original history.';
         } else if (prompt.endsWith('Refresh the unsubscribe option.')) {
@@ -421,7 +461,7 @@ async function agent() {
           assert.equal(events.filter(row => row.event === 'validated' && customRows.some(custom => custom.id === row.proposalId) &&
             row.state === 'verified').length, 2);
           assert.equal(events.filter(row => row.event === 'approval' && customRows.some(custom => custom.id === row.proposalId) &&
-            row.state === 'unselected').length, 2);
+            row.state === 'unselected').length, 1);
           assert.doesNotMatch(JSON.stringify(events), /volunteers arrive|read the reply/i);
           const proposal = example(3);
           proposal.items[1].body += ' We will collect the room key at the front desk.';
@@ -457,6 +497,7 @@ async function renderedReview() {
   const releasePage = join(root, 'release-review-page');
   const aliasVerified = join(root, 'alias-verified');
   const externalReply = join(root, 'external-reply');
+  const followUpRelease = join(root, 'release-approved-follow-up');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
@@ -725,7 +766,7 @@ export default bb => {
       { vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' });
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
-      args: [script, '--agent', ...(senderRouting ? ['--sender-routing'] : []),
+      args: [script, '--agent', '--follow-up-release', followUpRelease, ...(senderRouting ? ['--sender-routing'] : []),
         ...(contactAddress ? ['--contact-address'] : []),
         ...(markDone ? ['--mark-done'] : []),
         ...(archiveResult ? ['--archive-result'] : []),
@@ -802,154 +843,86 @@ export default bb => {
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
     const chat = deck.locator('.deck-thread');
-    if (archiveResult) {
-      const results = deck.getByRole('tab', { name: /^Results/ });
-      let archivedDone;
+    if (archiveResult || markDone) {
+      const applying = deck.getByRole('tab', { name: /Applying/ });
+      const done = deck.getByRole('tab', { name: 'Done', exact: true });
       for (const [index, width] of [1280, 390].entries()) {
         const conversationId = 'T' + (index + 1);
         const subject = fixtures.subjects[index];
         await page.setViewportSize({ width, height: 844 });
         await checklist.getByRole('checkbox', { name: 'Link conversation to project' }).waitFor();
         await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
-        await results.click();
+        await applying.click();
         const row = deck.locator('.deck-results > li').filter({ hasText: subject });
         const mark = row.getByRole('button', { name: 'Mark done', exact: true });
         await mark.waitFor();
-        const button = row.getByRole('button', { name: 'Archive result for ' + subject + ' and its BB conversation', exact: true });
-        if (index === 0) {
-          await mark.press('Enter');
-          await row.getByText('Marked done by you.').waitFor();
-        }
-        const session = await readSession();
-        const before = session.conversations.find(row => row.conversationId === conversationId);
-        const thread = await showThread(before.threadId);
-        assert.equal(Boolean(thread.archivedAt), index === 0);
-        assert.equal(before.status, index === 0 ? 'done' : 'needs_you');
-        assert.equal(before.result.archiveState, 'not_run');
-        const writes = await readFile(effects, 'utf8');
+        const needs = (await readSession()).conversations.find(row => row.conversationId === conversationId);
+        const thread = await showThread(needs.threadId);
+        assert.equal(needs.result.archiveState, 'not_run');
         const release = join(root, 'release-archive-result-thread');
         if (index === 1) {
           await cli('thread', 'tell', thread.id, 'Hold synthetic Review thread until ' + release);
           await cli('thread', 'wait', thread.id, '--status', 'active', '--timeout', '30s');
         }
-        // Reach the X in tab order from the tab bar without focusing it directly.
-        await results.focus();
-        for (let i = 0; i < 8 && !await button.evaluate(node => node === document.activeElement); i++)
-          await page.keyboard.press('Tab');
-        assert.equal(await button.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
-        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
-        await page.screenshot({ path: join(artifacts, 'archive-result-before-' + width + '.png') });
-        await page.keyboard.press('Space');
-        if (index === 1) {
-          await deck.getByRole('alert').filter({ hasText: 'BB conversation is busy' }).waitFor();
-          assert.equal((await showThread(thread.id)).archivedAt, null);
-          assert.deepEqual((await readSession()).conversations.find(row => row.conversationId === conversationId), before);
-          await page.screenshot({ path: join(artifacts, 'archive-result-busy-narrow.png') });
+        await mark.press('Enter');
+        await row.waitFor({ state: 'detached' });
+        await applying.and(page.locator(':focus')).waitFor();
+        await done.press('Enter');
+        await row.getByText('Marked done by you.').waitFor();
+        const session = await readSession();
+        const before = session.conversations.find(row => row.conversationId === conversationId);
+        assert.equal((await showThread(thread.id)).archivedAt, null);
+        assert.deepEqual(before.result, { ...needs.result, status: 'done', markedDoneAt: before.result.markedDoneAt });
+        const writes = await readFile(effects, 'utf8');
+        if (archiveResult) {
+          const button = row.getByRole('button', { name: 'Archive result for ' + subject, exact: true });
+          await done.focus();
+          for (let i = 0; i < 8 && !await button.evaluate(node => node === document.activeElement); i++)
+            await page.keyboard.press('Tab');
+          assert.equal(await button.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
+          assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+          await page.screenshot({ path: join(artifacts, 'board-archive-before-' + width + '.png') });
+          await page.keyboard.press('Space');
+          if (index === 1) {
+            await deck.getByRole('alert').filter({ hasText: 'BB conversation is busy' }).waitFor();
+            assert.deepEqual((await readSession()).conversations.find(row => row.conversationId === conversationId), before);
+            await page.screenshot({ path: join(artifacts, 'board-archive-busy-narrow.png') });
+            await cli('plugin', 'reload', 'inbox-zero');
+            await page.reload();
+            await button.waitFor();
+            await writeFile(release, '');
+            await cli('thread', 'wait', thread.id);
+            await button.press('Enter');
+          }
+          await row.waitFor({ state: 'detached' });
+          await done.and(page.locator(':focus')).waitFor();
+          assert.ok((await showThread(thread.id)).archivedAt);
+          const after = await readSession();
+          const archived = after.conversations.find(row => row.conversationId === conversationId);
+          const { archiveResultKey, ...original } = before;
+          assert.deepEqual(archived, { ...original, lane: null, resultArchived: true, chatArchive: 'archived' });
           await cli('plugin', 'reload', 'inbox-zero');
           await page.reload();
-          await button.waitFor();
-          await writeFile(release, '');
-          await cli('thread', 'wait', thread.id);
-          await button.press('Enter');
-        }
-        await row.waitFor({ state: 'detached' });
-        await results.and(page.locator(':focus')).waitFor();
-        assert.ok((await showThread(thread.id)).archivedAt);
-        const after = await readSession();
-        const archived = after.conversations.find(row => row.conversationId === conversationId);
-        const { archiveResultKey, markDoneKey, ...original } = before;
-        assert.deepEqual(archived, { ...original, resultArchived: true });
-        assert.deepEqual(after.counts, session.counts);
-        assert.equal(await readFile(effects, 'utf8'), writes);
-        await cli('plugin', 'reload', 'inbox-zero');
-        await page.reload();
-        await results.and(deck.getByRole('tab', { selected: true })).waitFor();
-        assert.equal(await row.count(), 0);
-        if (index === 0) {
-          archivedDone = archived;
-          await deck.getByRole('tab', { name: 'Review', exact: true }).click();
-        } else {
-          assert.deepEqual(after.conversations.find(row => row.conversationId === 'T1'), archivedDone);
+          await done.and(deck.getByRole('tab', { selected: true })).waitFor();
+          assert.equal(await row.count(), 0);
           const repeat = { sessionId: session.id, conversationId, resultKey: archiveResultKey };
           const probe = JSON.parse(await cli('thread', 'spawn', '--project', thread.projectId, '--provider', 'acp-inbox-review',
             '--prompt', 'Repeat synthetic archive result ' + JSON.stringify(repeat), '--json'));
           await cli('thread', 'wait', probe.id);
           assert.match(await cli('thread', 'output', probe.id), /Verified the synthetic archived result and original history/);
-          const automatic = deck.getByRole('button', { name: 'Archive result for ' + fixtures.pitchSubject, exact: true });
-          await automatic.press('Enter');
-          await automatic.waitFor({ state: 'detached' });
-          await deck.getByText('1 archived automatically by standing rules', { exact: true }).waitFor();
-          assert.equal(await readFile(effects, 'utf8'), writes);
-        }
-      }
-      assert.deepEqual(errors, []);
-      console.log('Verified keyboard archive, busy retry, reload persistence, standing-rule entries and agent replay in disposable BB. Screenshots: ' + artifacts);
-      return;
-    }
-    if (markDone) {
-      const results = deck.getByRole('tab', { name: /^Results/ });
-      for (const [index, width] of [1280, 390].entries()) {
-        const conversationId = 'T' + (index + 1);
-        const subject = fixtures.subjects[index];
-        await page.setViewportSize({ width, height: 844 });
-        await checklist.getByRole('checkbox', { name: 'Link conversation to project' }).waitFor();
-        await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
-        await results.click();
-        const row = deck.locator('.deck-results > li').filter({ hasText: subject });
-        const button = row.getByRole('button', { name: 'Mark done', exact: true });
-        await button.waitFor();
-        const session = await readSession();
-        const before = session.conversations.find(row => row.conversationId === conversationId);
-        const thread = await showThread(before.threadId);
-        assert.equal(thread.archivedAt, null);
-        assert.equal(before.result.archiveState, 'not_run');
-        assert.equal(before.result.items[0].diagnostic.outcome, 'unconfirmed');
-        const writesBefore = await readFile(effects, 'utf8');
-        const release = join(root, 'release-busy-thread');
-        if (index === 1) {
-          await cli('thread', 'tell', before.threadId, 'Hold synthetic Review thread until ' + release);
-          await cli('thread', 'wait', before.threadId, '--status', 'active', '--timeout', '30s');
-        }
-        await row.getByRole('link', { name: 'Open conversation in BB' }).focus();
-        await page.keyboard.press('Tab');
-        assert.equal(await button.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
-        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
-        await page.screenshot({ path: join(artifacts, `mark-done-before-${width}.png`) });
-        await page.keyboard.press('Enter');
-        if (index === 1) {
-          await deck.getByRole('alert').filter({ hasText: 'still running in BB' }).waitFor();
-          assert.equal((await showThread(before.threadId)).archivedAt, null);
-          assert.deepEqual((await readSession()).conversations.find(row => row.conversationId === conversationId), before);
-          await page.screenshot({ path: join(artifacts, 'mark-done-busy-narrow.png') });
-          await cli('plugin', 'reload', 'inbox-zero');
-          await page.reload();
-          await button.waitFor();
-          await writeFile(release, '');
-          await cli('thread', 'wait', before.threadId);
-          await button.press('Enter');
-        }
-        await row.locator('.deck-result-head').getByText('Done', { exact: true }).waitFor();
-        await row.getByText('Marked done by you.', { exact: true }).waitFor();
-        assert.equal(await button.count(), 0);
-        const done = (await readSession()).conversations.find(row => row.conversationId === conversationId);
-        assert.deepEqual(done.result, { ...before.result, status: 'done', markedDoneAt: done.result.markedDoneAt });
-        assert.ok((await showThread(before.threadId)).archivedAt);
-        assert.equal(await readFile(effects, 'utf8'), writesBefore);
-        await page.screenshot({ path: join(artifacts, `mark-done-after-${width}.png`) });
-        await cli('plugin', 'reload', 'inbox-zero');
-        assert.deepEqual((await readSession()).conversations.find(row => row.conversationId === conversationId), done);
-        if (index === 0) {
-          const repeat = { sessionId: session.id, conversationId, resultKey: before.markDoneKey };
+        } else {
+          if (index === 1) await writeFile(release, '');
+          const repeat = { sessionId: session.id, conversationId, resultKey: needs.markDoneKey };
           const probe = JSON.parse(await cli('thread', 'spawn', '--project', thread.projectId, '--provider', 'acp-inbox-review',
             '--prompt', 'Repeat synthetic Mark done ' + JSON.stringify(repeat), '--json'));
           await cli('thread', 'wait', probe.id);
           assert.match(await cli('thread', 'output', probe.id), /Verified the synthetic Mark done result and history/);
-          assert.equal(await readFile(effects, 'utf8'), writesBefore);
-          await deck.getByRole('tab', { name: 'Review', exact: true }).click();
         }
+        assert.equal(await readFile(effects, 'utf8'), writes);
+        if (index === 0) await deck.getByRole('tab', { name: 'Now', exact: true }).click();
       }
       assert.deepEqual(errors, []);
-      console.log('Verified Mark done, busy-thread retry after reload, persisted outcomes and agent replay in disposable BB.');
+      console.log('Verified Mark done and Done archive recovery in disposable BB. Screenshots: ' + artifacts);
       return;
     }
     if (contactAddress) {
@@ -968,7 +941,8 @@ export default bb => {
       await address.press('Space');
       assert.equal(await address.isChecked(), true);
       await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
-      await deck.getByRole('tab', { name: 'Results', exact: true }).press('Enter');
+      await deck.getByRole('tab', { name: 'Done', exact: true }).press('Enter');
+      await deck.getByText('Outcome details', { exact: true }).press('Enter');
       await page.getByText('Added and verified in Fastmail Contacts.', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, 'contact-address-result.png') });
       const applied = (await readSession()).conversations.find(row => row.conversationId === 'T1');
@@ -1070,7 +1044,15 @@ export default bb => {
     await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).waitFor();
     await action.press('Space');
     // Archiving the parent (and so its email threads) does not stop the review.
-    const before = await readSession();
+    let before;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      before = await readSession();
+      if (before.conversations.filter(row => row.status === 'ready').length === 3) break;
+      await delay(250);
+    }
+    const prepared = before.conversations.filter(row => row.status === 'ready');
+    assert.equal(prepared.length, 3);
+    await Promise.all(prepared.map(row => cli('thread', 'wait', row.threadId)));
     const parentId = before.parentThreadId;
     const first = before.conversations.find(row => row.conversationId === before.current);
     await cli('thread', 'archive', parentId);
@@ -1103,10 +1085,22 @@ export default bb => {
     }
     // Second card: optional project creation.
     await checklist.getByRole('checkbox', { name: 'Create GTD project' }).press('Space');
-    await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
+    await checklist.getByRole('checkbox', { name: customRows[0].operation.effect, exact: true }).press('Space');
+    await deck.getByRole('button', { name: 'Apply selected items' }).press('Enter');
     await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
+    await deck.getByRole('tab', { name: 'Applying', exact: true }).press('Enter');
+    await deck.getByText('Follow-up in progress').waitFor();
+    assert.equal((await readSession()).attentionCount, 0);
+    await writeFile(followUpRelease, '');
+    await deck.getByRole('tab', { name: 'Done', exact: true }).press('Enter');
+    const research = deck.getByRole('listitem').filter({ hasText: fixtures.subjects[1] });
+    await research.getByText('Outcome details', { exact: true }).press('Enter');
+    await research.getByText('The venue confirmed a Saturday opening.', { exact: true }).waitFor();
+    await deck.getByRole('tab', { name: 'Now', exact: true }).press('Enter');
     // Third card: questions and changes in the email's thread, approval in the checklist.
     await chat.locator('summary').press('Enter');
+    const third = (await readSession()).conversations.find(row => row.conversationId === 'T3');
+    if ((await showThread(third.threadId)).archivedAt) await chat.getByRole('button', { name: 'Unarchive', exact: true }).click();
     const composer = chat.locator('[contenteditable=true]');
     await composer.waitFor();
     await composer.fill('What time does the project note give?');
@@ -1155,17 +1149,19 @@ export default bb => {
     await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
     await status.filter({ hasText: 'Screener is clear.' }).waitFor();
     const finished = await readSession();
-    assert.ok(finished.conversations.filter(row => row.status === 'done').length === 3);
+    assert.equal(finished.conversations.filter(row => row.lane === 'done').length, 2);
+    assert.equal(finished.attentionCount, 1);
     assert.equal(finished.cleanup.uncertain, 1);
     assert.equal((await showThread(parentId)).archivedAt, null, 'Review reopened the parent when it needed it');
-    await page.getByRole('tab', { name: 'Results' }).press('Enter');
-    const results = page.getByRole('region', { name: 'Results' });
-    await results.getByText(/added the sender to Fastmail Contacts/).waitFor();
-    await results.getByText(/saved the reply draft/).waitFor();
-    await results.getByText('1 archived automatically by standing rules').press('Enter');
-    await results.getByText(fixtures.pitchSubject).waitFor();
-    assert.equal(await results.locator('.deck-error').count(), 0);
-    await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
+    await page.getByRole('tab', { name: 'Done' }).press('Enter');
+    const donePanel = page.getByRole('tabpanel', { name: 'Done' });
+    await donePanel.getByText(/added the sender to Fastmail Contacts/).waitFor();
+    await page.getByRole('tab', { name: /Applying/ }).press('Enter');
+    const applyingPanel = page.getByRole('tabpanel', { name: /Applying/ });
+    await applyingPanel.getByText('Review and send the reply in Fastmail Drafts.').waitFor();
+    assert.equal(await applyingPanel.getByText(fixtures.pitchSubject).count(), 0);
+    assert.equal(await applyingPanel.locator('.deck-error').count(), 0);
+    await page.screenshot({ path: join(artifacts, 'review-applying-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
     const all = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     // Standing cleanup can settle while cards prepare, so its effects interleave with checklist effects.
@@ -1183,11 +1179,11 @@ export default bb => {
     assert.equal(writes[8].input.change.status, 'in_progress');
     // Opening Review again checks the clear mailbox for new mail.
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
-    await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    await page.getByRole('tab', { name: 'Now' }).press('Enter');
     await status.filter({ hasText: 'Screener is clear.' }).waitFor();
     const reopened = await readSession();
     assert.equal(reopened.id, finished.id);
-    assert.ok(reopened.conversations.every(row => row.status === 'needs_you' || row.status === 'blocked'), 'a new pass keeps only open results');
+    assert.equal(reopened.conversations.filter(row => row.lane === 'done').length, 2, 'a new pass keeps finished results');
     // Changing the mailbox starts a new review.
     await page.setViewportSize({ width: 390, height: 844 });
     await mailbox.selectOption('auto');
@@ -1195,12 +1191,11 @@ export default bb => {
     await page.getByRole('button', { name: 'Switch to Automatic only' }).press('Enter');
     await status.filter({ hasText: 'Automatic only is clear.' }).waitFor();
     await page.getByText('Nothing left to review · 4 auto-archived', { exact: true }).waitFor();
-    await page.getByRole('tab', { name: 'Results' }).press('Enter');
-    await results.getByText('Earlier pitch', { exact: true }).waitFor();
-    await results.getByText('(No subject)', { exact: true }).waitFor();
-    await results.getByText('<strong>Last pitch</strong>', { exact: true }).waitFor();
-    await page.screenshot({ path: join(artifacts, 'review-automatic-results-narrow.png') });
-    await page.getByRole('tab', { name: 'Review' }).press('Enter');
+    await page.getByRole('tab', { name: 'Done' }).press('Enter');
+    await donePanel.getByText('No finished conversations.').waitFor();
+    assert.equal(await donePanel.getByText('Earlier pitch').count(), 0);
+    await page.screenshot({ path: join(artifacts, 'review-automatic-count-narrow.png') });
+    await page.getByRole('tab', { name: 'Now' }).press('Enter');
     await page.setViewportSize({ width: 1280, height: 960 });
     // The resize remounts the panel, which checks the clear mailbox for new mail first.
     await status.filter({ hasText: 'Automatic only is clear.' }).waitFor();
@@ -1231,7 +1226,16 @@ export default bb => {
     if (process.env.BB_REVIEW_DEBUG) {
       const pages = browser?.contexts().flatMap(context => context.pages()) ?? [];
       for (const open of pages) console.log('PANEL', await open.locator('.deck').innerText().catch(() => 'none'));
-      console.log('SESSION', await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json').catch(e => String(e)));
+      const raw = await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json').catch(() => null);
+      const result = raw && JSON.parse(raw);
+      const session = (result?.result ?? result)?.session;
+      for (const row of session?.conversations ?? []) {
+        console.log('BOARD', row.conversationId, row.lane, row.attention, row.work);
+        if (row.threadId && row.work === 'follow_up') {
+          console.log('FOLLOW-UP THREAD', await cli('thread', 'show', row.threadId, '--json').then(value => JSON.parse(value).thread.status));
+          console.log('FOLLOW-UP OUTPUT', await cli('thread', 'output', row.threadId).catch(e => String(e)));
+        }
+      }
       console.log('LOGS', await cli('plugin', 'logs', 'inbox-zero').catch(e => String(e)));
     }
     throw error;

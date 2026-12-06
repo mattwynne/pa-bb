@@ -4,7 +4,14 @@
 
 Open **Review** and choose a **Mailbox**. Screener is selected by default, or Inbox when there is no Screener. There is only one review. It goes through the mailbox oldest first. Choosing a different mailbox ends the current review after any change in progress finishes, then starts the new one. When the mailbox is clear, Review says so and checks for new mail the next time you open it.
 
-Review verifies each conversation's starting messages and screens them against the configured Obsidian rules. It logs and archives clear matches; they appear under **Results**. Review prepares the current card and up to two ahead, so nothing else runs while you are away. Progress is counted in conversations, for example *4 of 12 · 7 auto-archived*. Cards do not read message bodies: the preparing agent quotes the most relevant lines of the sender's message, and the card links the original. Standing rules use Review's own text reader, which reads every text part (including HTML-only mail and messages split around inline images). If a body still can't be read, the email goes to review and the log names the reason.
+Review verifies each conversation's starting messages and screens them against the configured Obsidian rules. The board follows mailbox order and prepares the current slot and up to two ahead.
+
+- **Up next** lists queued conversations. **Preparing** shows screening, checklist preparation and ready cards awaiting their turn.
+- **Now** shows the one available decision, with **Apply**, **Skip**, **Refresh context** and the email's chat. **Skip** moves the card to the end of the queue.
+- **Applying** shows **Needs you** first, followed by approved checklist work and active follow-ups. The tab count is the number of conversations that need the owner.
+- **Done** keeps finished rows and their outcomes. **Archive** confirms the associated BB chat archive before removing the row from the board.
+
+Progress counts standing-rule archives and conversations that moved out of the mailbox. Review archives the BB chat for a moved conversation when it can verify the archive. Preparation agents quote the relevant lines and link the original. Standing-rule checks read every text part, including HTML-only mail and messages split around inline images. If a body still can't be read, the email goes to review and the log names the reason.
 
 Each conversation has its own Personal thread with the normal BB provider and tools. The threads are grouped under an **Inbox Zero Review** thread in the sidebar. Archiving that thread or an email's thread does not stop the review: Review reopens a thread when it needs it again.
 
@@ -16,11 +23,13 @@ Each card can include these typed rows:
 - **Calendar**: add an event, or move an existing event to a new time, in Fastmail or a connected Google Calendar. The row shows the old and new times.
 - **Invitation**: accept, decline or answer tentatively from the account that was actually invited, including a Gmail invitation read in Fastmail.
 
-Rows are verified against the provider while the card is prepared. Rows Review could not verify are shown with the reason and cannot be selected. The apply button states what happens, for example **Apply 2 items and archive**. Review checks the email, its folder membership and related mail once, just before writing. If anything changed, it prepares the card again and says why. It then runs the selected rows in order, reads back each effect, and archives the reviewed messages. **Results** shows each row as done or needing you. A row that might have taken effect is never repeated automatically. **Skip** moves a card to the end of the review.
+Rows are verified against the provider during preparation. The card explains unavailable choices and the Apply button states the effect, for example **Apply 2 items and archive**. After approval, Now can show the next ready card while Review checks the original email, folder membership and related mail. Changes to the evidence can return a card to preparation. Review runs the approved steps in order, confirms each effect and archives the reviewed messages when the checklist allows it. A row that might have taken effect is never repeated automatically.
 
 Custom rows start unchecked and each has its own approval. A separate validator reads the exact email evidence and checks the target, supported operation, and displayed effect before a row can be selected. Revising the card requires fresh validation and approval. Review can add an exact GTD action or link the conversation to a verified project and read back the result.
 
-A selected judgment-based follow-up goes to the email's existing BB thread and appears as **Pending** in Results. If the row requires completion before archiving, Review holds the archive. Confirm completion in that thread so the agent can record it using `inbox_review_complete_follow_up`. Review checks the mail again before a deferred archive in the same session. If the mailbox review has since changed or the original mail changed, check the original and resolve the archive manually.
+A selected judgment-based follow-up runs in the email's BB thread. The agent records its exact outcome and summary with `inbox_review_report_follow_up`. A reply that still needs review or sending, an uncertain effect, or a follow-up that ended without an outcome appears under **Needs you**. The row shows what happened and what to do next. **Mark done** moves manually handled work to Done and preserves the original outcomes. To confirm an outstanding follow-up after handling it, use the email's BB chat. The agent can record that explicit confirmation with `inbox_review_complete_follow_up`.
+
+When a selected row requires completion before archiving, Review holds the mailbox archive. It rechecks evidence and any action dependency before releasing that archive in the same review. If the session ended or the original changed, check the original and resolve the archive manually.
 
 Open **Ask or change something** below the card to ask questions or request changes in the email's thread. The agent updates the card, and you approve it with the checklist.
 
@@ -28,13 +37,13 @@ Preparation checks for relevant Sent mail, existing drafts, People records, GTD 
 
 In the BB plugin log, filter by `stage=review_cleanup_…`, `stage=prepare_…` or `stage=checklist_…` to see the failed check, its reason and outcome. The session ID and opaque message value correlate entries for the same message within one plugin run.
 
-Agents can use `inbox_review_folders`, `inbox_review_start`, `inbox_review_read`, `inbox_review_submit`, `inbox_review_skip` and `inbox_review_refresh` for the same operations. Use the displayed session, conversation and revision when requesting a refresh, then read the card to see its progress or new revision. Choose a mailbox, refresh context or apply a checklist at the user's request.
+Agents read the board with `inbox_review_read`. It provides the current card, each conversation's lane, active work and any owner handoff. At the owner's request, agents can choose a mailbox, apply, skip, refresh, mark done or archive using the matching Review tools. Use the exact session, conversation and revision or result key from the read.
 
 ### Manual session history
 
 The installed `inbox-zero-retro` skill can discover `inbox_review_history` through connected Inbox Zero tools. Call it without a session ID to list recorded sessions and their parent threads, newest first. Pass `nextBefore` as `before` for the next list page. Pass the exact `sessionId` to read events in order, and pass `nextAfter` as `after` while it is present. Use the conversation, email and BB thread references to inspect an individual case when permission and context allow.
 
-Events describe saved proposals, revisions, validation, selection, outcomes and follow-up by row identity and operation category. An unselected row was left unchecked. Session history excludes raw email and draft text, attachment contents, credentials and free-text proposal details. Coverage begins when this feature observes a session. For earlier activity, use the retrospective skill's thread-based fallback. Retrospectives run on request.
+Events describe saved proposals, revisions, validation, selection, outcomes and follow-up by row identity and operation category. An unselected row was left unchecked. Session history includes follow-up summaries and next steps. It excludes original message and draft bodies, attachment contents, credentials and free-text proposal details. Coverage begins when this feature observes a session. For earlier activity, use the retrospective skill's thread-based fallback. Retrospectives run on request.
 
 See the [iteration 005 spec](docs/iterations/005-one-review/spec.md) for the approval and recovery behavior. After building Inbox Zero, `node test/rendered-review.mjs` exercises synthetic data in disposable BB. Make Playwright available to Node and set `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` to the installed BB app and Chrome executable.
 

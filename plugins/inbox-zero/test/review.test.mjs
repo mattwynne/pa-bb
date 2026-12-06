@@ -274,7 +274,11 @@ test('unverifiable rows are offered as unavailable instead of blocking the card'
 
 test('a verified reply draft moves the verified GTD action to In progress before archive', async () => {
   const f = fixture();
-  assert.equal((await execute(f, card([action, draft]), ['action', 'draft'])).result.status, 'done');
+  const { result } = await execute(f, card([action, draft]), ['action', 'draft']);
+  assert.equal(result.status, 'needs_you');
+  assert.equal(result.archiveState, 'confirmed');
+  assert.deepEqual(result.items.map(row => row.status), ['done', 'needs_you']);
+  assert.equal(result.items[1].nextStep, 'Review and send the reply in Fastmail Drafts.');
   assert.deepEqual(operationNames(f), ['changeNoteAction', 'inboxZeroReplyDraft', 'changeNoteAction', 'archive']);
   assert.equal(f.notes.get(project.id)[0].status, 'in_progress');
   assert.equal(f.operations[1][1].body, draft.body);
@@ -336,6 +340,9 @@ test('preparation identifies a failed source check exactly once and never spawns
     }
     const view = deckRpc.deckRead.output.parse(deck.view()).session;
     assert.equal(view.conversations[0].status, 'blocked');
+  assert.equal(view.conversations[0].lane, 'applying');
+  assert.equal(view.attentionCount, 1);
+  assert.match(view.conversations[0].attention.nextStep, /Fastmail/);
     assert.deepEqual(spawned, []);
     await deck.wake();
     const relevant = logs.filter(log => log.includes('stage=prepare_' + stage));
@@ -614,7 +621,7 @@ async function customReview(t, validateCustom, f = fixture()) {
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
     page: async () => ({ status: 'page', state: 'fixture', total: 1, rows }),
     conversation: async () => ({ rows }), skim: async () => ({ rows: [] }),
-    membership: async () => rows.map(row => ({ ...row, inFolder: true })),
+    membership: async () => rows.map(row => ({ ...row, inFolder: !host.moved })),
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
     spawn: async (_project, _session, _conversation, prompt) => { preparationPrompts.push(prompt); return 'thread'; },
     matches: async id => id === 'thread',
@@ -622,6 +629,7 @@ async function customReview(t, validateCustom, f = fixture()) {
     send: async (threadId, prompt) => {
       handoffs.push({ threadId, prompt });
       if (prompt.startsWith('Refresh context')) host.busy = true;
+      else await host.onSend?.(threadId, prompt);
     },
     archive: (...args) => host.archive(...args),
   });
@@ -639,6 +647,7 @@ async function customReview(t, validateCustom, f = fixture()) {
   const sessionId = view().id;
   const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
   return { f, deck, history, handoffs, host, diagnostics, preparationPrompts, view, until, sessionId,
+    makeLegacyPending() { delete state.session.conversations[0].followUps; },
     makeLegacy() {
       const result = state.session.conversations[0].result;
       delete result.archiveHeld;
@@ -863,6 +872,8 @@ test('an approved judgment row stays pending in its email thread and holds archi
   submit(revision, [blocking.id]);
   await until(() => view().conversations[0]?.result?.archiveHeld);
   assert.equal(view().conversations[0].result.items[0].status, 'pending');
+  assert.equal(view().conversations[0].work, 'follow_up');
+  assert.equal(view().attentionCount, 0);
   assert.equal(handoffs.length, 1);
   assert.equal(handoffs[0].threadId, 'thread');
   assert.ok(handoffs[0].prompt.includes(blocking.id));
@@ -878,6 +889,172 @@ test('an approved judgment row stays pending in its email thread and holds archi
   assert.equal(history.held(scope.accountId, 'M1'), false);
   assert.deepEqual(read({}).events.filter(row => row.event === 'manual_follow_up').map(row => [row.proposalId, row.state]),
     [[blocking.id, 'pending'], [blocking.id, 'done']]);
+});
+
+test('the bound agent can report verified research while checklist execution is still saving', async t => {
+  const { f, deck, host, view, publish, submit, until, sessionId, read } = await customReview(t,
+    async (_project, _revision, _mail, _source, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const research = followUp(randomUUID(), 'Check the venue availability', true);
+  const { revision } = await publish([research]);
+  const report = { revision, rowId: research.id, outcome: 'done', summary: 'The venue is available on both requested Saturdays.' };
+  host.onSend = async () => {
+    assert.equal(view().conversations[0].lane, 'applying');
+    await assert.rejects(deck.recordFollowUp('other-thread', sessionId, 'T1', report), /review thread/);
+    await assert.rejects(deck.recordFollowUp('thread', sessionId, 'T1', { ...report, rowId: randomUUID() }), /not pending/);
+    assert.equal((await deck.recordFollowUp('thread', sessionId, 'T1', report)).recorded, true);
+    assert.deepEqual(operationNames(f), []);
+  };
+  submit(revision, [research.id]);
+  await until(() => view().conversations[0]?.lane === 'done');
+  assert.equal((await deck.recordFollowUp('thread', sessionId, 'T1', report)).recorded, true);
+  await assert.rejects(deck.recordFollowUp('thread', sessionId, 'T1', { ...report, summary: 'A different outcome.' }), /not pending/);
+  const row = view().conversations[0];
+  assert.equal(row.result.items[0].sentence, report.summary);
+  assert.equal(row.result.items[0].followUpOutcome, 'done');
+  assert.equal(row.result.archiveState, 'confirmed');
+  assert.deepEqual(operationNames(f), ['archive']);
+  assert.equal(read({ limit: 100 }).events.filter(row => row.summary === report.summary).length, 1);
+});
+
+test('a draft handoff and an interrupted agent stay in Needs you with their distinct outcomes', async t => {
+  const { f, deck, host, view, publish, submit, until, sessionId, history } = await customReview(t,
+    async (_project, _revision, _mail, _source, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const pending = followUp(randomUUID(), 'Prepare a reply draft', true);
+  const research = followUp(randomUUID(), 'Check room accessibility');
+  const { revision } = await publish([pending, research, action]);
+  const report = { revision, rowId: pending.id, outcome: 'needs_you', summary: 'The reply is prepared in Drafts.',
+    nextStep: 'Check the dates and send the reply.' };
+  submit(revision, [pending.id, research.id, view().conversations[0].card.items.find(row => row.type === 'action').id]);
+  await until(() => view().conversations[0]?.work === 'follow_up');
+  assert.equal(view().attentionCount, 0);
+  await deck.recordFollowUp('thread', sessionId, 'T1', report);
+  assert.equal(view().attentionCount, 1);
+  assert.deepEqual(view().conversations[0].attention, { reason: report.summary, nextStep: report.nextStep });
+  assert.equal(view().conversations[0].markDoneKey, undefined);
+  host.busy = false;
+  host.failed = true;
+  host.pending = ['queued-after-failure'];
+  await until(() => view().phase === 'clear');
+  const before = view().conversations[0];
+  assert.equal(before.lane, 'applying');
+  assert.equal(before.work, undefined);
+  assert.equal(before.result.items[0].status, 'done');
+  assert.match(before.result.items.find(row => row.id === research.id).sentence, /interrupted before it reported/);
+  await deck.markDone({ sessionId, conversationId: 'T1', resultKey: before.markDoneKey });
+  assert.equal(view().conversations[0].lane, 'done');
+  assert.deepEqual(view().conversations[0].result.items, before.result.items);
+  assert.equal(history.held(scope.accountId, 'M1'), true);
+  assert.deepEqual(operationNames(f), ['changeNoteAction']);
+});
+
+test('an older pending follow-up can still be confirmed with a fresh archive check', async t => {
+  const { f, deck, view, publish, submit, until, sessionId, makeLegacyPending } = await customReview(t,
+    async (_project, _revision, _mail, _source, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const row = followUp(randomUUID(), 'Check access', true);
+  const { revision } = await publish([row]);
+  submit(revision, [row.id]);
+  await until(() => view().conversations[0]?.result?.archiveHeld);
+  makeLegacyPending();
+  assert.equal(view().attentionCount, 1);
+  assert.equal(view().conversations[0].lane, 'applying');
+  assert.equal((await deck.completeFollowUp('thread', sessionId, 'T1', revision, row.id)).archiveQueued, true);
+  await until(() => view().conversations[0].lane === 'done');
+  assert.deepEqual(operationNames(f), ['archive']);
+});
+
+test('startup restores a legacy pending follow-up and hold for an ended review', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(historyMigration);
+    const history = reviewHistory(db);
+    const sessionId = randomUUID();
+    const revision = randomUUID();
+    const item = followUp(randomUUID(), 'Check loading access', true);
+    const session = { id: sessionId, mailbox: scope, parentThreadId: 'parent', conversations: [{
+      conversationId: 'T1', threadId: 'thread', emailIds: ['M1'], revision, resultArchived: true,
+      items: [{ id: item.id, type: 'custom', item }],
+      result: { archiveHeld: true, items: [{ id: item.id, status: 'pending' }] },
+    }] };
+    history.restore(session);
+    history.restore(session);
+    assert.equal(history.held(scope.accountId, 'M1'), true);
+    const report = { revision, rowId: item.id, outcome: 'done', summary: 'Loading access is available.' };
+    assert.equal(history.completeDetached('other', sessionId, 'T1', report, false), false);
+    assert.equal(history.completeDetached('thread', sessionId, 'T1', report, false), true);
+    assert.equal(history.completeDetached('thread', sessionId, 'T1', report, false), true);
+    assert.equal(history.held(scope.accountId, 'M1'), false);
+    const events = history.read({ sessionId, limit: 100 }).events;
+    assert.equal(events.filter(row => row.event === 'opened').length, 1);
+    assert.equal(events.filter(row => row.event === 'manual_follow_up' && row.summary === report.summary).length, 1);
+  } finally { db.close(); }
+});
+
+test('moved mail is count only and waits for a busy BB thread before confirming its archive', async t => {
+  const { f, deck, host, view, publish, submit, until, read } = await customReview(t);
+  const { revision } = await publish([action]);
+  const attempts = [];
+  host.archive = async (...args) => { attempts.push(args); return host.busy ? 'busy' : 'archived'; };
+  host.moved = true;
+  submit(revision, ['i0']);
+  await until(() => view().conversations[0]?.chatArchive === 'busy');
+  assert.equal(view().counts.moved, 1);
+  assert.equal(view().conversations[0].lane, null);
+  await deck.wake();
+  assert.equal(attempts.length, 1);
+  host.busy = false;
+  await until(() => view().conversations[0]?.chatArchive === 'archived');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(operationNames(f), []);
+  assert.ok(read({}).events.some(event => event.event === 'outcome' && event.state === 'moved'));
+});
+
+test('a moved chat archive with a lost reply recovers through BB read-back after restart', async t => {
+  const sessionId = randomUUID();
+  let state = { revision: 0, session: {
+    id: sessionId, mailbox: scope, folder: 'Screener', phase: 'clear', round: 1, discovery: { total: 1 },
+    cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 },
+    conversations: [{ conversationId: 'T1', emailIds: [], startingIds: ['M1'], status: 'moved',
+      round: 1, subject: 'Synthetic moved mail', threadId: 'thread', chatArchive: 'checking' }],
+  } };
+  const deck = decisionDeck({ read: () => structuredClone(state), save: next => { state = structuredClone(next); } }, {
+    matches: async (threadId, session, conversationId) => threadId === 'thread' && session === sessionId && conversationId === 'T1',
+    state: async () => ({ archived: true, busy: false, pending: [] }),
+    archive: () => assert.fail('Review must reconcile an uncertain archive without replaying it'),
+    diagnose: () => {},
+  });
+  t.after(() => deck.dispose());
+  await deck.wake();
+  const row = deck.view().session.conversations[0];
+  assert.equal(row.chatArchive, 'archived');
+  assert.equal(row.lane, null);
+  assert.equal(deck.view().session.counts.moved, 1);
+});
+
+test('a restarted contact write preserves the confirmed action and the interrupted step', async t => {
+  const sessionId = randomUUID();
+  const requestId = randomUUID();
+  let state = { revision: 0, session: {
+    id: sessionId, mailbox: scope, folder: 'Screener', phase: 'active', round: 1,
+    discovery: { total: 1, slots: [], skim: [], skimOffset: 0 },
+    cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 },
+    conversations: [{ conversationId: 'T1', threadId: 'thread', subject: 'Synthetic invoice',
+      emailIds: ['M1'], status: 'applying', round: 1, apply: { requestId, selected: ['i0', 'i1'], queuedAt: 1, started: true,
+        progress: { current: 'i1', items: [
+          { id: 'i0', label: 'Add GTD action', type: 'action', status: 'done', sentence: 'Added the action.' },
+          { id: 'i1', label: 'Save contact', type: 'contact', status: 'not_run', sentence: 'Not run.' },
+        ] } } }],
+  } };
+  const deck = decisionDeck({ read: () => structuredClone(state), save: next => { state = structuredClone(next); } }, {
+    review: { execute: () => assert.fail('An interrupted write must never replay') }, diagnose: () => {},
+  });
+  t.after(() => deck.dispose());
+  await deck.wake();
+  const row = deck.view().session.conversations[0];
+  assert.equal(row.lane, 'applying');
+  assert.equal(row.result.archiveState, 'not_run');
+  assert.equal(row.result.items[0].status, 'done');
+  assert.match(row.attention.reason, /Save contact was interrupted/);
+  assert.equal(row.attention.nextStep, 'Check Fastmail Contacts before trying again.');
 });
 
 test('switching reviews preserves an archive hold and records later follow-up without writing mail', async t => {
@@ -925,7 +1102,7 @@ test('a completed follow-up cannot release the archive after the approved GTD ac
   await until(() => view().conversations[0]?.result?.archiveHeld);
   f.notes.get(project.id)[0].text = 'Unrelated change';
   await deck.completeFollowUp('thread', sessionId, 'T1', revision, pending.id);
-  await until(() => view().conversations[0]?.result?.sentence === 'The archive could not be confirmed. Check Fastmail.');
+  await until(() => view().conversations[0]?.result?.sentence.startsWith('The action changed before archiving.'));
   assert.deepEqual(operationNames(f), ['changeNoteAction']);
   assert.equal(view().conversations[0].result.archiveHeld, true);
 });
@@ -1139,7 +1316,7 @@ test('correspondence failures retain bounded boundary codes and the original ope
   });
 });
 
-test('Mark done records owner completion only after the exact BB archive is verified', async t => {
+test('Mark done records manual handling independently of BB archive and preserves original effects', async t => {
   const { f, deck, host, diagnostics, view, publish, submit, until, read, sessionId } = await customReview(t);
   correspondence(f);
   f.extra.addCorrespondence = input => {
@@ -1154,29 +1331,19 @@ test('Mark done records owner completion only after the exact BB archive is veri
   assert.equal(before.result.archiveState, 'not_run');
   const mark = { sessionId, conversationId: 'T1', resultKey: before.markDoneKey };
   const originalEvents = read({ limit: 100 }).events;
-  const attempts = [];
-  host.archive = async (...args) => {
-    attempts.push(args);
-    if (attempts.length === 1) return 'busy';
-    if (attempts.length === 2) throw new Error('PRIVATE-SYNTHETIC-BB-ERROR');
-    return 'archived';
-  };
+  host.archive = async () => assert.fail('Mark done leaves the BB conversation open');
   await assert.rejects(deck.markDone({ ...mark, resultKey: '0'.repeat(64) }), /result changed/);
   await assert.rejects(deck.markDone({ ...mark, sessionId: randomUUID() }), /review changed/);
-  assert.equal(attempts.length, 0);
-  assert.equal((await deck.markDone(mark)).outcome, 'busy');
-  assert.equal((await deck.markDone(mark)).outcome, 'unconfirmed');
-  assert.deepEqual(view().conversations[0], before);
-  assert.deepEqual(read({ limit: 100 }).events, originalEvents);
-  assert.deepEqual(diagnostics, [['review_thread_archive', 'unconfirmed']]);
   const [success, repeat] = await Promise.all([deck.markDone(mark), deck.markDone(mark)]);
   assert.deepEqual(success, repeat);
-  assert.equal(success.outcome, 'archived');
-  await deck.markDone(mark);
-  assert.deepEqual(attempts, Array(3).fill(['thread', sessionId, 'T1']));
+  assert.equal(success.outcome, 'done');
+  assert.equal((await deck.markDone(mark)).outcome, 'done');
+  assert.deepEqual(diagnostics, []);
   const done = view().conversations[0];
   assert.equal(done.status, 'done');
   assert.equal(done.markDoneKey, undefined);
+  assert.equal(done.lane, 'done');
+  assert.match(done.archiveResultKey, /^[a-f0-9]{64}$/);
   assert.deepEqual(done.result, { ...before.result, status: 'done', markedDoneAt: done.result.markedDoneAt });
   assert.ok(done.result.markedDoneAt);
   const events = read({ limit: 100 }).events;
@@ -1200,6 +1367,9 @@ test('archiving a result preserves its original outcomes and coalesces exact ret
   const card = await publish([{ type: 'correspondence', project }]);
   submit(card.revision, ['i0']);
   await until(() => view().phase === 'clear');
+  const needs = view().conversations[0];
+  assert.equal(needs.archiveResultKey, undefined);
+  await deck.markDone({ sessionId, conversationId: 'T1', resultKey: needs.markDoneKey });
   const before = view().conversations[0];
   const { counts } = view();
   const input = { sessionId, conversationId: 'T1', resultKey: before.archiveResultKey };
@@ -1221,7 +1391,6 @@ test('archiving a result preserves its original outcomes and coalesces exact ret
   assert.deepEqual(diagnostics, [['review_thread_archive', 'dependent'], ['review_thread_archive', 'unconfirmed']]);
   const first = deck.archiveResult(input);
   const repeat = deck.archiveResult(input);
-  assert.equal((await deck.markDone({ ...input, resultKey: before.markDoneKey })).outcome, 'busy');
   for (const result of await Promise.all([first, repeat, deck.archiveResult(input)]))
     assert.equal(result.outcome, 'archived');
   assert.equal((await deck.archiveResult(input)).outcome, 'archived');
@@ -1230,28 +1399,36 @@ test('archiving a result preserves its original outcomes and coalesces exact ret
   assert.equal(after.resultArchived, true);
   assert.equal(after.archiveResultKey, undefined);
   assert.equal(after.markDoneKey, undefined);
-  assert.equal(after.status, 'needs_you');
+  assert.equal(after.status, 'done');
+  assert.equal(after.lane, null);
+  assert.equal(after.chatArchive, 'archived');
   assert.deepEqual(after.result, before.result);
   assert.deepEqual(view().counts, counts);
   const history = read({ limit: 100 }).events;
-  assert.deepEqual(history.slice(0, -1), events);
-  assert.equal(history.at(-1).event, 'result_archived');
-  assert.equal(history.at(-1).state, 'needs_you');
-  assert.equal(history.at(-1).archiveState, 'not_run');
+  assert.deepEqual(history.slice(0, -2), events);
+  const archived = history.at(-2);
+  assert.equal(archived.event, 'result_archived');
+  assert.equal(archived.state, 'done');
+  assert.equal(archived.archiveState, 'not_run');
+  assert.equal(history.at(-1).event, 'chat_archive');
   assert.deepEqual(operationNames(f), ['addCorrespondence']);
   await deck.start(scope);
   await until(() => view().phase === 'clear');
   assert.deepEqual(view().conversations[0], after);
 });
 
-test('results without a BB conversation archive individually while preserving counts', async t => {
+test('threadless Done entries archive and legacy hidden results stay count only', async t => {
   const sessionId = randomUUID();
   let state = { revision: 0, session: {
     id: sessionId, mailbox: scope, folder: 'Screener', phase: 'clear', round: 1, discovery: { total: 1 },
     cleanup: { archived: 2, archives: [
-      { emailId: 'M2', subject: 'Synthetic pitch' }, { emailId: 'M3', subject: 'Other pitch' },
+      { emailId: 'M2', subject: 'Synthetic pitch', resultArchived: true }, { emailId: 'M3', subject: 'Other pitch' },
     ], ambiguous: 0, blocked: 0, uncertain: 0 },
-    conversations: [{ conversationId: 'T1', emailIds: [], startingIds: ['M1'], status: 'moved', round: 1, subject: 'Synthetic moved mail' }],
+    conversations: [
+      { conversationId: 'T1', emailIds: ['M1'], status: 'done', round: 1, subject: 'Handled manually' },
+      { conversationId: 'T2', emailIds: [], startingIds: ['M2'], status: 'moved', round: 1, subject: 'Moved mail', resultArchived: true },
+      { conversationId: 'T3', emailIds: ['M3'], status: 'needs_you', round: 1, subject: 'Legacy hidden failure', resultArchived: true },
+    ],
   } };
   const db = new DatabaseSync(':memory:');
   db.exec(historyMigration);
@@ -1265,13 +1442,13 @@ test('results without a BB conversation archive individually while preserving co
   const before = deck.view().session;
   const results = [
     { sessionId, conversationId: 'T1', resultKey: before.conversations[0].archiveResultKey },
-    { sessionId, emailId: 'M2', resultKey: before.cleanup.archives[0].archiveResultKey },
   ];
   for (const input of results) {
     assert.equal((await deck.archiveResult(input)).outcome, 'archived');
     assert.equal((await deck.archiveResult(input)).outcome, 'archived');
   }
   const after = deck.view().session;
+  assert.deepEqual(after.conversations.map(row => row.lane), [null, null, null]);
   assert.equal(after.conversations[0].resultArchived, true);
   assert.equal(after.cleanup.archives[0].resultArchived, true);
   assert.deepEqual(after.cleanup.archives[1], before.cleanup.archives[1]);
@@ -1279,7 +1456,7 @@ test('results without a BB conversation archive individually while preserving co
   assert.deepEqual(after.counts, before.counts);
   const archived = history.read({ sessionId, limit: 100 }).events.filter(event => event.event === 'result_archived');
   assert.deepEqual(archived.map(({ state, archiveState, messageIds }) => [state, archiveState, messageIds]),
-    [['moved', undefined, ['M1']], ['done', 'confirmed', ['M2']]]);
+    [['done', 'confirmed', ['M2']], ['moved', undefined, ['M2']], ['needs_you', undefined, ['M3']], ['done', undefined, ['M1']]]);
 });
 
 for (const busy of [false, true]) test(`a correspondence failure reopens with a new action after ${busy ? 'a busy write check' : 'receipt settlement'}`, async t => {

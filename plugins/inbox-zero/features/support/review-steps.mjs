@@ -44,7 +44,7 @@ function setup(world) {
       execute: async (target, _current, selected) => {
         await world.hold.promise;
         world.writes.push({ emailIds: target.emailIds, rows: selected.map(row => row.type) });
-        return { result: { status: 'done', sentence: 'Added the GTD action and archived 2 emails.',
+        return { result: { status: 'done', archiveState: 'confirmed', sentence: 'Added the GTD action and archived 2 emails.',
           items: selected.map(row => ({ id: row.id, label: row.label, status: 'done', sentence: 'Added to Race.' })) } };
       },
     },
@@ -116,6 +116,7 @@ Then('exactly three email threads have started preparing', function () {
   assert.deepEqual([...this.threads.keys()], ['Treceipt', 'Tnewsletter', 'Tschool']);
   assert.ok(['Treceipt', 'Tnewsletter', 'Tschool'].every(id => row(this, id).status === 'preparing'));
   assert.deepEqual(session(this).counts, { total: 4, finished: 0, automatic: 0, moved: 0, complete: true });
+  assert.equal(row(this, 'Tagm').lane, 'up_next');
 });
 When('the race receipt and club newsletter cards are ready', async function () { await ready(this, 'Treceipt', 'Tnewsletter'); });
 Then('the race receipt is current', function () { assert.equal(session(this).current, 'Treceipt'); });
@@ -125,7 +126,8 @@ When('I apply the race receipt checklist with its recommended rows', async funct
 });
 Then('the club newsletter is current before the first write runs', function () {
   assert.equal(this.afterFirst.session.current, 'Tnewsletter');
-  assert.equal(row(this, 'Treceipt').status, 'applying');
+  assert.equal(row(this, 'Treceipt').lane, 'applying');
+  assert.equal(session(this).attentionCount, 0);
   assert.deepEqual(this.writes, []);
 });
 Then('the club AGM starts preparing', function () { assert.ok(this.threads.has('Tagm')); });
@@ -141,7 +143,18 @@ Then('the receipt result shows each row as done and the email as archived', func
   assert.match(result.sentence, /archived 2 emails/);
   assert.equal(session(this).counts.finished, 1);
 });
-Then('the receipt thread is archived', function () { assert.deepEqual(this.archivedThreads, ['thread-Treceipt']); });
+When('I archive the receipt from Done', async function () {
+  const receipt = row(this, 'Treceipt');
+  assert.equal(receipt.lane, 'done');
+  assert.deepEqual(this.archivedThreads, []);
+  const result = await this.deck.archiveResult({ sessionId: session(this).id, conversationId: receipt.conversationId, resultKey: receipt.archiveResultKey });
+  assert.equal(result.outcome, 'archived');
+});
+Then('the receipt thread is archived and the entry leaves the board', function () {
+  assert.deepEqual(this.archivedThreads, ['thread-Treceipt']);
+  assert.equal(row(this, 'Treceipt').lane, null);
+  assert.equal(row(this, 'Treceipt').result.archiveState, 'confirmed');
+});
 When("the receipt thread revises its checklist at the owner's request", async function () {
   this.old = approval(this, 'Treceipt');
   await this.deck.revise('thread-Treceipt', { inboxReviewSession: session(this).id, inboxReviewConversation: 'Treceipt' },
@@ -176,5 +189,20 @@ Then('the prepared threads are recovered by metadata without duplicates', functi
   assert.doesNotMatch(JSON.stringify(this.warnings), /synthetic-secret/);
 });
 When('the newsletter preparation finishes before the receipt', async function () { await ready(this, 'Tnewsletter'); });
-Then('no card is shown yet', function () { assert.equal(session(this).current, null); });
+Then('no card is shown yet', function () {
+  assert.equal(session(this).current, null);
+  assert.equal(row(this, 'Tnewsletter').lane, 'preparing');
+  assert.equal(row(this, 'Tnewsletter').status, 'ready');
+});
 When('the receipt preparation finishes', async function () { await ready(this, 'Treceipt'); });
+
+When('I skip the receipt', async function () {
+  this.deck.skip({ sessionId: session(this).id, conversationId: 'Treceipt' });
+  await settle(this);
+});
+Then('the newsletter is current and the receipt is last', function () {
+  assert.equal(session(this).current, 'Tnewsletter');
+  assert.equal(session(this).conversations.at(-1).conversationId, 'Treceipt');
+  assert.equal(row(this, 'Treceipt').lane, 'preparing');
+  assert.deepEqual(this.writes, []);
+});

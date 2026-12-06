@@ -13,7 +13,8 @@ Feature: Inbox Zero Review
     And the club AGM starts preparing
     When the receipt write finishes
     Then the receipt result shows each row as done and the email as archived
-    And the receipt thread is archived
+    When I archive the receipt from Done
+    Then the receipt thread is archived and the entry leaves the board
 
   Scenario: Questions and changes stay in the email's thread
     Given a ready review
@@ -35,3 +36,8 @@ Feature: Inbox Zero Review
     Then no card is shown yet
     When the receipt preparation finishes
     Then the race receipt is current
+
+  Scenario: Skip sends the current decision to the back of the queue
+    Given a ready review
+    When I skip the receipt
+    Then the newsletter is current and the receipt is last

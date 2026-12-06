@@ -141,6 +141,13 @@ export const actionDisplay = z.object({
 });
 export type ActionDisplay = z.infer<typeof actionDisplay>;
 export const itemStatus = z.enum(['done', 'needs_you', 'not_run', 'pending']);
+const followUpBinding = { revision: id, rowId: customId };
+const followUpSummary = z.string().trim().min(1).max(400);
+export const followUpReport = z.discriminatedUnion('outcome', [
+  z.strictObject({ ...followUpBinding, outcome: z.literal('done'), summary: followUpSummary }),
+  z.strictObject({ ...followUpBinding, outcome: z.enum(['needs_you', 'unconfirmed']), summary: followUpSummary, nextStep: followUpSummary }),
+]);
+export type FollowUpReport = z.infer<typeof followUpReport>;
 const preparedItem = z.object({
   id: checklistId, type: z.string(), label: z.string().max(300), detail: z.string().max(1200),
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
@@ -150,13 +157,19 @@ const preparedItem = z.object({
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
-  items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400), diagnostic: correspondenceDiagnostic.optional() })),
+  items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400),
+    nextStep: followUpSummary.optional(), followUpOutcome: z.enum(['done', 'needs_you', 'unconfirmed']).optional(),
+    diagnostic: correspondenceDiagnostic.optional() })),
   archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run']).optional(),
   automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
   markedDoneAt: z.number().int().positive().optional(),
 });
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
+  lane: z.enum(['up_next', 'preparing', 'now', 'applying', 'done']).nullable(),
+  work: z.enum(['queued', 'running', 'follow_up', 'archive']).optional(),
+  attention: z.object({ reason: z.string(), nextStep: z.string() }).optional(),
+  chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   markDoneKey: z.hash('sha256').optional(),
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
@@ -179,6 +192,7 @@ const view = z.object({
     phase: z.enum(['active', 'switching', 'clear']),
     parentThreadId: z.string().optional(),
     current: mailId.nullable(),
+    attentionCount: z.number().int().nonnegative(),
     counts: z.object({ total: z.number().int().nonnegative(), finished: z.number().int().nonnegative(),
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
     discovery: z.enum(['loading', 'retrying', 'verified']),
@@ -211,7 +225,7 @@ export const deckRpc = {
   deckRefresh: { input: refresh, output: view },
   deckMarkDone: {
     input: skip.extend({ resultKey }),
-    output: resultArchiveOutput,
+    output: z.object({ view, outcome: z.literal('done') }),
   },
   deckArchiveResult: {
     input: z.union([skip.extend({ resultKey }), z.strictObject({ sessionId: id, emailId: mailId, resultKey })]),

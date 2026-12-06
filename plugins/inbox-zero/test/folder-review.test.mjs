@@ -239,12 +239,12 @@ test('rolling screening recovers after restart and preserves verified archives',
   assert.equal(h.threads.size, 0);
   await h.restart();
   await h.until(() => h.threads.has('T1') && h.view().cleanup.archived === 1);
-  const [{ archiveResultKey, ...archive }] = h.view().cleanup.archives;
-  assert.match(archiveResultKey, /^[a-f0-9]{64}$/);
+  const [archive] = h.view().cleanup.archives;
   assert.deepEqual(archive, { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' });
   const automatic = h.view().conversations.find(row => row.conversationId === 'T2');
   assert.equal(automatic.status, 'done');
   assert.equal(automatic.result.automatic, 'Synthetic rule');
+  assert.equal(automatic.lane, null);
   assert.equal(h.threads.has('T2'), false);
   await h.ready();
   assert.equal(h.view().current, 'T1');
