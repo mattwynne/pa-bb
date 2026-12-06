@@ -34,6 +34,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(self.manifest["ripgrep"]["version"], "14.1.0")
         self.assertEqual(self.manifest["packages"], [
             "build-essential", "libgtk-3-0t64", "ca-certificates", "unzip", "util-linux", "ripgrep=14.1.0-1",
+            "poppler-utils", "tesseract-ocr", "tesseract-ocr-eng",
         ])
 
     def test_archive_and_binary_are_independently_pinned(self):

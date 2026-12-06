@@ -27,7 +27,8 @@ RUN set -eu; \
     test "$(dpkg --print-architecture)" = amd64; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      bubblewrap build-essential ca-certificates curl git libatomic1 python3 tini unzip util-linux; \
+      bubblewrap build-essential ca-certificates curl git libatomic1 poppler-utils python3 \
+      tesseract-ocr tesseract-ocr-eng tini unzip util-linux; \
     mkdir -p /etc/apt/keyrings; \
     curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o /etc/apt/keyrings/google-chrome.asc; \
     echo "$CHROME_KEY_SHA256  /etc/apt/keyrings/google-chrome.asc" | sha256sum -c -; \

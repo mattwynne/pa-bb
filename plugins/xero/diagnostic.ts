@@ -1,4 +1,4 @@
-export type Category = 'configuration' | 'disconnected' | 'oauth_state' | 'authorization' | 'scope_required' | 'transport' | 'rate_limit' | 'provider_rejection' | 'provider_result' | 'response_invalid' | 'tenant_required' | 'connection_changed' | 'input' | 'verification' | 'storage' | 'unknown';
+export type Category = 'configuration' | 'disconnected' | 'oauth_state' | 'authorization' | 'scope_required' | 'transport' | 'rate_limit' | 'provider_rejection' | 'provider_result' | 'response_invalid' | 'tenant_required' | 'connection_changed' | 'input' | 'verification' | 'storage' | 'ocr_limit' | 'ocr_timeout' | 'ocr_cancelled' | 'ocr_failed' | 'unknown';
 export class XeroError extends Error {
   readonly category: Category;
   readonly stage: string;

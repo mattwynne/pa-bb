@@ -89,7 +89,7 @@ The focused helpers provide additional checks:
 - Read back correction history and verify focused attachment uploads by name and byte length. That is not a cryptographic verification of provider-stored contents.
 - Produce labelled evidence PDFs in current thread storage: a copy of an email receipt (headers, Message-ID, text and a provenance note naming the provider, mailbox, message and read tool) or statement-line support from an imported capture row with a user-confirmed business purpose. Each PDF's text is read back with an independent parser before it is saved, and it can be uploaded to an exact supplier bill with the same filename and length check. The email copy is made from text the assistant read with a connected mail tool; it is not the provider's original message file, and says so.
 - Look up candidate bank transactions, bills or invoices of any status, and payments for one statement line, as a read-only duplicate check with stated coverage.
-- Read the text layer of a PDF in current thread storage. PDF rendering and text extraction use lockfile-pinned npm packages bundled into the plugin, not system tools; there is no OCR.
+- Read a PDF's text layer in current thread storage with `xero_extract_pdf_text`. For an image-only scan or a PNG or JPEG receipt, use `xero_ocr_evidence`. Both reads are local and available without a Xero connection.
 - Queue Xero calls beyond four in flight per organisation, below Xero's concurrency limit. This does not pace the per-minute limit; avoid large bursts.
 
 **Those helper defaults are not limits on the general API.** It can send invoices, create/update contacts, enable payment accounts, use other supported invoice statuses, and record cross-currency payments with full provider fields. It sends the requested payload unchanged and does **not** inherit the helpers' automatic exchange-rate, duplicate or financial read-back checks. Read the bundled [Xero skill](skills/xero/SKILL.md), verify the source and current record, preserve untouched financial fields, and read back consequential changes. For cross-currency payments, distinguish bill-currency `Amount` from bank-currency `BankAmount`; use the [manual handoff](references/cross-currency-payments.md) when recording is not authorized or the provider behavior is unclear.
@@ -111,6 +111,10 @@ Client secrets use BB's protected settings. Login tokens and hashed short-lived 
 
 ## Development and verification
 
+OCR uses `pdfinfo` and `pdftoppm` from `poppler-utils` for scans and Tesseract with `tesseract-ocr-eng` for recognition. Docker and Ansible provision these packages. On other installations the BB server needs the corresponding binaries on its PATH and the English model in Tesseract's system data directory. Missing dependencies return `ocr_unavailable`.
+
+OCR reads a regular file of up to 20 MiB from the current thread. It processes up to five PDF pages starting at page 1 (three by default), rasterizes each with a 2,400-pixel longest edge, and accepts images up to 4,096 pixels per edge and 12 megapixels. The OCR subprocesses share a 30-second deadline. The result reports page coverage, up to 6,000 characters, and the source format, SHA-256, OCR engine and language. Each page includes the mean Tesseract word score when available. Confirm quantities and amounts against the original regardless of the score.
+
 ```sh
 npm ci --prefix plugins/xero
 npm --prefix plugins/xero test
@@ -122,5 +126,7 @@ node scripts/sync-connection-ui.mjs --check
 ```
 
 Generated-data tests exercise routing for all 485 catalog operations, uploads/downloads, full-field writes, XML/raw routes, grant changes, tenant selection, partial results and safe diagnostics. Host tests run built handlers through the public SDK, including migration/state preservation, capture provenance, pagination, duplicate imports, disconnect races and storage/provider diagnostics. Browser tests execute the built handler’s bookmarklet on isolated page fixtures with network/credential/control-access guards. Rendered tests use disposable stock BB and a test-only fake provider at desktop/narrow widths with keyboard checks. Optional `BB_REVIEW_REFERENCE_PLUGIN` points to a Fastmail checkout for rendered comparison; `BB_REVIEW_ARTIFACTS` saves private local screenshots. Catalog generation is a separate reviewed development task documented in [coverage notes](references/coverage.md); installation/runtime needs neither Python nor an upstream checkout.
+
+The unit suite includes real OCR tests with generated scan and receipt fixtures. Set `XERO_REQUIRE_OCR=1` to require the OCR runtime and fail the suite if a dependency is missing.
 
 **Verification limit:** no live Xero DOM variant, OAuth grant, provider read, report, upload, financial write, payroll, practice or partner operation has been verified for this plugin. Synthetic routing proves neither provider acceptance nor business outcomes. Connect the intended account and verify a harmless read before relying on it. Never perform a financial write merely to smoke-test deployment.

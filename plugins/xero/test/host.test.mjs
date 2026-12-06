@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import plugin from '../dist/server.js';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // Synthetic public SDK fixtures only. No real account, credentials or Xero calls.
@@ -37,12 +37,12 @@ test('stock BB settings, protected client secret, OAuth callback and actual orga
   try {
     assert.equal(w.calls.length, 0); assert.equal((await w.rpc('status')).connected, false);
     assert.equal((await w.rpc('status')).redirectUri, 'https://bb.example/api/v1/plugins/xero/http/callback');
-    assert.deepEqual((await w.selected()).tools.map(t => t.name), ['xero_list_policy_vaults', 'xero_reconciliation_policy', 'xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_extract_pdf_text']);
+    assert.deepEqual((await w.selected()).tools.map(t => t.name), ['xero_list_policy_vaults', 'xero_reconciliation_policy', 'xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_extract_pdf_text', 'xero_ocr_evidence']);
     const response = await w.connect(); assert.equal(response.status, 303); assert.equal(response.headers.get('location'), '/settings/plugins/xero');
     assert.equal(response.headers.get('cache-control'), 'no-store'); assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
     const status = await w.rpc('status'); assert.equal(status.connected, true); assert.equal(status.organisations[0].tenantName, 'Example organisation');
     assert.equal(status.organisations[0].checkedAt, null); assert.doesNotMatch(JSON.stringify(status), /SECRET/);
-    assert.equal((await w.selected()).tools.length, 21); assert.deepEqual((await w.selected()).skills.map(s => s.name ?? s), ['xero', 'xero-reconciliation']);
+    assert.equal((await w.selected()).tools.length, 22); assert.deepEqual((await w.selected()).skills.map(s => s.name ?? s), ['xero', 'xero-reconciliation']);
     await w.rpc('check', { tenantId: TENANT }); assert.ok((await w.rpc('status')).organisations[0].checkedAt);
     assert.equal(w.calls.at(-1).init.method, 'GET');
   } finally { await w.close(); }
@@ -340,4 +340,50 @@ test('evidence and PDF text tools run through the built handler with thread stor
     assert.match(logs, /Xero pdf_extract input/); assert.match(logs, /Xero accounting_read transport/);
     assert.doesNotMatch(logs, /PRIVATE|SECRET|acme\.example|books@example|xero-host-/);
   } finally { await w.close(); await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+});
+
+test('built OCR tool confines local reads and logs only fixed failure categories', async t => {
+  const fixture = await mkdtemp(join(tmpdir(), 'xero-host-ocr-'));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const root = join(fixture, 'current'), outside = join(fixture, 'other'), bin = join(fixture, 'bin');
+  await Promise.all([mkdir(root), mkdir(outside), mkdir(bin)]);
+  const w = await world(undefined, undefined, { sdk: { system: { config: async () => ({ primaryHostId: 'host-fixture' }) },
+    threads: { storageLocation: async () => ({ hostId: 'host-fixture', storageRootPath: root }) } } });
+  t.after(() => w.close());
+  const call = filePath => w.host.harness.behavior.callAgentTool('xero_ocr_evidence', { filePath });
+  const png = Buffer.from('89504e470d0a1a0a0000000d494844520000006400000064080000000000000000', 'hex');
+  const receipt = join(root, 'PRIVATE_SOURCE ; receipt.png'), otherReceipt = join(outside, 'PRIVATE_OTHER.png');
+  await Promise.all([writeFile(receipt, png), writeFile(otherReceipt, png)]);
+  const symbolic = join(root, 'symlink.png'), hard = join(root, 'hardlink.png');
+  await symlink(otherReceipt, symbolic);
+  await link(otherReceipt, hard);
+  const huge = join(root, 'huge.png');
+  await writeFile(huge, png);
+  await truncate(huge, 20 * 1024 * 1024 + 1);
+  for (const file of [otherReceipt, symbolic, hard, huge, root]) {
+    const rejected = await call(file);
+    assert.equal(rejected.isError, true);
+    assert.doesNotMatch(rejected.content[0].text, /PRIVATE|xero-host-ocr/);
+  }
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = bin;
+    const unavailable = JSON.parse((await call(receipt)).content[0].text);
+    assert.equal(unavailable.status, 'ocr_unavailable');
+    assert.equal(unavailable.reason, 'tesseract_missing');
+    await writeFile(join(bin, 'tesseract'), '#!' + process.execPath + '\n' +
+      'console.error("SECRET_NATIVE PRIVATE_OCR_CONTENT"); process.exit(1)', { mode: 0o700 });
+    const failure = await call(receipt);
+    assert.equal(failure.isError, true);
+    assert.doesNotMatch(failure.content[0].text, /SECRET|PRIVATE|xero-host-ocr/);
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
+  const logs = JSON.stringify(w.host.harness.inspection.logEntries);
+  assert.match(logs, /Xero file_transfer input/);
+  assert.match(logs, /Xero evidence_ocr tesseract_missing/);
+  assert.match(logs, /Xero evidence_ocr ocr_failed/);
+  assert.doesNotMatch(logs, /SECRET|PRIVATE|xero-host-ocr/);
+  assert.equal(w.calls.length, 0);
 });

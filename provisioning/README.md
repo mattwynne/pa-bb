@@ -29,6 +29,7 @@ x86_64 Linux**, with:
 - Stock rclone **1.76.0**, pinned official archive and extracted-binary SHA-256,
   installed root-owned at `/usr/local/bin/rclone`.
 - Stock ripgrep **14.1.0**, pinned Ubuntu package `ripgrep=14.1.0-1`.
+- Poppler (`poppler-utils`) and Tesseract (`tesseract-ocr` with `tesseract-ocr-eng`) for local Xero receipt OCR. The Debian-based Docker image installs the same packages from its own distribution repositories.
 - GTK 3 for Obsidian Desktop. The BB service user needs executable, persistent
   plugin storage, outbound HTTPS to GitHub release downloads on first use, and
   permission to create Chromium's unprivileged user namespace. Check the host's

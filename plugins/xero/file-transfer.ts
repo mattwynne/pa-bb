@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { open, lstat, mkdir, unlink, rmdir } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { open, lstat, mkdir, unlink, rmdir, realpath } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { XeroError } from './diagnostic.ts';
 export const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
@@ -9,12 +9,31 @@ export function fileName(value: string) {
   if (!value || value !== basename(value) || value === '.' || value === '..' || /[\\/\x00-\x1f\x7f]/.test(value) || Buffer.byteLength(value) > 240) failed('Use a plain filename, not a path or a name containing control characters.');
   return value;
 }
-export async function readUpload(path: string) {
+async function threadFilePath(root: string, path: string) {
+  const resolved = await realpath(path);
+  const local = relative(root, resolved);
+  if (!local || local === '..' || local.startsWith('..' + sep) || isAbsolute(local))
+    failed('Use a file saved in this thread’s BB-server storage.');
+  return resolved;
+}
+export async function readUpload(path: string, threadRoot?: string) {
   let file;
   try {
+    const root = threadRoot === undefined ? undefined : await realpath(threadRoot);
+    if (root !== undefined) {
+      if (!isAbsolute(path)) failed('Use the exact absolute path in this thread’s BB-server storage.');
+      await threadFilePath(root, path);
+    }
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = await file.stat();
     if (!stat.isFile() || stat.size < 0 || stat.size > MAX_TRANSFER_BYTES) failed('Use a regular source file on the BB server of at most 20 MiB. Symlinks are not accepted.');
+    if (root !== undefined) {
+      // Linux can check the opened descriptor's target even if a path component changed during open.
+      const openedPath = process.platform === 'linux' ? '/proc/self/fd/' + file.fd : path;
+      const current = await lstat(await threadFilePath(root, openedPath));
+      if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino || stat.nlink !== 1 || current.nlink !== 1)
+        failed('Use a regular file in this thread’s BB-server storage with no other hard links.');
+    }
     const buffer = Buffer.alloc(stat.size + 1); let offset = 0;
     while (offset < buffer.length) { const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset); if (!bytesRead) break; offset += bytesRead; }
     if (offset !== stat.size) failed('The source file changed while it was read. Verify it and try again.');

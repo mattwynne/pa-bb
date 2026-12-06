@@ -62,6 +62,16 @@ class DockerfileTests(unittest.TestCase):
                     else:
                         self.assertIn(package, docker_packages, f'Ansible prerequisite in {path.name}')
 
+    def test_xero_ocr_packages_are_in_docker_and_ansible(self):
+        ocr_packages = {'poppler-utils', 'tesseract-ocr', 'tesseract-ocr-eng'}
+        manifest = (ROLES / 'pa_bb_host_dependencies/vars/main.yml').read_text()
+        host_packages = set(re.findall(r'^    - ([a-z0-9.+-]+)$', manifest, re.MULTILINE))
+        unfolded = DOCKERFILE.replace('\\\n', '')
+        installs = re.findall(r'apt-get install -y --no-install-recommends\s+([^;]+);', unfolded)
+        docker_packages = {name for command in installs for name in command.split()}
+        self.assertEqual(ocr_packages - host_packages, set(), 'Ansible OCR packages')
+        self.assertEqual(ocr_packages - docker_packages, set(), 'Docker OCR packages')
+
     def test_codex_sandbox_prerequisite_matches_ansible_and_runs_as_bb(self):
         sandbox = (ROLES / 'pa_bb_runtime/tasks/codex-sandbox.yml').read_text()
         # This task deliberately uses a simple scalar package name, not a YAML

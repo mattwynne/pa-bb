@@ -4,6 +4,7 @@ import { createConnection, type Session, type Pending, type Store } from './conn
 import { createAccounting, id, invoiceFields, expectedTotals } from './accounting.ts';
 import { createEvidence, createCandidateLookup, emailEvidenceInput, statementSupportInput, candidateInput } from './evidence.ts';
 import { extractPdfText } from './evidence-pdf.ts';
+import { ocrEvidence, OCR_MAX_PAGES } from './evidence-ocr.ts';
 import { readUpload } from './file-transfer.ts';
 import { realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
@@ -254,13 +255,23 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
       if (file.bytes.subarray(0, 5).toString() !== '%PDF-') throw new XeroError('input', 'pdf_extract', 'That file is not a PDF. Nothing was read.');
       return { fileName: file.name, sizeBytes: file.bytes.length, ...await extractPdfText(file.bytes, p) };
     });
-  bb.agents.configure(() => ({ tools: connection.connected() ? tools : ['xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_reconciliation_policy', 'xero_list_policy_vaults', 'xero_extract_pdf_text', ...(appStoreEnabled ? ['xero_request'] : [])], skills: ['xero', 'xero-reconciliation'],
+  tool('xero_ocr_evidence', 'Read an image-only PDF or PNG/JPEG receipt in current BB-server thread storage using local English OCR. Try xero_extract_pdf_text first for PDFs. Returns page text, coverage and input provenance, or ocr_unavailable when the runtime is missing. Confirm amounts against the original. Makes no Xero calls.',
+    z.object({ filePath: z.string().min(1).max(4096).describe('Exact absolute path of the file in current BB-server thread storage.'),
+      maxPages: z.number().int().min(1).max(OCR_MAX_PAGES).default(3).describe('Maximum PDF pages to OCR, starting on page 1.') }).strict(),
+    async (p, signal, ctx) => {
+      const root = await threadStorage(ctx.threadId, 'evidence_ocr', 'Nothing was read.');
+      const file = await readUpload(p.filePath, root);
+      const result = await ocrEvidence(file.bytes, p.maxPages, AbortSignal.any([signal, lifetime.signal]));
+      if (result.status === 'ocr_unavailable') bb.log.warn('Xero evidence_ocr ' + result.reason);
+      return { fileName: file.name, sizeBytes: file.bytes.length, ...result };
+    });
+  bb.agents.configure(() => ({ tools: connection.connected() ? tools : ['xero_list_tenants', 'xero_list_operations', 'xero_describe_operation', 'xero_read_schema', 'xero_reconciliation_policy', 'xero_list_policy_vaults', 'xero_extract_pdf_text', 'xero_ocr_evidence', ...(appStoreEnabled ? ['xero_request'] : [])], skills: ['xero', 'xero-reconciliation'],
     instructions: [
       'Prefer read-only Xero tools and choose the organisation explicitly. Discover operations and schemas with the catalog. All writes through the helpers or xero_request require an explicit user request. Additional scopes require owner-selected Configuration and Reconnect.',
       'For reconciliation sessions and bank-line email research, load the xero-reconciliation skill. If the configured private policy note records a standing batch authorization for the organisation, a reconciliation session proceeds under it within its stated scope; otherwise general reconciliation help starts with a read-only review. One explicit request or that standing authorization can authorize named batch actions within the selected organisation, accounts and period: bill creation as draft or AUTHORISED, approval, receipt or statement-support filing and exact source-email archiving. Carry that scope through follow-ups without per-line reconfirmation. Continue independent in-scope work when a line is blocked.',
       'Read the exact Obsidian reference from xero_reconciliation_policy if configured. Apply only the selected organisation’s accounting policy. User requests supply write authority. Ask about policy gaps only when they affect the next action. Keep bespoke policy in the private note.',
       'Use imported, dated bookmarklet captures for Bank Rec evidence; import bookmarklet JSON files found on the BB server with xero_import_bank_rec_capture rather than reading raw JSON. Accounting BankTransactions contain ledger records. Finance and Bank Feeds APIs require separate provider eligibility. Ask for a fresh per-account capture when needed and never sum overlapping snapshots.',
-      'Make Xero calls one or two at a time, not parallel bursts. Prefer the focused helpers over raw xero_request: xero_find_statement_line_candidates for duplicate checks, xero_create_invoice for bills, xero_attach_email_evidence and xero_attach_statement_support for labelled evidence PDFs, and xero_extract_pdf_text for PDF text. Do not write ad hoc PDF scripts. When a supplier receipt exists and policy prefers bills, prepare a bill rather than recommending Spend Money.',
+      'Make Xero calls one or two at a time, not parallel bursts. Prefer the focused helpers over raw xero_request: xero_find_statement_line_candidates for duplicate checks, xero_create_invoice for bills, and xero_attach_email_evidence and xero_attach_statement_support for labelled evidence PDFs. Read PDFs with xero_extract_pdf_text first. Use xero_ocr_evidence for image-only PDF scans and PNG or JPEG receipts, and confirm amounts against the original. Do not write ad hoc PDF scripts. When a supplier receipt exists and policy prefers bills, prepare a bill rather than recommending Spend Money.',
       'Verify current receipt evidence and check existing Xero records before creating a missing bill. Verify attachment metadata on the exact bill and its required status before authorized source-mail removal. Check exact intake membership afterward. Read back uncertain writes before considering a retry. Payment recording and final bank matching, including Reconcile, OK and Remove & Redo, stay with the user during this workflow.',
     ].join(' ') }));
 }

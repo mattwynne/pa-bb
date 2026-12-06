@@ -16,6 +16,9 @@ pa_bb_host_manifest:
     - unzip
     - util-linux
     - ripgrep=14.1.0-1
+    - poppler-utils
+    - tesseract-ocr
+    - tesseract-ocr-eng
   chrome:
     package: google-chrome-stable
     executable: /usr/bin/google-chrome-stable
