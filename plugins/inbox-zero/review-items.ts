@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { noteOperationId } from 'bb-plugin-gtd/note-operation-id';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { correspondenceDiagnostic, rpcFailure, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
@@ -240,7 +240,7 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
     switch (item.type) {
       case 'correspondence': {
         const reference = { source: item.project.source, id: item.project.id };
-        const operationId = randomUUID();
+        const operationId = noteOperationId();
         const stop = (stage: CorrespondenceDiagnostic['stage'], code: CorrespondenceDiagnostic['code'],
           sentence: string, outcome: CorrespondenceDiagnostic['outcome'] = 'unconfirmed'): never => {
           throw new Stop(sentence, false, { stage, code, operationId, outcome });

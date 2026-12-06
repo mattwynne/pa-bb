@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     "./action-text": "./action-text.tsx",
-    "./action-text-parser": "./core/action-text.ts"
+    "./action-text-parser": "./core/action-text.ts",
+    "./note-operation-id": "./core/operation-id.ts"
   },
   "engines": {
     "node": ">=22",

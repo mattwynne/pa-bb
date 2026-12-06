@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { plugin as gtdPlugin } from '../../gtd/server.ts';
+import { plugin as icloudPlugin } from '../server.ts';
+import { plugin as obsidianPlugin } from '../../obsidian/server.ts';
+import { emptyState } from '../core/ports.ts';
+import { RcloneProcess } from '../adapters/rclone-process.ts';
+import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
+
+export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrite = false } = {}) {
+  const directory = await mkdtemp('/tmp/pa-review-sync-');
+  const remote = join(directory, 'replica/Vault');
+  const note = '# Synthetic project\n';
+  const hosts = new Map();
+  const saves = [];
+  const commits = [];
+  let scan, releaseScan;
+  const rpc = (caller, destination, method, input, signal) => hosts.get(destination).harness.behavior.callRpc(method, input, {
+    experimental_caller: { kind: 'plugin', pluginId: caller },
+    signal,
+  });
+  const host = (id, settings) => {
+    const instance = createFakePluginHost({ pluginId: id, settings, sdk: { plugins: {
+      list: async () => ({ plugins: [...hosts.keys()].map(id => ({ id, enabled: true, status: 'running' })) }),
+      async callRpc(request) {
+        const { pluginId, method, input, signal, outputSchema } = request;
+        if (pluginId === 'fastmail') {
+          assert.equal(method, 'fastmailConversationStatus');
+          assert.deepEqual(input, { url: emailUrl });
+          return outputSchema.parse({ status: 'ok', unread: 0, sender: null, latestAt: null });
+        }
+        if (method === 'addSectionLink') {
+          saves.push(input);
+          if (rejectBeforeWrite) await writeFile(join(local, project.id), note + 'Concurrent edit.\n');
+        }
+        if (method === 'fileCommit') commits.push(input);
+        return outputSchema.parse(await rpc(id, pluginId, method, input, signal));
+      },
+    } } });
+    hosts.set(id, instance);
+    return instance;
+  };
+  const cloud = host('icloud');
+  const root = join(dirname(cloud.bb.storage.database().name), 'sync');
+  const local = join(root, 'mirrors', project.source);
+  const baseline = join(root, 'baselines', project.source);
+  const worker = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY);
+  t.after(async () => {
+    releaseScan?.();
+    try { await scan; } finally {
+      for (const { harness } of [...hosts.values()].reverse()) await harness.lifecycle.dispose();
+      await worker.stop();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  for (const folder of [local, baseline, join(remote, 'Life/Projects'), join(remote, 'Life/.obsidian')])
+    await mkdir(folder, { recursive: true });
+  await writeFile(join(remote, 'Life/.obsidian/app.json'), '{}');
+  await writeFile(join(remote, project.id), note);
+  const initial = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY);
+  try {
+    await initial.ensure();
+    await initial.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: join(directory, 'replica') }, opt: { nonInteractive: true } });
+    await initial.run([...syncArguments('icloud:Vault', local, baseline, false), '--resync']);
+    await writeFile(join(baseline, 'initialized'), '1', { mode: 0o600 });
+  } finally { await initial.stop(); }
+
+  const obsidian = host('obsidian', { desktopBinary: '/unused' });
+  const gtd = host('gtd', { vaultId: project.source + '/Life' });
+  let cloudState = { ...emptyState(), connected: true, mirrors: [{
+    id: project.source, folder: { id: 'VmF1bHQ', name: 'Vault', ancestors: [] }, enabled: true,
+    initialized: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null,
+  }] };
+  await icloudPlugin(cloud.bb, {
+    worker, repository: { load: async () => cloudState, save: async value => { cloudState = value; } },
+  });
+  let config = { revision: 1, vaultIds: [project.source], names: { [project.source]: 'Vault' } };
+  await obsidianPlugin(obsidian.bb, { repository: { load: async () => config, save: async value => { config = value; } } });
+  await gtdPlugin(gtd.bb);
+  const status = () => cloud.harness.behavior.callRpc('status', null);
+  assert.equal((await status()).mirrors[0].filesystem, 'ready');
+  return {
+    note, saves, commits, status,
+    gtd: (method, input, signal) => rpc('inbox-zero', 'gtd', method, input, signal),
+    evidence: operationId => rpc('gtd', 'obsidian', 'noteEvidence',
+      { vaultId: project.source, path: project.id, operationId, includeReceiptHash: true }),
+    logs: () => JSON.stringify(obsidian.harness.inspection.logEntries),
+    canonical: () => readFile(join(local, project.id), 'utf8'),
+    async logical() {
+      if (!scan) return this.canonical();
+      const read = await rpc('obsidian', 'icloud', 'fileRead',
+        { version: 1, revision: 1, mirrorId: project.source, path: project.id });
+      assert.ok(read.ok, JSON.stringify(read));
+      return Buffer.from(read.value.base64, 'base64').toString('utf8');
+    },
+    async holdScan() {
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      releaseScan = release.resolve;
+      const run = worker.run.bind(worker);
+      worker.run = async (...args) => {
+        if (args[0][0] === 'bisync') {
+          assert.ok(!args[0].includes('--resync'));
+          started.resolve();
+          await release.promise;
+        }
+        return run(...args);
+      };
+      scan = cloud.harness.behavior.runSchedule('selected-folder-sync');
+      await Promise.race([started.promise, scan.then(() => assert.fail('Ordinary scan exited before the barrier'))]);
+      assert.equal((await status()).mirrors[0].filesystem, 'guarded');
+    },
+  };
+}

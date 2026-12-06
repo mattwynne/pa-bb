@@ -22,6 +22,7 @@
   "scripts": {
     "build": "bb plugin build",
     "test": "cucumber-js --format progress && node --test test/*.test.mjs",
+    "test:sync": "PA_TEST_REVIEW_SYNC=1 ../icloud/node_modules/.bin/tsx --test --test-name-pattern 'approved project correspondence through iCloud sync' test/review.test.mjs",
     "typecheck": "tsc --noEmit && bb plugin types --check"
   },
   "dependencies": {

@@ -39,7 +39,9 @@ test('display Markdown shows People links as their written names and keeps other
 // Other plugins import these entry points. They must stay presentational.
 test('exported action text modules stay presentational', () => {
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { exports: Record<string, string> };
-  assert.deepEqual(Object.keys(manifest.exports).sort(), ['./action-text', './action-text-parser']);
+  const { './note-operation-id': operationId, ...actionTextExports } = manifest.exports;
+  assert.equal(operationId, './core/operation-id.ts');
+  assert.deepEqual(Object.keys(actionTextExports).sort(), ['./action-text', './action-text-parser']);
   const allowed = new Set(['react', '@get-bb/plugin-sdk/app']);
   const seen = new Set<string>();
   const visit = (file: string) => {
@@ -53,6 +55,6 @@ test('exported action text modules stay presentational', () => {
       } else assert.ok(allowed.has(specifier) && !file.endsWith('.ts'), `${relative(root, file)} imports ${specifier}`);
     }
   };
-  for (const entry of Object.values(manifest.exports)) visit(join(root, entry));
+  for (const entry of Object.values(actionTextExports)) visit(join(root, entry));
   assert.deepEqual([...seen].map(file => relative(root, file)).sort(), ['action-text.tsx', 'core/action-text.ts']);
 });

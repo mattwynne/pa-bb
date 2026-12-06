@@ -4,7 +4,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { historyInput, historyMigration, reviewHistory } from '../review-history.ts';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout } from 'node:timers/promises';
 import { decisionDeck } from '../deck.ts';
 import { deckRpc, proposal } from '../deck-contract.ts';
 import { reviewExecution } from '../review-execution.ts';
@@ -627,8 +627,11 @@ async function customReview(t, validateCustom, f = fixture()) {
   });
   t.after(async () => { await deck.dispose(); db.close(); });
   const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
-  const until = async condition => {
-    for (let attempt = 0; attempt < 30 && !condition(); attempt++) { await deck.wake(); await setImmediate(); }
+  const until = async (condition, interval = 0) => {
+    for (let attempt = 0; attempt < 30 && !condition(); attempt++) {
+      await deck.wake();
+      await (interval ? setTimeout(interval) : setImmediate());
+    }
     assert.ok(condition(), 'Review reached the expected state');
   };
   await deck.start(scope);
@@ -978,6 +981,93 @@ for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', '
     assert.equal(links.length, 1);
   });
 }
+
+test('approved project correspondence through iCloud sync', {
+  skip: process.env.PA_TEST_REVIEW_SYNC !== '1', timeout: 60_000,
+}, async t => {
+  const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
+  for (const scenario of ['ordinary scan', 'idle', 'changed before write']) await t.test(scenario, async subtest => {
+    const scanning = scenario === 'ordinary scan';
+    const rejected = scenario === 'changed before write';
+    const f = fixture();
+    const emailUrl = f.messages[0].url;
+    const vault = await reviewSyncFixture(subtest, project, emailUrl, { rejectBeforeWrite: rejected });
+    const { publish, submit, until, view } = await customReview(subtest, undefined, f);
+    const saveFinished = Promise.withResolvers();
+    const checkingLink = Promise.withResolvers();
+    const releaseReadBack = Promise.withResolvers();
+    const inspections = [];
+    let request, saveResult;
+    f.extra.addCorrespondence = async (input, signal) => {
+      request = input;
+      try {
+        saveResult = await vault.gtd('addCorrespondence', input, signal);
+        return saveResult;
+      } finally { saveFinished.resolve(); }
+    };
+    f.extra.readCorrespondence = async (input, signal) => {
+      if (saveResult?.state === 'added') {
+        checkingLink.resolve();
+        await releaseReadBack.promise;
+      }
+      return vault.gtd('readCorrespondence', input, signal);
+    };
+    f.extra.inspectReviewCorrespondence = (input, signal) => {
+      inspections.push(input.operationId);
+      return vault.gtd('inspectReviewCorrespondence', input, signal);
+    };
+    const item = { type: 'correspondence', project };
+    const ready = await publish([item]);
+    if (scanning) await vault.holdScan();
+    submit(ready.revision, ['i0']);
+    const finished = () => ['done', 'needs_you'].includes(view().conversations[0]?.status);
+    try {
+      await saveFinished.promise;
+      assert.equal(saveResult?.state, rejected ? 'not_saved' : 'added', JSON.stringify([saveResult, vault.logs()]));
+      assert.match(request.operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      assert.deepEqual(vault.saves.map(save => save.operationId), [request.operationId]);
+      assert.equal(saveResult.operationId, request.operationId);
+      const evidence = await vault.evidence(request.operationId);
+      if (rejected) {
+        assert.equal(saveResult.reason, 'changed');
+        assert.equal(evidence.receipt, null);
+        assert.equal(await vault.canonical(), vault.note + 'Concurrent edit.\n');
+        await until(finished, 50);
+        assert.equal(view().conversations[0].status, 'needs_you');
+        assert.deepEqual(operationNames(f), []);
+        assert.deepEqual(inspections, []);
+        const { result } = view().conversations[0];
+        assert.equal(result.archiveState, 'not_run');
+        assert.equal(result.items[0].diagnostic.operationId, request.operationId);
+        return;
+      }
+      await checkingLink.promise;
+      assert.equal(view().conversations[0].status, 'applying');
+      assert.deepEqual(operationNames(f), []);
+      const text = await vault.logical();
+      const noteHash = text => createHash('sha256').update(text).digest('hex');
+      assert.ok(text.includes('[Loading entrance](<' + emailUrl + '>)'));
+      assert.equal(evidence.receipt, 'saved_locally_pending_sync');
+      assert.equal(evidence.hash, noteHash(text));
+      assert.equal(evidence.receiptHash, evidence.hash);
+      assert.equal(evidence.receiptPreviousHash, noteHash(vault.note));
+      assert.deepEqual(vault.commits.map(commit => commit.operationId), scanning ? [request.operationId] : []);
+      if (scanning) {
+        assert.equal(await vault.canonical(), vault.note);
+        const { source, id } = project;
+        const legacy = { source, id, url: f.original('M2', 'T2').url, operationId: randomUUID() };
+        assert.equal(await vault.gtd('inspectReviewCorrespondence', legacy), 'receipt_missing');
+      }
+      releaseReadBack.resolve();
+      await until(finished, 50);
+      assert.equal(view().conversations[0].status, 'done', JSON.stringify(view().conversations[0].result));
+      assert.deepEqual(operationNames(f), ['inboxZeroArchive']);
+      assert.deepEqual(inspections, []);
+      if (scanning) assert.equal((await vault.status()).mirrors[0].filesystem, 'guarded');
+      assert.doesNotMatch(vault.logs(), /invalid_path|Loading entrance|T1.M1/);
+    } finally { releaseReadBack.resolve(); }
+  });
+});
 
 test('an uncertain project save can finish by exact link read-back', async t => {
   const { f, view, publish, submit, until } = await customReview(t);
