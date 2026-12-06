@@ -226,6 +226,36 @@ export class RcloneProcess {
       req.end();
     });
   }
+  // Read-only Drive reads through the owned daemon. Like photo reads they never
+  // enter a native turn, take the flock or touch local mirror files, and they
+  // refuse while exclusive mirror file access is held or the owner is stopping.
+  private async driveRead(signal: AbortSignal) {
+    await this.ensure();
+    signal.throwIfAborted();
+    if (this.stopping) throw new CloudError('interrupted');
+    if (this.fileWork) throw new CloudError('busy');
+  }
+  async listDrive(parts: string[], signal: AbortSignal) {
+    await this.driveRead(signal);
+    return this.rawCall('operations/list', { fs: 'icloud:', remote: parts.join('/'), opt: { recurse: false, noMimeType: true } }, signal, 16 * 1024 * 1024);
+  }
+  async statDrive(parts: string[], signal: AbortSignal) {
+    await this.driveRead(signal);
+    return this.rawCall('operations/stat', { fs: 'icloud:', remote: parts.join('/'), opt: {} }, signal);
+  }
+  async driveAccount(signal: AbortSignal) {
+    await this.driveRead(signal);
+    return this.rawCall('config/get', { name: 'icloud' }, signal);
+  }
+  async openDrive(parts: string[], signal: AbortSignal) {
+    await this.driveRead(signal);
+    const path = `/${encodeURIComponent('[icloud:]')}/${parts.map(encodeURIComponent).join('/')}`;
+    return new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request({ socketPath: this.socket, path, signal }, resolve);
+      req.on('error', () => reject(new CloudError('unavailable')));
+      req.end();
+    });
+  }
   // Same native generation and inherited flock as run(), not a second mutex
   // claiming to exclude rclone. No native command may start during this work.
   async withFiles<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {

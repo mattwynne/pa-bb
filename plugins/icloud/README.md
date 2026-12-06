@@ -89,6 +89,33 @@ Both pin directory handles and use no-follow traversal. Scans are bounded by
 time and entry count. Access failures, cancellation and limits report
 incomplete coverage. Results use only mirror-relative names.
 
+## Reading one file from iCloud
+
+When a folder's local copy is missing a file, or its mirror is paused or
+failed, an agent can still read the current iCloud copy of one configured
+folder. `icloud_list_cloud_files` lists one level by exact mirror ID, with
+an optional subfolder and case-insensitive name filter, newest first.
+`icloud_fetch_cloud_file` copies one exact file of up to 64 MiB into the
+current thread's storage. It returns the thread-relative path, size,
+modification time and SHA-256, and writes a `.provenance.json` beside it.
+
+Both tools are read-only. They use the owned rclone daemon's listing and
+file-serving endpoints. They do not use a native sync turn, the mirror
+files, baselines, listings, locks, receipts, retry or recovery state, and
+they never change enablement. Each read first checks the existing account
+binding and, where recorded, the folder identity; it never creates either
+binding. Reads are refused during a maintenance hold, while exclusive
+mirror file access is held, while another fetch is running, or for a
+retained folder (use its replacement ID). A maintenance pause cancels an
+in-flight fetch. Paths must be exact relative names. Empty, `.`, `..`,
+hidden and control-character segments are refused. A name with several
+matching entries is `ambiguous` and nothing is copied. Bytes stream to a
+private partial file, which is verified on disk and then checked against a
+fresh listing. Only then is the file published, without replacing any
+existing file. Any failure removes what the attempt created.
+The `cloud_file_list` and `cloud_file_fetch` diagnostics record only a
+bounded failure category, never names or paths.
+
 ## Architecture
 
 `core/ports.ts` defines `CloudProvider` and `StateRepository`. `core/service.ts` owns consent, connection/challenge state, selected folders, pause/resume, failure state, overlap prevention, restart handling and explicit fresh-mirror recovery. It knows no rclone flags, config fields, remote syntax or exit codes.

@@ -20,6 +20,13 @@ import { CheckpointRecovery } from './checkpoint-recovery.ts';
 import type { PushReceipt } from './direct-push.ts';
 
 const MAX_SAFE_BINDING_ID = BigInt(Number.MAX_SAFE_INTEGER);
+// Only a digest of the account binding is ever compared or persisted.
+export function accountFingerprint(config: Record<string, unknown>) {
+  const type = config.type;
+  const key = type === 'iclouddrive' ? config.apple_id : type === 'alias' ? config.remote : null;
+  if (typeof key !== 'string' || !key || typeof type !== 'string') return null;
+  return createHash('sha256').update(JSON.stringify([type, type === 'iclouddrive' ? key.toLowerCase() : key])).digest('hex');
+}
 const stageId = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 // Retain the previous staging exclusion for files left by interrupted saves.
 const stageExcludes = ['.bb-mirror-', '.obsidian-bb-'].flatMap(prefix =>
@@ -128,9 +135,8 @@ export class MirrorRuntime {
     try { config = await this.worker.call('config/get', { name: 'icloud' }); }
     catch { this.accountHash = null; throw new CloudError('source_changed'); }
     const type = config.type;
-    const key = type === 'iclouddrive' ? config.apple_id : type === 'alias' ? config.remote : null;
-    if (typeof key !== 'string' || !key || typeof type !== 'string') { this.accountHash = null; throw new CloudError('source_changed'); }
-    const hash = createHash('sha256').update(JSON.stringify([type, type === 'iclouddrive' ? key.toLowerCase() : key])).digest('hex');
+    const hash = accountFingerprint(config);
+    if (!hash) { this.accountHash = null; throw new CloudError('source_changed'); }
     const bound = this.db.prepare('SELECT fingerprint FROM icloud_note_account WHERE id=1').get() as { fingerprint: string } | undefined;
     if (bound && bound.fingerprint !== hash) { this.accountHash = null; throw new CloudError('source_changed'); }
     if (!bound) this.db.prepare('INSERT INTO icloud_note_account(id, fingerprint) VALUES (1, ?)').run(hash);
@@ -153,6 +159,20 @@ export class MirrorRuntime {
       const actual = await this.remoteFolderWitness(mirror);
       if (expected && actual !== expected) throw new CloudError('source_changed');
     });
+  }
+  // Read-only proof for cloud file reads: the existing account binding and,
+  // when recorded, the folder identity. Never binds, inserts or enters a turn.
+  async verifyReadSource(mirror: Mirror, signal: AbortSignal) {
+    if (this.closed) throw new CloudError('interrupted');
+    let fingerprint: string | null;
+    try { fingerprint = accountFingerprint(await this.worker.driveAccount(signal)); }
+    catch (error) { if (error instanceof CloudError && ['busy', 'interrupted'].includes(error.category)) throw error; throw new CloudError('source_changed'); }
+    const bound = this.db.prepare('SELECT fingerprint FROM icloud_note_account WHERE id=1').get() as { fingerprint: string } | undefined;
+    if (!fingerprint || !bound || bound.fingerprint !== fingerprint) throw new CloudError('source_changed');
+    const result = await this.worker.statDrive(selectedRemote(mirror).slice('icloud:'.length).split('/'), signal);
+    if (!result?.item?.IsDir) throw new CloudError('source_changed');
+    const expected = this.folderWitness(mirror);
+    if (expected && providerFolderIdentity(result.item.ID) !== expected) throw new CloudError('source_changed');
   }
   private mirror(id: string) { return this.state().mirrors.find(m => m.id === id); }
   private localPath(mirror: Mirror) { return join(this.root, 'mirrors', mirror.id); }
