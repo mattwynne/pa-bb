@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerPhotos } from '../dist/server.js';
 import { denseThumbnail, gridThumbnail, ThumbnailQueue, ticketBatches } from '../journal-images.ts';
+import { decideGalleryReview, pollGallery, shareGallery } from '../share.ts';
 import { anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, indexNotice, indexProgress, isDismissSwipe,
   monthAt, monthJump, nextPhotoIndex, observeIndex, pageOffsets, pinchLevel, pinchSize, toggleSelection, zoomTransform } from '../journal-model.ts';
 
@@ -20,6 +21,59 @@ const caller = { experimental_caller: { kind: 'client' } };
 const privateValue = 'SYNTHETIC_PRIVATE_VALUE';
 const fixtureTicket = '123e4567-e89b-42d3-a456-426614174000';
 const badResponse = { ok: false, error: privateValue };
+
+test('Review polling stays on the same job through review, approval and upload without starting another share', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const job = 'same-job';
+  let state = { state: 'review', job, review: fixtureTicket, expiresAt: '2026-12-01T12:00:00Z', photos: [{ photo: 2, width: 80, height: 40 }],
+    message: 'Review the prepared original images before sharing. They may differ from your edits or crops.' };
+  const calls = [], observed = [];
+  const rpc = { async call(method, input) { calls.push([method, input]); return state; } };
+  const signal = new AbortController().signal;
+  const pending = await pollGallery(rpc, job, assert.fail, signal);
+  assert.equal(pending.state, 'review');
+  const resumed = pollGallery(rpc, job, value => observed.push(value.state), signal, { watchReview: true });
+  await setImmediate();
+  state = { state: 'uploading', current: 1, total: 2 };
+  t.mock.timers.tick(1000); await setImmediate();
+  state = { state: 'shared', url: null };
+  t.mock.timers.tick(1000);
+  assert.deepEqual(await resumed, state);
+  assert.deepEqual(observed, ['review', 'uploading']);
+  assert.ok(calls.every(([method, input]) => method === 'galleryProgress' && input.job === job));
+});
+
+test('Lost status replies are bounded and report unreachable without claiming publication or starting again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  const rpc = { async call(method, input) { calls.push([method, input]); throw new Error(privateValue); } };
+  const result = pollGallery(rpc, 'held-job', assert.fail, new AbortController().signal, { watchReview: true });
+  for (let i = 0; i < 5; i++) { await setImmediate(); t.mock.timers.tick(1000); }
+  assert.equal((await result).state, 'unreachable');
+  assert.equal(calls.length, 5);
+  assert.ok(calls.every(([method, input]) => method === 'galleryProgress' && input.job === 'held-job'));
+});
+
+test('Five confirmed missing-job replies distinguish saved-receipt recovery from a transport failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const rpc = { async call() { return { state: 'missing' }; } };
+  const pending = pollGallery(rpc, 'original-job', assert.fail, new AbortController().signal);
+  for (let i = 0; i < 5; i++) { await setImmediate(); t.mock.timers.tick(1000); }
+  const result = await pending;
+  assert.equal(result.state, 'unreachable'); assert.equal(result.missing, true);
+});
+
+test('Aborted client requests do not start or approve a gallery, and polling abort clears its wait', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const aborted = AbortSignal.abort();
+  const rpc = { call: assert.fail };
+  await assert.rejects(shareGallery(rpc, {}, assert.fail, aborted), { name: 'AbortError' });
+  assert.throws(() => decideGalleryReview(rpc, {}, aborted), { name: 'AbortError' });
+  const controller = new AbortController();
+  const pending = pollGallery({ async call() { return { state: 'preparing', current: 1, total: 2 }; } }, 'job', () => {}, controller.signal);
+  await setImmediate(); controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+});
 
 test('Journal RPCs pass typed bounded reads to iCloud under a client-only gate and redact failures', async () => {
   let count = 10_000;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -10,12 +10,14 @@ import type { PhotoAlbum, PhotoIndex, rpcContract } from './contract.ts';
 import { bothLibraries, combinedLibraries } from './journal-libraries.ts';
 import type { PhotoLibrary } from './journal-libraries.ts';
 import { indexNotice, indexProgress, isGathering, observeIndex, toggleSelection } from './journal-model.ts';
-import { byteLength, clampBytes, shareGallery, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
+import { byteLength, clampBytes, GALLERY_LIMIT, TITLE_LIMIT, WORDS_LIMIT } from './share.ts';
 import { destinationDetail, preferredDestination } from './destination.ts';
 import type { Destination } from './destination.ts';
 import { useDestinations } from './use-destinations.ts';
 import { DestinationAvatars, DestinationName, DestinationOption } from './journal-destination.tsx';
 import { journalDialogGestures, useComposerViewport, useJournalDialog, useSwipeDismiss } from './journal-dialog.ts';
+import { PreparedReview } from './journal-review.tsx';
+import { reviewAccess, useGalleryShare } from './use-gallery-share.ts';
 import './journal.css';
 
 type Status = z.infer<typeof rpcContract.status.output>;
@@ -110,10 +112,20 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   const dialog = useJournalDialog();
   const body = useRef<HTMLDivElement>(null);
   useComposerViewport(dialog, body);
-  const [sending, setSending] = useState(false);
-  const [note, setNote] = useState('');
-  const [progress, setProgress] = useState('');
-  const [uncertain, setUncertain] = useState(false);
+  const sharing = useGalleryShare(rpc, onShared);
+  const { pending, review, sending, note, setNote, progress, uncertain, decision, disconnected } = sharing;
+  const [ready, setReady] = useState<{ token: string; ready: boolean }>();
+  const imagesReady = useCallback((token: string, ready: boolean) => setReady({ token, ready }), []);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!review) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [review?.review]);
+  const expired = Boolean(review && now >= Date.parse(review.expiresAt));
+  const locked = Boolean(pending) || sending || uncertain;
+  const [accountUnavailable, setAccountUnavailable] = useState(false);
   const [account, setAccount] = useState<Status['grainSignIn']>();
   const accountHandle = account?.state === 'signed_in' ? account.handle : null;
   const { list, error: destinationError, refresh } = useDestinations(rpc, accountHandle);
@@ -123,12 +135,31 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   const audienceId = useId();
   const chooser = useRef<HTMLButtonElement>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const reviewWasVisible = useRef(false);
   const restoreChooser = useRef(false);
-  const destination = uncertain ? choice?.destination : choice && choice.did === list?.accountDid
-    ? choice.destination : preferredDestination(list);
-  const expectedAccount = uncertain ? choice?.did : list?.accountDid;
-  const request = useRef<AbortController | null>(null);
-  const close = () => { if (!request.current) onClose(); };
+  const destination = pending?.destination ?? (uncertain ? choice?.destination : choice && choice.did === list?.accountDid
+    ? choice.destination : preferredDestination(list));
+  const expectedAccount = pending?.gallery.expectedAccount ?? (uncertain ? choice?.did : list?.accountDid);
+  const draftPhotos = pending?.photos ?? photos;
+  const mismatch = Boolean(pending && ((account && account.state !== 'signed_in') ||
+    (accountHandle && accountHandle !== pending.handle) || (list && list.accountDid !== pending.gallery.expectedAccount) ||
+    photos[0].library !== pending.gallery.library || JSON.stringify(photos.map(photo => photo.asset.id)) !== JSON.stringify(pending.gallery.ids) ||
+    title.trim() !== pending.gallery.title || words.trim() !== pending.gallery.words));
+  const access = useMemo(() => pending && review ? reviewAccess(pending, review) : undefined, [pending, review]);
+  const canCancel = Boolean(review && !['approving', 'approved', 'cancelled', 'cancelling', 'approval_unknown'].includes(decision ?? ''));
+  const canApprove = Boolean(review && ready?.token === review.review && ready.ready && !expired && !mismatch &&
+    !accountUnavailable && !disconnected && !sharing.checkingStatus && decision === null);
+  useLayoutEffect(() => {
+    if (review) reviewWasVisible.current = true;
+    else if (!pending && reviewWasVisible.current) {
+      reviewWasVisible.current = false;
+      (dialog.current?.querySelector<HTMLButtonElement>('.pa-journal__sheet-share:not(:disabled)') ?? back.current)?.focus({ preventScroll: true });
+    }
+  }, [review?.review, Boolean(pending)]);
+  const close = () => {
+    if (pending) { if (canCancel) void sharing.decide('cancel'); }
+    else if (!sending) onClose();
+  };
   const dismiss = useSwipeDismiss(choosing ? closeChooser : close);
   useLayoutEffect(() => {
     if (choosing) {
@@ -142,7 +173,8 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   useEffect(() => {
     let alive = true;
     function refresh() {
-      void rpc.call('grainSignIn', null).then(value => { if (alive) setAccount(value); }).catch(() => {});
+      void rpc.call('grainSignIn', null).then(value => { if (alive) { setAccount(value); setAccountUnavailable(false); } })
+        .catch(() => { if (alive) setAccountUnavailable(true); });
     }
     refresh();
     window.addEventListener('focus', refresh);
@@ -151,11 +183,10 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       alive = false;
       window.removeEventListener('focus', refresh);
       window.clearInterval(timer);
-      request.current?.abort();
     };
   }, [rpc]);
-  const [cover, ...rest] = photos;
-  const when = dateRange(photos);
+  const [cover, ...rest] = draftPhotos;
+  const when = dateRange(draftPhotos);
   const titleLeft = TITLE_LIMIT - byteLength(title);
   const wordsLeft = WORDS_LIMIT - byteLength(words);
   function closeChooser() {
@@ -163,14 +194,14 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
   }
 
   function openChooser() {
-    if (saving) return;
+    if (saving || locked) return;
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && body.current?.contains(focused)) focused.blur();
     setChoosing(true);
   }
 
   async function choose(item: Destination) {
-    if (!accountHandle || !list || item.unavailable || saving) return;
+    if (!accountHandle || !list || item.unavailable || saving || locked) return;
     setChoice({ did: list.accountDid, destination: item });
     setNote('');
     closeChooser();
@@ -180,38 +211,22 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
     finally { setSaving(false); }
   }
 
-  async function share() {
-    if (!destination || !accountHandle || !expectedAccount || request.current || saving) return;
+  function share() {
+    if (pending) {
+      if (disconnected) sharing.check();
+      else if (canApprove && review && Date.now() < Date.parse(review.expiresAt)) void sharing.decide('approve');
+      return;
+    }
+    if (!destination || !accountHandle || !expectedAccount || sending || saving) return;
     setChoice({ did: expectedAccount, destination });
     setChoosing(false);
     if (!title.trim()) { setNote('Add a title first.'); return; }
-    const controller = new AbortController();
-    request.current = controller;
-    setSending(true); setNote(''); setProgress(uncertain ? 'Checking the share…' : 'Checking the destination…');
-    try {
-      const result = await shareGallery(rpc, {
-        job: crypto.randomUUID(), library: cover.library, destination: destination.id, expectedAccount, expectedVisibility: destination.visibility ?? undefined,
-        checkOnly: uncertain, title: title.trim(), words: words.trim(),
-        ids: photos.map(photo => photo.asset.id),
-      }, update => setProgress(update.state === 'preparing' ? `Preparing photo ${update.current} of ${update.total}…`
-        : update.state === 'uploading' ? `Uploading photo ${update.current} of ${update.total}…`
-          : update.state === 'posting' ? 'Posting the gallery…' : 'Checking the destination…'), controller.signal);
-      if (result.state === 'shared') onShared(destination, result.url);
-      else if (result.state === 'not_sent') {
-        setUncertain(false); setNote('BB found no posting attempt for this gallery. You can share it again.');
-      } else {
-        setNote(result.message);
-        setUncertain(value => value || result.state === 'uncertain');
-      }
-    } catch {
-      if (!controller.signal.aborted) {
-        setUncertain(true);
-        setNote('BB couldn’t check the share. Check its status before sharing again.');
-      }
-    } finally {
-      request.current = null;
-      if (!controller.signal.aborted) setSending(false);
-    }
+    const gallery = uncertain && sharing.last ? { ...sharing.last.gallery, job: crypto.randomUUID(), checkOnly: true }
+      : { job: crypto.randomUUID(), library: cover.library, destination: destination.id, expectedAccount,
+        expectedVisibility: destination.visibility ?? undefined, checkOnly: false,
+        title: title.trim(), words: words.trim(), ids: photos.map(photo => photo.asset.id) };
+    sharing.start({ gallery, destination, handle: accountHandle, photos: uncertain && sharing.last ? sharing.last.photos : photos,
+      ...(uncertain && sharing.last && { originalJob: sharing.last.originalJob ?? sharing.last.gallery.job }) });
   }
 
   return <dialog ref={dialog} {...journalDialogGestures} className="pa-journal__sheet" aria-labelledby="pa-journal-compose-title"
@@ -226,33 +241,39 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
     }}>
     <header className="pa-journal__sheet-bar" {...dismiss}>
       <span className="pa-journal__grabber" aria-hidden="true" />
-      <button ref={back} className="pa-journal__quiet" type="button" disabled={sending} onClick={choosing ? closeChooser : close}>
+      <button ref={back} className="pa-journal__quiet" type="button" aria-label={review ? 'Cancel review' : undefined}
+        disabled={pending ? !canCancel : sending} onClick={choosing ? closeChooser : close}>
         {choosing ? 'Back' : 'Cancel'}
       </button>
-      <h2 id="pa-journal-compose-title" className="pa-journal__serif">{choosing ? 'Post to' : 'New gallery'}</h2>
+      <h2 id="pa-journal-compose-title" className="pa-journal__serif">{choosing ? 'Post to' : review ? 'Review photos' : 'New gallery'}</h2>
       {!choosing && <button type="button" className="pa-journal__primary pa-journal__sheet-share"
-        disabled={sending || saving || !destination || !accountHandle}
-        aria-label={uncertain ? 'Check share status' : destination?.visibility === 'public' ? 'Share publicly'
-          : destination ? `Share with ${destination.name}` : undefined}
+        disabled={pending ? disconnected ? false : !canApprove : sending || saving || !destination || !accountHandle}
+        aria-label={disconnected || uncertain ? 'Check share status' : review ? destination?.visibility === 'public'
+          ? 'Share reviewed photos publicly' : `Share reviewed photos with ${destination?.name}`
+          : sharing.prepareAgain ? 'Prepare again' : destination?.visibility === 'public' ? 'Share publicly'
+            : destination ? `Share with ${destination.name}` : undefined}
         onClick={() => void share()}>
-        {uncertain ? 'Check status' : destination?.visibility === 'public' ? 'Share publicly' : 'Share'}
+        {disconnected || uncertain ? 'Check status' : review ? destination?.visibility === 'public' ? 'Share publicly' : 'Approve & share'
+          : sharing.prepareAgain ? 'Prepare again' : destination?.visibility === 'public' ? 'Share publicly' : 'Share'}
       </button>}
     </header>
     <div ref={body} className="pa-journal__sheet-body" hidden={choosing}>
-      <figure className="pa-journal__cover"><Preview photo={cover} /></figure>
-      {rest.length > 0 && <ul className="pa-journal__strip" aria-label="Other photos in this gallery">
+      {review && access ? <PreparedReview key={review.review} rpc={rpc} access={access} review={review} total={pending!.gallery.ids.length}
+        disabled={expired || mismatch || disconnected || Boolean(decision)} onReady={imagesReady} />
+        : <figure className="pa-journal__cover"><Preview photo={cover} /></figure>}
+      {!review && rest.length > 0 && <ul className="pa-journal__strip" aria-label="Other photos in this gallery">
         {rest.map(photo => <li key={photoIdentity(photo)}><Preview photo={photo} /></li>)}
       </ul>}
-      <GalleryLocations rpc={rpc} photos={photos} />
+      <GalleryLocations rpc={rpc} photos={draftPhotos} />
       <label className="pa-journal__field">
         <span>Title</span>
-        <input className="pa-journal__title-input" value={title} disabled={sending || uncertain}
+        <input className="pa-journal__title-input" value={pending?.gallery.title ?? title} disabled={locked}
           onChange={event => setTitle(clampBytes(event.target.value, TITLE_LIMIT))} aria-describedby="pa-journal-title-left" />
         <small id="pa-journal-title-left" className="pa-journal__left" aria-live="polite">{titleLeft <= 20 ? titleLeft === 0 ? 'Title is full' : `${titleLeft} left` : ''}</small>
       </label>
       <label className="pa-journal__field">
         <span>A few words <em>(optional)</em></span>
-        <textarea className="pa-journal__words" value={words} disabled={sending || uncertain} rows={3} placeholder="What was the story?"
+        <textarea className="pa-journal__words" value={pending?.gallery.words ?? words} disabled={locked} rows={3} placeholder="What was the story?"
           onChange={event => setWords(clampBytes(event.target.value, WORDS_LIMIT))} aria-describedby="pa-journal-words-left" />
         <small id="pa-journal-words-left" className="pa-journal__left" aria-live="polite">{wordsLeft <= 60 ? wordsLeft === 0 ? 'Limit reached' : `${wordsLeft} left` : ''}</small>
       </label>
@@ -260,8 +281,16 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
         <span className="pa-journal__chip">{photos.length === 1 ? '1 photo' : `${photos.length} photos`}{when ? ` · ${when}` : ''}</span>
       </div>
     </div>
-    <footer className="pa-journal__sheet-footer" hidden={choosing}>
+    <footer className={`pa-journal__sheet-footer${review ? ' is-review' : ''}`} hidden={choosing}>
+      {review && expired && <p className="pa-journal__note" role="alert">This review expired. Wait for its status, then choose Prepare again to review new images. Nothing will be shared automatically.</p>}
+      {review && mismatch && <p className="pa-journal__note" role="alert">The account or draft changed. Cancel this review before preparing the gallery again.</p>}
+      {review && accountUnavailable && <p className="pa-journal__note" role="alert">Couldn’t check the Grain account. Sharing is disabled until the connection recovers.</p>}
       {note && <p className="pa-journal__note" role="alert">{note}</p>}
+      {review && decision && <p className="pa-journal__note" role="status">{decision === 'approving' || decision === 'approved'
+        ? 'Starting the reviewed share…' : decision === 'cancelling' || decision === 'cancelled' ? 'Cancelling review…' : 'Waiting to confirm this share’s status…'}</p>}
+      {pending && (disconnected || decision === 'approval_unknown' || decision === 'cancel_unknown') &&
+        <button type="button" className="pa-journal__quiet" disabled={sharing.checkingStatus} onClick={sharing.check}>Check this share’s status</button>}
+      {sharing.checkingStatus && <p className="pa-journal__note" role="status">Checking this share’s status…</p>}
       {sending && <p className="pa-journal__note" role="status">{progress}</p>}
       {account && account.state !== 'signed_in' &&
         <a className="pa-journal__sign-in" href={grainSettings} target="_blank" rel="noopener noreferrer">
@@ -271,16 +300,16 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
         {destinationError} <button className="pa-journal__quiet" type="button" onClick={refresh}>Try again</button>
       </p>}
       {accountHandle && !list && !destinationError && <p className="pa-journal__destination-detail" role="status">Loading Grain destinations…</p>}
-      {accountHandle && list && <button ref={chooser} type="button" className="pa-journal__destination-picker"
-        disabled={sending || uncertain} aria-disabled={saving || undefined} aria-describedby={destination ? audienceId : undefined}
+      {(pending || (accountHandle && list)) && <button ref={chooser} type="button" className="pa-journal__destination-picker"
+        disabled={locked} aria-disabled={saving || undefined} aria-describedby={destination ? audienceId : undefined}
         data-destination={destination?.kind} onClick={openChooser}>
         <span className="pa-journal__destination-label">Post to</span>
         <span className="pa-journal__destination-summary">
           <DestinationName destination={destination} />
           {destination && <span className="pa-journal__destination-detail">{destinationDetail(destination)}</span>}
         </span>
-        {destination && <DestinationAvatars key={`${list.accountDid}/${destination.id}`} rpc={rpc}
-          account={list.accountDid} destination={destination} descriptionId={audienceId} />}
+        {destination && <DestinationAvatars key={`${expectedAccount}/${destination.id}`} rpc={rpc}
+          account={expectedAccount!} destination={destination} descriptionId={audienceId} />}
         <span className="pa-journal__destination-chevron" aria-hidden="true" />
       </button>}
     </footer>
