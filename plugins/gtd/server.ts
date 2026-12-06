@@ -7,14 +7,15 @@ import { nameActionProject } from './core/action-project-name.ts';
 import { leadingEmoji, type askGtdHelper } from './core/project-emoji.ts';
 import { actionBrowseSurfaces, actionBrowseToolNames, actionCommands, registerActionTools } from './core/action-tools.ts';
 import { actionToolNames, changeActions, listActions, openActions, prepareActionProject, type ActionChange, type ActionTarget } from './core/actions.ts';
-import { splitActionContexts } from './core/contexts.ts';
 import { editRelationships, isPersonNotePath, parseRelationships } from './core/relationships.ts';
 import { projectAreas } from './core/area-presentation.ts';
 import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from './core/correspondence.ts';
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
 import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
+import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc, noteChange } from './adapters/obsidian.ts';
+import { mutations, type Command } from './core/mutations.ts';
+import { splitActionContexts, withActionContexts } from './core/contexts.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, peopleResolveInput, personAvatar, personPage, personReference } from './person-contract.ts';
 import { PersonLookup } from './core/person-lookup.ts';
 import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
@@ -22,7 +23,7 @@ import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from 
 import { Areas, compareAreas, normalizeAreaSnapshot } from './core/areas.ts';
 import { areaRenames, renameAreaInput } from './core/area-renames.ts';
 import { applyInput, browseInput, changeInput, changeNames, checkInput, deferInput, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
-import { actionTarget, areaStandardInput, createProjectNoteInput, decideThreadSuggestionInput, inboxZeroProjectRpc, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, type createProjectInput } from './contract.ts';
+import { actionTarget, areaStandardInput, createProjectNoteInput, decideThreadSuggestionInput, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, type createProjectInput } from './contract.ts';
 import { obsidianNoteHref, panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
 import { ActionChangedError, threadActions, type ProjectReference } from './core/threads.ts';
 import { threadSuggestions, type ProposeThreadLink } from './core/thread-suggestions.ts';
@@ -444,30 +445,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { state: 'blocked' } as const;
     }
   });
-  bb.rpc.register(inboxZeroProjectRpc, {
-    inboxZeroCreateProject: ({ action, links, ...input }, context) => {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can create a project from an approved email decision.' });
-      const signal = context.experimental_signal;
-      return withWrite(async () => {
-        try {
-          const selection = await configured('projectsFolder', true);
-          const text = action?.replace(/[\\\x60*_{}\[\]<>!~|]/g, '\\$&');
-          const initialAction = text && [text, ...links.map((url, index) => `[Email ${index + 1}](${url})`)].join(' ');
-          const result = await renames.withArea(input, () => backendFor(selection).createProject({ ...input, areaIds: [input.id], initialAction,
-            ...(input.status ? { initialLinks: links } : {}) },
-            signal, () => currentCreationScope(selection.key, signal)));
-          if (result.state === 'uncertain' || result.state === 'blocked') bb.log.warn(`GTD inbox_zero_project_create ${result.state}`);
-          if (result.state === 'created' || result.state === 'uncertain') invalidate();
-          return result;
-        } catch (error) {
-          diagnose('project_create', safeError(error, signal).code);
-          return { state: 'blocked' } as const;
-        }
-      });
-    },
-  }, { experimental_discoverable: false });
   const listAreas = async (input: z.infer<typeof areaListInput>, signal: AbortSignal, owner: string) => {
     try {
       const result = areaPageSchema.parse(await areas.list(input, signal, owner));
@@ -755,6 +732,94 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       throw new Error(`Could not load actions. Check the ${input.kind === 'area' ? 'Area' : 'project'} note in Obsidian.`);
     }
   };
+  function commandAction(caller: string, action: Extract<Command, { kind: 'change_action' }>['action']) {
+    if ('target' in action) return { target: action.target, text: action.text };
+    const addition = mutationQueue.request(caller, action.addedBy);
+    if (addition?.command.kind === 'add_action') return {
+      target: addition.command.target,
+      text: withActionContexts(addition.command.text, '', addition.command.contexts),
+    };
+  }
+  const mutationQueue: ReturnType<typeof mutations> = mutations(bb, (command, scope, caller, prepared, remember, signal) =>
+    withWrite(async () => {
+      const action = command.kind === 'change_action' ? commandAction(caller, command.action) : undefined;
+      if (command.kind === 'change_action' && !action) return 'needs_attention';
+      const target = command.kind === 'add_action' ? command.target : action?.target;
+      const folder = target ? actionsFolder(target.kind) : 'projectsFolder';
+      const selection = await configured(folder, command.kind === 'project');
+      if (selection.key !== scope) return 'needs_attention';
+      const backend = backendFor(selection);
+      const deliver = async () => {
+        let change;
+        if (prepared) change = noteChange.parse(JSON.parse(prepared));
+        else if (command.kind === 'project') {
+          const { source, id } = command.area;
+          change = await backend.prepareProject({
+            source, areaIds: [id], name: command.name, expectedId: command.projectId,
+          }, signal);
+          if (!change) return 'needs_attention';
+        } else {
+          const { text, hash } = await backend.readActions(target!, signal);
+          const actions = listActions(text);
+          const add = command.kind === 'add_action';
+          const matches = add ? actions.filter(row => splitActionContexts(row.text).body === splitActionContexts(command.text).body)
+            : actions.filter(row => row.text === action!.text);
+          if (add ? matches.length : matches.length !== 1) return 'needs_attention';
+          const updated = changeActions(text, add ? { ...target!, operation: 'add', text: command.text, contexts: command.contexts }
+            : { ...target!, operation: 'edit', line: matches[0].line, version: hash, status: command.status });
+          if (updated.reason || updated.text.length > standardTextLimit) return 'needs_attention';
+          if (updated.text === text) return 'applied';
+          change = backend.prepareActionChange(target!, updated.text, hash);
+        }
+        signal.throwIfAborted();
+        if (closing || (await configured(folder, command.kind === 'project')).key !== scope) return 'retry';
+        if (!prepared) remember(JSON.stringify(change));
+        const result = await backend.applyNoteChange(command.requestId, change, signal);
+        if (result === 'accepted') { invalidate(); return 'applied'; }
+        return result === 'rejected' ? 'needs_attention' : result;
+      };
+      try {
+        return await (command.kind === 'project' ? renames.withArea(command.area, deliver) : deliver());
+      } catch (error) {
+        const { code } = safeError(error, signal);
+        return ['invalid_source', 'invalid_configuration', 'project_not_found', 'area_not_found'].includes(code)
+          ? 'needs_attention' : 'retry';
+      }
+    }));
+
+  const submitMutation = async (caller: string, command: Command, signal: AbortSignal) => {
+    const prior = mutationQueue.prior(caller, command);
+    if (prior) return prior;
+    const dependency = command.kind === 'add_action' ? command.afterProject
+      : command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
+    const prerequisite = dependency ? mutationQueue.request(caller, dependency) : undefined;
+    const target = command.kind === 'project' ? { kind: 'project' as const, source: command.area.source, id: command.projectId }
+      : command.kind === 'add_action' ? command.target : commandAction(caller, command.action)?.target;
+    if (!target || dependency && !prerequisite) return 'rejected' as const;
+    if (command.kind === 'add_action' && prerequisite && (prerequisite.command.kind !== 'project' ||
+        target.kind !== 'project' || prerequisite.command.projectId !== target.id || prerequisite.command.area.source !== target.source))
+      return 'rejected' as const;
+    try {
+      const selection = await configured(actionsFolder(target.kind), command.kind === 'project');
+      const [source, ...root] = selection.config.vaultId!.split('/');
+      if (target.source !== source || !relativeFolder.safeParse(target.id).success || !target.id.endsWith('.md') ||
+          prerequisite && prerequisite.scope !== selection.key) return 'rejected' as const;
+      if (command.kind === 'project' && posix.join(...root, selection.config.projectsFolder, command.name + '.md') !== target.id)
+        return 'rejected' as const;
+      signal.throwIfAborted();
+      if (closing) return 'rejected' as const;
+      return mutationQueue.accept(caller, command, selection.key, JSON.stringify([target.source, target.id]), dependency);
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      if (code === 'unconfigured' || code === 'invalid_configuration') return 'rejected' as const;
+      throw error;
+    }
+  };
+  function mutationCaller(caller: { kind: string; pluginId?: string }) {
+    if (caller.kind !== 'plugin' || !caller.pluginId)
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only BB plugins can submit or read these GTD commands.' });
+    return caller.pluginId;
+  }
   const changeNoteAction = async ({ operationId, change, ...input }: z.output<typeof rpcContract.changeNoteAction.input>,
     signal: AbortSignal, offerUndo = true): Promise<z.output<typeof rpcContract.changeNoteAction.output>> => {
     try {
@@ -1404,6 +1469,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     readNextAction: (input, context) => readNextAction(input, context.experimental_signal),
     listContexts: (_, context) => listContexts(context.experimental_signal),
     browseActions: (_, context) => browseActions(context.experimental_signal),
+    requestProjectCreation: (input, context) => submitMutation(mutationCaller(context.experimental_caller),
+      { ...input, kind: 'project' }, context.experimental_signal),
+    addAction: (input, context) => submitMutation(mutationCaller(context.experimental_caller),
+      { ...input, kind: 'add_action' }, context.experimental_signal),
+    changeAction: (input, context) => submitMutation(mutationCaller(context.experimental_caller),
+      { ...input, kind: 'change_action' }, context.experimental_signal),
+    mutationOutcome: ({ requestId }, context) => mutationQueue.outcome(mutationCaller(context.experimental_caller), requestId),
+    async listActions(input, context) {
+      const result = await readNoteActions(input, context.experimental_signal);
+      return result.actions.map(({ text, status }) => ({ text, status }));
+    },
     readNoteActions: (input, context) => readNoteActions(input, context.experimental_signal),
     readRelationships: (input, context) => readRelationships(input, context.experimental_signal),
     changeNoteAction: (input, context) => changeNoteAction(input, context.experimental_signal),
@@ -1543,6 +1619,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     ...actionCommands(actionPorts),
     'actions inspect-save': saveEvidence.command,
+    'mutations needing-attention': cliCommand({ summary: 'List accepted project and action commands that need attention', async run() {
+      return { exitCode: 0, stdout: JSON.stringify(mutationQueue.attention()) };
+    } }),
     ...actionBrowseCommands,
     'prefix-project-emoji': cliCommand({ summary: 'Prefix one confirmed project title with a model-selected emoji',
       options: {

@@ -35,6 +35,8 @@ const contactAddress = process.argv.includes('--contact-address');
 const markDone = process.argv.includes('--mark-done');
 const archiveResult = process.argv.includes('--archive-result');
 const queueOrder = process.argv.includes('--queue-order');
+const gtdArchiveGate = process.argv.includes('--gtd-archive-gate');
+const gtdHandoff = process.argv.includes('--gtd-handoff');
 const boardTabName = label => new RegExp(`^${label} \\d+(?:, |$)`);
 const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
@@ -63,7 +65,8 @@ const example = index => ({
   items: [
     ...(index === 2 ? [{ type: 'project', area, title: nextProject.title, expectedId: nextProject.id }] : []),
     { type: 'action', title: [consentAction, 'Book a venue tour', 'Confirm the loading entrance and arrival time with [[People/Alex Example|Alex]]'][index - 1],
-      target: index === 2 ? area : project, context: index === 1 ? 'Errands' : 'Email', due: '2026-12-12', recommended: true },
+      target: index === 2 ? area : project, context: index === 1 ? 'Errands' : 'Email', due: '2026-12-12', recommended: true,
+      ...(gtdHandoff && index === 1 ? { archiveAfterGtd: 'accepted' } : {}) },
     ...(index === 3 ? [{ type: 'draft', title: 'Confirm arrival and the loading entrance', recommended: true,
       body: 'Hi Alex, we will arrive at 9:30 and use the loading entrance.' }] : []),
     ...(index === 2 ? customRows : []),
@@ -641,8 +644,10 @@ async function renderedReview() {
   const externalReply = join(root, 'external-reply');
   const followUpRelease = join(root, 'release-approved-follow-up');
   const preparationRelease = join(root, 'release-preparation');
+  const gtdRelease = join(root, 'release-gtd-command');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
+    ...(process.env.npm_config_cache ? { npm_config_cache: process.env.npm_config_cache } : {}),
     BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
   const cli = async (...args) => (await promisify(execFile)(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args],
     { cwd: root, env, timeout: 120000 })).stdout;
@@ -695,6 +700,7 @@ const rowById = new Map(all.map(row => [row.emailId, row]));
 const original = row => ({ id: row.emailId, subject: row.subject, receivedAt: '2026-12-04T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/' + row.conversationId + '.' + row.emailId + '?u=12345678' });
 const notes = new Map([[area.id, []], [project.id, []]]);
+const actionRequests = new Map();
 const projects = [{ ...project, areaId: area.id }];
 let draftSaved = false;
 let contactSaved = false;
@@ -853,21 +859,29 @@ export default bb => {
       resolvePeople: ({ links }) => ({ source: 'one', complete: true, people: links.filter(link => link === 'People/Alex Example')
         .map(link => ({ link, id: link + '.md', name: 'Alex Example',
           href: '/plugins/gtd/people/' + Buffer.from(JSON.stringify(['one', link + '.md'])).toString('base64url') })) }),
-      readNoteActions: ({ id }) => ({ version: hash(notes.get(id)), actions: notes.get(id) }),
-      inboxZeroCreateProject: async input => {
+      listActions: ({ id }) => notes.get(id),
+      requestProjectCreation: async input => {
         await effect('project', input);
         notes.set(nextProject.id, []);
         projects.push({ ...nextProject, areaId: area.id });
-        return { state: 'created', id: nextProject.id };
+        return 'accepted';
       },
-      changeNoteAction: async input => {
-        await effect(input.change.operation, input);
-        const items = notes.get(input.id);
-        if (input.change.operation === 'add') items.push({ line: items.length + 1, status: 'todo',
-          text: input.change.text + (input.change.contexts ?? []).map(name => ' [[Contexts/' + name + ']]').join('') });
-        else items.find(item => item.line === input.change.line).status = input.change.status;
-        return { outcome: 'saved_locally_pending_sync' };
+      addAction: async input => {
+        await effect('add', input);
+        const items = notes.get(input.target.id);
+        const item = { line: items.length + 1, status: 'todo',
+          text: input.text + (input.contexts ?? []).map(name => ' [[Contexts/' + name + ']]').join('') };
+        items.push(item);
+        actionRequests.set(input.requestId, item);
+        return 'accepted';
       },
+      changeAction: async input => {
+        await effect('edit', input);
+        actionRequests.get(input.action.addedBy).status = input.status;
+        return 'accepted';
+      },
+      mutationOutcome: async () => ${gtdArchiveGate || gtdHandoff} && !await stat(${JSON.stringify(gtdRelease)}).catch(() => undefined)
+        ? 'pending' : 'applied',
     `);
     await cli('plugin', 'install', fileURLToPath(new URL('../../email-unsubscribe', import.meta.url)), '--yes', '--json');
     await install('obsidian', `
@@ -920,6 +934,7 @@ export default bb => {
         ...(contactAddress ? ['--contact-address'] : []),
         ...(markDone ? ['--mark-done'] : []),
         ...(archiveResult ? ['--archive-result'] : []),
+        ...(gtdHandoff ? ['--gtd-handoff'] : []),
         ...(contextualUnsubscribe ? ['--contextual-unsubscribe'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
@@ -1026,6 +1041,44 @@ export default bb => {
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
     const chat = deck.locator('.deck-thread');
+    if (gtdArchiveGate || gtdHandoff) {
+      assert.equal(await action.isChecked(), true);
+      if (gtdHandoff) await checklist.getByText('Archive after GTD accepts', { exact: true }).waitFor();
+      await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
+      const row = deck.locator('.deck-results > li').filter({ hasText: fixtures.subjects[0] });
+      if (gtdArchiveGate) {
+        await deck.getByRole('tab', { name: boardTabName('Applying') }).press('Enter');
+        const pending = row.getByText('Waiting for GTD before archiving');
+        await pending.waitFor();
+        const before = (await readSession()).conversations.find(entry => entry.conversationId === 'T1');
+        assert.equal(before.result.archiveHeld, true);
+        assert.equal(before.result.archiveState, undefined);
+        const written = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
+        assert.ok(!written.some(entry => entry.method === 'archive' && entry.input.emailId === 'M1'));
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 844 });
+          await deck.getByRole('tab', { name: boardTabName('Applying') }).press('Enter');
+          await pending.waitFor();
+          assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+          await page.screenshot({ path: join(artifacts, 'gtd-archive-gate-' + width + '.png') });
+        }
+        await writeFile(gtdRelease, '');
+      }
+      const done = deck.getByRole('tab', { name: boardTabName('Done') });
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const current = (await readSession()).conversations.find(entry => entry.conversationId === 'T1');
+        if (current?.result?.archiveState === 'confirmed') break;
+        await delay(250);
+      }
+      await done.press('Enter');
+      await row.getByText(/archived the email/i).waitFor();
+      const written = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(written.filter(entry => entry.method === 'add').length, 1);
+      assert.equal(written.filter(entry => entry.method === 'archive' && entry.input.emailId === 'M1').length, 1);
+      assert.deepEqual(errors, []);
+      console.log('Verified GTD ' + (gtdHandoff ? 'handoff approval' : 'save-before-archive approval') + ' in disposable BB.');
+      return;
+    }
     if (archiveResult || markDone) {
       const applying = deck.getByRole('tab', { name: boardTabName('Applying') });
       const done = deck.getByRole('tab', { name: boardTabName('Done') });
@@ -1355,11 +1408,11 @@ export default bb => {
     ]);
     const writes = all.filter(write => !standing(write));
     assert.deepEqual(writes.map(write => write.method), ['add', 'contact', 'archive', 'project', 'add', 'archive', 'add', 'draft', 'edit', 'archive']);
-    assert.equal(writes[0].input.change.text, consentAction + ' 📅 2026-12-12');
-    assert.deepEqual(writes[0].input.change.contexts, ['Errands']);
+    assert.equal(writes[0].input.text, consentAction + ' 📅 2026-12-12');
+    assert.deepEqual(writes[0].input.contexts, ['Errands']);
     assert.equal(writes[1].input.name, 'Alex');
-    assert.equal(writes[4].input.id, nextProject.id);
-    assert.equal(writes[8].input.change.status, 'in_progress');
+    assert.equal(writes[4].input.target.id, nextProject.id);
+    assert.equal(writes[8].input.status, 'in_progress');
     // Opening Review again checks the clear mailbox for new mail.
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await page.getByRole('tab', { name: boardTabName('Now') }).press('Enter');

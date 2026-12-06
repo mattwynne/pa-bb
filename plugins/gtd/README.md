@@ -28,6 +28,12 @@ Use `gtd_change_project` with the exact source and project ID. Pass a status or 
 
 GTD tells Obsidian Desktop to move the landing note and any same-name support folder directly to the selected status folder. Obsidian performs native link updates. GTD uses the recorded file outcomes to reconcile the captured conversation links. Keep the returned plan ID. `gtd_check_project_change` checks an interrupted request and can finish unstarted companion and conversation updates after verifying the note move. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 
+## Accepted project and action commands
+
+Calling plugins can submit project creation, action creation and action status changes using a stable request ID. GTD records the command before acknowledging it and resumes pending work after restart. Dependent commands wait for the prerequisite to apply. Callers that need completion for an approved next step can ask GTD for the exact command's outcome.
+
+GTD handles the note change through Obsidian and considers it applied when Obsidian accepts the local save. The Obsidian and iCloud plugins handle sync and file recovery. Run `bb gtd mutations needing-attention` to see accepted GTD commands that need a decision.
+
 ## People and roles
 
 Area and project details show the people and roles from the note's `## relationships` section. The section uses one Person and Role table with a vault-relative People wikilink per row.

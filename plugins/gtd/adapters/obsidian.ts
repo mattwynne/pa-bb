@@ -37,6 +37,14 @@ export const noteEvidence = z.object({
   receipt: noteSaveReceipt.shape.outcome.nullable(),
 });
 type RpcInput = Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'];
+const noteChangeTarget = z.strictObject({ vaultId: vaultIdSchema, path: relativeFolder });
+export const noteChange = z.discriminatedUnion('kind', [
+  noteChangeTarget.extend({ kind: z.literal('create'), text: z.string().max(64000) }),
+  noteChangeTarget.extend({ kind: z.literal('section'), heading: z.literal('TODO'),
+    expectedHash: noteEvidence.shape.hash, text: noteSection.shape.text }),
+]);
+export type NoteChange = z.output<typeof noteChange>;
+const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']);
 
 export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInput, signal: AbortSignal) {
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
@@ -165,8 +173,8 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   invalidate() { this.generation++; }
 
-  async createProject(input: { source: string; areaIds: string[]; name: string; operationId: string; initialAction?: string; expectedId?: string;
-    status?: 'active' | 'someday'; initialLinks?: string[] }, signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
+  async prepareProject(input: { source: string; areaIds: string[]; name: string; initialAction?: string; expectedId?: string;
+    status?: 'active' | 'someday'; initialLinks?: string[] }, signal: AbortSignal) {
     const { vaultId, root = '', areasFolder, folder } = this.config;
     const { areaIds } = input;
     if (input.source !== vaultId || !areasFolder) throw new GtdError('invalid_source');
@@ -185,7 +193,8 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const [directory] = directories;
     const id = `${directory}/${input.name}.md`;
     if (!relativeFolder.safeParse(id).success || (input.expectedId && id !== input.expectedId)) throw new GtdError('invalid_source');
-    if (inventory.incomplete || !folders.has(directory) || !areaIds.length) throw new GtdError('invalid_source');
+    if (inventory.incomplete) throw new GtdError('source_unavailable');
+    if (!folders.has(directory) || !areaIds.length) throw new GtdError('invalid_source');
     const resolve = areaLookup(root, areaFolder, notes, folders);
     for (const areaId of areaIds) {
       const areaPath = areaId.replace(/\/$/, '');
@@ -193,14 +202,24 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
           (!areaId.endsWith('/') && !inventory.notes.some(note => note.path === areaId && !note.malformed)) ||
           resolve(areaId, id) !== areaId) throw new GtdError('invalid_source');
     }
-    if (projectTitleInUse(notes, id) || folders.has(id)) return { state: 'exists' };
+    if (projectTitleInUse(notes, id) || folders.has(id)) return null;
 
-    await beforeSave();
     this.checkGeneration(generation, signal);
     const initialAction = input.initialAction ? `\n## TODO\n\n- [ ] ${input.initialAction}\n` : '';
     const evidenceLinks = input.initialLinks?.length ? '\n## ' + correspondenceSections.active + '\n\n' +
       input.initialLinks.map((url, index) => `- [Email ${index + 1}](${url})`).join('\n') + '\n' : '';
-    return this.saveProjectNote(id, `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n${initialAction}${evidenceLinks}`, input.operationId, signal);
+    return { kind: 'create' as const, vaultId, path: id,
+      text: `---\narea: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n---\n\n## ${relationshipsHeading}\n\n${relationshipTable}\n${initialAction}${evidenceLinks}` };
+  }
+
+  async createProject(input: Parameters<ObsidianBackend['prepareProject']>[0] & { operationId: string },
+    signal: AbortSignal, beforeSave: () => Promise<void>): Promise<z.infer<typeof createProjectResult>> {
+    const generation = this.generation;
+    const change = await this.prepareProject(input, signal);
+    if (!change) return { state: 'exists' };
+    await beforeSave();
+    this.checkGeneration(generation, signal);
+    return this.saveProjectNote(change.path, change.text, input.operationId, signal);
   }
 
   async createProjectNote(input: { source: string; id: string; text: string; operationId: string }, signal: AbortSignal,
@@ -375,6 +394,14 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
   async writeActions(target: ActionTarget,
     change: { text: string; expectedHash: string; operationId: string }, signal: AbortSignal) {
     return sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.actionTarget(target), ...change }, signal));
+  }
+
+  prepareActionChange(target: ActionTarget, text: string, expectedHash: string): NoteChange {
+    return { ...this.actionTarget(target), kind: 'section', heading: 'TODO', text, expectedHash };
+  }
+
+  async applyNoteChange(requestId: string, change: NoteChange, signal: AbortSignal) {
+    return noteChangeOutcome.parse(await vaultRpc(this.sdk, 'applyNoteChange', { requestId, change }, signal));
   }
 
   async readCorrespondenceVersion({ source, id }: { source: string; id: string }, signal: AbortSignal) {

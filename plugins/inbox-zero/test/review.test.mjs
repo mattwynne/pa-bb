@@ -37,10 +37,14 @@ function fixture() {
   const messages = [{ ...original('M1'), text: 'Can you confirm the arrival time and loading entrance?' }];
   const notes = new Map([[area.id, []], [project.id, []]]);
   const projects = [{ id: project.id, title: project.title, areaId: area.id }];
-  const outcomes = { failCapture: false, failDraft: false, failReadBack: false, addReplyAfterDraft: false, waitAtCapture: undefined,
+  const outcomes = { failCapture: false, failDraft: false, gtdOutcome: undefined, addReplyAfterDraft: false, waitAtCapture: undefined,
     contactAvailable: false, sender: 'nia@library.example' };
   const mailboxIds = ['screener'];
   const extra = {};
+  const commands = new Map();
+  const actionRows = new Map();
+  const deliveryAttempts = [];
+  const gtdReads = [];
   const call = (handlers, method, input, schema, signal) => {
     const handler = handlers[method];
     if (!handler) assert.fail(method);
@@ -107,7 +111,7 @@ function fixture() {
   };
   const gtd = async (method, input, schema, signal) => {
     if (extra[method]) return call(extra, method, input, schema, signal);
-    const rows = notes.get(input?.id);
+    const rows = notes.get(input?.target?.id ?? input?.id);
     let result;
     switch (method) {
       case 'browseInventory':
@@ -117,34 +121,52 @@ function fixture() {
       case 'listContexts':
         result = { source: 'vault', names: ['Email'] };
         break;
-      case 'inboxZeroCreateProject':
+      case 'requestProjectCreation':
         operations.push([method, input]);
-        notes.set(input.expectedId, []);
-        projects.push({ id: input.expectedId, title: input.name, areaId: input.id });
-        result = { state: 'created', id: input.expectedId };
+        notes.set(input.projectId, []);
+        projects.push({ id: input.projectId, title: input.name, areaId: input.area.id });
+        commands.set(input.requestId, input);
+        result = 'accepted';
         break;
-      case 'readNoteActions':
+      case 'listActions':
         if (!rows) throw new Error('Synthetic note is unavailable.');
-        result = { version: digest(rows), actions: outcomes.failReadBack ? [] : rows };
+        gtdReads.push(method);
+        result = rows;
         break;
-      case 'changeNoteAction': {
+      case 'addAction':
+      case 'changeAction': {
+        deliveryAttempts.push([method, input.requestId]);
+        if (commands.has(input.requestId)) {
+          assert.deepEqual(input, commands.get(input.requestId));
+          result = 'accepted';
+          break;
+        }
         operations.push([method, input]);
         await outcomes.waitAtCapture;
-        if (outcomes.failCapture) throw new Error('synthetic private note');
-        assert.equal(input.change.version, digest(rows));
-        const { change } = input;
-        if (change.operation === 'edit') rows.find(row => row.line === change.line).status = change.status;
-        else rows.push({ line: rows.length + 1, text: change.text + (change.contexts?.length ? ' [[Contexts/Email]]' : ''), status: 'todo' });
-        result = { outcome: 'saved_locally_pending_sync' };
+        if (outcomes.failCapture) { result = 'rejected'; break; }
+        if (method === 'changeAction') {
+          actionRows.get(input.action.addedBy).status = input.status;
+        } else {
+          const row = { line: rows.length + 1, text: input.text + (input.contexts?.length ? ' [[Contexts/Email]]' : ''), status: 'todo' };
+          rows.push(row);
+          actionRows.set(input.requestId, row);
+        }
+        commands.set(input.requestId, input);
+        if (outcomes.loseGtdReply === method) throw new Error('synthetic private note');
+        result = 'accepted';
         break;
       }
+      case 'mutationOutcome':
+        gtdReads.push(method);
+        result = commands.has(input.requestId) ? outcomes.gtdOutcome ?? 'applied' : 'not_found';
+        break;
       default: assert.fail(method);
     }
     return schema.parse(result);
   };
   const providers = { unsubscribe: (method, input, schema) => call(extra, method, input, schema),
     google: (method, input, schema) => call(extra, method, input, schema) };
-  return { operations, diagnostics, outcomes, messages, notes, original, extra, review: reviewExecution(mail, gtd,
+  return { operations, diagnostics, outcomes, messages, notes, original, extra, commands, deliveryAttempts, gtdReads, review: reviewExecution(mail, gtd,
     (...fields) => diagnostics.push(fields), mail, gtd, providers) };
 }
 
@@ -168,7 +190,7 @@ test('Review offers the exact sender as a contact row and verifies it before arc
     const result = await execute(f, card([action], { sender: alex }), types, true);
     assert.equal(result.result.status, 'done', result.result.sentence);
     assert.deepEqual(operationNames(f), [
-      ...(types.includes('action') ? ['changeNoteAction'] : []),
+      ...(types.includes('action') ? ['addAction'] : []),
       ...(types.includes('contact') ? ['inboxZeroRouteWrite'] : []),
       'archive',
     ]);
@@ -198,7 +220,7 @@ test('contact uncertainty stops archive and reports each row separately', async 
     const { result } = await execute(f, card([action], { sender: alex }), ['contact', 'action'], true);
     assert.equal(result.status, 'needs_you');
     assert.deepEqual(result.items.map(item => item.status), contactOutcome === 'confirmed' ? ['done', 'done'] : ['done', 'needs_you']);
-    assert.deepEqual(operationNames(f), ['changeNoteAction', 'inboxZeroRouteWrite',
+    assert.deepEqual(operationNames(f), ['addAction', 'inboxZeroRouteWrite',
       ...(contactOutcome === 'confirmed' ? ['archive'] : [])]);
     assert.match(result.sentence, contactOutcome === 'confirmed' ? /archive could not be confirmed/ : /not archived/);
     assert.doesNotMatch(JSON.stringify(f.diagnostics), /synthetic private|alex@/i);
@@ -223,7 +245,7 @@ test('known project capture verifies text, context and inline due date before ar
   const f = fixture();
   const { result } = await execute(f, card(), ['action']);
   assert.equal(result.status, 'done');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'archive']);
+  assert.deepEqual(operationNames(f), ['addAction', 'archive']);
   assert.deepEqual(f.notes.get(project.id), [{ line: 1, status: 'todo', text: action.title + ' 📅 2026-12-12 [[Contexts/Email]]' }]);
 });
 
@@ -257,8 +279,8 @@ test('Area fallback, optional new project, combined destination and archive only
     const value = card([create, { ...action, target: area }], { project: undefined });
     assert.equal((await execute(f, value, types)).result.status, 'done');
     assert.deepEqual(operationNames(f), [
-      ...(types.includes('project') ? ['inboxZeroCreateProject'] : []),
-      ...(types.includes('action') ? ['changeNoteAction'] : []),
+      ...(types.includes('project') ? ['requestProjectCreation'] : []),
+      ...(types.includes('action') ? ['addAction'] : []),
       'archive',
     ]);
     if (types.includes('action')) assert.equal(f.notes.get(types.includes('project') ? create.expectedId : area.id).length, 1);
@@ -275,21 +297,21 @@ test('unverifiable rows are offered as unavailable instead of blocking the card'
   assert.equal(items[1].requires, 'action');
 });
 
-test('a verified reply draft moves the verified GTD action to In progress before archive', async () => {
+test('the saved draft submits its GTD action update before archive', async () => {
   const f = fixture();
   const { result } = await execute(f, card([action, draft]), ['action', 'draft']);
   assert.equal(result.status, 'needs_you');
   assert.equal(result.archiveState, 'confirmed');
   assert.deepEqual(result.items.map(row => row.status), ['done', 'needs_you']);
   assert.equal(result.items[1].nextStep, 'Review and send the reply in Fastmail Drafts.');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'inboxZeroReplyDraft', 'changeNoteAction', 'archive']);
+  assert.deepEqual(operationNames(f), ['addAction', 'inboxZeroReplyDraft', 'changeAction', 'archive']);
   assert.equal(f.notes.get(project.id)[0].status, 'in_progress');
   assert.equal(f.operations[1][1].body, draft.body);
   assert.equal(f.operations[1][1].emailId, target.anchorId);
 });
 
-test('uncertain capture, missing read-back, and draft or archive race leave the email for the owner', async () => {
-  for (const failure of ['failCapture', 'failReadBack', 'failDraft', 'addReplyAfterDraft']) {
+test('a rejected capture or an uncertain draft leaves the email for the owner', async () => {
+  for (const failure of ['failCapture', 'failDraft', 'addReplyAfterDraft']) {
     const f = fixture();
     f.outcomes[failure] = true;
     const { result } = await execute(f, card([action, draft]), ['action', 'draft']);
@@ -298,6 +320,43 @@ test('uncertain capture, missing read-back, and draft or archive race leave the 
     assert.ok(!operationNames(f).includes('archive'));
     assert.doesNotMatch(JSON.stringify(f.diagnostics), /private note|secret|Nia|café/i);
   }
+});
+
+test('explicit GTD handoff approval can archive at acceptance, while save approval checks the exact command', async () => {
+  for (const archiveAfterGtd of ['accepted', undefined]) {
+    const f = fixture();
+    f.outcomes.gtdOutcome = 'pending';
+    f.outcomes.loseGtdReply = 'addAction';
+    const original = { ...action, archiveAfterGtd };
+    const outcome = await execute(f, card([original]), ['action']);
+    const requestId = f.operations[0][1].requestId;
+    assert.deepEqual(f.deliveryAttempts, [['addAction', requestId], ['addAction', requestId]]);
+    assert.equal(f.commands.size, 1);
+    assert.equal(f.notes.get(project.id).length, 1);
+    assert.equal(f.gtdReads.filter(method => method === 'listActions').length, 1);
+    if (archiveAfterGtd === 'accepted') {
+      assert.equal(outcome.result.archiveState, 'confirmed');
+      assert.deepEqual(f.gtdReads, ['listActions']);
+    } else {
+      assert.equal(outcome.result.archiveHeld, true);
+      assert.deepEqual(outcome.archiveGtd, [{ requestId, rowId: 'i0' }]);
+      assert.deepEqual(operationNames(f), ['addAction']);
+    }
+  }
+});
+
+test('an accepted command that later needs GTD attention holds archive without another draft or command', async t => {
+  const { f, view, publish, submit, until } = await customReview(t);
+  f.outcomes.gtdOutcome = 'pending';
+  const { revision } = await publish([action, draft]);
+  submit(revision, ['i0', 'i1']);
+  await until(() => view().conversations[0]?.result?.archiveHeld);
+  f.outcomes.gtdOutcome = 'needs_attention';
+  await until(() => view().conversations[0]?.result?.archiveState === 'not_run');
+  const row = view().conversations[0];
+  assert.match(row.result.sentence, /required GTD change needs attention/);
+  assert.match(row.result.items[1].sentence, /Saved in Fastmail Drafts/);
+  assert.deepEqual(operationNames(f), ['addAction', 'inboxZeroReplyDraft', 'changeAction']);
 });
 
 test('cards read no message bodies: an unreadable body still gets a card with the agent excerpt', async () => {
@@ -708,7 +767,7 @@ test('(b) a moved school trip offers the old and new times, the project action a
   assert.equal(rows[0].detail, 'Museum trip · Thu, Dec 10, 10:00 → 11:00 · Family');
   const { result } = await f.review.execute(target, source, rows, new AbortController().signal);
   assert.equal(result.status, 'done', result.sentence);
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'inboxZeroEventWrite', 'archive']);
+  assert.deepEqual(operationNames(f), ['addAction', 'addCorrespondence', 'inboxZeroEventWrite', 'archive']);
   assert.deepEqual(f.operations[1][1].url, source.mail.message.url);
   assert.deepEqual(f.operations[2][1], { accountId: target.accountId, emailId: 'M1', query: 'Museum trip', windows: [window], calendarId: 'C1',
     participants: [], title: 'Museum trip', start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H',
@@ -1169,7 +1228,7 @@ test('a draft handoff and an interrupted agent stay in Needs you with their dist
   assert.equal(view().conversations[0].lane, 'done');
   assert.deepEqual(view().conversations[0].result.items, before.result.items);
   assert.equal(history.held(scope.accountId, 'M1'), true);
-  assert.deepEqual(operationNames(f), ['changeNoteAction']);
+  assert.deepEqual(operationNames(f), ['addAction']);
 });
 
 test('an older pending follow-up can still be confirmed with a fresh archive check', async t => {
@@ -1282,6 +1341,38 @@ test('a restarted contact write preserves the confirmed action and the interrupt
   assert.equal(row.attention.nextStep, 'Check Fastmail Contacts before trying again.');
 });
 
+test('restart can deliver the checkpointed action update without saving the draft again', async t => {
+  const sessionId = randomUUID();
+  const input = { requestId: randomUUID(), action: { addedBy: randomUUID() }, status: 'in_progress' };
+  const delivery = { method: 'changeAction', input, draftId: 'Mdraft' };
+  let state = { revision: 0, session: {
+    id: sessionId, mailbox: scope, folder: 'Screener', phase: 'active', round: 1,
+    discovery: { total: 1, slots: [], skim: [], skimOffset: 0 },
+    cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 },
+    conversations: [{ conversationId: 'T1', threadId: 'thread', subject: 'Synthetic reply',
+      emailIds: ['M1'], status: 'applying', round: 1, apply: { requestId: randomUUID(), selected: ['i0', 'i1'], queuedAt: 1, started: true,
+        progress: { current: 'i1', gtdDelivery: delivery, items: [
+          { id: 'i0', label: 'Add GTD action', type: 'action', status: 'done', sentence: 'GTD accepted the action.' },
+          { id: 'i1', label: 'Save reply draft', type: 'draft', status: 'needs_you', sentence: 'Saved in Fastmail Drafts.' },
+        ] } } }],
+  } };
+  const attempts = [];
+  const deck = decisionDeck({ read: () => structuredClone(state), save: next => { state = structuredClone(next); } }, {
+    review: {
+      deliverGtd: async value => { attempts.push(value); return 'accepted'; },
+      execute: () => assert.fail('The checklist and its mail effects cannot replay'),
+    }, diagnose: () => {},
+  });
+  t.after(() => deck.dispose());
+  await deck.wake();
+  await deck.wake();
+  const row = deck.view().session.conversations[0];
+  assert.deepEqual(attempts, [delivery]);
+  assert.equal(row.result.archiveState, 'not_run');
+  assert.equal(row.result.archiveHeld, true);
+  assert.match(row.result.items[1].sentence, /draft is saved.*GTD accepted/i);
+});
+
 test('switching reviews preserves an archive hold and records later follow-up without writing mail', async t => {
   const { f, deck, view, publish, submit, until, sessionId, history, read } = await customReview(t,
     async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
@@ -1313,23 +1404,27 @@ test('a custom GTD action captures into its approved existing target and reads b
   assert.equal(view().conversations[0].card.items[0].action.target.id, project.id);
   submit(revision, [exact.id]);
   await until(() => view().conversations[0]?.status === 'done');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', 'archive']);
-  assert.equal(f.operations[0][1].id, project.id);
+  assert.deepEqual(operationNames(f), ['addAction', 'archive']);
+  assert.equal(f.operations[0][1].target.id, project.id);
   assert.deepEqual(f.notes.get(project.id).map(row => row.text), [title + ' 📅 2026-12-12 [[Contexts/Email]]']);
 });
 
-test('a completed follow-up cannot release the archive after the approved GTD action changes', async t => {
+test('a completed follow-up leaves archive held while a required GTD command is pending', async t => {
   const { f, deck, view, publish, submit, until, sessionId } = await customReview(t,
     async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
   const pending = followUp(randomUUID(), 'Check the room setup', true);
+  f.outcomes.gtdOutcome = 'pending';
   const { revision } = await publish([action, pending]);
   submit(revision, ['i0', pending.id]);
   await until(() => view().conversations[0]?.result?.archiveHeld);
-  f.notes.get(project.id)[0].text = 'Unrelated change';
   await deck.completeFollowUp('thread', sessionId, 'T1', revision, pending.id);
-  await until(() => view().conversations[0]?.result?.sentence.startsWith('The action changed before archiving.'));
-  assert.deepEqual(operationNames(f), ['changeNoteAction']);
+  assert.deepEqual(operationNames(f), ['addAction']);
   assert.equal(view().conversations[0].result.archiveHeld, true);
+  assert.equal(f.gtdReads.filter(method => method === 'listActions').length, 1);
+  f.outcomes.gtdOutcome = 'applied';
+  await until(() => view().conversations[0]?.result?.archiveState === 'confirmed');
+  assert.deepEqual(operationNames(f), ['addAction', 'archive']);
+  assert.equal(f.gtdReads.filter(method => method === 'listActions').length, 1);
 });
 
 for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', 'cancelled']) {
@@ -1354,7 +1449,7 @@ for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', '
     submit(prepared.revision, ['i0', 'i1']);
     await until(() => f.operations.length === 2);
     assert.equal(view().conversations[0].status, 'applying');
-    assert.deepEqual(operationNames(f), ['changeNoteAction', 'pending correspondence']);
+    assert.deepEqual(operationNames(f), ['addAction', 'pending correspondence']);
     assert.deepEqual(links, []);
     if (scenario === 'email changed') f.messages.push(f.original('Mnew'));
     if (scenario === 'mailbox switched') await deck.start({ ...scope, mailboxId: 'paperwork' });
@@ -1364,7 +1459,7 @@ for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', '
       resolve();
       await stopped;
       assert.equal(view().conversations[0].result.archiveState, 'not_run');
-      assert.deepEqual(operationNames(f), ['changeNoteAction', 'pending correspondence']);
+      assert.deepEqual(operationNames(f), ['addAction', 'pending correspondence']);
       assert.deepEqual(links, []);
       return;
     }
@@ -1372,14 +1467,14 @@ for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', '
 
     if (scenario === 'save confirmed') {
       await until(() => view().conversations[0]?.status === 'done');
-      assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence', 'archive']);
+      assert.deepEqual(operationNames(f), ['addAction', 'addCorrespondence', 'archive']);
     } else {
       await until(() => history.held(scope.accountId, 'M1') && (
         scenario === 'mailbox switched' ? view().mailbox.mailboxId === 'paperwork' : view().conversations[0]?.status === 'needs_you'
       ));
-      assert.deepEqual(operationNames(f), ['changeNoteAction', 'addCorrespondence']);
+      assert.deepEqual(operationNames(f), ['addAction', 'addCorrespondence']);
     }
-    assert.deepEqual(readBack.at(-1), ['changeNoteAction', 'addCorrespondence']);
+    assert.deepEqual(readBack.at(-1), ['addAction', 'addCorrespondence']);
     assert.equal(links.length, 1);
   });
 }
@@ -1468,6 +1563,59 @@ test('approved project correspondence through iCloud sync', {
       if (scanning) assert.equal((await vault.status()).mirrors[0].filesystem, 'guarded');
       assert.doesNotMatch(vault.logs(), /invalid_path|Loading entrance|T1.M1/);
     } finally { releaseReadBack.resolve(); }
+  });
+});
+
+test('durable GTD commands through iCloud sync', {
+  skip: process.env.PA_TEST_REVIEW_SYNC !== '1', timeout: 60_000,
+}, async t => {
+  const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
+  for (const scenario of ['idle', 'held', 'scan starts after inventory']) await t.test(scenario, async subtest => {
+    const areaId = 'Life/Areas/School.md';
+    const vault = await reviewSyncFixture(subtest, project, fixture().messages[0].url, { areaId });
+    const projectId = 'Life/Projects/Open the reading club.md';
+    const create = { requestId: randomUUID(), area: { source: project.source, id: areaId },
+      projectId, name: 'Open the reading club' };
+    const held = scenario === 'held';
+    const pending = held ? project.id : projectId;
+    if (held) await vault.holdScan();
+    if (scenario === 'scan starts after inventory') {
+      vault.hooks.beforeNoteChange = input => input.change.kind === 'create' ? vault.holdScan() : undefined;
+    }
+    assert.equal(await vault.gtd('requestProjectCreation', create), 'accepted');
+    const add = { requestId: randomUUID(), target: { kind: 'project', source: project.source, id: pending },
+      text: 'Check the schedule', ...(held ? {} : { afterProject: create.requestId }) };
+    const edit = { requestId: randomUUID(), action: { addedBy: add.requestId }, status: 'in_progress' };
+    assert.equal(await vault.gtd('addAction', add), 'accepted');
+    assert.equal(await vault.gtd('changeAction', edit), 'accepted');
+    await vault.drain();
+    assert.equal(await vault.gtd('mutationOutcome', { requestId: create.requestId }), held ? 'pending' : 'applied', vault.logs());
+    assert.equal(await vault.gtd('mutationOutcome', { requestId: edit.requestId }), 'applied', vault.logs());
+    assert.match(await vault.logical(pending), /- \[\/\] Check the schedule/);
+    const requests = held ? [add, edit] : [create, add, edit];
+    assert.deepEqual(vault.changes.map(change => change.requestId), requests.map(request => request.requestId));
+    const operationIds = requests.map(request => {
+      const id = vault.operationId(request.requestId);
+      assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      assert.notEqual(id, request.requestId);
+      return id;
+    });
+    assert.equal(new Set(operationIds).size, operationIds.length);
+    assert.deepEqual(vault.commits.map(commit => commit.operationId), scenario === 'idle' ? [] : operationIds);
+    if (held) {
+      assert.equal(await vault.canonical(), vault.note);
+      await vault.releaseScan();
+      await vault.scanAgain();
+      vault.retry();
+      await vault.drain();
+      assert.equal(await vault.gtd('mutationOutcome', { requestId: create.requestId }), 'applied', vault.logs());
+    } else {
+      if (scenario !== 'idle') await assert.rejects(vault.canonical(pending), { code: 'ENOENT' });
+      assert.match(await vault.logical(pending), /^---\narea: "Life\/Areas\/School.md"/);
+      assert.equal(await vault.gtd('addAction', add), 'accepted');
+      await vault.drain();
+      assert.equal(vault.changes.length, 3);
+    }
   });
 });
 
@@ -1720,17 +1868,17 @@ for (const busy of [false, true]) test(`a correspondence failure reopens with a 
     await assert.rejects(revise(first.revision, [payment, link]), /no matching save receipt/);
     receipt = 'not_saved';
   }
-  assert.deepEqual(operationNames(f), ['changeNoteAction', ...attempts]);
+  assert.deepEqual(operationNames(f), ['addAction', ...attempts]);
   await assert.rejects(revise(first.revision, [payment]), /Keep the previously approved project link/);
   const next = await revise(first.revision, [payment, link]);
   assert.equal(view().current, 'T1');
   assert.equal(history.held(scope.accountId, 'M1'), true);
   assert.throws(() => submit(next.revision, ['i0']), /Select the previously approved project link/);
-  assert.deepEqual(operationNames(f), ['changeNoteAction', ...attempts]);
+  assert.deepEqual(operationNames(f), ['addAction', ...attempts]);
   f.extra.addCorrespondence = save;
   submit(next.revision, ['i0', 'i1']);
   await until(() => view().conversations[0]?.status === 'done');
-  assert.deepEqual(operationNames(f), ['changeNoteAction', ...attempts, 'changeNoteAction', 'addCorrespondence', 'archive']);
+  assert.deepEqual(operationNames(f), ['addAction', ...attempts, 'addAction', 'addCorrespondence', 'archive']);
   assert.notEqual(failedOperationId, f.operations.at(-2)[1].operationId);
   assert.equal(f.notes.get(project.id).length, 2);
   assert.equal(links.length, 1);
@@ -1765,5 +1913,5 @@ test('older failed correspondence can recover by exact link read-back without re
   assert.deepEqual(operationNames(f), ['addCorrespondence']);
   submit(next.revision, ['i0']);
   await until(() => view().conversations[0]?.status === 'done');
-  assert.deepEqual(operationNames(f), ['addCorrespondence', 'changeNoteAction', 'archive']);
+  assert.deepEqual(operationNames(f), ['addCorrespondence', 'addAction', 'archive']);
 });

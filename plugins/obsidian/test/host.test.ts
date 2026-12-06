@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID as requestId } from 'node:crypto';
 import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { CatalogFake, FilesFake, MemoryState, hash } from './fakes.ts';
@@ -46,6 +47,30 @@ test('plugin note creation preserves existing notes and attributes the local rec
       { operationId: duplicate.operationId, outcome: 'not_saved', reason: 'conflict' });
     assert.equal(files.notes.get('one/Projects/New.md'), input.text);
     assert.equal(files.saved.find(receipt => receipt.operationId === input.operationId)?.path, input.path);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('plugin note commands allocate their own operation ID and reconcile a lost publication reply', async () => {
+  const { harness, files } = await setup();
+  try {
+    const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+    await harness.behavior.callRpc('connect', { vaultId: 'one' });
+    const input = { requestId: requestId(), change: { kind: 'create', vaultId: 'one',
+      path: 'Projects/Book club.md', text: '# Book club\n' } };
+    const commit = files.commit.bind(files);
+    files.commit = async change => {
+      await commit(change);
+      throw new VaultError('uncertain');
+    };
+    const apply = (args = input) => harness.behavior.callRpc('applyNoteChange', args, caller);
+    assert.equal(await apply(), 'unresolved');
+    assert.equal(await apply(), 'accepted');
+    assert.equal(await apply(), 'accepted');
+    assert.equal(await apply({ ...input, change: { ...input.change, text: 'Different text' } }), 'rejected');
+    assert.equal(files.saved.length, 1);
+    assert.match(files.saved[0].operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[a-f0-9]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notEqual(files.saved[0].operationId, input.requestId);
+    assert.equal(files.notes.get('one/Projects/Book club.md'), input.change.text);
   } finally { await harness.lifecycle.dispose(); }
 });
 

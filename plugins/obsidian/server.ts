@@ -7,6 +7,7 @@ import { Obsidian } from './core/service.ts';
 import { VaultError } from './core/ports.ts';
 import { InventoryTrace } from './core/inventory-trace.ts';
 import { Admission } from './core/admission.ts';
+import { noteChanges } from './core/note-changes.ts';
 import type { MirrorCatalog, VaultFiles, NoteParser, StateRepository } from './core/ports.ts';
 import { LocalReceipts } from './adapters/local-receipts.ts';
 import { recoveryPrompt } from './core/receipt-recovery.ts';
@@ -37,6 +38,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   const icloud = new ICloud(bb.sdk, diagnose, ledger, parser, desktop, managed);
   const service = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
   const admission = new Admission();
+  const applyNoteChange = noteChanges(bb, service);
   // Sync conflicts resolve themselves: notes are merged, other files keep their newest version.
   const sweepStop = new AbortController();
   const sweeper = new ConflictSweeper(icloud, () => icloud.conflictAccess().targets, dependencies?.merge ?? agentMerge(bb), (outcome, kind) => {
@@ -74,6 +76,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this vault operation.' });
   };
   bb.rpc.register(rpcContract, {
+    applyNoteChange(input, context) {
+      gtdOnly(context);
+      return evidence(() => applyNoteChange(input, context.experimental_signal), context);
+    },
     actionSaveReceipt({ operationId }, context) {
       gtdOnly(context);
       return evidence(async () => {

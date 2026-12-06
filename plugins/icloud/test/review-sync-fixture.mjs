@@ -9,13 +9,15 @@ import { emptyState } from '../core/ports.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
 import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 
-export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrite = false } = {}) {
+export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrite = false, areaId } = {}) {
   const directory = await mkdtemp('/tmp/pa-review-sync-');
   const remote = join(directory, 'replica/Vault');
   const note = '# Synthetic project\n';
   const hosts = new Map();
   const saves = [];
   const commits = [];
+  const changes = [];
+  const hooks = {};
   let scan, releaseScan;
   const rpc = (caller, destination, method, input, signal) => hosts.get(destination).harness.behavior.callRpc(method, input, {
     experimental_caller: { kind: 'plugin', pluginId: caller },
@@ -36,6 +38,16 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
           if (rejectBeforeWrite) await writeFile(join(local, project.id), note + 'Concurrent edit.\n');
         }
         if (method === 'fileCommit') commits.push(input);
+        if (method === 'applyNoteChange') {
+          changes.push(input);
+          await hooks.beforeNoteChange?.(input);
+        }
+        if (method === 'vaultInventory' && areaId && (await status()).mirrors[0].filesystem === 'ready') {
+          return outputSchema.parse({ source: { vaultId: project.source, name: 'Synthetic', cloudConnected: true,
+            enabled: true, phase: 'ready', lastSuccess: null, failure: null },
+          notes: [areaId, project.id].map(path => ({ path, properties: {}, malformed: false })),
+          folders: ['Life/Projects', 'Life/Areas'], incomplete: false });
+        }
         return outputSchema.parse(await rpc(id, pluginId, method, input, signal));
       },
     } } });
@@ -59,6 +71,10 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
     await mkdir(folder, { recursive: true });
   await writeFile(join(remote, 'Life/.obsidian/app.json'), '{}');
   await writeFile(join(remote, project.id), note);
+  if (areaId) {
+    await mkdir(dirname(join(remote, areaId)), { recursive: true });
+    await writeFile(join(remote, areaId), '# Synthetic Area\n');
+  }
   const initial = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY);
   try {
     await initial.ensure();
@@ -82,16 +98,21 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
   const status = () => cloud.harness.behavior.callRpc('status', null);
   assert.equal((await status()).mirrors[0].filesystem, 'ready');
   return {
-    note, saves, commits, status,
+    note, saves, commits, changes, hooks, status,
     gtd: (method, input, signal) => rpc('inbox-zero', 'gtd', method, input, signal),
+    drain: () => gtd.harness.behavior.runSchedule('deliver-mutations'),
+    retry: () => gtd.bb.storage.database().prepare('UPDATE gtd_mutations SET retry_at = 0').run(),
+    operationId: requestId => obsidian.bb.storage.database().prepare('SELECT operation_id FROM note_change_requests WHERE request_id = ?').get(requestId)?.operation_id,
+    releaseScan: async () => { releaseScan?.(); await scan; },
+    scanAgain: () => cloud.harness.behavior.runSchedule('selected-folder-sync'),
     evidence: operationId => rpc('gtd', 'obsidian', 'noteEvidence',
       { vaultId: project.source, path: project.id, operationId, includeReceiptHash: true }),
     logs: () => JSON.stringify(obsidian.harness.inspection.logEntries),
-    canonical: () => readFile(join(local, project.id), 'utf8'),
-    async logical() {
-      if (!scan) return this.canonical();
+    canonical: (path = project.id) => readFile(join(local, path), 'utf8'),
+    async logical(path = project.id) {
+      if (!scan) return this.canonical(path);
       const read = await rpc('obsidian', 'icloud', 'fileRead',
-        { version: 1, revision: 1, mirrorId: project.source, path: project.id });
+        { version: 1, revision: 1, mirrorId: project.source, path });
       assert.ok(read.ok, JSON.stringify(read));
       return Buffer.from(read.value.base64, 'base64').toString('utf8');
     },

@@ -19,7 +19,7 @@ const resultLabels = { done: 'Done', needs_you: 'Needs you', not_run: 'Not run',
 const preparationLabels: Partial<Record<Row['status'], string>> = {
   screening: 'Screening', preparing: 'Preparing checklist', ready: 'Ready and waiting', blocked: 'Preparation stopped',
 };
-const workLabels = { queued: 'Approved and queued', running: 'Applying checklist', follow_up: 'Follow-up in progress', archive: 'Checking the deferred archive' };
+const workLabels = { queued: 'Approved and queued', running: 'Applying checklist', follow_up: 'Follow-up in progress', archive: 'Checking the deferred archive', gtd: 'Waiting for GTD before archiving' };
 const subjectOf = (row: Row) => row.subject || '(No subject)';
 
 /** One plain-language line for what Review is doing now. */

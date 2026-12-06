@@ -71,18 +71,30 @@ const standardText = z.string().max(standardTextLimit);
 const noteHash = z.string().regex(/^[0-9a-f]{64}$/);
 export const actionTextLimit = 2000;
 export const actionText = z.string().trim().min(1).max(actionTextLimit).regex(/^[^\u0000-\u001f\u007f]+$/u);
-export const inboxZeroProjectRpc = {
-  inboxZeroCreateProject: { input: createProjectInput.extend({ expectedId: reference.shape.id,
-    status: z.enum(['active', 'someday']).optional(),
-    action: actionText.max(400).optional(), links: z.array(z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/)).min(1).max(5),
-  }), output: createProjectResult },
-};
 export const actionLine = z.number().int().min(1).max(standardTextLimit);
 export const actionTarget = reference.extend({ kind: z.enum(['project', 'area']) });
 const versionedAction = actionTarget.extend({ line: actionLine, version: noteHash });
 export const openActionStatus = z.enum(['todo', 'in_progress']);
 export const actionStatus = z.enum([...openActionStatus.options, 'done']);
 export type ActionStatus = z.infer<typeof actionStatus>;
+const mutationRequest = z.strictObject({ requestId: z.uuid() });
+export const projectCommand = mutationRequest.extend({
+  area: reference, projectId: reference.shape.id, name: projectName,
+});
+export const addActionCommand = mutationRequest.extend({
+  target: actionTarget, text: actionText, contexts: actionContexts.optional(), afterProject: z.uuid().optional(),
+});
+export const changeActionCommand = mutationRequest.extend({
+  action: z.union([z.strictObject({ addedBy: z.uuid() }), z.strictObject({ target: actionTarget, text: standardText.min(1) })]),
+  status: actionStatus,
+});
+export const mutationCommand = z.discriminatedUnion('kind', [
+  projectCommand.extend({ kind: z.literal('project') }),
+  addActionCommand.extend({ kind: z.literal('add_action') }),
+  changeActionCommand.extend({ kind: z.literal('change_action') }),
+]);
+const mutationAcceptance = z.enum(['accepted', 'rejected']);
+const mutationOutcome = z.enum(['pending', 'applied', 'needs_attention', 'not_found']);
 const actionEdit = z.strictObject({
   line: actionLine, version: noteHash, text: actionText.optional(), contexts: actionContexts.optional(),
   status: actionStatus.optional().describe('Set the action state. Supply status or complete.'),
@@ -205,6 +217,11 @@ export const rpcContract = defineRpcContract({
   listContexts: { input: z.null(), output: z.object({
     source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor), complete: z.boolean(),
   }).strict() },
+  requestProjectCreation: { input: projectCommand, output: mutationAcceptance },
+  addAction: { input: addActionCommand, output: mutationAcceptance },
+  changeAction: { input: changeActionCommand, output: mutationAcceptance },
+  mutationOutcome: { input: mutationRequest, output: mutationOutcome },
+  listActions: { input: actionTarget, output: z.array(z.strictObject({ text: standardText, status: actionStatus })) },
   browseActions: { input: z.null(), output: z.object({
     source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(),
     actions: z.array(z.object({

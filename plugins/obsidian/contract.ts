@@ -29,6 +29,11 @@ const sectionHeading = z.string().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/);
 const sectionInput = noteInput.extend({ heading: sectionHeading });
 const sectionText = z.string().max(16000);
 const operationId = z.string().uuid();
+export const noteChange = z.discriminatedUnion('kind', [
+  noteInput.extend({ kind: z.literal('create'), text: z.string().max(64000) }),
+  sectionInput.extend({ kind: z.literal('section'), expectedHash: hash, text: sectionText }),
+]);
+export const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']);
 const outcome = z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']);
 const moveInput = noteInput.extend({
   destination: consumerFolder, operationId, expectedHash: hash.optional(),
@@ -44,6 +49,10 @@ const actionSaveReceipt = z.strictObject({
   at: z.iso.datetime(),
 });
 export const rpcContract = defineRpcContract({
+  applyNoteChange: {
+    input: z.strictObject({ requestId: z.uuid(), change: noteChange }),
+    output: noteChangeOutcome,
+  },
   actionSaveReceipt: {
     input: z.strictObject({ operationId }),
     output: z.strictObject({

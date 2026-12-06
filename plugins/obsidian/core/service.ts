@@ -11,6 +11,8 @@ import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, lo
 import { sourcePage } from './person-contract.ts';
 import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, OrphanAction, OrphanInspection, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
 import type { InventoryTrace } from './inventory-trace.ts';
+import type { z } from 'zod';
+import type { noteChange, noteChangeOutcome } from '../contract.ts';
 export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 1024, scanMs: 3000, rows: 500, page: 50, cursors: 10, cursorMs: 60000, proofs: 256 } as const;
 export const READ_LIMITS = { sessions: 4, idleMs: 5 * 60000, lifetimeMs: 30 * 60000, bytes: MAX_NOTE_BYTES, serialized: 60000 } as const;
 type SourceContext = { source: Source; revision: number; catalog: Catalog };
@@ -705,6 +707,46 @@ export class Obsidian {
     const { text } = noteSection(this.parser, note.text, input.heading);
     if (text.length > 16000) throw new VaultError('output_limit', 'Open the section in Obsidian to read it in full.');
     return { hash: note.hash, text };
+  }
+
+  async applyNoteChange(input: z.infer<typeof noteChange>, operationId: string, replay: boolean,
+    signal: AbortSignal): Promise<z.infer<typeof noteChangeOutcome>> {
+    const { vaultId, path } = input;
+    try {
+      validPath(path);
+      const { revision } = await this.source(vaultId);
+      if (replay) {
+        const receipts = await this.files.receipts({ mirrorId: vaultId, revision, path, operationId, limit: 1 });
+        this.check(vaultId, revision);
+        const receipt = receipts.find(row => row.kind === 'save' && row.operationId === operationId &&
+          row.mirrorId === vaultId && row.path === path);
+        if (receipt?.outcome === 'saved_locally_pending_sync' || receipt?.outcome === 'not_saved') {
+          await this.clearPending(operationId);
+          return receipt.outcome === 'not_saved' ? 'rejected' : 'accepted';
+        }
+        // Before retrying, establish both the absence of a receipt and the
+        // absence of an unresolved intent. Old overlay receipts can expire.
+        const created = Number.parseInt(operationId.slice(0, 8) + operationId.slice(9, 13), 16);
+        if (receipt || this.state.pending?.some(row => row.operationId === operationId) ||
+            this.clock() - created >= 30 * 24 * 60 * 60 * 1000) return 'unresolved';
+      }
+      const result = input.kind === 'create'
+        ? await this.create({ vaultId, path, text: input.text, operationId }, signal)
+        : await this.write(vaultId, path, input.expectedHash,
+          before => replaceNoteSection(this.parser, before, input.heading, input.text),
+          false, signal, '', operationId, false, revision);
+      return result.receipt.outcome === 'saved_locally_pending_sync' ? 'accepted'
+        : result.receipt.outcome === 'not_saved' ? 'rejected' : 'unresolved';
+    } catch (error) {
+      const category = error instanceof VaultError ? error.category : 'unavailable';
+      if (!signal.aborted && !(error instanceof VaultError && error.diagnosticReported) && category !== 'busy')
+        this.diagnose('rpc', category);
+      // The mirror can briefly refuse a routed write while leaving scan mode.
+      if (['conflict', 'invalid_path', 'invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit'].includes(category))
+        return 'rejected';
+      if (['uncertain', 'operation_reused', 'operation_expired'].includes(category)) return 'unresolved';
+      return 'retry';
+    }
   }
 
   savePersonBio(input: PersonTarget & { expectedHash: string; operationId: string; bio: string }, signal?: AbortSignal) {

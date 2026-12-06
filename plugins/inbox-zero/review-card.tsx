@@ -106,6 +106,7 @@ function ChecklistRow({ item, checked, disabled, onChange }: { item: Item; check
       <label id={id + '-label'} htmlFor={id}><strong>{item.label}</strong></label>
       <div id={id + '-details'} className="deck-check-details">
         <ActionDetails action={item.action} />
+        {item.archiveAfterGtd === 'accepted' && <small>Archive after GTD accepts</small>}
         {item.problem && <small className="deck-problem">{item.problem}</small>}
       </div>
     </div>

@@ -41,8 +41,10 @@ const googleCalendar = z.strictObject({ provider: z.literal('google'), account: 
 const response = z.enum(['accepted', 'tentative', 'declined']);
 
 const correspondenceItem = z.strictObject({ type: z.literal('correspondence'), ...recommended, project: projectTarget });
+const archiveAfterGtd = z.enum(['accepted', 'applied']).optional()
+  .describe('When this approved step permits archive. Defaults to applied. Use accepted only for an explicit handoff to GTD.');
 const actionFields = {
-  title: singleLine, target: gtdTarget, context: singleLine.max(240).optional(), due: z.iso.date().optional(),
+  title: singleLine, target: gtdTarget, context: singleLine.max(240).optional(), due: z.iso.date().optional(), archiveAfterGtd,
 };
 export const customId = z.uuid();
 export const customItem = z.strictObject({
@@ -62,13 +64,13 @@ export const checklistId = z.union([z.string().regex(/^i[0-9]$/), customId]);
 
 export const checklistItem = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('project'), ...recommended, area: areaTarget, title: projectTitle,
-    expectedId: z.string().min(1).max(1024) }).describe('Create a GTD project in the verified Area.'),
+    expectedId: z.string().min(1).max(1024), archiveAfterGtd }).describe('Create a GTD project in the verified Area.'),
   z.strictObject({ type: z.literal('action'), ...recommended,
     title: singleLine.describe('Action text in Markdown. Write each person as a link to their GTD People note, such as [[People/Alex Example]].'),
     target: gtdTarget,
-    context: singleLine.max(240).optional(), due: z.iso.date().optional() })
+    context: singleLine.max(240).optional(), due: z.iso.date().optional(), archiveAfterGtd })
     .describe('Add a GTD action to an existing Area or project. If a project item is also selected, the action goes in the new project.'),
-  z.strictObject({ type: z.literal('draft'), ...recommended, title: singleLine, body: instruction })
+  z.strictObject({ type: z.literal('draft'), ...recommended, title: singleLine, body: instruction, archiveAfterGtd })
     .describe('Save a Fastmail reply draft. Requires the action item. The draft is never sent.'),
   z.strictObject({ type: z.literal('contact'), ...recommended })
     .describe('Add the exact sender address to Fastmail Contacts.'),
@@ -154,7 +156,7 @@ const preparedItem = z.object({
   id: checklistId, type: z.string(), label: z.string().max(300), detail: z.string().max(1200),
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
   blocksArchive: z.boolean().optional(), required: z.literal(true).optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
-  action: actionDisplay.optional(),
+  action: actionDisplay.optional(), archiveAfterGtd: z.literal('accepted').optional(),
 });
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
@@ -169,7 +171,7 @@ const result = z.object({
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   lane: z.enum(['up_next', 'preparing', 'now', 'applying', 'done']).nullable(),
-  work: z.enum(['queued', 'running', 'follow_up', 'archive']).optional(),
+  work: z.enum(['queued', 'running', 'follow_up', 'archive', 'gtd']).optional(),
   attention: z.object({ reason: z.string(), nextStep: z.string() }).optional(),
   chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),

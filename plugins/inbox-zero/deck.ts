@@ -5,7 +5,8 @@ import type { automaticArchive, ChecklistItem, deckRpc, FollowUpReport, mailbox,
 import { preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
-import type { ArchiveAction, ChecklistProgress, ContactProof, MailSnapshot, MailTarget, PreparedItem, reviewExecution } from './review-execution.ts';
+import type { ArchiveAction, ArchiveGtd, ChecklistProgress, ContactProof, MailSnapshot, MailTarget, PreparedItem, reviewExecution } from './review-execution.ts';
+import { gtdArchivePolicy } from './review-execution.ts';
 import { correspondenceProject } from './review-items.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
@@ -32,7 +33,7 @@ type Conversation = {
   spawnUnconfirmed?: true;
   recheck?: PreparationRecheck;
   preparationNextStep?: string;
-  source?: MailSnapshot; archiveAction?: ArchiveAction; contact?: ContactProof; candidateIds?: string[];
+  source?: MailSnapshot; archiveAction?: ArchiveAction; archiveGtd?: ArchiveGtd[]; contact?: ContactProof; candidateIds?: string[];
   replies?: ReplyContext; refresh?: ContextRefresh;
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
   apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true; progress?: ChecklistProgress };
@@ -108,6 +109,7 @@ function needsCorrespondenceHold(item: Conversation) {
 function markDoneKey(item: Conversation) {
   const result = item.result;
   if (result?.automatic || (item.status !== 'needs_you' && item.status !== 'blocked' && !result?.markedDoneAt) || activeFollowUp(item)) return;
+  if (item.archiveGtd?.length && !result?.archiveState) return;
   return createHash('sha256').update(JSON.stringify([
     item.threadId, item.round, item.emailIds, item.revision, item.approvedRequestId, item.apply?.requestId,
     result?.sentence ?? item.detail ?? 'Handled manually.', result?.items ?? [], result?.archiveState, item.detail,
@@ -169,6 +171,7 @@ function attentionFor(item: Conversation): Row['attention'] {
       'Check the checklist effect in the original or BB conversation before taking further action.');
     return { reason: row.sentence, nextStep };
   }
+  if (item.archiveGtd?.length && !result?.archiveState) return;
   if (result?.archiveState && result.archiveState !== 'confirmed' || !activeFollowUp(item) && !item.apply)
     return { reason: result?.sentence ?? 'Review could not confirm the approved work.',
       nextStep: result?.archiveState === 'unconfirmed' || result?.archiveState === 'partial'
@@ -206,8 +209,8 @@ function interruptedChecklist(item: Conversation, sentence: string) {
   const items = apply.resumeArchive ? item.result?.items ?? [] : (apply.progress?.items ?? []).map(row =>
     row.id === apply.progress?.current && row.status === 'not_run' ? { ...row, status: 'needs_you' as const,
       sentence: row.label + ' was interrupted before the outcome could be confirmed.' } : row);
-  const held = item.result?.archiveHeld || item.items?.some(row => apply.selected.includes(row.id) &&
-    (correspondenceProject(row.item) || row.item.type === 'custom' &&
+  const held = item.result?.archiveHeld || apply.progress?.gtdDelivery || item.items?.some(row => apply.selected.includes(row.id) &&
+    (gtdArchivePolicy(row.item) === 'applied' || correspondenceProject(row.item) || row.item.type === 'custom' &&
     row.item.operation.kind === 'follow_up' && row.item.operation.blocksArchive));
   item.status = 'needs_you';
   item.result = { status: 'needs_you', items, archiveState, ...(held && archiveState !== 'confirmed' ? { archiveHeld: true } : {}), sentence };
@@ -296,7 +299,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const lane = laneFor(item, current);
       const attention = lane ? attentionFor(item) : undefined;
       const work = item.apply ? item.apply.resumeArchive ? 'archive' : item.apply.started ? 'running' : 'queued' :
-        activeFollowUp(item) ? 'follow_up' : undefined;
+        activeFollowUp(item) ? 'follow_up' : item.archiveGtd?.length && !item.result?.archiveState ? 'gtd' : undefined;
       const recheckKey = session.phase !== 'switching' ? preparationRecheckKey(item) : undefined;
       // The displayed original already has its own verified date. Use the existing mailbox skim for the rest.
       const otherMessages = item.status === 'ready' ? item.emailIds.flatMap(id => {
@@ -320,6 +323,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           ...(item.replies ? { replies: item.replies } : {}),
           items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, item: entry }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
+              ...(action && gtdArchivePolicy(entry) === 'accepted' ? { archiveAfterGtd: 'accepted' as const } : {}),
               ...(entry.type === 'custom' && entry.operation.kind === 'follow_up' ? { blocksArchive: entry.operation.blocksArchive } : {}),
               ...(preview ? { preview } : {}), ...(action ? { action } : {}),
               ...(rowRequired(entry, item.recovery) ? { required: true as const } : {}) })),
@@ -671,7 +675,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return ports.review.unsubscribeEvidence(session.mailbox.accountId, emailId, diagnosticsOnly);
   }
 
-  function advanceFollowUps(item: Conversation, session: Session) {
+  function advanceFollowUps(item: Conversation, session: Session, archiveSentence = 'Follow-up complete. Checking the email before archiving.') {
     if (item.apply || !item.result || item.result.markedDoneAt) return;
     const result = item.result;
     for (const row of result.items) {
@@ -685,9 +689,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
     const blocked = item.items?.some(row => row.item.type === 'custom' && row.item.operation.kind === 'follow_up' &&
       row.item.operation.blocksArchive && result.items.some(outcome => outcome.id === row.id && outcome.status !== 'done'));
-    if (result.archiveHeld && !result.archiveState && !blocked && session.phase !== 'switching') {
+    if (result.archiveHeld && !result.archiveState && !blocked && !item.archiveGtd?.length && session.phase !== 'switching') {
       item.status = 'applying';
-      result.sentence = 'Follow-up complete. Checking the email before archiving.';
+      result.sentence = archiveSentence;
       item.apply = { requestId: randomUUID(), selected: [], queuedAt: Date.now(), resumeArchive: true };
     } else if (result.archiveState === 'confirmed' && result.items.every(row => row.status === 'done')) {
       item.status = 'done';
@@ -1317,7 +1321,27 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (!item?.apply) return;
     const { conversationId, apply } = item;
     if (apply.started) {
-      // Review restarted during writes. Never replay them.
+      const delivery = apply.progress?.gtdDelivery;
+      if (delivery?.draftId && !apply.resumeArchive) {
+        // A confirmed draft is already in Fastmail. Only its checkpointed GTD
+        // handoff can be delivered again, with the same request ID.
+        const controller = new AbortController();
+        const done = (async () => {
+          const state = await ports.review.deliverGtd(delivery, controller.signal).catch(() => 'unconfirmed');
+          if (controller.signal.aborted) return;
+          edit(session.id, conversationId, live => {
+            const row = live.apply?.progress?.items.find(result => result.id === live.apply?.progress?.current);
+            const message = state === 'accepted' ? 'The draft is saved. GTD accepted the action update.'
+              : state === 'rejected' ? 'The draft is saved. GTD rejected the action update.'
+                : 'The draft is saved. GTD did not confirm receipt of the action update.';
+            if (row) { row.status = 'needs_you'; row.sentence = message; }
+            interruptedChecklist(live, message + ' Check the remaining approved steps before archiving.');
+          });
+        })().finally(() => { execution = undefined; wake(); });
+        execution = { controller, done };
+        return;
+      }
+      // The checklist can contain other writes with no safe replay contract.
       edit(session.id, conversationId, (live, current) => {
         interruptedChecklist(live, apply.resumeArchive
           ? 'Review restarted during the archive. Check Fastmail before taking further action.'
@@ -1386,7 +1410,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
         const live = lookup(current, conversationId);
         return live?.status === 'applying' && live.revision === item.revision &&
           live.apply?.requestId === apply.requestId && isDeepStrictEqual(live.apply.selected, apply.selected);
-      }, { deferred: apply.resumeArchive, checkpoint: progress =>
+      }, { deferred: apply.resumeArchive, approval: JSON.stringify([session.id, conversationId, apply.requestId]), checkpoint: progress =>
         edit(session.id, conversationId, live => { live.apply!.progress = progress; }) });
       edit(session.id, conversationId, (live, current) => {
         if (apply.resumeArchive) {
@@ -1413,7 +1437,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
           return;
         }
         if (outcome.archiveSource) live.source = outcome.archiveSource;
-        if (outcome.archiveAction) live.archiveAction = outcome.archiveAction;
+        if (outcome.archiveGtd) live.archiveGtd = outcome.archiveGtd;
         live.result = item.recovery && outcome.result.archiveState !== 'confirmed'
           ? { ...outcome.result, archiveHeld: true } : outcome.result;
         if (outcome.result.archiveState === 'confirmed') delete live.recovery;
@@ -1433,6 +1457,25 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
       } catch { /* The review was replaced. */ }
     }).finally(() => { execution = undefined; wake(); });
     execution = { controller, done };
+  }
+
+  async function settleGtdArchive(session: Session, item: Conversation) {
+    if (!item.archiveGtd?.length || item.apply || item.result?.archiveState || item.result?.markedDoneAt) return;
+    const state = await ports.review.checkGtdArchive(item.archiveGtd);
+    if (state === 'pending' || disposed) return;
+    if (read().session?.id !== session.id) return;
+    edit(session.id, item.conversationId, (live, current) => {
+      if (!live.result || live.apply || live.result.archiveState || live.result.markedDoneAt ||
+          !isDeepStrictEqual(live.archiveGtd, item.archiveGtd)) return;
+      if (state === 'needs_attention') {
+        live.result.archiveState = 'not_run';
+        live.result.sentence = 'A required GTD change needs attention. Check GTD before archiving.';
+        return;
+      }
+      delete live.archiveGtd;
+      advanceFollowUps(live, current, 'GTD applied the required changes. Checking the email before archiving.');
+    });
+    wake();
   }
 
   async function settleFollowUps(session: Session, item: Conversation) {
@@ -1542,6 +1585,8 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     const observed = session;
     await Promise.all([
       reconcileMovedArchives(observed),
+      ...observed.conversations.filter(item => item.archiveGtd?.length && !item.result?.archiveState).map(item =>
+        settleGtdArchive(observed, item).catch(() => ports.diagnose('gtd_archive_gate', 'unavailable'))),
       ...observed.conversations.filter(item => !item.apply && activeFollowUp(item)).map(item =>
         settleFollowUps(observed, item).catch(() => diagnose(observed, item, 'follow_up_state', 'unavailable', 'uncertain'))),
     ]);

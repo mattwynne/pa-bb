@@ -1,6 +1,6 @@
 # 8. Transfer responsibility at mutation acceptance
 
-Status: proposed.
+Status: accepted.
 
 Builds on [ADR 0003, Adopt a hexagonal architecture](0003-layered-hexagonal-testing.md).
 
@@ -23,10 +23,13 @@ acknowledges only when it can finish or surface the accepted work after a restar
 An adapter can retry a failed delivery with the same request ID. The receiver
 recognizes the same request and rejects reuse of the ID for a different command.
 
-- **Inbox Zero** owns the approved checklist and submits commands in order.
-  It can move on after GTD accepts a command. A lost reply is a delivery problem
-  for the adapter. Recovery of an action update after a saved draft starts with
-  that update.
+- **Inbox Zero** owns the approved checklist, the submission order, and what
+  the approval permits next. A handoff step is satisfied when GTD accepts it.
+  A save-before-archive step holds the archive until GTD reports that exact
+  command applied. Existing or ambiguous approvals keep their archive gate.
+  Inbox Zero uses the GTD request ID and domain outcome. A lost reply is a
+  delivery problem for the adapter. Recovery of an action update after a saved
+  draft starts with that update.
 - **GTD** owns project and action commands, their order and dependencies, and
   any GTD decision that needs the user. Its public API uses GTD references and
   outcomes. Its Obsidian adapter translates the command and hands off the note
@@ -52,15 +55,15 @@ separately if GTD later adopts event sourcing.
 
 ## Consequences
 
-- Keeping local-save confirmation in Inbox Zero would require less tracking
-  in GTD. Durable acceptance gives GTD the recovery work and lets Inbox Zero
-  finish its checklist while a note save waits for access to the mirror.
+- Keeping note-save verification in Inbox Zero would require less tracking in
+  GTD. Durable acceptance gives GTD the recovery work. Inbox Zero can continue
+  an approved handoff while a note save waits for access to the mirror.
 - The receiver must retain enough information to recover accepted work and
   recognize retries. Later commands wait inside GTD for their prerequisite to
   reach Obsidian. If that prerequisite needs attention, the dependent commands
-  stay pending. Inbox Zero may archive before the user sees the edit in
-  Obsidian. The plugin responsible for the unresolved work surfaces it to the
-  user.
+  stay pending. An explicit handoff approval may permit archive before the edit
+  is visible in Obsidian. A save-before-archive approval continues to hold it.
+  The plugin responsible for the unresolved work surfaces it to the user.
 - Obsidian and iCloud can change how they coordinate local writes and sync.
   They retain responsibility for surfacing unresolved conflicts and sync
   failures.
