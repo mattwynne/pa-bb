@@ -78,6 +78,28 @@
   margin-bottom: 12px;
 }
 .gtd-page-heading { grid-row: 2; min-height: var(--gtd-action-size); }
+.gtd-page-title { flex: 1; min-width: 0; }
+.gtd-page-title > h1:has(+ .gtd-project-status) { display: inline; }
+.gtd-project-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: middle;
+  margin-inline-start: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.gtd-project-status[data-status='done'] {
+  background: color-mix(in oklab, var(--success, #27815d) 15%, var(--background));
+  color: color-mix(in oklab, var(--success, #27815d) 55%, var(--foreground));
+}
+.gtd-project-status > svg { width: 12px; height: 12px; }
 .gtd-detail-sections { display: grid; gap: 12px; }
 .gtd-detail-sections > section + section {
   border-block-start: 1px solid var(--border);

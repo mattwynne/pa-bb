@@ -488,6 +488,7 @@ function ThreadRow({ thread, showArchived }: { thread: PluginSidebarThread; show
 }
 
 const projectStatuses = { active: 'Active', someday: 'Someday', done: 'Done', all: 'All' } as const;
+const projectStatusLabel = (status: Project['status']) => status === 'deferred' ? 'Deferred' : projectStatuses[status];
 type ProjectFilter = keyof typeof projectStatuses;
 // Keep the filter when BB unmounts the Areas panel to show a project or thread.
 let lastProjectFilter: ProjectFilter = 'active';
@@ -777,7 +778,13 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           </>}
         </nav>}
         <div className="gtd-page-heading">
-          <h1 tabIndex={-1} ref={heading}>{title}</h1>
+          <div className="gtd-page-title">
+            <h1 tabIndex={-1} ref={heading}>{title}</h1>
+            {project && <>{' '}<span className="gtd-project-status" data-status={project.status}>
+              {project.status === 'done' && <Icon name="Check" aria-hidden="true" />}
+              {projectStatusLabel(project.status)}
+            </span></>}
+          </div>
           {project && projectMenu(project)}
           {area && <RowActions label={`Actions for Area ${area.title}`} actions={areaActions} />}
         </div>
@@ -837,7 +844,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
             const mail = mailRows && (mailRows.get(item.id) ?? 'incomplete');
             return <li key={item.id} className="gtd-project-row">
               <PanelLink className="gtd-browser-link" destination={recordDestination('projects', inventory.source, item.id)}>
-                {item.title}{status === 'all' && <span className="gtd-row-status">{item.status[0].toUpperCase() + item.status.slice(1)}</span>}
+                {item.title}{status === 'all' && <span className="gtd-row-status">{projectStatusLabel(item.status)}</span>}
                 <Icon name="ChevronRight" aria-hidden="true" />
               </PanelLink>
               {mail && mail !== 'clear' && <span className="gtd-project-mail" data-mail={mail}>

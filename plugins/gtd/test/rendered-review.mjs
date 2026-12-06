@@ -48,6 +48,12 @@ const cli = async (...args) => (await exec(process.execPath, [join(bb, 'host-dae
 let browser, daemon;
 const ref = { source: 'one', id: 'Projects/Learn woodworking.md' };
 const source = { backend: 'obsidian', id: 'one', name: 'Synthetic vault', obsidian: { vault: 'Synthetic vault', root: '' }, scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null };
+const statusProjects = [
+  { id: 'Projects/Measure the opening.md', title: 'Measure the opening', status: 'active', label: 'Active' },
+  { id: 'Projects/Deferred/Order the trim.md', title: 'Order the trim', status: 'deferred', label: 'Deferred' },
+  { id: 'Projects/Someday/Compare window treatments.md', title: 'Compare custom window treatments for the living room and both upstairs bedrooms', status: 'someday', label: 'Someday' },
+  { id: 'Projects/Done/Replace the living room window.md', title: '🪟 Replace the living room window', status: 'done', label: 'Done' },
+];
 const projectNote = legacyTitle => `---\ntitle: ${legacyTitle}\narea: Areas/Learning.md\n---\n`;
 async function connectSyntheticVault(pkg) {
   for (const directory of ['.obsidian', 'Projects/Done', 'Projects/Someday', 'Areas', 'Elsewhere']) await mkdir(join(vault, directory), { recursive: true });
@@ -146,12 +152,13 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
-    const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390 });
+    const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390,
+      colorScheme: mode === 'project-status' && width === 390 ? 'dark' : 'light' });
     page.setDefaultTimeout(12000);
     if (mode === 'composer-project') await page.addInitScript(() => {
       const OriginalSocket = window.WebSocket;
@@ -378,6 +385,7 @@ try {
         await heldRead;
         if (failInventory) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
         const projects = mode === 'empty' ? [] : [{ id: projectId, title, status: projectStatus, areaId: assignedAreas[0], ...(assignedAreas.length > 1 ? { areaIds: assignedAreas } : {}) }];
+        if (mode === 'project-status') projects.push(...statusProjects.map(({ id, title, status }) => ({ id, title, status, areaId: assignedAreas[0] })));
         if (extraProject) projects.push(extraProject);
         if (mode === 'area-mail') projects.push(
           { id: 'Projects/Unknown.md', title: 'Unknown mail', status: 'active', areaId: assignedAreas[0] },
@@ -1136,6 +1144,59 @@ try {
       await actions.getByRole('button', { name: 'Add action', exact: true }).click();
       await actions.locator('.gtd-context-picker summary').press('Enter');
       await actions.getByText('Create context notes', { exact: false }).waitFor();
+    } else if (mode === 'project-status') {
+      const header = nav.locator('.gtd-page-heading');
+      const badge = header.locator('.gtd-project-status');
+      const pathFor = id => `/plugins/gtd/projects/${Buffer.from(JSON.stringify([ref.source, id])).toString('base64url')}`;
+      const verifyBadge = async ({ title, status, label }) => {
+        const titleHeading = heading(title);
+        await titleHeading.waitFor();
+        assert.equal(await badge.innerText(), label);
+        assert.equal(await titleHeading.getByText(label, { exact: true }).count(), 0);
+        assert.equal(await badge.locator('svg[aria-hidden="true"]').count(), status === 'done' ? 1 : 0);
+        const overflow = header.getByLabel(`Actions for project ${title}`, { exact: true });
+        const titleLines = await titleHeading.evaluate(el => [...el.getClientRects()].map(rect => rect.toJSON()));
+        const lastLine = titleLines.at(-1);
+        const pill = await badge.boundingBox();
+        const menu = await overflow.boundingBox();
+        const row = await header.boundingBox();
+        assert.ok(Math.abs(menu.x + menu.width - row.x - row.width) < 1);
+        assert.ok(pill.x + pill.width <= menu.x && pill.y >= row.y && pill.y + pill.height <= row.y + row.height);
+        if (status === 'active' || (status === 'done' && width === 1280)) {
+          assert.ok(pill.x >= lastLine.right && pill.x - lastLine.right <= 12);
+          assert.ok(pill.y < lastLine.bottom && pill.y + pill.height > lastLine.top);
+        }
+        if (status === 'someday' && width === 390) assert.ok(titleLines.length > 1);
+        return overflow;
+      };
+      await heading('Areas').waitFor();
+      assert.equal(await badge.count(), 0);
+      await openLearning();
+      assert.equal(await badge.count(), 0);
+      const done = statusProjects.find(project => project.status === 'done');
+      await filter.press('Enter');
+      await nav.getByRole('radio', { name: 'Done', exact: true }).press('Space');
+      await page.keyboard.press('Escape');
+      await link(done.title).press('Enter');
+      const overflow = await verifyBadge(done);
+      assert.ok(await heading(done.title).evaluate(el => el.matches(':focus')));
+      await page.keyboard.press('Tab');
+      assert.ok(await overflow.evaluate(el => el.matches(':focus-visible')));
+      await page.keyboard.press('Enter');
+      await nav.getByRole('button', { name: 'Archive linked threads', exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+      assert.ok(await overflow.evaluate(el => el.matches(':focus')));
+      const donePalette = await badge.evaluate(el => getComputedStyle(el).backgroundColor);
+      await page.screenshot({ path: join(artifacts, `project-status-done-${width}.png`) });
+      for (const project of statusProjects) {
+        await page.goto(`${base}${pathFor(project.id)}`);
+        await verifyBadge(project);
+        if (project.status !== 'done') assert.notEqual(await badge.evaluate(el => getComputedStyle(el).backgroundColor), donePalette);
+        if (project.status === 'someday') await page.screenshot({ path: join(artifacts, `project-status-long-${width}.png`) });
+      }
+      await page.goto(`${base}${pathFor('Projects/Removed.md')}`);
+      await nav.getByText('This project is unavailable in the current inventory.').waitFor();
+      assert.equal(await badge.count(), 0);
     } else if (mode === 'browser-flow') {
       await heading('Areas').waitFor();
       const header = nav.locator('.gtd-page-header');
