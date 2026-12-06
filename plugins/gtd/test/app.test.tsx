@@ -64,6 +64,7 @@ test('GTD registers a navigation panel and keeps area, project and thread action
     { path: 'projects', experimental_hideFromNavigation: true },
     { path: 'people', experimental_hideFromNavigation: true },
     { path: 'actions', experimental_hideFromNavigation: true },
+    { path: 'history', experimental_hideFromNavigation: true },
   ]);
   const slot = setup();
   const projectLink = await slot.findByRole('link', { name: 'Learn woodworking' });

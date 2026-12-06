@@ -88,6 +88,16 @@ On an Area page, choose **Add project**, enter a name, and choose **Create proje
 
 In the BB composer, type `@` and part of a name to find **GTD projects** and **GTD Areas**, including folder-only Areas. A mention gives the agent the item's exact reference as context. Ask BB to open the mentioned item in GTD to get a one-click link. The read-only `gtd_resolve_detail_link` tool verifies the kind, source and ID against the configured inventory and returns the canonical same-app detail link.
 
+### History
+
+Open **GTD → History** for a cumulative flow chart. Switch between **Actions** and **Projects**, select an Area or **All Areas**, and choose 30, 90, or 365 days. The legend shows the latest verified counts for the selection. Expand **Exact counts by observation** for the dated counts behind the chart.
+
+Actions include all checkbox states in the TODO sections of Area notes and project landing notes across all project statuses. Assignments use GTD’s Area index, including its existing roll-up of nested assignment targets. Projects and their actions count once in each assigned Area. **All Areas** counts each item once and includes unassigned work. Historical filters use the Area IDs observed at capture time. A path rename creates a new Area ID.
+
+GTD checks at startup and at ten minutes past each hour, independently of the view. It keeps the first verified observation per dataset per Vancouver day for up to 365 days across the four most recently sampled configurations. The starting point is the first verified observation. Unavailable sources, incomplete inventories, unreadable TODO sections, and missed runs leave gaps in the affected chart. Action counts use per-note local reads and recheck the project and Area inventory at the end of collection. Observations cover local reads during the collection interval.
+
+Agents can use `gtd_list_flow_areas` for the historical Area IDs and `gtd_read_flow` with the same dataset, Area, and day filters. Continue the Area list with `nextOffset` and the returned `scope` token. Omit `areaId` for All Areas.
+
 ### Actions
 
 Keep project and Area actions as Markdown checkboxes under `## TODO` in the Obsidian landing note. Use `[ ]` for todo, `[/]` for in progress, and `[x]` for done. Click a row or press Space on its checkbox to cycle through Todo, In progress, and Done. **Undo** restores the action’s status before completion. Use **Add action** to create a todo. The **Open** filter shows todo and in-progress actions. The **In progress** filter shows only started actions.

@@ -1,3 +1,4 @@
+import { installFlowFixture, renderedFlow } from './rendered-flow.mjs';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
 import { chromium } from 'playwright';
@@ -23,6 +24,7 @@ await mkdir(join(root, 'home')); await mkdir(artifacts, { recursive: true });
 const base = `http://127.0.0.1:${port}`;
 const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'), BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
 const native = process.env.BB_REVIEW_MODE === 'native-refresh';
+const flowPreview = process.env.BB_REVIEW_MODE?.split(',').includes('flow-history');
 const peoplePreview = process.env.BB_REVIEW_MODE?.split(',').includes('person-avatar');
 const actionTextPreview = !process.env.BB_REVIEW_MODE || process.env.BB_REVIEW_MODE.split(',').includes('action-contexts');
 const avery = { source: 'one', id: 'People/Avery Chen.md' };
@@ -127,7 +129,8 @@ try {
   assert.ok(unconfigured, 'Harmless GTD read must fail honestly before vault selection');
   assert.match(await cli('plugin', 'logs', 'gtd', '-n', '5'), /GTD list unconfigured/);
   console.log('Runtime checks: Obsidian status and property-write caller refusal, GTD unconfigured guard and bounded diagnostic verified.');
-  if (native || peoplePreview || actionTextPreview) await connectSyntheticVault(pkg);
+  if (native || peoplePreview || actionTextPreview || flowPreview) await connectSyntheticVault(pkg);
+  if (flowPreview) await installFlowFixture({ cli, vault, root, project: ref.id });
   if (peoplePreview) {
     const log = openSync(join(root, 'daemon.log'), 'w', 0o600);
     daemon = spawn(process.execPath, [join(bb, 'dist/bb-app.js'), 'host-daemon', 'join', '--server-url', base],
@@ -152,7 +155,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = ['browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = [...(flowPreview ? ['flow-history'] : []), 'browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -160,6 +163,14 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390,
       colorScheme: mode === 'project-status' && width === 390 ? 'dark' : 'light' });
     page.setDefaultTimeout(12000);
+    if (mode === 'flow-history') {
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await renderedFlow({ page, base, width, artifacts });
+      assert.deepEqual(errors, []);
+      await page.close();
+      continue;
+    }
     if (mode === 'composer-project') await page.addInitScript(() => {
       const OriginalSocket = window.WebSocket;
       window.WebSocket = class extends OriginalSocket {

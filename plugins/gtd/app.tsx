@@ -15,6 +15,7 @@ import { useAreaMailStatus } from './area-mail-status.ts';
 import { AreaStandard } from './area-standard.tsx';
 import { NoteActions } from './note-actions.tsx';
 import { PanelLink } from './panel-link.tsx';
+import { FlowPanel } from './flow-panel.tsx';
 import { GtdTabs } from './gtd-tabs.tsx';
 import { PersonPanel } from './person-page.tsx';
 import { BioInteraction } from './person-bio-form.tsx';
@@ -898,6 +899,8 @@ export default definePluginApp(app => {
     experimental_hideFromNavigation: true, component: PersonPanel });
   app.slots.navPanel({ id: 'actions', path: 'actions', title: 'GTD', icon: 'ListTodo',
     experimental_hideFromNavigation: true, component: ActionsPanel });
+  app.slots.navPanel({ id: 'history', path: 'history', title: 'GTD', icon: 'ListTodo',
+    experimental_hideFromNavigation: true, component: FlowPanel });
   for (const kind of ['Project', 'Area'] as const) app.slots.experimental_threadContextSegment({
     id: `gtd-${kind.toLowerCase()}`, title: kind, group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread, order: 20,
     useVisible: input => useComposerRecord(input)?.kind === kind,

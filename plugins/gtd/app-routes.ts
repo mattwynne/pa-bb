@@ -3,9 +3,10 @@ import { reference } from './contract.ts';
 type RecordRef = { source: string; id: string };
 export type PanelPath = 'areas' | 'projects';
 type RecordPanel = PanelPath | 'people';
-export type Destination = { panel: RecordPanel | 'actions'; subPath?: string };
+export type Destination = { panel: RecordPanel | 'actions' | 'history'; subPath?: string };
 export const areasIndex: Destination = { panel: 'areas' };
 export const actionsIndex: Destination = { panel: 'actions' };
+export const historyIndex: Destination = { panel: 'history' };
 export const peopleIndex: Destination = { panel: 'people' };
 export const unassignedArea: Destination = { panel: 'areas', subPath: 'unassigned' };
 
