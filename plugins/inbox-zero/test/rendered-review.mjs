@@ -631,9 +631,9 @@ export default bb => {
       inboxZeroStandingMetadata: input => ({ ...source(input), sender: sender.address, standingMetadata: { to: [], attachments: [] } }),
       inboxZeroStandingSource: input => ({ ...source(input), version: source(input).identity,
         conversationId: rowById.get(input.emailId).conversationId, expectedMailboxIds: [mailboxOf(input.emailId)] }),
-      inboxZeroArchive: async input => {
+      archive: async input => {
         await effect('archive', input);
-        if (input.filing === 'standing') {
+        if (Object.hasOwn(input, 'reconcile')) {
           if (input.emailId === 'M3') {
             await new Promise(resolve => setTimeout(resolve, 3000));
             return 'uncertain';
@@ -1160,7 +1160,7 @@ export default bb => {
     await page.setViewportSize({ width: 1280, height: 960 });
     const all = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     // Standing cleanup can settle while cards prepare, so its effects interleave with checklist effects.
-    const standing = write => ['pending', 'outcome'].includes(write.method) || write.input.filing === 'standing';
+    const standing = write => ['pending', 'outcome'].includes(write.method) || Object.hasOwn(write.input, 'reconcile');
     assert.deepEqual(all.filter(standing).map(write => [write.method, write.input.emailId]), [
       ['pending', undefined], ['archive', 'Mpitch'], ['outcome', undefined],
       ['pending', undefined], ['archive', 'M3'], ['outcome', undefined],

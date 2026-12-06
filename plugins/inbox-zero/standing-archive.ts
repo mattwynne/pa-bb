@@ -44,8 +44,12 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
   async function dispatch(prior: Receipt, reconcile: boolean) {
     save.run(prior.plan.emailId, JSON.stringify({ ...prior, status: 'pending' }));
     try {
-      const status = await (prior.journal ? reviewMail : mail)('inboxZeroArchive',
-        { ...prior.plan, filing: 'standing', operationId: prior.operationId, reconcile }, outcome);
+      const { accountId, emailId, identity, mailboxIds, expectedMailboxIds, threadVersion } = prior.plan;
+      const status = await (prior.journal ? reviewMail : mail)('archive', {
+        accountId, emailId, identity, mailboxIds, removeMailboxIds: expectedMailboxIds, reconcile,
+        ...(threadVersion ? { threadVersion } : {}),
+        archiveIfEmpty: prior.paths.length === 1 && prior.paths[0] === 'Inbox',
+      }, outcome);
       save.run(prior.plan.emailId, JSON.stringify({ ...prior, status }));
       return { status };
     } catch {

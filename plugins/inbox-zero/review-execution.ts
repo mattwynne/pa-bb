@@ -510,10 +510,9 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         archiveSource = latest;
       }
       stage = 'archive';
-      for (const row of archiveSource.sources) {
+      for (const { version, ...row } of archiveSource.sources) {
         signal.throwIfAborted();
-        const outcome = await mail('inboxZeroArchive', { ...row, expectedMailboxIds: [target.mailboxId],
-          filing: 'review', operationId: randomUUID(), reconcile: false }, archiveResult);
+        const outcome = await mail('archive', { ...row, removeMailboxIds: [target.mailboxId], threadVersion: version }, archiveResult, signal);
         if (outcome === 'changed' && !archived && nothingWritten()) return { changed: true };
         if (outcome !== 'confirmed') throw new Stop(archived ? 'Archived ' + archived + ' of ' + archiveSource.sources.length +
           ' emails. Check Fastmail before trying again.' : 'The archive could not be confirmed. Check Fastmail before trying again.');

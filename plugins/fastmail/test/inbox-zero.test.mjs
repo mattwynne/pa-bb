@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
@@ -211,11 +210,13 @@ test('Archive polling uses the dedicated opt-in, checks the JMAP login and reche
   }
 });
 
-async function fixture({ filing = false, mime, plain, htmlTruncated = false, changeOnHtml, oversizeBatch = false, parts } = {}) {
-  let mailboxIds = filing ? { inbox: true, school: true } : { inbox: true, work: true };
+async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, changeOnHtml, oversizeBatch = false, parts } = {}) {
+  let mailboxIds = onlyInbox ? { inbox: true } : { inbox: true, work: true };
   let keywords = { $flagged: true };
   let mode = 'ordinary';
   let writes = 0;
+  let readbacks = 0;
+  let dispatched = false;
   let state = '1';
   let threadIds = [emailId];
   const bodyBatches = [];
@@ -247,8 +248,7 @@ async function fixture({ filing = false, mime, plain, htmlTruncated = false, cha
         })), notFound: [] });
         return reply({
         list: [
-          ['inbox', 'Inbox', 'inbox'], ['work', 'Paperwork', null], ['archive', 'Archive', 'archive'],
-          ...(filing ? [['school', 'School', null]] : []),
+          ['inbox', 'Inbox', 'inbox'], ['work', 'Paperwork', null], ['archive', 'Localized Archive', 'archive'],
         ].map(([id, name, role]) => ({ id, name, role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true } })),
         notFound: [],
       });
@@ -266,8 +266,13 @@ async function fixture({ filing = false, mime, plain, htmlTruncated = false, cha
         assert.equal(input.limit, 5);
         return reply({ ids: [emailId], position: 0 });
       case 'Thread/get':
+        assert.ok(!dispatched || mode !== 'sibling', 'archive readback only checks the exact message');
         return reply({ list: [{ id: 'Tfixture', emailIds: threadIds }], notFound: [] });
       case 'Email/get':
+        if (dispatched) {
+          readbacks++;
+          if (mode === 'unavailable') return new Response('SYNTHETIC_PRIVATE_RESPONSE', { status: 503 });
+        }
         if (input.fetchHTMLBodyValues) {
           assert.equal(input.ids.length, 1);
           htmlReads.push(...input.ids);
@@ -282,8 +287,10 @@ async function fixture({ filing = false, mime, plain, htmlTruncated = false, cha
         return reply({
         state: input.fetchHTMLBodyValues && changeOnHtml === 'state' ? 'different' : state, notFound: [], list: input.ids.map(id => ({
           id, blobId: input.fetchHTMLBodyValues && changeOnHtml === 'blob' ? 'Bdifferent' : 'B' + id,
-          threadId: id === 'Mother' || input.fetchHTMLBodyValues && changeOnHtml === 'conversation' ? 'Tother' : 'Tfixture',
-          mailboxIds, keywords, receivedAt: '2026-12-01T12:00:00Z',
+          threadId: id === 'Mother' || dispatched && mode === 'changed_identity' ||
+            input.fetchHTMLBodyValues && changeOnHtml === 'conversation' ? 'Tother' : 'Tfixture',
+          mailboxIds: mode === 'delayed' && readbacks === 1 ? { ...mailboxIds, inbox: true } : mailboxIds,
+          keywords, receivedAt: '2026-12-01T12:00:00Z',
           ...(input.properties.includes('subject') ? { subject: 'Synthetic bulletin' } : {}),
           ...(input.properties.includes('to') ? { to: [{ email: 'recipient@example.test' }] } : {}),
           ...(input.properties.includes('attachments') ? { attachments: [{ name: 'Synthetic.PDF' }] } : {}),
@@ -305,20 +312,31 @@ async function fixture({ filing = false, mime, plain, htmlTruncated = false, cha
         writes++;
         assert.equal(input.ifInState, state);
         if (mode === 'stale') return Response.json({ methodResponses: [['error', { type: 'stateMismatch', description: 'SYNTHETIC_PRIVATE_SERVER_ERROR' }, tag]] });
-        assert.deepEqual(input.update, { [emailId]: { 'mailboxIds/inbox': null, ...(filing ? { 'mailboxIds/work': true } : {}) } });
-        delete mailboxIds.inbox;
-        if (filing) mailboxIds.work = true;
+        if (mode === 'rejected') return reply({ notUpdated: { [emailId]: { type: 'forbidden', description: 'SYNTHETIC_PRIVATE_SERVER_ERROR' } } });
+        assert.deepEqual(input.update, { [emailId]: { 'mailboxIds/inbox': null, ...(onlyInbox ? { 'mailboxIds/archive': true } : {}) } });
+        dispatched = true;
+        if (mode !== 'unchanged') delete mailboxIds.inbox;
+        if (onlyInbox) mailboxIds.archive = true;
+        if (mode === 'keyword_changed') keywords.$seen = true;
+        if (mode === 'label_changed') mailboxIds = { archive: true };
+        if (mode === 'sibling') threadIds.push('Mnew');
         state += '-changed';
-        if (mode === 'uncertain') throw Error('SYNTHETIC_PRIVATE_SERVER_ERROR');
+        if (mode === 'ambiguous_ack') return reply({ updated: { [emailId]: null }, notUpdated: { [emailId]: { type: 'forbidden' } } });
+        if (mode !== 'ordinary') throw Error('SYNTHETIC_PRIVATE_SERVER_ERROR');
         return reply({ updated: { [emailId]: null } });
       }
       default: throw new Error('Unexpected JMAP method');
     }
   });
   const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
-  return { call, log, bodyBatches, htmlReads, get writes() { return writes; }, move() { mailboxIds = { work: true }; },
+  return { call, log, bodyBatches, htmlReads, get writes() { return writes; }, get readbacks() { return readbacks; },
+    move() { mailboxIds = { work: true }; },
     updateConversation() { threadIds = [...threadIds, 'Mnew']; },
     longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; }, mode: value => { mode = value; }, close: () => host.harness.lifecycle.dispose() };
+}
+
+function archivePlan({ accountId, emailId, mailboxIds, identity, version }) {
+  return { accountId, emailId, mailboxIds, identity, removeMailboxIds: ['inbox'], threadVersion: version };
 }
 
 function htmlMime(markup) {
@@ -444,23 +462,21 @@ test('conditional archive leaves external moves and new conversation evidence al
   const f = await fixture();
   try {
     const get = () => f.call('inboxZeroSourceState', { accountId, emailId });
-    const archive = (value, operationId = randomUUID(), reconcile = false) =>
-      f.call('inboxZeroArchive', { ...value, expectedMailboxIds: ['inbox'], filing: 'review', operationId, reconcile });
     const previous = await get();
     f.updateConversation();
-    assert.equal(await archive(previous), 'changed');
+    assert.equal(await f.call('archive', archivePlan(previous)), 'changed');
     assert.equal(f.writes, 0);
-    const current = await get();
-    const operationId = randomUUID();
+    const current = archivePlan(await get());
     f.mode('stale');
-    assert.equal(await archive(current, operationId), 'retryable');
+    assert.equal(await f.call('archive', current), 'retryable');
+    assert.equal(f.writes, 2, 'only a definite stateMismatch retries the conditional write');
     f.mode('uncertain');
-    assert.equal(await archive(current, operationId), 'confirmed');
+    assert.equal(await f.call('archive', current), 'confirmed');
     assert.deepEqual((await get()).mailboxIds, ['work']);
-    assert.equal(await archive(current, operationId, true), 'confirmed');
-    assert.equal(await archive(current), 'skipped');
+    assert.equal(await f.call('archive', { ...current, reconcile: true }), 'confirmed');
+    assert.equal(await f.call('archive', current), 'skipped');
     assert.equal(f.writes, 3);
-    assert.match(f.log.join('\n'), /inbox_zero_archive dispatch_uncertain/);
+    assert.match(f.log.join('\n'), /archive_write transport/);
     assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
   } finally { await f.close(); }
 });
@@ -493,22 +509,46 @@ test('related mail search returns exact metadata in other conversations without 
   } finally { await f.close(); }
 });
 
-test('filing into verified Paperwork updates only the exact folder delta and reconciles without repeat', async () => {
-  const f = await fixture({ filing: true });
+test('archive is caller-independent and an exact acknowledgement confirms the system Archive fallback', async () => {
+  const f = await fixture({ onlyInbox: true });
   try {
     const read = () => f.call('inboxZeroOriginal', { accountId, emailId });
     const { original: _, ...before } = await read();
-    const plan = { ...before, expectedMailboxIds: ['inbox'], destMailboxId: 'work', filing: 'paperwork', operationId: randomUUID(), reconcile: false };
-    assert.equal(await f.call('inboxZeroArchive', { ...plan, destMailboxId: 'school' }), 'permanent');
+    const plan = { ...archivePlan(before), threadVersion: undefined };
+    const client = { experimental_caller: { kind: 'client' } };
+    assert.equal(await f.call('archive', { ...plan, archiveIfEmpty: false }, client), 'permanent');
+    assert.equal(await f.call('archive', { ...plan, accountId: 'other' }, client), 'permanent');
     assert.equal(f.writes, 0);
-    f.mode('uncertain');
-    assert.equal(await f.call('inboxZeroArchive', plan), 'confirmed');
-    assert.deepEqual((await read()).mailboxIds, ['school', 'work']);
-    assert.equal(await f.call('inboxZeroArchive', { ...plan, reconcile: true }), 'confirmed');
+    assert.equal(await f.call('archive', plan, client), 'confirmed');
+    assert.equal(f.readbacks, 0);
+    assert.deepEqual((await read()).mailboxIds, ['archive']);
+    assert.equal(await f.call('archive', { ...plan, reconcile: true }, client), 'confirmed');
     assert.equal(f.writes, 1);
   } finally { await f.close(); }
 });
 
+for (const [mode, outcome, reads, diagnostic] of [
+  ['delayed', 'confirmed', 2],
+  ['sibling', 'confirmed', 1],
+  ['ambiguous_ack', 'confirmed', 1, 'archive_write invalid_response'],
+  ['unavailable', 'uncertain', 3, 'archive_readback http_status=503'],
+  ['unchanged', 'uncertain', 3, 'archive_readback source_membership_remains'],
+  ['label_changed', 'uncertain', 3, 'archive_readback mailbox_membership_changed'],
+  ['keyword_changed', 'uncertain', 3, 'archive_readback keywords_changed'],
+  ['changed_identity', 'uncertain', 1, 'archive_readback identity_mismatch'],
+  ['rejected', 'permanent', 0, 'archive_write provider_refusal'],
+]) test('archive checks ' + mode + ' without replaying the write', async () => {
+  const f = await fixture();
+  try {
+    const plan = archivePlan(await f.call('inboxZeroSourceState', { accountId, emailId }));
+    f.mode(mode);
+    assert.equal(await f.call('archive', plan), outcome);
+    assert.equal(f.readbacks, reads);
+    assert.equal(f.writes, 1);
+    if (diagnostic) assert.ok(f.log.includes('Fastmail ' + diagnostic));
+    assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
+  } finally { await f.close(); }
+});
 
 test('standing screening includes exact To and file names and a changed thread prevents dispatch', async () => {
   const f = await fixture();
@@ -518,13 +558,13 @@ test('standing screening includes exact To and file names and a changed thread p
     const read = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
     assert.deepEqual(metadata.standingMetadata, read.standingMetadata);
     assert.deepEqual(read.standingMetadata, { to: [{ email: 'recipient@example.test' }], attachments: [{ name: 'Synthetic.PDF' }] });
-    const { conversationId, ...plan } = await f.call('inboxZeroStandingSource', { accountId, emailId, paths: ['Inbox'] });
-    const input = { ...plan, threadVersion: read.version, reconcile: false, operationId: randomUUID(), filing: 'standing' };
+    const plan = await f.call('inboxZeroStandingSource', { accountId, emailId, paths: ['Inbox'] });
+    const input = { ...archivePlan(plan), threadVersion: read.version };
     f.updateConversation();
-    assert.equal(await f.call('inboxZeroArchive', input), 'changed');
+    assert.equal(await f.call('archive', input), 'changed');
     assert.equal(f.writes, 0);
     const fresh = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
-    assert.equal(await f.call('inboxZeroArchive', { ...input, threadVersion: fresh.version }), 'confirmed');
+    assert.equal(await f.call('archive', { ...input, threadVersion: fresh.version }), 'confirmed');
     assert.equal(f.writes, 1);
   } finally { await f.close(); }
 });

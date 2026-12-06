@@ -30,8 +30,10 @@ test('standing cleanup yields for a sibling message and reconciles uncertainty w
       return schema.parse(candidate);
     }
     if (operation === 'inboxZeroEvidence') return schema.parse(body);
-    assert.equal(operation, 'inboxZeroArchive');
-    assert.deepEqual(value, { ...plan, threadVersion, operationId: input.operationId, filing: 'standing', reconcile: dispatches.length > 0 });
+    assert.equal(operation, 'archive');
+    assert.deepEqual(value, { accountId: plan.accountId, emailId: plan.emailId, identity: plan.identity,
+      mailboxIds: plan.mailboxIds, removeMailboxIds: plan.expectedMailboxIds, threadVersion,
+      archiveIfEmpty: false, reconcile: dispatches.length > 0 });
     dispatches.push(value);
     if (!value.reconcile) throw new Error('untrusted private provider content');
     return 'confirmed';
@@ -78,7 +80,7 @@ test('pending standing cleanup receipts from the old Review store still reconcil
   }));
   try {
     const archive = standingArchive(db, async (operation, value) => {
-      assert.equal(operation, 'inboxZeroArchive');
+      assert.equal(operation, 'archive');
       assert.equal(value.reconcile, true);
       return 'confirmed';
     }, () => true);
