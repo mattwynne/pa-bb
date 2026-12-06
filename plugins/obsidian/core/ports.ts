@@ -1,4 +1,5 @@
 import type { TaskStatus } from './task-status.ts';
+import type { InventoryTrace } from './inventory-trace.ts';
 
 export type HistoricalMove = {
   operationId: string; vaultId: string; path: string; destination: string;
@@ -71,7 +72,7 @@ export interface VaultFiles {
   desktopCommit?(input: Parameters<VaultFiles['commit']>[0], previous: string, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   desktopTargets?(vaultId: string, revision: number, path: string, links: string[], signal?: AbortSignal): Promise<DesktopLinkTarget[]>;
   desktop?(vaultId: string, revision: number, operation: DesktopLinkOperation, signal?: AbortSignal): Promise<unknown>;
-  vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal): Promise<Inventory>;
+  vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace): Promise<Inventory>;
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
   moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<PathMoveReceipt | null>;

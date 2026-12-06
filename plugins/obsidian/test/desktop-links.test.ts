@@ -8,6 +8,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { DesktopLinks } from '../adapters/desktop-links.ts';
 import { diagnosticLogger } from '../adapters/diagnostic-log.ts';
+import { InventoryTrace } from '../core/inventory-trace.ts';
 import { plugin } from '../server.ts';
 
 test('Desktop shares one private process, cleans it up, and redacts transport failures', async t => {
@@ -47,7 +48,16 @@ if (command === 'eval' && args[0].includes('window.close')) {
   t.after(() => runner.stop());
   const target = { id: 'fixture', directory: owner, identity: 'fixture-directory' };
   const check = async () => {};
-  await runner.run(target, { kind: 'start' }, check);
+  const start = runner.run(target, { kind: 'start' }, async phase => {
+    if (phase === 'before_command') await delay(510);
+  });
+  const inventory = new InventoryTrace();
+  inventory.path = 'desktop';
+  await runner.run(target, { kind: 'eval', code: 'true' }, check, undefined, undefined, inventory);
+  await start;
+  const summary = inventory.summary('complete')!;
+  assert.match(summary, /outcome=slow path=desktop .*inventory_ms=\d+/);
+  assert.ok(Number(/desktop_queue_ms=(\d+)/.exec(summary)?.[1]) >= 500);
   assert.deepEqual(await runner.run(target, { kind: 'backlinks', path: 'Target.md' }, check),
     { kind: 'backlinks', value: [{ file: 'Source.md' }] });
   await assert.rejects(runner.run(target, { kind: 'backlinks', path: 'Lost.md' }, check), /unavailable/);

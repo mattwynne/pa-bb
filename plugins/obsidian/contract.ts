@@ -68,7 +68,7 @@ export const rpcContract = defineRpcContract({
     output: z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable(),
   },
   vaultInventory: {
-    input: vault.extend({ root: z.union([z.literal(''), consumerFolder]), folders: z.array(consumerFolder).max(16).optional(), metadataFolders: z.array(consumerFolder).max(16).optional(), metadataDepth: z.number().int().min(1).max(16).optional(), fields }),
+    input: vault.extend({ root: z.union([z.literal(''), consumerFolder]), folders: z.array(consumerFolder).max(16).optional(), metadataFolders: z.array(consumerFolder).max(16).optional(), metadataDepth: z.number().int().min(1).max(16).optional(), fields, correlationId: z.uuidv4().optional() }),
     output: z.object({
       source: z.object({ vaultId: vault.shape.vaultId, name: z.string().nullable(), lastSuccess: z.string().nullable(), cloudConnected: z.boolean(), enabled: z.boolean(), phase: z.string(), failure: z.string().nullable() }).strict(),
       notes: z.array(z.object({ path: consumerFolder, properties: z.record(z.string(), z.unknown()), malformed: z.boolean() }).strict()).max(10000), folders: z.array(consumerFolder).max(10000), incomplete: z.boolean() }).strict(),
@@ -153,7 +153,7 @@ export const rpcContract = defineRpcContract({
       rootIno: z.string().regex(/^\d{1,20}$/),
     }).strict(),
   },
-  vaultLocations: { input: z.null(), output: z.object({ vaults: z.array(z.object({ id: vault.shape.vaultId, root: z.string().max(1024), name: z.string().max(240) }).strict()).max(2000), incomplete: z.boolean() }).strict() },
+  vaultLocations: { input: z.null(), output: z.object({ vaults: z.array(z.object({ id: vault.shape.vaultId, root: z.string().max(1024), name: z.string().max(240) }).strict()).max(2000), incomplete: z.boolean(), inventoryCorrelation: z.literal(true).optional() }).strict() },
   retryDesktop: { input: z.null(), output: settingsSchema },
   status: { input: z.null(), output: settingsSchema }, connect: { input: vault, output: settingsSchema }, remove: { input: vault, output: settingsSchema }, recovery: { input: z.object({ vaultId: vault.shape.vaultId, path: z.string().min(1).max(1024), token: z.string().uuid(), expectedLogicalHash: hash, expectedIncomingHash: hash.nullable(), choice: z.enum(['keep_local', 'accept_incoming', 'replace']), text: z.string().max(64000).optional() }).strict(), output: z.object({ operationId: z.string().uuid(), receipt: receipt.refine(r => r.kind === 'resolution'), message: z.string().max(240) }).strict() } });
 const target = { vaultId: vault.shape.vaultId, path: z.string().min(1).max(1024) };

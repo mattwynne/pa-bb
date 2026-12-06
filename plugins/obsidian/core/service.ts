@@ -10,6 +10,7 @@ import { compilePathGlob } from './path-glob.ts';
 import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths, personBio, personBioEdit } from './person-avatar.ts';
 import { sourcePage } from './person-contract.ts';
 import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, OrphanAction, OrphanInspection, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
+import type { InventoryTrace } from './inventory-trace.ts';
 export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 1024, scanMs: 3000, rows: 500, page: 50, cursors: 10, cursorMs: 60000, proofs: 256 } as const;
 export const READ_LIMITS = { sessions: 4, idleMs: 5 * 60000, lifetimeMs: 30 * 60000, bytes: MAX_NOTE_BYTES, serialized: 60000 } as const;
 type SourceContext = { source: Source; revision: number; catalog: Catalog };
@@ -238,17 +239,24 @@ export class Obsidian {
     }
     return { vaults, incomplete };
   }
-  async vaultInventory(input: InventoryInput, signal?: AbortSignal) {
+  async vaultInventory(input: InventoryInput, signal?: AbortSignal, trace?: InventoryTrace) {
     const revision = this.state.revision;
     this.check(input.vaultId, revision);
-    const inventory = this.files.vaultInventory?.bind(this.files);
-    if (!inventory) throw new VaultError('desktop_setup');
-    const sourceLookup = this.source(input.vaultId, { signal });
+    const readInventory = this.files.vaultInventory?.bind(this.files);
+    if (!readInventory) throw new VaultError('desktop_setup');
+    const lookup = () => this.source(input.vaultId, { signal });
+    const sourceLookup = trace ? trace.sourceAccess(lookup) : lookup();
+    const inventory = async () => {
+      trace?.enter('local_access');
+      const result = await readInventory(input, revision, signal, trace);
+      trace?.enter();
+      return result;
+    };
     // Once the revision is registered, Desktop's before/after grants authorize
     // the inventory independently. The status result is also required.
     const read = this.confirmedRevision === revision && this.catalog.desktopSnapshot
-      ? inventory(input, revision, signal)
-      : sourceLookup.then(() => inventory(input, revision, signal));
+      ? inventory()
+      : sourceLookup.then(inventory);
     const [{ source }, result] = await Promise.all([sourceLookup, read]);
     this.check(input.vaultId, revision);
     if (signal?.aborted) throw new VaultError('cancelled');

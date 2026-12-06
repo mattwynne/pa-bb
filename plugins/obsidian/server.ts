@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { rpcContract, tools } from './contract.ts';
 import { Obsidian } from './core/service.ts';
 import { VaultError } from './core/ports.ts';
+import { InventoryTrace } from './core/inventory-trace.ts';
 import { Admission } from './core/admission.ts';
 import type { MirrorCatalog, VaultFiles, NoteParser, StateRepository } from './core/ports.ts';
 import { LocalReceipts } from './adapters/local-receipts.ts';
@@ -48,12 +49,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   bb.onDispose(async () => { sweepStop.abort(); await sweeps.idle(); icloud.cancelInstallation(); await admission.stop(); await service.stop(); await icloud.stop(); });
   await service.start();
   const clientOnly = (context: { experimental_caller: { kind: string } }) => { if (context.experimental_caller.kind !== 'client') throw new Error('Use Obsidian client settings for connection or conflict recovery.'); };
-  const evidence = async <T>(read: () => Promise<T>, context: { experimental_caller: { kind: string } }): Promise<T> => {
+  const evidence = async <T>(read: () => Promise<T>, context: { experimental_caller: { kind: string } },
+    report?: (outcome: { result: T } | { error: unknown }) => void): Promise<T> => {
     if (context.experimental_caller.kind !== 'plugin')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only BB plugins can request this vault operation.' });
-    try { return await admission.run(read); }
+    try {
+      const result = await admission.run(read);
+      report?.({ result });
+      return result;
+    }
     catch (error) {
-      if (!(error instanceof VaultError && error.diagnosticReported)) diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
+      if (report) report({ error });
+      else if (!(error instanceof VaultError && error.diagnosticReported)) diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
       if (error instanceof VaultError) throw new Error(error.nextAction);
       throw new Error('The vault operation did not complete. Check source access and any recorded operation receipt.');
     }
@@ -105,7 +112,22 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request its vault change revision.' });
       return evidence(() => service.inventoryRevision(input, context.experimental_signal), context);
     },
-    vaultInventory(input, context) { return evidence(() => service.vaultInventory(input, context.experimental_signal), context); },
+    vaultInventory({ correlationId, ...input }, context) {
+      const caller = context.experimental_caller;
+      const trace = new InventoryTrace(caller.kind === 'plugin' && caller.pluginId === 'gtd' ? correlationId : undefined);
+      return evidence(() => service.vaultInventory(input, context.experimental_signal, trace), context, outcome => {
+        if ('error' in outcome) {
+          const reason = outcome.error instanceof VaultError ? diagnosticCategory(outcome.error.category) : 'unknown';
+          const message = trace.summary(reason === 'cancelled' ? 'cancelled' : 'failed', reason);
+          if (message) bb.log.warn(message);
+        } else if (outcome.result.incomplete) {
+          bb.log.warn(trace.summary('partial')!);
+        } else {
+          const message = trace.summary('complete');
+          if (message) bb.log.info(message);
+        }
+      });
+    },
     noteEvidence(input, context) { return evidence(() => service.noteEvidence(input, context.experimental_signal), context); },
     inboxZeroReadNote(input, context) {
       inboxZeroOnly(context);
@@ -180,7 +202,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     moveReceipt(input, context) { return evidence(() => service.moveReceipt(input), context); },
     status() { return service.status(); },
     async retryDesktop(_, context) { clientOnly(context); icloud.retryDesktop(); return service.status(); },
-    vaultLocations() { return service.vaultLocations(); },
+    async vaultLocations(_, { experimental_caller: caller }) {
+      const locations = await service.vaultLocations();
+      return caller.kind === 'plugin' && caller.pluginId === 'gtd'
+        ? { ...locations, inventoryCorrelation: true as const } : locations;
+    },
     backupVaultDirectory({ vaultId, root }, context) {
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'git-backup')

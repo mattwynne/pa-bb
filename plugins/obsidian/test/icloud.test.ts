@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { readFile } from 'node:fs/promises';
 import { ICloud } from '../adapters/icloud.ts';
+import { InventoryTrace } from '../core/inventory-trace.ts';
 import { hash } from './fakes.ts';
 const local = { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null };
 const mirror = { id: 'one', folder: { name: 'Generated' }, initialized: true, enabled: true, phase: 'ready', lastSuccess: '2026-01-01T00:00:00Z', failure: null, local };
@@ -31,6 +32,35 @@ test('local safety blocks note RPCs despite ready cloud; historical receipt insp
   assert.equal(f.calls.filter(c => c.method !== 'status').length, 0);
   await assert.rejects(f.adapter.receipts({ mirrorId: 'one', revision: 1, limit: 1 }), (e: any) => e.category === 'busy');
   assert.equal(f.calls.at(-1)?.input.version, 1);
+});
+test('guarded inventory distinguishes a partial listing and failed note read from the guarded scan itself', async () => {
+  const { adapter, state } = fixture();
+  state.mirrorAccessVersion = 3;
+  state.mirrors[0].filesystem = 'guarded';
+  adapter.vaultRoots = async () => ({ roots: [''], incomplete: false });
+  let degraded = true;
+  adapter.children = async () => ({ entries: [{ kind: 'markdown', name: 'sentinel-note.md' }], incomplete: degraded });
+  adapter.read = async () => {
+    if (degraded) throw new Error('sentinel-private token /private/path');
+    const text = '---\nstatus: sentinel-property\n---\n';
+    return { text, hash: hash(text), readAt: '2026-01-01T00:00:00Z', complete: true };
+  };
+  const read = async () => {
+    const trace = new InventoryTrace();
+    const result = await adapter.vaultInventory({ vaultId: 'one', root: '', fields: ['status'] }, 1, undefined, trace);
+    const message = trace.summary('partial')!;
+    assert.equal(result.incomplete, true);
+    assert.match(message, /outcome=partial path=guarded_scan .*local_access_ms=\d+ inventory_ms=\d+/);
+    assert.doesNotMatch(message, /sentinel|private/);
+    return { result, message };
+  };
+  const first = await read();
+  assert.equal(first.result.notes.length, 0);
+  assert.match(first.message, /reasons=guarded_scan,children_partial,note_read_failed$/);
+  degraded = false;
+  const again = await read();
+  assert.equal(again.result.notes.length, 1);
+  assert.match(again.message, /reasons=guarded_scan$/);
 });
 test('move discovery checks the current access mode and propagates a legacy read refusal', async () => {
   const f = fixture();

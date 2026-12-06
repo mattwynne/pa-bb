@@ -94,6 +94,47 @@ test('unconfigured, empty, partial and failing reads are distinguishable; diagno
     const logs = JSON.stringify(host.harness.inspection.logEntries); assert.match(logs, /GTD list source_unavailable/); assert.match(logs, /GTD list partial/); assert.doesNotMatch(logs + JSON.stringify(result), /sentinel|example.test|secret-cause/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
+test('page inventory logs correlate slow, partial and failed reads while older sources still work', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const inventoryCorrelation of [undefined, true]) {
+    let mode = 'fast', correlationId: string | undefined;
+    const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one' }, sdk: { plugins: {
+      async callRpc({ method, input }: any) {
+        if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'sentinel-vault' }], incomplete: false,
+          ...(inventoryCorrelation ? { inventoryCorrelation } : {}) };
+        assert.equal(method, 'vaultInventory');
+        correlationId = input.correlationId;
+        if (inventoryCorrelation) assert.match(correlationId!, /^[a-f0-9-]{36}$/);
+        else assert.equal(Object.hasOwn(input, 'correlationId'), false);
+        if (mode === 'slow') now += 750;
+        if (mode === 'failed') throw Object.assign(new Error('sentinel-message'), { code: 'sentinel-code', cause: 'sentinel-cause' });
+        return { source: { vaultId: 'one', name: 'sentinel-vault', cloudConnected: true, enabled: true, phase: 'ready',
+          lastSuccess: null, failure: null }, folders: ['Projects', 'Areas'], incomplete: mode === 'partial',
+        notes: [{ path: 'Projects/sentinel-note.md', properties: { area: 'sentinel-property' }, malformed: false }] };
+      },
+    } } });
+    await plugin(bb);
+    try {
+      const read = () => harness.behavior.callRpc('browseInventory', { includeAreas: true });
+      const messages = () => harness.inspection.logEntries.map(entry => entry.message).filter(message => message.startsWith('GTD browse_inventory'));
+      await read();
+      assert.deepEqual(messages(), []);
+      mode = 'slow';
+      await read();
+      assert.match(messages().at(-1)!, /outcome=slow scope=projects_and_areas elapsed_ms=750/);
+      mode = 'partial';
+      await read();
+      assert.match(messages().at(-1)!, /outcome=partial .*reasons=source_partial/);
+      mode = 'failed';
+      await assert.rejects(read, /source unavailable/);
+      assert.match(messages().at(-1)!, /outcome=failed .*reason=source_unavailable/);
+      assert.equal(messages().length, 3);
+      if (correlationId) assert.ok(messages().at(-1)!.includes(`correlation_id=${correlationId}`));
+      assert.doesNotMatch(messages().join('\n'), /sentinel/);
+    } finally { await harness.lifecycle.dispose(); }
+  }
+});
 test('next action reads only the TODO section from a project landing note and safely reports read failures', async () => {
   const project = { source: 'one', id: 'Life/Projects/Active/Build a bench.md' };
   let text: string | null = 'Measure boards';

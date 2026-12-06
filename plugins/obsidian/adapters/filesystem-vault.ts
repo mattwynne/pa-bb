@@ -11,6 +11,7 @@ import { fileIdentity, LocalReceipts } from './local-receipts.ts';
 import type { FileIdentity, LocalReceipt } from './local-receipts.ts';
 import type { RecoveryCheck, RecoveryInput } from '../core/receipt-recovery.ts';
 import type { DesktopLinks } from './desktop-links.ts';
+import type { InventoryTrace } from '../core/inventory-trace.ts';
 
 type Target = { mirrorId: string; revision: number; path: string };
 const writeCheckDelays = [1000, 2000, 4000, 8000];
@@ -68,13 +69,14 @@ export class FilesystemVault {
   }
 
   async desktopRun(id: string, revision: number, root: Awaited<ReturnType<FilesystemVault['desktopRoot']>>,
-    desktop: DesktopLinks, operation: DesktopLinkOperation, signal: AbortSignal, assertSelected: () => void, before?: () => Promise<void>) {
+    desktop: DesktopLinks, operation: DesktopLinkOperation, signal: AbortSignal, assertSelected: () => void, before?: () => Promise<void>,
+    trace?: InventoryTrace) {
     return desktop.run({ id, directory: root.directory, identity: [root.dev, root.ino, root.settingsDev, root.settingsIno].join(':') }, operation, async (phase, request) => {
       const current = await this.desktopRoot(id, revision, root.prefix, request);
       if (current.directory !== root.directory || current.dev !== root.dev || current.ino !== root.ino ||
           current.settingsDev !== root.settingsDev || current.settingsIno !== root.settingsIno) throw new VaultError('source_unavailable');
       if (phase === 'before_command') await before?.();
-    }, signal, assertSelected);
+    }, signal, assertSelected, trace);
   }
 
   private async moved(root: string, row: Extract<LocalReceipt, { kind: 'move' }>, saves: LocalReceipt[] = []) {

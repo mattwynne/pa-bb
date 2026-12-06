@@ -5,6 +5,7 @@ import { isAbsolute, join, normalize } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { VaultError, type Diagnose, type DesktopLinkOperation, type DesktopLinkResult } from '../core/ports.ts';
+import type { InventoryTrace } from '../core/inventory-trace.ts';
 import { validateNotePath } from './local-notes.ts';
 
 export type DesktopBinaries = { desktop: string; cli: string };
@@ -147,26 +148,34 @@ export class DesktopLinks {
     this.session = undefined;
   }
 
-  run(target: Target, operation: DesktopLinkOperation, check: Check, signal?: AbortSignal, assertSelected = () => {}) {
+  run(target: Target, operation: DesktopLinkOperation, check: Check, signal?: AbortSignal, assertSelected = () => {},
+    trace?: InventoryTrace) {
     const request = AbortSignal.any([this.shutdown.signal, ...(signal ? [signal] : [])]);
+    trace?.enter('desktop_queue');
     const task = this.queue.then(async () => {
       let dispatched = false;
       let stage: Parameters<Diagnose>[0] = 'desktop_start';
       try {
         request.throwIfAborted();
+        trace?.enter('local_access');
         validateDesktopOperation(operation);
         assertSelected();
         if (this.session && (!this.session.alive() || this.session.target.id !== target.id ||
             this.session.target.directory !== target.directory || this.session.target.identity !== target.identity)) {
+          trace?.enter('desktop_start');
           await this.session.close();
           this.session = undefined;
         }
         if (!this.session) {
+          trace?.enter('local_access');
           await check('before_launch', request);
           assertSelected();
+          trace?.enter('desktop_start');
           const release = await claimDesktop(request);
           try {
+            trace?.enter('local_access');
             await check('before_launch', request);
+            trace?.enter('desktop_start');
             const launched = await this.launch(target, request);
             let closing: Promise<void> | undefined;
             const close = () => closing ??= launched.close().finally(release);
@@ -175,6 +184,7 @@ export class DesktopLinks {
           } catch (error) { release(); throw error; }
         }
         stage = 'desktop_command';
+        trace?.enter('local_access');
         await check('before_command', request);
         request.throwIfAborted();
         assertSelected();
@@ -185,6 +195,7 @@ export class DesktopLinks {
           return { kind: 'start' } as const;
         }
         let value: unknown;
+        trace?.enter('inventory');
         switch (operation.kind) {
         case 'write':
           dispatched = true;
@@ -228,12 +239,13 @@ export class DesktopLinks {
           break;
         }
         }
+        trace?.enter('local_access');
         await check('after_close', request);
         assertSelected();
         return { kind: operation.kind, value } as DesktopLinkResult;
       } catch (error) {
         const category = error instanceof VaultError ? error.category : request.aborted ? 'cancelled' : 'unavailable';
-        if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose(stage, category);
+        if (!trace && !(error instanceof VaultError && error.diagnosticReported)) this.diagnose(stage, category);
         if (dispatched) throw new VaultError('uncertain', 'Inspect the move receipt before making another change.', true);
         throw new VaultError(category, error instanceof VaultError ? error.nextAction : 'Check the configured Obsidian Desktop installation.', true);
       }

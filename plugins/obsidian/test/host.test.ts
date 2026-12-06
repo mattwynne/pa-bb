@@ -60,6 +60,38 @@ test('handled tool failures and partial scans diagnose safely without private er
     files.read = async () => { throw new VaultError('source_unavailable'); }; const known = await harness.behavior.callAgentTool('obsidian_read_note', { vaultId: 'one', path: 'Launch.md' }); assert.ok(typeof known !== 'string'); assert.equal(known.isError, true);
   } finally { await harness.lifecycle.dispose(); }
 });
+test('inventory logging attributes source and scan failures and accepts only a validated GTD correlation ID', async t => {
+  const { harness, catalog, files } = await setup();
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const correlationId = '12345678-1234-4123-8123-123456789abc';
+  const input = { vaultId: 'one', root: '', fields: [], correlationId };
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const messages = () => harness.inspection.logEntries.map(entry => entry.message).filter(message => message.startsWith('Obsidian vault_inventory'));
+  try {
+    await harness.behavior.callRpc('connect', { vaultId: 'one' });
+    assert.equal((await harness.behavior.callRpc('vaultLocations', null, caller) as { inventoryCorrelation?: true }).inventoryCorrelation, true);
+    await assert.rejects(harness.behavior.callRpc('vaultInventory', { ...input, correlationId: 'sentinel-id' }, caller));
+    const read = () => harness.behavior.callRpc('vaultInventory', input, caller);
+    const snapshot = catalog.snapshot.bind(catalog);
+    catalog.snapshot = async () => { now += 750; throw Object.assign(new VaultError('source_unavailable'), { cause: 'sentinel-source' }); };
+    await assert.rejects(read, /Check source status/);
+    assert.match(messages().at(-1)!, /outcome=failed .*elapsed_ms=750 source_access_ms=750 phase=local_access reason=source_unavailable/);
+    catalog.snapshot = snapshot;
+    const filePort: VaultFiles = files;
+    filePort.vaultInventory = async (_input, _revision, _signal, trace) => {
+      assert.ok(trace);
+      trace.path = 'desktop';
+      trace.enter('inventory');
+      throw Object.assign(new Error('sentinel-message'), { cause: 'sentinel-cause', code: 'sentinel-code' });
+    };
+    await assert.rejects(read, /vault operation did not complete/);
+    assert.match(messages().at(-1)!, /outcome=failed path=desktop .*phase=inventory reason=unknown/);
+    assert.equal(messages().length, 2);
+    for (const message of messages()) assert.ok(message.endsWith(`correlation_id=${correlationId}`));
+    assert.doesNotMatch(messages().join('\n'), /sentinel/);
+  } finally { await harness.lifecycle.dispose(); }
+});
 test('client recovery RPC is narrow, caller-restricted, and agent tools expose guarded conflict without adding tool names', async () => {
   const { harness, files } = await setup();
   try {

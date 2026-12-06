@@ -28,7 +28,7 @@ import { threadSuggestions, type ProposeThreadLink } from './core/thread-suggest
 import { areaListInput, areaPageSchema } from './core/model.ts';
 import type { AreaBackendSelection, AreaPage } from './core/model.ts';
 import { Projects, compareProjects, normalizeProjectSnapshot } from './core/projects.ts';
-import { GtdError, listInput, pageSchema, safeError, statuses } from './core/model.ts';
+import { errorCodes, GtdError, listInput, pageSchema, safeError, statuses } from './core/model.ts';
 import type { BackendSelection, ProjectPage } from './core/model.ts';
 
 type NoteActionChange = z.output<typeof rpcContract.changeNoteAction.input>['change'];
@@ -1007,13 +1007,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     },
   });
   const browseInventory = async (includeAreas: boolean, signal: AbortSignal) => {
+    const started = performance.now();
+    const correlationId = randomUUID();
+    const scope = includeAreas ? 'projects_and_areas' : 'projects';
+    const summary = (outcome: string) =>
+      `GTD browse_inventory outcome=${outcome} scope=${scope} elapsed_ms=${Math.round(performance.now() - started)} correlation_id=${correlationId}`;
     try {
       if (closing || signal.aborted) throw new GtdError('cancelled');
       const selection = dependencies ? await select() : await configured('projectsFolder', includeAreas);
       const result = await (async () => {
         if ('config' in selection) {
           const backend = backendFor(selection);
-          return includeAreas ? backend.readBoth(signal) : { projects: await backend.readProjects(signal), areas: null };
+          const traceId = choices.inventoryCorrelation ? correlationId : undefined;
+          return includeAreas ? backend.readBoth(signal, traceId) : { projects: await backend.readProjects(signal, traceId), areas: null };
         }
         const areas = includeAreas ? await selectAreas() : undefined;
         if (areas && selection.key !== areas.key) throw new GtdError('cursor_expired');
@@ -1024,11 +1030,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const projects = normalizeProjectSnapshot(result.projects);
       const areas = result.areas ? normalizeAreaSnapshot(result.areas) : null;
       if (areas && areas.source.id !== projects.source.id) throw new GtdError('source_unavailable');
-      if (!projects.complete || (areas && !areas.complete)) diagnose('list', 'partial');
       projects.projects.sort(compareProjects);
       areas?.areas.sort(compareAreas);
+      if (!projects.complete || (areas && !areas.complete)) {
+        const warnings = [...new Set([...projects.warnings, ...(areas?.warnings ?? [])])];
+        bb.log.warn(`${summary('partial')} reasons=${warnings.join(',') || 'unknown'}`);
+      } else if (performance.now() - started >= 500) bb.log.info(summary('slow'));
       return { projects, areas };
-    } catch (error) { const safe = safeError(error, signal); diagnose('list', safe.code); throw safe; }
+    } catch (error) {
+      const safe = safeError(error, signal);
+      if (safe.code !== 'cancelled' || performance.now() - started >= 500) {
+        const reason = errorCodes.includes(safe.code) ? safe.code : 'unknown';
+        bb.log.warn(`${summary(safe.code === 'cancelled' ? 'cancelled' : 'failed')} reason=${reason}`);
+      }
+      throw safe;
+    }
   };
   const listContexts = async (signal: AbortSignal) => {
     try {

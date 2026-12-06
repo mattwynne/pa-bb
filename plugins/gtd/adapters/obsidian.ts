@@ -42,7 +42,8 @@ export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInpu
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
 }
 export async function vaultOptions(sdk: BbPluginApi['sdk'], signal: AbortSignal = AbortSignal.timeout(10000)) {
-  const schema = z.object({ vaults: z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240) })), incomplete: z.boolean() });
+  const schema = z.object({ vaults: z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240) })),
+    incomplete: z.boolean(), inventoryCorrelation: z.literal(true).optional() });
   const value = schema.parse(await vaultRpc(sdk, 'vaultLocations', null, signal));
   return { ...value, vaults: value.vaults.map(v => ({ ...v, selection: v.root ? `${v.id}/${v.root}` : v.id })) };
 }
@@ -62,7 +63,7 @@ export async function rememberedVaults(kv: BbPluginApi['storage']['kv'], fresh: 
   } catch { failed(); return fresh; }
 }
 export async function readVaultInventory(sdk: BbPluginApi['sdk'], input: {
-  vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[];
+  vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; correlationId?: string;
 }, signal: AbortSignal) {
   const result = inventorySchema.parse(await vaultRpc(sdk, 'vaultInventory', input, signal));
   const withinRoot = (path: string) => !input.root || path === input.root || path.startsWith(input.root + '/');
@@ -451,20 +452,20 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     if (generation !== this.generation) throw new GtdError('source_unavailable');
   }
 
-  async readProjects(signal: AbortSignal) {
-    return (await this.load(signal, true, false)).projects!;
+  async readProjects(signal: AbortSignal, correlationId?: string) {
+    return (await this.load(signal, true, false, correlationId)).projects!;
   }
 
   async readAreas(signal: AbortSignal) {
     return (await this.load(signal, false, true)).areas!;
   }
 
-  async readBoth(signal: AbortSignal) {
-    const { projects, areas } = await this.load(signal, true, true);
+  async readBoth(signal: AbortSignal, correlationId?: string) {
+    const { projects, areas } = await this.load(signal, true, true, correlationId);
     return { projects: projects!, areas: areas! };
   }
 
-  private async load(signal: AbortSignal, projects: boolean, areas: boolean) {
+  private async load(signal: AbortSignal, projects: boolean, areas: boolean, correlationId?: string) {
     const generation = this.generation;
     const root = this.config.root ?? '';
     const projectFolder = this.scope(this.config.folder);
@@ -476,6 +477,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
         metadataFolders: projects ? [...new Set([projectFolder, areaFolder])] : [areaFolder],
         metadataDepth: projects ? 2 : 1,
         fields: projects ? ['area'] : [],
+        ...(correlationId ? { correlationId } : {}),
       }, signal);
       this.checkGeneration(generation, signal);
       const notes = new Set(inventory.notes.map(note => note.path));
