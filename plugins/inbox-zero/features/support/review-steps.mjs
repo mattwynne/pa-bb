@@ -193,6 +193,7 @@ Then('no card is shown yet', function () {
   assert.equal(session(this).current, null);
   assert.equal(row(this, 'Tnewsletter').lane, 'preparing');
   assert.equal(row(this, 'Tnewsletter').status, 'ready');
+  assert.throws(() => this.deck.submit(approval(this, 'Tnewsletter')), /card changed/);
 });
 When('the receipt preparation finishes', async function () { await ready(this, 'Treceipt'); });
 

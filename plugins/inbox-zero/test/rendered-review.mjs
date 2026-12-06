@@ -1152,13 +1152,13 @@ export default bb => {
     assert.equal(finished.conversations.filter(row => row.lane === 'done').length, 2);
     assert.equal(finished.attentionCount, 1);
     assert.equal(finished.cleanup.uncertain, 1);
-    assert.equal((await showThread(parentId)).archivedAt, null, 'Review reopened the parent when it needed it');
+    assert.ok((await showThread(parentId)).archivedAt, 'The review stayed usable with its already prepared parent archived');
     await page.getByRole('tab', { name: 'Done' }).press('Enter');
     const donePanel = page.getByRole('tabpanel', { name: 'Done' });
     await donePanel.getByText(/added the sender to Fastmail Contacts/).waitFor();
     await page.getByRole('tab', { name: /Applying/ }).press('Enter');
     const applyingPanel = page.getByRole('tabpanel', { name: /Applying/ });
-    await applyingPanel.getByText('Review and send the reply in Fastmail Drafts.').waitFor();
+    await applyingPanel.getByText('Review and send the reply in Fastmail Drafts.', { exact: true }).waitFor();
     assert.equal(await applyingPanel.getByText(fixtures.pitchSubject).count(), 0);
     assert.equal(await applyingPanel.locator('.deck-error').count(), 0);
     await page.screenshot({ path: join(artifacts, 'review-applying-narrow.png') });

@@ -873,6 +873,7 @@ test('an approved judgment row stays pending in its email thread and holds archi
   await until(() => view().conversations[0]?.result?.archiveHeld);
   assert.equal(view().conversations[0].result.items[0].status, 'pending');
   assert.equal(view().conversations[0].work, 'follow_up');
+  assert.equal(view().conversations[0].status, 'applying');
   assert.equal(view().attentionCount, 0);
   assert.equal(handoffs.length, 1);
   assert.equal(handoffs[0].threadId, 'thread');
