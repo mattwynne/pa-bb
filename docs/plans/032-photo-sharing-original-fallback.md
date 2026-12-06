@@ -1,6 +1,8 @@
 # 032 — Share photos without large or medium previews
 
-**Status: Planned.** This plan does not authorize implementation, deployment, live retries or sharing tests.
+**Status: Implemented and verified in disposable BB. Production deployment held.**
+
+The investigation and steps below retain the original planning baseline. At that stage, this plan did not authorize implementation, deployment, live retries or sharing tests. The implementation record at the end describes the verified outcome.
 
 A photo can be browsable through its thumbnail yet fail to share because Apple’s indexed metadata contains no large or medium preview. Refresh missing metadata once, then offer a safe original-to-JPEG fallback. Identify unsupported photos before uploading, preserve the draft, and keep the existing audience and uncertain-share safeguards.
 
@@ -57,3 +59,17 @@ Extend bounded diagnostics with rendition choice and fixed reasons such as missi
 Implement in an isolated Toolsmith worktree, verify preflight and claim both affected plugins before editing. Follow the repository’s local-path build/reload and observability gates. Obtain deployment authorization separately, preserve installation state, and verify applied code with a harmless read and bounded logs. No live sharing test is required or authorized by this plan.
 
 Cancellation-log cleanup, broader plugin upgrades, new GPS behavior and blanket library reindexing are out of scope.
+
+## Implementation record
+
+iCloud now supports the additive `refreshMissingPreviews: true` ticket option and optional `originalOrientations` result. Selected missing previews use one bounded asset/master refresh. Subsequent requests use the refreshed snapshot, including confirmed absence and deletion fences. Incomplete records, authentication failures and transport failures remain errors. Healthy indexed previews require no metadata refresh.
+
+Photos prepares every selected image before any upload, retaining order and identifying preparation failures by photo position. Confirmed absent large and medium previews can use a JPEG, PNG or WebP original. HEIC/HEIF and GIF originals are refused. Sources remain limited to 16,000,000 bytes and 32 megapixels; JPEG output remains at most 2,000 pixels on its longest edge and 1,000,000 bytes. Valid embedded EXIF orientation takes priority over CloudKit orientation and is applied once. Embedded EXIF/GPS, XMP, IPTC and comments are stripped; separately approved location records are unchanged.
+
+An original may precede edits or crops. UI and agent review therefore use the exact prepared JPEGs later uploaded, bound to the ordered selection and Grain account. One volatile preparation holds at most 20 JPEGs totaling 20,000,000 bytes for up to five minutes. The composer requires every fallback image to load before approval; agents inspect the prepared image outputs and obtain explicit approval. Expiry, cancellation and replay cannot publish the preparation. Original downloads remain outside ordinary thumbnail browsing.
+
+Audience rechecks, dispatch receipts and uncertain-write reconciliation remain in place. Failed receipt reads keep the original draft locked and all further checks read-only with the same gallery details. A lost approval can permit an explicit same-review cancellation attempt after a matching status read, but never an approval retry or a claim that nothing was published. Browser reloads do not restore review controls; unapproved volatile preparations expire without publication.
+
+Verification passed with generated data: 77 Photos tests, 33 focused iCloud photo tests, three real iCloud-to-Photos consumer integration cases, affected typechecks/builds, and rendered desktop/narrow composer checks with keyboard navigation. Coverage includes all eight orientation transforms, metadata and source/output limits, zero uploads after later-photo preparation failure, exact reviewed-byte binding, account/selection mismatch, expiry, image retry, cancellation failure, lost approval and failed receipt recovery. Focused checkpoint/deletion-fence regressions passed; seven platform-gated native checkpoint fixtures were skipped. The broader iCloud suite remains non-green with the same 47 previously established baseline failures outside this change; focused success is not a claim that the whole suite passes.
+
+Only disposable Photos application was verified through its supported local-path reload, harmless local reads, bounded diagnostics and intercepted provider-facing RPCs. This is synthetic runtime proof, not live-account or production proof. Production deployment, live provider operations and a versioned release remain separately held. The investigation establishes a failure mechanism; it does not identify photos in historical failed selections.
