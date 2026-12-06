@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { inboxZeroCalendarSearch, calendarPayload, calendarWindow, calendarList } from './inbox-zero-calendar.ts';
+import { inboxZeroCalendarSearch, calendarPayload, calendarWindow, calendarList, calendarEvent, calendarDescription } from './inbox-zero-calendar.ts';
 import type { GroupService } from './contact-groups.ts';
 
 const id = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/);
@@ -30,6 +30,15 @@ const eventWrite = z.strictObject({ calendarId: id, eventId: id.optional(), titl
 const calendarState = z.object({ events: z.array(event).max(25), incomplete: z.boolean(), calendars: calendarList,
   createAvailable: z.boolean(), updateAvailable: z.boolean() });
 const outcome = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']), eventId: id.optional() });
+const calendarTarget = calendarInput.extend({ calendarId: id, connectionBinding: z.uuid() });
+const exactEvent = calendarTarget.extend({ eventId: id });
+export const calendarEventContract = {
+  findCalendarEvents: { input: calendarTarget, output: calendarState.extend({ proof, descriptionAvailable: z.boolean() }) },
+  readCalendarEvent: { input: exactEvent, output: z.object({ event: calendarEvent.nullable(), incomplete: z.boolean() }) },
+  createCalendarEvent: { input: calendarTarget.extend({ ...eventWrite.omit({ eventId: true }).shape,
+    description: calendarDescription.optional() }), output: outcome },
+  updateCalendarEvent: { input: exactEvent.extend({ ...eventWrite.omit({ eventId: true }).shape, eventId: id }), output: outcome },
+};
 const response = z.enum(['accepted', 'tentative', 'declined']);
 const inviteInput = calendarInput.extend({ calendarId: id, eventId: id, invited: emailAddress });
 const inviteState = z.object({
@@ -158,11 +167,12 @@ export async function applyInboxZeroRouting(call: Call, carddav: GroupService, s
     current.groups.every(group => after.groups.some(row => row.uid === group.uid)) ? 'confirmed' : 'uncertain' } as const;
 }
 
-export async function inboxZeroEventState(call: Call, input: z.infer<typeof calendarInput>, capabilities: Set<string>) {
+export async function inboxZeroEventState(call: Call, input: z.infer<typeof calendarInput>, capabilities: Set<string>,
+  target?: { calendarId: string; eventId?: string }, includeDescription = false) {
   const calendars = calendarList.parse(calendarPayload(await call('list_calendars', {})));
   const calendar = await inboxZeroCalendarSearch((operation, args) => operation === 'list_calendars'
     ? Promise.resolve({ content: [], structuredContent: { items: calendars } })
-    : call(operation, args), input.query, input.windows, undefined, true);
+    : call(operation, args), input.query, input.windows, target, true, includeDescription);
   return { ...calendar, calendars, createAvailable: capabilities.has('create_event'), updateAvailable: capabilities.has('update_event') };
 }
 const localTime = (value: string) => value.length === 16 ? value + ':00' : value.replace(/\.0+$/, '');
@@ -170,7 +180,8 @@ const sameRecipients = (actual: EventRecipients, expected: z.infer<typeof partic
   JSON.stringify(actual.map(row => row.email.toLowerCase()).sort()) === JSON.stringify(expected.map(row => row.email.toLowerCase()).sort());
 type EventRecipients = z.infer<typeof event>['participants'];
 export async function applyInboxZeroEvent(call: Call, state: () => Promise<z.infer<typeof calendarState>>,
-  input: z.infer<typeof eventWrite>, diagnose: (stage: string, reason: string) => void = () => {}) {
+  input: z.infer<typeof eventWrite> & { description?: string }, diagnose: (stage: string, reason: string) => void = () => {},
+  readBack: (eventId: string) => Promise<Omit<z.infer<typeof calendarState>, 'events'> & { events: z.infer<typeof calendarEvent>[] }> = state) {
   const seen = await state();
   if (seen.incomplete || commandProof(seen) !== input.expected || !seen.calendars.some(calendar => calendar.id === input.calendarId))
     return { state: 'changed' } as const;
@@ -180,21 +191,30 @@ export async function applyInboxZeroEvent(call: Call, state: () => Promise<z.inf
     : !seen.createAvailable || seen.events.some(event => event.calendarId === input.calendarId && event.title === input.title &&
       localTime(event.start) === localTime(input.start) && event.timeZone === input.timeZone))
     return { state: 'changed' } as const;
-  const value = await call(input.eventId ? 'update_event' : 'create_event', input.eventId
-    ? { id: input.eventId, start: input.start }
-    : { calendarId: input.calendarId, title: input.title, start: input.start, timeZone: input.timeZone,
-      duration: input.duration, ...(input.participants.length ? { participants: input.participants } : {}) });
-  const returned = z.object({ id }).parse(calendarPayload(value));
+  let returned;
+  try {
+    const value = await call(input.eventId ? 'update_event' : 'create_event', input.eventId
+      ? { id: input.eventId, start: input.start }
+      : { calendarId: input.calendarId, title: input.title, start: input.start, timeZone: input.timeZone,
+        duration: input.duration, ...(input.participants.length ? { participants: input.participants } : {}),
+        ...(input.description === undefined ? {} : { description: input.description }) });
+    returned = z.object({ id }).parse(calendarPayload(value));
+  } catch {
+    diagnose('calendar_event_write', 'unconfirmed');
+    return { state: 'uncertain', ...(input.eventId ? { eventId: input.eventId } : {}) } as const;
+  }
   if (input.eventId && input.eventId !== returned.id) return { state: 'uncertain' } as const;
-  const after = await state().catch(() => {
-    diagnose('inbox_zero_event', 'readback_unavailable');
+  const after = await readBack(returned.id).catch(() => {
+    diagnose('calendar_event_readback', 'unavailable');
     return null;
   });
   if (!after) return { state: 'uncertain', eventId: returned.id } as const;
   const verified = !after.incomplete && after.events.some(event => event.eventId === returned.id && event.calendarId === input.calendarId &&
     event.title === input.title && localTime(event.start) === localTime(input.start) && event.timeZone === input.timeZone &&
-    event.duration === input.duration && (!input.eventId && !input.participants.length && event.participants == null ||
+    event.duration === input.duration && (input.description === undefined || event.description === input.description) &&
+    (!input.eventId && !input.participants.length && event.participants == null ||
       sameRecipients(event.participants ?? (event.attendeeCount === 0 ? [] : null), input.participants)));
+  if (!verified) diagnose('calendar_event_readback', 'unverified');
   return { state: verified ? 'confirmed' : 'uncertain', eventId: returned.id } as const;
 }
 

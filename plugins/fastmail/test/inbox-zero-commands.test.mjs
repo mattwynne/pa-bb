@@ -116,6 +116,35 @@ test('Fastmail event approval checks the exact state and verifies all requested 
   assert.equal(writes, 2);
 });
 
+test('Fastmail verifies a calendar description on the exact created event', async () => {
+  for (const keepDescription of [true, false]) {
+    const query = { query: 'Museum ticket', windows: [{ after: '2026-12-09T07:00:00Z', before: '2026-12-12T07:00:00Z' }] };
+    const target = { calendarId: 'C1' };
+    const capabilities = new Set(['create_event']);
+    const description = 'Open ticket email in Fastmail\nhttps://app.fastmail.com/mail/Archive/T1.Mticket?u=12345678';
+    const rows = [];
+    let writes = 0;
+    const call = async (method, input) => {
+      if (method === 'list_calendars') return payload([{ id: 'C1', name: 'Personal' }]);
+      if (method === 'search_events') return payload(rows);
+      assert.equal(method, 'create_event');
+      assert.equal(input.description, description);
+      writes++;
+      rows.push({ ...input, id: 'E1', calendarIds: { C1: true }, participants: [],
+        description: keepDescription ? description : undefined });
+      // An identical link on another event cannot satisfy the read-back.
+      rows.push({ ...input, id: 'E2', calendarIds: { C1: true }, participants: [] });
+      return payload({ id: 'E1' });
+    };
+    const read = () => inboxZeroEventState(call, query, capabilities, target);
+    const result = await applyInboxZeroEvent(call, read, { ...target, expected: commandProof(await read()), description,
+      title: query.query, start: '2026-12-10T10:00:00', duration: 'PT1H', timeZone: 'America/Vancouver', participants: [] },
+    undefined, eventId => inboxZeroEventState(call, query, capabilities, { ...target, eventId }, true));
+    assert.deepEqual(result, { state: keepDescription ? 'confirmed' : 'uncertain', eventId: 'E1' });
+    assert.equal(writes, 1);
+  }
+});
+
 test('contact creation and Feed routing verify whole-contact effects and preserve other groups', async () => {
   const candidates = [{ uid: 'feed', name: 'Feed' }, { uid: 'paperwork', name: 'Paperwork' }, { uid: 'friends', name: 'Friends' }];
   let created = false, added = false, changedDuringCreate = false;

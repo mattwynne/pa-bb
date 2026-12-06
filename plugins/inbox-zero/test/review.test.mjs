@@ -700,6 +700,111 @@ test('Screener preparation offers an unchecked exact-message unsubscribe for an 
 // The synthetic Screener from the iteration 005 brief.
 const window = { after: '2026-12-01T08:00:00Z', before: '2026-12-20T08:00:00Z' };
 const fastmail = { provider: 'fastmail', calendarId: 'C1', query: 'Museum trip', windows: [window] };
+const googleCalendar = { provider: 'google', account: 'me@example.test', calendarId: 'primary', query: 'Museum trip', window };
+for (const calendar of [fastmail, googleCalendar]) {
+  test(`ticket creation on ${calendar.provider} uses the approved earlier email and holds archive on uncertain read-back`, async () => {
+    for (const mode of ['include', 'omit', 'unavailable', 'changed', 'uncertain']) {
+      const f = fixture();
+      const earlier = { ...f.original('Mticket'), subject: 'Your museum ticket' };
+      f.messages.push({ ...earlier, text: 'Synthetic ticket' });
+      const conversation = { ...target, emailIds: ['Mticket', 'M1'] };
+      const source = await f.review.readMail(conversation);
+      assert.equal(source.mail.message.id, 'M1');
+      f.extra.archive = input => { f.operations.push(['archive', input]); return 'confirmed'; };
+      let reads = 0;
+      f.extra.readEmailPermalink = input => {
+        assert.deepEqual(input, { accountId: target.accountId, emailId: earlier.id });
+        reads++;
+        if (mode === 'unavailable' || mode === 'changed' && reads > 1) return { status: 'unavailable' };
+        return { status: 'verified', ...input, subject: earlier.subject, receivedAt: earlier.receivedAt, url: earlier.url,
+          conversationId: target.conversationId, identity: digest(earlier.id) };
+      };
+      f.extra.bindMailConnection = input => {
+        assert.deepEqual(input, { accountId: target.accountId, emailId: 'M1' });
+        return { connectionBinding: 'dfcaab41-463c-4955-be08-51f3b3adb27f' };
+      };
+      const state = { events: [], incomplete: false, calendars: [{ id: 'C1', name: 'Personal' }],
+        createAvailable: true, updateAvailable: true, descriptionAvailable: true, proof: digest('no duplicate') };
+      f.extra.findCalendarEvents = () => state;
+      f.extra.inboxZeroEventState = () => state;
+      f.extra.inboxZeroGoogleEventState = () => state;
+      for (const method of ['createCalendarEvent', 'inboxZeroEventWrite', 'inboxZeroGoogleEventWrite'])
+        f.extra[method] = input => {
+          f.operations.push([method, input]);
+          return { state: mode === 'uncertain' ? 'uncertain' : 'confirmed', eventId: 'saved-ticket' };
+        };
+      const [row] = await f.review.prepare(conversation, source, card([{ type: 'event', sourceEmailId: earlier.id,
+        calendar, title: 'Museum trip', start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H' }]));
+      assert.equal(row.available, true);
+      assert.equal(row.eventSource.status, mode === 'unavailable' ? 'unavailable' : 'available');
+      if (row.eventSource.status === 'available') assert.equal(row.eventSource.subject, earlier.subject);
+      const includeEventSourceLink = !['omit', 'unavailable'].includes(mode);
+      const outcome = await f.review.execute(conversation, source, [row], new AbortController().signal,
+        undefined, undefined, undefined, { includeEventSourceLink });
+      if (mode === 'changed') {
+        assert.deepEqual(outcome, { changed: true });
+        assert.deepEqual(f.operations, []);
+        continue;
+      }
+      const [method, write] = f.operations[0];
+      if (mode !== 'unavailable') assert.equal(method, 'createCalendarEvent');
+      if (includeEventSourceLink) {
+        assert.ok(write.description.includes(earlier.url));
+        assert.ok(!write.description.includes(source.mail.message.url));
+        assert.equal(Object.hasOwn(write, 'emailId'), false);
+      } else assert.equal(write.description, undefined);
+      if (mode === 'uncertain') {
+        assert.equal(outcome.result.archiveState, 'not_run');
+        assert.equal(outcome.result.items[0].eventId, 'saved-ticket');
+        assert.equal(f.operations.length, 1);
+      } else assert.equal(outcome.result.status, 'done');
+    }
+  });
+}
+
+test('a ticket nomination outside the approved conversation never reaches the permalink RPC', async () => {
+  const f = fixture();
+  const state = { events: [], incomplete: false, proof: digest('empty calendar') };
+  f.extra.findCalendarEvents = () => state;
+  let permalinkReads = 0;
+  f.extra.readEmailPermalink = () => { permalinkReads++; return { status: 'unavailable' }; };
+  const [row] = await f.review.prepare(target, await f.review.readMail(target), card([{ type: 'event', sourceEmailId: 'M2',
+    calendar: googleCalendar, title: 'Museum trip', start: '2026-12-10T11:00', timeZone: 'America/Vancouver', duration: 'PT2H' }]));
+  assert.equal(permalinkReads, 0);
+  assert.equal(row.available, true);
+  assert.equal(row.eventSource.status, 'unavailable');
+});
+
+test('a Google event with guests can append the approved ticket link to its current description', async () => {
+  const f = fixture();
+  const original = f.original(target.anchorId);
+  f.extra.readEmailPermalink = input => ({ status: 'verified', ...input, conversationId: target.conversationId,
+    identity: digest(input.emailId), url: original.url, subject: original.subject, receivedAt: original.receivedAt });
+  const before = { eventId: 'E1', title: 'Museum trip', start: '2026-12-10T11:00:00',
+    timeZone: 'America/Vancouver', duration: 'PT2H', organizerSelf: true, attendeeCount: 1, description: '<b>Bring ID</b>' };
+  let proof = digest(before);
+  f.extra.readCalendarEvent = () => ({ events: [before], incomplete: false, proof });
+  f.extra.updateCalendarEvent = input => {
+    f.operations.push(['updateCalendarEvent', input]);
+    return { state: 'confirmed', eventId: 'E1' };
+  };
+  const snapshot = await f.review.readMail(target);
+  const [row] = await f.review.prepare(target, snapshot, card([{ type: 'event', sourceEmailId: target.anchorId,
+    calendar: googleCalendar, eventId: before.eventId, title: before.title, start: before.start, timeZone: before.timeZone, duration: before.duration }]));
+  assert.equal(row.eventSource.status, 'available');
+  assert.match(row.detail, /Guests are notified/);
+  const execute = () => f.review.execute(target, snapshot, [row], new AbortController().signal,
+    undefined, undefined, undefined, { includeEventSourceLink: true });
+  const reviewedProof = proof;
+  proof = digest('event changed');
+  assert.deepEqual(await execute(), { changed: true });
+  assert.deepEqual(f.operations, []);
+  proof = reviewedProof;
+  assert.equal((await execute()).result.status, 'done');
+  assert.equal(f.operations[0][1].description, before.description + '<br><br><a href="' + original.url +
+    '">Open ticket email in Fastmail</a>');
+});
+
 function trip(f, start = '2026-12-10T10:00:00') {
   const state = () => ({ events: [{ eventId: 'E1', calendarId: 'C1', calendarName: 'Family', title: 'Museum trip', start,
     timeZone: 'America/Vancouver', duration: 'PT2H', attendeeCount: 0, participants: [] }], incomplete: false,

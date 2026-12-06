@@ -6,7 +6,7 @@ import { emailArchiveContract, gmailArchive, MailReadError } from './email-archi
 import { gmailExportContract, gmailExportOriginal } from './email-export.js';
 import { gmailConversationInput, gmailConversationTarget, gmailCorrespondence, gmailCorrespondenceContract } from './gmail-correspondence.js';
 import { gmailUnsubscribe, gmailUnsubscribeContract } from './gmail-unsubscribe.js';
-import { CalendarError, inboxZeroCalendar, inboxZeroCalendarContract } from './inbox-zero-calendar.js';
+import { CalendarError, calendarEventContract, inboxZeroCalendar, inboxZeroCalendarContract } from './inbox-zero-calendar.js';
 import { rpcContract } from './contract.js';
 import { createWorkspace } from './core/workspace.mjs';
 import { createGoogleAuth } from './core/auth.mjs';
@@ -147,6 +147,15 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
     inboxZeroGoogleEventWrite: (input, context) => calendarAccess(context, 'event_write', signal => calendar.writeEvent(input, signal)),
     inboxZeroGoogleInviteState: (input, context) => calendarAccess(context, 'invite_state', signal => calendar.readInvite(input, signal)),
     inboxZeroGoogleInviteReply: (input, context) => calendarAccess(context, 'invite_reply', signal => calendar.replyInvite(input, signal)),
+  }, { experimental_discoverable: false });
+  const calendarDiagnostic = (stage: string, category: string) => bb.log.warn(`Google Workspace ${stage} ${category}`);
+  bb.rpc.register(calendarEventContract, {
+    findCalendarEvents: (input, context) => calendarAccess(context, 'event_find', signal => calendar.readEvents(input, signal)),
+    readCalendarEvent: (input, context) => calendarAccess(context, 'event_read', signal => calendar.readEvents(input, signal, true)),
+    createCalendarEvent: (input, context) => calendarAccess(context, 'event_create', signal =>
+      calendar.writeEvent(input, signal, true, calendarDiagnostic)),
+    updateCalendarEvent: (input, context) => calendarAccess(context, 'event_update', signal =>
+      calendar.writeEvent(input, signal, true, calendarDiagnostic)),
   }, { experimental_discoverable: false });
   bb.agents.registerTool({ name: 'gworkspace_resolve_gmail_thread_url',
     description: 'Verify an exact Gmail thread in the selected connected mailbox and return its account-qualified conversation URL and subject. The URL contains the mailbox email address. Reads metadata only.',

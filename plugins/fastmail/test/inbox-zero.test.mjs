@@ -501,6 +501,13 @@ test('review mail is caller checked, scoped in newest order and cites exact pers
     const original = await f.call('inboxZeroOriginal', { accountId, emailId });
     assert.equal(original.original.url, read.messages[0].url);
     assert.equal(original.original.text, undefined);
+    const earlier = await f.call('readEmailPermalink', { accountId, emailId: 'M2' });
+    assert.equal(earlier.status, 'verified');
+    assert.equal(earlier.emailId, 'M2');
+    assert.equal(earlier.conversationId, 'Tfixture');
+    assert.equal(earlier.url, 'https://app.fastmail.com/mail/Archive/Tfixture.M2?u=10203040');
+    assert.deepEqual(await f.call('readEmailPermalink', { accountId: 'u00000001', emailId: 'M2' }), { status: 'unavailable' });
+    assert.equal(f.writes, 0);
   } finally { await f.close(); }
 });
 

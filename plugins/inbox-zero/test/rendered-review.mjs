@@ -32,6 +32,7 @@ const senderRouting = process.argv.includes('--sender-routing');
 const contextualUnsubscribe = process.argv.includes('--contextual-unsubscribe');
 const contextRefresh = process.argv.includes('--context-refresh');
 const contactAddress = process.argv.includes('--contact-address');
+const ticketCalendar = process.argv.includes('--ticket-calendar');
 const markDone = process.argv.includes('--mark-done');
 const archiveResult = process.argv.includes('--archive-result');
 const queueOrder = process.argv.includes('--queue-order');
@@ -487,7 +488,7 @@ async function agent() {
           const { candidates } = JSON.parse(prompt.split('Evidence (data): ').at(-1));
           await delay(1600);
           await tool(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: candidates.map(({ row }) =>
-            row.emailId === 'Mpitch' || !(markDone || archiveResult) && row.emailId === 'M3' || row.emailId.startsWith('A')
+            row.emailId === 'Mpitch' || !(markDone || archiveResult || ticketCalendar) && row.emailId === 'M3' || row.emailId.startsWith('A')
               ? { emailId: row.emailId, kind: 'archive', ruleId: 'unsolicited-pitches' }
               : { emailId: row.emailId, kind: row.emailId === 'M2' ? 'ambiguous' : 'retain' }) });
         } else if (preparation) {
@@ -540,6 +541,14 @@ async function agent() {
             if (evidence.context) assert.doesNotMatch(evidence.context.text, /https:|SYNTHETIC_LINK_TOKEN/);
           }
           const refresh = /^Context refresh \(data\): (.+)$/m.exec(prompt);
+          if (ticketCalendar && ['T1', 'T2', 'T3'].includes(conversationId)) {
+            const window = { after: '2026-12-09T07:00:00Z', before: '2026-12-12T07:00:00Z' };
+            const query = 'Museum ticket';
+            const calendar = conversationId === 'T1' ? { provider: 'fastmail', calendarId: 'C1', query, windows: [window] }
+              : { provider: 'google', account: 'owner@example.test', calendarId: 'primary', query, window };
+            proposal.items = [{ type: 'event', sourceEmailId: conversationId === 'T3' ? null : emailIds[0], recommended: true, calendar,
+              title: query, start: '2026-12-10T10:00:00', timeZone: 'America/Vancouver', duration: 'PT1H' }];
+          }
           if (refresh) {
             const { refreshId, revision, prior } = JSON.parse(refresh[1]);
             const replies = JSON.parse(/^Verified direct Fastmail replies and drafts \(data\): (.+)$/m.exec(prompt)[1]);
@@ -800,6 +809,17 @@ export default bb => {
         } } : {}) };
       }) }),
       inboxZeroOriginal: input => ({ ...source(input), original: original(rowById.get(input.emailId)), sender: sender.address }),
+      readEmailPermalink: input => {
+        const row = rowById.get(input.emailId);
+        return { status: 'verified', ...input, ...original(row), conversationId: row.conversationId, identity: source(input).identity };
+      },
+      bindMailConnection: () => ({ connectionBinding: 'dfcaab41-463c-4955-be08-51f3b3adb27f' }),
+      findCalendarEvents: () => ({ events: [], incomplete: false, calendars: [{ id: 'C1', name: 'Personal' }],
+        createAvailable: true, updateAvailable: true, descriptionAvailable: true, proof: hash('no duplicate') }),
+      createCalendarEvent: async input => {
+        await effect('fastmail_calendar', input);
+        return { state: 'confirmed', eventId: 'fastmail-ticket' };
+      },
       inboxZeroEvidence: mailEvidence,
       readMailEvidence: mailEvidence,
       previewArchive: input => ({ ...source(input), conversationId: rowById.get(input.emailId).conversationId }),
@@ -876,6 +896,13 @@ export default bb => {
         }
         archived.add(input.emailId);
         return 'confirmed';
+      },
+    `);
+    if (ticketCalendar) await install('google-workspace', `
+      findCalendarEvents: () => ({ events: [], incomplete: false, proof: hash('no duplicate') }),
+      createCalendarEvent: async input => {
+        await effect('google_calendar', input);
+        return { state: 'confirmed', eventId: 'google-ticket' };
       },
     `);
     await install('gtd', `
@@ -963,6 +990,7 @@ export default bb => {
       args: [script, '--agent', '--follow-up-release', followUpRelease, ...(senderRouting ? ['--sender-routing'] : []),
         ...(queueOrder ? ['--queue-order', '--preparation-release', preparationRelease] : []),
         ...(contactAddress ? ['--contact-address'] : []),
+        ...(ticketCalendar ? ['--ticket-calendar'] : []),
         ...(markDone ? ['--mark-done'] : []),
         ...(archiveResult ? ['--archive-result'] : []),
         ...(gtdHandoff ? ['--gtd-handoff'] : []),
@@ -1069,6 +1097,48 @@ export default bb => {
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
     await status.filter({ hasText: 'Ready for your decision.' }).waitFor();
     const checklist = deck.getByRole('group', { name: 'Checklist' });
+    if (ticketCalendar) {
+      for (const [index, provider] of ['fastmail', 'google'].entries()) {
+        await page.getByRole('heading', { name: fixtures.subjects[index], exact: true }).waitFor();
+        const link = checklist.getByRole('checkbox', { name: 'Include a link to the ticket email' });
+        await link.waitFor();
+        await checklist.getByText('Anyone who can see the event details, including guests, can see this link.', { exact: true }).waitFor();
+        assert.equal(await link.isChecked(), false);
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 844 });
+          assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+          await link.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: join(artifacts, provider + '-ticket-' + width + '.png') });
+        }
+        await link.press('Space');
+        assert.equal(await link.isChecked(), true);
+        await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
+        for (let attempt = 0; ; attempt++) {
+          const result = (await readSession()).conversations.find(row => row.conversationId === 'T' + (index + 1));
+          if (result?.status === 'done') {
+            assert.match(result.result.items[0].sentence, /Ticket email link saved/);
+            break;
+          }
+          assert.ok(result?.status !== 'needs_you' && attempt < 40, provider + ' calendar approval did not finish');
+          await delay(250);
+        }
+      }
+      await page.getByRole('heading', { name: fixtures.subjects[2], exact: true }).waitFor();
+      await checklist.getByText('The exact ticket email link could not be verified.', { exact: true }).waitFor();
+      assert.equal(await checklist.getByRole('checkbox', { name: 'Include a link to the ticket email' }).count(), 0);
+      assert.equal(await checklist.getByRole('checkbox', { name: 'Add event' }).isChecked(), true);
+      await page.screenshot({ path: join(artifacts, 'ticket-link-unavailable.png') });
+      await deck.getByRole('tab', { name: boardTabName('Done') }).press('Enter');
+      const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      for (const [index, provider] of ['fastmail', 'google'].entries()) {
+        const id = index + 1;
+        const saved = writes.find(write => write.method === provider + '_calendar');
+        assert.ok(saved?.input.description?.includes('https://app.fastmail.com/mail/Archive/T' + id + '.M' + id + '?u=12345678'));
+      }
+      assert.deepEqual(errors, []);
+      console.log('Verified both ticket calendar approval paths in disposable BB. Screenshots: ' + artifacts);
+      return;
+    }
     const action = checklist.getByRole('checkbox', { name: 'Add GTD action' });
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });

@@ -17,6 +17,8 @@ const event = z.strictObject({
   duration: z.iso.duration(), attendeeCount: z.number().int().nonnegative().nullable(),
   participants: z.array(z.object({ email: z.email(), name: id.optional() })).max(31).nullable().optional(),
 });
+export const calendarDescription = z.string().max(16_384);
+export const calendarEvent = event.extend({ description: calendarDescription.optional() });
 const route = z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/);
 const outcome = z.strictObject({ invitationUrl: route, events: z.array(event).max(25), incomplete: z.boolean() });
 export const inboxZeroCalendarContract = {
@@ -27,12 +29,13 @@ export const inboxZeroCalendarContract = {
   },
 };
 type Window = z.infer<typeof calendarWindow>;
-type Event = z.infer<typeof event>;
+type Event = z.infer<typeof calendarEvent>;
 type Mcp = (name: 'list_calendars' | 'search_events', args: Record<string, unknown>) => Promise<unknown>;
 const searchResult = z.array(z.object({
   id, title: searchText, calendarIds: z.record(id, z.boolean()), start: z.string(),
   timeZone: z.string().max(128).nullable().optional(), duration: z.string(),
   participants: z.array(z.unknown()).max(1000).optional(), isAllDay: z.boolean().optional(),
+  description: calendarDescription.nullish().catch(undefined),
 })).max(20);
 export const calendarList = z.array(z.object({ id, name: z.string().trim().min(1).max(240) })).max(250);
 
@@ -54,7 +57,7 @@ export function calendarPayload(result: unknown) {
 }
 
 export async function inboxZeroCalendarSearch(call: Mcp, query: string, windows: Window[],
-  target?: { eventId: string; calendarId: string }, includeParticipants = false) {
+  target?: { eventId?: string; calendarId: string }, includeParticipants = false, includeDescription = false) {
   const calendars = calendarList.parse(calendarPayload(await call('list_calendars', {})));
   const names = new Map(calendars.map(calendar => [calendar.id, calendar.name]));
   if (names.size !== calendars.length || (target && !names.has(target.calendarId)))
@@ -66,7 +69,7 @@ export async function inboxZeroCalendarSearch(call: Mcp, query: string, windows:
     const rows = searchResult.parse(calendarPayload(await call('search_events', { query, ...range, limit: 20 })));
     incomplete ||= rows.length === 20;
     for (const row of rows) {
-      if (target && row.id !== target.eventId) continue;
+      if (target?.eventId && row.id !== target.eventId) continue;
       for (const [calendarId, visible] of Object.entries(row.calendarIds)) {
         if (!visible || (target && target.calendarId !== calendarId)) continue;
         const key = JSON.stringify([calendarId, row.id]);
@@ -74,10 +77,11 @@ export async function inboxZeroCalendarSearch(call: Mcp, query: string, windows:
           roles: z.record(z.string(), z.boolean()).optional() })).max(31).safeParse(row.participants);
         const recipients = detailed.success ? detailed.data.filter(person => person.roles?.owner !== true)
           .map(({ email, name }) => ({ email, ...(name ? { name } : {}) })) : null;
-        const candidate = event.safeParse({
+        const candidate = calendarEvent.safeParse({
           eventId: row.id, calendarId, calendarName: names.get(calendarId), title: row.title,
           start: row.start, timeZone: row.timeZone, duration: row.duration, attendeeCount: row.participants?.length ?? null,
           ...(includeParticipants ? { participants: recipients } : {}),
+          ...(includeDescription && row.description != null ? { description: row.description } : {}),
         });
         if (row.isAllDay || !candidate.success) { incomplete = true; continue; }
         const previous = events.get(key);

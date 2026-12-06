@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { readGmailJson } from './email-archive.js';
+import { readGmailJson } from './email-archive.ts';
 
-// Calendar operations for Inbox Zero Review: a state read with a proof hash, then a conditional write with read-back.
+// Calendar operations with conditional writes and independent read-back.
 const account = z.email().max(320);
 const id = z.string().min(1).max(1024).regex(/^[A-Za-z0-9_@.\-]+$/);
 const calendarId = id.default('primary');
@@ -11,6 +11,7 @@ const response = z.enum(['accepted', 'tentative', 'declined']);
 const proof = z.string().regex(/^[a-f0-9]{64}$/);
 const title = z.string().trim().min(1).max(400).regex(/^[^\x00-\x1f\x7f]+$/);
 const timeZone = z.string().min(1).max(128).regex(/^[A-Za-z0-9_+\-/]+$/);
+const description = z.string().max(16_384);
 const event = z.object({
   eventId: id, calendarId: z.string(), title: z.string(), start: local, timeZone: z.string(), duration: z.iso.duration(),
   organizer: z.string().nullable(), organizerSelf: z.boolean(), attendeeCount: z.number().int().nonnegative(), etag: z.string(),
@@ -27,6 +28,20 @@ const inviteState = z.object({
   event: event.nullable(), self: z.object({ email: z.string(), status: z.string() }).nullable(), proof,
 });
 const outcome = z.object({ state: z.enum(['changed', 'confirmed', 'failed', 'uncertain']), eventId: z.string().optional() });
+const detailedState = eventState.extend({
+  events: z.array(event.extend({ description: description.nullable().optional() })).max(25),
+});
+const exactEvent = inviteInput;
+const createInput = writeInput.omit({ eventId: true }).required({ query: true, window: true })
+  .extend({ description: description.optional() });
+const updateInput = writeInput.omit({ query: true, window: true }).required({ eventId: true })
+  .extend({ description: description.optional() });
+export const calendarEventContract = {
+  findCalendarEvents: { input: createInput.pick({ account: true, calendarId: true, query: true, window: true }), output: eventState },
+  readCalendarEvent: { input: exactEvent, output: detailedState },
+  createCalendarEvent: { input: createInput, output: outcome },
+  updateCalendarEvent: { input: updateInput, output: outcome },
+};
 export const inboxZeroCalendarContract = {
   inboxZeroGoogleEventState: { input: eventInput, output: eventState },
   inboxZeroGoogleEventWrite: { input: writeInput, output: outcome },
@@ -41,6 +56,7 @@ const raw = z.object({
   id: z.string(), etag: z.string(), status: z.string().optional(), summary: z.string().optional(),
   start: when, end: when, organizer: z.object({ email: z.string().optional(), self: z.boolean().optional() }).optional(),
   attendees: z.array(attendee).max(1000).optional(),
+  description: z.unknown().optional(), attendeesOmitted: z.boolean().optional(),
 });
 type Raw = z.infer<typeof raw>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -110,7 +126,7 @@ export function inboxZeroCalendar(auth: {
     return value.timeZone;
   }
 
-  async function readEvents(input: z.infer<typeof eventInput>, signal: AbortSignal) {
+  async function readEvents(input: z.infer<typeof eventInput>, signal: AbortSignal, detailed = false) {
     const call = await client(input.account, signal);
     const zone = await zoneOf(call, input.calendarId);
     let rows: Raw[] = [];
@@ -127,42 +143,59 @@ export function inboxZeroCalendar(auth: {
     const events = rows.flatMap(row => {
       const value = normalize(row, input.calendarId, zone);
       if (!value) incomplete ||= !input.eventId;
-      return value ? [value] : [];
+      if (!value) return [];
+      if (!detailed) return [value];
+      const text = description.nullable().safeParse(row.description ?? null);
+      return [{ ...value, ...(text.success ? { description: text.data } : {}) }];
     });
+    if (detailed && rows.some(row => row.attendeesOmitted)) incomplete = true;
     const data = { events, incomplete };
     return { ...data, proof: hash(data) };
   }
 
-  async function writeEvent(input: z.infer<typeof writeInput>, signal: AbortSignal) {
+  async function writeEvent(input: z.infer<typeof writeInput> & { description?: string }, signal: AbortSignal, detailed = false,
+    diagnose: (stage: string, category: string) => void = () => {}) {
     const before = await readEvents({ account: input.account, calendarId: input.calendarId, eventId: input.eventId,
-      query: input.query, window: input.window }, signal);
+      query: input.query, window: input.window }, signal, detailed && Boolean(input.eventId));
     if (before.proof !== input.expected || before.incomplete) return { state: 'changed' } as const;
     const call = await client(input.account, signal);
     const start = input.start.length === 16 ? input.start + ':00' : input.start.replace(/\.\d+$/, '');
     const end = new Date(Date.parse(instant(start, input.timeZone)) + durationMs(input.duration)).toISOString();
     const times = { start: { dateTime: start, timeZone: input.timeZone }, end: { dateTime: localTime(end, input.timeZone), timeZone: input.timeZone } };
     let eventId = input.eventId;
+    const descriptionPatch = input.description === undefined ? {} : { description: input.description };
     if (eventId) {
       const current = before.events.find(row => row.eventId === eventId);
       // Only the organizer's own event (or one without guests) is rescheduled; guests are notified by Google.
       if (!current || current.title !== input.title || current.attendeeCount && !current.organizerSelf) return { state: 'changed' } as const;
       try {
-        await call('PATCH', path(input.calendarId, eventId), { sendUpdates: current.attendeeCount ? 'all' : 'none' }, times, current.etag);
+        const patch = current.start === start && current.timeZone === input.timeZone && current.duration === input.duration &&
+          input.description !== undefined ? descriptionPatch : { ...times, ...descriptionPatch };
+        await call('PATCH', path(input.calendarId, eventId), { sendUpdates: current.attendeeCount ? 'all' : 'none' }, patch, current.etag);
       } catch (error) {
         if (error instanceof CalendarError && error.category === 'precondition_failed') return { state: 'changed' } as const;
+        diagnose('calendar_event_write', 'unconfirmed');
         return { state: 'uncertain', eventId } as const;
       }
     } else {
       if (before.events.some(row => row.title === input.title && row.start === start)) return { state: 'changed' } as const;
       try {
-        const created = raw.parse(await call('POST', path(input.calendarId), { sendUpdates: 'none' }, { summary: input.title, ...times }));
+        const created = z.object({ id }).parse(await call('POST', path(input.calendarId), { sendUpdates: 'none' },
+          { summary: input.title, ...times, ...descriptionPatch }));
         eventId = created.id;
-      } catch { return { state: 'uncertain' } as const; }
+      } catch {
+        diagnose('calendar_event_write', 'unconfirmed');
+        return { state: 'uncertain' } as const;
+      }
     }
-    const after = await readEvents({ account: input.account, calendarId: input.calendarId, eventId }, signal).catch(() => null);
+    const after = await readEvents({ account: input.account, calendarId: input.calendarId, eventId }, signal,
+      input.description !== undefined).catch(() => null);
     const row = after?.events.find(value => value.eventId === eventId);
-    return { state: row && row.title === input.title && row.start === start &&
-      row.timeZone === input.timeZone && durationMs(row.duration) === durationMs(input.duration) ? 'confirmed' : 'uncertain', eventId } as const;
+    const confirmed = !after?.incomplete && row && row.title === input.title && row.start === start &&
+      row.timeZone === input.timeZone && durationMs(row.duration) === durationMs(input.duration) &&
+      (input.description === undefined || 'description' in row && row.description === input.description);
+    if (!confirmed) diagnose('calendar_event_readback', 'unverified');
+    return { state: confirmed ? 'confirmed' : 'uncertain', eventId } as const;
   }
 
   async function readInvite(input: z.infer<typeof inviteInput>, signal: AbortSignal) {

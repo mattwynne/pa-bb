@@ -30,10 +30,13 @@ export const emailArchiveContract = {
   emailArchiveMessage: { input: z.object({ accountId: key, messageId: key }), output: raw },
 };
 
+type MailReadCategory = 'authorization' | 'rate_limited' | 'provider_rejected' | 'size_limit' | 'invalid_response'
+  | 'transport' | 'body_read' | 'raw_missing' | 'raw_invalid' | 'message_mismatch';
 export class MailReadError extends Error {
-  constructor(readonly category: 'authorization' | 'rate_limited' | 'provider_rejected' | 'size_limit' | 'invalid_response'
-    | 'transport' | 'body_read' | 'raw_missing' | 'raw_invalid' | 'message_mismatch') {
+  readonly category: MailReadCategory;
+  constructor(category: MailReadCategory) {
     super('Gmail archive read failed.');
+    this.category = category;
   }
 }
 

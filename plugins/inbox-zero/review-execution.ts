@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { personLinks, splitContextLinks } from 'bb-plugin-gtd/action-text-parser';
-import { bodyUnavailable, draftEnvelope, draftReceipt, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
+import { bodyUnavailable, draftEnvelope, draftReceipt, executionOrder, mailCard, mailId, type eventSourceDisplay, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck, rpcFailure, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
 import { conversation } from './folder-review.ts';
 import { completedText, correspondenceProject, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState, type RowOutcome } from './review-items.ts';
@@ -59,10 +59,11 @@ export type PreparedItem = {
   available: boolean; problem?: string; proof?: string; requires?: string; preview?: string; name?: string;
   data?: Record<string, unknown>; action?: ActionDisplay; draftEnvelope?: z.infer<typeof draftEnvelope>;
   validation?: 'verified' | 'rejected' | 'unavailable';
+  eventSource?: z.infer<typeof eventSourceDisplay>; eventSourceProof?: string;
 };
 export type ItemResult = { id: string; label: string; type?: ChecklistItem['type']; status: 'done' | 'needs_you' | 'not_run' | 'pending';
   sentence: string; nextStep?: string; followUpOutcome?: 'done' | 'needs_you' | 'unconfirmed'; diagnostic?: CorrespondenceDiagnostic;
-  draft?: z.infer<typeof draftReceipt> };
+  draft?: z.infer<typeof draftReceipt>; eventId?: string };
 export type ChecklistProgress = {
   items: ItemResult[];
   current?: string;
@@ -103,6 +104,12 @@ export function gtdArchivePolicy(item: ChecklistItem) {
   if (item.type === 'project' || item.type === 'action' || item.type === 'draft')
     return item.archiveAfterGtd ?? 'applied';
   if (item.type === 'custom' && item.operation.kind === 'add_action') return item.operation.archiveAfterGtd ?? 'applied';
+}
+
+function ticketSource(item: ChecklistItem, target: MailTarget, snapshot: MailSnapshot) {
+  if (item.type !== 'event' || !target.emailIds.includes(item.sourceEmailId ?? '')) return;
+  const selected = snapshot.sources.find(source => source.emailId === item.sourceEmailId && source.accountId === target.accountId);
+  if (selected) return { emailId: selected.emailId, identity: selected.identity, conversationId: target.conversationId };
 }
 const customAction = (item: ChecklistItem): Action | undefined => {
   if (item.type !== 'custom' || item.operation.kind !== 'add_action') return;
@@ -351,7 +358,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
               other.operation.project.id === project.id && other.operation.project.source === project.source)))
               unavailable('Another row proposes the same project link.');
           }
-        } else await items.verify(row, context);
+        } else await items.verify(row, { ...context, ticket: ticketSource(item, target, snapshot) });
       } catch {
         diagnose('prepare_' + item.type, 'unavailable');
         unavailable('This could not be verified.');
@@ -448,7 +455,8 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   async function execute(target: MailTarget, current: MailSnapshot, selected: PreparedItem[], signal: AbortSignal,
     handoff?: (item: Extract<ChecklistItem, { type: 'custom' }>) => Promise<void>, pendingAction?: ArchiveAction,
     approvalIsCurrent = async (expected: MailSnapshot) => isDeepStrictEqual((await readMail(target)).sources, expected.sources),
-    options?: { deferred?: boolean; approval?: string; resume?: ChecklistProgress; checkpoint?: (progress: ChecklistProgress) => void }): Promise<Outcome> {
+    options?: { deferred?: boolean; approval?: string; resume?: ChecklistProgress; includeEventSourceLink?: true;
+      checkpoint?: (progress: ChecklistProgress) => void }): Promise<Outcome> {
     // Routing creates the contact too, so a selected contact row is covered by the route.
     const routing = selected.some(row => row.type === 'route');
     const ordered = executionOrder.flatMap(type => selected.filter(row => row.type === type && !(routing && type === 'contact')));
@@ -633,7 +641,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         } else {
           if (item.type === 'custom' && row.validation !== 'verified') throw new Stop('The custom action could not be verified.');
           const context = { accountId: anchor.accountId, emailId: anchor.emailId, url: current.mail.message.url,
-            subject: current.mail.message.subject, sender: current.mail.sender, name: row.name };
+            subject: current.mail.message.subject, sender: current.mail.sender, name: row.name, ticket: ticketSource(item, target, current) };
           let providerRow = row;
           if (item.type === 'custom' && item.operation.kind === 'link_conversation') {
             const projects = await checkGtd(verificationGtd, [item]);
@@ -644,13 +652,14 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
             if (!providerRow.available) throw new Stop('The custom project link changed.', true);
           }
           const project = correspondenceProject(providerRow.item);
-          const outcome = await items.run(providerRow, context, signal).catch(async (error): Promise<RowOutcome> => {
-            if (!project || signal.aborted || !(error instanceof Stop) || error.diagnostic?.outcome !== 'unconfirmed')
-              throw error;
-            const evidence = await items.inspectCorrespondence(providerRow.item, context.url, error.diagnostic.operationId, signal);
-            if (evidence !== 'linked' || signal.aborted) throw error;
-            return { sentence: 'Linked to ' + project.title + '.' };
-          });
+          const outcome = await items.run(providerRow, context, signal, item.type === 'event' && options?.includeEventSourceLink)
+            .catch(async (error): Promise<RowOutcome> => {
+              if (!project || signal.aborted || !(error instanceof Stop) || error.diagnostic?.outcome !== 'unconfirmed')
+                throw error;
+              const evidence = await items.inspectCorrespondence(providerRow.item, context.url, error.diagnostic.operationId, signal);
+              if (evidence !== 'linked' || signal.aborted) throw error;
+              return { sentence: 'Linked to ' + project.title + '.' };
+            });
           if (outcome.needsYou) results.set(row.id, { id: row.id, label: row.label, type: row.type, status: 'needs_you', sentence: outcome.sentence });
           else done(row, outcome.sentence);
           if (project) {
@@ -745,7 +754,9 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       const sentence = error instanceof Stop ? error.sentence : signal.aborted
         ? 'Review stopped before this could be confirmed. Check the effects before trying again.'
         : 'This could not be confirmed. Check the effects before trying again.';
-      if (active) results.set(active.id, { ...results.get(active.id)!, status: 'needs_you', sentence, ...(diagnostic ? { diagnostic } : {}) });
+      const eventId = error instanceof Stop ? error.eventId : undefined;
+      if (active) results.set(active.id, { ...results.get(active.id)!, status: 'needs_you', sentence,
+        ...(diagnostic ? { diagnostic } : {}), ...(eventId ? { eventId } : {}) });
       return { archiveSource, result: { status: 'needs_you', items: [...results.values()], archiveState: stage === 'archive' ? archived ? 'partial' : 'unconfirmed' : 'not_run',
         ...(durable || archiveHeld || diagnostic || archiveGtd.length ? { archiveHeld: true as const } : {}),
         sentence: sentence + (stage === 'archive' ? '' : ' The email was not archived.') } };

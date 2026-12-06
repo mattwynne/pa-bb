@@ -40,6 +40,11 @@ const mailEvidence = {
     standingMetadata: standingMetadata.optional(), bodyUnavailable: bodyUnavailable.optional() }),
 };
 export const mailReadContract = {
+  readEmailPermalink: { input: exact, output: z.discriminatedUnion('status', [
+    z.object({ status: z.literal('verified'), accountId: id, emailId: id, conversationId: id, identity: hash,
+      subject: evidence.shape.subject, receivedAt: evidence.shape.receivedAt, url: z.url() }),
+    z.object({ status: z.literal('unavailable') }),
+  ]) },
   readMailEvidence: { input: exact, output: mailEvidence.output.omit({ standingMetadata: true }) },
   previewArchive: { input: archivePreviewInput, output: messageSource.extend({ conversationId: id, ...previewFields }) },
   readMailConversation: { input: exact, output: observedSource.extend({ conversationId: id, memberIds: z.array(id).min(1) }) },
@@ -504,7 +509,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       const mailboxIds = sorted(Object.keys(mail.mailboxIds));
       if (!mailboxIds.length || mailboxIds.length > 128) invalid();
       const identity = identityOf(mail);
-      return { ...input, mailboxIds, identity, version: identity, ...(mail.from?.length === 1 ? { sender: mail.from[0].email } : {}), original: {
+      return { ...input, conversationId: mail.threadId, mailboxIds, identity, version: identity, ...(mail.from?.length === 1 ? { sender: mail.from[0].email } : {}), original: {
         id: mail.id, receivedAt: mail.receivedAt, subject: (mail.subject ?? '(no subject)').slice(0, 400),
         url: messageWebUrl(mail.threadId, mail.id, client.accountId),
       } };

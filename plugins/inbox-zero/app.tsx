@@ -238,13 +238,14 @@ function ReviewPanel() {
     void perform(session ? 'Changing mailbox…' : 'Starting review…', () => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: mailbox }),
       'Could not change the mailbox. Check the Fastmail connection and try again.').then(ok => { if (ok) setTab('now'); });
   }
-  function apply(row: Row & { revision: string }, ids: string[]) {
+  function apply(row: Row & { revision: string }, ids: string[], includeEventSourceLink: boolean) {
     if (!session) return;
-    const key = JSON.stringify([session.id, row.conversationId, row.revision, ids]);
+    const key = JSON.stringify([session.id, row.conversationId, row.revision, ids, includeEventSourceLink]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
     void perform('Sending your decision…', () => rpc.call('deckSubmit', {
       sessionId: session.id, conversationId: row.conversationId, requestId, revision: row.revision, selected: ids,
+      ...(includeEventSourceLink ? { includeEventSourceLink: true as const } : {}),
     }), 'Your decision could not be confirmed. Check Applying before trying again.').then(ok => { if (ok) requests.current.delete(key); });
   }
 
@@ -337,7 +338,7 @@ function ReviewPanel() {
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
           <ReviewCard key={current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
             selected={selected} select={ids => setSelection({ revision: current.revision!, ids })} busy={busy || readError}
-            apply={() => apply({ ...current, revision: current.revision! }, selected)}
+            apply={include => apply({ ...current, revision: current.revision! }, selected, include)}
             skip={() => void perform('Skipping…', () => rpc.call('deckSkip', { sessionId: session.id, conversationId: current.conversationId }),
               'Could not skip this email. Try again.')}
             refresh={() => void perform('Refreshing context…', () => rpc.call('deckRefresh', {

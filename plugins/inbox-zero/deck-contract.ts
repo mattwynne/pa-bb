@@ -91,6 +91,7 @@ export const checklistItem = z.discriminatedUnion('type', [
     .describe('Offer to unsubscribe from the exact email’s mailing list. An optional nomination refers to a link in the URL-free message evidence.'),
   z.strictObject({ type: z.literal('event'), ...recommended, calendar: z.discriminatedUnion('provider', [fastmailCalendar, googleCalendar]),
     eventId: calendarId.optional().describe('Change this existing event’s start time. Omit to add a new event.'),
+    sourceEmailId: mailId.nullable().optional().describe('For a digital ticket, the exact reviewed email containing the ticket or its access details. Use null when the ticket email is unclear.'),
     title: calendarText, start: z.iso.datetime({ local: true }).describe('New local start time.'),
     timeZone: z.string().min(1).max(128), duration: z.iso.duration() })
     .describe('Add an event, or move an existing event to a new start time. A Google event without eventId needs query and window to check for duplicates.'),
@@ -152,6 +153,10 @@ export const actionDisplay = z.object({
     href: z.string().regex(/^\/plugins\/gtd\/people\/[A-Za-z0-9_-]{1,12000}$/) })).max(20),
 });
 export type ActionDisplay = z.infer<typeof actionDisplay>;
+export const eventSourceDisplay = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('available'), subject: z.string().max(400), receivedAt: z.iso.datetime({ offset: true }) }),
+  z.object({ status: z.literal('unavailable'), reason: z.string().max(300) }),
+]);
 export const itemStatus = z.enum(['done', 'needs_you', 'not_run', 'pending']);
 const followUpBinding = { revision: id, rowId: customId };
 const followUpSummary = z.string().trim().min(1).max(400);
@@ -165,14 +170,14 @@ const preparedItem = z.object({
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
   blocksArchive: z.boolean().optional(), required: z.literal(true).optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
   action: actionDisplay.optional(), archiveAfterGtd: z.literal('accepted').optional(),
-  draftEnvelope: draftEnvelope.optional(),
+  draftEnvelope: draftEnvelope.optional(), eventSource: eventSourceDisplay.optional(),
 });
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
   items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400),
     nextStep: followUpSummary.optional(), followUpOutcome: z.enum(['done', 'needs_you', 'unconfirmed']).optional(),
-    diagnostic: correspondenceDiagnostic.optional(), draft: draftReceipt.optional() })),
+    diagnostic: correspondenceDiagnostic.optional(), draft: draftReceipt.optional(), eventId: z.string().max(1024).optional() })),
   archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run']).optional(),
   automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
   markedDoneAt: z.number().int().positive().optional(),
@@ -225,6 +230,7 @@ export type View = z.output<typeof view>;
 export const submission = z.strictObject({
   sessionId: id, conversationId: mailId, requestId: id, revision: id,
   selected: z.array(checklistId).max(10),
+  includeEventSourceLink: z.literal(true).optional(),
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
 export const refresh = skip.extend({ revision: id });

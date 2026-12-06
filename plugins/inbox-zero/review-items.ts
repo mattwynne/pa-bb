@@ -1,8 +1,9 @@
 import { noteOperationId } from 'bb-plugin-gtd/note-operation-id';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { correspondenceDiagnostic, rpcFailure, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
-import type { ChecklistItem } from './deck-contract.ts';
+import type { ChecklistItem, eventSourceDisplay } from './deck-contract.ts';
 
 // Rows backed by other plugins' Inbox-Zero-only RPCs: verify while preparing, then a conditional write with read-back.
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
@@ -12,8 +13,10 @@ export const providerTypes = ['correspondence', 'route', 'contact_address', 'uns
 export type ProviderType = typeof providerTypes[number];
 export type RouteState = { proof: string; contact: boolean; available: boolean; groups: string[]; candidates: string[] };
 export type Row = { item: ChecklistItem; label: string; detail: string; available: boolean; problem?: string;
-  proof?: string; data?: Record<string, unknown> };
-export type Context = { accountId: string; emailId: string; url: string; subject: string; sender?: string; name?: string; route?: RouteState };
+  proof?: string; data?: Record<string, unknown>; eventSource?: z.infer<typeof eventSourceDisplay>; eventSourceProof?: string };
+type Ticket = { emailId: string; identity: string; conversationId: string };
+export type Context = { accountId: string; emailId: string; url: string; subject: string; sender?: string; name?: string; route?: RouteState;
+  ticket?: Ticket };
 /** needsYou means nothing uncertain happened and the archive can continue; the owner finishes the step. */
 export type RowOutcome = { sentence: string; needsYou?: true };
 
@@ -22,11 +25,13 @@ export class Stop extends Error {
   /** True when this write definitely did not happen. */
   readonly unchanged: boolean;
   readonly diagnostic?: CorrespondenceDiagnostic;
-  constructor(sentence: string, unchanged = false, diagnostic?: CorrespondenceDiagnostic) {
+  readonly eventId?: string;
+  constructor(sentence: string, unchanged = false, diagnostic?: CorrespondenceDiagnostic, eventId?: string) {
     super(sentence);
     this.sentence = sentence;
     this.unchanged = unchanged;
     this.diagnostic = diagnostic;
+    this.eventId = eventId;
   }
 }
 
@@ -64,10 +69,24 @@ const participants = z.array(z.object({ email: z.email(), name: z.string().optio
 const fastmailEvent = z.object({ eventId: z.string(), calendarId: z.string(), calendarName: z.string(), title: z.string(),
   start: z.string(), timeZone: z.string(), duration: z.string(), participants: participants.nullable().optional() });
 const fastmailEvents = z.object({ events: z.array(fastmailEvent), incomplete: z.boolean(), calendars: z.array(z.object({ id: z.string(), name: z.string() })),
-  createAvailable: z.boolean(), updateAvailable: z.boolean(), proof: hash });
+  createAvailable: z.boolean(), updateAvailable: z.boolean(), proof: hash, descriptionAvailable: z.boolean().optional() });
 const googleEvent = z.object({ eventId: z.string(), title: z.string(), start: z.string(), timeZone: z.string(), duration: z.string(),
-  organizerSelf: z.boolean(), attendeeCount: z.number() });
+  organizerSelf: z.boolean(), attendeeCount: z.number(), description: z.string().max(16_384).nullable().optional() });
 const googleEvents = z.object({ events: z.array(googleEvent), incomplete: z.boolean(), proof: hash });
+const permalink = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('verified'), accountId: z.string(), emailId: z.string(), conversationId: z.string(), identity: hash,
+    subject: z.string().max(400), receivedAt: z.iso.datetime({ offset: true }),
+    url: z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/) }),
+  z.object({ status: z.literal('unavailable') }),
+]);
+const binding = z.object({ connectionBinding: z.uuid() });
+const linkProof = (source: Extract<z.infer<typeof permalink>, { status: 'verified' }>) =>
+  createHash('sha256').update(JSON.stringify(source)).digest('hex');
+function googleDescription(url: string, current: string | null = null) {
+  const link = '<a href="' + url + '">Open ticket email in Fastmail</a>';
+  if (!current) return link;
+  return current.includes(link) ? current : current + '<br><br>' + link;
+}
 const invite = z.object({ event: z.object({ title: z.string(), start: z.string(), organizer: z.string().nullable() }).nullable(), proof: hash });
 const fastmailInvite = invite.extend({ invited: z.object({ email: z.string(), status: z.string() }).nullable(), identity: z.boolean(), available: z.boolean(), incomplete: z.boolean() });
 const googleInvite = invite.extend({ self: z.object({ email: z.string(), status: z.string() }).nullable() });
@@ -112,6 +131,14 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
   const googleQuery = (calendar: { account: string; calendarId: string; query?: string; window?: unknown }, eventId?: string) => ({
     account: calendar.account, calendarId: calendar.calendarId, ...(eventId ? { eventId } : { query: calendar.query, window: calendar.window }),
   }) as RpcInput;
+  const bindFastmail = (context: Context, signal?: AbortSignal) => ports.mail('bindMailConnection', exact(context), binding, signal);
+  async function ticketLink(context: Context, signal?: AbortSignal) {
+    const ticket = context.ticket;
+    if (!ticket) return;
+    const result = await ports.mail('readEmailPermalink', { accountId: context.accountId, emailId: ticket.emailId }, permalink, signal);
+    if (result.status === 'verified' && result.accountId === context.accountId && result.emailId === ticket.emailId &&
+        result.conversationId === ticket.conversationId && result.identity === ticket.identity) return result;
+  }
 
   /** Read the provider state for a row and record its proof. Problems make the row unavailable. */
   async function verify(row: Row, context: Context) {
@@ -164,8 +191,21 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         return;
       }
       case 'event': {
+        const ticket = item.sourceEmailId ? await ticketLink(context).catch(() => undefined) : undefined;
+        if (item.sourceEmailId !== undefined) row.eventSource = { status: 'unavailable', reason: ticket
+          ? 'This calendar operation cannot include the ticket email link.'
+          : 'The exact ticket email link could not be verified.' };
+        const offer = () => {
+          if (!ticket) return;
+          row.eventSourceProof = linkProof(ticket);
+          row.eventSource = { status: 'available', subject: ticket.subject, receivedAt: ticket.receivedAt };
+        };
         if (item.calendar.provider === 'fastmail') {
-          const state = await ports.mail('inboxZeroEventState', { ...exact(context), ...fastmailQuery(item.calendar) }, fastmailEvents);
+          const calendarId = item.calendar.calendarId;
+          const query = fastmailQuery(item.calendar);
+          const destination = await bindFastmail(context).then(target =>
+            ports.mail('findCalendarEvents', { ...target, ...query, calendarId }, fastmailEvents)).catch(() => null);
+          const state = destination ?? await ports.mail('inboxZeroEventState', { ...exact(context), ...query }, fastmailEvents);
           if (state.incomplete) return off('The calendar search was incomplete. Narrow the search.');
           const calendar = state.calendars.find(row => row.id === item.calendar.calendarId);
           if (!calendar) return off('The Fastmail calendar could not be verified.');
@@ -176,19 +216,23 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
             if (existing.participants == null) return off('The event guests could not be verified.');
             row.label = 'Change event to ' + when(item.start, existing.start);
             row.detail = existing.title + ' · ' + when(existing.start) + ' → ' + when(item.start, existing.start) + ' · ' + calendar.name;
-            row.data = { title: existing.title, timeZone: existing.timeZone, duration: existing.duration, participants: existing.participants };
+            row.data = { title: existing.title, timeZone: existing.timeZone, duration: existing.duration,
+              participants: existing.participants, destination: Boolean(destination) };
           } else {
             if (!state.createAvailable) return off('Fastmail cannot add events with this connection.');
-            if (state.events.some(row => row.title === item.title && seconds(row.start) === seconds(item.start)))
+            if (state.events.some(row => row.calendarId === calendarId && row.title === item.title && seconds(row.start) === seconds(item.start)))
               return off('This event is already in the calendar.');
             row.detail = item.title + ' · ' + when(item.start) + ' · ' + calendar.name;
-            row.data = { title: item.title, timeZone: item.timeZone, duration: item.duration, participants: [] };
+            row.data = { title: item.title, timeZone: item.timeZone, duration: item.duration, participants: [], destination: Boolean(destination) };
+            if (destination?.descriptionAvailable) offer();
           }
           row.proof = state.proof;
           return;
         }
         if (!item.eventId && !(item.calendar.query && item.calendar.window)) return off('A new Google event needs a search to check for duplicates.');
-        const state = await google()('inboxZeroGoogleEventState', googleQuery(item.calendar, item.eventId), googleEvents);
+        const query = googleQuery(item.calendar, item.eventId);
+        const destination = await google()(item.eventId ? 'readCalendarEvent' : 'findCalendarEvents', query, googleEvents).catch(() => null);
+        const state = destination ?? await google()('inboxZeroGoogleEventState', query, googleEvents);
         if (state.incomplete) return off('The calendar search was incomplete.');
         if (item.eventId) {
           const existing = state.events.find(row => row.eventId === item.eventId);
@@ -197,11 +241,14 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
           row.label = 'Change event to ' + when(item.start, existing.start);
           row.detail = existing.title + ' · ' + when(existing.start) + ' → ' + when(item.start, existing.start) + ' · Google Calendar ' +
             item.calendar.account + (existing.attendeeCount ? ' · Guests are notified' : '');
-          row.data = { title: existing.title, timeZone: existing.timeZone, duration: existing.duration };
+          row.data = { title: existing.title, timeZone: existing.timeZone, duration: existing.duration, destination: Boolean(destination) };
+          if (destination && ticket && existing.description !== undefined && googleDescription(ticket.url, existing.description).length <= 16_384)
+            offer();
         } else {
           if (state.events.some(row => row.title === item.title && seconds(row.start) === seconds(item.start)))
             return off('This event is already in the calendar.');
-          row.data = { title: item.title, timeZone: item.timeZone, duration: item.duration };
+          row.data = { title: item.title, timeZone: item.timeZone, duration: item.duration, destination: Boolean(destination) };
+          if (destination) offer();
         }
         row.proof = state.proof;
         return;
@@ -234,7 +281,7 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
   };
 
   /** Run one approved row. Throws Stop when it cannot be confirmed. */
-  async function run(row: Row, context: Context, signal: AbortSignal): Promise<RowOutcome> {
+  async function run(row: Row, context: Context, signal: AbortSignal, includeEventSourceLink = false): Promise<RowOutcome> {
     const item = row.item as Of<ProviderType>;
     signal.throwIfAborted();
     switch (item.type) {
@@ -312,15 +359,37 @@ export function providerItems(ports: { mail: Call; gtd: Call; unsubscribe?: Call
         throw new Stop('The unsubscribe could not be confirmed. Check the list before trying again.');
       }
       case 'event': {
-        const data = row.data as { title: string; timeZone: string; duration: string; participants?: unknown[] };
+        const data = row.data as { title: string; timeZone: string; duration: string; participants?: unknown[]; destination?: boolean };
+        const ticket = includeEventSourceLink ? await ticketLink(context, signal).catch(() => undefined) : undefined;
+        if (includeEventSourceLink && (!data.destination || !ticket || linkProof(ticket) !== row.eventSourceProof))
+          throw new Stop('The ticket email link changed or could not be verified. Review the refreshed decision.', true);
         const write = { title: data.title, start: item.start, timeZone: data.timeZone, duration: data.duration, expected: row.proof!,
           ...(item.eventId ? { eventId: item.eventId } : {}) };
-        const result = item.calendar.provider === 'fastmail'
-          ? await ports.mail('inboxZeroEventWrite', { ...exact(context), ...fastmailQuery(item.calendar), calendarId: item.calendar.calendarId,
-            participants: data.participants ?? [], ...write } as RpcInput, outcome, signal)
-          : await google()('inboxZeroGoogleEventWrite', { ...googleQuery(item.calendar, item.eventId) as object, ...write } as RpcInput, outcome, signal);
+        let result;
+        if (item.calendar.provider === 'fastmail') {
+          const target = data.destination ? await bindFastmail(context, signal) : exact(context);
+          const method = data.destination ? item.eventId ? 'updateCalendarEvent' : 'createCalendarEvent' : 'inboxZeroEventWrite';
+          result = await ports.mail(method,
+            { ...target, ...fastmailQuery(item.calendar), calendarId: item.calendar.calendarId, participants: data.participants ?? [], ...write,
+              ...(ticket ? { description: 'Open ticket email in Fastmail\n' + ticket.url } : {}) } as RpcInput, outcome, signal);
+        } else {
+          const target = googleQuery(item.calendar, item.eventId) as object;
+          let description = ticket ? googleDescription(ticket.url) : undefined;
+          if (ticket && item.eventId) {
+            const current = await google()('readCalendarEvent', target as RpcInput, googleEvents, signal).catch(() => null);
+            const event = current?.events.find(event => event.eventId === item.eventId);
+            if (!current || current.proof !== row.proof || current.incomplete || event?.description === undefined)
+              throw new Stop('The calendar event changed. Review the refreshed decision.', true);
+            description = googleDescription(ticket.url, event.description);
+          }
+          const method = data.destination ? item.eventId ? 'updateCalendarEvent' : 'createCalendarEvent' : 'inboxZeroGoogleEventWrite';
+          result = await google()(method, { ...target, ...write, ...(description === undefined ? {} : { description }) }, outcome, signal);
+        }
+        if (result.state === 'uncertain' && ticket)
+          throw new Stop('The event and ticket email link could not be confirmed. Check the calendar before trying again.', false, undefined, result.eventId);
         checked(result, 'event');
-        return { sentence: (item.eventId ? 'Moved to ' : 'Added for ') + when(item.start) + '.' };
+        return { sentence: (item.eventId ? 'Moved to ' : 'Added for ') + when(item.start) + '.' +
+          (ticket ? ' Ticket email link saved.' : '') };
       }
       case 'invitation': {
         const result = item.calendar.provider === 'fastmail'

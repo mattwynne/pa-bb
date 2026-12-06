@@ -37,7 +37,7 @@ type Conversation = {
   replies?: ReplyContext; refresh?: ContextRefresh;
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
   apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true;
-    durableDraft?: true; retryAt?: number; retryKey?: string; attempts?: number; progress?: ChecklistProgress };
+    durableDraft?: true; retryAt?: number; retryKey?: string; attempts?: number; progress?: ChecklistProgress; includeEventSourceLink?: true };
   approvedRequestId?: string; result?: Result; recovery?: CorrespondenceRecovery; archiveThread?: true; notice?: string; detail?: string;
   followUps?: Record<string, { active: boolean; report?: FollowUpReport }>;
   chatArchive?: ArchiveOutcome | 'checking';
@@ -322,11 +322,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           ...(item.proposal.area ? { area: item.proposal.area } : {}),
           ...(item.proposal.project ? { project: item.proposal.project } : {}),
           ...(item.replies ? { replies: item.replies } : {}),
-          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, draftEnvelope, item: entry }) =>
+          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, draftEnvelope, eventSource, item: entry }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
               ...(action && gtdArchivePolicy(entry) === 'accepted' ? { archiveAfterGtd: 'accepted' as const } : {}),
               ...(entry.type === 'custom' && entry.operation.kind === 'follow_up' ? { blocksArchive: entry.operation.blocksArchive } : {}),
               ...(preview ? { preview } : {}), ...(action ? { action } : {}), ...(draftEnvelope ? { draftEnvelope } : {}),
+              ...(eventSource ? { eventSource } : {}),
               ...(rowRequired(entry, item.recovery) ? { required: true as const } : {}) })),
         } } : {}),
         ...(item.refresh ? { refresh: item.refresh.status === 'failed' ? item.refresh : { status: 'working' as const } } : {}),
@@ -462,6 +463,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (selected.some(id => !rows.get(id)?.available || rows.get(id)?.type === 'custom' && rows.get(id)?.validation !== 'verified') ||
           selected.some(id => rows.get(id)!.requires && !selected.some(other => rows.get(other)!.type === rows.get(id)!.requires)))
         throw new DeckError('These items cannot be applied together.');
+      if (input.includeEventSourceLink && !selected.some(id => rows.get(id)?.type === 'event' &&
+          rows.get(id)?.eventSource?.status === 'available' && rows.get(id)?.eventSourceProof))
+        throw new DeckError('Select the event with a verified ticket email link.');
       if (item.recovery && !item.recovery.linked &&
           !selected.some(id => sameCorrespondence(rows.get(id)!.item, item.recovery!.item)))
         throw new DeckError('Select the previously approved project link before applying this checklist.');
@@ -469,7 +473,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       delete item.followUps;
       item.approvedRequestId = input.requestId;
       item.apply = { requestId: input.requestId, selected, queuedAt: Date.now(),
-        ...(selected.some(id => rows.get(id)?.draftEnvelope) ? { durableDraft: true as const } : {}) };
+        ...(selected.some(id => rows.get(id)?.draftEnvelope) ? { durableDraft: true as const } : {}),
+        ...(input.includeEventSourceLink ? { includeEventSourceLink: true } : {}) };
       delete item.notice;
       session.accepted[input.requestId] = binding;
     });
@@ -1423,8 +1428,9 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
         if ('changed' in checked || current?.id !== session.id || !apply.resumeArchive && !apply.durableDraft && current.phase !== 'active') return false;
         const live = lookup(current, conversationId);
         return live?.status === 'applying' && live.revision === item.revision &&
-          live.apply?.requestId === apply.requestId && isDeepStrictEqual(live.apply.selected, apply.selected);
-      }, { deferred: apply.resumeArchive, resume: resumable ? apply.progress : undefined,
+          live.apply?.requestId === apply.requestId && isDeepStrictEqual(live.apply.selected, apply.selected) &&
+          live.apply.includeEventSourceLink === apply.includeEventSourceLink;
+      }, { deferred: apply.resumeArchive, resume: resumable ? apply.progress : undefined, includeEventSourceLink: apply.includeEventSourceLink,
         approval: JSON.stringify([session.id, conversationId, apply.requestId]), checkpoint: progress =>
         edit(session.id, conversationId, live => { live.apply!.progress = progress; }) });
       if (apply.durableDraft && controller.signal.aborted) return;

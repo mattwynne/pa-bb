@@ -25,12 +25,14 @@ Row types:
 | Link conversation to project | GTD `addCorrespondence`, read back with `readCorrespondence` |
 | Add sender to Contacts, route to Paperwork or Feed | Fastmail `inboxZeroRouteState` / `inboxZeroRouteWrite` |
 | Unsubscribe | Email Unsubscribe `unsubscribeReviewInspect` / `unsubscribeReviewApply` |
-| Add or move an event | Fastmail `inboxZeroEventState` / `inboxZeroEventWrite`, or Google Workspace `inboxZeroGoogleEventState` / `inboxZeroGoogleEventWrite` |
+| Add or move an event | Destination calendar RPCs for search, exact reads, creation and updates |
 | Answer an invitation | Fastmail `inboxZeroInviteState` / `inboxZeroInviteReply`, or Google Workspace `inboxZeroGoogleInviteState` / `inboxZeroGoogleInviteReply` |
 
 Every provider pair reads state with a proof hash, then writes only if the proof still matches and reads the effect back. The calls are restricted to the Inbox Zero caller. An invitation is answered by the invited attendee's own account, following the calendar-invite-rsvp skill. A website-only unsubscribe is a *Needs you* row that does not block the archive.
 
 The preparation agent proposes typed rows with `inbox_review_card` and changes them with `inbox_review_revise`. Review verifies each row while preparing the card. Unverified rows show the reason and cannot be selected. Questions and changes happen in the email's thread chat; approval only comes from the checklist.
+
+For a digital ticket, Review verifies the selected message through Fastmail and offers its link as an unchecked option on the calendar row. The approval identifies the message and explains who can see the link. Calendar creation supports the link on both destinations. Google Calendar can also append it to an existing description using a conditional update. An unavailable link leaves the event available for separate approval.
 
 On approval, Review's executor:
 

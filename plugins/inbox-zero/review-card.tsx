@@ -149,15 +149,21 @@ export function applyLabel(count: number, emails: number) {
 export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }: {
   row: Row & { mail: NonNullable<Row['mail']>; card: Card; revision: string };
   selected: string[]; select: (ids: string[]) => void; busy: boolean;
-  apply: () => void; skip: () => void; refresh: () => void;
+  apply: (includeEventSourceLink: boolean) => void; skip: () => void; refresh: () => void;
 }) {
   const { card } = row;
+  const [linkRevision, setLinkRevision] = useState<string>();
+  const linkDetails = useId();
   const byType = new Map(card.items.map(item => [item.type, item]));
   const isOn = (item: Item) => selected.includes(item.id);
-  const toggle = (item: Item) => select(isOn(item)
+  const toggle = (item: Item) => {
+    if (item.type === 'event') setLinkRevision(undefined);
     // Clearing a row also clears the rows that depend on it.
-    ? selected.filter(id => id !== item.id && card.items.find(other => other.id === id)?.requires !== item.type)
-    : [...selected, item.id]);
+    select(isOn(item) ? selected.filter(id => id !== item.id && card.items.find(other => other.id === id)?.requires !== item.type)
+      : [...selected, item.id]);
+  };
+  const event = byType.get('event');
+  const includeLink = Boolean(event?.available && isOn(event) && event.eventSource?.status === 'available' && linkRevision === row.revision);
   const hold = card.items.some(item => item.blocksArchive && isOn(item));
   const draft = card.items.find(item => item.preview && isOn(item));
   const refreshing = row.refresh?.status === 'working';
@@ -181,8 +187,22 @@ export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }
         <legend className="deck-legend">Checklist</legend>
         {card.items.map(item => {
           const needs = item.requires ? byType.get(item.requires as Item['type']) : undefined;
-          return <ChecklistRow key={item.id} item={item} checked={isOn(item)} onChange={() => toggle(item)}
-            disabled={!item.available || Boolean(needs && !isOn(needs))} />;
+          const source = item.eventSource;
+          return <React.Fragment key={item.id}>
+            <ChecklistRow item={item} checked={isOn(item)} onChange={() => toggle(item)}
+              disabled={!item.available || Boolean(needs && !isOn(needs))} />
+            {source?.status === 'available' && <label className="deck-check deck-event-source">
+              <input type="checkbox" checked={includeLink} disabled={!item.available || !isOn(item)} aria-describedby={linkDetails}
+                onChange={change => setLinkRevision(change.target.checked ? row.revision : undefined)} />
+              <span><strong>Include a link to the ticket email</strong>
+                <span className="deck-check-details" id={linkDetails}>
+                  <span><bdi>{source.subject}</bdi> · {shortVancouverDate(Date.parse(source.receivedAt), true)} · {shortVancouverTime(Date.parse(source.receivedAt))}</span>
+                  <span>Anyone who can see the event details, including guests, can see this link.</span>
+                </span>
+              </span>
+            </label>}
+            {source?.status === 'unavailable' && <p className="deck-muted deck-small deck-event-source">{source.reason}</p>}
+          </React.Fragment>;
         })}
       </fieldset>}
       {draft?.preview && <details>
@@ -191,7 +211,7 @@ export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }
       </details>}
       {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
       <div className="deck-controls">
-        <button className="deck-primary" disabled={approvalDisabled || missingRequired} onClick={apply}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
+        <button className="deck-primary" disabled={approvalDisabled || missingRequired} onClick={() => apply(includeLink)}>{hold ? 'Apply selected items' : applyLabel(selected.length, row.emailCount)}</button>
         <button disabled={busy || refreshing} onClick={skip}>Skip</button>
         {row.threadId && <button aria-disabled={refreshDisabled} onClick={() => { if (!refreshDisabled) refresh(); }}>
           {refreshing ? 'Refreshing context…' : 'Refresh context'}

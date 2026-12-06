@@ -2,7 +2,8 @@ import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { archiveContract, inboxZeroMail, inboxZeroMailContract, mailReadContract } from './inbox-zero.js';
 import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
-import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof, inboxZeroContactAddress, applyInboxZeroContactAddress } from './inbox-zero-commands.js';
+import { calendarEventContract, inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof, inboxZeroContactAddress, applyInboxZeroContactAddress } from './inbox-zero-commands.js';
+import { randomUUID } from 'node:crypto';
 import { createConfiguredService } from './contact-groups.js';
 import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import { replyDraftContract, replyDrafts } from './reply-drafts.js';
@@ -367,6 +368,52 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       return run({ signal, mail, call, capabilities });
     });
   }
+  // Bind the calendar MCP grant to verified mail account evidence without passing mail IDs to calendar RPCs.
+  let calendarConnection: { id: string; accountId: string; revision: number; configuration: AbortSignal } | undefined;
+  function calendarCommand<T>(context: ArchiveContext, input: { connectionBinding: string }, stage: string,
+    run: (call: Parameters<typeof inboxZeroEventState>[0], capabilities: Set<string>, descriptionAvailable: boolean) => Promise<T>) {
+    return inboxZeroAccess(context, stage, async (_mail, _token, signal) => {
+      const bound = calendarConnection;
+      const ensureCurrent = () => {
+        signal.throwIfAborted();
+        if (!bound || bound.id !== input.connectionBinding || bound !== calendarConnection || bound.configuration.aborted ||
+            !connection.ready || bound.revision !== connection.revision)
+          throw new EmailUrlError(stage, 'connection_changed');
+      };
+      ensureCurrent();
+      const tools = connection.list();
+      const capabilities = new Set<string>(tools.map((tool: { name: string }) => tool.name));
+      const descriptionAvailable = tools.some((tool: { name: string; inputSchema: { properties?: Record<string, unknown> } }) =>
+        tool.name === 'create_event' && Object.hasOwn(tool.inputSchema.properties ?? {}, 'description'));
+      return run(async (name, args) => {
+        ensureCurrent();
+        if (!capabilities.has(name)) throw new Error('Fastmail calendar capability is unavailable.');
+        const result = await connection.callByName(name, args, signal);
+        ensureCurrent();
+        return result;
+      }, capabilities, descriptionAvailable);
+    });
+  }
+  bb.rpc.register(calendarEventContract, {
+    findCalendarEvents: (input, context) => calendarCommand(context, input, 'calendar_event_find', async (call, capabilities, descriptionAvailable) => {
+      const state = await inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId });
+      return { ...state, proof: commandProof(state), descriptionAvailable };
+    }),
+    readCalendarEvent: (input, context) => calendarCommand(context, input, 'calendar_event_read', async (call, capabilities) => {
+      const { events, incomplete } = await inboxZeroEventState(call, input, capabilities, input, true);
+      return { event: events.length === 1 && !incomplete ? events[0] : null, incomplete };
+    }),
+    createCalendarEvent: (input, context) => trackMailWrite(() =>
+      calendarCommand(context, input, 'calendar_event_create', (call, capabilities, descriptionAvailable) => {
+        if (input.description !== undefined && !descriptionAvailable) return Promise.resolve({ state: 'changed' } as const);
+        return applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId }),
+          input, diagnose, eventId => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId, eventId }, true));
+      })),
+    updateCalendarEvent: (input, context) => trackMailWrite(() =>
+      calendarCommand(context, input, 'calendar_event_update', (call, capabilities) =>
+        applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId }),
+          input, diagnose, eventId => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId, eventId })))),
+  }, { experimental_discoverable: false });
   function routingCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string },
     run: (call: (name: string, args: Record<string, unknown>) => Promise<unknown>, carddav: ReturnType<typeof createConfiguredService>,
       read: () => ReturnType<typeof inboxZeroRouting>) => Promise<T>) {
@@ -558,7 +605,10 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     inboxZeroReviewPage: (input, context) => inboxZeroAccess(context, 'inbox_zero_review_page', mail => mail.reviewPage(input)),
     inboxZeroReviewConversation: (input, context) => inboxZeroAccess(context, 'inbox_zero_review_conversation', mail => mail.reviewConversation(input)),
     inboxZeroReviewMetadata: (input, context) => inboxZeroAccess(context, 'inbox_zero_review_metadata', mail => mail.reviewMetadata(input)),
-    inboxZeroOriginal: (input, context) => inboxZeroAccess(context, 'inbox_zero_original', mail => mail.original(input)),
+    inboxZeroOriginal: (input, context) => inboxZeroAccess(context, 'inbox_zero_original', async mail => {
+      const { conversationId: _conversationId, ...original } = await mail.original(input);
+      return original;
+    }),
     inboxZeroSourceState: (input, context) => inboxZeroAccess(context, 'inbox_zero_source_state', mail => mail.sourceState(input)),
     inboxZeroArchivePreview: (input, context) => inboxZeroAccess(context, 'inbox_zero_archive_preview', mail => mail.archivePreview(input)),
     inboxZeroEvidence: (input, context) => inboxZeroAccess(context, 'inbox_zero_evidence', mail => mail.evidence(input)),
@@ -585,7 +635,30 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'This caller cannot read mail evidence.' });
     return jmapAccess(context, stage, run, undefined, true);
   }
-  bb.rpc.register(mailReadContract, {
+  bb.rpc.register({ ...mailReadContract,
+    bindMailConnection: { input: mailReadContract.readEmailPermalink.input, output: z.object({ connectionBinding: z.uuid() }) },
+  }, {
+    bindMailConnection: (input, context) => mailReadAccess(context, 'mail_connection_binding', async (_mail, token, signal) => {
+      const { ensureCurrent } = await verifyMcpAnchor(token, input, signal);
+      ensureCurrent();
+      const revision = connection.revision;
+      const config = configuration.signal;
+      if (calendarConnection?.accountId !== input.accountId || calendarConnection.revision !== revision || calendarConnection.configuration !== config)
+        calendarConnection = { id: randomUUID(), accountId: input.accountId, revision, configuration: config };
+      return { connectionBinding: calendarConnection.id };
+    }),
+    readEmailPermalink: (input, context) => mailReadAccess(context, 'mail_permalink', async (mail, _token, signal) => {
+      try {
+        const result = await mail.original(input);
+        signal.throwIfAborted();
+        return { status: 'verified' as const, ...input, conversationId: result.conversationId, identity: result.identity,
+          subject: result.original.subject, receivedAt: result.original.receivedAt, url: result.original.url };
+      } catch (error) {
+        diagnose('mail_permalink', error instanceof JmapLabelError || error instanceof EmailUrlError ? error.category :
+          signal.aborted ? 'cancelled' : 'unavailable');
+        return { status: 'unavailable' as const };
+      }
+    }),
     previewArchive: (input, context) => mailReadAccess(context, 'archive_preview', mail => mail.previewArchive(input)),
     readMailConversation: (input, context) => mailReadAccess(context, 'mail_conversation', mail => mail.readMailConversation(input)),
     readMailEvidence: (input, context) => mailReadAccess(context, 'mail_evidence', mail => mail.evidence(input)),
