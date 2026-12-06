@@ -91,7 +91,10 @@ label.deck-check, .deck-check:not(:has(input:disabled)) .deck-check-content > la
 .deck-tabs [role="tab"][aria-selected="true"] { color: var(--foreground); border-bottom-color: var(--primary); }
 .deck-review-progress { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 8px 16px; }
 .deck .deck-parent { font-size: .875rem; color: var(--muted-foreground); }
-.deck-count { min-width: 1.25rem; border-radius: 999px; background: var(--destructive); color: var(--destructive-foreground, var(--background)); font-size: .75rem; line-height: 1.25rem; text-align: center; padding-inline: 4px; }
+.deck-count { box-sizing: border-box; min-width: 1.125rem; border-radius: 999px; background: var(--muted); color: var(--foreground);
+  font-size: .75rem; font-variant-numeric: tabular-nums; line-height: 1.125rem; text-align: center; padding-inline: 3px; }
+.deck-count-attention { background: var(--destructive); color: var(--destructive-foreground, var(--background)); }
+.deck-tabs .deck-spinner { font-size: .75rem; }
 .deck-progress-line { display: grid; gap: 6px; }
 .deck-mailbox { align-items: end; }
 .deck-wide { flex-basis: 100%; }

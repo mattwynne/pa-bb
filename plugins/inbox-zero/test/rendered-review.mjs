@@ -34,6 +34,7 @@ const contextRefresh = process.argv.includes('--context-refresh');
 const contactAddress = process.argv.includes('--contact-address');
 const markDone = process.argv.includes('--mark-done');
 const archiveResult = process.argv.includes('--archive-result');
+const boardTabName = label => new RegExp(`^${label} \\d+(?:, |$)`);
 const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
   const id = (kind === 'area' ? 'Areas/' : 'Projects/') + title + '.md';
@@ -136,6 +137,7 @@ async function checkStates({ page, base, artifacts }) {
       snapshot = session({ current: card.conversationId, activity: name === 'trip' ? ['preparing', 'applying'] : ['preparing'],
         conversations: [card] });
       await page.getByRole('heading', { name: card.subject }).waitFor();
+      await page.getByRole('tab', { name: 'Now 1', exact: true }).waitFor();
       await status.filter({ hasText: name === 'trip' ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.' }).waitFor();
       await page.getByText('4 of 12 · 7 auto-archived', { exact: true }).waitFor();
       const apply = page.locator('.deck button.deck-primary').filter({ hasText: name === 'trip'
@@ -185,38 +187,50 @@ async function checkStates({ page, base, artifacts }) {
         { id: customRows[0].id, label: 'Check the venue’s availability', status: 'done', sentence: 'The venue has a November slot.' },
       ] } });
     const moved = row('Tmoved', 'Moved email', { lane: null, status: 'moved', chatArchive: 'archived' });
+    const automatic = row('Tautomatic', 'Automatically archived', { lane: null, status: 'done',
+      result: { status: 'done', sentence: 'Archived by a standing rule.', items: [], automatic: 'Unsolicited pitches' } });
+    const archived = row('Tarchived', 'Archived result', { lane: null, status: 'done', resultArchived: true });
+    const screening = { ...cards.forward, lane: 'preparing', status: 'screening', card: undefined, revision: undefined };
     const queue = [
       row('Tqueued', 'Club newsletter', { lane: 'up_next', status: 'found' }),
       row('Tlater', 'Later newsletter', { lane: 'up_next', status: 'found' }),
-      { ...cards.forward, lane: 'preparing', status: 'preparing', card: undefined, revision: undefined },
+      screening,
       { ...cards.trip, lane: 'preparing' },
     ];
-    snapshot = session({ activity: ['screening', 'preparing', 'applying'], attentionCount: 3,
+    snapshot = session({ activity: ['screening', 'applying'], attentionCount: 3,
       counts: { total: 9, finished: 5, automatic: 1, moved: 1, complete: true },
-      conversations: [...queue, pending, draft, interrupted, blocked, done, moved] });
+      conversations: [...queue, pending, draft, interrupted, blocked, done, moved, automatic, archived] });
     const tabs = page.getByRole('tablist', { name: 'Review board' });
-    const panel = page.getByRole('tabpanel', { name: /Up next|Preparing|Now|Applying|Done/ });
-    const selectedTab = name => tabs.getByRole('tab', { name, exact: name !== 'Applying', selected: true }).and(page.locator(':focus'));
-    await tabs.getByRole('tab', { name: 'Now' }).focus();
+    const panel = page.getByRole('tabpanel');
+    const tab = name => tabs.getByRole('tab', { name, exact: true });
+    const selectedTab = name => tabs.getByRole('tab', { name, exact: true, selected: true }).and(page.locator(':focus'));
+    const applyingName = 'Applying 4, Needs you 3';
+    const preparingName = 'Preparing 2, preparation in progress';
+    await tab('Now 0').focus();
     await page.keyboard.press('Home');
-    await selectedTab('Up next').waitFor();
+    await selectedTab('Up next 2').waitFor();
     await panel.getByText('Later newsletter', { exact: true }).waitFor();
     assert.deepEqual(await panel.getByRole('listitem').allTextContents(), ['Club newsletter', 'Later newsletter']);
     await shot('board-up-next');
-    await tabs.getByRole('tab', { name: 'Up next' }).focus();
+    await tab('Up next 2').focus();
     await page.keyboard.press('ArrowRight');
-    await selectedTab('Preparing').waitFor();
+    await selectedTab(preparingName).waitFor();
     await panel.getByText('Fwd: Allotment rota', { exact: true }).waitFor();
+    await panel.getByText('Screening', { exact: true }).waitFor();
     await panel.getByText('Ready and waiting').waitFor();
+    await tab(preparingName).locator('.deck-spinner').waitFor();
+    snapshot = { ...snapshot, activity: ['preparing', 'applying'], conversations: snapshot.conversations.map(row =>
+      row === screening ? { ...row, status: 'preparing' } : row) };
+    await panel.getByText('Preparing checklist', { exact: true }).waitFor();
+    await tab(preparingName).locator('.deck-spinner').waitFor();
     await shot('board-preparing');
-    await tabs.getByRole('tab', { name: 'Preparing' }).focus();
+    await tab(preparingName).focus();
     await page.keyboard.press('ArrowRight');
-    await selectedTab('Now').waitFor();
+    await selectedTab('Now 0').waitFor();
     await panel.getByText('No decision is ready.').waitFor();
     await page.keyboard.press('ArrowRight');
-    await selectedTab('Applying').waitFor();
+    await selectedTab(applyingName).waitFor();
     await panel.getByRole('heading', { name: 'Needs you' }).waitFor();
-    assert.equal(await tabs.getByRole('tab', { name: /Applying/ }).locator('.deck-count').innerText(), '3');
     await panel.getByText(draft.attention.nextStep).waitFor();
     await panel.getByText(interrupted.attention.nextStep).waitFor();
     await panel.getByText(blocked.attention.reason).waitFor();
@@ -227,11 +241,21 @@ async function checkStates({ page, base, artifacts }) {
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
       assert.equal(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      for (const [name, count] of [['Up next 2', '2'], [preparingName, '2'], ['Now 0', '0'], [applyingName, '4'], ['Done 1', '1']]) {
+        assert.equal(await tab(name).locator('.deck-count:not(.deck-count-attention)').innerText(), count);
+      }
+      assert.equal(await tab(applyingName).locator('.deck-count-attention').innerText(), '3');
+      const spinner = tab(preparingName).locator('.deck-spinner');
+      assert.ok(await spinner.isVisible());
+      assert.equal(await spinner.evaluate(node => getComputedStyle(node).animationName), 'deck-spin');
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      assert.equal(await spinner.evaluate(node => getComputedStyle(node).animationName), 'none');
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.screenshot({ path: join(artifacts, 'board-applying-' + width + '.png') });
     }
-    await tabs.getByRole('tab', { name: /Applying/ }).focus();
+    await tab(applyingName).focus();
     await page.keyboard.press('End');
-    await selectedTab('Done').waitFor();
+    await selectedTab('Done 1').waitFor();
     await page.keyboard.press('Tab');
     assert.equal(await panel.evaluate(node => node === document.activeElement), true);
     await page.keyboard.press('Tab');
@@ -242,13 +266,29 @@ async function checkStates({ page, base, artifacts }) {
     await panel.getByText('The venue has a November slot.').waitFor();
     await shot('board-done');
 
+    snapshot = session({ activity: ['applying'], conversations: [queue[3], pending] });
+    await tab('Preparing 1').click();
+    await panel.getByText('Ready and waiting').waitFor();
+    await tab('Applying 1').click();
+    await panel.getByText('Follow-up in progress').waitFor();
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.equal(await tab('Preparing 1').locator('.deck-spinner').count(), 0);
+      assert.deepEqual(await tab('Applying 1').locator('.deck-count').allTextContents(), ['1']);
+      assert.equal(await tab('Applying 1').locator('.deck-count-attention').count(), 0);
+      await page.screenshot({ path: join(artifacts, 'board-ready-and-applying-' + width + '.png') });
+    }
+    await tab('Done 0').click();
     snapshot = session({ phase: 'switching', activity: ['switching'], conversations: [] });
     await status.filter({ hasText: 'Finishing the current write before switching mailboxes…' }).waitFor();
     await panel.getByText('No finished conversations.').waitFor();
+    for (const label of ['Up next', 'Preparing', 'Now', 'Applying', 'Done']) {
+      assert.deepEqual(await tab(`${label} 0`).locator('.deck-count').allTextContents(), ['0']);
+    }
     snapshot = session({ phase: 'clear' });
     await status.filter({ hasText: 'Screener is clear. Review checks for new mail when you open it again.' }).waitFor();
     assert.equal(await status.locator('.deck-spinner').count(), 0);
-    await tabs.getByRole('tab', { name: 'Now' }).press('Enter');
+    await tab('Now 0').press('Enter');
     const retry = { ...cards.trip, revision: randomUUID(),
       card: { ...cards.trip.card, items: [cards.trip.card.items[1], { ...cards.trip.card.items[2], required: true, recommended: false }] } };
     snapshot = session({ current: retry.conversationId, conversations: [retry] });
@@ -844,8 +884,8 @@ export default bb => {
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
     const chat = deck.locator('.deck-thread');
     if (archiveResult || markDone) {
-      const applying = deck.getByRole('tab', { name: /Applying/ });
-      const done = deck.getByRole('tab', { name: 'Done', exact: true });
+      const applying = deck.getByRole('tab', { name: boardTabName('Applying') });
+      const done = deck.getByRole('tab', { name: boardTabName('Done') });
       for (const [index, width] of [1280, 390].entries()) {
         const conversationId = 'T' + (index + 1);
         const subject = fixtures.subjects[index];
@@ -919,7 +959,7 @@ export default bb => {
           assert.match(await cli('thread', 'output', probe.id), /Verified the synthetic Mark done result and history/);
         }
         assert.equal(await readFile(effects, 'utf8'), writes);
-        if (index === 0) await deck.getByRole('tab', { name: 'Now', exact: true }).click();
+        if (index === 0) await deck.getByRole('tab', { name: boardTabName('Now') }).click();
       }
       assert.deepEqual(errors, []);
       console.log('Verified Mark done and Done archive recovery in disposable BB. Screenshots: ' + artifacts);
@@ -941,7 +981,7 @@ export default bb => {
       await address.press('Space');
       assert.equal(await address.isChecked(), true);
       await deck.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).press('Enter');
-      await deck.getByRole('tab', { name: 'Done', exact: true }).press('Enter');
+      await deck.getByRole('tab', { name: boardTabName('Done') }).press('Enter');
       await deck.getByText('Outcome details', { exact: true }).press('Enter');
       await page.getByText('Added and verified in Fastmail Contacts.', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, 'contact-address-result.png') });
@@ -1088,15 +1128,15 @@ export default bb => {
     await checklist.getByRole('checkbox', { name: customRows[0].operation.effect, exact: true }).press('Space');
     await deck.getByRole('button', { name: 'Apply selected items' }).press('Enter');
     await page.getByRole('heading', { name: fixtures.subjects[2] }).waitFor();
-    await deck.getByRole('tab', { name: 'Applying', exact: true }).press('Enter');
+    await deck.getByRole('tab', { name: /^Applying \d+$/ }).press('Enter');
     await deck.getByText('Follow-up in progress').waitFor();
     assert.equal((await readSession()).attentionCount, 0);
     await writeFile(followUpRelease, '');
-    await deck.getByRole('tab', { name: 'Done', exact: true }).press('Enter');
+    await deck.getByRole('tab', { name: boardTabName('Done') }).press('Enter');
     const research = deck.getByRole('listitem').filter({ hasText: fixtures.subjects[1] });
     await research.getByText('Outcome details', { exact: true }).press('Enter');
     await research.getByText('The venue confirmed a Saturday opening.', { exact: true }).waitFor();
-    await deck.getByRole('tab', { name: 'Now', exact: true }).press('Enter');
+    await deck.getByRole('tab', { name: boardTabName('Now') }).press('Enter');
     // Third card: questions and changes in the email's thread, approval in the checklist.
     await chat.locator('summary').press('Enter');
     const third = (await readSession()).conversations.find(row => row.conversationId === 'T3');
@@ -1153,11 +1193,11 @@ export default bb => {
     assert.equal(finished.attentionCount, 1);
     assert.equal(finished.cleanup.uncertain, 1);
     assert.ok((await showThread(parentId)).archivedAt, 'The review stayed usable with its already prepared parent archived');
-    await page.getByRole('tab', { name: 'Done' }).press('Enter');
-    const donePanel = page.getByRole('tabpanel', { name: 'Done' });
+    await page.getByRole('tab', { name: boardTabName('Done') }).press('Enter');
+    const donePanel = page.getByRole('tabpanel', { name: boardTabName('Done') });
     await donePanel.getByText(/added the sender to Fastmail Contacts/).waitFor();
-    await page.getByRole('tab', { name: /Applying/ }).press('Enter');
-    const applyingPanel = page.getByRole('tabpanel', { name: /Applying/ });
+    await page.getByRole('tab', { name: boardTabName('Applying') }).press('Enter');
+    const applyingPanel = page.getByRole('tabpanel', { name: boardTabName('Applying') });
     await applyingPanel.getByText('Review and send the reply in Fastmail Drafts.', { exact: true }).waitFor();
     assert.equal(await applyingPanel.getByText(fixtures.pitchSubject).count(), 0);
     assert.equal(await applyingPanel.locator('.deck-error').count(), 0);
@@ -1179,7 +1219,7 @@ export default bb => {
     assert.equal(writes[8].input.change.status, 'in_progress');
     // Opening Review again checks the clear mailbox for new mail.
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
-    await page.getByRole('tab', { name: 'Now' }).press('Enter');
+    await page.getByRole('tab', { name: boardTabName('Now') }).press('Enter');
     await status.filter({ hasText: 'Screener is clear.' }).waitFor();
     const reopened = await readSession();
     assert.equal(reopened.id, finished.id);
@@ -1191,11 +1231,11 @@ export default bb => {
     await page.getByRole('button', { name: 'Switch to Automatic only' }).press('Enter');
     await status.filter({ hasText: 'Automatic only is clear.' }).waitFor();
     await page.getByText('Nothing left to review · 4 auto-archived', { exact: true }).waitFor();
-    await page.getByRole('tab', { name: 'Done' }).press('Enter');
+    await page.getByRole('tab', { name: boardTabName('Done') }).press('Enter');
     await donePanel.getByText('No finished conversations.').waitFor();
     assert.equal(await donePanel.getByText('Earlier pitch').count(), 0);
     await page.screenshot({ path: join(artifacts, 'review-automatic-count-narrow.png') });
-    await page.getByRole('tab', { name: 'Now' }).press('Enter');
+    await page.getByRole('tab', { name: boardTabName('Now') }).press('Enter');
     await page.setViewportSize({ width: 1280, height: 960 });
     // The resize remounts the panel, which checks the clear mailbox for new mail first.
     await status.filter({ hasText: 'Automatic only is clear.' }).waitFor();

@@ -165,6 +165,11 @@ function ReviewPanel() {
   const current = session?.conversations.find(row => row.conversationId === session.current);
   const busy = Boolean(request);
   const needsYou = session?.attentionCount ?? 0;
+  const preparing = session?.activity.includes('screening') || session?.activity.includes('preparing');
+  const laneCounts = { up_next: 0, preparing: 0, now: 0, applying: 0, done: 0 };
+  for (const { lane } of session?.conversations ?? []) {
+    if (lane) laneCounts[lane]++;
+  }
 
   function accept(next: State) {
     setState(previous => !previous || next.revision >= previous.revision ? next : previous);
@@ -282,10 +287,19 @@ function ReviewPanel() {
         setTab(id);
         tablist.current?.querySelector<HTMLButtonElement>('#deck-tab-' + id)?.focus();
       }}>
-        {tabs.map(([id, label]) => <button key={id} type="button" role="tab" id={'deck-tab-' + id} aria-selected={tab === id}
-          aria-controls="deck-panel" tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
-          {label}{id === 'applying' && needsYou > 0 && <span className="deck-count" aria-label={needsYou + ' need you'}>{needsYou}</span>}
-        </button>)}
+        {tabs.map(([id, label]) => {
+          const count = laneCounts[id];
+          const showAttention = id === 'applying' && needsYou > 0;
+          const showSpinner = id === 'preparing' && preparing;
+          const name = `${label} ${count}${showAttention ? `, Needs you ${needsYou}` : ''}${showSpinner ? ', preparation in progress' : ''}`;
+          return <button key={id} type="button" role="tab" id={'deck-tab-' + id} aria-selected={tab === id}
+            aria-label={name} aria-controls="deck-panel" tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
+            {label}
+            <span className="deck-count" aria-hidden="true">{count}</span>
+            {showAttention && <span className="deck-count deck-count-attention" aria-hidden="true">{needsYou}</span>}
+            {showSpinner && <span className="deck-spinner" aria-hidden="true" />}
+          </button>;
+        })}
       </div>
       <div className="deck-review-progress">
         <Progress session={session} />
