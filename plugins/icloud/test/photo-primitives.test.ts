@@ -742,9 +742,9 @@ test('selected preview refresh uses fresh metadata, caches confirmed absence, an
     if (path.endsWith('changes/zone')) return emptyChanges();
     if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
     lookups++;
-    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0) : master(0, available ? {
-      originalOrientation: 8, resJPEGMedRes: { size: 4 }, resJPEGMedWidth: 400, resJPEGMedHeight: 300,
-    } : { originalOrientation: 8 })) });
+    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0, { resJPEGMedRes: null, resJPEGLargeRes: null, resJPEGFullRes: null }) : master(0, {
+      originalOrientation: 8, resJPEGMedRes: available ? { size: 4 } : null, resJPEGMedWidth: 400, resJPEGMedHeight: 300, resJPEGLargeRes: null, resJPEGFullRes: null,
+    })) });
   }), () => now);
   try {
     await eventually(() => f.primitives.status(library), value => value.state === 'ready');
@@ -778,7 +778,7 @@ test('selected refresh propagates failures and cancellation without caching abse
     lookups++;
     if (mode === 'fail') return new Response('PRIVATE_PROVIDER_BODY', { status: 503 });
     if (mode === 'abort') { await delay(10_000, undefined, { signal: init.signal! }); }
-    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0) : master(0)) });
+    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0, { resJPEGLargeRes: null, resJPEGFullRes: null }) : master(0, { resJPEGLargeRes: null, resJPEGFullRes: null })) });
   }));
   try {
     await eventually(() => f.primitives.status(library), value => value.state === 'ready');
@@ -854,4 +854,80 @@ test('a deleted selected record does not return a stale preview ticket', async (
     await eventually(() => f.primitives.status(library), value => value.state === 'ready');
     assert.equal((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0'], null);
   } finally { await f.primitives.cancel(); db.close(); }
+});
+
+test('selected sequences fence removed and inconclusive records and revoke existing tickets', async () => {
+  for (const kind of ['deleted', 'hidden', 'missing-asset', 'missing-master'] as const) for (const indexed of [true, false]) {
+    const db = new Database(':memory:');
+    const f = fixture(db, handler((path, body) => {
+      if (path.endsWith('changes/database')) return zones();
+      if (path.endsWith('/batch')) return count(indexed ? 1 : 0);
+      if (path.endsWith('changes/zone')) return emptyChanges();
+      if (path.endsWith('records/query')) return Response.json({ records: indexed ? [asset(0), master(0)] : [], syncToken: 'seed' });
+      const id = body.records[0]?.recordName;
+      if (id === 'asset-0') return Response.json({ records: kind === 'deleted' ? [{ recordName: id, recordType: 'CPLAsset', deleted: true }]
+        : kind === 'hidden' ? [asset(0, { isHidden: 1 })] : kind === 'missing-asset' ? [] : [asset(0)] });
+      return Response.json({ records: [] });
+    }));
+    try {
+      await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+      const old = indexed ? (await f.primitives.tickets(library, ['asset-0'], 'original')).tickets['asset-0'] : null;
+      for (const version of ['large', 'medium', 'original'] as const) {
+        if (kind === 'deleted' || kind === 'hidden') assert.equal((await f.primitives.tickets(library, ['asset-0'], version, undefined, true)).tickets['asset-0'], null);
+        else await assert.rejects(f.primitives.tickets(library, ['asset-0'], version, undefined, true));
+      }
+      if (old) await assert.rejects(f.versions.download(old, signal(), () => {}), /invalid_selection/);
+    } finally { await f.primitives.cancel(); db.close(); }
+  }
+});
+
+test('sparse refresh preserves known resources and explicit removals override them', async () => {
+  for (const remove of [false, true]) {
+    const db = new Database(':memory:');
+    const f = fixture(db, handler((path, body) => {
+      if (path.endsWith('changes/database')) return zones();
+      if (path.endsWith('/batch')) return count(1);
+      if (path.endsWith('changes/zone')) return emptyChanges();
+      if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0, { resJPEGMedRes: { size: 5 } })], syncToken: 'seed' });
+      const id = body.records[0]?.recordName;
+      return Response.json({ records: id === 'asset-0' ? [{ recordName: id, recordType: 'CPLAsset', fields: fields(remove ? { orientation: 6, resOriginalRes: null } : { orientation: 6 }) }]
+        : [{ recordName: id, recordType: 'CPLMaster', fields: fields(remove ? { resOriginalRes: null, resJPEGMedRes: null } : { originalOrientation: 8 }) }] });
+    }));
+    try {
+      await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+      await assert.rejects(f.primitives.tickets(library, ['asset-0'], 'large', undefined, true));
+      if (remove) await assert.rejects(f.primitives.tickets(library, ['asset-0'], 'medium', undefined, true));
+      else assert.ok((await f.primitives.tickets(library, ['asset-0'], 'medium', undefined, true)).tickets['asset-0']);
+      assert.equal(Boolean((await f.primitives.tickets(library, ['asset-0'], 'original', undefined, true)).tickets['asset-0']), !remove);
+    } finally { await f.primitives.cancel(); db.close(); }
+  }
+});
+
+test('invalid master orientation falls back to a valid asset orientation', async () => {
+  const { materialize, projectRecords } = await import('../adapters/icloud-photo-records.ts');
+  for (const [masterOrientation, assetOrientation, expected] of [[0, 6, 6], [9, 6, 6], [9, 0, null]] as const) {
+    const rows = projectRecords([asset(0, { orientation: assetOrientation }), master(0, { originalOrientation: masterOrientation })]);
+    assert.equal(materialize(rows.assets[0], rows.masters[0]).originalOrientation, expected);
+  }
+});
+
+test('opted-in RPC failure has bounded attributable diagnostics', async () => {
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const repository = new MemoryState(); repository.value.connected = true;
+  const api = new CloudKitPhotos(async () => session, handler(path => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
+    return new Response('PRIVATE_PROVIDER_BODY PRIVATE_SIGNED_URL', { status: 503 });
+  }), 0);
+  await plugin(host.bb, { provider: new FakeCloudProvider(), repository, photoCloud: api });
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'photos' } };
+  try {
+    await eventually(async () => photosContract.photoIndexStatus.output.parse(await host.harness.behavior.callRpc('photoIndexStatus', { library }, caller)), value => value.ok && value.state === 'ready');
+    const result = await host.harness.behavior.callRpc('photoVersionTickets', { library, ids: ['asset-0'], version: 'large', refreshMissingPreviews: true }, caller);
+    const output = JSON.stringify([result, host.harness.inspection.logEntries]);
+    assert.match(output, /iCloud photo_version_tickets (unavailable|rate_limited)/);
+    assert.doesNotMatch(output, /PRIVATE_|asset-0|SIGNED/);
+  } finally { await host.harness.lifecycle.dispose(); }
 });

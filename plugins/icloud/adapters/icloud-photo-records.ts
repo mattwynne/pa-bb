@@ -156,7 +156,8 @@ export function materialize(asset: AssetRecord, master: MasterRecord | null) {
     : asset.live || resources.resOriginalVidCompl ? 'live' : 'photo';
   const original = master?.resources.resOriginal ?? resources.resOriginal;
   const dimensions = original?.metadata;
-  const orientation = master?.orientation ?? asset.orientation;
+  const validOrientation = (value: number | null | undefined) => value != null && value >= 1 && value <= 8 ? value : null;
+  const orientation = validOrientation(master?.orientation) ?? validOrientation(asset.orientation);
   const rotated = orientation !== null && orientation >= 5 && orientation <= 8;
   const versions: VersionSet = {
     thumb: resources.resJPEGThumb,
@@ -175,5 +176,5 @@ export function materialize(asset: AssetRecord, master: MasterRecord | null) {
     height: (rotated ? dimensions?.width : dimensions?.height) ?? null,
     versions: metadata,
   };
-  return { value, versions, originalOrientation: orientation !== null && orientation >= 1 && orientation <= 8 ? orientation : null };
+  return { value, versions, originalOrientation: orientation };
 }
