@@ -6,6 +6,7 @@ import { progressSnapshot } from './progress.ts';
 import { SyncDiagnostics, syncFailureSummarySchema } from './diagnostics.ts';
 import type { RunHistoryRepository, HistoryInput } from './diagnostics.ts';
 import { maintenanceRecord } from './maintenance.ts';
+import { canReplaceAfterCloudDeletion } from './fresh-mirror.ts';
 import type { MaintenanceRecord } from './maintenance.ts';
 
 class RunStartError extends CloudError {
@@ -446,21 +447,52 @@ export class ICloudSync {
     mirror.enabled = false;
     if (!['running', 'failed', 'retained'].includes(mirror.phase)) mirror.phase = 'paused';
   }
-  rebuild(id: string) {
+  rebuild(id: string, afterCloudDeletion?: (mirror: Mirror) => Promise<void>) {
     return this.exclusive(async () => {
       if (!this.state.connected) throw new CloudError('authentication');
       const previous = this.folder(id);
-      if (previous.phase !== 'failed' || this.state.mirrors.length >= 20) throw new CloudError('recovery_required');
-      const next: Mirror = { ...structuredClone(previous), id: this.id(), initialized: false, enabled: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null };
-      delete next.retry;
-      delete next.recoveryHold;
-      delete next.preserveConflicts;
-      delete next.lastFault;
-      previous.phase = 'retained'; previous.enabled = false;
-      this.state.mirrors.push(next); await this.save();
-      await this.run(next, true);
+      const eligible = afterCloudDeletion ? canReplaceAfterCloudDeletion(previous) :
+        previous.phase === 'failed' && previous.blocker !== 'deletion_guard';
+      if (!eligible || previous.replacementId || this.state.mirrors.length >= 20) throw new CloudError('recovery_required');
+      const nextId = this.id();
+      if (this.state.mirrors.some(mirror => mirror.id === nextId)) throw new CloudError('invalid_selection');
+      await afterCloudDeletion?.(structuredClone(previous));
+      if (this.maintenanceHeld || this.stopped) throw new CloudError('busy');
+      if (!this.state.connected) throw new CloudError('authentication');
+
+      // Record both identities before any native preparation. The replacement
+      // starts disabled so an interruption cannot schedule another download.
+      const next: Mirror = { id: nextId, folder: structuredClone(previous.folder), initialized: false,
+        enabled: false, phase: 'failed', failure: 'interrupted', blocker: 'initialization', lastSuccess: null };
+      const retained: Mirror = { ...previous, enabled: false, phase: 'retained', replacementId: next.id };
+      const registration = this.saving.catch(() => {}).then(async () => {
+        const snapshot = structuredClone(this.state);
+        snapshot.mirrors[snapshot.mirrors.findIndex(mirror => mirror.id === id)] = retained;
+        snapshot.mirrors.push(next);
+        try { await this.repository.save(structuredClone(snapshot)); }
+        catch {
+          const saved = await this.repository.load().catch(() => undefined);
+          if (!isDeepStrictEqual(saved?.mirrors, snapshot.mirrors)) throw new CloudError('unavailable');
+          this.diagnose('fresh_mirror/registration', 'unavailable');
+        }
+        Object.assign(previous, retained);
+        this.state.mirrors.push(next);
+      });
+      this.saving = registration;
+      await registration;
+      if (this.maintenanceHeld || this.stopped) throw new CloudError('busy');
+      // Once the replacement has been registered, Pause can let its native
+      // download drain using the same controls as any other sync.
+      this.syncing = true;
+      Object.assign(next, { enabled: true, phase: 'ready', failure: null, blocker: null });
+      try { await this.run(next, true); }
+      catch (error) {
+        // Keep an unconfirmed download out of scheduling and local access.
+        Object.assign(next, { enabled: false, initialized: false, phase: 'failed', failure: 'interrupted', blocker: 'initialization', lastSuccess: null });
+        throw error;
+      }
       return this.status();
-    }, true);
+    });
   }
   async tick(targets?: ReadonlySet<string>, allowed = () => true) {
     const admitted = () => !this.maintenanceHeld && allowed();

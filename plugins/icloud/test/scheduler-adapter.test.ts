@@ -108,6 +108,99 @@ test('native deletion guard stops scheduling and Retry recovers the same mirror 
   } finally { await lifecycle.dispose().catch(() => {}); await worker.stop(); await rm(root, { recursive: true }); }
 });
 
+test('fresh mirror recovery keeps old bytes and baselines after a native cloud-side deletion stop', { skip: !binary, timeout: 60_000 }, async () => {
+  const root = await mkdtemp('/tmp/icloud-fresh-after-delete-');
+  const cloud = join(root, 'cloud', 'Test Vault');
+  await mkdir(cloud, { recursive: true });
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const { behavior, inspection, lifecycle } = host.harness;
+  const workerRoot = join(dirname(host.bb.storage.database().name), 'sync');
+  const worker = new RcloneProcess(workerRoot, binary);
+  const repository = new MemoryState();
+  repository.value.connected = true;
+  const originalRun = worker.run.bind(worker);
+  const commands: string[][] = [];
+  worker.run = (args, capture, report) => { commands.push(args); return originalRun(args, capture, report); };
+  const readFiles = async (path: string) => Object.fromEntries(await Promise.all(
+    (await readdir(path)).sort().map(async name => [name, await readFile(join(path, name), 'utf8')]),
+  ));
+  const status = async () => statusSchema.parse(await behavior.callRpc('status', null));
+  const absent = ['removed-one', 'removed-two', 'removed-three', 'removed-four'];
+  try {
+    for (const name of [...absent, 'keep-one', 'keep-two']) await writeFile(join(cloud, name), `cloud ${name}`);
+    await worker.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: join(root, 'cloud') }, opt: { nonInteractive: true } });
+    const originalCall = worker.call.bind(worker);
+    let remoteIdentity = 'selected-drive-id#earlier-etag';
+    worker.call = async (method, input) => {
+      const result = await originalCall(method, input);
+      if (method === 'operations/list' && input.remote === '' && Array.isArray(result.list))
+        for (const item of result.list) if (item.IsDir && item.Name === 'Test Vault') item.ID = remoteIdentity;
+      if (method === 'operations/stat' && input.remote === 'Test Vault' && result.item?.IsDir) result.item.ID = remoteIdentity;
+      return result;
+    };
+    await plugin(host.bb, { worker, repository });
+    for (let i = 0; i < 100 && (await status()).connectionCheck === 'unknown'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal((await status()).connectionCheck, 'verified');
+    await behavior.callRpc('browse', { parent: null });
+    const old = statusSchema.parse(await behavior.callRpc('select', { folderId: mirror.folder.id })).mirrors[0];
+    await behavior.callRpc('enable', { id: old.id });
+    const oldPath = join(workerRoot, 'mirrors', old.id);
+    const oldBaseline = join(workerRoot, 'baselines', old.id);
+    for (const name of absent) await rm(join(cloud, name));
+    await writeFile(join(oldPath, 'keep-one'), 'unuploaded local edit');
+    await writeFile(join(oldPath, 'local-only'), 'local-only bytes');
+    const retainedFiles = await readFiles(oldPath);
+    const currentCloud = await readFiles(cloud);
+    await behavior.runSchedule('selected-folder-sync');
+    const blocked = (await status()).mirrors[0];
+    assert.deepEqual(blocked.lastFault?.evidence, {
+      kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 },
+    });
+    const retainedBaseline = await readFiles(oldBaseline);
+
+    remoteIdentity = 'replacement-at-same-path#etag';
+    const refused = await behavior.runCli(['folder', 'create-fresh-mirror', '--folder-id', old.id, '--json']);
+    assert.equal(refused.exitCode, 1);
+    assert.equal(JSON.parse(refused.stdout!).error.code, 'source_changed');
+    assert.equal(commands.length, 2);
+    assert.deepEqual((await status()).mirrors, [blocked]);
+    assert.match(JSON.stringify(inspection.logEntries), /iCloud folder_control\/create_fresh_mirror source_changed/);
+    remoteIdentity = 'selected-drive-id#later-etag';
+
+    // Drop the Settings response after the real command finishes and recover
+    // the two exact identities using the read-only CLI.
+    await behavior.callRpc('rebuild', { id: old.id, afterCloudDeletion: true });
+    const readBack = await behavior.runCli(['folder', 'status', '--folder-id', old.id, '--json']);
+    assert.equal(readBack.exitCode, 0);
+    const { folder, replacement } = JSON.parse(readBack.stdout!);
+    assert.equal(folder.id, old.id);
+    assert.equal(folder.phase, 'retained');
+    assert.equal(folder.enabled, false);
+    assert.equal(replacement.id, folder.replacementId);
+    assert.notEqual(replacement.id, old.id);
+    assert.equal(replacement.initialized, true);
+    assert.equal(replacement.phase, 'ready');
+    assert.ok(replacement.lastSuccess);
+    assert.equal(replacement.available, true);
+    const freshPath = join(workerRoot, 'mirrors', replacement.id);
+    const freshBaseline = join(workerRoot, 'baselines', replacement.id);
+    assert.deepEqual(await readFiles(freshPath), currentCloud);
+    assert.deepEqual(await readFiles(oldPath), retainedFiles);
+    assert.deepEqual(await readFiles(oldBaseline), retainedBaseline);
+    assert.deepEqual(await readFiles(cloud), currentCloud);
+    assert.equal(await readFile(join(freshBaseline, 'initialized'), 'utf8'), '1');
+    assert.deepEqual(commands.map(args => [args[2], args.includes('--resync')]), [[oldPath, true], [oldPath, false], [freshPath, true]]);
+    await behavior.runSchedule('selected-folder-sync');
+    assert.equal(commands.length, 4);
+    assert.equal(commands[3][2], freshPath);
+    assert.equal(commands[3].includes('--resync'), false);
+    assert.equal(commands[3][commands[3].indexOf('--max-delete') + 1], '50');
+    assert.ok(commands.every(args => !args.includes('--force')));
+    assert.deepEqual(await readFiles(oldPath), retainedFiles);
+    assert.deepEqual(await readFiles(cloud), currentCloud);
+  } finally { await lifecycle.dispose().catch(() => {}); await worker.stop(); await rm(root, { recursive: true }); }
+});
+
 test('ordinary Retry uses only native bisync, preserves opaque legacy copies and never replaces an initialized mirror', { skip: !binary, timeout: 90_000 }, async () => {
   const root = await mkdtemp('/tmp/icloud-native-retry-'); const cloud = root + '/cloud/Test Vault'; const workerRoot = root + '/worker';
   await mkdir(cloud, { recursive: true }); await writeFile(cloud + '/note.md', 'kept cloud version');

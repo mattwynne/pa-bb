@@ -9,9 +9,12 @@ const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? '/tmp/icloud-rendered-revie
 await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch({ headless: true, args: ['--disable-gpu'], ...(process.env.BB_REVIEW_CHROME ? { executablePath: process.env.BB_REVIEW_CHROME } : {}) });
 const mirror = { id: 'review-mirror', folder: { id: 'review-folder', name: 'Test Vault', ancestors: [] }, initialized: true, enabled: true, phase: 'ready', lastSuccess: '2026-10-10T12:00:00.000Z', failure: null, blocker: null, retryPending: false, stale: false, recovering: false, progress: null };
+const guardStop = { phase: 'failed', enabled: false, failure: 'deletion_guard', blocker: 'deletion_guard',
+  local: { available: true, writeAccess: 'ready' }, lastFault: { evidence: { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 } } } };
+const freshMirrorViews = ['deletion-guard', 'deletion-guard-lost-reply', 'legacy-retry'];
 try {
-  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', 'deletion-guard', 'legacy-retry', 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
-  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', 'deletion-guard'].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
+  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews, 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
+  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     const methods = [];
     const state = { available: view !== 'prerequisite', prerequisite: view === 'prerequisite' ? 'The host needs stock rclone v1.75.2.' : null,
@@ -38,8 +41,7 @@ try {
         recoveryPending: view === 'checkpoint-pending', local: { available: true, writeAccess: 'read_only' },
         ...(view === 'checkpoint-held' ? { recoveryHold: { stage: 'final_verification', dispatched: true } } : {}) });
       if (view === 'retry-exhausted') Object.assign(item, { phase: 'failed', failure: 'sync_failed', blocker: 'retry_exhausted' });
-      if (view === 'deletion-guard') Object.assign(item, { phase: 'failed', enabled: false, failure: 'deletion_guard', blocker: 'deletion_guard',
-        local: { available: true, writeAccess: 'ready' }, lastFault: { evidence: { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 } } } });
+      if (view.startsWith('deletion-guard')) Object.assign(item, guardStop);
       if (view === 'critical-paused') item.enabled = false;
       if (view === 'continuing-interrupted') Object.assign(item, { phase: 'running', recovering: true });
       if (view === 'legacy-retry') Object.assign(item, { phase: 'failed', enabled: false, failure: 'sync_failed', stale: true });
@@ -51,6 +53,14 @@ try {
       const method = new URL(route.request().url()).pathname.split('/').at(-1);
       methods.push(method);
       if (method === 'pause' && view === 'running') item.enabled = false;
+      if (method === 'retry' && view === 'legacy-retry') Object.assign(item, guardStop);
+      if (method === 'rebuild' && view.startsWith('deletion-guard')) {
+        const payload = route.request().postDataJSON();
+        assert.deepEqual(payload?.input ?? payload, { id: mirror.id, afterCloudDeletion: true });
+        Object.assign(item, { phase: 'retained', replacementId: 'review-replacement' });
+        state.mirrors.push({ ...mirror, id: item.replacementId });
+        if (view === 'deletion-guard-lost-reply') return route.abort();
+      }
       if (method === 'completeInitialRegistration') {
         Object.assign(item, { initialCompletionAttempted: true });
         if (view === 'downloaded-setup') Object.assign(item, { initialized: true, phase: 'paused', failure: null, blocker: null, lastSuccess: '2026-10-10T12:05:00.000Z' });
@@ -108,17 +118,48 @@ try {
       await page.keyboard.press('Enter');
       assert.ok(methods.includes('retry'));
     }
-    if (view === 'deletion-guard') {
+    if (view.startsWith('deletion-guard')) {
       await section.getByRole('status').filter({ hasText: 'Deletion safety stop' }).waitFor();
       await section.getByRole('alert').filter({ hasText: /The local copy is available.*4 of 6 previously listed entries were absent from the iCloud listing.*restore any unintentionally missing files/ }).waitFor();
-      assert.equal(await section.getByRole('button', { name: /Create fresh mirror|Continue interrupted sync/ }).count(), 0);
-      assert.equal(await section.evaluate(element => element.scrollWidth > element.clientWidth), false);
       const retry = section.getByRole('button', { name: 'Retry Test Vault', exact: true });
-      await page.keyboard.press('Tab');
       await retry.focus();
       assert.equal(await retry.evaluate(button => document.activeElement === button && getComputedStyle(button).outlineStyle === 'solid'), true);
-      await Promise.all([page.waitForResponse('**/rpc/retry'), page.keyboard.press('Enter')]);
-      assert.ok(methods.includes('retry'));
+      const disclosure = section.getByText('After intentional iCloud deletions', { exact: true });
+      const fresh = section.getByRole('button', { name: 'Create fresh mirror', exact: true });
+      assert.equal(await fresh.count(), 0);
+      await page.keyboard.press('Tab');
+      await disclosure.focus();
+      assert.equal(await disclosure.evaluate(element => element === document.activeElement), true);
+      await page.keyboard.press('Enter');
+      await fresh.waitFor();
+      await page.keyboard.press('Tab');
+      await fresh.focus();
+      assert.equal(await fresh.evaluate(element => element === document.activeElement && getComputedStyle(element).outlineStyle === 'solid'), true);
+      await section.screenshot({ path: artifacts + '/' + view + '-options-' + width + '.png' });
+      for (const accept of [false, true]) {
+        const pending = page.waitForEvent('dialog');
+        const enter = page.keyboard.press('Enter');
+        const dialog = await pending;
+        assert.match(dialog.message(), /Test Vault/);
+        assert.match(dialog.message(), /unsent edits will be kept separately, not merged or uploaded/);
+        if (accept) await dialog.accept();
+        else await dialog.dismiss();
+        await enter;
+        if (!accept) {
+          assert.equal(methods.includes('rebuild'), false);
+          assert.equal(await fresh.evaluate(element => element === document.activeElement), true);
+        }
+      }
+      if (view === 'deletion-guard-lost-reply') {
+        await section.getByRole('alert').filter({ hasText: /BB could not confirm the fresh download/ }).waitFor();
+        await section.getByRole('button', { name: 'Refresh status' }).click();
+      } else {
+        await section.getByText('Fresh mirror downloaded. The previous local folder is kept separately.').waitFor();
+      }
+      await section.getByText('Previous mirror kept', { exact: true }).waitFor();
+      await section.getByText('Sync enabled', { exact: true }).waitFor();
+      assert.equal(methods.filter(method => method === 'rebuild').length, 1);
+      assert.equal(await section.getByRole('button', { name: 'Create fresh mirror' }).count(), 0);
     }
     if (view === 'running') {
       assert.equal(await section.getByText('Syncing…', { exact: true }).count(), 1);
@@ -218,13 +259,15 @@ try {
     }
     if (view === 'continuing-interrupted') {
       await section.getByText('Continuing interrupted sync…', { exact: true }).waitFor();
-      await section.getByText(/Local note access stays paused until all recovery checks pass/).waitFor();
+      await section.getByText(/iCloud sync is paused while BB checks recovery/).waitFor();
       assert.equal(await section.getByRole('button', { name: 'Pause Test Vault', exact: true }).isEnabled(), true);
       assert.equal(await section.getByRole('button', { name: /Continue interrupted|Create fresh mirror/ }).count(), 0);
     }
     if (['critical', 'initial-block'].includes(view)) {
       if (view === 'initial-block') await section.getByText(['critical', 'critical-paused', 'critical-disconnected', 'initial-block'].includes(view) ? 'Recovery details and other options' : 'Recovery steps', { exact: true }).click();
-      const fresh = section.getByRole('button', { name: 'Create fresh mirror' }); await page.keyboard.press('Tab'); await fresh.focus();
+      const fresh = section.getByRole('button', { name: 'Create fresh mirror' });
+      await section.getByRole('button', { name: 'Create fresh mirror', disabled: false }).waitFor();
+      await page.keyboard.press('Tab'); await fresh.focus();
       assert.equal(await fresh.evaluate(element => element === document.activeElement), true);
       assert.equal(await fresh.evaluate(element => getComputedStyle(element).outlineStyle), 'solid');
       const dialogPromise = page.waitForEvent('dialog'); const click = fresh.click(); const dialog = await dialogPromise;
@@ -233,8 +276,10 @@ try {
     if (view === 'legacy-retry') {
       const retry = section.getByRole('button', { name: 'Retry Test Vault', exact: true }); await retry.focus();
       assert.equal(await retry.evaluate(element => getComputedStyle(element).outlineStyle), 'solid');
-      assert.equal(await section.getByText(/does not force resync/).count(), 1);
-      await retry.click(); await section.getByText('Sync unsuccessful', { exact: true }).waitFor();
+      assert.equal(await section.getByText(/runs the normal safety checks again/).count(), 1);
+      assert.equal(await section.getByText('After intentional iCloud deletions', { exact: true }).count(), 0);
+      await retry.click(); await section.getByText('Deletion safety stop', { exact: true }).waitFor();
+      await section.getByText('After intentional iCloud deletions', { exact: true }).waitFor();
       assert.equal(methods.includes('retry'), true);
       assert.equal(await section.getByText(/Sync resumed|Initial preparation finished|Check the new mirror/).count(), 0);
       await page.keyboard.press('Tab'); await retry.focus();

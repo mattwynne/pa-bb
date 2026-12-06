@@ -2,7 +2,7 @@ import { cliCommand, PluginCliError } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { Failure, MirrorStatus } from '../core/ports.ts';
 
-const actions = ['status', 'pause', 'resume', 'retry', 'continue_interrupted'] as const;
+const actions = ['status', 'pause', 'resume', 'retry', 'continue_interrupted', 'create_fresh_mirror'] as const;
 export const folderControlInput = z.object({
   action: z.enum(actions),
   folderId: z.string().min(1).max(128),
@@ -10,9 +10,10 @@ export const folderControlInput = z.object({
 type Input = z.infer<typeof folderControlInput>;
 
 export function folderStatus(mirror: MirrorStatus) {
-  const { id, initialized, enabled, phase, failure, blocker, retryPending, retry, recovering, recoveryPending, recoveryHold, lastFault, lastSuccess } = mirror;
+  const { id, initialized, enabled, phase, failure, blocker, retryPending, retry, recovering, recoveryPending, recoveryHold, lastFault, lastSuccess, replacementId } = mirror;
   return { id, initialized, enabled, phase, failure, blocker, retryPending, ...(retry ? { retry } : {}),
-    recovering, ...(recoveryPending ? { recoveryPending } : {}), ...(recoveryHold ? { recoveryHold } : {}), ...(lastFault ? { lastFault } : {}), lastSuccess };
+    recovering, ...(recoveryPending ? { recoveryPending } : {}), ...(recoveryHold ? { recoveryHold } : {}), ...(lastFault ? { lastFault } : {}),
+    ...(replacementId ? { replacementId } : {}), lastSuccess };
 }
 
 export function folderControlError(failure: Failure) {
@@ -21,14 +22,17 @@ export function folderControlError(failure: Failure) {
     case 'invalid_selection': return { code: failure, message: 'The exact configured folder ID or its current state does not match the requested action.', hint: statusHint };
     case 'authentication': return { code: failure, message: 'Reconnect Apple in iCloud Settings before starting sync.', hint: statusHint };
     case 'busy': return { code: failure, message: 'A sync, scheduled retry, or hold prevents this action, or the request was cancelled.', hint: statusHint };
+    case 'source_changed': return { code: failure, message: 'BB could not verify the selected iCloud folder or its account.', hint: statusHint };
     case 'recovery_required': return { code: failure, message: 'The folder requires a different recovery action.', hint: 'Check its blocker and follow the recovery steps in iCloud Settings.' };
     default: return { code: failure, message: 'iCloud could not confirm the folder action.', hint: statusHint };
   }
 }
 
-type Result = { ok: true; action: Input['action']; connected: boolean; folder: ReturnType<typeof folderStatus> & {
+type Folder = ReturnType<typeof folderStatus> & {
   applicationBlocker: 'application_uncertain' | 'native_recovery' | null;
-} } | { ok: false; action: Input['action']; error: ReturnType<typeof folderControlError> };
+};
+type Result = { ok: true; action: Input['action']; connected: boolean; folder: Folder; replacement?: Folder } |
+  { ok: false; action: Input['action']; error: ReturnType<typeof folderControlError> };
 export type FolderControl = (input: Input, signal?: AbortSignal) => Promise<Result>;
 
 export function folderCommands(control: FolderControl, list: () => object) {
@@ -54,5 +58,6 @@ export function folderCommands(control: FolderControl, list: () => object) {
     'folder resume': operation('resume', 'Resume an initialized, paused or reconnected iCloud folder.'),
     'folder retry': operation('retry', 'Retry an eligible failed iCloud folder using ordinary sync checks.'),
     'folder continue-interrupted': operation('continue_interrupted', 'Continue an initialized failed folder with a rebuild blocker. Requires an explicit request for this exact folder.'),
+    'folder create-fresh-mirror': operation('create_fresh_mirror', 'After intentional iCloud deletions stop this exact mirror, download a fresh mirror and keep the old folder separately. Requires an explicit request for this exact folder.'),
   };
 }

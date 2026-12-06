@@ -46,7 +46,7 @@ maintenance-capable code loaded while the hold is active.
 ## Per-folder controls
 
 Use `icloud_folder_control` or
-`bb icloud folder <status|pause|resume|retry|continue-interrupted> --folder-id <id> --json`.
+`bb icloud folder <status|pause|resume|retry|continue-interrupted|create-fresh-mirror> --folder-id <id> --json`.
 Resolve the exact mirror ID using `icloud_list_local_folders` or `bb icloud folder list --json`.
 Every change requires the user's explicit request for the exact folder and action.
 
@@ -56,9 +56,17 @@ checkpoint and conflict-copy checks still apply. A folder with a native
 lockout can also recover automatically while scheduling is enabled. BB checks
 the bound source, earlier receipts and the matching prior native listing pair.
 If a recovery transfer remains unconfirmed, inspect folder status and its
-retained failure details. Fresh mirrors, forced resync and conflict selection
-require separate actions.
+retained failure details.
+
+Use `create_fresh_mirror` only after the user confirms intentional iCloud
+deletions and requests a fresh mirror of the exact folder. The initialized
+mirror must have a typed deletion safety stop on the iCloud listing. For a
+legacy generic failure, ordinary Retry runs the guard again and can
+reclassify it. Read status on the old ID after dispatch, even if the reply
+was lost. Check the old retained phase and linked replacement ID, then
+verify that the replacement is initialized and has a successful sync time
+with no blocker or failure. Keep the old local mirror and review edits separately.
 
 Report phase, failure, blocker and `lastSuccess`. An accepted action can return
 a failed phase. If dispatch is uncertain, read `status` for the same mirror
-before taking further action. Never automatically repeat a continuation.
+before taking further action. Never automatically repeat a mutation.

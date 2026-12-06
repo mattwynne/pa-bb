@@ -13,7 +13,7 @@ Follow the [setup and recovery guide](docs/setup.md). No folder syncs until **En
 In an authenticated BB session, run `bb icloud folder list --json` to find
 the configured mirror ID. Use `bb icloud folder status --folder-id <id> --json`
 to inspect that mirror. The CLI supports `pause`, `resume`, `retry`, and
-`continue-interrupted`. Each requires the user's explicit request for the
+`continue-interrupted`, and `create-fresh-mirror`. Each requires the user's explicit request for the
 exact folder and action. Agents use `icloud_folder_control` with the exact
 `folderId` and the matching action (`continue_interrupted` for continuation).
 Mirror IDs distinguish even folders with identical names.
@@ -30,8 +30,22 @@ failed mirror with a `rebuild` blocker can enter the checks. Continuation
 requires verified saved checkpoints and conflict-copy evidence before launching
 one ordinary sync. A native resync-required abort with no saved overlay heads
 fails that evidence check and stays stopped. Scheduling retains its prior
-setting. Creating a fresh mirror, forcing resync and choosing conflict versions
-are separate from this action. Use Settings to inspect initial setup blockers.
+setting. Use Settings to inspect initial setup blockers.
+
+`bb icloud folder create-fresh-mirror --folder-id <id> --json` (agent action
+`create_fresh_mirror`) is for an initialized mirror with a verified deletion
+safety stop on the iCloud listing, after the user confirms the deletions were
+intentional. It keeps the previous mirror and unsent edits separately and
+downloads current iCloud files into a new mirror. Older generic failures can
+use ordinary Retry to get a current classification. A previous exit code of 1
+alone gives no evidence of a deletion safety stop.
+
+Read status on the original mirror ID to check both identities. The old
+`folder` should be `retained` and its `replacementId` should match the
+`replacement.id`. Confirm the new mirror is initialized with a successful
+sync time and clear failure and blocker fields. A failed or incomplete
+download can also have a replacement ID. After an uncertain dispatch, use
+this status read before taking further action.
 
 `ok: true` (CLI exit 0) means the control returned a folder status. A retry or
 continuation can return `phase: failed`, and Pause can return `phase: running`

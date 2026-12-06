@@ -16,6 +16,11 @@ const mirror = (id: string, state: Partial<Mirror> = {}): Mirror => ({
 const interrupted = (id: string, state: Partial<Mirror> = {}) => mirror(id, {
   phase: 'failed', failure: 'recovery_required', blocker: 'rebuild', ...state,
 });
+const guardEvidence = { kind: 'command_exit' as const, exitCode: 1, deletionGuard: { side: 'cloud' as const, missing: 4, previous: 6 } };
+const deletionGuard = (id: string, state: Partial<Mirror> = {}) => mirror(id, {
+  phase: 'failed', failure: 'deletion_guard', blocker: 'deletion_guard',
+  lastFault: { failure: 'deletion_guard', run: null, commandId: null, evidence: guardEvidence }, ...state,
+});
 
 async function fixture(mirrors: Mirror[], connected = true) {
   const host = createFakePluginHost({ pluginId: 'icloud' });
@@ -124,6 +129,7 @@ test('folder controls respect holds, retained copies, and action eligibility', a
     mirror('reconnect', { phase: 'failed', failure: 'authentication', blocker: 'reconnect' }),
     mirror('scheduled', { enabled: true, phase: 'failed', failure: 'sync_failed' }),
     interrupted('initializing', { initialized: false }),
+    deletionGuard('deletion-guard'),
   ]);
   try {
     let continuations = 0;
@@ -149,10 +155,13 @@ test('folder controls respect holds, retained copies, and action eligibility', a
     assert.deepEqual(f.repository.value.mirrors, before);
     assert.equal((await f.cli('resume', 'paused', AbortSignal.abort())).value.error.code, 'busy');
     assert.equal((await f.cli('continue-interrupted', 'critical', AbortSignal.abort())).value.error.code, 'busy');
+    assert.equal((await f.cli('create-fresh-mirror', 'deletion-guard', AbortSignal.abort())).value.error.code, 'busy');
     assert.equal((await f.behavior.runCli(['maintenance', 'pause', '--run-id', runId])).exitCode, 0);
     assert.equal((await f.agent('resume', 'paused')).error.code, 'busy');
     assert.equal((await f.agent('retry', 'failed')).error.code, 'busy');
     assert.equal((await f.agent('continue_interrupted', 'critical')).error.code, 'busy');
+    assert.equal((await f.agent('create_fresh_mirror', 'deletion-guard')).error.code, 'busy');
+    await assert.rejects(f.behavior.callRpc('rebuild', { id: 'deletion-guard', afterCloudDeletion: true }), /operation/);
     await assert.rejects(f.behavior.callRpc('continueInterrupted', { id: 'critical' }), /operation/);
     assert.equal((await f.cli('pause', 'scheduled')).value.folder.retryPending, false);
     assert.equal((await f.behavior.runCli(['maintenance', 'restore', '--run-id', runId])).exitCode, 0);
@@ -161,6 +170,7 @@ test('folder controls respect holds, retained copies, and action eligibility', a
     assert.equal((await f.agent('resume', 'paused')).error.code, 'busy');
     assert.equal((await f.agent('retry', 'failed')).error.code, 'busy');
     assert.equal((await f.agent('continue_interrupted', 'critical')).error.code, 'busy');
+    assert.equal((await f.agent('create_fresh_mirror', 'deletion-guard')).error.code, 'busy');
     await assert.rejects(f.behavior.callRpc('continueInterrupted', { id: 'critical' }), /operation/);
     await f.behavior.callRpc('enable', { updateJob: runId }, updater);
     assert.equal((await f.agent('resume', 'reconnect')).folder.phase, 'ready');
@@ -286,4 +296,78 @@ test('refusals, persistence errors, and sync failures keep diagnostics bounded',
     assert.equal((await disconnected.agent('continue_interrupted', 'critical')).error.code, 'authentication');
     assert.equal((await disconnected.cli('pause', 'paused')).value.folder.phase, 'paused');
   } finally { await disconnected.close(); }
+});
+
+test('fresh mirror requires an exact initialized cloud-side stop and legacy Retry can establish it', async () => {
+  const f = await fixture([
+    mirror('legacy', { phase: 'failed', failure: 'sync_failed', blocker: undefined,
+      lastFault: { failure: 'sync_failed', run: null, commandId: null, evidence: { kind: 'command_exit', exitCode: 1 } } }),
+    deletionGuard('local', { lastFault: { failure: 'deletion_guard', run: null, commandId: null,
+      evidence: { ...guardEvidence, deletionGuard: { ...guardEvidence.deletionGuard, side: 'local' } } } }),
+    deletionGuard('typed-without-evidence', { lastFault: { failure: 'deletion_guard', run: null, commandId: null, evidence: null } }),
+    deletionGuard('uninitialized', { initialized: false }),
+    interrupted('interrupted'),
+    deletionGuard('duplicate'), deletionGuard('duplicate'),
+  ]);
+  try {
+    for (const id of ['legacy', 'local', 'typed-without-evidence', 'uninitialized', 'interrupted'])
+      assert.equal((await f.agent('create_fresh_mirror', id)).error.code, 'recovery_required', id);
+    for (const id of ['duplicate', 'Same folder name', privateData])
+      assert.equal((await f.cli('create-fresh-mirror', id)).value.error.code, 'invalid_selection', id);
+    await assert.rejects(f.behavior.callRpc('rebuild', { id: 'local', afterCloudDeletion: true }));
+    assert.equal(f.provider.prepared, 0);
+    assert.equal((await f.agent('status', 'legacy')).folder.blocker, null);
+    f.provider.synchronize = async () => { throw new CloudError('deletion_guard', guardEvidence); };
+    assert.equal((await f.cli('retry', 'legacy')).value.folder.blocker, 'deletion_guard');
+    await assert.rejects(f.behavior.callRpc('rebuild', { id: 'legacy' }), /recovery/);
+    const result = await f.agent('create_fresh_mirror', 'legacy');
+    assert.equal(result.folder.phase, 'retained');
+    assert.equal(result.folder.replacementId, result.replacement.id);
+    assert.equal(result.replacement.initialized, true);
+    assert.equal(result.replacement.phase, 'ready');
+    assert.equal(f.provider.prepared, 1);
+    assert.equal((await f.agent('create_fresh_mirror', 'legacy')).error.code, 'invalid_selection');
+  } finally { await f.close(); }
+});
+
+test('fresh mirror status links a failed download and a lost reply cannot replay the request', async () => {
+  const f = await fixture([deletionGuard('old')]);
+  const secretError = () => Object.assign(new CloudError('capacity'), { message: privateData, cause: { token: privateData } });
+  try {
+    let preparations = 0;
+    f.provider.prepareMirror = async () => { preparations++; throw secretError(); };
+    const save = f.repository.save.bind(f.repository);
+    f.repository.save = async () => { throw secretError(); };
+    assert.equal((await f.agent('create_fresh_mirror', 'old')).error.code, 'unavailable');
+    assert.equal((await f.agent('status', 'old')).folder.phase, 'failed');
+    assert.equal(preparations, 0);
+    let loseRegistrationReply = true;
+    f.repository.save = async state => {
+      await save(state);
+      if (loseRegistrationReply && state.mirrors[0].phase === 'retained') {
+        loseRegistrationReply = false;
+        throw secretError();
+      }
+    };
+    // The caller never receives the write response. Status on the original ID
+    // follows the durable link without calling the preparation step again.
+    await assert.rejects(f.agent('create_fresh_mirror', 'old').then(() => { throw new Error('lost reply'); }), /lost reply/);
+    const readBack = (await f.cli('status', 'old')).value;
+    assert.equal(readBack.folder.phase, 'retained');
+    assert.deepEqual(readBack.folder.lastFault.evidence, guardEvidence);
+    assert.equal(readBack.folder.replacementId, readBack.replacement.id);
+    assert.equal(readBack.replacement.phase, 'failed');
+    assert.equal(readBack.replacement.blocker, 'initialization');
+    assert.equal(readBack.replacement.failure, 'capacity');
+    assert.equal(readBack.replacement.lastSuccess, null);
+    assert.equal(readBack.replacement.enabled, false);
+    assert.equal((await f.cli('create-fresh-mirror', 'old')).value.error.code, 'invalid_selection');
+    await f.behavior.runSchedule('selected-folder-sync');
+    assert.equal(preparations, 1);
+    assert.deepEqual(f.repository.value.mirrors.map(m => m.id), ['old', readBack.replacement.id]);
+    const logs = JSON.stringify(f.inspection.logEntries);
+    assert.match(logs, /iCloud fresh_mirror\/registration unavailable/);
+    assert.match(logs, /iCloud prepare\/checking capacity/);
+    assert.doesNotMatch(logs, new RegExp(privateData));
+  } finally { await f.close(); }
 });

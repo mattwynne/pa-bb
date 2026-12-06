@@ -146,6 +146,14 @@ export class MirrorRuntime {
     if (!result?.item?.IsDir) throw new CloudError('source_changed');
     return providerFolderIdentity(result.item.ID);
   }
+  verifyFreshMirrorSource(mirror: Mirror) {
+    return this.turn(async () => {
+      await this.bindAccount();
+      const expected = this.folderWitness(mirror);
+      const actual = await this.remoteFolderWitness(mirror);
+      if (expected && actual !== expected) throw new CloudError('source_changed');
+    });
+  }
   private mirror(id: string) { return this.state().mirrors.find(m => m.id === id); }
   private localPath(mirror: Mirror) { return join(this.root, 'mirrors', mirror.id); }
   private async local(mirror: Mirror, { interrupted = false, requireBinding = false, boundRootOnly = false } = {}) {

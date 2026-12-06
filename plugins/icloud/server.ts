@@ -105,6 +105,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     updatePause.assertUserCanStartSync();
     return sync.continueInterrupted(id);
   });
+  const rebuildFolder = (id: string, afterCloudDeletion: boolean) => admit(() => {
+    updatePause.assertUserCanStartSync();
+    return sync.rebuild(id, afterCloudDeletion ? async mirror => { await runtime?.verifyFreshMirrorSource(mirror); } : undefined);
+  });
+  const readFolder = async (mirror: ReturnType<ICloudSync['status']>['mirrors'][number]) => ({
+    ...folderStatus(mirror), ...(await local(mirror.id)).access,
+    ...(runtime?.lastPush(mirror.id) ? { lastPush: runtime.lastPush(mirror.id) } : {}),
+  });
   const controlFolder: FolderControl = async ({ action, folderId }, signal) => {
     const target = (snapshot: ReturnType<ICloudSync['status']>) => {
       const matches = snapshot.mirrors.filter(mirror => mirror.id === folderId);
@@ -118,9 +126,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       const snapshot = action === 'pause' ? await updatePause.userPause(folderId, signal)
         : action === 'resume' ? await updatePause.userEnable(folderId, true, signal)
         : action === 'retry' ? await retryFolder(folderId, true)
-        : action === 'continue_interrupted' ? await continueInterruptedFolder(folderId) : before;
+        : action === 'continue_interrupted' ? await continueInterruptedFolder(folderId)
+        : action === 'create_fresh_mirror' ? await rebuildFolder(folderId, true) : before;
+      const folder = target(snapshot);
+      const replacements = folder.phase === 'retained' && folder.replacementId ? snapshot.mirrors.filter(mirror =>
+        mirror.id === folder.replacementId && mirror.id !== folder.id && mirror.folder.id === folder.folder.id) : [];
+      if (folder.replacementId && replacements.length !== 1) throw new CloudError('unavailable');
       return { ok: true, action, connected: snapshot.connected,
-        folder: { ...folderStatus(target(snapshot)), ...((await local(folderId)).access), ...(runtime?.lastPush(folderId) ? { lastPush: runtime.lastPush(folderId) } : {}) } };
+        folder: await readFolder(folder), ...(replacements.length === 1 ? { replacement: await readFolder(replacements[0]) } : {}) };
     } catch (error) {
       const failure = category(error);
       diagnose(`folder_control/${action}`, failure);
@@ -370,7 +383,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     async retry({ id }, context) { clientOnly(context); return action(() => retryFolder(id)); },
     async continueInterrupted({ id }, context) { clientOnly(context); return action(() => continueInterruptedFolder(id)); },
     async completeInitialRegistration({ id }, context) { clientOnly(context); return action(() => { updatePause.assertUserCanStartSync(); return sync.completeInitialRegistration(id); }); },
-    async rebuild({ id }, context) { clientOnly(context); return action(() => { updatePause.assertUserCanStartSync(); return sync.rebuild(id); }); },
+    async rebuild({ id, afterCloudDeletion }, context) {
+      clientOnly(context);
+      return action(async () => {
+        try { await rebuildFolder(id, afterCloudDeletion === true); }
+        catch (error) { diagnose('folder_control/create_fresh_mirror', category(error)); throw error; }
+      });
+    },
     async pause(input, context) {
       if ('updateJob' in input) { updaterOnly(context); return pauseAction(() => updatePause.pause(input.updateJob)); }
       clientOnly(context); return pauseAction(() => updatePause.userPause(input.id));
@@ -478,8 +497,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
   });
   bb.agents.registerTool({ name: 'icloud_list_local_folders', description: 'List initialized iCloud folders, local file availability and last cloud sync. Paused or disconnected cloud delivery does not revoke sound local access. Never ask for Apple credentials in chat.', parameters: z.object({}),
     async execute() { return { content: [{ type: 'text' as const, text: JSON.stringify(await inventory()) }] }; } });
-  bb.agents.registerTool({ name: 'icloud_folder_control', description: 'Read status or explicitly pause, resume, retry, or continue interrupted sync for one configured iCloud folder by exact mirror ID. Use icloud_list_local_folders to resolve initialized mirror IDs.',
-    instructions: 'Mutations require the user’s explicit request for the exact folder and action. Use continue_interrupted for Settings’ Continue interrupted sync on an initialized failed mirror with a rebuild blocker. It uses the existing evidence checks. Fresh mirrors, forced resync and conflict selection are outside this action. Inspect phase, failure, blocker and lastSuccess. An accepted request alone does not establish sync success. If dispatch is uncertain, read status for the same mirror before any further action. Never automatically repeat the request.',
+  bb.agents.registerTool({ name: 'icloud_folder_control', description: 'Read status or explicitly pause, resume, retry, continue interrupted sync or create a fresh mirror for an eligible iCloud folder by exact mirror ID. Use icloud_list_local_folders to resolve initialized mirror IDs.',
+    instructions: 'Mutations require the user’s explicit request for the exact folder and action. Use continue_interrupted on an initialized failed mirror with a rebuild blocker. Use create_fresh_mirror only after confirmed intentional iCloud deletions and a typed deletion guard stop on the iCloud listing. It retains the old folder and local edits separately and downloads current iCloud files under a new ID. For an older generic failure, ordinary Retry can reclassify the stop. Read status on the old ID after uncertain dispatch to see the retained mirror and linked replacement. Check the replacement ID, initialized flag, phase, failure, blocker and lastSuccess before reporting success. Never automatically repeat a mutation.',
     parameters: folderControlInput,
     async execute(input, { signal }) {
       const result = await controlFolder(input, signal);
