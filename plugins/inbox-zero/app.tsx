@@ -64,11 +64,6 @@ function Results({ session, busy, markDone, archiveResult }: {
     <span aria-hidden="true">×</span>
   </button>;
   return <section className="deck-conversation" aria-label="Results">
-    {(cleanup.issue || cleanup.blocked > 0 || cleanup.uncertain > 0) && <p className="deck-error">
-      {cleanup.issue && cleanup.issue + ' '}
-      {cleanup.blocked > 0 && <>Standing cleanup could not verify {cleanup.blocked} {cleanup.blocked === 1 ? 'message' : 'messages'}; {cleanup.blocked === 1 ? 'it is' : 'they are'} left for review. </>}
-      {cleanup.uncertain > 0 && <>{cleanup.uncertain} automatic {cleanup.uncertain === 1 ? 'archive or log entry is' : 'archives or log entries are'} unconfirmed. Check the Obsidian decision log.</>}
-    </p>}
     {!rows.length && !cleanup.archived && <p>No results to show.</p>}
     {rows.length > 0 && <ul className="deck-results">
       {rows.map(row => <li key={row.conversationId}>

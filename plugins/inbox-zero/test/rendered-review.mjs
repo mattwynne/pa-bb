@@ -182,7 +182,9 @@ async function checkStates({ page, base, artifacts }) {
     snapshot = session({ phase: 'switching', activity: ['switching', 'applying'], conversations: [{ ...cards.trip, status: 'applying' }] });
     await status.filter({ hasText: 'Finishing the current write before switching mailboxes…' }).waitFor();
     await shot('state-switching');
-    snapshot = session({ phase: 'clear', counts: { total: 3, finished: 3, automatic: 1, moved: 0, complete: true }, conversations: [results, trip, invite] });
+    const cleanup = { ...session().cleanup, issue: 'Synthetic standing cleanup issue.', blocked: 1, uncertain: 2 };
+    snapshot = session({ phase: 'clear', counts: { total: 3, finished: 3, automatic: 1, moved: 0, complete: true },
+      cleanup, conversations: [results, trip, invite] });
     await status.filter({ hasText: 'Screener is clear. Review checks for new mail when you open it again.' }).waitFor();
     assert.equal(await status.locator('.deck-spinner').count(), 0);
     await page.getByText('1 conversation needs you.').waitFor();
@@ -191,8 +193,11 @@ async function checkStates({ page, base, artifacts }) {
     const tab = page.getByRole('tab', { name: /Results/ });
     assert.equal(await tab.getAttribute('aria-selected'), 'true');
     const list = page.getByRole('region', { name: 'Results' });
-    await list.getByText('Archived the email. Unsubscribe: Finish on the website.').waitFor();
+    const newsletterResult = list.getByRole('listitem').filter({ hasText: 'Archived the email. Unsubscribe: Finish on the website.' });
+    await newsletterResult.getByText('Club news: December', { exact: true }).waitFor();
+    await newsletterResult.getByText('Needs you', { exact: true }).first().waitFor();
     await list.getByText('7 archived automatically by standing rules').waitFor();
+    assert.equal(await list.locator('.deck-error').count(), 0);
     snapshot = { ...snapshot, conversations: [...snapshot.conversations, row('Tpending', 'Venue follow-up', {
       status: 'needs_you', result: { status: 'needs_you', archiveHeld: true,
         sentence: 'Archive is waiting for the approved follow-up.',
@@ -211,6 +216,9 @@ async function checkStates({ page, base, artifacts }) {
     await shot('correspondence-failure', false);
     await shot('state-results');
     await shot('state-results', false);
+    snapshot = session({ cleanup: { ...cleanup, archives: [], archived: 0 } });
+    await list.getByText('No results to show.', { exact: true }).waitFor();
+    assert.equal(await list.locator('.deck-error').count(), 0);
     await page.getByRole('tab', { name: 'Review' }).press('Enter');
     const retry = { ...cards.trip, revision: randomUUID(),
       card: { ...cards.trip.card, items: [cards.trip.card.items[1], { ...cards.trip.card.items[2], required: true, recommended: false }] } };
@@ -1148,6 +1156,7 @@ export default bb => {
     await status.filter({ hasText: 'Screener is clear.' }).waitFor();
     const finished = await readSession();
     assert.ok(finished.conversations.filter(row => row.status === 'done').length === 3);
+    assert.equal(finished.cleanup.uncertain, 1);
     assert.equal((await showThread(parentId)).archivedAt, null, 'Review reopened the parent when it needed it');
     await page.getByRole('tab', { name: 'Results' }).press('Enter');
     const results = page.getByRole('region', { name: 'Results' });
@@ -1155,7 +1164,7 @@ export default bb => {
     await results.getByText(/saved the reply draft/).waitFor();
     await results.getByText('1 archived automatically by standing rules').press('Enter');
     await results.getByText(fixtures.pitchSubject).waitFor();
-    await results.getByText(/1 automatic archive or log entry is unconfirmed/).waitFor();
+    assert.equal(await results.locator('.deck-error').count(), 0);
     await page.screenshot({ path: join(artifacts, 'review-results-narrow.png') });
     await page.setViewportSize({ width: 1280, height: 960 });
     const all = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
