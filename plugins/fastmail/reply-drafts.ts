@@ -95,12 +95,19 @@ function composedBody(response: unknown, emailId: string, isDraft: boolean) {
   return bodies.every(value => value === body) ? body : undefined;
 }
 
-const sendingIdentities = z.array(z.object({ email: address })).min(1).max(256);
+// Fastmail also lists wildcard identities. Only an exact address can verify a sender.
+const wildcardIdentity = z.string().max(320).refine(value =>
+  value.startsWith('*@') && address.safeParse('wildcard' + value.slice(1)).success);
+const sendingIdentities = z.array(z.object({ email: z.union([address, wildcardIdentity]) })).min(1).max(256);
+const identityList = z.union([
+  sendingIdentities,
+  z.object({ items: sendingIdentities }).transform(value => value.items),
+  z.object({ identities: sendingIdentities }).transform(value => value.identities),
+]);
+
 function verifiedMcpSenders(response: unknown) {
-  const results = structuredValues(response).map(value =>
-    (Array.isArray(value) ? sendingIdentities.safeParse(value).data :
-      z.object({ identities: sendingIdentities }).safeParse(value).data?.identities)
-      ?.map(({ email }) => email));
+  const results = structuredValues(response).map(value => identityList.safeParse(value).data
+    ?.map(({ email }) => email).filter(email => !email.startsWith('*@')));
   const [first] = results;
   if (!first) return undefined;
   const senders = new Set(first);

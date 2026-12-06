@@ -20,7 +20,7 @@ const requestId = '596fcb27-6e2e-4618-a3ac-ecd092935f6b';
 const addr = (...emails) => emails.map(email => ({ email }));
 
 function fixture(t, { lost = false, mutate = row => row, pause = false, inbound = from,
-  ccInbound = coordinator, identities = [from, alias], incomplete = false } = {}) {
+  ccInbound = coordinator, identities = [from, alias], incomplete = false, identityResponse } = {}) {
   const db = new DatabaseSync(':memory:');
   const original = {
     id: emailId, blobId: 'Boriginal', threadId, subject: 'Room booking', receivedAt: originalAt,
@@ -59,7 +59,7 @@ function fixture(t, { lost = false, mutate = row => row, pause = false, inbound 
     async getDefaultSendingAddress() { return from; },
     async callByName(name, args) {
       if (name === 'list_identities')
-        return { content: [], structuredContent: { identities: addr(...identities) } };
+        return identityResponse ?? { content: [], structuredContent: { identities: addr(...identities) } };
       if (name === 'read_email') {
         assert.equal(args.includeQuotedText, false);
         const message = sent.find(row => row.id === args.id);
@@ -127,7 +127,10 @@ for (const mode of ['reply', 'explicit_cc', 'reply_all']) {
 }
 
 test('an introduction after a sent reply uses the verified inbound alias and exact To and Cc', async t => {
-  const f = fixture(t, { inbound: alias });
+  const items = addr(from, alias, '*@example.org');
+  const f = fixture(t, { inbound: alias, identityResponse: {
+    content: [{ type: 'text', text: JSON.stringify(items) }], structuredContent: { items: [...items].reverse() },
+  } });
   f.addSent();
   f.addSent({ cc: addr(coordinator) });
   const { queue } = f.start();
@@ -157,7 +160,11 @@ test('equivalent sent work blocks preparation and a duplicate appearing before d
 });
 
 for (const [label, options, reason] of [
-  ['unverified inbound alias', { identities: [from] }, 'no_recipient_identity'],
+  ['unverified inbound alias despite a wildcard identity', { identities: [from, '*@example.org'] }, 'no_recipient_identity'],
+  ['conflicting identity representations', { identityResponse: {
+    content: [{ type: 'text', text: JSON.stringify(addr(from, alias)) }],
+    structuredContent: { items: addr(from, others) },
+  } }, 'sending_identities_unavailable'],
   ['multiple inbound identities', { ccInbound: alias }, 'ambiguous_recipient_identity'],
   ['incomplete sent history', { incomplete: true }, 'reply_history_incomplete'],
 ]) {
