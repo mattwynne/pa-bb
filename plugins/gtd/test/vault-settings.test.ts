@@ -458,7 +458,7 @@ test('action conversion creates in the owning Areas before removing the versione
       if (scenario === 'create_uncertain') assert.match(logs, /GTD action_project_create uncertain/);
       if (scenario === 'remove_uncertain') {
         assert.match(result.operationId ?? '', /^[\da-f-]{36}$/);
-        assert.match(logs, /GTD action_project_remove uncertain/);
+        assert.match(logs, new RegExp(`GTD actions_write reply_unavailable stage=obsidian_request operationId=${result.operationId}`));
       }
       assert.doesNotMatch(logs, /private provider content|Pack the tools/);
     } finally { await host.harness.lifecycle.dispose(); }

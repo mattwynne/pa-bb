@@ -44,7 +44,7 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   private pauseStartup = false;
   private readonly installStop = new AbortController();
 
-  constructor(private sdk: BbPluginApi['sdk'], private diagnose: Diagnose, ledger?: LocalReceipts,
+  constructor(private sdk: BbPluginApi['sdk'], private diagnose: Diagnose, private ledger?: LocalReceipts,
     private parser: NoteParser = new MarkdownNotes(), private setup?: DesktopConfiguration, private managed?: ManagedDesktop) {
     if (ledger) {
       this.localReceiptWrites = true;
@@ -789,6 +789,35 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   recoveryHasWork(scope: { vaultIds: string[]; pending?: PendingOperation[] }) {
     if (!this.filesystem) throw new VaultError('unsupported');
     return this.filesystem.recoveryHasWork(scope.vaultIds, scope.pending ?? []);
+  }
+
+  // Unlike status(), this path never reconciles a receipt or reads the note.
+  async actionSaveReceipt(operationId: string, scope: { vaultIds: string[]; revision: number; pending: PendingOperation[] }) {
+    const { vaultIds, revision, pending } = scope;
+    if (!vaultIds.length) return { receipt: null, coverage: 'no_connected_vault' as const };
+    const entry = this.ledger?.get(operationId);
+    if (entry) {
+      const { row, dispatched } = entry;
+      if (!vaultIds.includes(row.mirrorId) || row.kind !== 'save' || !row.path.endsWith('.md'))
+        return { receipt: null, coverage: 'available' as const };
+      const stage = row.outcome !== 'uncertain' ? 'terminal_receipt' as const
+        : dispatched ? 'publication_dispatched' as const : 'intent_recorded' as const;
+      return { receipt: { source: 'obsidian_ledger' as const, stage, outcome: row.outcome, at: row.at }, coverage: 'available' as const };
+    }
+    let unavailable = false;
+    if (operationId === operationId.toLowerCase() && z.uuidv7().safeParse(operationId).success) {
+      for (const mirrorId of vaultIds) {
+        try {
+          const rows = await this.call('fileReceipts', { mirrorId, revision, operationId, limit: 1 });
+          const row = rows.find(row => row.kind === 'save' && row.operationId === operationId && row.mirrorId === mirrorId && row.path.endsWith('.md'));
+          if (row?.kind === 'save') return { receipt: { source: 'icloud_receipt' as const, stage: 'terminal_receipt' as const,
+            outcome: row.outcome, at: row.at }, coverage: 'available' as const };
+        } catch { unavailable = true; }
+      }
+    }
+    const marker = pending.find(row => row.operationId === operationId && row.kind === 'save' && vaultIds.includes(row.vaultId));
+    return { receipt: marker ? { source: 'obsidian_pending' as const, stage: 'intent_recorded' as const,
+      outcome: 'uncertain' as const, at: marker.at } : null, coverage: unavailable ? 'unavailable' as const : 'available' as const };
   }
 
   async receipts(input: Parameters<VaultFiles['receipts']>[0]): ReturnType<VaultFiles['receipts']> {

@@ -213,7 +213,9 @@ test('action tools and CLI share the TODO section and check its note version bef
     assert.equal(sections.get(project.id), '- [ ] Measure the boards');
     assert.equal((await tool('edit_action', { ...area, version: list.version, line: 5, text: 'Buy **primer**', complete: true })).outcome, 'saved_locally_pending_sync');
     assert.equal(sections.get(area.id), original.replace('[ ] Buy **paint**', '[x] Buy **primer**'));
-    assert.deepEqual(await tool('delete_action', { ...area, version: list.version, line: 6 }), { outcome: 'not_saved', reason: 'changed' });
+    const { operationId: rejectedOperationId, ...rejected } = await tool('delete_action', { ...area, version: list.version, line: 6 });
+    assert.match(rejectedOperationId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(rejected, { outcome: 'not_saved', reason: 'changed' });
     assert.equal(writes, 2);
     const latest = await tool('list_actions', area);
     assert.equal((await tool('delete_action', { ...area, version: latest.version, line: 6 })).outcome, 'saved_locally_pending_sync');
@@ -223,7 +225,7 @@ test('action tools and CLI share the TODO section and check its note version bef
     const edit = { operation: 'edit', line: 5, version: version(area.id), complete: false };
     assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId, change: edit }), { outcome: 'saved_locally_pending_sync' });
     assert.match(sections.get(area.id)!, /\[ \] Buy \*\*primer\*\*/);
-    assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId, change: { ...edit, complete: true } }), {
+    assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId: randomUUID(), change: { ...edit, complete: true } }), {
       outcome: 'not_saved', reason: 'changed',
     });
     const newAction = { operation: 'add', text: 'Check the supplies' };
@@ -288,7 +290,90 @@ test('action tools and CLI share the TODO section and check its note version bef
     assert.equal(failed.outcome, 'uncertain');
     assert.match(failed.operationId, /^[0-9a-f-]{36}$/);
     const logs = JSON.stringify(harness.inspection.logEntries);
-    assert.match(logs, /GTD actions_write source_unavailable/);
+    assert.match(logs, /GTD actions_write reply_unavailable/);
     assert.doesNotMatch(logs, /synthetic-private-note-body|Check the supplies/);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('an agent can inspect successful, rejected and interrupted action saves by retained ID', async () => {
+  const project = { kind: 'project', source: 'one', id: 'Projects/sentinel-private-path.md' };
+  const hash = 'a'.repeat(64);
+  const at = '2026-01-01T00:00:00.000Z';
+  const receipts = new Map<string, { stage: string; outcome: string }>();
+  let mode = 'normal';
+  let writes = 0;
+  const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one' }, sdk: { plugins: {
+    async callRpc({ method, input }: any) {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'Vault' }], incomplete: false };
+      if (method === 'readNoteSection') return { hash, text: '- [ ] sentinel-private-text' };
+      if (method === 'actionSaveReceipt') {
+        const receipt = receipts.get(input.operationId);
+        return { receipt: receipt ? { source: 'obsidian_ledger', ...receipt, at } : null, coverage: 'available' };
+      }
+      assert.equal(method, 'writeNoteSection');
+      writes++;
+      const { operationId } = input;
+      if (mode === 'busy') return { operationId, outcome: 'not_saved', reason: 'busy' };
+      receipts.set(operationId, mode === 'interrupted' ? { stage: 'publication_dispatched', outcome: 'uncertain' }
+        : { stage: 'terminal_receipt', outcome: 'saved_locally_pending_sync' });
+      if (mode !== 'normal') throw new Error('sentinel-private-rpc-failure');
+      return { operationId, outcome: 'saved_locally_pending_sync' };
+    },
+  } } });
+  await plugin(bb);
+  const send = async (name: string, input: unknown) => {
+    const result = await harness.behavior.callAgentTool(name, input, { threadId: 'reader' });
+    assert.ok(typeof result !== 'string' && !result.isError);
+    return JSON.parse((result.content[0] as { text: string }).text);
+  };
+  const inspect = (operationId: string) => send('gtd_inspect_action_save', { operationId });
+  const operationId = (index: number) => `019b76da-a800-7000-8000-00000000000${index}`;
+  const edit = (index: number, version = hash) => send('gtd_edit_action',
+    { ...project, operationId: operationId(index), line: 1, version, status: 'in_progress' });
+  try {
+    assert.equal((await edit(1)).operationId, operationId(1));
+    const normal = await inspect(operationId(1));
+    assert.equal(normal.status, 'confirmed_local_save');
+    assert.equal(normal.gtd.stage, 'obsidian_reply');
+    assert.equal(normal.obsidian.receipt.stage, 'terminal_receipt');
+
+    assert.equal((await edit(2, 'b'.repeat(64))).outcome, 'not_saved');
+    const stale = await inspect(operationId(2));
+    assert.equal(stale.status, 'rejected_before_publication');
+    assert.equal(stale.lastKnownStage, 'preparing');
+    assert.equal(stale.gtd.category, 'changed');
+    assert.equal(stale.obsidian, null);
+    assert.equal(writes, 1);
+
+    mode = 'busy';
+    assert.equal((await edit(3)).outcome, 'not_saved');
+    const busy = await inspect(operationId(3));
+    assert.equal(busy.status, 'rejected_before_publication');
+    assert.equal(busy.gtd.category, 'busy');
+
+    mode = 'lost_reply';
+    const lost = await harness.behavior.callRpc('changeNoteAction', {
+      ...project, operationId: operationId(4), change: { operation: 'edit', line: 1, version: hash, status: 'in_progress' },
+    });
+    assert.deepEqual(lost, { outcome: 'uncertain' });
+    const recovered = await inspect(operationId(4));
+    assert.equal(recovered.status, 'confirmed_local_save');
+    assert.equal(recovered.gtd.category, 'reply_unavailable');
+    assert.equal(recovered.obsidian.receipt.stage, 'terminal_receipt');
+
+    mode = 'interrupted';
+    assert.equal((await edit(5)).outcome, 'uncertain');
+    const interrupted = await inspect(operationId(5));
+    assert.equal(interrupted.status, 'unresolved');
+    assert.equal(interrupted.lastKnownStage, 'publication_dispatched');
+    assert.equal(interrupted.missingEvidence, 'terminal_publication_or_rejection_evidence');
+    const cli = await harness.behavior.runCli(['actions', 'inspect-save', '--operation-id', operationId(5)]);
+    assert.deepEqual(JSON.parse(cli.stdout!), interrupted);
+    assert.equal((await inspect(operationId(6))).missingEvidence, 'operation_record');
+    assert.equal((await edit(5)).outcome, 'uncertain');
+    assert.equal(writes, 4);
+    const logs = JSON.stringify(harness.inspection.logEntries);
+    assert.match(logs, new RegExp(`reply_unavailable stage=obsidian_request operationId=${operationId(5)}`));
+    assert.doesNotMatch(JSON.stringify([normal, stale, busy, recovered, interrupted, logs]), /sentinel-private/);
   } finally { await harness.lifecycle.dispose(); }
 });

@@ -6,11 +6,12 @@ import { actionStatus, openActionStatus, type rpcContract, type sectionSaveResul
 
 type WriteResult = z.infer<typeof sectionSaveResult> | {
   outcome: 'unchanged' | 'not_saved';
-  reason?: 'missing_action' | 'nested_actions' | 'invalid_section' | 'changed';
+  operationId?: string;
+  reason?: 'missing_action' | 'nested_actions' | 'invalid_section' | 'changed' | 'unavailable';
 };
 type Ports = {
   list(input: ActionTarget, signal: AbortSignal): Promise<{ version: string; actions: ReturnType<typeof listActions> }>;
-  change(input: ActionChange, signal: AbortSignal): Promise<WriteResult>;
+  change(input: ActionChange, signal: AbortSignal, operationId?: string): Promise<WriteResult>;
 };
 type BrowsePorts = {
   listContexts(signal: AbortSignal): Promise<z.output<typeof rpcContract.listContexts.output>>;
@@ -117,6 +118,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
 }
 
 const messages = {
+  unavailable: 'Could not prepare the action change. Check the GTD source and TODO section.',
   busy: 'The iCloud mirror is still busy. Try again once the current operation finishes.',
   changed: 'The note changed. List its actions again before editing or deleting.',
   missing_action: 'That line does not identify an action. List the actions again.',
@@ -138,27 +140,28 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (con
       }
     } });
   }
-  const write = async (change: ActionChange, context: PluginAgentToolContext) => {
+  const write = async (change: ActionChange, context: PluginAgentToolContext, operationId?: string) => {
     const { kind, source, id, operation } = change;
     const finish = observe(context, `gtd_${operation}_action`, { kind, source, id });
     let result: WriteResult | undefined;
     try {
-      result = await ports.change(change, context.signal);
+      result = await ports.change(change, context.signal, operationId);
       return result;
     } finally {
       finish?.(operation !== 'delete' && result?.outcome === 'saved_locally_pending_sync' ? result.operationId : undefined,
         !result || result.outcome === 'uncertain');
     }
   };
+  const correlation = { operationId: z.uuidv7().optional().describe('Fresh UUIDv7 for this attempt. Retain it before calling so a lost tool reply can be investigated.') };
   const target = 'Use the kind and exact source and note ID returned by GTD inventory.';
-  const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Inspect the returned operation ID before retrying an uncertain save.';
+  const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Use gtd_inspect_action_save with the operation ID after uncertainty.';
   register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) in a project or Area’s Obsidian TODO section. ${target}`, (input, context) => ports.list(input, context.signal), readError);
-  register(actionToolNames[1], actionInputs.add, `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Inspect the returned operation ID before retrying an uncertain save.`,
-    (input, context) => write({ ...input, operation: 'add' }, context), writeError);
-  register(actionToolNames[2], actionInputs.edit, `On request, edit an action’s text, contexts or state (todo, in_progress, done). Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
-    (input, context) => write({ ...input, operation: 'edit' }, context), writeError);
-  register(actionToolNames[3], actionInputs.delete, `Delete one explicitly requested checkbox action from a project or Area’s Obsidian TODO section. ${target} ${version}`,
-    (input, context) => write({ ...input, operation: 'delete' }, context), writeError);
+  register(actionToolNames[1], actionInputs.add.safeExtend(correlation), `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Use gtd_inspect_action_save with the operation ID after uncertainty.`,
+    ({ operationId, ...input }, context) => write({ ...input, operation: 'add' }, context, operationId), writeError);
+  register(actionToolNames[2], actionInputs.edit.safeExtend(correlation), `On request, edit an action’s text, contexts or state (todo, in_progress, done). Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
+    ({ operationId, ...input }, context) => write({ ...input, operation: 'edit' }, context, operationId), writeError);
+  register(actionToolNames[3], actionInputs.delete.safeExtend(correlation), `Delete one explicitly requested checkbox action from a project or Area’s Obsidian TODO section. ${target} ${version}`,
+    ({ operationId, ...input }, context) => write({ ...input, operation: 'delete' }, context, operationId), writeError);
 }
 
 export function actionCommands(ports: Ports) {

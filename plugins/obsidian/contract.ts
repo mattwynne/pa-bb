@@ -37,7 +37,19 @@ const moveInput = noteInput.extend({
 const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true, operationId: true }).extend({
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
 });
+const actionSaveReceipt = z.strictObject({
+  source: z.enum(['obsidian_ledger', 'icloud_receipt', 'obsidian_pending']),
+  stage: z.enum(['intent_recorded', 'publication_dispatched', 'terminal_receipt']),
+  outcome,
+  at: z.iso.datetime(),
+});
 export const rpcContract = defineRpcContract({
+  actionSaveReceipt: {
+    input: z.strictObject({ operationId }),
+    output: z.strictObject({
+      receipt: actionSaveReceipt.nullable(), coverage: z.enum(['available', 'unavailable', 'no_connected_vault']),
+    }),
+  },
   readPerson: { input: personTarget.extend({ references: z.literal(true).optional() }),
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), references: z.array(sourcePage).max(16).optional(),
     avatar: z.object({ path: consumerFolder, mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),

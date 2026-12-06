@@ -63,6 +63,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [uncertainId, setUncertainId] = useState('');
+  const [lastSaveId, setLastSaveId] = useState('');
   const editing = draft !== undefined;
 
   useEffect(() => {
@@ -118,6 +119,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
     setPending(true);
     setError('');
     setNotice('');
+    setLastSaveId('');
     const operationId = noteOperationId();
     try {
       const result = await client.current.call('changeNoteAction', { kind, source, id, change, operationId });
@@ -163,6 +165,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
         else if (editTarget) closeForm();
         setUncertainId(operationId);
       } else if (result.outcome === 'not_saved') {
+        setLastSaveId(operationId);
         if (result.reason === 'changed' || result.reason === 'missing_action') {
           if (!undo && editTarget) closeForm();
           if (undo) toast.error('Could not undo completion because the actions changed.');
@@ -454,10 +457,12 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
         </div>
       </form>
     </dialog>}
-    {uncertainId && <div>
-      <p role="alert">Save unconfirmed. Check the refreshed list before trying again. Operation ID <code>{uncertainId}</code></p>
-      <button type="button" onClick={() => { setUncertainId(''); refresh(); }}>Reload actions</button>
-    </div>}
+    {uncertainId && <p role="alert">Save unconfirmed. Share the operation ID with your BB agent to check what happened.</p>}
+    {(uncertainId || lastSaveId) && <label className="gtd-action-operation">
+      Operation ID
+      <input readOnly value={uncertainId || lastSaveId} onFocus={event => event.currentTarget.select()} />
+    </label>}
+    {uncertainId && <button type="button" onClick={() => { setLastSaveId(uncertainId); setUncertainId(''); refresh(); }}>Reload actions</button>}
     {notice && <p role="status">{notice}</p>}
   </FoldableSection>;
 }

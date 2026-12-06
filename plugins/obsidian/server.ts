@@ -14,7 +14,7 @@ import { desktopConfiguration } from './adapters/desktop-links.ts';
 import { MarkdownNotes } from './adapters/markdown-notes.ts';
 import { sectionLinks } from './core/section-links.ts';
 import { bbState } from './adapters/bb-state.ts';
-import { diagnosticLogger } from './adapters/diagnostic-log.ts';
+import { diagnosticCategory, diagnosticLogger } from './adapters/diagnostic-log.ts';
 import { ConflictSweeper, SweepTrigger, resolveNoteConflict, type Merge } from './adapters/conflict-sweeper.ts';
 import { agentMerge } from './adapters/conflict-merge.ts';
 import { fileMerge } from './adapters/file-conflict-merge.ts';
@@ -58,25 +58,34 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       throw new Error('The vault operation did not complete. Check source access and any recorded operation receipt.');
     }
   };
-  const gtdPersonOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
+  const gtdOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
     if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request the People avatar operation.' });
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request this vault operation.' });
   };
   const inboxZeroOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
     if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this vault operation.' });
   };
   bb.rpc.register(rpcContract, {
+    actionSaveReceipt({ operationId }, context) {
+      gtdOnly(context);
+      return evidence(async () => {
+        const scope = service.receiptScope();
+        const result = await icloud.actionSaveReceipt(operationId, scope);
+        service.checkReceiptScope(scope.revision);
+        return result;
+      }, context);
+    },
     readPerson(input, context) {
-      gtdPersonOnly(context);
+      gtdOnly(context);
       return evidence(() => service.readPerson(input, context.experimental_signal), context);
     },
     savePersonAvatar(input, context) {
-      gtdPersonOnly(context);
+      gtdOnly(context);
       return evidence(() => service.savePersonAvatar(input, context.experimental_signal), context);
     },
     savePersonBio(input, context) {
-      gtdPersonOnly(context);
+      gtdOnly(context);
       return evidence(() => service.savePersonBio(input, context.experimental_signal), context);
     },
     mirrorScanFinished({ mirrorId }, { experimental_caller: caller }) {
@@ -122,7 +131,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         return { hash, ...sectionLinks(text, input.dated) };
       }, context);
     },
-    writeNoteSection(input, context) { return evidence(() => service.writeNoteSection(input, context.experimental_signal), context); },
+    writeNoteSection(input, context) {
+      return evidence(() => {
+        const caller = context.experimental_caller;
+        const diagnoseAction = caller.kind === 'plugin' && caller.pluginId === 'gtd' && input.heading === 'TODO'
+          ? (stage: 'prepare' | 'commit', category: string) => bb.log.warn(
+            `Obsidian action_save ${stage} ${diagnosticCategory(category)} operationId=${input.operationId}`)
+          : undefined;
+        return service.writeNoteSection(input, context.experimental_signal, diagnoseAction);
+      }, context);
+    },
     addSectionLink(input, context) {
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')

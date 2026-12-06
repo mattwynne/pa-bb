@@ -214,6 +214,7 @@ try {
       { line: 2, text: 'Book the room', status: 'done', complete: true },
       { line: 3, text: 'Pack the tools', status: 'todo', complete: false },
     ];
+    let lostActionSaveId;
     let refuseAction = false, rejectActionSave = false, failProjectActions = false, releaseProjectName;
     let conversionRequests = 0, removedAction;
     const conversionUndo = 'd4b5ed18-7bf0-42f4-9983-e6f06e9ac119';
@@ -483,6 +484,10 @@ try {
           { state: 'invalid_section' } : { state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People', relationships };
       }
       if (method === 'changeNoteAction') {
+        if (input.change.text === 'Synthetic lost reply') {
+          lostActionSaveId = input.operationId;
+          return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic lost reply' } } });
+        }
         assert.match(input.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         const projectActions = mode === 'project-actions-list' || mode === 'action-contexts';
         assert.equal(input.kind, projectActions ? 'project' : 'area');
@@ -1804,6 +1809,22 @@ try {
       assert.ok(await renamed.isChecked());
       await selectActionFilter(actions, 'Open');
       assert.equal(await renamed.count(), 0);
+      await add.press('Enter');
+      await draft.fill('Synthetic lost reply');
+      await draft.press('Enter');
+      await actions.getByRole('alert').filter({ hasText: 'Save unconfirmed.' }).waitFor();
+      const operation = actions.getByRole('textbox', { name: 'Operation ID' });
+      assert.equal(await operation.inputValue(), lostActionSaveId);
+      assert.ok(await operation.evaluate(el => el.readOnly && el.getBoundingClientRect().right <= window.innerWidth));
+      const reloadActions = actions.getByRole('button', { name: 'Reload actions' });
+      await reloadActions.focus();
+      await page.keyboard.press('Shift+Tab');
+      assert.ok(await operation.evaluate(el => el.matches(':focus') && el.selectionStart === 0 && el.selectionEnd === el.value.length));
+      await page.screenshot({ path: join(artifacts, `action-save-unconfirmed-${width}.png`) });
+      await reloadActions.press('Enter');
+      await reloadActions.waitFor({ state: 'detached' });
+      assert.equal(await operation.inputValue(), lostActionSaveId);
+      await draft.press('Escape');
       const threads = nav.getByRole('region', { name: 'Threads', exact: true });
       const toggleThreads = threads.getByRole('button', { name: 'Threads', exact: true });
       const newThreadName = `New thread for ${title}`;

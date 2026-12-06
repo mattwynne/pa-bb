@@ -685,3 +685,54 @@ test('Inbox Zero reads complete rule evidence and appends decisions only against
   assert.deepEqual(await call('inboxZeroAppendDecision', { ...append, operationId: stale }), { operationId: stale, outcome: 'not_saved' });
   assert.equal(await readFile(join(f.directory, target.path), 'utf8'), before + '\n' + append.text + '\n');
 });
+
+test('GTD can inspect durable action save stages without reading or settling the note', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const target = { vaultId: 'one', path: 'sentinel-private-action.md', heading: 'TODO' };
+  const path = join(f.directory, target.path);
+  const original = '## TODO\n\n- [ ] sentinel-private-text\n';
+  await writeFile(path, original);
+  const edit = (operationId: string, expectedHash: string, marker: string) => f.harness.behavior.callRpc('writeNoteSection', {
+    ...target, operationId, expectedHash, text: `- [${marker}] sentinel-private-text\n`,
+  }, gtd);
+  const inspect = (operationId: string) => f.harness.behavior.callRpc('actionSaveReceipt', { operationId }, gtd);
+  const rejectedId = randomUUID();
+  assert.deepEqual(await edit(rejectedId, 'f'.repeat(64), '/'),
+    { operationId: rejectedId, outcome: 'not_saved', reason: 'changed' });
+  assert.equal(await readFile(path, 'utf8'), original);
+  assert.deepEqual(await inspect(rejectedId), { receipt: null, coverage: 'available' });
+  const savedId = randomUUID();
+  assert.deepEqual(await edit(savedId, hash(original), '/'), { operationId: savedId, outcome: 'saved_locally_pending_sync' });
+  const saved = await inspect(savedId);
+  assert.deepEqual(saved, { receipt: { source: 'obsidian_ledger', stage: 'terminal_receipt',
+    outcome: 'saved_locally_pending_sync', at: (saved as any).receipt.at }, coverage: 'available' });
+
+  const interruptedId = randomUUID();
+  const current = await readFile(path, 'utf8');
+  f.controls.failFinish = true;
+  assert.deepEqual(await edit(interruptedId, hash(current), 'x'), { operationId: interruptedId, outcome: 'uncertain' });
+  assert.match(await readFile(path, 'utf8'), /- \[x\] sentinel-private-text/);
+  f.controls.failFinish = false;
+  f.calls.length = 0;
+  const interrupted = await inspect(interruptedId);
+  assert.deepEqual(interrupted, { receipt: { source: 'obsidian_ledger', stage: 'publication_dispatched',
+    outcome: 'uncertain', at: (interrupted as any).receipt.at }, coverage: 'available' });
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(await inspect(interruptedId), interrupted);
+  const recovery = await f.tool('recover_receipts', { request: { action: 'inspect', operationId: interruptedId } });
+  assert.equal(recovery.status, 'unresolved');
+  assert.deepEqual(recovery.checks, ['publication']);
+  const proof = await f.tool('recover_receipts', { request: { action: 'check', operationId: interruptedId, check: 'publication' } });
+  assert.equal(proof.status, 'proven');
+  assert.equal(proof.outcome, 'applied');
+  assert.deepEqual(await inspect(interruptedId), interrupted);
+  const legacy = await inspect(f.legacyReceipts[0].operationId) as any;
+  assert.equal(legacy.receipt.source, 'icloud_receipt');
+  assert.equal(legacy.receipt.outcome, 'saved_locally_pending_sync');
+  await assert.rejects(() => f.harness.behavior.callRpc('actionSaveReceipt', { operationId: savedId }), /Only GTD/);
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, new RegExp(`Obsidian action_save prepare conflict operationId=${rejectedId}`));
+  assert.match(logs, new RegExp(`Obsidian action_save commit uncertain operationId=${interruptedId}`));
+  assert.doesNotMatch(JSON.stringify([saved, interrupted, legacy, logs]), /sentinel-private/);
+});
