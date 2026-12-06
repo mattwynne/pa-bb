@@ -45,13 +45,33 @@
 .deck h2:focus-visible { outline: 2px solid var(--ring); outline-offset: 6px; border-radius: 4px; }
 .deck-conversation { display: grid; gap: 14px; min-width: 0; overflow-wrap: anywhere; }
 .deck-card { border: 1px solid var(--border); border-radius: 10px; padding: clamp(12px, 4vw, 24px); background: var(--card); }
+.deck-email { display: grid; gap: 10px; }
+.deck-email > a { justify-self: start; }
+.deck-email-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .deck-sender { display: flex; align-items: center; gap: 9px; }
 .deck-sender > span:last-child, .deck-check > span, .deck-check-content, .deck-check-details { display: grid; }
 .deck-avatar { display: grid; place-items: center; flex: 0 0 36px; height: 36px; background: var(--muted); border-radius: 50%; font-weight: 650; overflow: hidden; }
 .deck-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.deck-received { font-size: .875rem; }
+.deck-received strong { color: var(--foreground); font-size: 1rem; font-weight: 650; }
+.deck-received time > span { white-space: nowrap; }
+.deck-email-quote { display: grid; gap: 4px; }
+.deck-email-quote h3 { font-size: .875rem; }
+.deck-other-emails ul { list-style: none; padding: 0; }
+.deck-other-emails li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px;
+  border-top: 1px solid var(--border); padding: 6px 0; }
 .deck blockquote { border-inline-start: 2px solid var(--border); padding-inline-start: 10px; }
 .deck-draft, .deck-excerpt { white-space: pre-wrap; }
-.deck .deck-markdown { font-size: inherit; }
+.deck-advice { display: grid; gap: 8px; min-width: 0; padding: 10px 12px;
+  border-inline-start: 3px solid var(--timeline-accent, var(--primary)); border-radius: 6px;
+  background: color-mix(in srgb, var(--timeline-accent, var(--primary)) 10%, var(--card)); color: var(--foreground); }
+.deck-advice > h3 { font-size: .9375rem; }
+.deck-markdown { display: grid; gap: 8px; min-width: 0; }
+.deck-markdown :is(ul, ol) { margin: 0; padding-inline-start: 1.4em; }
+.deck-markdown ul { list-style: disc; }
+.deck-markdown ol { list-style: decimal; }
+.deck-markdown :is(pre, table) { overflow: auto; max-width: 100%; }
+.deck-markdown table { display: block; }
 .deck-mentions { display: flex; flex-wrap: wrap; gap: 7px; }
 .deck a.deck-mention { color: var(--foreground); text-decoration: none; background: var(--muted); border-color: var(--border); }
 .deck a.deck-mention:hover { background: var(--accent); }

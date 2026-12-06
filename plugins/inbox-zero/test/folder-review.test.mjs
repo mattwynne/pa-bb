@@ -157,6 +157,16 @@ test('one oldest-first review accounts for every starting conversation and check
     await h.ready();
     const session = h.view();
     assert.equal(session.current, id);
+    if (id === 'T1') {
+      const reviewed = session.conversations.find(row => row.conversationId === id);
+      assert.equal(reviewed.mail.message.id, 'M51');
+      assert.deepEqual(reviewed.card.otherMessages, [
+        { id: 'M1', subject: supplier, receivedAt: date },
+        { id: 'M26', subject: 'Message 26', receivedAt: date },
+      ]);
+      assert.deepEqual(deckRpc.deckRead.output.parse(h.deck.view()).session.conversations
+        .find(row => row.conversationId === id).card.otherMessages, reviewed.card.otherMessages);
+    }
     assert.ok(session.conversations.filter(row => ['screening', 'preparing', 'ready'].includes(row.status)).length <= 3);
     const request = h.decision();
     const accepted = await h.deck.submit(request);

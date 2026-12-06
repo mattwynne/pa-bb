@@ -291,12 +291,19 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
     if (session.conversations.some(item => item.status === 'applying' || activeFollowUp(item))) activity.push('applying');
     const current = currentOf(session);
+    const skimById = new Map(session.discovery.skim?.map(row => [row.emailId, row]));
     const conversations: Row[] = session.conversations.map(item => {
       const lane = laneFor(item, current);
       const attention = lane ? attentionFor(item) : undefined;
       const work = item.apply ? item.apply.resumeArchive ? 'archive' : item.apply.started ? 'running' : 'queued' :
         activeFollowUp(item) ? 'follow_up' : undefined;
       const recheckKey = session.phase !== 'switching' ? preparationRecheckKey(item) : undefined;
+      // The displayed original already has its own verified date. Use the existing mailbox skim for the rest.
+      const otherMessages = item.status === 'ready' ? item.emailIds.flatMap(id => {
+        const metadata = skimById.get(id);
+        if (id === item.source?.mail.message.id || metadata?.conversationId !== item.conversationId) return [];
+        return [{ id, subject: metadata.subject, receivedAt: metadata.receivedAt }];
+      }).sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt)) : [];
       return {
         conversationId: item.conversationId, subject: item.subject, status: lane === 'applying' && !attention ? 'applying' : item.status, emailCount: item.emailIds.length,
         lane, ...(work ? { work } : {}), ...(attention ? { attention } : {}),
@@ -305,6 +312,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         ...(item.source ? { mail: item.source.mail } : {}),
         ...(item.revision && item.items && item.proposal && item.status === 'ready' ? { revision: item.revision, card: {
           context: item.proposal.context,
+          ...(otherMessages.length ? { otherMessages } : {}),
           ...(item.proposal.excerpt ? { excerpt: item.proposal.excerpt } : {}),
           ...(item.proposal.sender ? { sender: item.proposal.sender } : {}),
           ...(item.proposal.area ? { area: item.proposal.area } : {}),

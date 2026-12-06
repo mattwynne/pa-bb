@@ -75,13 +75,13 @@ async function checkStates({ page, base, artifacts }) {
   const rpc = method => '**/api/v1/plugins/inbox-zero/rpc/' + method;
   const status = page.locator('.deck-activity');
   const id = randomUUID();
-  const mail = (subject, extra = {}) => ({ message: { id: 'M' + subject.length, subject, receivedAt: '2026-12-04T17:00:00Z',
+  const mail = (subject, extra = {}) => ({ message: { id: 'M' + subject.length, subject, receivedAt: extra.receivedAt ?? '2026-12-04T17:00:00Z',
     url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=12345678' }, sender: extra.sender ?? 'news@club.example' });
   const row = (conversationId, subject, rest) => ({ conversationId, subject, emailCount: 1, ...rest });
   const item = (index, type, label, detail, rest = {}) => ({ id: 'i' + index, type, label, detail, recommended: true, available: true, ...rest });
   const cards = {
     newsletter: row('Ta', 'Club news: December', { status: 'ready', revision: randomUUID(), mail: mail('Club news: December'),
-      card: { context: 'A monthly newsletter you have never opened. The list offers one-click unsubscribe.',
+      card: { context: 'A monthly newsletter you have never opened.\nThe list offers one-click unsubscribe.\n\nNo reply is needed.',
         excerpt: 'December news: the winter social, new route maps and the AGM date.', items: [
         item(0, 'unsubscribe', 'Unsubscribe', 'Club news · One-click unsubscribe')] } }),
     trip: row('Tb', 'Museum trip moved to 11:00', { status: 'ready', revision: randomUUID(),
@@ -106,6 +106,14 @@ async function checkStates({ page, base, artifacts }) {
           item(0, 'action', 'Add GTD action', 'Pick two Saturdays on the allotment rota · In ' + project.title + ' · Due 2026-12-11', { action: {
             text: 'Pick two Saturdays on the allotment rota and tell [[People/Sam Unknown|Sam]]', contextColors: {}, target: project,
             newProject: 'Allotment spring season', due: '2026-12-11', people: [] } })] } }),
+    venue: row('Te', 'Venue hold for December', { status: 'ready', revision: randomUUID(), emailCount: 2,
+      mail: mail('Venue hold for December', { receivedAt: '2026-12-05T06:30:00Z' }),
+      card: { excerpt: 'We can hold the hall until 5 pm on Monday.',
+        context: 'Reply by **5 pm on Monday, Dec 7** to keep the venue hold.\n\n' +
+          '- [Confirm the deposit with the treasurer.](javascript:example)\n' +
+          '- Check the [venue booking note](https://example.com/venue). ' +
+          '<img src="https://example.com/raw-image"> ![Tracking](https://example.com/markdown-image)',
+        otherMessages: [{ id: 'MvenueEarlier', subject: 'Venue hire enquiry', receivedAt: '2026-12-03T14:45:00Z' }], items: [] } }),
   };
   const session = (rest = {}) => ({ id, mailbox: { accountId: fixtures.account, mailboxId: 'screener' }, folder: 'Screener', phase: 'active',
     current: null, attentionCount: 0, counts: { total: 12, finished: 4, automatic: 2, moved: 0, complete: true }, discovery: 'verified', activity: [],
@@ -124,10 +132,12 @@ async function checkStates({ page, base, artifacts }) {
   await page.route(rpc('deckRead'), respond);
   // A remount in a clear state checks for new mail; keep that in the mocked review.
   await page.route(rpc('deckStart'), respond);
-  const shot = async (name, narrow = true) => {
+  const shot = async (name, narrow = true, visible) => {
     if (narrow) await page.setViewportSize({ width: 390, height: 844 });
+    await visible?.waitFor();
     await page.screenshot({ path: join(artifacts, name + (narrow ? '-narrow' : '-desktop') + '.png'), fullPage: false });
     await page.setViewportSize({ width: 1280, height: 960 });
+    await visible?.waitFor();
   };
   try {
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
@@ -142,10 +152,10 @@ async function checkStates({ page, base, artifacts }) {
       await status.filter({ hasText: name === 'trip' ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.' }).waitFor();
       await page.getByText('4 of 12 · 7 auto-archived', { exact: true }).waitFor();
       const apply = page.locator('.deck button.deck-primary').filter({ hasText: name === 'trip'
-        ? /^Apply 3 items and archive$/ : /^Apply 1 item and archive$/ });
+        ? /^Apply 3 items and archive$/ : name === 'venue' ? /^Archive 2 emails$/ : /^Apply 1 item and archive$/ });
       await apply.waitFor();
       assert.ok(await page.getByRole('button', { name: 'Skip', exact: true }).isVisible());
-      await shot('card-' + name);
+      await shot('card-' + name, true, apply);
       if (name === 'trip') {
         const row = page.locator('.deck-check').filter({ hasText: 'Add GTD action' });
         for (const width of [1280, 390]) {
@@ -161,8 +171,69 @@ async function checkStates({ page, base, artifacts }) {
         assert.equal(await row.getByRole('list', { name: 'People' }).count(), 0, 'unknown people stay plain text');
         await row.getByText('(or Allotment spring season if created)').waitFor();
       }
+      if (name === 'newsletter') {
+        const advice = page.getByRole('region', { name: 'Agent advice' });
+        assert.equal(await advice.locator('p').count(), 2);
+        assert.equal(await advice.locator('br').count(), 1);
+      }
+      if (name === 'venue') {
+        const advice = page.getByRole('region', { name: 'Agent advice' });
+        const original = page.getByRole('region', { name: 'Current email' });
+        const received = original.locator('.deck-email-header time');
+        assert.equal(await received.getAttribute('datetime'), '2026-12-05T06:30:00Z');
+        assert.match(await received.innerText(), /^Dec 4, 2026 · 11:30 p\.m\. Vancouver time$/);
+        await original.getByRole('heading', { name: 'Email excerpt' }).waitFor();
+        assert.equal(await advice.locator('.deck-excerpt').count(), 0);
+        assert.equal(await advice.locator('p').first().innerText(), 'Reply by 5 pm on Monday, Dec 7 to keep the venue hold.');
+        assert.equal(await advice.locator('strong').innerText(), '5 pm on Monday, Dec 7');
+        assert.equal(await advice.getByRole('listitem').count(), 2);
+        assert.equal(await advice.getByRole('link', { name: 'venue booking note' }).getAttribute('href'), 'https://example.com/venue');
+        assert.equal(await advice.getByRole('link').count(), 1);
+        await advice.getByText('Confirm the deposit with the treasurer.', { exact: true }).waitFor();
+        assert.equal(await advice.locator('img').count(), 0);
+        const others = original.locator('summary').filter({ hasText: 'Other reviewed emails (1)' });
+        await others.press('Enter');
+        assert.equal(await others.evaluate(node => node.matches(':focus-visible')), true);
+        const earlier = original.getByRole('listitem').filter({ hasText: 'Venue hire enquiry' });
+        await earlier.getByText('Dec 3, 2026', { exact: true }).waitFor();
+        assert.equal(await earlier.locator('time').getAttribute('datetime'), '2026-12-03T14:45:00Z');
+        for (const [width, colorScheme] of [[1280, 'light'], [390, 'light'], [390, 'dark'], [320, 'dark']]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.emulateMedia({ colorScheme });
+          await page.waitForFunction(dark => document.documentElement.classList.contains('dark') === dark, colorScheme === 'dark');
+          await advice.waitFor();
+          if (!await earlier.isVisible()) await others.press('Enter');
+          await earlier.waitFor();
+          const appearance = await advice.evaluate(node => {
+            const style = getComputedStyle(node);
+            const context = document.createElement('canvas').getContext('2d');
+            const channels = color => {
+              context.fillStyle = color;
+              context.fillRect(0, 0, 1, 1);
+              return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+            };
+            const luminance = color => {
+              const rgb = channels(color).map(value => value / 255)
+                .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+              return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            };
+            const background = luminance(style.backgroundColor);
+            const foreground = luminance(style.color);
+            const accent = channels(style.borderInlineStartColor);
+            return { contrast: (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05),
+              tinted: background !== luminance(getComputedStyle(node.closest('.deck-card')).backgroundColor),
+              colored: Math.max(...accent) - Math.min(...accent) >= 15,
+              fits: node.closest('.deck').scrollWidth <= node.closest('.deck').clientWidth };
+          });
+          assert.ok(appearance.contrast >= 4.5, `Advice contrast at ${width}px in ${colorScheme}: ${appearance.contrast}`);
+          assert.ok(appearance.tinted && appearance.colored && appearance.fits);
+          await page.screenshot({ path: join(artifacts, `card-venue-${colorScheme}-${width}.png`) });
+        }
+        await page.emulateMedia({ colorScheme: 'light' });
+        await page.setViewportSize({ width: 1280, height: 960 });
+      }
       if (name === 'trip') {
-        await shot('card-trip', false);
+        await shot('card-trip', false, apply);
         const contact = page.getByRole('checkbox', { name: 'Add sender to Fastmail Contacts' });
         assert.ok(await contact.isDisabled());
         await page.getByText('The sender is already a Fastmail contact.').waitFor();

@@ -100,7 +100,7 @@ export type ItemType = ChecklistItem['type'];
 export const executionOrder: ItemType[] = ['project', 'action', 'draft', 'correspondence', 'contact', 'contact_address', 'route', 'event', 'invitation', 'unsubscribe', 'custom'];
 
 export const proposal = z.strictObject({
-  context: instruction.max(1100),
+  context: instruction.max(1100).describe('Agent advice in simple Markdown. Lead with what the owner needs to do or know. Use short paragraphs or bullets for material dependencies and uncertainty.'),
   excerpt: z.string().trim().min(1).max(600).optional()
     .describe('A short verbatim quote of the most relevant lines of the sender’s message. Skip forward headers, signatures and quoted history.'),
   sender: z.strictObject({ address: z.email().max(320), name: singleLine.optional(),
@@ -125,6 +125,7 @@ export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'bo
 const message = z.object({
   id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }),
 });
+const messageDate = message.pick({ id: true, subject: true, receivedAt: true });
 /** Card metadata. The quote comes from the preparing agent's excerpt. */
 export const mailCard = z.object({ message, sender: z.email().optional() });
 export const replyContext = z.object({
@@ -178,6 +179,7 @@ const row = z.object({
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
   mail: mailCard.optional(), revision: id.optional(),
   card: z.object({ context: z.string(), excerpt: z.string().optional(), sender: proposal.shape.sender, area: areaTarget.optional(), project: projectTarget.optional(),
+    otherMessages: z.array(messageDate).optional(),
     items: z.array(preparedItem), replies: replyContext.optional() }).optional(),
   refresh: z.discriminatedUnion('status', [
     z.object({ status: z.literal('working') }),

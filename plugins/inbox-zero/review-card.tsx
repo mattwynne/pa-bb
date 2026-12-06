@@ -1,11 +1,15 @@
 import React, { useId, useState } from 'react';
 import {
   experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon,
-  Markdown, ThreadChat, UrlLink,
+  ThreadChat, UrlLink,
 } from '@get-bb/plugin-sdk/app';
+import Markdown from 'react-markdown';
+import remarkBreaks from 'remark-breaks';
+import remarkGfm from 'remark-gfm';
 import type { z } from 'zod';
 import { ActionText } from 'bb-plugin-gtd/action-text';
 import type { ActionDisplay, deckRpc, gtdTarget } from './deck-contract.ts';
+import { shortVancouverDate, shortVancouverTime } from './vancouver.ts';
 
 export type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['conversations'][number];
 type Card = NonNullable<Row['card']>;
@@ -37,13 +41,59 @@ function Sender({ mail, sender }: { mail: NonNullable<Row['mail']>; sender: Card
   </div>;
 }
 
+function ReceivedDate({ receivedAt }: { receivedAt: string }) {
+  const at = Date.parse(receivedAt);
+  return <div className="deck-received">
+    <span className="deck-muted">Received</span>{' '}
+    <time dateTime={receivedAt}>
+      <strong>{shortVancouverDate(at, true)}</strong>{' '}
+      <span className="deck-muted">· {shortVancouverTime(at)} Vancouver time</span>
+    </time>
+  </div>;
+}
+
 /** Sender, the agent's quote of the relevant lines, and the original. Review does not read the body itself. */
-export function Email({ mail, sender, excerpt }: { mail: NonNullable<Row['mail']>; sender?: Card['sender']; excerpt?: string }) {
-  return <>
-    <Sender mail={mail} sender={sender} />
-    {excerpt && <blockquote className="deck-excerpt">{excerpt}</blockquote>}
+function Email({ mail, sender, excerpt, otherMessages }: { mail: NonNullable<Row['mail']>; sender?: Card['sender'];
+  excerpt?: string; otherMessages?: Card['otherMessages'] }) {
+  return <div className="deck-email">
+    <div className="deck-email-header">
+      <Sender mail={mail} sender={sender} />
+      <ReceivedDate receivedAt={mail.message.receivedAt} />
+    </div>
+    {excerpt && <div className="deck-email-quote">
+      <h3>Email excerpt</h3>
+      <blockquote className="deck-excerpt">{excerpt}</blockquote>
+    </div>}
     <UrlLink href={mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
-  </>;
+    {otherMessages && otherMessages.length > 0 && <details className="deck-other-emails">
+      <summary>Other reviewed emails ({otherMessages.length})</summary>
+      <ul>{otherMessages.map(message => <li key={message.id}>
+        <bdi>{message.subject || '(No subject)'}</bdi>
+        <ReceivedDate receivedAt={message.receivedAt} />
+      </li>)}</ul>
+    </details>}
+  </div>;
+}
+
+const adviceLinks = (url: string) => /[\x00-\x20\\]/.test(url) ? undefined
+  : /^(?:https?:\/\/|\/(?!\/))/i.test(url) ? url : undefined;
+
+function AgentAdvice({ card }: { card: Card }) {
+  const heading = useId();
+  return <section className="deck-advice" aria-labelledby={heading}>
+    <h3 id={heading}>Agent advice</h3>
+    <div className="deck-markdown">
+      <Markdown skipHtml disallowedElements={['img', 'input']} remarkPlugins={[remarkGfm, remarkBreaks]}
+        urlTransform={adviceLinks} components={{ a: ({ href, children }) => href
+          ? <UrlLink href={href}>{children}</UrlLink> : <>{children}</> }}>
+        {card.context}
+      </Markdown>
+    </div>
+    {(card.area || card.project) && <div className="deck-mentions" aria-label="GTD" role="group">
+      {card.area && <GtdMention target={card.area} />}
+      {card.project && <GtdMention target={card.project} />}
+    </div>}
+  </section>;
 }
 
 function ChecklistRow({ item, checked, disabled, onChange }: { item: Item; checked: boolean; disabled: boolean; onChange: () => void }) {
@@ -112,12 +162,8 @@ export function ReviewCard({ row, selected, select, busy, apply, skip, refresh }
     ...(card.replies?.drafts ?? []).map(message => ({ message, label: 'Existing draft' })),
   ];
   return <>
-    <Email mail={row.mail} sender={card.sender} excerpt={card.excerpt} />
-    {(card.area || card.project) && <div className="deck-mentions" aria-label="GTD" role="group">
-      {card.area && <GtdMention target={card.area} />}
-      {card.project && <GtdMention target={card.project} />}
-    </div>}
-    <Markdown className="deck-markdown" content={card.context} />
+    <Email mail={row.mail} sender={card.sender} excerpt={card.excerpt} otherMessages={card.otherMessages} />
+    <AgentAdvice card={card} />
     {replies.length > 0 && <ul aria-label="Related Fastmail replies and drafts">
       {replies.map(({ message, label }) => <li key={message.id}>
         <UrlLink href={message.url} target="_blank" rel="noreferrer">{label}: <bdi>{message.subject || '(No subject)'}</bdi></UrlLink>
