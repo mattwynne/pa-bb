@@ -5,6 +5,7 @@ import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } f
 import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof, inboxZeroContactAddress, applyInboxZeroContactAddress } from './inbox-zero-commands.js';
 import { createConfiguredService } from './contact-groups.js';
 import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
+import { replyDraftContract, replyDrafts } from './reply-drafts.js';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract, type ArchiveDateStatus } from './contract.js';
@@ -289,26 +290,50 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       throw new Error(failure + ' Check the configured mail connection and exact folder.');
     }
   }
-  async function verifyInboxZeroMcp(token: string | undefined, input: { accountId: string; emailId: string }, signal: AbortSignal) {
+  async function verifyMcpAnchor(token: string | undefined, input: { accountId: string; emailId: string }, signal: AbortSignal) {
     await connection.rotateIfAged();
     const revision = connection.revision;
     const ensureCurrent = () => {
       signal.throwIfAborted();
       if (!connection.ready || connection.revision !== revision)
-        throw new EmailUrlError('inbox_zero_mcp', 'connection_changed');
+        throw new EmailUrlError('mail_mcp', 'connection_changed');
     };
     const local = new EmailUrlSources();
     const email = await connection.callByName('read_email', { id: input.emailId }, signal);
     local.observe('read_email', { id: input.emailId }, email, revision);
     const verified = await resolveEmailUrl(token, { emailId: input.emailId }, local.get(input.emailId, revision),
       { fetch: jmapFetch, signal, ensureCurrent });
-    if (verified.accountId !== input.accountId) throw new EmailUrlError('inbox_zero_mcp', 'account_mismatch');
+    if (verified.accountId !== input.accountId) throw new EmailUrlError('mail_mcp', 'account_mismatch');
     return { verified, ensureCurrent };
   }
+  const durableDrafts = replyDrafts(bb, connection, async (input, requestSignal) => {
+    const signal = AbortSignal.any([requestSignal, lifetime.signal, configuration.signal, AbortSignal.timeout(30_000)]);
+    const { jmapApiToken } = await settings.get();
+    return {
+      signal,
+      reply: await inboxZeroReply(jmapApiToken, jmapFetch ?? fetch, signal, input),
+      bind: async () => (await verifyMcpAnchor(jmapApiToken, input, signal)).ensureCurrent,
+    };
+  }, diagnose);
+  function draftCaller(context: ArchiveContext) {
+    const caller = context.experimental_caller;
+    if (caller.kind !== 'plugin' || !caller.pluginId) {
+      throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only BB plugins can submit or inspect draft commands.' });
+    }
+    return caller.pluginId;
+  }
+  bb.rpc.register(replyDraftContract, {
+    prepareReplyDraft: (input, context) => {
+      draftCaller(context);
+      return durableDrafts.prepare(input, context.experimental_signal ?? lifetime.signal);
+    },
+    saveReplyDraft: (input, context) => durableDrafts.save(draftCaller(context), input),
+    inspectReplyDraft: ({ requestId }, context) => durableDrafts.inspect(draftCaller(context), requestId),
+  }, { experimental_discoverable: false });
   async function calendarBinding(context: ArchiveContext, input: { accountId: string; emailId: string },
     read: (call: Parameters<typeof inboxZeroCalendarSearch>[0]) => ReturnType<typeof inboxZeroCalendarSearch>) {
     return inboxZeroAccess(context, 'inbox_zero_calendar', async (_mail, token, signal) => {
-      const { verified, ensureCurrent } = await verifyInboxZeroMcp(token, input, signal);
+      const { verified, ensureCurrent } = await verifyMcpAnchor(token, input, signal);
       const result = await read(async (operation, args) => {
         ensureCurrent();
         const reply = await connection.callByName(operation, args, signal);
@@ -330,7 +355,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     run: (bound: { signal: AbortSignal; mail: ReturnType<typeof inboxZeroMail>;
       call: (name: string, args: Record<string, unknown>) => Promise<unknown>; capabilities: Set<string> }) => Promise<T>) {
     return inboxZeroAccess(context, stage, async (mail, token, signal) => {
-      const { ensureCurrent } = await verifyInboxZeroMcp(token, input, signal);
+      const { ensureCurrent } = await verifyMcpAnchor(token, input, signal);
       const capabilities = new Set<string>(connection.list().map((tool: { name: string }) => tool.name));
       const call = async (name: string, args: Record<string, unknown>) => {
         ensureCurrent();
@@ -402,7 +427,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         try {
           const reply = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
           if (reply.source.identity !== identity) throw new EmailUrlError('inbox_zero_reply', 'identity_changed');
-          const { ensureCurrent } = await verifyInboxZeroMcp(token, input, signal);
+          const { ensureCurrent } = await verifyMcpAnchor(token, input, signal);
           const current = await reply.trace(reply.source.receivedAt);
           if (current.drafts.length || current.sent.length || current.incomplete) {
             return { confirmedDraftId: null, outcome: 'not_dispatched' as const };
@@ -673,7 +698,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     unsubscribeMessage: (input, context) => unsubscribeAccess(context, 'read', (token, options) => fastmailUnsubscribeMessage(token, {
       ...options, diagnose,
       verifyMcpAlias: connection.ready ? async ({ accountId, emailId, inboxId, alias }, signal) => {
-        const { ensureCurrent } = await verifyInboxZeroMcp(token, { accountId, emailId }, signal).catch(error =>
+        const { ensureCurrent } = await verifyMcpAnchor(token, { accountId, emailId }, signal).catch(error =>
           attachmentFail('unsubscribe_mcp_identity', error instanceof EmailUrlError ? error.category : 'message_unavailable'));
         const call = async (method: 'list_labels' | 'list_identities') => {
           ensureCurrent();
@@ -715,6 +740,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   if (store.get().tokens) {
     try { await connection.open(); } catch { bb.log.warn('Fastmail reconnect unavailable'); }
   }
+  void durableDrafts.wake();
 }
 
 export default plugin;

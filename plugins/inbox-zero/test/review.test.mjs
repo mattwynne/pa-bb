@@ -892,11 +892,12 @@ async function customReview(t, validateCustom, f = fixture()) {
   const preparationPrompts = [];
   const host = { busy: true, pending: [], archive: async () => 'archived' };
   const diagnostics = [];
-  const deck = decisionDeck({
+  const store = {
     held: history.held, completeDetached: history.completeDetached,
     read: () => structuredClone(state),
     save(next) { history.record(state.session, next.session); state = structuredClone(next); },
-  }, {
+  };
+  const ports = {
     review: f.review, diagnose: (...fields) => diagnostics.push(fields), validateCustom,
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
     page: async () => ({ status: 'page', state: 'fixture', total: 1, rows }),
@@ -912,7 +913,8 @@ async function customReview(t, validateCustom, f = fixture()) {
       else await host.onSend?.(threadId, prompt);
     },
     archive: (...args) => host.archive(...args),
-  });
+  };
+  let deck = decisionDeck(store, ports);
   t.after(async () => { await deck.dispose(); db.close(); });
   const view = () => deckRpc.deckRead.output.parse(deck.view()).session;
   const until = async (condition, interval = 0) => {
@@ -927,6 +929,7 @@ async function customReview(t, validateCustom, f = fixture()) {
   const sessionId = view().id;
   const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
   return { f, deck, history, handoffs, host, diagnostics, preparationPrompts, view, until, sessionId,
+    async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
     makeLegacyPending() { delete state.session.conversations[0].followUps; },
     makeLegacy() {
       const result = state.session.conversations[0].result;
@@ -941,6 +944,102 @@ async function customReview(t, validateCustom, f = fixture()) {
     read: args => history.read(historyInput.parse({ sessionId, ...args })),
   };
 }
+
+test('explicit Cc resumes the approved commands through lost replies and restart', async t => {
+  const f = fixture();
+  const from = 'organizer@example.org';
+  const cc = ['coordinator@example.org'];
+  const value = { ...draft, cc };
+  const envelope = { mode: 'explicit_cc', from, to: [f.outcomes.sender], cc };
+  const proof = digest(envelope);
+  const draftAttempts = [], editAttempts = [];
+  let acceptedDraft, acceptedEdit, canAcknowledge = false, archived = false;
+  f.extra.prepareReplyDraft = () => ({ state: 'ready', envelope, proof });
+  f.extra.saveReplyDraft = input => {
+    draftAttempts.push(input);
+    if (acceptedDraft) { assert.deepEqual(input, acceptedDraft); return 'accepted'; }
+    acceptedDraft = input;
+    f.operations.push(['saveReplyDraft', input]);
+    throw new Error('synthetic draft acceptance response lost');
+  };
+  f.extra.inspectReplyDraft = ({ requestId }) => {
+    assert.equal(requestId, acceptedDraft.requestId);
+    const saved = f.original('Mdraft');
+    if (!f.messages.some(row => row.id === saved.id)) f.messages.push({ ...saved, text: value.body });
+    return { state: 'confirmed', draft: { emailId: saved.id, threadId: 'T1', url: saved.url } };
+  };
+  f.extra.changeAction = input => {
+    editAttempts.push(input);
+    if (!acceptedEdit) {
+      acceptedEdit = input;
+      f.operations.push(['changeAction', input]);
+      f.notes.get(project.id)[0].status = 'in_progress';
+    }
+    assert.deepEqual(input, acceptedEdit);
+    if (!canAcknowledge) throw new Error('synthetic GTD acceptance response lost');
+    return 'accepted';
+  };
+  f.extra.archive = input => {
+    if (input.reconcile) return archived ? 'confirmed' : 'uncertain';
+    assert.equal(archived, false);
+    assert.equal(input.emailId, 'M1');
+    archived = true;
+    f.operations.push(['archive', input]);
+    throw new Error('synthetic archive response lost');
+  };
+  const review = await customReview(t, undefined, f);
+  const live = () => review.view().conversations[0];
+  const { revision } = await review.publish([action, value]);
+  const row = live().card.items.find(row => row.type === 'draft');
+  assert.deepEqual(row.draftEnvelope, envelope);
+  assert.equal(row.recommended, false);
+  assert.throws(() => review.submit(revision, [row.id]), /cannot be applied together/);
+  review.submit(revision, ['i0', row.id]);
+  await review.until(() => editAttempts.length === 3, 150);
+  assert.equal(live().lane, 'applying');
+  assert.equal(live().attention, undefined);
+  assert.equal(archived, false);
+  await review.restart();
+  canAcknowledge = true;
+  await review.until(() => live().lane === 'done', 220);
+  assert.equal(live().attention, undefined);
+  assert.equal(live().result.archiveState, 'confirmed');
+  assert.equal(live().result.items.find(item => item.type === 'draft').draft.url, f.original('Mdraft').url);
+  assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction', 'archive']);
+  assert.equal(draftAttempts.length, 2);
+  assert.equal(f.notes.get(project.id).length, 1);
+  assert.equal(f.notes.get(project.id)[0].status, 'in_progress');
+  assert.equal(f.gtdReads.includes('mutationOutcome'), false);
+  assert.deepEqual(acceptedDraft.draft, { accountId: scope.accountId, emailId: 'M1', threadId: 'T1', identity: digest('M1'),
+    mode: 'explicit_cc', from, cc, body: value.body, format: 'text' });
+  assert.equal(acceptedEdit.action.addedBy, f.operations[0][1].requestId);
+});
+
+test('explicit Cc preserves a save-before-archive approval', async () => {
+  const f = fixture();
+  const cc = ['coordinator@example.org'];
+  const envelope = { mode: 'explicit_cc', from: 'organizer@example.org', to: [f.outcomes.sender], cc };
+  const receipt = f.original('Mdraft');
+  f.extra.prepareReplyDraft = () => ({ state: 'ready', envelope, proof: digest(envelope) });
+  f.extra.saveReplyDraft = input => {
+    f.operations.push(['saveReplyDraft', input]);
+    f.messages.push({ ...receipt, text: draft.body });
+    return 'accepted';
+  };
+  f.extra.inspectReplyDraft = () => ({ state: 'confirmed', draft: { emailId: 'Mdraft', threadId: 'T1', url: receipt.url } });
+  const source = await f.review.readMail(target);
+  const rows = await f.review.prepare(target, source, card([action, { ...draft, cc, archiveAfterGtd: 'applied' }]));
+  const approval = randomUUID();
+  let progress;
+  const run = () => f.review.execute(target, source, rows, new AbortController().signal, undefined, undefined, undefined,
+    { approval, resume: progress, checkpoint: next => { progress = structuredClone(next); } });
+  f.outcomes.gtdOutcome = 'pending';
+  assert.deepEqual(await run(), { retry: true });
+  assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction']);
+  f.outcomes.gtdOutcome = 'applied';
+  assert.equal((await run()).result.status, 'done');
+  assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction', 'archive']);
+});
 
 test('existing contact address goes from an unchecked proposal through approval, read-back and archive', async t => {
   const item = { type: 'contact_address', contactId: 'C1', existingAddress: 'alex.old@example.com' };

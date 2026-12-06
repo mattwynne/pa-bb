@@ -4,6 +4,20 @@ import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-
 import plugin from '../dist/server.js';
 import { SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client';
 
+test('the reusable draft RPC is plugin-only and reports an unavailable provider without writing', async () => {
+  const host = createFakePluginHost({ pluginId: 'fastmail' });
+  try {
+    await plugin(host.bb, () => assert.fail('No live provider connection expected'), () => assert.fail('No JMAP token configured'));
+    const { callRpc } = host.harness.behavior;
+    const input = { accountId: 'u12345678', emailId: 'M1', threadId: 'T1', identity: 'a'.repeat(64),
+      mode: 'explicit_cc', cc: ['coordinator@example.org'], body: 'Synthetic reply', format: 'text' };
+    const trusted = { experimental_caller: { kind: 'plugin', pluginId: 'other-consumer' } };
+    await assert.rejects(callRpc('prepareReplyDraft', input), /Only BB plugins/);
+    assert.deepEqual(await callRpc('prepareReplyDraft', input, trusted), { state: 'unavailable' });
+    assert.deepEqual(await callRpc('inspectReplyDraft', { requestId: '38ecc3b5-a726-47b1-b068-3fa67f05f00a' }, trusted), { state: 'not_found' });
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
 // The built plugin runs against BB's host contract, but never contacts Fastmail.
 test('fresh provider resolutions select granted dynamic tools and hide provider metadata', async () => {
   const host = createFakePluginHost({ pluginId: 'fastmail', agentSkillIds: ['fastmail-jmap'] });

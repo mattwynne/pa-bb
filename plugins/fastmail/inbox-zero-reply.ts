@@ -30,6 +30,7 @@ const message = z.object({
   id, blobId: id, threadId: id, subject: z.string().max(2048).nullable(), receivedAt: z.iso.datetime(),
   mailboxIds: z.record(id, z.literal(true)), keywords: z.record(z.string(), z.literal(true)),
   messageId: headers, inReplyTo: headers, from: addresses, replyTo: addresses, to: addresses, cc: addresses,
+  bcc: addresses.optional(),
 });
 const props = Object.keys(message.shape);
 type Message = z.infer<typeof message>;
@@ -59,10 +60,10 @@ export async function inboxZeroReply(token: string | undefined, fetcher: typeof 
   const client = new Jmap(token, fetcher, signal);
   await client.open(true);
   if (client.accountId !== anchor.accountId) return invalid('account_mismatch');
-  async function messages(ids: string[]) {
+  async function messages(ids: string[], includeBcc = false) {
     if (!ids.length) return [];
     const results = z.object({ list: z.array(message).length(ids.length), notFound: z.array(id).length(0) })
-      .parse(await client.call('Email/get', { ids, properties: props }, 'inbox_zero_reply_metadata'));
+      .parse(await client.call('Email/get', { ids, properties: includeBcc ? props : props.filter(p => p !== 'bcc') }, 'inbox_zero_reply_metadata'));
     if (new Set(results.list.map(row => row.id)).size !== ids.length || !results.list.every(row => ids.includes(row.id)))
       return invalid('message_mismatch');
     return results.list;
@@ -87,16 +88,36 @@ export async function inboxZeroReply(token: string | undefined, fetcher: typeof 
     identities.has(addressOf(row.from) ?? '');
   const candidateOf = (row: Message) => ({ ...asOriginal(row, anchor.accountId), rfcId: row.messageId![0],
     copyKey: digest([anchor.accountId, row.messageId, row.inReplyTo, addressOf(row.from), recipients(row.to), recipients(row.cc), row.subject]) });
-  async function query(ref: string, since: string, folder?: string) {
+  async function query(ref: string, since: string, folder?: string, includeBcc = false) {
     const result = await client.call('Email/query', {
       filter: { header: ['In-Reply-To', ref], after: since, ...(folder ? { inMailbox: folder } : {}) }, collapseThreads: false,
       limit: 10, calculateTotal: true, sort: [{ property: 'receivedAt', isAscending: false }],
     }, 'inbox_zero_reply_query');
     const resultPage = z.object({ ids: z.array(id).max(10), total: z.number().int().nonnegative().optional() }).parse(result);
-    return { rows: await messages(resultPage.ids), incomplete: resultPage.total !== resultPage.ids.length };
+    return { rows: await messages(resultPage.ids, includeBcc), incomplete: resultPage.total !== resultPage.ids.length };
   }
   return {
     source,
+    threadId: incoming.threadId,
+    originalRecipients: { to: recipients(incoming.to), cc: recipients(incoming.cc) },
+    sendingAddresses,
+    async matchingDraft(from: string, to: string[], cc: string[], after: number, expectedId?: string) {
+      if (!draftsBox || !sentBox) return invalid('reply_folders_unavailable');
+      const page = await query(source.rfcId, source.receivedAt, draftsBox, true);
+      if (page.incomplete) return { state: 'waiting' as const };
+      const replies = page.rows.filter(row => row.threadId === incoming.threadId && row.inReplyTo?.length === 1 && row.inReplyTo[0] === source.rfcId);
+      if (!replies.length) return { state: 'waiting' as const };
+      if (replies.length !== 1) return { state: 'conflict' as const };
+      const [row] = replies;
+      const exactAddresses = (actual: z.infer<typeof addresses>, expected: string[]) =>
+        isDeepStrictEqual((actual ?? []).map(value => value.email.toLowerCase()).sort(), [...expected].sort());
+      if (expectedId && row.id !== expectedId || !archiveSafeCandidate(row) || !row.mailboxIds[draftsBox] ||
+          row.mailboxIds[sentBox] || !row.keywords.$draft || row.messageId?.length !== 1 || addressOf(row.from) !== from ||
+          row.bcc === undefined || row.bcc?.length || !exactAddresses(row.to, to) || !exactAddresses(row.cc, cc) ||
+          !expectedId && Date.parse(row.receivedAt) < Math.floor(after / 1000) * 1000)
+        return { state: 'conflict' as const };
+      return { state: 'matched' as const, draft: { emailId: row.id, threadId: row.threadId, url: asOriginal(row, anchor.accountId).url } };
+    },
     async trace(since: string, sentEmailId?: string) {
       if (!draftsBox || !sentBox) return invalid('reply_folders_unavailable');
       const [maybeDrafts, maybeSent, identities] = await Promise.all([

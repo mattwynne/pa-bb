@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { personLinks, splitContextLinks } from 'bb-plugin-gtd/action-text-parser';
-import { bodyUnavailable, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
+import { bodyUnavailable, draftEnvelope, draftReceipt, executionOrder, mailCard, mailId, type ActionDisplay, type ChecklistItem, type Proposal, type ReplyContext } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck, rpcFailure, type CorrespondenceDiagnostic } from './review-diagnostics.ts';
 import { conversation } from './folder-review.ts';
 import { completedText, correspondenceProject, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState, type RowOutcome } from './review-items.ts';
@@ -32,6 +32,14 @@ const gtdOutcome = z.enum(['pending', 'applied', 'needs_attention', 'not_found']
 const replySource = z.object({ source: z.object({ identity: hash, receivedAt: original.shape.receivedAt, correspondent: z.email() }) });
 const replyMessage = mailCard.shape.message;
 const replyTrace = z.object({ drafts: z.array(replyMessage).max(10), sent: z.array(replyMessage).max(10), incomplete: z.boolean() });
+const readyDraft = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('ready'), envelope: draftEnvelope, proof: hash }),
+  z.object({ state: z.enum(['unavailable', 'existing_reply', 'changed']) }),
+]);
+const savedDraft = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('confirmed'), draft: draftReceipt }),
+  z.object({ state: z.enum(['pending', 'needs_attention', 'not_found']) }),
+]);
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 const group = z.object({ name: z.string() });
 const contextCatalog = z.object({ source: z.string(), names: z.array(z.string()), colors: z.record(z.string(), z.string()).optional() });
@@ -43,21 +51,25 @@ type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0][
 type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 type Target = { kind: 'area' | 'project'; source: string; id: string; title: string; href: string };
 export type MailTarget = { accountId: string; mailboxId: string; conversationId: string; emailIds: string[]; anchorId: string };
-export type MailSnapshot = { mail: z.infer<typeof mailCard>; sources: z.infer<typeof source>[] };
+export type MailSnapshot = { mail: z.infer<typeof mailCard>; sources: z.infer<typeof source>[]; memberIds?: string[] };
 export type ContactProof = RouteState;
 /** A proposed row after Review's own verification. Proofs stay on the server. */
 export type PreparedItem = {
   id: string; type: ChecklistItem['type']; item: ChecklistItem; label: string; detail: string; recommended: boolean;
   available: boolean; problem?: string; proof?: string; requires?: string; preview?: string; name?: string;
-  data?: Record<string, unknown>; action?: ActionDisplay; validation?: 'verified' | 'rejected' | 'unavailable';
+  data?: Record<string, unknown>; action?: ActionDisplay; draftEnvelope?: z.infer<typeof draftEnvelope>;
+  validation?: 'verified' | 'rejected' | 'unavailable';
 };
 export type ItemResult = { id: string; label: string; type?: ChecklistItem['type']; status: 'done' | 'needs_you' | 'not_run' | 'pending';
-  sentence: string; nextStep?: string; followUpOutcome?: 'done' | 'needs_you' | 'unconfirmed'; diagnostic?: CorrespondenceDiagnostic };
+  sentence: string; nextStep?: string; followUpOutcome?: 'done' | 'needs_you' | 'unconfirmed'; diagnostic?: CorrespondenceDiagnostic;
+  draft?: z.infer<typeof draftReceipt> };
 export type ChecklistProgress = {
   items: ItemResult[];
   current?: string;
   archive?: { confirmed: number; total: number };
   gtdDelivery?: GtdDelivery;
+  archiveSource?: MailSnapshot;
+  draftRequested?: true;
 };
 export type GtdDelivery = {
   method: 'requestProjectCreation' | 'addAction' | 'changeAction';
@@ -68,9 +80,25 @@ export type ArchiveGtd = { requestId: string; rowId: string };
 export type ArchiveAction = {
   owner: { kind: 'area' | 'project'; source: string; id: string }; expected: string; status: 'todo' | 'in_progress';
 };
-export type Outcome = { changed: true } | { archiveSource?: MailSnapshot; archiveGtd?: ArchiveGtd[]; result: { status: 'done' | 'needs_you'; sentence: string; items: ItemResult[]; archiveHeld?: true; archiveState?: 'confirmed' | 'unconfirmed' | 'partial' | 'not_run' } };
+export type Outcome = { changed: true } | { retry: true } | { archiveSource?: MailSnapshot; archiveGtd?: ArchiveGtd[]; result: { status: 'done' | 'needs_you'; sentence: string; items: ItemResult[]; archiveHeld?: true; archiveState?: 'confirmed' | 'unconfirmed' | 'partial' | 'not_run' } };
+
+class RetryDelivery extends Error {}
 
 type Action = Extract<ChecklistItem, { type: 'action' }>;
+type Draft = Extract<ChecklistItem, { type: 'draft' }>;
+
+function draftInput(target: MailTarget, anchor: MailSnapshot['sources'][number], item: Draft, from = item.from) {
+  return { accountId: anchor.accountId, emailId: anchor.emailId, threadId: target.conversationId, identity: anchor.identity,
+    mode: 'explicit_cc' as const, ...(from ? { from } : {}), cc: item.cc!, body: item.body, format: 'text' as const };
+}
+
+export function replayableDraftStep(progress: ChecklistProgress | undefined, rows: PreparedItem[]) {
+  if (!progress?.current) return true;
+  const row = rows.find(row => row.id === progress.current);
+  if (!row) return false;
+  const result = progress.items.find(item => item.id === row.id);
+  return result?.status === 'done' || result?.status === 'pending' || ['action', 'draft', 'project'].includes(row.type) || Boolean(customAction(row.item));
+}
 export function gtdArchivePolicy(item: ChecklistItem) {
   if (item.type === 'project' || item.type === 'action' || item.type === 'draft')
     return item.archiveAfterGtd ?? 'applied';
@@ -153,7 +181,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', anchor.emailId);
     const card = mailCard.safeParse({ message: metadata.original, ...(metadata.sender ? { sender: metadata.sender } : {}) });
     if (!card.success) throw new ReviewCheckError('card_evidence', 'invalid_response', anchor.emailId);
-    return { sources, mail: card.data };
+    return { sources, mail: card.data, memberIds: [...members].sort() };
   }
 
   async function traceReply(read: Call, anchor: MailSnapshot['sources'][number]) {
@@ -217,7 +245,8 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         return { label: 'Add GTD action', detail: [item.title, 'In ' + item.target.title + (project ? ' (or ' + project.title + ' if created)' : ''),
           item.context && 'Context ' + item.context, item.due && 'Due ' + item.due].filter(Boolean).join(' · ') + archiveDetail(item) };
       }
-      case 'draft': return { label: 'Save reply draft', detail: item.title + ' · Fastmail Drafts · marks the action In progress' + archiveDetail(item),
+      case 'draft': return { label: item.cc ? 'Save reply draft with Cc' : 'Save reply draft', detail: item.title +
+        (item.cc ? ' · GTD marks the action In progress' : ' · Fastmail Drafts · marks the action In progress') + archiveDetail(item),
         requires: 'action', preview: item.body };
       case 'contact': {
         const name = senderName(proposal, address);
@@ -274,8 +303,17 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
             await prepareAction(row, item, read);
           }
         } else if (item.type === 'draft') {
-          const action = prepared.find(row => row.type === 'action');
-          if (!action?.available) unavailable('Needs the GTD action.');
+          if (item.cc) {
+            row.recommended = false;
+            const anchor = snapshot.sources.find(row => row.emailId === target.anchorId)!;
+            const draft = await verificationMail('prepareReplyDraft', draftInput(target, anchor, item), readyDraft);
+            if (draft.state === 'ready' && (!item.from || draft.envelope.from === item.from.toLowerCase()) &&
+                isDeepStrictEqual([...draft.envelope.cc].sort(), item.cc.map(value => value.toLowerCase()).sort())) {
+              row.draftEnvelope = draft.envelope;
+              row.proof = draft.proof;
+            } else unavailable(draft.state === 'existing_reply' ? 'A reply or draft already exists for this email.' :
+              'Fastmail could not verify the sending address and recipients.');
+          } else if (!prepared.some(row => row.type === 'action' && row.available)) unavailable('Needs the GTD action.');
           else {
             const trace = replies ?? await readReplyContext(target, snapshot);
             if (trace.sent.length) unavailable('A reply was already sent for this email.');
@@ -321,6 +359,12 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       if (!row.available) row.recommended = false;
       prepared.push(row);
     }
+    const draft = prepared.find(row => row.type === 'draft');
+    if (draft?.available && !prepared.some(row => row.type === 'action' && row.available)) {
+      draft.available = false;
+      draft.recommended = false;
+      draft.problem = 'Needs the GTD action.';
+    }
     return prepared;
   }
 
@@ -363,8 +407,11 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   }
 
   /** A saved draft changes the conversation version. Accept only that: same messages, identities and folder membership. */
-  async function afterDraft(target: MailTarget, before: MailSnapshot) {
+  async function afterDraft(target: MailTarget, before: MailSnapshot, draftId?: string) {
     const after = await readMail(target);
+    if (draftId && (!before.memberIds || before.memberIds.includes(draftId) ||
+        !isDeepStrictEqual(after.memberIds, [...before.memberIds, draftId].sort())))
+      throw new Stop('The conversation changed after the draft was saved.');
     if (isDeepStrictEqual(before.sources, after.sources)) return after;
     const { rows } = await mail('inboxZeroReviewConversation', { accountId: target.accountId, mailboxId: target.mailboxId,
       order: 'oldest', before: new Date().toISOString(), conversationId: target.conversationId }, conversation);
@@ -401,18 +448,22 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   async function execute(target: MailTarget, current: MailSnapshot, selected: PreparedItem[], signal: AbortSignal,
     handoff?: (item: Extract<ChecklistItem, { type: 'custom' }>) => Promise<void>, pendingAction?: ArchiveAction,
     approvalIsCurrent = async (expected: MailSnapshot) => isDeepStrictEqual((await readMail(target)).sources, expected.sources),
-    options?: { deferred?: boolean; approval?: string; checkpoint?: (progress: ChecklistProgress) => void }): Promise<Outcome> {
+    options?: { deferred?: boolean; approval?: string; resume?: ChecklistProgress; checkpoint?: (progress: ChecklistProgress) => void }): Promise<Outcome> {
     // Routing creates the contact too, so a selected contact row is covered by the route.
     const routing = selected.some(row => row.type === 'route');
     const ordered = executionOrder.flatMap(type => selected.filter(row => row.type === type && !(routing && type === 'contact')));
     const covered = routing ? selected.filter(row => row.type === 'contact') : [];
     const results = new Map<string, ItemResult>([...ordered, ...covered].map(row => [row.id, { id: row.id, label: row.label, type: row.type, status: 'not_run', sentence: 'Not run.' }]));
+    const explicit = ordered.find(row => row.draftEnvelope);
+    const durable = Boolean(explicit);
+    const resume = durable ? options?.resume : undefined;
+    for (const result of resume?.items ?? []) results.set(result.id, result);
     const done = (row: PreparedItem, sentence: string) => results.set(row.id, { id: row.id, label: row.label, type: row.type, status: 'done', sentence });
     const anchor = current.sources.find(row => row.emailId === target.anchorId)!;
     const replyAnchor = { accountId: anchor.accountId, emailId: anchor.emailId };
     // A conditional write that reports a change before anything was confirmed re-prepares the card.
-    const nothingWritten = () => ![...results.values()].some(entry => entry.status === 'done' || entry.status === 'pending');
-    let archiveSource = current;
+    const nothingWritten = () => ![...results.values()].some(entry => entry.status === 'done' || entry.status === 'pending' || entry.draft);
+    let archiveSource = resume?.archiveSource ?? current;
     let owner: { kind: 'area' | 'project'; source: string; id: string } | undefined;
     let projectRequest: string | undefined;
     let actionRequest: string | undefined;
@@ -424,43 +475,101 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
     const write = async <T>(work: () => Promise<T>) => { signal.throwIfAborted(); return work(); };
     let active: PreparedItem | undefined;
     let archiveHeld = false;
-    let archived = 0;
+    let archived = resume?.archive?.confirmed ?? 0;
+    let draftRequested = resume?.draftRequested;
     const checkpoint = () => options?.checkpoint?.({ items: [...results.values()], current: active?.id,
       ...(gtdDelivery ? { gtdDelivery } : {}),
+      ...(durable ? { archiveSource } : {}),
+      ...(draftRequested ? { draftRequested } : {}),
       ...(stage === 'archive' ? { archive: { confirmed: archived, total: archiveSource.sources.length } } : {}) });
-    const submitGtd = async (row: PreparedItem, item: { archiveAfterGtd?: 'accepted' | 'applied' }, delivery: GtdDelivery) => {
+    const rememberGtd = (row: PreparedItem, requestId: string) => {
+      const policy = gtdArchivePolicy(row.item);
+      const handoff = durable && (row.item.type === 'draft' || row.item.type === 'action') && row.item.archiveAfterGtd === undefined;
+      if (policy !== 'accepted' && !handoff) archiveGtd.push({ requestId, rowId: row.id });
+      gtdAccepted = true;
+    };
+    const submitGtd = async (row: PreparedItem, delivery: GtdDelivery) => {
       gtdDelivery = delivery;
       checkpoint();
       const state = await deliverGtd(delivery, signal);
+      if (durable && state === 'unconfirmed') throw new RetryDelivery();
       if (state !== 'unconfirmed') gtdDelivery = undefined;
       if (state !== 'accepted') {
         archiveHeld = true;
         const saved = delivery.draftId ? 'The draft is saved. ' : '';
         throw new Stop(saved + (state === 'rejected' ? 'GTD rejected the request.' : 'GTD did not confirm receipt of the request.'));
       }
-      if (item.archiveAfterGtd !== 'accepted') archiveGtd.push({ requestId: delivery.input.requestId, rowId: row.id });
-      gtdAccepted = true;
+      rememberGtd(row, delivery.input.requestId);
       if (delivery.draftId) results.set(row.id, { id: row.id, label: row.label, type: row.type, status: 'needs_you',
         sentence: 'Saved in Fastmail Drafts. GTD accepted the action update.', nextStep: 'Review and send the reply in Fastmail Drafts.' });
       checkpoint();
       return delivery.input.requestId;
     };
     const addAction = (row: PreparedItem, target: ReturnType<typeof reference>, item: Action, afterProject?: string) =>
-      submitGtd(row, item, { method: 'addAction', input: { requestId: gtdRequestId(approval, row.id), target,
+      submitGtd(row, { method: 'addAction', input: { requestId: gtdRequestId(approval, row.id), target,
         text: actionText(item), contexts: item.context ? [item.context] : [], ...(afterProject ? { afterProject } : {}) } });
     const ensureNoReply = async () => {
       const trace = await traceReply(mail, anchor);
       if (trace.incomplete || trace.sent.length || trace.drafts.length) throw new Stop('A reply or draft already exists, or the check was incomplete. Check Fastmail.', true);
     };
+    async function saveDurableDraft(row: PreparedItem, item: Draft) {
+      const prior = results.get(row.id)!;
+      if (prior.draft) return prior.draft;
+      if (!row.draftEnvelope || !row.proof) throw new Stop('Review could not verify the approved draft.', true);
+      if (!draftRequested) {
+        const stillCurrent = await approvalIsCurrent(current).catch(() => { throw new RetryDelivery(); });
+        if (!stillCurrent) throw new Stop('The approved conversation changed before the draft was requested.');
+        draftRequested = true;
+        checkpoint();
+      }
+      const requestId = gtdRequestId(approval, 'fastmail:' + row.id);
+      const draft = draftInput(target, anchor, item, row.draftEnvelope.from);
+      const accepted = await write(() => verificationMail('saveReplyDraft', { requestId, draft, proof: row.proof! }, gtdAcceptance, signal))
+        .catch(error => {
+          if (['invalid_input', 'forbidden', 'unknown_method'].includes(rpcFailure(error))) return 'rejected' as const;
+          throw new RetryDelivery();
+        });
+      if (accepted !== 'accepted') throw new Stop('Fastmail did not accept the approved draft. Check the conversation.');
+      const saved = await write(() => verificationMail('inspectReplyDraft', { requestId }, savedDraft, signal)).catch(() => { throw new RetryDelivery(); });
+      if (saved.state === 'pending') throw new RetryDelivery();
+      if (saved.state !== 'confirmed') throw new Stop('Fastmail could not confirm the draft. Check Fastmail Drafts.');
+      const url = new URL(saved.draft.url);
+      if (saved.draft.threadId !== target.conversationId || url.searchParams.get('u') !== anchor.accountId.slice(1) ||
+          url.pathname.split('/').at(-1) !== saved.draft.threadId + '.' + saved.draft.emailId)
+        throw new Stop('Fastmail could not verify the draft link in this conversation.');
+      results.set(row.id, { ...prior, draft: saved.draft, sentence: 'Saved as an unsent draft.' });
+      checkpoint();
+      return saved.draft;
+    }
     try {
-      if (ordered.some(row => row.type === 'draft')) await ensureNoReply();
+      if (!resume && explicit?.item.type === 'draft') {
+        const input = draftInput(target, anchor, explicit.item, explicit.draftEnvelope?.from);
+        const state = await verificationMail('prepareReplyDraft', input, readyDraft, signal).catch(() => { throw new RetryDelivery(); });
+        if (state.state === 'unavailable') throw new RetryDelivery();
+        if (state.state !== 'ready' || state.proof !== explicit.proof || !isDeepStrictEqual(state.envelope, explicit.draftEnvelope))
+          throw new Stop('The approved reply evidence changed.', true);
+      } else if (!resume && ordered.some(row => row.type === 'draft')) {
+        await ensureNoReply();
+      }
       for (const row of ordered) {
+        const item = row.item;
+        const previous = results.get(row.id)!;
+        if (durable && previous.status !== 'not_run') {
+          const requestId = gtdRequestId(approval, row.id);
+          if (item.type === 'project') {
+            projectRequest = requestId;
+            owner = { kind: 'project', source: item.area.source, id: item.expectedId };
+          }
+          if (item.type === 'action') actionRequest = requestId;
+          if (previous.status === 'done' && gtdArchivePolicy(item)) rememberGtd(row, requestId);
+          if (previous.status === 'pending' && item.type === 'custom' && item.operation.kind === 'follow_up') archiveHeld ||= item.operation.blocksArchive;
+          continue;
+        }
         active = row;
         stage = row.type;
         checkpoint();
-        const item = row.item;
         if (item.type === 'project') {
-          projectRequest = await submitGtd(row, item, { method: 'requestProjectCreation', input: {
+          projectRequest = await submitGtd(row, { method: 'requestProjectCreation', input: {
             requestId: gtdRequestId(approval, row.id), area: { source: item.area.source, id: item.area.id },
             projectId: item.expectedId, name: item.title,
           } });
@@ -472,17 +581,27 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
           done(row, 'GTD accepted the action for ' + (projectRequest ? 'the new project' : item.target.title) + '.');
         } else if (item.type === 'draft') {
           if (!actionRequest) throw new Stop('The draft needs the GTD action.', true);
-          await ensureNoReply();
-          const result = await write(() => mail('inboxZeroReplyDraft', { ...replyAnchor, identity: anchor.identity, body: item.body },
-            z.object({ confirmedDraftId: mailId.nullable(), outcome: z.enum(['confirmed', 'not_dispatched', 'uncertain']) })));
-          if (result.outcome !== 'confirmed' || !result.confirmedDraftId) throw new Stop('The draft could not be confirmed. Check Fastmail Drafts before trying again.');
-          results.set(row.id, { id: row.id, label: row.label, type: row.type, status: 'needs_you',
-            sentence: 'Saved in Fastmail Drafts. The action update has yet to be submitted.',
-            nextStep: 'Review and send the reply in Fastmail Drafts.' });
-          stage = 'set_in_progress';
-          await submitGtd(row, item, { method: 'changeAction', draftId: result.confirmedDraftId,
-            input: { requestId: gtdRequestId(approval, row.id), action: { addedBy: actionRequest }, status: 'in_progress' } });
-          archiveSource = await afterDraft(target, current);
+          if (item.cc) {
+            const saved = await saveDurableDraft(row, item);
+            stage = 'set_in_progress';
+            await submitGtd(row, { method: 'changeAction', input: {
+              requestId: gtdRequestId(approval, row.id), action: { addedBy: actionRequest }, status: 'in_progress',
+            } });
+            archiveSource = await afterDraft(target, current, saved.emailId).catch(error => { if (error instanceof Stop) throw error; throw new RetryDelivery(); });
+            results.set(row.id, { ...results.get(row.id)!, status: 'done', draft: saved, sentence: 'Saved as an unsent draft. GTD accepted the action update.' });
+          } else {
+            await ensureNoReply();
+            const result = await write(() => mail('inboxZeroReplyDraft', { ...replyAnchor, identity: anchor.identity, body: item.body },
+              z.object({ confirmedDraftId: mailId.nullable(), outcome: z.enum(['confirmed', 'not_dispatched', 'uncertain']) })));
+            if (result.outcome !== 'confirmed' || !result.confirmedDraftId) throw new Stop('The draft could not be confirmed. Check Fastmail Drafts before trying again.');
+            results.set(row.id, { id: row.id, label: row.label, type: row.type, status: 'needs_you',
+              sentence: 'Saved in Fastmail Drafts. The action update has yet to be submitted.',
+              nextStep: 'Review and send the reply in Fastmail Drafts.' });
+            stage = 'set_in_progress';
+            await submitGtd(row, { method: 'changeAction', draftId: result.confirmedDraftId,
+              input: { requestId: gtdRequestId(approval, row.id), action: { addedBy: actionRequest }, status: 'in_progress' } });
+            archiveSource = await afterDraft(target, current);
+          }
         } else if (item.type === 'contact') {
           const state = await readContactProof(target.accountId, current, signal);
           if (state?.proof !== row.proof) throw new Stop('The contact changed before it could be added.', true);
@@ -564,6 +683,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       }
       if (archiveGtd.length) {
         const state = await checkGtdArchive(archiveGtd, signal);
+        if (durable && state === 'pending') throw new RetryDelivery();
         if (state !== 'applied') return { archiveSource, archiveGtd, result: {
           status: 'needs_you', archiveHeld: true, items: [...results.values()],
           ...(state === 'needs_attention' ? { archiveState: 'not_run' as const } : {}),
@@ -573,15 +693,25 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       }
       if (archiveHeld) return { archiveSource, result: { status: 'needs_you', archiveHeld: true, items: [...results.values()],
         sentence: 'Archive is waiting for the approved follow-up.' } };
-      if ((options?.deferred || gtdAccepted) && !await approvalIsCurrent(archiveSource)) {
+      if (!resume?.archive && (options?.deferred || gtdAccepted) && !await approvalIsCurrent(archiveSource).catch(error => {
+        if (durable) throw new RetryDelivery();
+        throw error;
+      })) {
         archiveHeld = true;
         throw new Stop('The approved conversation changed before archiving.');
       }
       stage = 'archive';
       checkpoint();
-      for (const { version, ...row } of archiveSource.sources) {
+      for (const { version, ...row } of archiveSource.sources.slice(archived)) {
         signal.throwIfAborted();
-        const outcome = await mail('archive', { ...row, removeMailboxIds: [target.mailboxId], threadVersion: version }, archiveResult, signal);
+        const input = { ...row, removeMailboxIds: [target.mailboxId], threadVersion: version };
+        const readBack = resume?.archive && await mail('archive', { ...input, reconcile: true }, archiveResult, signal)
+          .catch(() => { throw new RetryDelivery(); });
+        const outcome = readBack === 'confirmed' ? readBack : await mail('archive', input, archiveResult, signal).catch(error => {
+          if (durable) throw new RetryDelivery();
+          throw error;
+        });
+        if (durable && (outcome === 'retryable' || outcome === 'uncertain')) throw new RetryDelivery();
         if (outcome === 'changed' && !archived && nothingWritten()) return { changed: true };
         if (outcome !== 'confirmed') throw new Stop(archived ? 'Archived ' + archived + ' of ' + archiveSource.sources.length +
           ' emails. Check Fastmail before trying again.' : 'The archive could not be confirmed. Check Fastmail before trying again.');
@@ -606,6 +736,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
       return { result: { status: open.length ? 'needs_you' : 'done', items: rows, archiveState: 'confirmed',
         sentence: sentence[0].toUpperCase() + sentence.slice(1) + '.' + handoffs } };
     } catch (error) {
+      if (error instanceof RetryDelivery) return { retry: true };
       if (error instanceof Stop && error.unchanged && nothingWritten()) return { changed: true };
       const diagnostic = error instanceof Stop ? error.diagnostic : undefined;
       if (diagnostic) diagnose('correspondence_' + diagnostic.stage,
@@ -616,7 +747,7 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         : 'This could not be confirmed. Check the effects before trying again.';
       if (active) results.set(active.id, { ...results.get(active.id)!, status: 'needs_you', sentence, ...(diagnostic ? { diagnostic } : {}) });
       return { archiveSource, result: { status: 'needs_you', items: [...results.values()], archiveState: stage === 'archive' ? archived ? 'partial' : 'unconfirmed' : 'not_run',
-        ...(archiveHeld || diagnostic || archiveGtd.length ? { archiveHeld: true as const } : {}),
+        ...(durable || archiveHeld || diagnostic || archiveGtd.length ? { archiveHeld: true as const } : {}),
         sentence: sentence + (stage === 'archive' ? '' : ' The email was not archived.') } };
     }
   }

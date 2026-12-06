@@ -37,6 +37,10 @@ const archiveResult = process.argv.includes('--archive-result');
 const queueOrder = process.argv.includes('--queue-order');
 const gtdArchiveGate = process.argv.includes('--gtd-archive-gate');
 const gtdHandoff = process.argv.includes('--gtd-handoff');
+const explicitCc = process.argv.includes('--explicit-cc');
+const coordinator = 'coordinator@example.org';
+const organizer = 'organizer@example.org';
+const venueReply = 'Hi Alex, we will arrive at 9:30.';
 const boardTabName = label => new RegExp(`^${label} \\d+(?:, |$)`);
 const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
@@ -504,6 +508,12 @@ async function agent() {
           }
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
           const proposal = conversationId.startsWith('B') ? { context: 'Synthetic folder progress check.', items: [] } : example(number);
+          if (explicitCc && conversationId === 'T1') {
+            proposal.context = 'The venue asked us to confirm the arrival time and copy the coordinator.';
+            proposal.senderRouting = 'no_suggestion';
+            proposal.items = [{ ...proposal.items[0], title: 'Finish and send the venue reply' },
+              { type: 'draft', title: 'Confirm arrival with the venue', body: venueReply, cc: [coordinator] }];
+          }
           if (queueOrder) proposal.items = proposal.items.filter(item => item.type !== 'custom');
           if (conversationId === 'T1' && contactAddress) {
             const { contactId, existingAddress } = existingContact;
@@ -512,7 +522,7 @@ async function agent() {
           if ((markDone || archiveResult) && ['T1', 'T2'].includes(conversationId)) {
             proposal.items = [{ type: 'correspondence', project, recommended: true }];
           }
-          if (conversationId === 'T1' || conversationId === 'T2') {
+          if (conversationId === 'T2' || conversationId === 'T1' && !explicitCc) {
             const read = await tool(bridge, 'inbox_review_unsubscribe_evidence', {});
             const evidence = JSON.parse(read.content[0].text);
             // Stand in for the preparation model and use its actual tool contract.
@@ -703,11 +713,12 @@ const notes = new Map([[area.id, []], [project.id, []]]);
 const actionRequests = new Map();
 const projects = [{ ...project, areaId: area.id }];
 let draftSaved = false;
+let draftCommand;
 let contactSaved = false;
 let brokenAttempt = 0;
 const mailboxOf = id => id.startsWith('A') ? 'auto' : id.startsWith('X') ? 'large' : 'screener';
 const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: [mailboxOf(input.emailId)],
-  identity: hash(input.emailId), version: hash(rowById.get(input.emailId).conversationId + (draftSaved && input.emailId === 'M3' ? 'draft' : '')) });
+  identity: hash(input.emailId), version: hash(rowById.get(input.emailId).conversationId + (draftSaved && input.emailId === ${JSON.stringify(explicitCc ? 'M1' : 'M3')} ? 'draft' : '')) });
 const mailEvidence = input => {
         const row = rowById.get(input.emailId);
         const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
@@ -794,7 +805,9 @@ export default bb => {
       previewArchive: input => ({ ...source(input), conversationId: rowById.get(input.emailId).conversationId }),
       readMailConversation: input => {
         const conversationId = rowById.get(input.emailId).conversationId;
-        return { ...source(input), conversationId, memberIds: all.filter(row => row.conversationId === conversationId).map(row => row.emailId) };
+        const memberIds = all.filter(row => row.conversationId === conversationId).map(row => row.emailId);
+        if (${explicitCc} && draftSaved && conversationId === 'T1') memberIds.push('Mdraft');
+        return { ...source(input), conversationId, memberIds };
       },
       inboxZeroRouteState: () => ({
         email: sender.address, contact: contactSaved ? { name: sender.name } : null,
@@ -831,6 +844,24 @@ export default bb => {
         await effect('draft', input);
         draftSaved = true;
         return { outcome: 'confirmed', confirmedDraftId: 'Mdraft' };
+      },
+      prepareReplyDraft: input => {
+        if (input.emailId !== 'M1' || input.threadId !== 'T1' || input.mode !== 'explicit_cc' || input.body !== ${JSON.stringify(venueReply)} ||
+            JSON.stringify(input.cc) !== ${JSON.stringify(JSON.stringify([coordinator]))}) throw new Error('Unexpected draft proposal');
+        return { state: 'ready', proof: hash('explicit Cc draft'), envelope: { mode: input.mode, from: ${JSON.stringify(organizer)},
+          to: [sender.address], cc: input.cc } };
+      },
+      saveReplyDraft: async input => {
+        if (input.draft.from !== ${JSON.stringify(organizer)} || input.proof !== hash('explicit Cc draft')) throw new Error('Unexpected draft scope');
+        if (draftCommand && JSON.stringify(draftCommand) !== JSON.stringify(input)) throw new Error('Duplicate draft command');
+        if (!draftCommand) { draftCommand = input; await effect('saveReplyDraft', input); }
+        return 'accepted';
+      },
+      inspectReplyDraft: async input => {
+        if (input.requestId !== draftCommand?.requestId) return { state: 'not_found' };
+        if (!await stat(${JSON.stringify(gtdRelease)}).catch(() => undefined)) return { state: 'pending' };
+        draftSaved = true;
+        return { state: 'confirmed', draft: { emailId: 'Mdraft', threadId: 'T1', url: original({ emailId: 'Mdraft', conversationId: 'T1' }).url } };
       },
       inboxZeroStandingMetadata: input => ({ ...source(input), sender: sender.address, standingMetadata: { to: [], attachments: [] } }),
       inboxZeroStandingSource: input => ({ ...source(input), version: source(input).identity,
@@ -935,6 +966,7 @@ export default bb => {
         ...(markDone ? ['--mark-done'] : []),
         ...(archiveResult ? ['--archive-result'] : []),
         ...(gtdHandoff ? ['--gtd-handoff'] : []),
+        ...(explicitCc ? ['--explicit-cc'] : []),
         ...(contextualUnsubscribe ? ['--contextual-unsubscribe'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
@@ -1041,6 +1073,45 @@ export default bb => {
     const contact = checklist.getByRole('checkbox', { name: 'Add Alex to Fastmail Contacts' });
     const unsubscribe = checklist.getByRole('checkbox', { name: 'Unsubscribe' });
     const chat = deck.locator('.deck-thread');
+    if (explicitCc) {
+      const draft = checklist.getByRole('checkbox', { name: 'Save reply draft with Cc' });
+      const envelope = checklist.locator('.deck-draft-envelope');
+      assert.equal(await draft.isChecked(), false);
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        for (const text of ['Reply with explicit Cc', organizer, fixtures.sender.address, coordinator]) await envelope.getByText(text, { exact: true }).waitFor();
+        await draft.press('Space');
+        await draft.and(page.locator(':focus')).waitFor();
+        await deck.getByText('Preview reply draft').press('Enter');
+        await deck.getByText(venueReply, { exact: true }).waitFor();
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await page.screenshot({ path: join(artifacts, 'explicit-cc-review-' + width + '.png') });
+        if (width === 1280) await draft.press('Space');
+      }
+      await deck.getByRole('button', { name: 'Apply 2 items and archive', exact: true }).press('Enter');
+      await deck.getByRole('tab', { name: boardTabName('Applying') }).press('Enter');
+      const result = deck.locator('.deck-results > li').filter({ hasText: fixtures.subjects[0] });
+      await result.waitFor();
+      assert.equal(await result.getByText('Needs you', { exact: true }).count(), 0);
+      await writeFile(gtdRelease, '');
+      await deck.getByRole('tab', { name: boardTabName('Done') }).press('Enter');
+      const link = result.getByRole('link', { name: 'Open draft in Fastmail' });
+      await link.waitFor();
+      assert.equal(await link.getAttribute('href'), 'https://app.fastmail.com/mail/Archive/T1.Mdraft?u=12345678');
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        await link.focus();
+        await link.and(page.locator(':focus')).waitFor();
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await page.screenshot({ path: join(artifacts, 'explicit-cc-done-' + width + '.png') });
+      }
+      const writes = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.deepEqual(writes.filter(entry => ['add', 'saveReplyDraft', 'edit'].includes(entry.method) ||
+        entry.method === 'archive' && entry.input.emailId === 'M1').map(entry => entry.method), ['add', 'saveReplyDraft', 'edit', 'archive']);
+      assert.deepEqual(errors, []);
+      console.log('Verified explicit Cc approval and the unsent draft link in disposable BB. Screenshots: ' + artifacts);
+      return;
+    }
     if (gtdArchiveGate || gtdHandoff) {
       assert.equal(await action.isChecked(), true);
       if (gtdHandoff) await checklist.getByText('Archive after GTD accepts', { exact: true }).waitFor();

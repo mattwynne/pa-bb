@@ -69,6 +69,13 @@ function ItemOutcomes({ row }: { row: Row }) {
     </ul>;
 }
 
+function DraftLink({ row }: { row: Row }) {
+  const draft = row.result?.items.find(item => item.draft)?.draft;
+  return draft ? <div className="deck-row-links">
+    <UrlLink href={draft.url} target="_blank" rel="noreferrer">Open draft in Fastmail</UrlLink>
+  </div> : null;
+}
+
 function AttentionBadge() {
   return <span className="deck-badge deck-badge-needs_you">Needs you</span>;
 }
@@ -100,6 +107,7 @@ function BoardRows({ session, tab, busy, markDone, archiveResult }: {
             onClick={event => { if (!busy) archiveResult(row, event.currentTarget); }}>Archive</button>
         </div>
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
+        <DraftLink row={row} />
         {row.attention && <AttentionDetails attention={row.attention} />}
         {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail) && <details>
           <summary>Outcome details</summary>
@@ -116,6 +124,7 @@ function BoardRows({ session, tab, busy, markDone, archiveResult }: {
       {tab === 'preparing' && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
       {row.attention && <AttentionDetails attention={row.attention} />}
       {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
+      <DraftLink row={row} />
       {tab === 'applying' && (row.attention && row.result?.items.length ? <details>
         <summary>Outcome details</summary>
         <ItemOutcomes row={row} />

@@ -22,7 +22,7 @@ ${refresh ? 'Reread these sources even if they were checked before. Start from t
 - items: the typed checklist rows. Set recommended on the rows you advise. Use each typed row at most once:
   project (create a GTD project: verified Area, exact title and expected path in the configured project root),
   action (one concrete GTD action in an existing Area or project with a writable TODO section, optional exact existing context and evidenced due date; write each person in the title as a link to their GTD People note, such as [[People/Alex Example]]; if a project row is also approved, Review puts the action in the new project),
-  draft (an exact reply body; requires the action row; it is saved, never sent),
+  draft (an exact reply body; requires an action row to finish and send the draft; it is saved, never sent). For an explicit copy request, include cc with the exact email addresses the owner supplied or that the evidence verifies. Keep the row unchecked for approval. If the address is ambiguous, propose an investigation to find it first. Use from only when the owner specified a sending address. These drafts use the latest reviewed message and its verified reply target,
   contact (add the exact sender to Fastmail Contacts),
   contact_address (add the exact sender address to an existing Fastmail contact only when the owner identifies that contact. Use Fastmail personal contact search to supply the exact contactId and an existingAddress on that record. Leave the row unchecked. Omit contact, route and senderRouting for this proposal),
   correspondence (link this conversation to an existing GTD project's correspondence),

@@ -6,7 +6,7 @@ import { preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
 import type { ArchiveAction, ArchiveGtd, ChecklistProgress, ContactProof, MailSnapshot, MailTarget, PreparedItem, reviewExecution } from './review-execution.ts';
-import { gtdArchivePolicy } from './review-execution.ts';
+import { gtdArchivePolicy, replayableDraftStep } from './review-execution.ts';
 import { correspondenceProject } from './review-items.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
@@ -36,7 +36,8 @@ type Conversation = {
   source?: MailSnapshot; archiveAction?: ArchiveAction; archiveGtd?: ArchiveGtd[]; contact?: ContactProof; candidateIds?: string[];
   replies?: ReplyContext; refresh?: ContextRefresh;
   proposal?: Proposal; items?: PreparedItem[]; revision?: string;
-  apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true; progress?: ChecklistProgress };
+  apply?: { requestId: string; selected: string[]; queuedAt: number; started?: true; resumeArchive?: true;
+    durableDraft?: true; retryAt?: number; retryKey?: string; attempts?: number; progress?: ChecklistProgress };
   approvedRequestId?: string; result?: Result; recovery?: CorrespondenceRecovery; archiveThread?: true; notice?: string; detail?: string;
   followUps?: Record<string, { active: boolean; report?: FollowUpReport }>;
   chatArchive?: ArchiveOutcome | 'checking';
@@ -209,7 +210,7 @@ function interruptedChecklist(item: Conversation, sentence: string) {
   const items = apply.resumeArchive ? item.result?.items ?? [] : (apply.progress?.items ?? []).map(row =>
     row.id === apply.progress?.current && row.status === 'not_run' ? { ...row, status: 'needs_you' as const,
       sentence: row.label + ' was interrupted before the outcome could be confirmed.' } : row);
-  const held = item.result?.archiveHeld || apply.progress?.gtdDelivery || item.items?.some(row => apply.selected.includes(row.id) &&
+  const held = item.result?.archiveHeld || apply.durableDraft || apply.progress?.gtdDelivery || item.items?.some(row => apply.selected.includes(row.id) &&
     (gtdArchivePolicy(row.item) === 'applied' || correspondenceProject(row.item) || row.item.type === 'custom' &&
     row.item.operation.kind === 'follow_up' && row.item.operation.blocksArchive));
   item.status = 'needs_you';
@@ -321,11 +322,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           ...(item.proposal.area ? { area: item.proposal.area } : {}),
           ...(item.proposal.project ? { project: item.proposal.project } : {}),
           ...(item.replies ? { replies: item.replies } : {}),
-          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, item: entry }) =>
+          items: item.items.map(({ id, type, label, detail, recommended, available, problem, requires, preview, action, draftEnvelope, item: entry }) =>
             ({ id, type, label, detail, recommended, available, ...(problem ? { problem } : {}), ...(requires ? { requires } : {}),
               ...(action && gtdArchivePolicy(entry) === 'accepted' ? { archiveAfterGtd: 'accepted' as const } : {}),
               ...(entry.type === 'custom' && entry.operation.kind === 'follow_up' ? { blocksArchive: entry.operation.blocksArchive } : {}),
-              ...(preview ? { preview } : {}), ...(action ? { action } : {}),
+              ...(preview ? { preview } : {}), ...(action ? { action } : {}), ...(draftEnvelope ? { draftEnvelope } : {}),
               ...(rowRequired(entry, item.recovery) ? { required: true as const } : {}) })),
         } } : {}),
         ...(item.refresh ? { refresh: item.refresh.status === 'failed' ? item.refresh : { status: 'working' as const } } : {}),
@@ -432,7 +433,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const next = { mailbox: input, folder, projectId, inbox: inbox === true };
     halt();
     update(state => {
-      if (state.session && (execution || cleanupRun || resultTasks.size || state.session.conversations.some(item => item.apply?.resumeArchive))) {
+      if (state.session && (execution || cleanupRun || resultTasks.size || state.session.conversations.some(item => item.apply?.resumeArchive || item.apply?.durableDraft))) {
         state.session.phase = 'switching';
         state.session.next = next;
       } else state.session = newSession(next);
@@ -467,7 +468,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       item.status = 'applying';
       delete item.followUps;
       item.approvedRequestId = input.requestId;
-      item.apply = { requestId: input.requestId, selected, queuedAt: Date.now() };
+      item.apply = { requestId: input.requestId, selected, queuedAt: Date.now(),
+        ...(selected.some(id => rows.get(id)?.draftEnvelope) ? { durableDraft: true as const } : {}) };
       delete item.notice;
       session.accepted[input.requestId] = binding;
     });
@@ -1317,10 +1319,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   function applyNext(session: Session) {
     if (execution) return;
-    const item = session.conversations.filter(row => row.status === 'applying' && (session.phase !== 'switching' || row.apply?.resumeArchive)).sort((a, b) => a.apply!.queuedAt - b.apply!.queuedAt)[0];
+    const item = session.conversations.filter(row => row.status === 'applying' && (row.apply?.retryAt ?? 0) <= Date.now() &&
+      (session.phase !== 'switching' || row.apply?.resumeArchive || row.apply?.durableDraft)).sort((a, b) => a.apply!.queuedAt - b.apply!.queuedAt)[0];
     if (!item?.apply) return;
     const { conversationId, apply } = item;
-    if (apply.started) {
+    const selected = (item.items ?? []).filter(row => apply.selected.includes(row.id));
+    const resumable = apply.durableDraft && Boolean(item.source) && replayableDraftStep(apply.progress, selected);
+    if (apply.started && !resumable) {
       const delivery = apply.progress?.gtdDelivery;
       if (delivery?.draftId && !apply.resumeArchive) {
         // A confirmed draft is already in Fastmail. Only its checkpointed GTD
@@ -1358,11 +1363,21 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       });
     };
     const controller = new AbortController();
+    const postpone = () => edit(session.id, conversationId, live => {
+      const pending = live.apply!;
+      const progress = pending.progress;
+      const key = JSON.stringify([progress?.current, progress?.archive?.confirmed,
+        progress?.items.map(row => [row.status, Boolean(row.draft)])]);
+      pending.attempts = pending.retryKey === key ? (pending.attempts ?? 0) + 1 : 1;
+      pending.retryKey = key;
+      pending.retryAt = Date.now() + Math.min(30_000, 1500 * 2 ** Math.min(pending.attempts - 1, 5));
+    });
     const done = (async () => {
       let checked: Awaited<ReturnType<typeof fresh>>;
-      try { checked = await fresh(session, item); }
+      try { checked = apply.started && resumable ? { snapshot: item.source! } : await fresh(session, item); }
       catch {
         ports.diagnose('apply_freshness', 'unavailable');
+        if (apply.durableDraft) { postpone(); return; }
         if (apply.resumeArchive) return keepArchiveHeld('The email could not be checked. Open the original before archiving.');
         edit(session.id, conversationId, live => {
           live.status = 'ready';
@@ -1385,7 +1400,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         });
         return;
       }
-      const selected = (item.items ?? []).filter(row => apply.selected.includes(row.id));
       if (item.recovery?.linked &&
           await ports.review.inspectCorrespondence(item.recovery.item, checked.snapshot.mail.message.url) !== 'linked') {
         edit(session.id, conversationId, live => {
@@ -1406,12 +1420,15 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
       }, apply.resumeArchive ? item.archiveAction : undefined, async source => {
         const checked = await fresh(session, { ...item, source });
         const current = read().session;
-        if ('changed' in checked || current?.id !== session.id || !apply.resumeArchive && current.phase !== 'active') return false;
+        if ('changed' in checked || current?.id !== session.id || !apply.resumeArchive && !apply.durableDraft && current.phase !== 'active') return false;
         const live = lookup(current, conversationId);
         return live?.status === 'applying' && live.revision === item.revision &&
           live.apply?.requestId === apply.requestId && isDeepStrictEqual(live.apply.selected, apply.selected);
-      }, { deferred: apply.resumeArchive, approval: JSON.stringify([session.id, conversationId, apply.requestId]), checkpoint: progress =>
+      }, { deferred: apply.resumeArchive, resume: resumable ? apply.progress : undefined,
+        approval: JSON.stringify([session.id, conversationId, apply.requestId]), checkpoint: progress =>
         edit(session.id, conversationId, live => { live.apply!.progress = progress; }) });
+      if (apply.durableDraft && controller.signal.aborted) return;
+      if ('retry' in outcome) { if (!controller.signal.aborted) postpone(); return; }
       edit(session.id, conversationId, (live, current) => {
         if (apply.resumeArchive) {
           if ('changed' in outcome || outcome.result.archiveState !== 'confirmed') {
@@ -1446,6 +1463,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
         advanceFollowUps(live, current);
       });
     })().catch(() => {
+      if (apply.durableDraft && controller.signal.aborted) return;
       ports.diagnose('checklist_finish', 'unconfirmed');
       try {
         edit(session.id, conversationId, (live, current) => {
@@ -1545,7 +1563,7 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     let session = read().session;
     if (!session || disposed) return;
     if (session.phase === 'switching') {
-      if (!execution && session.conversations.some(item => item.status === 'applying' && item.apply?.resumeArchive)) {
+      if (!execution && session.conversations.some(item => item.status === 'applying' && (item.apply?.resumeArchive || item.apply?.durableDraft))) {
         applyNext(session);
         return;
       }

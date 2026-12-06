@@ -116,6 +116,12 @@ function ChecklistRow({ item, checked, disabled, onChange }: { item: Item; check
     <span><strong id={id + '-label'}>{item.label}</strong>
       <span id={id + '-details'} className="deck-check-details">
         <span>{item.detail}</span>
+        {item.draftEnvelope && <span className="deck-draft-envelope">
+          <span><strong>Mode</strong> <span>Reply with explicit Cc</span></span>
+          <span><strong>From</strong> <bdi>{item.draftEnvelope.from}</bdi></span>
+          <span><strong>To</strong> <bdi>{item.draftEnvelope.to.join(', ')}</bdi></span>
+          <span><strong>Cc</strong> <bdi>{item.draftEnvelope.cc.join(', ')}</bdi></span>
+        </span>}
         {item.problem && <small className="deck-problem">{item.problem}</small>}
       </span>
     </span>

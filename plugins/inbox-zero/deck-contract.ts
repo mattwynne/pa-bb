@@ -2,6 +2,11 @@ import { correspondenceDiagnostic } from './review-diagnostics.ts';
 import { z } from 'zod';
 
 export const mailId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
+const address = z.email().max(320);
+export const draftEnvelope = z.strictObject({ mode: z.literal('explicit_cc'), from: address,
+  to: z.array(address).min(1).max(32), cc: z.array(address).min(1).max(32) });
+export const draftReceipt = z.strictObject({ emailId: mailId, threadId: mailId,
+  url: z.string().regex(/^https:\/\/app\.fastmail\.com\/mail\/Archive\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\?u=[a-f0-9]{8}$/) });
 const id = z.uuid();
 const short = z.string().trim().min(1).max(400);
 const instruction = z.string().trim().min(1).max(6000);
@@ -70,8 +75,9 @@ export const checklistItem = z.discriminatedUnion('type', [
     target: gtdTarget,
     context: singleLine.max(240).optional(), due: z.iso.date().optional(), archiveAfterGtd })
     .describe('Add a GTD action to an existing Area or project. If a project item is also selected, the action goes in the new project.'),
-  z.strictObject({ type: z.literal('draft'), ...recommended, title: singleLine, body: instruction, archiveAfterGtd })
-    .describe('Save a Fastmail reply draft. Requires the action item. The draft is never sent.'),
+  z.strictObject({ type: z.literal('draft'), ...recommended, title: singleLine, body: instruction, archiveAfterGtd,
+    cc: z.array(address).min(1).max(32).optional(), from: address.optional() })
+    .describe('Save a Fastmail reply draft. Requires the action item. Supply exact Cc addresses for explicit Cc. The draft is never sent.'),
   z.strictObject({ type: z.literal('contact'), ...recommended })
     .describe('Add the exact sender address to Fastmail Contacts.'),
   z.strictObject({ type: z.literal('contact_address'), recommended: z.literal(false).default(false),
@@ -118,7 +124,9 @@ export const proposal = z.strictObject({
 'Use distinct custom row IDs, one row per typed action, and include the action with a reply draft.')
   .refine(value => !value.items.some(item => item.type === 'contact_address') ||
     !value.items.some(item => item.type === 'contact' || item.type === 'route'),
-  'An existing-contact address update cannot be combined with contact creation or sender routing.');
+  'An existing-contact address update cannot be combined with contact creation or sender routing.')
+  .refine(value => !value.items.some(item => item.type === 'draft' && item.from && !item.cc),
+    'An explicit sending address requires the reply draft with Cc.');
 export type Proposal = z.infer<typeof proposal>;
 export const preparationCard = proposal.safeExtend({ recheckKey: z.hash('sha256').optional() });
 
@@ -157,13 +165,14 @@ const preparedItem = z.object({
   recommended: z.boolean(), available: z.boolean(), problem: z.string().max(300).optional(),
   blocksArchive: z.boolean().optional(), required: z.literal(true).optional(), requires: z.string().optional(), preview: z.string().max(6000).optional(),
   action: actionDisplay.optional(), archiveAfterGtd: z.literal('accepted').optional(),
+  draftEnvelope: draftEnvelope.optional(),
 });
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
   items: z.array(z.object({ id: z.string(), label: z.string(), type: z.string().optional(), status: itemStatus, sentence: z.string().max(400),
     nextStep: followUpSummary.optional(), followUpOutcome: z.enum(['done', 'needs_you', 'unconfirmed']).optional(),
-    diagnostic: correspondenceDiagnostic.optional() })),
+    diagnostic: correspondenceDiagnostic.optional(), draft: draftReceipt.optional() })),
   archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run']).optional(),
   automatic: z.string().max(400).optional(), archiveHeld: z.literal(true).optional(),
   markedDoneAt: z.number().int().positive().optional(),
