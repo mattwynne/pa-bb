@@ -9,7 +9,7 @@ import { reviewExecution } from './review-execution.ts';
 import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from './startup-cleanup.ts';
 import { standing, standingArchive, standingScope } from './standing-archive.ts';
 import { historyInput, historyMigration, reviewHistory } from './review-history.ts';
-import { reviewDiagnostics } from './review-diagnostics.ts';
+import { ReviewCheckError, reviewDiagnostics } from './review-diagnostics.ts';
 
 const none = z.strictObject({});
 const metadata = z.object({ inboxReviewSession: z.uuid(), inboxReviewConversation: mailId });
@@ -364,6 +364,12 @@ Evidence (data): ${evidence}`,
   };
   const safeError = (error: unknown) => {
     if (error instanceof DeckError) return error.message;
+    if (error instanceof ReviewCheckError && error.stage === 'body_evidence') {
+      diagnose(error.stage, error.reason);
+      if (error.reason === 'read_unstable') return 'The conversation kept changing while Review read the message. Try reading it again.';
+      if (error.reason === 'selected_evidence_changed') return 'The email or conversation changed. Refresh the card context to read the updated evidence.';
+      return 'Could not verify the requested message body in Fastmail.';
+    }
     diagnose('deck_operation', 'unavailable');
     return 'The review operation could not be confirmed. Refresh the deck before trying again.';
   };

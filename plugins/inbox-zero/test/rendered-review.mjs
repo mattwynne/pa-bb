@@ -702,6 +702,18 @@ let brokenAttempt = 0;
 const mailboxOf = id => id.startsWith('A') ? 'auto' : id.startsWith('X') ? 'large' : 'screener';
 const source = input => ({ accountId: account, emailId: input.emailId, mailboxIds: [mailboxOf(input.emailId)],
   identity: hash(input.emailId), version: hash(rowById.get(input.emailId).conversationId + (draftSaved && input.emailId === 'M3' ? 'draft' : '')) });
+const mailEvidence = input => {
+        const row = rowById.get(input.emailId);
+        const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
+        const messages = [wrap(row.emailId, row.emailId === 'Mpitch'
+          ? 'We sell generic marketing services. Would you like a demo?' : ${JSON.stringify(excerpt)})];
+        if (row.emailId === 'M1') messages[0].partial = true;
+        if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week. ' +
+          'Please confirm the shift lead and the arrival time for each team. '.repeat(8)));
+        if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
+        return { ...source(input), ...(input.standing ? { standingMetadata: { to: [], attachments: [] } } : {}), messages,
+          coverage: { total: messages.length, incomplete: messages.some(message => message.partial) }, sender: sender.address };
+      };
 export default bb => {
   const handlers = { ${handlers} };
   bb.rpc.register(Object.fromEntries(Object.keys(handlers).map(method => [method, { input: z.unknown(), output: z.unknown() }])), handlers);
@@ -770,20 +782,14 @@ export default bb => {
           subject: row.subject, sender: sender.address, receivedAt: '2026-12-04T17:00:00Z', preview: 'Synthetic preview',
         } } : {}) };
       }) }),
-      inboxZeroOriginal: input => ({ original: original(rowById.get(input.emailId)), sender: sender.address }),
-      inboxZeroEvidence: input => {
-        const row = rowById.get(input.emailId);
-        const wrap = (id, text) => ({ ...original({ ...row, emailId: id }), text });
-        const messages = [wrap(row.emailId, row.emailId === 'Mpitch'
-          ? 'We sell generic marketing services. Would you like a demo?' : ${JSON.stringify(excerpt)})];
-        if (row.emailId === 'M1') messages[0].partial = true;
-        if (row.emailId === 'M1') messages.unshift(wrap('Mearlier', 'Volunteers requested a rota last week. ' +
-          'Please confirm the shift lead and the arrival time for each team. '.repeat(8)));
-        if (draftSaved && row.emailId === 'M3') messages.push(wrap('Mdraft', 'Verified reply draft.'));
-        return { ...source(input), ...(input.standing ? { standingMetadata: { to: [], attachments: [] } } : {}), messages,
-          coverage: { total: messages.length, incomplete: messages.some(message => message.partial) }, sender: sender.address };
+      inboxZeroOriginal: input => ({ ...source(input), original: original(rowById.get(input.emailId)), sender: sender.address }),
+      inboxZeroEvidence: mailEvidence,
+      readMailEvidence: mailEvidence,
+      previewArchive: input => ({ ...source(input), conversationId: rowById.get(input.emailId).conversationId }),
+      readMailConversation: input => {
+        const conversationId = rowById.get(input.emailId).conversationId;
+        return { ...source(input), conversationId, memberIds: all.filter(row => row.conversationId === conversationId).map(row => row.emailId) };
       },
-      inboxZeroArchivePreview: input => source(input),
       inboxZeroRouteState: () => ({
         email: sender.address, contact: contactSaved ? { name: sender.name } : null,
         available: true, proof: hash([sender.address, contactSaved]), groups: [],

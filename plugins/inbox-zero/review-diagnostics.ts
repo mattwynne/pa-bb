@@ -40,6 +40,9 @@ export async function reviewCheck<T>(stage: string, work: () => Promise<T>, emai
   try { return await work(); }
   catch (error) {
     if (error instanceof ReviewCheckError) throw error;
+    if ((stage === 'conversation_evidence' || stage === 'body_evidence') &&
+        error instanceof experimental_PluginRpcCallError && error.code === 'conflict')
+      throw new ReviewCheckError(stage, 'read_unstable', emailId);
     const invalid = error instanceof z.ZodError || error instanceof experimental_PluginRpcCallError &&
       (error.code === 'invalid_output' || error.code === 'invalid_response' || error.code === 'non_json_result');
     throw new ReviewCheckError(stage, invalid ? 'invalid_response' : 'unavailable', emailId);

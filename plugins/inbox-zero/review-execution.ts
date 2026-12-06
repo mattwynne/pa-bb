@@ -9,7 +9,10 @@ import { conversation } from './folder-review.ts';
 import { completedText, correspondenceProject, describeProvider, providerItems, providerTypes, Stop, type ProviderType, type RouteState, type RowOutcome } from './review-items.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
-const source = z.object({ accountId: mailId, emailId: mailId, identity: hash, version: hash, mailboxIds: z.array(mailId).max(128) });
+const exactSource = z.object({ accountId: mailId, emailId: mailId, identity: hash, mailboxIds: z.array(mailId).max(128) });
+const source = exactSource.extend({ version: hash });
+const previewSource = exactSource.extend({ conversationId: mailId });
+const conversationSource = source.extend({ conversationId: mailId, memberIds: z.array(mailId).min(1) });
 const original = z.object({ id: mailId, subject: z.string().max(400), url: z.string(), receivedAt: z.iso.datetime({ offset: true }) });
 export const evidence = source.extend({
   messages: z.array(original.extend({ text: z.string().max(12000), partial: z.literal(true).optional() })).max(100),
@@ -90,9 +93,10 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
 
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }, expected?: z.infer<typeof source>) {
     const { emailId, conversationId } = candidate;
-    const detail = await mail('inboxZeroEvidence', { accountId, emailId }, evidence);
-    if (expected && (detail.identity !== expected.identity || detail.version !== expected.version))
-      throw new Error('Validation evidence changed');
+    const detail = await reviewCheck('body_evidence', () => verificationMail('readMailEvidence', { accountId, emailId }, evidence), emailId);
+    if (expected && (detail.identity !== expected.identity || detail.version !== expected.version ||
+        !isDeepStrictEqual(detail.mailboxIds, expected.mailboxIds)))
+      throw new ReviewCheckError('body_evidence', 'selected_evidence_changed', emailId);
     const message = detail.messages.find(row => row.id === emailId);
     if (detail.accountId !== accountId || detail.emailId !== emailId || !message ||
         new URL(message.url).pathname.split('/').at(-1)?.split('.')[0] !== conversationId)
@@ -104,24 +108,30 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
   async function readMail(target: MailTarget): Promise<MailSnapshot> {
     const { accountId, mailboxId, emailIds } = target;
     const anchor = { accountId, emailId: target.anchorId };
-    const [metadata, sources] = await Promise.all([
-      reviewCheck('original_metadata', () => verificationMail('inboxZeroOriginal', anchor, z.object({ original, sender: z.email().optional() })), anchor.emailId),
+    const [metadata, conversation, previews] = await Promise.all([
+      reviewCheck('original_metadata', () => verificationMail('inboxZeroOriginal', anchor, source.extend({ original, sender: z.email().optional() })), anchor.emailId),
+      reviewCheck('conversation_evidence', () => verificationMail('readMailConversation', anchor, conversationSource), anchor.emailId),
       Promise.all(emailIds.map(emailId =>
-        reviewCheck('archive_preview', () => verificationMail('inboxZeroArchivePreview', { accountId, emailId, mailboxId }, source), emailId))),
+        reviewCheck('archive_preview', () => verificationMail('previewArchive', { accountId, emailId, mailboxId }, previewSource), emailId))),
     ]);
-    const version = sources.find(row => row.emailId === anchor.emailId)?.version;
-    for (const [index, row] of sources.entries()) {
+    const members = new Set(conversation.memberIds);
+    if (conversation.accountId !== accountId || conversation.emailId !== anchor.emailId ||
+        conversation.conversationId !== target.conversationId || members.size !== conversation.memberIds.length ||
+        !emailIds.every(emailId => members.has(emailId)))
+      throw new ReviewCheckError('conversation_evidence', 'source_mismatch', anchor.emailId);
+    for (const [index, row] of previews.entries()) {
       const emailId = emailIds[index];
-      if (row.accountId !== accountId || row.emailId !== emailId)
+      if (row.accountId !== accountId || row.emailId !== emailId || row.conversationId !== target.conversationId)
         throw new ReviewCheckError('archive_preview', 'source_mismatch', emailId);
       if (!row.mailboxIds.includes(mailboxId))
         throw new ReviewCheckError('archive_preview', 'mailbox_membership_missing', emailId);
-      // Every reviewed message carries the same conversation version.
-      if (row.version !== version)
-        throw new ReviewCheckError('archive_preview', 'evidence_version_mismatch', emailId);
     }
-    if (metadata.original.id !== anchor.emailId)
+    const exactAnchor = previews.find(row => row.emailId === anchor.emailId);
+    if (metadata.accountId !== accountId || metadata.emailId !== anchor.emailId || metadata.original.id !== anchor.emailId ||
+        metadata.identity !== exactAnchor?.identity || conversation.identity !== exactAnchor.identity ||
+        !isDeepStrictEqual(conversation.mailboxIds, exactAnchor.mailboxIds))
       throw new ReviewCheckError('original_metadata', 'source_mismatch', anchor.emailId);
+    const sources = previews.map(({ conversationId: _, ...row }) => ({ ...row, version: conversation.version }));
     const url = z.url().safeParse(metadata.original.url);
     if (!url.success || new URL(url.data).pathname.split('/').at(-1)?.split('.')[0] !== target.conversationId)
       throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', anchor.emailId);

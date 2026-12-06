@@ -57,15 +57,18 @@ function fixture() {
         value = { rows: messages.filter(message => ['M1', 'Mnew'].includes(message.id))
           .map(message => ({ emailId: message.id, conversationId: 'T1', subject: message.subject })) };
         break;
-      case 'inboxZeroEvidence':
+      case 'readMailEvidence':
         outcomes.evidenceReads = (outcomes.evidenceReads ?? 0) + 1;
         value = { ...source, messages: own, sender: outcomes.sender, coverage: { total: own.length, incomplete: false } };
         break;
       case 'inboxZeroOriginal':
-        value = { original: own[0], sender: outcomes.sender };
+        value = { ...source, original: own[0], sender: outcomes.sender };
         break;
-      case 'inboxZeroArchivePreview':
-        value = source;
+      case 'previewArchive':
+        value = { ...source, conversationId: input.emailId === 'M2' ? 'T2' : 'T1' };
+        break;
+      case 'readMailConversation':
+        value = { ...source, conversationId: input.emailId === 'M2' ? 'T2' : 'T1', memberIds: own.map(row => row.id) };
         break;
       case 'inboxZeroRouteState':
         value = { email: outcomes.routeSender ?? outcomes.sender, available: outcomes.contactAvailable,
@@ -299,7 +302,7 @@ test('uncertain capture, missing read-back, and draft or archive race leave the 
 
 test('cards read no message bodies: an unreadable body still gets a card with the agent excerpt', async () => {
   const f = fixture();
-  f.outcomes.evidenceOverride = (method, value) => method === 'inboxZeroEvidence'
+  f.outcomes.evidenceOverride = (method, value) => method === 'readMailEvidence'
     ? { ...value, messages: [], coverage: { total: 1, incomplete: true }, bodyUnavailable: 'body_parts_limit' } : value;
   const snapshot = await f.review.readMail(target);
   assert.equal(f.outcomes.evidenceReads, undefined, 'Review does not read the body for a card');
@@ -312,7 +315,10 @@ test('cards read no message bodies: an unreadable body still gets a card with th
 
 test('a failed source check stays in Preparing while the next conversation reaches Now', async () => {
   for (const [operation, change, stage, reason] of [
-    ['inboxZeroArchivePreview', value => ({ ...value, mailboxIds: [] }), 'archive_preview', 'mailbox_membership_missing'],
+    ['previewArchive', value => ({ ...value, mailboxIds: [] }), 'archive_preview', 'mailbox_membership_missing'],
+    ['readMailConversation', value => ({ ...value, memberIds: ['Mmissing'] }), 'conversation_evidence', 'source_mismatch'],
+    ['readMailConversation', () => { throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD' }); },
+      'conversation_evidence', 'read_unstable'],
     ['inboxZeroOriginal', () => { throw new Error('SYNTHETIC_PRIVATE_PROVIDER_PAYLOAD'); }, 'original_metadata', 'unavailable'],
     ['inboxZeroOriginal', () => ({ original: 'SYNTHETIC_PRIVATE_INVALID_PAYLOAD' }), 'original_metadata', 'invalid_response'],
   ]) {
@@ -348,8 +354,14 @@ test('a failed source check stays in Preparing while the next conversation reach
     const [blocked, ready] = view.conversations;
     assert.equal(blocked.status, 'blocked');
     assert.equal(blocked.lane, 'preparing');
-    assert.equal(blocked.attention.reason, 'Could not verify the original Fastmail messages.');
-    assert.match(blocked.attention.nextStep, /Fastmail/);
+    if (reason === 'read_unstable') {
+      assert.equal(blocked.attention.reason, 'The conversation kept changing while Review was preparing the card.');
+      assert.match(blocked.attention.nextStep, /Recheck preparation/);
+      assert.ok(blocked.recheckKey);
+    } else {
+      assert.equal(blocked.attention.reason, 'Could not verify the original Fastmail messages.');
+      assert.match(blocked.attention.nextStep, /Fastmail/);
+    }
     assert.equal(view.attentionCount, 1);
     assert.equal(view.current, 'T2');
     assert.equal(ready.lane, 'now');
@@ -657,7 +669,7 @@ function correspondence(f) {
 test('(a) an HTML-only newsletter prepares and unsubscribes with one click, then archives', async () => {
   for (const method of ['one_click', 'web']) {
     const f = fixture();
-    f.outcomes.evidenceOverride = (name, value) => name === 'inboxZeroEvidence'
+    f.outcomes.evidenceOverride = (name, value) => name === 'readMailEvidence'
       ? { ...value, messages: [], coverage: { total: 1, incomplete: true }, bodyUnavailable: 'no_visible_html' } : value;
     f.extra.unsubscribeReviewInspect = input => {
       assert.deepEqual(input, { account: target.accountId, emailId: 'M1' });

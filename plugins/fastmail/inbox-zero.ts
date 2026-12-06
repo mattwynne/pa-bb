@@ -30,7 +30,20 @@ const standingMetadata = z.object({
   attachments: z.array(z.object({ name: z.string().max(1024).nullable() })).max(100),
 });
 const coverage = z.object({ total: z.number().int().positive(), incomplete: z.boolean() });
-const observedSource = exact.extend({ mailboxIds: z.array(id).max(128), identity: hash, version: hash }).strict();
+const messageSource = exact.extend({ mailboxIds: z.array(id).max(128), identity: hash }).strict();
+const observedSource = messageSource.extend({ version: hash });
+const previewFields = { before: z.array(z.string()).max(128), after: z.array(z.string()).max(128), removed: z.string() };
+const archivePreviewInput = exact.extend({ mailboxId: id });
+const mailEvidence = {
+  input: exact.extend({ standing: z.literal(true).optional(), reportEmpty: z.literal(true).optional() }),
+  output: observedSource.extend({ messages: z.array(evidence).max(evidenceLimit), coverage, sender: z.email().optional(),
+    standingMetadata: standingMetadata.optional(), bodyUnavailable: bodyUnavailable.optional() }),
+};
+export const mailReadContract = {
+  readMailEvidence: { input: exact, output: mailEvidence.output.omit({ standingMetadata: true }) },
+  previewArchive: { input: archivePreviewInput, output: messageSource.extend({ conversationId: id, ...previewFields }) },
+  readMailConversation: { input: exact, output: observedSource.extend({ conversationId: id, memberIds: z.array(id).min(1) }) },
+};
 const archivePlan = z.strictObject({
   ...exact.shape,
   identity: hash.describe('SHA-256 of the JSON array [email ID, blob ID, thread ID].'),
@@ -95,13 +108,8 @@ export const inboxZeroMailContract = {
   },
   inboxZeroOriginal: { input: exact, output: observedSource.extend({ original: evidence.omit({ text: true }), sender: z.email().optional() }) },
   inboxZeroSourceState: { input: exact, output: observedSource },
-  inboxZeroArchivePreview: { input: exact.extend({ mailboxId: id }), output: observedSource.extend({
-    before: z.array(z.string()).max(128), after: z.array(z.string()).max(128), removed: z.string(),
-  }) },
-  inboxZeroEvidence: { input: exact.extend({ standing: z.literal(true).optional(), reportEmpty: z.literal(true).optional() }), output: observedSource.extend({
-    messages: z.array(evidence).max(evidenceLimit), coverage, sender: z.email().optional(), standingMetadata: standingMetadata.optional(),
-    bodyUnavailable: bodyUnavailable.optional(),
-  }) },
+  inboxZeroArchivePreview: { input: archivePreviewInput, output: observedSource.extend(previewFields) },
+  inboxZeroEvidence: mailEvidence,
   inboxZeroStandingMetadata: { input: exact, output: observedSource.extend({
     sender: z.email().optional(), standingMetadata,
   }) },
@@ -159,28 +167,151 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     const identity = identityOf(primary);
     return { state, primary, mailboxIds, identity, version: identity };
   }
-  async function observation(client: Jmap, input: Exact, standing = false) {
+  async function retryChangedRead<T>(read: () => Promise<T>): Promise<T> {
+    // Retry only conflicting observations of this read. The RPC signal also bounds transport.
+    for (const delay of [0, 50, 150]) {
+      signal.throwIfAborted();
+      if (delay) await wait(delay, undefined, { signal });
+      try { return await read(); }
+      catch (error) {
+        if (!(error instanceof JmapLabelError) || error.category !== 'state_changed') throw error;
+      }
+    }
+    return invalid('read_unstable');
+  }
+  async function threadMembers(client: Jmap, conversationId: string) {
+    const result = await client.call('Thread/get', { ids: [conversationId], properties: ['id', 'emailIds'] }, 'inbox_zero_thread');
+    const [{ emailIds }] = getRows(result, thread, [conversationId]);
+    if (new Set(emailIds).size !== emailIds.length) invalid();
+    return emailIds;
+  }
+  async function verifyThread(client: Jmap, conversationId: string, members: string[]) {
+    if (!same(members, await threadMembers(client, conversationId))) invalid('state_changed');
+  }
+  async function observation(client: Jmap, input: Exact, standing = false, conditionalWrite = false) {
     const initial = await client.call('Email/get', { ids: [input.emailId], properties: [...properties, ...(standing ? standingFields : ['from'])] }, 'inbox_zero_source');
     const [primary] = getRows(initial, metadataObservation, [input.emailId]);
-    const threadRead = await client.call('Thread/get', { ids: [primary.threadId], properties: ['id', 'emailIds'] }, 'inbox_zero_thread');
-    const [{ emailIds }] = getRows(threadRead, thread, [primary.threadId]);
-    if (!emailIds.includes(primary.id) || new Set(emailIds).size !== emailIds.length) invalid();
+    const emailIds = await threadMembers(client, primary.threadId);
+    if (!emailIds.includes(primary.id)) invalid();
     const state = z.string().min(1).parse(initial.state);
     const selected = [primary.id, ...emailIds.filter(id => id !== primary.id).slice(-(evidenceLimit - 1))];
     const rows: z.infer<typeof observed>[] = [];
     for (let offset = 0; offset < selected.length; offset += 5) {
       const ids = selected.slice(offset, offset + 5);
       const read = await client.call('Email/get', { ids, properties }, 'inbox_zero_evidence_metadata');
-      if (read.state !== state) invalid('state_changed');
+      const batchState = queryState.parse(read.state);
+      if (conditionalWrite && batchState !== state) invalid('state_changed');
       rows.push(...getRows(read, observed, ids));
     }
     rows.sort((a, b) => a.id.localeCompare(b.id));
-    if (rows.some(row => row.threadId !== primary.threadId) || rows.find(row => row.id === primary.id)?.blobId !== primary.blobId) invalid();
+    const anchor = rows.find(row => row.id === primary.id)!;
+    if (rows.some(row => row.threadId !== primary.threadId) || anchor.blobId !== primary.blobId) invalid();
+    if (!same(Object.keys(primary.mailboxIds), Object.keys(anchor.mailboxIds))) invalid('state_changed');
     const members = rows.map(row => [row.id, row.blobId, row.threadId]);
-    const version = createHash('sha256').update(JSON.stringify(rows.length === emailIds.length ? members : [emailIds, members])).digest('hex');
+    // For a capped read, the full member list identifies the conversation
+    // independently of which anchor determined the metadata/body sample.
+    const version = createHash('sha256').update(JSON.stringify(rows.length === emailIds.length ? members : sorted(emailIds))).digest('hex');
     const mailboxIds = sorted(Object.keys(primary.mailboxIds));
     if (!mailboxIds.length || mailboxIds.length > 128) invalid();
-    return { state, primary, mailboxIds, identity: identityOf(primary), version, rows, total: emailIds.length };
+    return { state, primary, mailboxIds, identity: identityOf(primary), version, rows, memberIds: emailIds, total: emailIds.length };
+  }
+  async function readConversation(client: Jmap, input: Exact, conditionalWrite = false) {
+    return retryChangedRead(async () => {
+      const detail = await observation(client, input, false, conditionalWrite);
+      // JMAP message IDs, blob IDs and thread IDs are immutable. The member list
+      // brackets their reads. Mutable archive memberships are checked separately.
+      await verifyThread(client, detail.primary.threadId, detail.memberIds);
+      return detail;
+    });
+  }
+  async function preview(client: Jmap, mailboxId: string, mailboxIds: string[]) {
+    const { boxes } = await client.mailboxes();
+    const removed = boxes.get(mailboxId);
+    if (!mailboxIds.includes(mailboxId) || !removed || !reviewable(removed.role) || !removed.rights.mayRemoveItems)
+      invalid('mailbox_unavailable');
+    const remaining = mailboxIds.filter(id => id !== mailboxId);
+    if (!remaining.length) {
+      const archive = [...boxes.values()].find(box => box.role === 'archive');
+      if (!archive?.rights.mayAddItems) invalid('mailbox_unavailable');
+      remaining.push(archive.id);
+    }
+    const paths = (ids: string[]) => ids.map(id => boxes.get(id)?.path ?? invalid('mailbox_unavailable'));
+    return { before: paths(mailboxIds), after: paths(remaining), removed: removed.path };
+  }
+  async function readEvidence(client: Jmap, { standing, reportEmpty, ...input }: z.infer<typeof mailEvidence.input>) {
+    const { primary, rows, total, version, mailboxIds, identity, memberIds } = await observation(client, input, standing);
+    const preferred = [...rows].sort((a, b) => Number(b.id === input.emailId) - Number(a.id === input.emailId) ||
+      Date.parse(b.receivedAt) - Date.parse(a.receivedAt) || a.id.localeCompare(b.id));
+    const messages: z.infer<typeof evidence>[] = [];
+    let unavailable: z.infer<typeof bodyUnavailable> | undefined;
+    let remaining = 240_000;
+    async function readBodies(ids: string[], html: boolean) {
+      const stage = html ? 'inbox_zero_html_evidence' : 'inbox_zero_evidence';
+      try {
+        const read = await client.call('Email/get', { ids, properties: [...properties, 'subject', 'textBody', 'bodyValues',
+          ...(html ? ['htmlBody'] : [])], bodyProperties: ['partId', 'type'],
+          fetchTextBodyValues: true, ...(html ? { fetchHTMLBodyValues: true } : {}), maxBodyValueBytes: bodyFetchLimit }, stage);
+        queryState.parse(read.state);
+        return getRows(read, observed.passthrough(), ids).map(row => {
+          if (row.threadId !== primary.threadId || row.blobId !== rows.find(mail => mail.id === row.id)?.blobId) invalid();
+          return [row.id, rawBody.safeParse(row).data] as const;
+        });
+      } catch (error) {
+        if (!(error instanceof JmapLabelError) || error.category !== 'response_limit') throw error;
+        diagnose(stage, 'response_limit');
+      }
+    }
+    for (let offset = 0; offset < preferred.length && remaining > 0; offset += 5) {
+      const ids = preferred.slice(offset, offset + 5).map(row => row.id);
+      const batch = await readBodies(ids, false);
+      const bodies = new Map(batch);
+      for (const id of ids) {
+        if (!remaining) break;
+        let row = batch ? bodies.get(id) : (await readBodies([id], false))?.[0][1];
+        const plain = bodyText(row?.textBody, row?.bodyValues ?? {}, false);
+        let content: { text: string; partial?: true } | undefined = completeBody(plain) ? { text: plain.text } : undefined;
+        let reason: typeof unavailable;
+        if (!content) {
+          // JMAP's preferred text rendition can itself contain HTML-only sections.
+          // Read both representations for just this message, in their original part order.
+          const fallback = await readBodies([id], true);
+          row = fallback?.[0][1];
+          const preferred = bodyText(row?.textBody, row?.bodyValues ?? {}, true);
+          const alternative = bodyText(row?.htmlBody, row?.bodyValues ?? {}, true);
+          const complete = [preferred, alternative].find(completeBody);
+          content = complete ? { text: complete.text } : htmlExcerpt(preferred) ?? htmlExcerpt(alternative);
+          if (!fallback) reason = 'body_fetch_limit';
+          else if ([plain, preferred, alternative].some(body => body.tooManyParts)) reason = 'body_parts_limit';
+          else if ([plain, preferred, alternative].some(body => body.text.length > evidenceTextLimit)) reason = 'text_limit';
+          else if (preferred.incomplete && preferred.html || alternative.incomplete && alternative.html) reason = 'incomplete_html';
+          else if (preferred.html || alternative.html) reason = 'no_visible_html';
+          else reason = 'no_readable_body';
+        }
+        const size = content ? Buffer.byteLength(content.text) : 0;
+        if (!row || !content || size > remaining) {
+          if (id === input.emailId) unavailable = size > remaining ? 'text_limit' : reason;
+          continue;
+        }
+        remaining -= size;
+        messages.push({ id, receivedAt: row.receivedAt, url: messageWebUrl(row.threadId, row.id, client.accountId),
+          subject: (row.subject ?? '(no subject)').slice(0, 400), ...content });
+      }
+    }
+    // Bodies are bound to immutable blobs. Recheck the mutable source membership
+    // and the complete thread member list after the last body or HTML read.
+    const current = await singleObservation(client, input);
+    if (current.identity !== identity) invalid();
+    if (!same(current.mailboxIds, mailboxIds)) invalid('state_changed');
+    await verifyThread(client, primary.threadId, memberIds);
+    messages.sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || a.id.localeCompare(b.id));
+    const incomplete = messages.length !== total || messages.some(message => message.partial);
+    // Only Review callers that classify empty evidence themselves can receive it.
+    if (!messages.length && !reportEmpty) invalid(unavailable ?? 'incomplete_body');
+    if (incomplete && messages.length && !(standing && reportEmpty)) diagnose('inbox_zero_evidence', 'incomplete_body');
+    return { ...input, mailboxIds, version, identity, messages, coverage: { total, incomplete },
+      ...(unavailable ? { bodyUnavailable: unavailable } : {}),
+      ...(standing ? { standingMetadata: standingMetadata.parse(primary) } : {}),
+      ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
   }
   return {
     async completionPoll(input: Parameters<typeof completionPoll>[1], imap: Parameters<typeof completionPoll>[2]) {
@@ -379,96 +510,28 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       } };
     },
     async sourceState(input: Exact) {
-      const client = await connect(input.accountId);
-      const { mailboxIds, identity, version } = await observation(client, input);
+      const { mailboxIds, identity, version } = await readConversation(await connect(input.accountId), input);
       return { ...input, mailboxIds, identity, version };
     },
-    async archivePreview({ mailboxId, ...input }: Exact & { mailboxId: string }) {
-      const client = await connect(input.accountId);
-      const { mailboxIds, identity, version } = await observation(client, input);
-      const { boxes } = await client.mailboxes();
-      const removed = boxes.get(mailboxId);
-      if (!mailboxIds.includes(mailboxId) || !removed || !reviewable(removed.role) || !removed.rights.mayRemoveItems)
-        invalid('mailbox_unavailable');
-      const remaining = mailboxIds.filter(id => id !== mailboxId);
-      if (!remaining.length) {
-        const archive = [...boxes.values()].find(box => box.role === 'archive');
-        if (!archive?.rights.mayAddItems) invalid('mailbox_unavailable');
-        remaining.push(archive.id);
-      }
-      const paths = (ids: string[]) => ids.map(id => boxes.get(id)?.path ?? invalid('mailbox_unavailable'));
-      return { ...input, mailboxIds, identity, version, before: paths(mailboxIds), after: paths(remaining), removed: removed.path };
+    async readMailConversation(input: Exact) {
+      const { mailboxIds, identity, version, primary, memberIds } = await readConversation(await connect(input.accountId), input);
+      return { ...input, mailboxIds, identity, version, conversationId: primary.threadId, memberIds };
     },
-    async evidence({ standing, reportEmpty, ...input }: z.infer<typeof inboxZeroMailContract.inboxZeroEvidence.input>) {
+    async previewArchive({ mailboxId, ...input }: z.infer<typeof archivePreviewInput>) {
       const client = await connect(input.accountId);
-      const { state, primary, rows, total, version, mailboxIds, identity } = await observation(client, input, standing);
-      const preferred = [...rows].sort((a, b) => Number(b.id === input.emailId) - Number(a.id === input.emailId) ||
-        Date.parse(b.receivedAt) - Date.parse(a.receivedAt) || a.id.localeCompare(b.id));
-      const messages: z.infer<typeof evidence>[] = [];
-      let unavailable: z.infer<typeof bodyUnavailable> | undefined;
-      let remaining = 240_000;
-      async function readBodies(ids: string[], html: boolean) {
-        const stage = html ? 'inbox_zero_html_evidence' : 'inbox_zero_evidence';
-        try {
-          const read = await client.call('Email/get', { ids, properties: [...properties, 'subject', 'textBody', 'bodyValues',
-            ...(html ? ['htmlBody'] : [])], bodyProperties: ['partId', 'type'],
-            fetchTextBodyValues: true, ...(html ? { fetchHTMLBodyValues: true } : {}), maxBodyValueBytes: bodyFetchLimit }, stage);
-          if (read.state !== state) invalid('state_changed');
-          return getRows(read, observed.passthrough(), ids).map(row => {
-            if (row.threadId !== primary.threadId || row.blobId !== rows.find(mail => mail.id === row.id)?.blobId) invalid();
-            return [row.id, rawBody.safeParse(row).data] as const;
-          });
-        } catch (error) {
-          if (!(error instanceof JmapLabelError) || error.category !== 'response_limit') throw error;
-          diagnose(stage, 'response_limit');
-        }
-      }
-      for (let offset = 0; offset < preferred.length && remaining > 0; offset += 5) {
-        const ids = preferred.slice(offset, offset + 5).map(row => row.id);
-        const batch = await readBodies(ids, false);
-        const bodies = new Map(batch);
-        for (const id of ids) {
-          if (!remaining) break;
-          let row = batch ? bodies.get(id) : (await readBodies([id], false))?.[0][1];
-          const plain = bodyText(row?.textBody, row?.bodyValues ?? {}, false);
-          let content: { text: string; partial?: true } | undefined = completeBody(plain) ? { text: plain.text } : undefined;
-          let reason: typeof unavailable;
-          if (!content) {
-            // JMAP's preferred text rendition can itself contain HTML-only sections.
-            // Read both representations for just this message, in their original part order.
-            const fallback = await readBodies([id], true);
-            row = fallback?.[0][1];
-            const preferred = bodyText(row?.textBody, row?.bodyValues ?? {}, true);
-            const alternative = bodyText(row?.htmlBody, row?.bodyValues ?? {}, true);
-            const complete = [preferred, alternative].find(completeBody);
-            content = complete ? { text: complete.text } : htmlExcerpt(preferred) ?? htmlExcerpt(alternative);
-            if (!fallback) reason = 'body_fetch_limit';
-            else if ([plain, preferred, alternative].some(body => body.tooManyParts)) reason = 'body_parts_limit';
-            else if ([plain, preferred, alternative].some(body => body.text.length > evidenceTextLimit)) reason = 'text_limit';
-            else if (preferred.incomplete && preferred.html || alternative.incomplete && alternative.html) reason = 'incomplete_html';
-            else if (preferred.html || alternative.html) reason = 'no_visible_html';
-            else reason = 'no_readable_body';
-          }
-          const size = content ? Buffer.byteLength(content.text) : 0;
-          if (!row || !content || size > remaining) {
-            if (id === input.emailId) unavailable = size > remaining ? 'text_limit' : reason;
-            continue;
-          }
-          remaining -= size;
-          messages.push({ id, receivedAt: row.receivedAt, url: messageWebUrl(row.threadId, row.id, client.accountId),
-            subject: (row.subject ?? '(no subject)').slice(0, 400), ...content });
-        }
-      }
-      messages.sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || a.id.localeCompare(b.id));
-      const incomplete = messages.length !== total || messages.some(message => message.partial);
-      // Only Review callers that classify empty evidence themselves can receive it.
-      if (!messages.length && !reportEmpty) invalid(unavailable ?? 'incomplete_body');
-      if (incomplete && messages.length && !(standing && reportEmpty)) diagnose('inbox_zero_evidence', 'incomplete_body');
-      return { ...input, mailboxIds, version, identity, messages, coverage: { total, incomplete },
-        ...(unavailable ? { bodyUnavailable: unavailable } : {}),
-        ...(standing ? { standingMetadata: standingMetadata.parse(primary) } : {}),
-        ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
+      const { mailboxIds, identity, primary } = await singleObservation(client, input);
+      return { ...input, mailboxIds, identity, conversationId: primary.threadId, ...await preview(client, mailboxId, mailboxIds) };
     },
+    async archivePreview({ mailboxId, ...input }: z.infer<typeof archivePreviewInput>) {
+      const client = await connect(input.accountId);
+      const { mailboxIds, identity, version } = await readConversation(client, input);
+      return { ...input, mailboxIds, identity, version, ...await preview(client, mailboxId, mailboxIds) };
+    },
+    async evidence(input: z.infer<typeof mailEvidence.input>) {
+      const client = await connect(input.accountId);
+      return retryChangedRead(() => readEvidence(client, input));
+    },
+
     async standingMetadata(input: Exact) {
       const { primary, identity, version, mailboxIds } = await singleObservation(await connect(input.accountId), input, true);
       return { ...input, identity, version, mailboxIds, standingMetadata: standingMetadata.parse(primary),
@@ -502,7 +565,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
           expected.push(archive.id);
         }
         const readMembership = (stage: string) => singleObservation(client, input, false, stage);
-        const actual = input.threadVersion && !input.reconcile ? await observation(client, input) : await readMembership('archive_preflight');
+        const actual = input.threadVersion && !input.reconcile ? await readConversation(client, input, true) : await readMembership('archive_preflight');
         if (input.reconcile) return input.identity === actual.identity && same(expected, actual.mailboxIds) ? 'confirmed' : 'uncertain';
         if (input.threadVersion && input.threadVersion !== actual.version) return 'changed';
         if (!remove.every(box => actual.mailboxIds.includes(box))) return 'skipped';
@@ -566,7 +629,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
         return 'uncertain';
       } catch (error) {
         diagnose(input.reconcile ? 'archive_reconcile' : 'archive_preflight', error instanceof JmapLabelError ? error.category : 'unavailable');
-        return dispatched ? 'uncertain' : error instanceof JmapLabelError && error.definitive && error.category !== 'state_changed' ? 'permanent' : 'retryable';
+        return dispatched ? 'uncertain' : error instanceof JmapLabelError && error.definitive && error.category !== 'read_unstable' ? 'permanent' : 'retryable';
       }
     },
   };

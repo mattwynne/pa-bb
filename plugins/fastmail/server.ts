@@ -1,6 +1,6 @@
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
-import { archiveContract, inboxZeroMail, inboxZeroMailContract } from './inbox-zero.js';
+import { archiveContract, inboxZeroMail, inboxZeroMailContract, mailReadContract } from './inbox-zero.js';
 import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
 import { inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof, inboxZeroContactAddress, applyInboxZeroContactAddress } from './inbox-zero-commands.js';
 import { createConfiguredService } from './contact-groups.js';
@@ -276,13 +276,16 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     }
     return jmapAccess(context, stage, run, 'Fastmail review evidence is unavailable.');
   }
-  async function jmapAccess<T>(context: ArchiveContext, stage: string, run: JmapWork<T>, failure = 'Fastmail evidence is unavailable.') {
+  async function jmapAccess<T>(context: ArchiveContext, stage: string, run: JmapWork<T>, failure = 'Fastmail evidence is unavailable.', reportInstability = false) {
     const signal = AbortSignal.any([context.experimental_signal ?? lifetime.signal, lifetime.signal, configuration.signal, AbortSignal.timeout(30_000)]);
     try {
       const values = await settings.get();
       return await run(inboxZeroMail(values.jmapApiToken, jmapFetch ?? fetch, signal, diagnose), values.jmapApiToken, signal, values);
     } catch (error) {
-      diagnose(stage, error instanceof JmapLabelError || error instanceof EmailUrlError ? error.category : 'unavailable');
+      diagnose(stage, error instanceof JmapLabelError || error instanceof EmailUrlError ? error.category :
+        signal.aborted ? 'cancelled' : 'unavailable');
+      if (reportInstability && error instanceof JmapLabelError && error.category === 'read_unstable')
+        throw new sdk.experimental_PluginRpcRefusal({ code: 'conflict', message: 'The requested mail kept changing during the read. Try again.' });
       throw new Error(failure + ' Check the configured mail connection and exact folder.');
     }
   }
@@ -549,6 +552,18 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       ensureCurrent();
       return result;
     }),
+  }, { experimental_discoverable: false });
+  // Approve consumers here. The read operations themselves only know mail identities and evidence.
+  function mailReadAccess<T>(context: ArchiveContext, stage: string, run: JmapWork<T>) {
+    const caller = context.experimental_caller;
+    if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
+      throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'This caller cannot read mail evidence.' });
+    return jmapAccess(context, stage, run, undefined, true);
+  }
+  bb.rpc.register(mailReadContract, {
+    previewArchive: (input, context) => mailReadAccess(context, 'archive_preview', mail => mail.previewArchive(input)),
+    readMailConversation: (input, context) => mailReadAccess(context, 'mail_conversation', mail => mail.readMailConversation(input)),
+    readMailEvidence: (input, context) => mailReadAccess(context, 'mail_evidence', mail => mail.evidence(input)),
   }, { experimental_discoverable: false });
   bb.rpc.register(archiveContract, {
     archive: (input, context) => trackMailWrite(() =>

@@ -219,6 +219,9 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
   let dispatched = false;
   let state = '1';
   let threadIds = [emailId];
+  const calls = [];
+  let churn = false;
+  let threadReads = 0;
   const bodyBatches = [];
   const htmlReads = [];
   const log = [];
@@ -234,6 +237,8 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
       accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [capability]: {} } } },
     });
     const [[method, input, tag]] = JSON.parse(init.body).methodCalls;
+    calls.push([method, input.ids]);
+    if (churn && method === 'Email/get') state += '-churn';
     assert.equal(input.accountId, accountId);
     const reply = data => Response.json({ methodResponses: [[method, { ...data, accountId }, tag]] });
     switch (method) {
@@ -267,7 +272,9 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
         return reply({ ids: [emailId], position: 0 });
       case 'Thread/get':
         assert.ok(!dispatched || mode !== 'sibling', 'archive readback only checks the exact message');
-        return reply({ list: [{ id: 'Tfixture', emailIds: threadIds }], notFound: [] });
+        threadReads++;
+        return reply({ list: [{ id: 'Tfixture', emailIds: mode === 'unstable' && threadReads % 2 === 0
+          ? [...threadIds, 'Mlate'] : threadIds }], notFound: [] });
       case 'Email/get':
         if (dispatched) {
           readbacks++;
@@ -285,7 +292,7 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
         const plainPart = part('1.1', 'text/plain');
         const htmlPart = part('1.2', 'text/html');
         return reply({
-        state: input.fetchHTMLBodyValues && changeOnHtml === 'state' ? 'different' : state, notFound: [], list: input.ids.map(id => ({
+        state, notFound: input.ids.filter(id => id === 'Mmissing'), list: input.ids.filter(id => id !== 'Mmissing').map(id => ({
           id, blobId: input.fetchHTMLBodyValues && changeOnHtml === 'blob' ? 'Bdifferent' : 'B' + id,
           threadId: id === 'Mother' || dispatched && mode === 'changed_identity' ||
             input.fetchHTMLBodyValues && changeOnHtml === 'conversation' ? 'Tother' : 'Tfixture',
@@ -329,10 +336,12 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
     }
   });
   const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
-  return { call, log, bodyBatches, htmlReads, get writes() { return writes; }, get readbacks() { return readbacks; },
+  return { call, log, calls, bodyBatches, htmlReads, startChurn() { churn = true; }, get writes() { return writes; }, get readbacks() { return readbacks; },
     move() { mailboxIds = { work: true }; },
     updateConversation() { threadIds = [...threadIds, 'Mnew']; },
-    longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; }, mode: value => { mode = value; }, close: () => host.harness.lifecycle.dispose() };
+    longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; },
+    setMembers(ids) { threadIds = ids; },
+    mode: value => { mode = value; }, close: () => host.harness.lifecycle.dispose() };
 }
 
 function archivePlan({ accountId, emailId, mailboxIds, identity, version }) {
@@ -391,8 +400,8 @@ test('HTML evidence bounds excerpts and reports an unreadable body without leaki
   }
 });
 
-test('an exact HTML fallback rejects changed mailbox state, blob or conversation', async () => {
-  for (const changeOnHtml of ['state', 'blob', 'conversation']) {
+test('an exact HTML fallback rejects a changed blob or conversation', async () => {
+  for (const changeOnHtml of ['blob', 'conversation']) {
     const f = await fixture({ mime: htmlMime(htmlBulletin), changeOnHtml });
     try {
       await assert.rejects(f.call('inboxZeroEvidence', { accountId, emailId, reportEmpty: true }), /evidence is unavailable/);
@@ -400,6 +409,57 @@ test('an exact HTML fallback rejects changed mailbox state, blob or conversation
       assert.match(f.log.join('\n'), /state_changed|invalid_evidence/);
     } finally { await f.close(); }
   }
+});
+
+test('exact archive preview and conversation body reads tolerate unrelated account churn', async () => {
+  const f = await fixture({ onlyInbox: true, mime: htmlMime(htmlBulletin) });
+  try {
+    const input = { accountId, emailId };
+    const before = await f.call('readMailConversation', input);
+    f.startChurn();
+    f.calls.length = 0;
+    const preview = await f.call('previewArchive', { ...input, mailboxId: 'inbox' });
+    assert.deepEqual(f.calls, [['Email/get', [emailId]], ['Mailbox/get', undefined]]);
+    assert.deepEqual(preview, { ...input, identity: before.identity, conversationId: 'Tfixture',
+      mailboxIds: ['inbox'], before: ['Inbox'], after: ['Localized Archive'], removed: 'Inbox' });
+    assert.deepEqual(await f.call('readMailConversation', input), before);
+    const body = await f.call('readMailEvidence', input);
+    assert.equal(body.version, before.version);
+    assert.ok(body.messages[0].text.length > 0);
+    assert.deepEqual(f.htmlReads, [emailId]);
+    assert.equal(f.writes, 0);
+    await assert.rejects(f.call('previewArchive', { ...input, emailId: 'Mmissing', mailboxId: 'inbox' }), /unavailable/);
+    await assert.rejects(f.call('previewArchive', { ...input, accountId: 'u99999999', mailboxId: 'inbox' }), /unavailable/);
+    f.move();
+    await assert.rejects(f.call('previewArchive', { ...input, mailboxId: 'inbox' }), /unavailable/);
+    assert.equal(f.writes, 0);
+  } finally { await f.close(); }
+});
+
+test('conversation reads cap recovery and report continued changes without writing', async () => {
+  const f = await fixture();
+  try {
+    f.mode('unstable');
+    await assert.rejects(f.call('readMailConversation', { accountId, emailId }), /kept changing/);
+    assert.equal(f.calls.filter(([method]) => method === 'Thread/get').length, 6);
+    assert.equal(f.writes, 0);
+    assert.deepEqual(f.log, ['Fastmail mail_conversation read_unstable']);
+  } finally { await f.close(); }
+});
+
+test('conversation proof covers all members even when the rows read for different anchors are capped', async () => {
+  const f = await fixture();
+  try {
+    const memberIds = [emailId, ...Array.from({ length: 101 }, (_, index) => 'M' + index)];
+    f.setMembers(memberIds);
+    const oldest = await f.call('readMailConversation', { accountId, emailId });
+    const newest = await f.call('readMailConversation', { accountId, emailId: memberIds.at(-1) });
+    assert.deepEqual(oldest.memberIds, memberIds);
+    assert.equal(oldest.version, newest.version);
+    f.setMembers(memberIds.slice(1));
+    assert.equal(await f.call('archive', archivePlan(newest)), 'changed');
+    assert.equal(f.writes, 0);
+  } finally { await f.close(); }
 });
 
 test('the JMAP transport cap preserves complete messages when a body batch exceeds it', async () => {

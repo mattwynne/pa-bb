@@ -657,7 +657,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const item = lookup(session, conversationId);
     if (!item?.emailIds.includes(emailId) || !await ports.matches(threadId, sessionId, conversationId))
       throw new DeckError('This message is outside the current conversation’s review.');
-    return ports.review.readRelated(session.mailbox.accountId, { emailId, conversationId });
+    const expected = (item.refresh?.status === 'sent' ? item.refresh.preparation.source : item.source)?.sources
+      .find(row => row.emailId === emailId);
+    return ports.review.readRelated(session.mailbox.accountId, { emailId, conversationId }, expected);
   }
 
   async function unsubscribeEvidence(threadId: string, sessionId: string, conversationId: string, diagnosticsOnly?: true) {
@@ -1180,9 +1182,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         // Dispatch might have succeeded. Settle by reading the bound BB conversation.
         diagnose(session, item, stage, check?.reason ?? 'unconfirmed', 'uncertain');
       } else if (stage === 'membership' || stage === 'source') {
+        const unstable = check?.reason === 'read_unstable';
         failPreparation(session, item, check?.stage ?? stage, check?.reason ?? 'unavailable',
-          'Could not verify the original Fastmail messages.',
-          request ? 'Check the original messages and mailbox in Fastmail, then recheck preparation.' : undefined, check?.emailId);
+          unstable ? 'The conversation kept changing while Review was preparing the card.' : 'Could not verify the original Fastmail messages.',
+          unstable ? 'Recheck preparation to read the conversation again.' :
+            request ? 'Check the original messages and mailbox in Fastmail, then recheck preparation.' : undefined, check?.emailId);
       } else {
         const mail = stage === 'conversation_membership' || stage === 'card_context';
         failPreparation(session, item, stage, check?.reason ?? 'unavailable',
