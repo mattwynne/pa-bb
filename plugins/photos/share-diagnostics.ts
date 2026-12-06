@@ -9,13 +9,16 @@ import type { DestinationSummary } from './destination.ts';
 import { GALLERY_LIMIT } from './share.ts';
 
 const historyLimit = 20;
-// A photo can use two preview attempts, an original metadata read, and an upload.
-const stageLimit = 8 * GALLERY_LIMIT + 6;
+// Three ticket/fetch/encode attempts, GPS metadata, upload, plus review and rechecks.
+const stageLimit = 12 * GALLERY_LIMIT + 8;
 const elapsedMs = (start: number) => Math.max(0, Math.round(performance.now() - start));
 const stageName = z.enum(['preflight', 'membership_check', 'rendition_tickets', 'photo_fetch',
-  'photo_encode', 'photo_upload', 'destination_recheck', 'apply_writes', 'verification_read']);
+  'photo_encode', 'photo_review', 'photo_upload', 'destination_recheck', 'apply_writes', 'verification_read']);
 const shareOutcome = z.enum(['started', 'shared', 'failed', 'uncertain', 'not_sent']);
 const stageFacts = z.object({
+  source: z.enum(['large', 'medium', 'original']).optional(),
+  reason: z.enum(['missing_preview', 'photo_metadata', 'photo_missing', 'photo_codec', 'photo_source_limit',
+    'photo_pixel_limit', 'photo_decode', 'timeout', 'cancelled', 'review_invalid', 'review_expired', 'review_cancelled', 'review_unseen']).optional(),
   status: z.number().int().min(100).max(599).optional(),
   sizeBand: z.enum(['under_100_kb', '100_to_499_kb', '500_to_999_kb', '1_to_4_mb', '5_mb_or_more']).optional(),
   mcpResult: z.enum(['success', 'tool_error', 'invalid_result', 'protocol_error', 'timeout',
@@ -124,7 +127,8 @@ export function shareDiagnostics(db: ReturnType<BbPluginApi['storage']['database
         } finally {
           const validation = error instanceof GrainWriteValidationError ? error : undefined;
           const parsed = stageEntry.safeParse({
-            ...facts, stage, photo, offsetMs: Math.max(0, Math.round(at - started)), durationMs: elapsedMs(at),
+            ...facts, ...(error && stageFacts.shape.reason.safeParse(error.category).success && { reason: error.category }),
+            stage, photo, offsetMs: Math.max(0, Math.round(at - started)), durationMs: elapsedMs(at),
             outcome: error ? 'failed' : 'ok', category: error?.category,
             hudCode: validation?.code, field: validation?.field,
           });
@@ -134,7 +138,9 @@ export function shareDiagnostics(db: ReturnType<BbPluginApi['storage']['database
           }
           if (error) {
             const details = [parsed.data?.hudCode, parsed.data?.field].filter(Boolean).join(' ');
-            log(`Photos ${stage} ${error.category}${details ? ` ${details}` : ''} operation=${operationId}`);
+            const source = stageFacts.shape.source.safeParse(facts.source).data;
+            const position = stageEntry.shape.photo.safeParse(photo).data;
+            log(`Photos ${stage} ${error.category}${position ? ` photo=${position}` : ''}${source ? ` source=${source}` : ''}${details ? ` ${details}` : ''} operation=${operationId}`);
           }
         }
       };

@@ -38,7 +38,7 @@ export async function shareGallery(rpc: Rpc, gallery: Gallery, progress: (value:
         message: 'BB lost contact with the share. Check its status before sharing this gallery again.' };
     } else {
       misses = 0;
-      if (result.state === 'shared' || result.state === 'failed' || result.state === 'uncertain' || result.state === 'not_sent') return result;
+      if (result.state === 'shared' || result.state === 'failed' || result.state === 'uncertain' || result.state === 'not_sent' || result.state === 'review') return result;
       progress(result);
     }
     await new Promise(resolve => setTimeout(resolve, 1000));

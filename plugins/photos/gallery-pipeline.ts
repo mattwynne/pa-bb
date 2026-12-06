@@ -37,7 +37,7 @@ type Input = z.infer<typeof rpcContract.shareGallery.input>;
 export type ShareProgress = z.infer<typeof rpcContract.galleryProgress.output>;
 export type ShareResult = Extract<ShareProgress, { state: 'shared' | 'failed' | 'uncertain' | 'not_sent' }>;
 type Tickets = z.infer<typeof rpcContract.photoVersionTickets.output>;
-type Rendition = Awaited<ReturnType<typeof grainJpeg>> & { location?: PhotoLocation };
+export type Rendition = Awaited<ReturnType<typeof grainJpeg>> & { location?: PhotoLocation; source?: 'large' | 'medium' | 'original' };
 type Receipt = {
   // Legacy receipts store the record timestamp. New ones store dispatch time.
   key: string; endpoint: string; actor: string; destination: string; destinationName: string | null; createdAt: string;
@@ -78,22 +78,36 @@ export function shareReceipts(bb: BbPluginApi): Receipts {
   };
 }
 
-async function readBytes(reply: Response, limit: number) {
+async function abortable<T>(work: Promise<T>, signal: AbortSignal, cancel: () => void = () => {}) {
+  if (signal.aborted) { cancel(); void work.catch(() => {}); signal.throwIfAborted(); }
+  let stop: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    stop = () => { try { cancel(); } finally { reject(signal.reason); } };
+    signal.addEventListener('abort', stop, { once: true });
+  });
+  try { return await Promise.race([work, aborted]); }
+  finally { signal.removeEventListener('abort', stop); }
+}
+
+async function readBytes(reply: Response, limit: number, signal?: AbortSignal) {
   const announced = Number(reply.headers.get('content-length'));
   if (!reply.ok || !reply.body || announced > limit) {
     await reply.body?.cancel();
-    throw new Error('Invalid response');
+    if (announced > limit && signal) throw new PhotosError('photo_source_limit');
+    throw new Error('Invalid bounded response');
   }
-  const chunks = [];
+  const chunks: Uint8Array[] = [];
   let size = 0;
   const reader = reply.body.getReader();
   try {
     for (;;) {
-      const part = await reader.read();
+      const part = await (signal ? abortable(reader.read(), signal, () => { void reader.cancel().catch(() => {}); }) : reader.read());
+      signal?.throwIfAborted();
       if (part.done) break;
       size += part.value.byteLength;
       if (size > limit) {
         await reader.cancel();
+        if (signal) throw new PhotosError('photo_source_limit');
         throw new Error('Response exceeds limit');
       }
       chunks.push(part.value);
@@ -102,23 +116,60 @@ async function readBytes(reply: Response, limit: number) {
   } finally { reader.releaseLock(); }
 }
 
-export async function grainJpeg(source: Buffer, signal: AbortSignal) {
-  const image = sharp(source, { limitInputPixels: 32_000_000 });
-  const { format, width, height, orientation, exif, xmp, iptc, comments } = await image.metadata();
-  if (!width || !height || !format || !['jpeg', 'png', 'webp', 'heif', 'gif', 'tiff'].includes(format))
-    throw new PhotosError('photo_prepare');
+/** JPEG, PNG and WebP originals only; GIF (including animation) and HEIC are refused. */
+export async function grainJpeg(source: Buffer, signal: AbortSignal, cloudOrientation?: number | null, original = false) {
   signal.throwIfAborted();
-  if (format === 'jpeg' && (orientation === undefined || orientation === 1) &&
-    Math.max(width, height) <= maxEdge && source.byteLength <= maxBytes && !exif && !xmp && !iptc && !comments?.length)
-    return { bytes: source, width, height };
+  if (source.length > sourceLimit) throw new PhotosError('photo_source_limit');
+  if (!source.length) throw new PhotosError('photo_decode');
+  if (original && (source.subarray(0, 3).toString() === 'GIF' || source.subarray(4, 8).toString() === 'ftyp'))
+    throw new PhotosError('photo_codec');
+  const image = sharp(source, { limitInputPixels: false }).timeout({ seconds: 10 });
+  // Metadata does not decode pixels. Inspect dimensions before allowing native decode.
+  let metadata: Awaited<ReturnType<typeof image.metadata>>;
+  try { metadata = await image.metadata(); }
+  catch (error) { signal.throwIfAborted(); throw failure(error, 'photo_decode'); }
+  signal.throwIfAborted();
+  const { format, width, height } = metadata;
+  if (!width || !height || !format) throw new PhotosError('photo_decode');
+  if (width * height > 32_000_000) throw new PhotosError('photo_pixel_limit');
+  if (!(original ? ['jpeg', 'png', 'webp'] : ['jpeg', 'png', 'webp', 'heif', 'gif', 'tiff']).includes(format))
+    throw new PhotosError('photo_codec');
+  const valid = (value: number | undefined | null): value is number => Number.isInteger(value) && value! >= 1 && value! <= 8;
+  // libvips can normalize an invalid EXIF orientation to 1. Read the actual tag
+  // so invalid metadata cannot mask the authorized CloudKit fallback.
+  let orientation: number | undefined;
+  try {
+    const tag = ExifReader.load(source, { expanded: true, includeTags: { exif: ['Orientation'] } }).exif?.Orientation?.value;
+    if (typeof tag === 'number') orientation = tag;
+  } catch { /* Missing or malformed EXIF supplies no orientation. */ }
+  const effective = valid(orientation) ? orientation : valid(cloudOrientation) ? cloudOrientation : 1;
+  signal.throwIfAborted();
 
+  // Recreate with the pixel fence for decoding; never retain input metadata.
+  const decode = sharp(source, { limitInputPixels: 32_000_000 }).timeout({ seconds: 10 });
   for (const size of [maxEdge, 1500, 1000, 600, 300]) {
     for (const quality of [88, 74, 60, 48]) {
       signal.throwIfAborted();
-      const { data, info } = await image.clone().autoOrient().resize({
-        width: size, height: size, fit: 'inside', withoutEnlargement: true,
-      }).flatten({ background: '#ffffff' }).jpeg({ quality, mozjpeg: true }).toBuffer({ resolveWithObject: true });
-      if (data.length <= maxBytes) return { bytes: data, width: info.width, height: info.height };
+      const output = decode.clone();
+      const encodeSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      switch (effective) {
+        case 2: output.flop(); break;
+        case 3: output.rotate(180); break;
+        case 4: output.flip(); break;
+        case 5: output.flip().rotate(90); break;
+        case 6: output.rotate(90); break;
+        case 7: output.flop().rotate(90); break;
+        case 8: output.rotate(270); break;
+      }
+      try {
+        // Drain the bounded native operation on cancellation before releasing the
+        // share slot; racing its promise would allow overlapping abandoned decodes.
+        const { data, info } = await output.resize({
+          width: size, height: size, fit: 'inside', withoutEnlargement: true,
+        }).flatten({ background: '#ffffff' }).jpeg({ quality, mozjpeg: true }).toBuffer({ resolveWithObject: true });
+        encodeSignal.throwIfAborted();
+        if (data.length <= maxBytes) return { bytes: data, width: info.width, height: info.height };
+      } catch (error) { encodeSignal.throwIfAborted(); throw failure(error, 'photo_decode'); }
     }
   }
   throw new PhotosError('photo_prepare');
@@ -147,74 +198,85 @@ function photoLocation(source: Buffer): PhotoLocation | undefined {
 }
 
 export function appleRenditions({ tickets, base, fetcher = fetch }: {
-  tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' | 'original' }, signal: AbortSignal): Promise<Tickets>;
+  tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' | 'original'; refreshMissingPreviews?: boolean }, signal: AbortSignal): Promise<Tickets>;
   base(): string; fetcher?: FetchLike;
 }) {
-  async function sourceReader<Result>(library: string, ids: string[], signal: AbortSignal, step: ShareStep,
-    fromSource: (bytes: Buffer, photo?: number) => Promise<Result>) {
-    const large = await step('rendition_tickets', 'photo_prepare', async () => {
-      const result = await tickets({ library, ids, version: 'large' }, signal);
-      if (!result.ok) throw new PhotosError('photo_prepare');
-      return result.tickets;
-    });
+  async function sourceReader<Result>(library: string, ids: string[], signal: AbortSignal, step: ShareStep, sharing: boolean,
+    fromSource: (bytes: Buffer, photo?: number, orientation?: number | null, original?: boolean, source?: 'large' | 'medium' | 'original') => Promise<Result>) {
+    const ticketInput = (selected: string[], version: 'large' | 'medium' | 'original') => ({ library, ids: selected, version,
+      ...(sharing && { refreshMissingPreviews: true }) });
+    const readTickets = (selected: string[], version: 'large' | 'medium' | 'original', request: AbortSignal, photo?: number, required = false) =>
+      step('rendition_tickets', 'photo_metadata', async facts => {
+        facts.source = version;
+        const bounded = AbortSignal.any([request, AbortSignal.timeout(30_000)]);
+        bounded.throwIfAborted();
+        const result = await abortable(tickets(ticketInput(selected, version), bounded), bounded);
+        if (!result.ok || selected.some(id => !Object.hasOwn(result.tickets, id))) throw new PhotosError('photo_metadata');
+        if (required && selected.some(id => result.tickets[id] === null)) throw new PhotosError('photo_missing');
+        if (version !== 'original' && selected.every(id => result.tickets[id] === null)) facts.reason = 'missing_preview';
+        return result;
+      }, photo);
+    const large = await readTickets(ids, 'large', signal);
     return async (id: string, photo?: number) => {
-      const fetchPhoto = (ticket: string, fetchSignal: AbortSignal) =>
+      const fetchPhoto = (ticket: string, fetchSignal: AbortSignal, source: 'large' | 'medium' | 'original') =>
         step('photo_fetch', 'photo_prepare', async facts => {
+          facts.source = source;
           const url = new URL('/api/v1/plugins/icloud/http/photo-version', base());
           url.searchParams.set('ticket', ticket);
-          const reply = await fetcher(url, { redirect: 'error', signal: fetchSignal });
+          const reply = await abortable(fetcher(url, { redirect: 'error', signal: fetchSignal }), fetchSignal);
           if (reply.status) facts.status = reply.status;
-          const bytes = await readBytes(reply, sourceLimit);
+          const bytes = await readBytes(reply, sourceLimit, fetchSignal);
           facts.sizeBand = byteBand(bytes.length);
           return bytes;
         }, photo);
-      const rendition = async (ticket: string): Promise<Result & { location?: PhotoLocation; locationUnavailable?: true }> => {
-        const bytes = await fetchPhoto(ticket, AbortSignal.any([signal, AbortSignal.timeout(30_000)]));
-        const result = await fromSource(bytes, photo);
+      const rendition = async (ticket: string, source: 'large' | 'medium' | 'original', orientation?: number | null):
+        Promise<Result & { source: 'large' | 'medium' | 'original'; location?: PhotoLocation; locationUnavailable?: true }> => {
+        const bytes = await fetchPhoto(ticket, AbortSignal.any([signal, AbortSignal.timeout(30_000)]), source);
+        const result = await fromSource(bytes, photo, orientation, source === 'original', source);
         let location = photoLocation(bytes);
-        if (!location) {
-          // Apple previews can omit GPS. Use the original only as a metadata source.
+        if (!location && source !== 'original') {
+          // Preserve the separately approved GPS metadata read, independent of image fallback.
           try {
             const originalSignal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
-            const original = await step('rendition_tickets', 'photo_prepare', async () => {
-              const result = await tickets({ library, ids: [id], version: 'original' }, originalSignal);
-              if (!result.ok) throw new PhotosError('photo_prepare');
-              return Object.hasOwn(result.tickets, id) && result.tickets[id];
-            }, photo);
-            if (original && original !== ticket) location = photoLocation(await fetchPhoto(original, originalSignal));
+            const original = (await readTickets([id], 'original', originalSignal, photo)).tickets[id];
+            if (original && original !== ticket) location = photoLocation(await fetchPhoto(original, originalSignal, 'original'));
           } catch {
             signal.throwIfAborted();
-            return { ...result, locationUnavailable: true as const };
+            return { ...result, source, locationUnavailable: true as const };
           }
         }
-        return { ...result, ...(location && { location }) };
+        return { ...result, source, ...(location && { location }) };
       };
-      const preferred = Object.hasOwn(large, id) && large[id];
+      const preferred = large.tickets[id];
+      let previewError: unknown;
       if (preferred) {
-        try { return await rendition(preferred); }
-        catch { signal.throwIfAborted(); }
+        try { return await rendition(preferred, 'large'); }
+        catch (error) { signal.throwIfAborted(); previewError = error; }
       }
-      const alternate = await step('rendition_tickets', 'photo_prepare', async () => {
-        const medium = await tickets({ library, ids: [id], version: 'medium' }, signal);
-        const ticket = medium.ok && Object.hasOwn(medium.tickets, id) && medium.tickets[id];
-        if (!ticket) throw new PhotosError('photo_prepare');
-        return ticket;
-      }, photo);
-      return rendition(alternate);
+      const medium = await readTickets([id], 'medium', signal, photo);
+      if (medium.tickets[id]) return rendition(medium.tickets[id], 'medium');
+      // A failed preview download/decoder is not evidence of missing provider resources.
+      if (previewError) throw previewError;
+      if (!sharing) throw new PhotosError('photo_missing');
+      const original = await readTickets([id], 'original', signal, photo, true);
+      if (!original.tickets[id]) throw new PhotosError('photo_missing');
+      return rendition(original.tickets[id], 'original', original.originalOrientations?.[id]);
     };
   }
 
   return {
     prepare(library: string, ids: string[], signal: AbortSignal, step: ShareStep = unobservedStep) {
-      return sourceReader(library, ids, signal, step, (bytes, photo) =>
+      return sourceReader(library, ids, signal, step, true, (bytes, photo, orientation, original, source) =>
         step('photo_encode', 'photo_prepare', async facts => {
-          const result = await grainJpeg(bytes, signal);
+          facts.source = source;
+          if (original) { facts.source = 'original'; facts.reason = 'missing_preview'; }
+          const result = await grainJpeg(bytes, signal, orientation, original);
           facts.sizeBand = byteBand(result.bytes.length);
           return result;
         }, photo));
     },
     async preview(library: string, ids: string[], signal: AbortSignal) {
-      const read = await sourceReader(library, ids, signal, unobservedStep, async () => ({}));
+      const read = await sourceReader(library, ids, signal, unobservedStep, false, async () => ({}));
       const locations: (PhotoLocation | null | 'unavailable')[] = [];
       for (let offset = 0; offset < ids.length; offset += 3) {
         if (signal.aborted) {
@@ -295,9 +357,10 @@ const uncertain: ShareResult = {
 };
 const rejected: ShareResult = { state: 'failed', message: new PhotosError('grain_validation').message };
 
-export function galleryPipeline({ lookup, prepare, call, fetcher = fetch, receipts, log, remember }: {
+export function galleryPipeline({ lookup, prepare, call, fetcher = fetch, receipts, log, remember, review }: {
   lookup(): Promise<GrainSession>;
   remember?(session: GrainSession, destination: string): void;
+  review?(input: Input, session: GrainSession, photos: Rendition[], signal: AbortSignal): Promise<void>;
   prepare: ReturnType<typeof appleRenditions>['prepare'];
   call: GrainCall;
   fetcher?: FetchLike;
@@ -405,11 +468,28 @@ export function galleryPipeline({ lookup, prepare, call, fetcher = fetch, receip
       fallback = 'photo_prepare';
       progress({ state: 'preparing', current: 1, total });
       const rendition = await prepare(input.library, input.ids, signal, step);
+      const prepared: Rendition[] = [];
       const photos: Photo[] = [];
       for (const [i, id] of input.ids.entries()) {
         fallback = 'photo_prepare';
         progress({ state: 'preparing', current: i + 1, total });
-        const photo = await rendition(id, i + 1);
+        try { prepared.push(await rendition(id, i + 1)); }
+        catch (error) {
+          const safe = failure(error, 'photo_prepare');
+          return { state: 'failed', message: `Photo ${i + 1}: ${safe.message}` };
+        }
+      }
+      if (prepared.some(photo => photo.source === 'original')) {
+        await step('photo_review', 'review_invalid', async () => {
+          if (!review) throw new PhotosError('review_invalid');
+          await review(input, session, prepared, signal);
+        });
+        // A review can remain open for minutes. Reuse the audience rules before
+        // resuming uploads, as well as the existing final check before posting.
+        if (group) await step('destination_recheck', 'grain_group', () => verifyGroup(group.source.service, group.destination.visibility));
+      }
+      signal.throwIfAborted();
+      for (const [i, photo] of prepared.entries()) {
         fallback = 'photo_upload';
         progress({ state: 'uploading', current: i + 1, total });
         photos.push(await step('photo_upload', 'photo_upload', async facts => {

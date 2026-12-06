@@ -13,6 +13,7 @@ import { grainMcp } from '../grain.ts';
 import { rpcContract } from '../contract.ts';
 import { shareGallery } from '../share.ts';
 import { shareDiagnostics } from '../share-diagnostics.ts';
+import { galleryReview } from '../gallery-review.ts';
 import { registerPhotos } from '../dist/server.js';
 import hudGalleryWrites from './fixtures/hud-new-gallery-writes.json' with { type: 'json' };
 
@@ -215,7 +216,7 @@ test('Apple large/medium tickets are streamed from BB loopback and JPEG output i
     .withMetadata({ orientation: 6 }).jpeg({ quality: 100 }).toBuffer();
   const jpeg = await sharp({ create: { width: 80, height: 60, channels: 3, background: 'red' } }).jpeg().toBuffer();
   const same = await grainJpeg(jpeg, signal);
-  assert.equal(same.bytes, jpeg);
+  assert.equal((await sharp(same.bytes).metadata()).format, 'jpeg');
   assert.ok(image.length > 1_000_000);
   const encoded = await grainJpeg(image, signal);
   const info = await sharp(encoded.bytes).metadata();
@@ -242,10 +243,11 @@ test('Apple large/medium tickets are streamed from BB loopback and JPEG output i
     },
   });
   const rendition = await prepare('library-fixture', ['b'], signal);
-  assert.deepEqual((await rendition('b')).bytes, jpeg);
+  assert.deepEqual((await rendition('b')).bytes, same.bytes);
   assert.deepEqual(calls.map(call => [call.library, call.version, call.ids]), [
     ['library-fixture', 'large', ['b']], ['library-fixture', 'medium', ['b']], ['library-fixture', 'original', ['b']],
   ]);
+  assert.ok(calls.every(call => call.refreshMissingPreviews === true));
 });
 
 const vancouverLocation = { $type: 'community.lexicon.location.geo', latitude: '49.25', longitude: '-123.1' };
@@ -283,7 +285,7 @@ test('GPS comes from the preview or a bounded original read, and upload JPEGs ca
 const input = { job: randomUUID(), library: 'fixture-library', ids: ['b', 'a'], destination: group.did, expectedVisibility: 'members',
   title: 'Late summer', words: 'A day outside' };
 
-function pipelineFixture(mode = 'success', initial = new Map(), locations = {}) {
+function pipelineFixture(mode = 'success', initial = new Map(), locations = {}, options = {}) {
   const events = [];
   const logs = [];
   let write;
@@ -291,6 +293,7 @@ function pipelineFixture(mode = 'success', initial = new Map(), locations = {}) 
   const pipeline = galleryPipeline({
     lookup: async () => session,
     log: line => logs.push(line),
+    review: options.review,
     receipts: {
       get: key => initial.get(key),
       begin: receipt => { assert.ok(!initial.has(receipt.key)); initial.set(receipt.key, { ...receipt }); },
@@ -300,7 +303,9 @@ function pipelineFixture(mode = 'success', initial = new Map(), locations = {}) 
       assert.equal(library, input.library); assert.deepEqual(ids, input.ids);
       return async id => {
         events.push(id);
-        return { bytes: Buffer.from(id), width: id === 'a' ? 120 : 300, height: 200, location: locations[id] };
+        if (mode === 'prepare-failure' && id === 'a') throw new Error(secret);
+        return { bytes: Buffer.from(id), width: id === 'a' ? 120 : 300, height: 200, location: locations[id],
+          ...(options.original && { source: 'original' }) };
       };
     },
     fetcher: async (url, request) => {
@@ -355,13 +360,71 @@ function pipelineFixture(mode = 'success', initial = new Map(), locations = {}) 
   return { pipeline, events, logs, initial, write: () => write };
 }
 
+test('A later preparation failure causes no uploads or publication', async () => {
+  const fixture = pipelineFixture('prepare-failure');
+  const result = await fixture.pipeline(input, () => {}, signal);
+  assert.equal(result.state, 'failed');
+  assert.match(result.message, /^Photo 2:/);
+  assert.deepEqual(fixture.events, ['describe_method', 'social.grain.group.listGroups', 'b', 'a']);
+  assert.equal(fixture.write(), undefined);
+});
+
+test('Original review suspends all uploads, then sends the exact reviewed bytes once in order', async () => {
+  const review = galleryReview(async () => session);
+  let present;
+  const shown = new Promise(resolve => { present = resolve; });
+  const fixture = pipelineFixture('success', new Map(), {}, { original: true,
+    review: (input, session, photos, signal) => review.wait(input, session, photos, signal, present) });
+  const completion = fixture.pipeline(input, () => {}, signal);
+  const state = await shown;
+  assert.deepEqual(fixture.events, ['describe_method', 'social.grain.group.listGroups', 'b', 'a']);
+  const args = { job: input.job, review: state.review, library: input.library, ids: input.ids, expectedAccount: account.did };
+  for (const [i, id] of input.ids.entries()) assert.equal((await review.image({ ...args, photo: i + 1 })).bytes.toString(), id);
+  await review.decide({ ...args, action: 'approve' });
+  assert.equal((await completion).state, 'shared');
+  assert.deepEqual(fixture.events, ['describe_method', 'social.grain.group.listGroups', 'b', 'a',
+    'social.grain.group.listGroups', 'upload-b', 'upload-a', 'social.grain.group.listGroups', 'apply_writes']);
+  await assert.rejects(review.decide({ ...args, action: 'approve' }));
+});
+
+test('Cancelling original review uploads nothing and leaves the draft input intact', async () => {
+  const review = galleryReview(async () => session);
+  let present;
+  const shown = new Promise(resolve => { present = resolve; });
+  const fixture = pipelineFixture('success', new Map(), {}, { original: true,
+    review: (input, session, photos, signal) => review.wait(input, session, photos, signal, present) });
+  const before = JSON.stringify(input);
+  const completion = fixture.pipeline(input, () => {}, signal);
+  const state = await shown;
+  await review.decide({ job: input.job, review: state.review, library: input.library, ids: input.ids,
+    expectedAccount: account.did, action: 'cancel' });
+  assert.equal((await completion).state, 'failed');
+  assert.equal(fixture.events.some(event => event.startsWith('upload') || event === 'apply_writes'), false);
+  assert.equal(JSON.stringify(input), before);
+});
+
+test('Audience changes during original review stop the share before uploads resume', async () => {
+  const review = galleryReview(async () => session);
+  let present;
+  const shown = new Promise(resolve => { present = resolve; });
+  const fixture = pipelineFixture('audience-changed', new Map(), {}, { original: true,
+    review: (input, session, photos, signal) => review.wait(input, session, photos, signal, present) });
+  const completion = fixture.pipeline(input, () => {}, signal);
+  const state = await shown;
+  const args = { job: input.job, review: state.review, library: input.library, ids: input.ids, expectedAccount: account.did };
+  for (const photo of [1, 2]) await review.image({ ...args, photo });
+  await review.decide({ ...args, action: 'approve' });
+  assert.equal((await completion).state, 'failed');
+  assert.equal(fixture.events.some(event => event.startsWith('upload') || event === 'apply_writes'), false);
+});
+
 test('Share uploads photos in order and posts with the private pool template once', async () => {
   const { pipeline, write, events } = pipelineFixture();
   const progress = [];
   assert.deepEqual(await pipeline(input, p => progress.push(p), signal), { state: 'shared', url: null });
-  assert.deepEqual(events, ['describe_method', 'social.grain.group.listGroups', 'b', 'upload-b', 'a', 'upload-a', 'social.grain.group.listGroups', 'apply_writes']);
+  assert.deepEqual(events, ['describe_method', 'social.grain.group.listGroups', 'b', 'a', 'upload-b', 'upload-a', 'social.grain.group.listGroups', 'apply_writes']);
   assert.deepEqual(progress.map(p => [p.state, p.current ?? null]), [
-    ['preparing', 1], ['preparing', 1], ['uploading', 1], ['preparing', 2], ['uploading', 2], ['posting', null],
+    ['preparing', 1], ['preparing', 1], ['preparing', 2], ['uploading', 1], ['uploading', 2], ['posting', null],
   ]);
   const { values, writes } = write();
   assert.equal(values.to, group.did);
@@ -509,7 +572,7 @@ test('Public profile shares write to the actor repository and verify only matchi
   assert.match((await send.pipeline({ ...gallery, expectedVisibility: 'members' }, () => {}, signal)).message, /profile is public/);
   assert.deepEqual(send.events, []);
   assert.equal((await send.pipeline(gallery, () => {}, signal)).state, 'shared');
-  assert.deepEqual(send.events, ['b', 'upload-b', 'a', 'upload-a', 'apply_writes']);
+  assert.deepEqual(send.events, ['b', 'a', 'upload-b', 'upload-a', 'apply_writes']);
   assert.equal(send.write().values.to, null);
   assert.deepEqual(send.write().writes, hudPublicGalleryWrites);
   assert.equal((await send.pipeline(input, () => {}, signal)).state, 'shared');
@@ -611,6 +674,19 @@ test('Share storage keeps old posting receipts and bounds the diagnostic history
     assert.equal(diagnostics.list().length, 20);
     assert.equal(diagnostics.get(oldest.operationId), null);
     assert.equal(receipts.get('legacy').createdAt, createdAt);
+    const full = diagnostics.start(20, false);
+    // Reserve enough history for every bounded attempt and the final publication boundary.
+    for (let photo = 1; photo <= 20; photo++) for (let attempt = 0; attempt < 3; attempt++) {
+      for (const stage of ['rendition_tickets', 'photo_fetch', 'photo_encode', 'photo_upload'])
+        await full.step(stage, 'photo_prepare', async facts => { facts.source = 'original'; }, photo);
+    }
+    await full.step('photo_review', 'review_invalid', async () => {});
+    await full.step('apply_writes', 'grain_transport', async facts => { facts.mcpResult = 'success'; });
+    full.finish('shared');
+    assert.equal(diagnostics.get(full.operationId).timeline.length, 242);
+    assert.equal(diagnostics.get(full.operationId).timeline.at(-1).stage, 'apply_writes');
+    for (let i = 0; i < 20; i++) await full.step('verification_read', 'grain_transport', async () => {});
+    assert.equal(diagnostics.get(full.operationId).timeline.length, 248);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
@@ -629,15 +705,19 @@ test('OAuth callback and agent use the same verified account and the host parity
   const mock = mockOAuth();
   const photo = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'purple' } }).jpeg().toBuffer();
   const andAbort = { experimental_caller: { kind: 'client' } };
+  let onlyOriginal = false;
   const host = createFakePluginHost({ pluginId: 'photos', appUrl: bbOrigin, agentSkillIds: ['photos'],
     sdk: { plugins: { async callRpc({ pluginId, method, input }) {
       assert.equal(pluginId, 'icloud');
       if (method === 'photosStatus') return 'shared';
-      if (method === 'photoVersionTickets') return { ok: true, tickets: Object.fromEntries(input.ids.map(id => [id, photoTicket])) };
+      if (method === 'photoVersionTickets') return { ok: true,
+        tickets: Object.fromEntries(input.ids.map(id => [id, onlyOriginal && input.version !== 'original' ? null : photoTicket])),
+        originalOrientations: Object.fromEntries(input.ids.map(id => [id, 6])) };
       if (method === 'photoLibraries') return { ok: true, libraries: [{ id: 'fixture-library', name: 'Library', kind: 'personal' }] };
       throw new Error(secret);
     } } } });
   const calls = [];
+  const uploads = [];
   const stored = freshStore();
   let galleryResponse = 'validation';
   let malformedDestinations = false;
@@ -655,9 +735,9 @@ test('OAuth callback and agent use the same verified account and the host parity
       const path = new URL(url).pathname;
       if (path !== '/mcp' && path !== '/xrpc/place.hud.uploadBlob') return mock.fetcher(url, init);
       assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer ' + oauthReply(0).access_token);
-      if (path === '/xrpc/place.hud.uploadBlob') return Response.json({ blob: {
+      if (path === '/xrpc/place.hud.uploadBlob') { uploads.push(Buffer.from(init.body)); return Response.json({ blob: {
         $type: 'blob', ref: { $link: 'b'.repeat(32) }, mimeType: 'image/jpeg', size: init.body.length,
-      } });
+      } }); }
       const msg = init.body && JSON.parse(init.body);
       if (!msg) return new Response(null, { status: 405 });
       if (msg.method === 'notifications/initialized') return new Response(null, { status: 202 });
@@ -799,8 +879,8 @@ test('OAuth callback and agent use the same verified account and the host parity
     assert.equal(typeof receipt.durationMs, 'number');
     assert.deepEqual(receipt.timeline.map(s => [s.stage, s.photo]), [
       ['preflight', undefined], ['membership_check', undefined], ['rendition_tickets', undefined],
-      ['photo_fetch', 1], ['photo_encode', 1], ['rendition_tickets', 1], ['photo_upload', 1],
-      ['photo_fetch', 2], ['photo_encode', 2], ['rendition_tickets', 2], ['photo_upload', 2],
+      ['photo_fetch', 1], ['photo_encode', 1], ['rendition_tickets', 1],
+      ['photo_fetch', 2], ['photo_encode', 2], ['rendition_tickets', 2], ['photo_upload', 1], ['photo_upload', 2],
       ['destination_recheck', undefined], ['apply_writes', undefined],
     ]);
     for (const step of receipt.timeline) {
@@ -842,6 +922,84 @@ test('OAuth callback and agent use the same verified account and the host parity
       ['apply_writes', 'tool_error', undefined], ['verification_read', undefined, 'no_match'],
     ]);
     assert.doesNotMatch(JSON.stringify(lostReceipt), /PRIVATE_GALLERY_TITLE/);
+
+    // Backend review parity: generated originals only, no provider accounts or writes.
+    onlyOriginal = true;
+    galleryResponse = 'success';
+    async function waitForJob(job, wanted) {
+      for (let i = 0; i < 200; i++) {
+        const state = await rpc('galleryProgress', { job });
+        if (state.state === wanted) return state;
+        await new Promise(resolve => setTimeout(resolve, 2));
+      }
+      assert.fail(`Synthetic job did not reach ${wanted}`);
+    }
+    const reviewGallery = { ...input, job: randomUUID(), expectedAccount: account.did, title: 'Synthetic RPC review' };
+    const beforeUploads = uploads.length;
+    assert.equal((await rpc('shareGallery', reviewGallery)).ok, true);
+    const pending = await waitForJob(reviewGallery.job, 'review');
+    assert.equal(uploads.length, beforeUploads);
+    const access = { job: pending.job, review: pending.review, expectedAccount: account.did,
+      library: input.library, ids: input.ids };
+    assert.equal((await rpc('galleryReview', { ...access, action: 'approve' })).ok, false);
+    for (const method of ['galleryReviewImage', 'galleryReview']) {
+      const args = { ...access, ...(method === 'galleryReviewImage' ? { photo: 1 } : { action: 'approve' }) };
+      for (const kind of ['plugin', 'unknown']) await assert.rejects(() => behavior.callRpc(method, args,
+        { experimental_caller: { kind, pluginId: 'untrusted' } }), /Photos settings/);
+    }
+    assert.equal((await rpc('galleryReview', { ...access, ids: [...input.ids].reverse(), action: 'approve' })).ok, false);
+    const reviewed = [];
+    for (const position of [1, 2]) {
+      const image = await rpc('galleryReviewImage', { ...access, photo: position });
+      assert.equal(image.ok, true);
+      reviewed.push(Buffer.from(image.jpeg, 'base64'));
+      assert.deepEqual([image.width, image.height], [10, 20]);
+    }
+    assert.equal(uploads.length, beforeUploads);
+    assert.equal((await rpc('galleryReview', { ...access, action: 'approve' })).ok, true);
+    await waitForJob(pending.job, 'shared');
+    assert.deepEqual(uploads.slice(beforeUploads), reviewed, 'uploads use the exact JPEGs returned for review');
+    assert.equal((await rpc('galleryReview', { ...access, action: 'approve' })).ok, false);
+    assert.equal((await rpc('galleryReviewImage', { ...access, photo: 1 })).ok, false);
+
+    const agentGallery = { ...gallery, title: 'Synthetic agent review', expectedAccount: account.did };
+    const beforeAgent = uploads.length;
+    const startedReview = await behavior.callAgentTool('photos_share_gallery', agentGallery);
+    const state = JSON.parse(startedReview.content[0].text);
+    assert.equal(state.state, 'review', 'initial agent share returns instead of waiting for approval');
+    assert.equal(uploads.length, beforeAgent);
+    const agentAccess = { ...access, job: state.job, review: state.review };
+    const agentImages = [];
+    for (const position of [1, 2]) {
+      const inspected = await behavior.callAgentTool('photos_review_gallery', { ...agentAccess, action: 'inspect', photo: position });
+      const image = inspected.content.find(part => part.type === 'image');
+      assert.equal(image.mimeType, 'image/jpeg');
+      agentImages.push(Buffer.from(image.data, 'base64'));
+    }
+    const approved = await behavior.callAgentTool('photos_review_gallery', { ...agentAccess, action: 'approve' });
+    assert.equal(JSON.parse(approved.content[0].text).state, 'shared');
+    assert.deepEqual(uploads.slice(beforeAgent), agentImages);
+    assert.equal((await behavior.callAgentTool('photos_review_gallery', { ...agentAccess, action: 'approve' })).isError, true);
+
+    const cancelledReview = JSON.parse((await behavior.callAgentTool('photos_share_gallery', {
+      ...agentGallery, title: 'Cancel synthetic review' })).content[0].text);
+    const cancelAt = uploads.length;
+    const cancelledGallery = await behavior.callAgentTool('photos_review_gallery', {
+      ...agentAccess, job: cancelledReview.job, review: cancelledReview.review, action: 'cancel' });
+    assert.equal(JSON.parse(cancelledGallery.content[0].text).state, 'failed');
+    assert.equal(uploads.length, cancelAt);
+
+    const changedReview = JSON.parse((await behavior.callAgentTool('photos_share_gallery', {
+      ...agentGallery, title: 'Account change review' })).content[0].text);
+    const savedSession = await stored.get();
+    await stored.set({ ...savedSession, account: { ...account, did: group.did } });
+    assert.equal((await rpc('galleryReviewImage', { ...access, job: changedReview.job,
+      review: changedReview.review, photo: 1 })).ok, false);
+    await waitForJob(changedReview.job, 'failed');
+    assert.equal(uploads.length, cancelAt);
+    await stored.set(savedSession);
+    assert.doesNotMatch(JSON.stringify(inspection.logEntries), new RegExp(pending.review));
+
     const signedOut = await behavior.callAgentTool('photos_grain_settings', { action: 'sign_out' });
     assert.equal(JSON.parse(signedOut.content[0].text).grainSignIn.state, 'signed_out');
     assert.equal(await stored.get(), null);

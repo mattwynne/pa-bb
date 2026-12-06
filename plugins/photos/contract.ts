@@ -21,6 +21,12 @@ const gallerySelection = z.object({
   ids: z.array(recordId).min(1).max(GALLERY_LIMIT).refine(ids => new Set(ids).size === ids.length),
 }).strict();
 const coordinate = z.string().max(32);
+const reviewAccess = { job: id, review: id, expectedAccount: accountDid };
+export const galleryReviewState = z.object({
+  state: z.literal('review'), job: id, review: id, expiresAt: z.iso.datetime(),
+  message: z.literal('Review the prepared original images before sharing. They may differ from your edits or crops.'),
+  photos: z.array(z.object({ photo: count.min(1).max(GALLERY_LIMIT), width: count.min(1), height: count.min(1) })).min(1).max(GALLERY_LIMIT),
+});
 const date = z.iso.datetime().nullable();
 const scope = z.object({ library: recordId, album: recordId.nullable(), savedFrom: recordId.optional(), order: z.enum(['newest', 'oldest']) }).strict();
 const version = z.enum(['thumb', 'medium', 'large', 'original']);
@@ -77,8 +83,10 @@ export const rpcContract = defineRpcContract({
     output: success({ total: count, assets: z.array(asset).max(200), incomplete: z.boolean().optional() }) },
   photoMonths: { input: scope, output: success({ months: z.array(month) }) },
   photoAlbums: { input: z.object({ library: recordId }).strict(), output: success({ albums: z.array(album) }) },
-  photoVersionTickets: { input: z.object({ library: recordId, ids: z.array(recordId).min(1).max(200), version }).strict(),
-    output: success({ tickets: z.record(recordId, id.nullable()) }) },
+  photoVersionTickets: { input: z.object({ library: recordId, ids: z.array(recordId).min(1).max(200), version,
+    refreshMissingPreviews: z.boolean().optional() }).strict(),
+    output: success({ tickets: z.record(recordId, id.nullable()),
+      originalOrientations: z.record(recordId, z.number().int().min(1).max(8).nullable()).optional() }) },
   grainSignIn: { input: z.null(), output: signIn },
   recentShares: { input: z.null(), output: z.array(shareSummary).max(20) },
   destinations: { input: z.null(), output: success(destinationList.shape) },
@@ -97,9 +105,18 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: success({}),
   },
+  galleryReviewImage: {
+    input: gallerySelection.extend({ ...reviewAccess, photo: count.min(1).max(GALLERY_LIMIT) }).strict(),
+    output: success({ jpeg: z.string().max(1_333_336), width: count.min(1), height: count.min(1) }),
+  },
+  galleryReview: {
+    input: gallerySelection.extend({ ...reviewAccess, action: z.enum(['approve', 'cancel']) }).strict(),
+    output: success({}),
+  },
   galleryProgress: {
     input: z.object({ job: id }).strict(),
     output: z.discriminatedUnion('state', [
+      galleryReviewState,
       z.object({ state: z.enum(['checking', 'posting', 'missing']) }),
       z.object({ state: z.enum(['preparing', 'uploading']), current: count, total: count }),
       z.object({ state: z.literal('not_sent') }),
