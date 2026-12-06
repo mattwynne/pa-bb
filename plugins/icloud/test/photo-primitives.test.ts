@@ -895,8 +895,8 @@ test('sparse refresh preserves known resources and explicit removals override th
     }));
     try {
       await eventually(() => f.primitives.status(library), value => value.state === 'ready');
-      await assert.rejects(f.primitives.tickets(library, ['asset-0'], 'large', undefined, true));
-      if (remove) await assert.rejects(f.primitives.tickets(library, ['asset-0'], 'medium', undefined, true));
+      assert.equal((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0'], null);
+      if (remove) assert.equal((await f.primitives.tickets(library, ['asset-0'], 'medium', undefined, true)).tickets['asset-0'], null);
       else assert.ok((await f.primitives.tickets(library, ['asset-0'], 'medium', undefined, true)).tickets['asset-0']);
       assert.equal(Boolean((await f.primitives.tickets(library, ['asset-0'], 'original', undefined, true)).tickets['asset-0']), !remove);
     } finally { await f.primitives.cancel(); db.close(); }
@@ -930,4 +930,85 @@ test('opted-in RPC failure has bounded attributable diagnostics', async () => {
     assert.match(output, /iCloud photo_version_tickets (unavailable|rate_limited)/);
     assert.doesNotMatch(output, /PRIVATE_|asset-0|SIGNED/);
   } finally { await host.harness.lifecycle.dispose(); }
+});
+
+test('ordinary omitted previews allow fallback from one refreshed metadata snapshot', async () => {
+  const db = new Database(':memory:'); let lookups = 0;
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
+    lookups++;
+    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0) : master(0)) });
+  }));
+  try {
+    await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+    assert.equal((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0'], null);
+    assert.equal((await f.primitives.tickets(library, ['asset-0'], 'medium', undefined, true)).tickets['asset-0'], null);
+    assert.ok((await f.primitives.tickets(library, ['asset-0'], 'original', undefined, true)).tickets['asset-0']);
+    assert.equal(lookups, 2);
+  } finally { await f.primitives.cancel(); db.close(); }
+});
+
+test('selected usable preview requires no provider lookup', async () => {
+  const db = new Database(':memory:'); let lookups = 0;
+  const f = fixture(db, handler(path => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(1);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0, { resJPEGLargeRes: { size: 5 } })], syncToken: 'seed' });
+    lookups++; return new Response('PRIVATE_PROVIDER_BODY', { status: 503 });
+  }));
+  try {
+    await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+    assert.ok((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0']);
+    assert.equal(lookups, 0);
+  } finally { await f.primitives.cancel(); db.close(); }
+});
+
+test('master deletion fences warmed and unwarmed sibling assets', async () => {
+  for (const warm of [true, false]) {
+    const db = new Database(':memory:'); let deleted = false, now = Date.now();
+    const sibling = asset(1, { masterRef: { recordName: 'master-0' } });
+    const f = fixture(db, handler((path, body) => {
+      if (path.endsWith('changes/database')) return zones();
+      if (path.endsWith('/batch')) return count(2);
+      if (path.endsWith('changes/zone')) return emptyChanges();
+      if (path.endsWith('records/query')) return Response.json({ records: [asset(0), sibling, master(0)], syncToken: 'seed' });
+      return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0)
+        : recordName === 'asset-1' ? sibling : deleted ? { recordName, recordType: 'CPLMaster', deleted: true } : master(0)) });
+    }), () => now);
+    try {
+      await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+      if (warm) assert.equal((await f.primitives.tickets(library, ['asset-1'], 'large', undefined, true)).tickets['asset-1'], null);
+      const old = (await f.primitives.tickets(library, ['asset-1'], 'original', undefined, true)).tickets['asset-1']!;
+      assert.ok(old);
+      deleted = true;
+      assert.equal((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0'], null);
+      await assert.rejects(f.versions.download(old, signal(), () => {}), /invalid_selection/);
+      assert.equal((await f.primitives.tickets(library, ['asset-1'], 'original', undefined, true)).tickets['asset-1'], null);
+      now += 61_000;
+      assert.equal((await f.primitives.tickets(library, ['asset-1'], 'original', undefined, true)).tickets['asset-1'], null);
+    } finally { await f.primitives.cancel(); db.close(); }
+  }
+});
+
+test('master deletion suppresses another usable preview in the same selection', async () => {
+  const db = new Database(':memory:');
+  const sibling = asset(1, { masterRef: { recordName: 'master-0' }, resJPEGLargeRes: { size: 5 } });
+  const f = fixture(db, handler((path, body) => {
+    if (path.endsWith('changes/database')) return zones();
+    if (path.endsWith('/batch')) return count(2);
+    if (path.endsWith('changes/zone')) return emptyChanges();
+    if (path.endsWith('records/query')) return Response.json({ records: [asset(0), sibling, master(0)], syncToken: 'seed' });
+    return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0)
+      : { recordName, recordType: 'CPLMaster', deleted: true }) });
+  }));
+  try {
+    await eventually(() => f.primitives.status(library), value => value.state === 'ready');
+    const result = await f.primitives.tickets(library, ['asset-0', 'asset-1'], 'large', undefined, true);
+    assert.equal(result.tickets['asset-0'], null);
+    assert.equal(result.tickets['asset-1'], null);
+  } finally { await f.primitives.cancel(); db.close(); }
 });

@@ -151,11 +151,13 @@ least ten minutes. The local `/photo-version` route streams up to six concurrent
 downloads, refreshes rejected signed links once, and uses Apple's media type
 or the resource's declared type when the CDN sends a generic type. Resource
 sizes and available versions come from Apple. For selected sharing preparation,
-callers can set `refreshMissingPreviews: true` on `photoVersionTickets`. Selected assets then receive bounded asset and master metadata lookups;
-the refreshed result, including confirmed absence or deletion, is cached for up
-to one minute and invalidated by index changes. Missing or incomplete records
-fail preparation safely. Omitted resource fields do not establish absence; an
-inconclusive missing rendition can be retried. Use the same opt-in on subsequent
+callers can set `refreshMissingPreviews: true` on `photoVersionTickets`.
+Missing selected previews or uncached assets trigger bounded asset and master
+metadata lookups. The refreshed snapshot is cached for up to one minute and
+invalidated by index changes. Deleted records suppress tickets; missing or
+incomplete records fail preparation safely. Omitted resource fields preserve
+known metadata; a refreshed pair with no usable rendition returns a null ticket.
+Use the same opt-in on subsequent
 medium or original requests to use the refreshed metadata. The optional
 `originalOrientations` result maps each selected ID to an EXIF orientation (1–8)
 or null. It prefers the master's original orientation, then the asset's. A

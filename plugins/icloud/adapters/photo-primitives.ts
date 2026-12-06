@@ -4,7 +4,7 @@ import type { Diagnose } from '../core/ports.ts';
 import type { PhotoVersion } from '../core/photos-contract.ts';
 import { allPhotos, isPhotoLibrary, pageSize, photoFailureCategory, tokenExpired } from './cloudkit-photos.ts';
 import type { Album, CloudKitPhotos, PhotoOrder, PhotoZone } from './cloudkit-photos.ts';
-import { appOrigin, materialize, object, projectRecords } from './icloud-photo-records.ts';
+import { appOrigin, materialize, projectRecords } from './icloud-photo-records.ts';
 import type { AssetRecord, MasterRecord, ObjectValue } from './icloud-photo-records.ts';
 import type { PhotoIndex } from './photo-index.ts';
 import type { PhotoVersions } from './photo-versions.ts';
@@ -13,7 +13,7 @@ type Page = { library: string; album: string | null; order: PhotoOrder; savedFro
 type BoundLibrary = { scope: string; zone: PhotoZone; signal: AbortSignal };
 type IndexedAsset = ReturnType<typeof materialize>;
 type CachedAsset = { value: IndexedAsset; asset: AssetRecord; master: MasterRecord | null; expires: number };
-type RefreshEntry = { snapshot: string; expires: number } & ({ state: 'deleted' | 'incomplete' } | { state: 'ready'; value: IndexedAsset; master: string; assetRecord: AssetRecord; masterRecord: MasterRecord; confirmed: PhotoVersion[] });
+type RefreshEntry = { snapshot: string; expires: number } & ({ state: 'deleted' | 'incomplete' } | { state: 'ready'; value: IndexedAsset; master: string; assetRecord: AssetRecord; masterRecord: MasterRecord });
 type Catalog<T> = { value: Promise<T>; expires: number };
 const retryDelay = 45_000;
 const maxRetryDelay = 15 * 60_000;
@@ -41,6 +41,8 @@ export class PhotoPrimitives {
   private albumCounts = new Map<string, { total: number; expires: number }>();
   private albumAssets = new Map<string, Map<string, CachedAsset>>();
   private refreshed = new Map<string, RefreshEntry>();
+  private deletedMasters = new Map<string, { snapshot: string; expires: number }>();
+  private refreshCapacityExceeded = false;
   private originRequested = false;
   private jobs = new Map<string, Promise<void>>();
   private running = new Set<Promise<void>>();
@@ -67,6 +69,8 @@ export class PhotoPrimitives {
     this.albumCounts.clear();
     this.albumAssets.clear();
     this.refreshed.clear();
+    this.deletedMasters.clear();
+    this.refreshCapacityExceeded = false;
     await Promise.all(this.running);
   }
 
@@ -401,23 +405,42 @@ export class PhotoPrimitives {
       this.index.masterRecord(scope, this.index.masterFor(scope, id) ?? '')]);
     const key = (id: string) => JSON.stringify([scope, id]);
     if (refreshMissingPreviews) {
+      if (this.refreshCapacityExceeded) throw new CloudError('capacity');
+      const masterKey = (id: string) => JSON.stringify([scope, id]);
+      const masterSnapshot = (id: string) => JSON.stringify([this.index.state(scope), this.index.masterRecord(scope, id)]);
+      const masterFence = (id: string) => {
+        const k = masterKey(id), saved = this.deletedMasters.get(k);
+        if (saved && saved.snapshot !== masterSnapshot(id)) { this.deletedMasters.delete(k); return undefined; }
+        return saved;
+      };
       const savedEntries = new Map<string, RefreshEntry>();
+      const recheck = new Set<string>();
       for (const id of new Set(ids)) {
         const saved = this.refreshed.get(key(id));
-        if (saved && saved.expires > this.now() && saved.snapshot === snapshot(id)) {
+        if (saved && saved.snapshot === snapshot(id) && (saved.expires > this.now() || saved.state !== 'ready')) {
+          if (saved.expires <= this.now()) recheck.add(id);
           savedEntries.set(id, saved);
           if (saved.state === 'ready') assets.set(id, saved);
           else assets.delete(id);
         } else this.refreshed.delete(key(id));
       }
+      for (const id of new Set(ids)) {
+        const master = assets.get(id)?.master ?? this.index.masterFor(scope, id) ?? cache?.get(id)?.asset.master;
+        const fence = master && masterFence(master);
+        if (fence) { if (fence.expires <= this.now()) recheck.add(id); else assets.delete(id); }
+      }
       const selected = [...new Set(ids)].filter(id => {
         const saved = savedEntries.get(id);
-        if (saved && saved.state !== 'ready') return false;
-        if (!saved || !assets.has(id)) return true;
-        return !assets.get(id)!.value.versions[version] && !(saved.state === 'ready' && saved.confirmed.includes(version));
+        const master = assets.get(id)?.master ?? this.index.masterFor(scope, id) ?? cache?.get(id)?.asset.master;
+        if (master && masterFence(master) && !recheck.has(id)) return false;
+        if (recheck.has(id)) return true;
+        if (saved) return false;
+        if (!assets.has(id)) return true;
+        return (version === 'large' || version === 'medium') && !assets.get(id)!.value.versions[version];
       });
       if (selected.length) {
         const before = new Map(selected.map(id => [id, snapshot(id)]));
+        const masterFences = new Map(this.deletedMasters);
         const priorAsset = (id: string) => { const saved = savedEntries.get(id); return saved?.state === 'ready' ? saved.assetRecord : this.index.assetRecord(scope, id) ?? cache?.get(id)?.asset ?? null; };
         const priorMaster = (id: string) => {
           for (const entry of savedEntries.values()) if (entry.state === 'ready' && entry.master === id) return entry.masterRecord;
@@ -436,10 +459,16 @@ export class PhotoPrimitives {
         if (binding(await this.cloud.binding(), library) !== scope) throw new CloudError('interrupted');
         signal.throwIfAborted();
         if (selected.some(id => before.get(id) !== snapshot(id) || this.refreshed.get(key(id)) !== savedEntries.get(id))) throw new CloudError('interrupted');
-        // Only explicit fields on both records establish that a missing resource
-        // is absent; omitted fields in an exact response may be sparse.
-        const complete = (assetRow: ObjectValue, masterRow: ObjectValue, names: string[]) =>
-          names.every(name => [assetRow, masterRow].every(row => Object.hasOwn(object(row.fields), name)));
+        if (projected.assets.some(asset => this.deletedMasters.get(masterKey(asset.master)) !== masterFences.get(masterKey(asset.master)))) throw new CloudError('interrupted');
+        for (const master of [...projectedMasters.deletedMasters, ...projectedMasters.deletedUnknown]) {
+          this.versions.forget(scope, [], [master]);
+          const k = masterKey(master);
+          if (!this.deletedMasters.has(k) && this.deletedMasters.size >= 2_000) { this.refreshCapacityExceeded = true; throw new CloudError('capacity'); }
+          this.deletedMasters.set(k, { snapshot: masterSnapshot(master), expires: this.now() + refreshInterval });
+          for (const [cachedKey, entry] of this.refreshed) {
+            if (entry.state === 'ready' && entry.master === master && JSON.parse(cachedKey)[0] === scope) this.refreshed.delete(cachedKey);
+          }
+        }
         for (const id of selected) {
           const asset = projected.assets.find(row => row.id === id);
           const master = asset && byMaster.get(asset.master);
@@ -455,25 +484,27 @@ export class PhotoPrimitives {
             const assetRow = assetRows.get(id)!;
             const masterRow = mastersById.get(asset.master)!;
             const value = materialize(asset, master);
-            const confirmed: PhotoVersion[] = [];
-            if (complete(assetRow, masterRow, ['resOriginalRes'])) confirmed.push('original');
-            if (complete(assetRow, masterRow, ['resJPEGThumbRes'])) confirmed.push('thumb');
-            if (complete(assetRow, masterRow, value.value.kind === 'video' ? ['resVidMedRes', 'resVidSmallRes'] : ['resJPEGMedRes'])) confirmed.push('medium');
-            if (complete(assetRow, masterRow, value.value.kind === 'video' ? ['resVidFullRes'] : ['resJPEGLargeRes', 'resJPEGFullRes'])) confirmed.push('large');
-            entry = { ...common, state: 'ready', value, master: asset.master, assetRecord: asset, masterRecord: master, confirmed };
+            entry = { ...common, state: 'ready', value, master: asset.master, assetRecord: asset, masterRecord: master };
+            const fence = masterFence(asset.master);
+            if (fence && fence.expires <= this.now()) this.deletedMasters.delete(masterKey(asset.master));
             projectRecords([assetRow, masterRow], remember, priorAsset, priorMaster);
             assets.set(id, entry);
           }
           this.refreshed.delete(key(id));
+          if (this.refreshed.size >= 2_000) {
+            const disposable = [...this.refreshed].find(([, value]) => value.state === 'ready');
+            if (disposable) this.refreshed.delete(disposable[0]);
+            else { this.refreshCapacityExceeded = true; throw new CloudError('capacity'); }
+          }
           this.refreshed.set(key(id), entry);
           savedEntries.set(id, entry);
-          if (this.refreshed.size > 2_000) this.refreshed.delete(this.refreshed.keys().next().value!);
         }
       }
       for (const id of new Set(ids)) {
         const entry = savedEntries.get(id);
         if (entry?.state === 'incomplete') throw new CloudError('unavailable');
-        if (entry?.state === 'ready' && !entry.value.versions[version] && !entry.confirmed.includes(version)) throw new CloudError('unavailable');
+        const master = assets.get(id)?.master ?? this.index.masterFor(scope, id) ?? cache?.get(id)?.asset.master;
+        if (master && masterFence(master)) assets.delete(id);
       }
     } else {
       const missing = [...new Set(ids)].filter(id => !assets.has(id));
