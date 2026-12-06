@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CHECKPOINT_STAGES, FAILURES, NATIVE_ERRORS, failureEvidence } from './ports.ts';
+import { CHECKPOINT_STAGES, FAILURES, MIRROR_SIDES, NATIVE_ERRORS, deletionGuardEvidence, failureEvidence } from './ports.ts';
 import type { Diagnose, Failure, FailureEvidence, SyncProgress, SyncStage } from './ports.ts';
 export const HISTORY_LIMIT = 20; // Default page size, not a retention limit.
 export const HISTORY_DAYS = 7;
@@ -8,8 +8,11 @@ export const HISTORY_CAPACITY = { successRows: 20_000, errorRows: 5_000, success
 const integer = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const stages = z.enum(['checking', 'backing_up_cloud', 'backing_up_local', 'saving_recovery', 'transferring', 'verifying']);
 const timestamp = z.iso.datetime().max(40).refine(value => Number.isFinite(Date.parse(value)));
+const deletionGuardSchema = z.object({ side: z.enum(MIRROR_SIDES), missing: integer.positive(), previous: integer.positive() }).strict()
+  .refine(value => deletionGuardEvidence(value) !== undefined);
 const commandEvidenceSchema = z.union([
-  z.object({ kind: z.literal('command_exit'), exitCode: z.number().int().min(1).max(10).nullable(), native: z.enum(['retryable_abort', 'resync_required_abort', 'unknown_fatal']).optional(), reason: z.literal('listing_failure').optional(), actionable: z.enum(NATIVE_ERRORS).optional() }).strict(),
+  z.object({ kind: z.literal('command_exit'), exitCode: z.number().int().min(1).max(10).nullable(), native: z.enum(['retryable_abort', 'resync_required_abort', 'unknown_fatal']).optional(), reason: z.literal('listing_failure').optional(), actionable: z.enum(NATIVE_ERRORS).optional(), deletionGuard: deletionGuardSchema.optional() }).strict()
+    .refine(value => !value.deletionGuard || value.exitCode === 1),
   z.object({ kind: z.enum(['command_timeout', 'command_output_limit', 'command_signal', 'command_start', 'command_stopped']) }).strict(),
 ]);
 const evidenceSchema = z.union([

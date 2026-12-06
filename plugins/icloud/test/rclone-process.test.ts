@@ -142,6 +142,32 @@ test('only complete, native-sourced pinned bisync records permit ordinary exit-7
     assert.ok(error instanceof CloudError); assert.equal(error.category, 'sync_failed'); assert.deepEqual(error.evidence, { kind: 'command_exit', exitCode: exit === 1 ? 1 : null }); return true;
   });
 });
+test('only verified exit-1 deletion guard records supply a side and counts', async () => {
+  const runner = new RcloneProcess('/tmp/unused-deletion-proof');
+  const record = { time: '2026-01-01T00:00:00Z', level: 'error', object: 'Safety abort', objectType: 'string',
+    source: 'bisync/deltas.go:557', msg: 'too many deletes (>50%, 4 of 6) on Path1 "sentinel-private-root". Run with --force if desired.' };
+  const run = (value: object, exitCode = 1, newline = '\n') => {
+    const script = `process.stderr.write(${JSON.stringify(JSON.stringify(value) + newline)}); process.exitCode = ${exitCode};`;
+    return (runner as any).execute(process.execPath, ['-e', script], false, 3000, undefined, 'bisync');
+  };
+  for (const source of [record.source, 'bisync/deltas.go:572', 'bisync/deltas.go:567']) {
+    const renames = source.endsWith(':567');
+    const msg = renames ? record.msg.replace('of 6) on Path1', 'of 6 after excluding 1 tracked renames) on Path2') : record.msg;
+    await assert.rejects(run({ ...record, source, msg }), (error: unknown) => {
+      assert.ok(error instanceof CloudError);
+      assert.equal(error.category, 'deletion_guard');
+      assert.deepEqual(error.evidence, { kind: 'command_exit', exitCode: 1, deletionGuard: { side: renames ? 'local' : 'cloud', missing: 4, previous: 6 } });
+      assert.doesNotMatch(JSON.stringify(error), /sentinel-private/);
+      return true;
+    });
+  }
+  for (const value of [{ ...record, source: 'bisync/other.go:557' }, { ...record, object: 'sentinel-private' },
+    { ...record, msg: record.msg.replace('4 of 6', '3 of 6') }, { ...record, msg: record.msg.replace('4 of 6', '7 of 6') }]) {
+    await assert.rejects(run(value), /sync_failed/);
+  }
+  await assert.rejects(run(record, 1, ''), /sync_failed/);
+  await assert.rejects(run(record, 5), /sync_failed/);
+});
 test('bisync trace preserves sanitized native evidence and the exact timeout boundary', async () => {
   const root = await mkdtemp('/tmp/icloud-trace-process-'); const runner = new RcloneProcess(root);
   const records = [

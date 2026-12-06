@@ -1,6 +1,10 @@
 import { FAILURES, failureEvidence, safeCommandId } from '../core/ports.ts';
 import type { Diagnose, DiagnosticContext, Failure, CommandFailureEvidence } from '../core/ports.ts';
-const commandProof = (proof: CommandFailureEvidence) => `${proof.kind}${proof.kind === 'command_exit' ? ` exit=${proof.exitCode ?? 'unknown'}${proof.native ? ` native=${proof.native}` : ''}${proof.reason ? ` reason=${proof.reason}` : ''}${proof.actionable ? ` first_error=${proof.actionable}` : ''}` : ''}`;
+function commandProof(proof: CommandFailureEvidence) {
+  if (proof.kind !== 'command_exit') return proof.kind;
+  const guard = proof.deletionGuard;
+  return `${proof.kind} exit=${proof.exitCode ?? 'unknown'}${proof.native ? ` native=${proof.native}` : ''}${proof.reason ? ` reason=${proof.reason}` : ''}${proof.actionable ? ` first_error=${proof.actionable}` : ''}${guard ? ` side=${guard.side} missing=${guard.missing} previous=${guard.previous}` : ''}`;
+}
 export function diagnosticMessage(stage: string, failure: string, details?: DiagnosticContext): string {
   const safeStage = /^(prerequisite|startup|connect|challenge|browse|disconnect|restore_connection|attention_write|update_pause|maintenance_(write|restore)|restart|schedule|history_read|history_write|history_retention|rclone_log_(read|write)|direct_push|photos_(browse|page|ticket|download)|photo_(libraries|assets|saved_from|months|albums|index_(refresh|session|status|storage)|version_(tickets|download|stream))|folder_identity_probe|folder_control\/(status|pause|resume|retry|continue_interrupted)|mirror_directory(?:_grant)?|mirror_(owner|start|configure|list)|file_(write_check|apply|application_recovery|maintenance|read|commit|move|receipts|inspect_conflict|resolve_conflict|inspect_orphan|cleanup_orphan|verify_orphan)|(sync|prepare|initial_completion)\/(checking|backing_up_cloud|backing_up_local|saving_recovery|transferring|verifying|persist_start))$/.test(stage) ? stage : 'unknown';
   const safeFailure = FAILURES.includes(failure as Failure) || ['source_unavailable', 'rate_limited', 'not_connected', 'invalid_path', 'unsupported', 'conflict', 'cancelled', 'uncertain', 'operation_reused', 'operation_expired', 'cursor_expired', 'invalid_query', 'skipped', 'unconfirmed'].includes(failure) ? failure : 'unknown';

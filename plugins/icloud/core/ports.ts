@@ -1,22 +1,35 @@
 import type { AttentionState } from './attention.ts';
 import type { MaintenanceRecord } from './maintenance.ts';
 // Domain ports: no command flags, config keys, remote syntax or raw errors.
-export const FAILURES = ['unavailable', 'authentication', 'provider_rejected', 'configuration', 'capacity', 'interrupted', 'sync_failed', 'source_changed', 'busy', 'invalid_selection', 'recovery_required', 'unknown'] as const;
+export const FAILURES = ['unavailable', 'authentication', 'provider_rejected', 'configuration', 'capacity', 'deletion_guard', 'interrupted', 'sync_failed', 'source_changed', 'busy', 'invalid_selection', 'recovery_required', 'unknown'] as const;
 export type Failure = typeof FAILURES[number];
 export const NATIVE_ERRORS = ['prior_listing_missing', 'final_listing_mismatch', 'listing_unreadable', 'connection_interrupted'] as const;
 export type NativeError = typeof NATIVE_ERRORS[number];
-export type CommandFailureEvidence = { kind: 'command_exit'; exitCode: number | null; native?: 'retryable_abort' | 'resync_required_abort' | 'unknown_fatal'; reason?: 'listing_failure'; actionable?: NativeError } | { kind: 'command_timeout' | 'command_output_limit' | 'command_signal' | 'command_start' | 'command_stopped' };
+export const MIRROR_SIDES = ['cloud', 'local'] as const;
+export type DeletionGuardEvidence = { side: typeof MIRROR_SIDES[number]; missing: number; previous: number };
+export type CommandFailureEvidence = { kind: 'command_exit'; exitCode: number | null; native?: 'retryable_abort' | 'resync_required_abort' | 'unknown_fatal'; reason?: 'listing_failure'; actionable?: NativeError; deletionGuard?: DeletionGuardEvidence } | { kind: 'command_timeout' | 'command_output_limit' | 'command_signal' | 'command_start' | 'command_stopped' };
 export const CHECKPOINT_STAGES = ['identity', 'pending_receipts', 'baseline', 'native_lock', 'preview', 'transfer', 'final_verification'] as const;
 export type CheckpointStage = typeof CHECKPOINT_STAGES[number];
 export type FailureEvidence = CommandFailureEvidence | { kind: 'post_run_reconcile'; reason: 'uncertain' | 'unavailable'; command: CommandFailureEvidence | null }
   | { kind: 'checkpoint_recovery'; stage: CheckpointStage; dispatched: boolean; command: CommandFailureEvidence | null };
+export function deletionGuardEvidence(value: unknown): DeletionGuardEvidence | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { side, missing, previous } = value as Record<string, unknown>;
+  if ((side !== 'cloud' && side !== 'local') || typeof missing !== 'number' || typeof previous !== 'number' ||
+      !Number.isSafeInteger(missing) || !Number.isSafeInteger(previous) || missing < 1 || previous < missing) return;
+  return { side, missing, previous };
+}
 function commandFailureEvidence(value: unknown): CommandFailureEvidence | null {
   if (!value || typeof value !== 'object') return null;
   const input = value as Record<string, unknown>;
-  if (input.kind === 'command_exit') return { kind: 'command_exit', exitCode: typeof input.exitCode === 'number' && Number.isInteger(input.exitCode) && input.exitCode >= 1 && input.exitCode <= 10 ? input.exitCode : null,
-    ...(['retryable_abort', 'resync_required_abort', 'unknown_fatal'].includes(input.native as string) ? { native: input.native as 'retryable_abort' | 'resync_required_abort' | 'unknown_fatal' } : {}),
-    ...(NATIVE_ERRORS.includes(input.actionable as NativeError) ? { actionable: input.actionable as NativeError } : {}),
-    ...(input.reason === 'listing_failure' ? { reason: 'listing_failure' as const } : {}) };
+  if (input.kind === 'command_exit') {
+    const deletionGuard = input.exitCode === 1 ? deletionGuardEvidence(input.deletionGuard) : undefined;
+    return { kind: 'command_exit', exitCode: typeof input.exitCode === 'number' && Number.isInteger(input.exitCode) && input.exitCode >= 1 && input.exitCode <= 10 ? input.exitCode : null,
+      ...(['retryable_abort', 'resync_required_abort', 'unknown_fatal'].includes(input.native as string) ? { native: input.native as 'retryable_abort' | 'resync_required_abort' | 'unknown_fatal' } : {}),
+      ...(NATIVE_ERRORS.includes(input.actionable as NativeError) ? { actionable: input.actionable as NativeError } : {}),
+      ...(input.reason === 'listing_failure' ? { reason: 'listing_failure' as const } : {}),
+      ...(deletionGuard ? { deletionGuard } : {}) };
+  }
   if (['command_timeout', 'command_output_limit', 'command_signal', 'command_start', 'command_stopped'].includes(input.kind as string)) return { kind: input.kind as Exclude<CommandFailureEvidence['kind'], 'command_exit'> };
   return null;
 }
@@ -46,7 +59,7 @@ export type Challenge = 'verification_code' | 'trusted_device';
 // Connected means the protected authentication flow and verification read succeeded.
 export type Connection = { connected: true } | { connected: false; challenge: Challenge };
 export type CloudFolder = { id: string; name: string; ancestors: string[]; identity?: string };
-export const BLOCKERS = ['reconnect', 'configuration', 'capacity', 'initialization', 'rebuild', 'retry_exhausted'] as const;
+export const BLOCKERS = ['reconnect', 'configuration', 'capacity', 'deletion_guard', 'initialization', 'rebuild', 'retry_exhausted'] as const;
 export type Blocker = typeof BLOCKERS[number];
 export type SyncFailureSummary = { failure: Failure; run: number | null; commandId: string | null; evidence: FailureEvidence | null };
 export type Mirror = { initialCompletionAttempted?: boolean; retry?: { attempts: number; after: number }; lastFault?: SyncFailureSummary; recoveryHold?: Extract<FailureEvidence, { kind: 'checkpoint_recovery' }>; preserveConflicts?: true; id: string; folder: CloudFolder; initialized: boolean; enabled: boolean; phase: 'paused' | 'ready' | 'running' | 'failed' | 'retained'; lastSuccess: string | null; failure: Failure | null; blocker: Blocker | null };

@@ -63,7 +63,11 @@ When('I delete four of the five cloud notes', async function(this: SafetyWorld) 
   for (const name of ['cloud.md', 'stable1.md', 'stable2.md', 'stable3.md']) await rm(this.real!.cloud + '/' + name);
 });
 Then('native deletion checks refuse to delete the local notes', async function(this: SafetyWorld) {
-  await assert.rejects(this.real!.provider.synchronize(this.real!.mirror), /sync_failed/);
+  await assert.rejects(this.real!.provider.synchronize(this.real!.mirror), error => {
+    assert.equal(category(error), 'deletion_guard');
+    assert.deepEqual(evidence(error), { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 5 } });
+    return true;
+  });
   for (const name of ['cloud.md', 'stable1.md', 'stable2.md', 'stable3.md', 'stable4.md']) assert.equal(await readFile(this.real!.local + '/' + name, 'utf8'), 'original note');
 });
 Given('an opaque legacy recovery archive', async function(this: SafetyWorld) {

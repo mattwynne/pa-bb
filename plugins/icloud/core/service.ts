@@ -370,7 +370,7 @@ export class ICloudSync {
       if (!this.state.connected) throw new CloudError('authentication');
       const mirror = this.folder(id);
       if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
-      if (!mirror.initialized || mirror.phase !== 'failed' || ![null, 'capacity', 'configuration', 'retry_exhausted'].includes(mirror.blocker)) throw new CloudError('recovery_required');
+      if (!mirror.initialized || mirror.phase !== 'failed' || ![null, 'capacity', 'configuration', 'deletion_guard', 'retry_exhausted'].includes(mirror.blocker)) throw new CloudError('recovery_required');
       if (manualOnly && mirror.enabled && mirror.blocker === null) throw new CloudError('busy');
       return mirror;
     };
@@ -491,6 +491,7 @@ export class ICloudSync {
     if (failure === 'authentication' || failure === 'provider_rejected') return 'reconnect';
     if (failure === 'configuration') return 'configuration';
     if (failure === 'capacity') return 'capacity';
+    if (failure === 'deletion_guard') return 'deletion_guard';
     if (failure === 'invalid_selection') return 'configuration';
     if (failure === 'recovery_required' || failure === 'unknown') return 'rebuild';
     return null;

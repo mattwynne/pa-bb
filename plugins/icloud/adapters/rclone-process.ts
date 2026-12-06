@@ -9,7 +9,7 @@ import { join, isAbsolute } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { CloudError } from '../core/ports.ts';
-import type { TransferProgress } from '../core/ports.ts';
+import type { Failure, TransferProgress } from '../core/ports.ts';
 import { RcloneStatsStream } from './rclone-stats.ts';
 import { RcloneBisyncObservation } from './rclone-bisync-observation.ts';
 import { RcloneTrace } from './rclone-trace.ts';
@@ -292,11 +292,14 @@ export class RcloneProcess {
           void this.trace.flush().then(() => resolve(output));
         }
         else {
-          const native = context === 'bisync' && code === 7 && !this.stopping && !overflow && !timedOut && !signal ? observer?.decision() : undefined;
+          const exited = !this.stopping && !overflow && !timedOut && !signal;
+          const native = exited && code === 7 ? observer?.decision() : undefined;
+          const deletionGuard = exited && code === 1 ? observer?.deletionGuard() : undefined;
           const actionable = observer?.actionable();
-          const proof = this.stopping ? { kind: 'command_stopped' as const } : overflow ? { kind: 'command_output_limit' as const } : timedOut ? { kind: 'command_timeout' as const } : signal ? { kind: 'command_signal' as const } : { kind: 'command_exit' as const, exitCode: code, ...(native ? { native, ...(observer?.reason() ? { reason: observer.reason() } : {}) } : {}), ...(actionable ? { actionable } : {}) };
-          let failure: 'interrupted' | 'recovery_required' | 'configuration' | 'capacity' | 'sync_failed';
+          const proof = this.stopping ? { kind: 'command_stopped' as const } : overflow ? { kind: 'command_output_limit' as const } : timedOut ? { kind: 'command_timeout' as const } : signal ? { kind: 'command_signal' as const } : { kind: 'command_exit' as const, exitCode: code, ...(native ? { native, ...(observer?.reason() ? { reason: observer.reason() } : {}) } : {}), ...(actionable ? { actionable } : {}), ...(deletionGuard ? { deletionGuard } : {}) };
+          let failure: Failure;
           if (this.stopping || timedOut || signal) failure = 'interrupted';
+          else if (deletionGuard) failure = 'deletion_guard';
           else if (context === 'bisync' && code === 7) failure = native === 'retryable_abort' ? 'sync_failed' : 'recovery_required';
           else if (context === 'bisync' && code === 2) failure = 'recovery_required';
           else if (context === 'generic' && code === 2) failure = 'configuration';

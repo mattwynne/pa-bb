@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, utimes } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, utimes } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
@@ -23,6 +25,88 @@ async function loadAfterRestore(host: ReturnType<typeof createFakePluginHost>, p
   await plugin(host.bb, { provider, repository });
   await restored; await new Promise<void>(resolve => setImmediate(resolve));
 }
+
+test('native deletion guard stops scheduling and Retry recovers the same mirror after missing entries return', { skip: !binary, timeout: 30_000 }, async () => {
+  const root = await mkdtemp('/tmp/icloud-delete-guard-');
+  const cloud = root + '/cloud/Test Vault';
+  await mkdir(cloud, { recursive: true });
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const { behavior, inspection, lifecycle } = host.harness;
+  const workerRoot = join(dirname(host.bb.storage.database().name), 'sync');
+  const worker = new RcloneProcess(workerRoot, binary), repository = new MemoryState();
+  repository.value.connected = true;
+  const commands: string[][] = [];
+  const run = worker.run.bind(worker);
+  worker.run = (args, capture, report) => { commands.push(args); return run(args, capture, report); };
+  const absent = ['sentinel-private-1', 'sentinel-private-2', 'sentinel-private-3', 'sentinel-private-4'];
+  const conflicts = ['note.bb-conflict1', 'note.icloud-conflict1'];
+  const status = async () => statusSchema.parse(await behavior.callRpc('status', null));
+  try {
+    for (const name of [...absent, ...conflicts]) await writeFile(cloud + '/' + name, name);
+    await worker.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: root + '/cloud' }, opt: { nonInteractive: true } });
+    await plugin(host.bb, { worker, repository });
+    for (let i = 0; i < 100 && (await status()).connectionCheck === 'unknown'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal((await status()).connectionCheck, 'verified');
+    await behavior.callRpc('browse', { parent: null });
+    const selected = statusSchema.parse(await behavior.callRpc('select', { folderId: mirror.folder.id })).mirrors[0];
+    const initial = statusSchema.parse(await behavior.callRpc('enable', { id: selected.id })).mirrors[0];
+    assert.equal(initial.phase, 'ready');
+    const local = join(workerRoot, 'mirrors', selected.id);
+    commands.length = 0;
+    const saved = await Promise.all(absent.map(async name => ({ name, time: (await stat(cloud + '/' + name)).mtime })));
+    for (const name of absent) await rm(cloud + '/' + name);
+
+    await behavior.runSchedule('selected-folder-sync');
+    const blocked = (await status()).mirrors[0];
+    const proof = { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 } };
+    assert.equal(blocked.phase, 'failed');
+    assert.equal(blocked.failure, 'deletion_guard');
+    assert.equal(blocked.blocker, 'deletion_guard');
+    assert.equal(blocked.retryPending, false);
+    assert.equal(blocked.lastSuccess, initial.lastSuccess);
+    assert.equal(blocked.local.available, true);
+    assert.deepEqual(blocked.lastFault?.evidence, proof);
+    assert.deepEqual((await readdir(local)).sort(), [...absent, ...conflicts].sort());
+    assert.deepEqual(await Promise.all(conflicts.map(name => readFile(local + '/' + name, 'utf8'))), conflicts);
+    await behavior.runSchedule('selected-folder-sync');
+    assert.equal(commands.length, 1);
+
+    const history = diagnosticsSchema.parse(await behavior.callRpc('diagnostics', null));
+    assert.deepEqual(history.runs.at(-1)?.evidence, proof);
+    const logs = JSON.stringify(inspection.logEntries);
+    assert.match(logs, /sync\/checking deletion_guard .*exit=1 side=cloud missing=4 previous=6/);
+    assert.doesNotMatch(JSON.stringify(history) + logs, /sentinel-private|icloud-delete-guard-/);
+
+    const runId = randomUUID();
+    const pause = await behavior.runCli(['maintenance', 'pause', '--run-id', runId, '--json']);
+    assert.equal(pause.exitCode, 0);
+    for (let i = 0; i < 100 && !(await status()).maintenance?.ready; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    const restore = await behavior.runCli(['maintenance', 'restore', '--run-id', runId, '--json']);
+    assert.deepEqual(JSON.parse(restore.stdout!).lastRestore, { runId, restored: 0, leftPaused: 1 });
+    const paused = (await status()).mirrors[0];
+    assert.equal(paused.enabled, false);
+    assert.equal(paused.blocker, 'deletion_guard');
+    assert.equal(paused.local.available, true);
+    assert.deepEqual(paused.lastFault?.evidence, proof);
+
+    for (const { name, time } of saved) {
+      const path = cloud + '/' + name;
+      await writeFile(path, name); await utimes(path, time, time);
+    }
+    const result = await behavior.runCli(['folder', 'retry', '--folder-id', selected.id, '--json']);
+    assert.equal(result.exitCode, 0);
+    assert.equal(JSON.parse(result.stdout!).folder.phase, 'ready');
+    const recovered = (await status()).mirrors[0];
+    assert.equal(recovered.id, selected.id);
+    assert.equal(recovered.initialized, true);
+    assert.equal(recovered.blocker, null);
+    assert.notEqual(recovered.lastSuccess, initial.lastSuccess);
+    assert.equal(await readFile(join(workerRoot, 'baselines', selected.id, 'initialized'), 'utf8'), '1');
+    assert.deepEqual(await Promise.all(conflicts.map(name => readFile(local + '/' + name, 'utf8'))), conflicts);
+    assert.equal(commands.length, 2);
+    assert.ok(commands.every(args => !args.includes('--resync') && !args.includes('--force')));
+  } finally { await lifecycle.dispose().catch(() => {}); await worker.stop(); await rm(root, { recursive: true }); }
+});
 
 test('ordinary Retry uses only native bisync, preserves opaque legacy copies and never replaces an initialized mirror', { skip: !binary, timeout: 90_000 }, async () => {
   const root = await mkdtemp('/tmp/icloud-native-retry-'); const cloud = root + '/cloud/Test Vault'; const workerRoot = root + '/worker';

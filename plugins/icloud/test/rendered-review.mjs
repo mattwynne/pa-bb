@@ -10,8 +10,8 @@ await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch({ headless: true, args: ['--disable-gpu'], ...(process.env.BB_REVIEW_CHROME ? { executablePath: process.env.BB_REVIEW_CHROME } : {}) });
 const mirror = { id: 'review-mirror', folder: { id: 'review-folder', name: 'Test Vault', ancestors: [] }, initialized: true, enabled: true, phase: 'ready', lastSuccess: '2026-10-10T12:00:00.000Z', failure: null, blocker: null, retryPending: false, stale: false, recovering: false, progress: null };
 try {
-  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', 'legacy-retry', 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
-  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted'].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
+  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', 'deletion-guard', 'legacy-retry', 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
+  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', 'deletion-guard'].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     const methods = [];
     const state = { available: view !== 'prerequisite', prerequisite: view === 'prerequisite' ? 'The host needs stock rclone v1.75.2.' : null,
@@ -38,6 +38,8 @@ try {
         recoveryPending: view === 'checkpoint-pending', local: { available: true, writeAccess: 'read_only' },
         ...(view === 'checkpoint-held' ? { recoveryHold: { stage: 'final_verification', dispatched: true } } : {}) });
       if (view === 'retry-exhausted') Object.assign(item, { phase: 'failed', failure: 'sync_failed', blocker: 'retry_exhausted' });
+      if (view === 'deletion-guard') Object.assign(item, { phase: 'failed', enabled: false, failure: 'deletion_guard', blocker: 'deletion_guard',
+        local: { available: true, writeAccess: 'ready' }, lastFault: { evidence: { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 } } } });
       if (view === 'critical-paused') item.enabled = false;
       if (view === 'continuing-interrupted') Object.assign(item, { phase: 'running', recovering: true });
       if (view === 'legacy-retry') Object.assign(item, { phase: 'failed', enabled: false, failure: 'sync_failed', stale: true });
@@ -104,6 +106,18 @@ try {
       await retry.focus();
       assert.equal(await retry.evaluate(button => document.activeElement === button && getComputedStyle(button).outlineStyle === 'solid'), true);
       await page.keyboard.press('Enter');
+      assert.ok(methods.includes('retry'));
+    }
+    if (view === 'deletion-guard') {
+      await section.getByRole('status').filter({ hasText: 'Deletion safety stop' }).waitFor();
+      await section.getByRole('alert').filter({ hasText: /The local copy is available.*4 of 6 previously listed entries were absent from the iCloud listing.*restore any unintentionally missing files/ }).waitFor();
+      assert.equal(await section.getByRole('button', { name: /Create fresh mirror|Continue interrupted sync/ }).count(), 0);
+      assert.equal(await section.evaluate(element => element.scrollWidth > element.clientWidth), false);
+      const retry = section.getByRole('button', { name: 'Retry Test Vault', exact: true });
+      await page.keyboard.press('Tab');
+      await retry.focus();
+      assert.equal(await retry.evaluate(button => document.activeElement === button && getComputedStyle(button).outlineStyle === 'solid'), true);
+      await Promise.all([page.waitForResponse('**/rpc/retry'), page.keyboard.press('Enter')]);
       assert.ok(methods.includes('retry'));
     }
     if (view === 'running') {
