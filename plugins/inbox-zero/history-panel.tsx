@@ -9,6 +9,7 @@ import { historyBounds, historyRanges, vancouverDate } from './vancouver.ts';
 import { previousPeriod, type Folder } from './history-chart.ts';
 
 const rangeKey = 'inbox-zero/history/range';
+const foldersKey = 'inbox-zero/history/folders';
 const quantity = new Intl.NumberFormat('en-CA', { maximumFractionDigits: 1 });
 const dayLength = new Intl.NumberFormat('en-CA', { maximumFractionDigits: 2 });
 const day = 86_400_000;
@@ -17,6 +18,17 @@ const unavailable = 'Unavailable';
 function readPreference() {
   try { return parseSelection(localStorage.getItem(rangeKey) ?? ''); }
   catch { return undefined; }
+}
+
+function readShownFolders(): readonly Folder[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(foldersKey) ?? 'null');
+    if (Array.isArray(saved)) {
+      const folders = folderNames.filter(folder => saved.includes(folder));
+      if (folders.length) return folders;
+    }
+  } catch { /* The default selection is still available. */ }
+  return folderNames;
 }
 
 const durationUnits = [['day', day], ['hour', day / 24], ['minute', 60_000], ['second', 1000]] as const;
@@ -133,7 +145,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [summaryAttempt, setSummaryAttempt] = useState(0);
   const [historyAttempt, setHistoryAttempt] = useState(0);
-  const [shown, setShown] = useState<readonly Folder[]>(folderNames);
+  const [shown, setShown] = useState(readShownFolders);
   const [result, setResult] = useState<{ key: string; flow?: Flow; failed?: boolean }>();
 
   useEffect(() => {
@@ -183,6 +195,12 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     if (selectionPath(next) !== subPath) navigate.toPluginPanel('history', { subPath: selectionPath(next) });
   }
 
+  function chooseFolders(folders: readonly Folder[]) {
+    setShown(folders);
+    try { localStorage.setItem(foldersKey, JSON.stringify(folders)); }
+    catch { /* The selection still works for this visit. */ }
+  }
+
   const summary = result?.key === key ? result : undefined;
   const flow = summary?.flow;
   const catalogPending = !catalog && !catalogError;
@@ -213,7 +231,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     {(catalogPending || (series && !history)) && <p role="status" className="iz-history-note">Loading chart…</p>}
     {samples && (samples.some(sample => sample.capturedAt >= from && sample.capturedAt < to)
       ? <FolderGraph key={source + '/' + currentPath} samples={samples} bounds={bounds} range={range} prior={prior}
-      shown={shown} setShown={setShown} select={next => {
+      shown={shown} setShown={chooseFolders} select={next => {
         choose({ kind: 'custom', bounds: next });
         customButton.current?.focus();
       }} /> : <p role="status">No folder observations in this range.</p>)}

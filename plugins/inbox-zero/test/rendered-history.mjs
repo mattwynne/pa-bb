@@ -21,6 +21,8 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   const bands = chart.locator('.iz-history-band');
   const legend = page.getByRole('group', { name: 'Folders', exact: true });
   const folder = name => legend.getByRole('button', { name, exact: true });
+  const pressedFolders = () => legend.getByRole('button', { pressed: true })
+    .evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')));
   const inbox = folder('Inbox');
   const delta = name => folder(name).locator('.iz-history-delta');
   const inboxDelta = delta('Inbox').locator('[aria-hidden]');
@@ -51,6 +53,8 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   await importRows(fixture);
   await page.reload();
   await chart.waitFor();
+  assert.deepEqual(await pressedFolders(), ['Inbox', 'Feed', 'Paperwork', 'Screener', 'Archive']);
+  assert.equal(await folder('Trash').getAttribute('aria-disabled'), 'true');
   assert.equal(await legend.locator('.iz-history-delta').count(), 0);
   assert.equal(reads.length, 1);
   assert.equal(reads[0].from, Date.parse(fixture[0][0]));
@@ -133,7 +137,7 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   const keyboardZoom = { from: Date.parse(fixture[5][0]), to: Date.parse(fixture[6][0]) + 1 };
   await page.waitForURL(address + '/' + selectionPath({ kind: 'custom', bounds: keyboardZoom }));
   await chart.waitFor();
-  assert.match(await page.getByTestId('flow-bounds').textContent(), /May 17, 11:00 a\.m\. – May 31, 2026, 11:00 a\.m\./);
+  await page.getByTestId('flow-bounds').getByText(/May 17, 11:00 a\.m\. – May 31, 2026, 11:00 a\.m\./).waitFor();
 
   await page.goto(mayPath);
   await chart.waitFor();
@@ -232,6 +236,34 @@ export async function renderedHistory({ page, base, root, artifacts, cli }) {
   assert.equal(await trash.getByText('Lower bound', { exact: true }).count(), 0);
   await chart.press('Escape');
   await trash.getByText('42', { exact: true }).waitFor();
+
+  await page.goto(mayPath);
+  await chart.waitFor();
+  const allFolders = ['Inbox', 'Feed', 'Paperwork', 'Screener', 'Archive', 'Trash'];
+  assert.deepEqual(await pressedFolders(), allFolders);
+  const dateLabel = await page.getByTestId('flow-bounds').textContent();
+  await folder('Feed').press('Space');
+  await folder('Archive').click();
+  await page.getByRole('link', { name: 'Review', exact: true }).click();
+  await page.waitForURL(base + '/plugins/inbox-zero/inbox-zero');
+  await page.goto(address);
+  await page.waitForURL(mayPath);
+  await chart.waitFor();
+  assert.deepEqual(await pressedFolders(), ['Inbox', 'Paperwork', 'Screener', 'Trash']);
+  assert.equal(await page.getByTestId('flow-bounds').textContent(), dateLabel);
+  assert.equal(await bands.locator('[fill="var(--iz-series-feed)"], [fill="var(--iz-series-archive)"]').count(), 0);
+  await inbox.getByText('52', { exact: true }).waitFor();
+  await trash.getByText('42', { exact: true }).waitFor();
+  await page.screenshot({ path: join(artifacts, 'mail-flow-remembered-folders-narrow.png') });
+
+  for (const name of ['Paperwork', 'Screener', 'Trash']) await folder(name).click();
+  assert.equal(await inbox.getAttribute('aria-disabled'), 'true');
+  await inbox.press('Space');
+  await page.reload();
+  await chart.waitFor();
+  assert.deepEqual(await pressedFolders(), ['Inbox'], 'The last available series stays selected');
+  for (const name of allFolders.filter(name => name !== 'Inbox')) await folder(name).click();
+  assert.deepEqual(await pressedFolders(), allFolders);
 
   for (const { at, date, label, offset } of [
     { at: '2026-03-07T07:59:00Z', date: '2026-03-06', label: 'Mar 6', offset: '−08:00' },
