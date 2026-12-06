@@ -268,7 +268,7 @@ Evidence (data): ${evidence}`,
       if (!personal) throw new DeckError('The Personal project is unavailable.');
       return { folder: folder.path, projectId: personal.id, inbox: folder.inbox };
     },
-    // Review always works oldest first.
+    // Queue discovery starts with the oldest mail.
     page: ({ accountId, mailboxId }, before, cursor, signal) =>
       call('inboxZeroReviewPage', { accountId, mailboxId, order: 'oldest', before, ...(cursor ? { cursor } : {}) }, page, signal),
     conversation: ({ accountId, mailboxId }, before, conversationId, signal) =>
@@ -402,7 +402,7 @@ Evidence (data): ${evidence}`,
   }
   tool('inbox_review_folders', 'List reviewable Fastmail folders and the connected account.', none, folders);
   tool('inbox_review_read', 'Read the Inbox Zero board. Each conversation has a lane (up_next, preparing, now, applying or done). Applying includes active work and an attention reason and next step when the owner is needed. attentionCount counts only those owner handoffs. Null lanes include archived and count-only entries. Use the exact current card and checklist IDs when submitting.', none, deck.view);
-  tool('inbox_review_start', 'Choose the Fastmail mailbox for Inbox Zero Review, only at the user’s request. There is only one review. A different mailbox ends the current review, after any running write settles, and starts reviewing the new mailbox oldest first. Choosing the current mailbox after it is clear checks for new mail. Starting applies clear configured standing archive rules and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
+  tool('inbox_review_start', 'Choose the Fastmail mailbox for Inbox Zero Review, only at the user’s request. There is only one review. A different mailbox ends the current review after any running write settles. Review queues conversations oldest first and shows the first ready card in queue order. Choosing the current mailbox after it is clear checks for new mail. Starting applies clear configured standing archive rules and prepares cards for the remaining mail.', deckRpc.deckStart.input, start);
   tool('inbox_review_history', 'Read structured Inbox Zero session history for a manual retrospective. Omit sessionId to discover sessions with nextBefore, or pass an exact sessionId and follow nextAfter to read events. An unselected row is not a rejection. Older sessions can have incomplete coverage.', historyInput, history.read);
   tool('inbox_review_submit', 'Apply the user’s explicitly approved checklist for one ready conversation. Use the exact sessionId, conversationId and revision from inbox_review_read, and the ids of the rows the user approved. Review runs the selected rows in order and reads back exact writes. A selected follow-up can defer the archive. An empty selection approves the archive alone. Reuse the same request UUID after uncertainty.', deckRpc.deckSubmit.input, deck.submit);
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request.', deckRpc.deckSkip.input, deck.skip);

@@ -189,13 +189,65 @@ Then('the prepared threads are recovered by metadata without duplicates', functi
   assert.doesNotMatch(JSON.stringify(this.warnings), /synthetic-secret/);
 });
 When('the newsletter preparation finishes before the receipt', async function () { await ready(this, 'Tnewsletter'); });
-Then('no card is shown yet', function () {
-  assert.equal(session(this).current, null);
-  assert.equal(row(this, 'Tnewsletter').lane, 'preparing');
-  assert.equal(row(this, 'Tnewsletter').status, 'ready');
-  assert.throws(() => this.deck.submit(approval(this, 'Tnewsletter')), /card changed/);
+Then('only the newsletter is in Now', function () {
+  assert.equal(session(this).current, 'Tnewsletter');
+  assert.deepEqual(session(this).conversations.filter(item => item.lane === 'now').map(item => item.conversationId), ['Tnewsletter']);
 });
+Then('the club AGM is still up next', function () {
+  assert.equal(row(this, 'Tagm').lane, 'up_next');
+  assert.equal(this.threads.has('Tagm'), false);
+});
+When('the school reply preparation finishes', async function () { await ready(this, 'Tschool'); });
 When('the receipt preparation finishes', async function () { await ready(this, 'Treceipt'); });
+
+When('I request a newsletter refresh while its thread is still busy', function () {
+  const thread = this.threads.get('Tnewsletter');
+  thread.busy = true;
+  this.newsletterApproval = approval(this, 'Tnewsletter');
+  const { sessionId, conversationId, revision } = this.newsletterApproval;
+  this.deck.refresh({ sessionId, conversationId, revision });
+});
+Then('the newsletter refresh stays in Now and approval is refused', function () {
+  const newsletter = row(this, 'Tnewsletter');
+  assert.equal(newsletter.lane, 'now');
+  assert.equal(newsletter.refresh.status, 'working');
+  assert.equal(newsletter.revision, this.newsletterApproval.revision);
+  assert.throws(() => this.deck.submit(this.newsletterApproval), /card changed/);
+  assert.throws(() => this.deck.submit(approval(this, 'Treceipt')), /card changed/);
+  const { sessionId, conversationId } = this.newsletterApproval;
+  assert.throws(() => this.deck.skip({ sessionId, conversationId }), /refresh to finish/);
+  assert.deepEqual(this.writes, []);
+});
+When('the newsletter refresh finishes', async function () {
+  const thread = this.threads.get('Tnewsletter');
+  const { sessionId, conversationId, revision } = this.newsletterApproval;
+  this.ports.send = async (id, prompt) => {
+    assert.equal(id, thread.id);
+    thread.busy = true;
+    const refresh = /^Context refresh \(data\): (.+)$/m.exec(prompt);
+    this.newsletterRefresh = JSON.parse(refresh[1]);
+  };
+  thread.busy = false;
+  await settle(this);
+  assert.equal(this.newsletterRefresh.revision, revision);
+  await this.deck.finishRefresh(thread.id, { inboxReviewSession: sessionId, inboxReviewConversation: conversationId },
+    { revision, refreshId: this.newsletterRefresh.refreshId, proposal: card });
+  thread.busy = false;
+});
+Then('the refreshed newsletter stays in Now and its earlier approval is refused', function () {
+  const newsletter = row(this, 'Tnewsletter');
+  assert.equal(newsletter.lane, 'now');
+  assert.equal(newsletter.refresh, undefined);
+  assert.notEqual(newsletter.revision, this.newsletterApproval.revision);
+  assert.throws(() => this.deck.submit(this.newsletterApproval), /card changed/);
+  assert.deepEqual(this.writes, []);
+});
+When('I apply the newsletter checklist', async function () {
+  this.deck.submit(approval(this, 'Tnewsletter'));
+  this.hold.resolve();
+  await settle(this);
+  assert.deepEqual(this.writes, [{ emailIds: ['Mnewsletter'], rows: ['action'] }]);
+});
 
 When('I skip the receipt', async function () {
   this.deck.skip({ sessionId: session(this).id, conversationId: 'Treceipt' });

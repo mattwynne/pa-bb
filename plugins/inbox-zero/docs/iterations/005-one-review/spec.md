@@ -4,9 +4,9 @@ Iterations 001–004 stacked several review modes, two execution routes and many
 
 ## One review per mailbox
 
-- The only setting is the Fastmail mailbox. Screener is the default, else Inbox. Review always goes oldest first.
+- The only setting is the Fastmail mailbox. Screener is the default, else Inbox. Review queues conversations oldest first.
 - Changing the mailbox ends the current review. A running checklist or standing archive settles first, then the new review starts. There is no Stop, Resume or Interrupt.
-- Review prepares the current card and two ahead. Nothing else runs while the owner is away.
+- Review prepares the first three open conversations in queue order. Now selects the first ready card and keeps it visible as other cards become ready, including during a refresh. Skip sends the card to the back.
 - When the mailbox is clear, Review says so. Opening Review again checks the same mailbox for new mail. Conversations left as *Needs you* or *Blocked* stay in Results unless new mail arrives in them.
 - Each email has its own Personal thread, grouped under a parent thread in the sidebar. Archiving either thread does not stop the review. Review reopens a thread when it next needs it.
 - Older saved sessions (fixed batches, whole-folder discovery without slots, chat recovery) are treated as finished on load.

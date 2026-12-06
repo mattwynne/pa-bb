@@ -34,6 +34,7 @@ const contextRefresh = process.argv.includes('--context-refresh');
 const contactAddress = process.argv.includes('--contact-address');
 const markDone = process.argv.includes('--mark-done');
 const archiveResult = process.argv.includes('--archive-result');
+const queueOrder = process.argv.includes('--queue-order');
 const boardTabName = label => new RegExp(`^${label} \\d+(?:, |$)`);
 const existingContact = { contactId: 'C1', name: 'Alex Rivera', existingAddress: 'alex.old@example.com' };
 const ref = (kind, title) => {
@@ -273,8 +274,10 @@ async function checkStates({ page, base, artifacts }) {
     await panel.getByText('Follow-up in progress').waitFor();
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
+      const count = tab('Applying 1').locator('.deck-count');
+      await count.getByText('1', { exact: true }).waitFor();
       assert.equal(await tab('Preparing 1').locator('.deck-spinner').count(), 0);
-      assert.deepEqual(await tab('Applying 1').locator('.deck-count').allTextContents(), ['1']);
+      assert.deepEqual(await count.allTextContents(), ['1']);
       assert.equal(await tab('Applying 1').locator('.deck-count-attention').count(), 0);
       await page.screenshot({ path: join(artifacts, 'board-ready-and-applying-' + width + '.png') });
     }
@@ -398,8 +401,16 @@ async function agent() {
             assert.equal(original.text, excerpt);
             assert.equal(original.partial, conversationId === 'T1' ? true : undefined);
           }
+          if (queueOrder && ['T1', 'T3'].includes(conversationId)) {
+            const release = process.argv[process.argv.indexOf('--preparation-release') + 1];
+            for (let attempt = 0; attempt < 120; attempt++) {
+              if (await readFile(release).then(() => true, () => false)) break;
+              await delay(250);
+            }
+          }
           await delay(conversationId.startsWith('B') ? 100 : 1000 + 500 * number);
           const proposal = conversationId.startsWith('B') ? { context: 'Synthetic folder progress check.', items: [] } : example(number);
+          if (queueOrder) proposal.items = proposal.items.filter(item => item.type !== 'custom');
           if (conversationId === 'T1' && contactAddress) {
             const { contactId, existingAddress } = existingContact;
             proposal.items.push({ type: 'contact_address', contactId, existingAddress });
@@ -538,6 +549,7 @@ async function renderedReview() {
   const aliasVerified = join(root, 'alias-verified');
   const externalReply = join(root, 'external-reply');
   const followUpRelease = join(root, 'release-approved-follow-up');
+  const preparationRelease = join(root, 'release-preparation');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
@@ -807,6 +819,7 @@ export default bb => {
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--follow-up-release', followUpRelease, ...(senderRouting ? ['--sender-routing'] : []),
+        ...(queueOrder ? ['--queue-order', '--preparation-release', preparationRelease] : []),
         ...(contactAddress ? ['--contact-address'] : []),
         ...(markDone ? ['--mark-done'] : []),
         ...(archiveResult ? ['--archive-result'] : []),
@@ -864,7 +877,7 @@ export default bb => {
     await startButton.waitFor().catch(async error => { await page.screenshot({ path: join(artifacts, 'debug-start.png') }); console.log(await page.locator('.deck').innerText().catch(() => 'no deck')); throw error; });
     // Screener is the default once Fastmail mailboxes load.
     await page.waitForFunction(() => document.querySelector('.deck select')?.value === 'screener');
-    await page.getByText('Review goes through the mailbox oldest first.', { exact: false }).waitFor();
+    await page.getByText('Review queues conversations oldest first', { exact: false }).waitFor();
     await page.screenshot({ path: join(artifacts, 'first-run-desktop.png') });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: join(artifacts, 'first-run-narrow.png') });
@@ -875,6 +888,39 @@ export default bb => {
     await page.keyboard.press('Enter');
     await status.filter({ hasText: 'Loading standing rules…' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-loading-desktop.png') });
+    if (queueOrder) {
+      const first = page.getByRole('heading', { name: fixtures.subjects[0], exact: true });
+      const second = page.getByRole('heading', { name: fixtures.subjects[1], exact: true });
+      await second.waitFor();
+      const before = await readSession();
+      assert.equal(before.current, 'T2');
+      assert.equal(before.conversations.find(row => row.conversationId === 'T1').status, 'preparing');
+      await page.screenshot({ path: join(artifacts, 'queue-ready-desktop.png') });
+      await page.setViewportSize({ width: 390, height: 844 });
+      const project = deck.getByRole('checkbox', { name: 'Create GTD project' });
+      await project.press('Space');
+      assert.equal(await project.isChecked(), true);
+      const receiptReady = page.waitForResponse(async response => {
+        if (!response.url().endsWith('/inbox-zero/rpc/deckRead') || !response.ok()) return false;
+        const { result } = await response.json();
+        return result?.session?.conversations.some(row => row.conversationId === 'T1' && row.status === 'ready');
+      });
+      await writeFile(preparationRelease, '');
+      const { result: { session: after } } = await (await receiptReady).json();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(after.conversations.filter(row => row.lane === 'now').map(row => row.conversationId), ['T2']);
+      assert.equal(await second.isVisible(), true);
+      assert.equal(await project.isChecked(), true);
+      assert.equal(await project.evaluate(node => document.activeElement === node), true);
+      assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await page.screenshot({ path: join(artifacts, 'queue-retained-narrow.png') });
+      await deck.getByRole('button', { name: 'Skip', exact: true }).press('Enter');
+      await first.waitFor();
+      assert.equal((await readSession()).conversations.at(-1).conversationId, 'T2');
+      assert.deepEqual(errors, []);
+      console.log('Verified ready-card selection, keyboard focus and Skip in disposable BB. Screenshots: ' + artifacts);
+      return;
+    }
     // First card: verified rows, recommended selection, required archive in the button.
     await page.getByRole('heading', { name: fixtures.subjects[0] }).waitFor();
     await status.filter({ hasText: 'Ready for your decision.' }).waitFor();

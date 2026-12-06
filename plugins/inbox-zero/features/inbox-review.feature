@@ -1,5 +1,5 @@
 Feature: Inbox Zero Review
-  One review works through one Fastmail mailbox, oldest first. Each email gets a typed checklist.
+  One review queues conversations from one Fastmail mailbox oldest first. Each email gets a typed checklist.
   Review runs the approved rows itself, confirms each one and then archives the email.
 
   Scenario: Decisions advance while the next two conversations prepare
@@ -29,12 +29,29 @@ Feature: Inbox Zero Review
     And I restart the plugin
     Then the prepared threads are recovered by metadata without duplicates
 
-  Scenario: Cards follow the mailbox order even when preparation finishes out of order
+  Scenario: A ready card can advance ahead of an unfinished conversation
     Given the Screener contains the race receipt, club newsletter, school reply and club AGM
     When I open Review on Screener
     And the newsletter preparation finishes before the receipt
-    Then no card is shown yet
-    When the receipt preparation finishes
+    Then only the newsletter is in Now
+    And the club AGM is still up next
+    When the school reply preparation finishes
+    And the receipt preparation finishes
+    And I restart the plugin
+    Then only the newsletter is in Now
+    When I apply the newsletter checklist
+    Then the race receipt is current
+
+  Scenario: A refresh stays with the current card when an earlier card becomes ready
+    Given the Screener contains the race receipt, club newsletter, school reply and club AGM
+    When I open Review on Screener
+    And the newsletter preparation finishes before the receipt
+    And I request a newsletter refresh while its thread is still busy
+    And the receipt preparation finishes
+    Then the newsletter refresh stays in Now and approval is refused
+    When the newsletter refresh finishes
+    Then the refreshed newsletter stays in Now and its earlier approval is refused
+    When I apply the newsletter checklist
     Then the race receipt is current
 
   Scenario: Skip sends the current decision to the back of the queue

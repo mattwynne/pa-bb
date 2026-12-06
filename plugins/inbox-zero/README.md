@@ -2,12 +2,12 @@
 
 ## Review Fastmail
 
-Open **Review** and choose a **Mailbox**. Screener is selected by default, or Inbox when there is no Screener. There is only one review. It goes through the mailbox oldest first. Choosing a different mailbox ends the current review after any change in progress finishes, then starts the new one. When the mailbox is clear, Review says so and checks for new mail the next time you open it.
+Open **Review** and choose a **Mailbox**. Screener is selected by default, or Inbox when there is no Screener. There is only one review. It queues conversations oldest first. Choosing a different mailbox ends the current review after any change in progress finishes, then starts the new one. When the mailbox is clear, Review says so and checks for new mail the next time you open it.
 
 Review verifies each conversation's starting messages and screens them against the configured Obsidian rules. The board follows mailbox order and prepares the current slot and up to two ahead.
 
 - **Up next** lists queued conversations. **Preparing** shows screening, checklist preparation and ready cards awaiting their turn.
-- **Now** shows the one available decision, with **Apply**, **Skip**, **Refresh context** and the email's chat. **Skip** moves the card to the end of the queue.
+- **Now** picks the first ready conversation in queue order and keeps it open while earlier conversations finish preparing. It offers **Apply**, **Skip**, **Refresh context** and the email's chat. **Skip** moves the card to the end of the queue.
 - **Applying** shows **Needs you** first, followed by approved checklist work and active follow-ups. The tab count is the number of conversations that need the owner.
 - **Done** keeps finished rows and their outcomes. **Archive** confirms the associated BB chat archive before removing the row from the board.
 

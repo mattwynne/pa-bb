@@ -203,10 +203,15 @@ test('related mail found after preparation re-prepares the card at the single ch
   assert.equal(refreshed.status, 'preparing');
   assert.match(refreshed.notice, /changed/);
   assert.deepEqual(h.writes, []);
-  await h.ready();
+  assert.equal(h.view().current, 'T2', 'a later ready card can advance while the first is re-prepared');
+  await h.until(() => h.threads.get('T1').busy);
+  await h.prepare();
   assert.deepEqual(h.evidence, ['M114']);
   const current = h.view().conversations.find(row => row.conversationId === 'T1');
   assert.equal(current.card.context, 'The supplier confirmed AC-724 shipped.');
+  assert.equal(h.view().current, 'T2');
+  h.deck.skip({ sessionId: h.view().id, conversationId: 'T2' });
+  assert.equal(h.view().current, 'T1');
   await assert.rejects(async () => h.deck.submit({ ...old, requestId: randomUUID() }), /card changed/);
   await h.deck.submit(h.decision());
   await h.until(() => h.writes.length === 1);

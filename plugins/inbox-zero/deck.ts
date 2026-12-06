@@ -42,6 +42,7 @@ type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolea
 type Session = {
   id: string; mailbox: Mailbox; folder: string; skill: string; projectId: string; inbox: boolean;
   phase: 'active' | 'switching' | 'clear'; round: number; next?: Next;
+  current?: string;
   parentThreadId?: string; discovery: Discovery & { slots: string[] }; cleanup: Cleanup;
   conversations: Conversation[]; accepted: Record<string, string>;
 };
@@ -218,20 +219,25 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (state.session && !Array.isArray((state.session as Partial<Session>).conversations)) state.session = null;
     return state;
   }
-  function update<T>(change: (state: DeckState) => T) {
-    const state = read();
-    const result = change(state);
-    state.revision++;
-    store.save(state);
-    return result;
-  }
   const lookup = (session: Session, id: string) => session.conversations.find(item => item.conversationId === id);
   const queue = (session: Session) => session.conversations.filter(isOpen);
   const windowOf = (session: Session) => queue(session).slice(0, 1 + lookAhead);
   const currentOf = (session: Session) => {
-    const first = session.phase === 'active' ? queue(session)[0] : undefined;
-    return first?.status === 'ready' ? first.conversationId : undefined;
+    if (session.phase !== 'active') return;
+    const current = session.current ? lookup(session, session.current) : undefined;
+    if (current?.status === 'ready') return current.conversationId;
+    return session.conversations.find(item => item.status === 'ready')?.conversationId;
   };
+  function update<T>(change: (state: DeckState) => T) {
+    const state = read();
+    // Keep the visible card when updating a session saved before Now was persisted.
+    if (state.session) state.session.current ??= currentOf(state.session);
+    const result = change(state);
+    if (state.session) state.session.current = currentOf(state.session);
+    state.revision++;
+    store.save(state);
+    return result;
+  }
   function live(sessionId: string) {
     const session = read().session;
     if (!session || session.id !== sessionId) throw new DeckError('The review changed. Refresh Review.');
@@ -436,6 +442,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (!session || session.phase !== 'active' || !item || !isOpen(item)) throw new DeckError('This email is no longer waiting for review.');
       if (item.refresh && item.refresh.status !== 'failed') throw new DeckError('Wait for the context refresh to finish before skipping.');
       session.conversations = [...session.conversations.filter(row => row !== item), item];
+      if (session.current === item.conversationId) delete session.current;
     });
     wake();
     return view();

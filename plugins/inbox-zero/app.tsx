@@ -270,7 +270,7 @@ function ReviewPanel() {
         {session ? 'Switch to ' + folderName(mailbox) : 'Start review'}</button>}
       {folderError && <button type="button" onClick={() => void loadFolders()}>Retry</button>}
       {changed && <p className="deck-muted deck-small deck-wide">Switching ends the {session.folder} review after any change in progress finishes.</p>}
-      {!session && catalog && <p className="deck-muted deck-small deck-wide">Review goes through the mailbox oldest first. Standing rules archive clear matches, and each remaining conversation gets a checklist.</p>}
+      {!session && catalog && <p className="deck-muted deck-small deck-wide">Review queues conversations oldest first and shows the first ready checklist. Standing rules archive clear matches.</p>}
     </form>}
     {folderError && <p className="deck-error" role="alert">Could not load Fastmail mailboxes. Check the Fastmail connection.</p>}
     {catalog && !catalog.folders.length && <p>No Fastmail mailboxes are available for review.</p>}
