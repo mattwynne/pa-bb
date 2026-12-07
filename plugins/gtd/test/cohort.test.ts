@@ -7,8 +7,10 @@ import test, { type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
 import { plugin } from '../server.ts';
 import { noteOperationId } from '../core/operation-id.ts';
+import { cohortVault } from '../adapters/cohort-vault.ts';
 
 const project = 'Life/Projects/Paint.md';
 const renamed = 'Life/Projects/Paint the studio.md';
@@ -53,8 +55,10 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
   };
   const calls: string[] = [];
   const controls = { partial: false, conflict: false, legacyPending: false, stopAfterCommit: false, loseSaveReply: false,
-    beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined };
-  const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string; path: string }>();
+    beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
+    beforeReplay: undefined as (() => void) | undefined, dropMove: false, loseMoveReply: false };
+  const attempts: { method: string; input: any }[] = [];
+  const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string; path: string; outcome?: 'not_saved' }>();
   const moves = new Map();
   const inbox = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
   const makeHost = async (selected: boolean) => {
@@ -71,6 +75,17 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
       plugins: { async callRpc({ pluginId, input, method }: any) {
         calls.push(method);
         assert.equal(pluginId, 'obsidian');
+        if (['writeNoteSection', 'movePath', 'replayLocalMutation'].includes(method)) {
+          attempts.push({ method, input });
+          if (method === 'replayLocalMutation') {
+            controls.beforeReplay?.();
+            const { type, ...prepared } = input;
+            if (receipts.has(prepared.operationId) || moves.has(prepared.operationId))
+              throw new Error('Provider holds an existing operation');
+            input = prepared;
+            method = type === 'move' ? 'movePath' : 'writeNoteSection';
+          }
+        }
         if (method === 'vaultLocations') return { vaults: [{ id: 'fixture', root: 'Life', name: 'Generated' }], incomplete: false };
         if (method === 'inventoryRevision') return null;
         assert.equal(input.vaultId, 'fixture');
@@ -97,7 +112,7 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
           const required = input.requiredSection && section(text, input.requiredSection);
           if (input.requiredSection && !required) throw new Error('missing section');
           return { hash: previousHash, properties: properties(text),
-            receipt: receipt && receipt.path === input.path ? 'saved_locally_pending_sync' : null,
+            receipt: receipt && receipt.path === input.path ? receipt.outcome ?? 'saved_locally_pending_sync' : null,
             ...(receipt && receipt.path === input.path && { receiptHash: receipt.receiptHash, receiptPreviousHash: receipt.receiptPreviousHash }),
             ...(required && { section: required.text }) };
         }
@@ -115,13 +130,15 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
           return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
         if (method === 'movePath') {
+          if (controls.dropMove) throw new Error('sentinel-private before dispatch');
           assert.equal(previousHash, input.expectedHash);
           assert.equal(notes.has(input.destination), false);
           notes.set(input.destination, text);
           notes.delete(input.path);
           const { expectedHash, ...move } = input;
           const result = { ...move, outcome: 'moved_locally_pending_sync' };
-          moves.set(input.operationId, result);
+          moves.set(input.operationId, { ...result, localExpectedHash: expectedHash });
+          if (controls.loseMoveReply) throw new Error('sentinel-private move reply');
           return result;
         }
         assert.fail(method);
@@ -156,7 +173,7 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
   };
   const listed = () => cli('actions', 'list', '--kind', 'project', '--source', target.source, '--id', target.id, '--json')
     .then(row => row.value as { version: string; actions: { status: string; text: string; line: number }[] });
-  return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox,
+  return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox, attempts, moves,
     get host() { return host; }, get db() { return db; } };
 }
 
@@ -191,6 +208,86 @@ test('cohort routes normal action reads and writes through SQLite and preserves 
   assert.equal(f.count('gtd_action_requests'), requests);
   const browse = await f.rpc('browseActions', null) as { actions: { id: string; text: string; areas: { id: string; title: string }[] }[] };
   assert.deepEqual(browse.actions.find(row => row.id === project)?.areas, [{ id: area, title: 'Studio' }]);
+});
+
+test('reopens a save that never reached Obsidian and submits the exact persisted attempt for checked replay', async t => {
+  const f = await fixture(t);
+  await f.cli('cohort', 'sync');
+  f.controls.beforeSave = () => { throw new Error('sentinel-private before dispatch'); };
+  const result = await f.tool('gtd_add_action', { ...target, text: 'Wash brushes' });
+  assert.equal(result.outcome, 'uncertain');
+  assert.equal(f.notes.get(project), initial);
+  const [first] = f.attempts;
+  await f.open();
+  f.controls.beforeSave = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.deepEqual(f.attempts.slice(1), [{ method: 'replayLocalMutation', input: { ...first.input, type: 'section' } }]);
+  assert.equal(f.receipts.size, 1);
+  assert.equal((await f.listed()).actions.filter(row => row.text === 'Wash brushes').length, 1);
+});
+
+test('an intervening edit holds a missing save and a late receipt prevents replay from writing', async t => {
+  const f = await fixture(t);
+  await f.cli('cohort', 'sync');
+  f.controls.beforeSave = () => { throw new Error('sentinel-private before dispatch'); };
+  await f.tool('gtd_add_action', { ...target, text: 'Wash brushes' });
+  const [first] = f.attempts;
+  const changed = initial.replace('Preserve this paragraph.', 'Human edit.');
+  f.notes.set(project, changed);
+  await f.open();
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  assert.equal(f.attempts.length, 1);
+  assert.equal(f.notes.get(project), changed);
+  f.notes.set(project, initial);
+  f.receipts.set(first.input.operationId, { path: project, receiptHash: hash(initial), receiptPreviousHash: hash(changed), outcome: 'not_saved' });
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  assert.equal(f.attempts.length, 1);
+  f.receipts.delete(first.input.operationId);
+  f.controls.beforeSave = undefined;
+  const saved = section(initial, 'TODO')!.replace(first.input.text);
+  f.controls.beforeReplay = () => {
+    f.notes.set(project, saved.replace('Preserve this paragraph.', 'Human edit after save.'));
+    f.receipts.set(first.input.operationId, { path: project, receiptHash: hash(saved), receiptPreviousHash: hash(initial) });
+  };
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal(f.attempts.length, 2);
+  assert.match(f.notes.get(project)!, /Human edit after save/);
+  assert.equal((await f.listed()).actions.filter(row => row.text === 'Wash brushes').length, 1);
+});
+
+test('reopens an undispatched move and checks both endpoints before replaying the same attempt', async t => {
+  const f = await fixture(t);
+  await f.cli('cohort', 'sync');
+  f.controls.dropMove = true;
+  assert.equal((await f.cli('cohort', 'rename')).code, 2);
+  const [first] = f.attempts;
+  await f.open();
+  const replacement = '# Occupied destination\n';
+  f.notes.set(renamed, replacement);
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'move');
+  assert.equal(f.notes.get(renamed), replacement);
+  f.notes.delete(renamed);
+  f.notes.set(project, initial + 'Human edit.\n');
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'move');
+  assert.equal(f.attempts.length, 1);
+  f.notes.set(project, initial);
+  f.controls.dropMove = false;
+  f.controls.loseMoveReply = true;
+  assert.equal((await f.cli('cohort', 'rename')).code, 2);
+  assert.deepEqual(f.attempts.slice(1), [{ method: 'replayLocalMutation', input: { ...first.input, type: 'move' } }]);
+  await f.open();
+  const receipt = f.moves.get(first.input.operationId);
+  f.moves.set(first.input.operationId, { ...receipt, localExpectedHash: hash('Unrelated version') });
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'move');
+  f.moves.set(first.input.operationId, receipt);
+  f.notes.set(renamed, initial + 'Human edit after move.\n');
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'move');
+  f.notes.set(renamed, initial);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal(f.attempts.length, 2);
+  assert.equal(f.notes.has(project), false);
+  assert.equal(f.notes.get(renamed), initial);
 });
 
 test('durable baseline admits a return to identical bytes and holds ambiguous and partial observations', async t => {
@@ -287,6 +384,10 @@ test('reviewed rename keeps aliases kind-scoped and does not adopt the replaceme
   const f = await fixture(t);
   const { value } = await f.cli('cohort', 'sync');
   assert.equal(value.areaId, areaId);
+  f.notes.set(renamed, '# Existing destination');
+  await assert.rejects(f.rpc('listActions', { ...target, id: renamed }));
+  assert.equal((await f.tool('gtd_add_action', { ...target, id: renamed, text: 'Wrong owner' })).outcome, 'not_saved');
+  f.notes.delete(renamed);
   assert.equal((await f.cli('cohort', 'rename')).code, 0);
   const replacement = initial.replace(projectId, 'project-00000000-0000-4000-8000-000000000004').replace('Buy paint', 'Different owner');
   f.notes.set(project, replacement);
@@ -298,6 +399,24 @@ test('reviewed rename keeps aliases kind-scoped and does not adopt the replaceme
   assert.equal(add.outcome, 'saved_locally_pending_sync');
   assert.equal(f.notes.get(project), replacement);
   assert.match(f.notes.get(renamed)!, /Protect trim/);
+  const browse = await f.rpc('browseActions', null) as { complete: boolean; actions: { id: string; text: string; line: number }[] };
+  assert.equal(browse.complete, false);
+  assert.ok(browse.actions.every(row => row.id !== project));
+  const row = browse.actions.find(row => row.text === 'Protect trim')!;
+  assert.equal(row.id, renamed);
+  const list = await f.tool('gtd_list_actions', { ...target, id: row.id });
+  assert.equal((await f.tool('gtd_edit_action', { ...target, id: row.id, line: row.line, version: list.version, status: 'done' }))
+    .outcome, 'saved_locally_pending_sync');
+  await f.host.harness.behavior.runSchedule('flow-history');
+  const flow = await f.rpc('readFlow', { dataset: 'actions' }) as { state: string; samples: unknown[] };
+  assert.equal(flow.state, 'unavailable');
+  assert.deepEqual(flow.samples, []);
+  f.notes.delete(project);
+  await f.host.harness.behavior.runSchedule('flow-history');
+  const recovered = await f.rpc('readFlow', { dataset: 'actions' }) as { samples: { counts: object }[] };
+  assert.deepEqual(recovered.samples.map(sample => sample.counts), [{ todo: 1, in_progress: 0, done: 1 }]);
+  f.notes.set(project, replacement);
+  assert.equal(f.notes.get(project), replacement);
   await assert.rejects(f.rpc('listActions', { ...target, kind: 'area' }));
   const detail = await f.tool('gtd_resolve_detail_link', { kind: 'area', source: target.source, id: areaId });
   assert.equal(detail.title, 'Studio');
@@ -356,6 +475,40 @@ test('default legacy mode leaves authority untouched and cutover fences an old a
   assert.equal(await f.rpc('addAction', command, f.inbox), 'accepted');
   assert.equal(f.receipts.size, 0);
   assert.equal(f.notes.get(project), initial);
+});
+
+test('rejects a creation prerequisite admitted before the cohort generation', async t => {
+  const f = await fixture(t, { oldPending: true });
+  const requestId = randomUUID();
+  const command = { kind: 'project', requestId, projectId: project, name: 'Paint', area: { source: target.source, id: area } };
+  f.db.prepare(`INSERT INTO gtd_mutations (request_id, caller, command, scope, target, state)
+    VALUES (?, 'inbox-zero', ?, ?, ?, 'pending')`).run(requestId, JSON.stringify(command),
+    JSON.stringify(['obsidian', 'fixture/Life', 'Projects', 'Areas', false]), JSON.stringify(['fixture', project]));
+  await f.open();
+  assert.equal(await f.rpc('addAction', { requestId: randomUUID(), target: { ...target, id: project },
+    text: 'Wait for creation', afterProject: requestId }, f.inbox), 'rejected');
+  assert.equal(f.count('gtd_mutations'), 1);
+});
+
+test('the disposable fence refuses unfamiliar write targets without forwarding them', async t => {
+  const f = await fixture(t);
+  const { value: { manifest } } = await f.cli('cohort', 'review');
+  const calls: string[] = [];
+  const host = createFakePluginHost({ pluginId: 'gtd', sdk: { plugins: { async callRpc({ method }: any) {
+    calls.push(method);
+    return null;
+  } } } });
+  t.after(() => host.harness.lifecycle.dispose());
+  const { guardedSdk } = cohortVault(host.bb.sdk, manifest, async () => ({ projectsFolder: 'Projects', areasFolder: 'Areas' }));
+  const call = (method: string, input: Parameters<typeof guardedSdk.plugins.callRpc>[0]['input']) =>
+    guardedSdk.plugins.callRpc({ pluginId: 'obsidian', method, input, outputSchema: z.unknown() });
+  assert.throws(() => call('futureWrite', { vaultId: 'other', nested: { vaultId: target.source, path: project } }), /invalid source/);
+  assert.throws(() => call('writeNoteSection', { nested: { vaultId: target.source, path: project } }), /invalid source/);
+  assert.throws(() => call('applyNoteChange', { change: { vaultId: target.source, path: area } }), /invalid source/);
+  assert.throws(() => call('movePath', { vaultId: target.source, path: 'Unrelated.md' }), /invalid source/);
+  await call('writeNoteSection', { vaultId: 'other', path: project });
+  await call('writeNoteSection', { vaultId: target.source, path: 'Unrelated.md' });
+  assert.deepEqual(calls, ['writeNoteSection', 'writeNoteSection']);
 });
 
 test('fences legacy sections on the cohort while an unrelated project keeps its ordinary action writer', async t => {

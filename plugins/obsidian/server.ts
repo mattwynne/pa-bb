@@ -86,6 +86,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this vault operation.' });
   };
+  const sectionWritesAndMoves = new Set<string>();
+  async function oneDelivery<T>(operationId: string, run: () => Promise<T>) {
+    if (sectionWritesAndMoves.has(operationId)) throw new VaultError('uncertain');
+    sectionWritesAndMoves.add(operationId);
+    try { return await run(); }
+    finally { sectionWritesAndMoves.delete(operationId); }
+  }
   bb.rpc.register(rpcContract, {
     applyNoteChange(input, context) {
       gtdOnly(context);
@@ -199,7 +206,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           ? (stage: 'prepare' | 'commit', category: string) => bb.log.warn(
             `Obsidian action_save ${stage} ${diagnosticCategory(category)} operationId=${input.operationId}`)
           : undefined;
-        return service.writeNoteSection(input, context.experimental_signal, diagnoseAction);
+        return oneDelivery(input.operationId, () => service.writeNoteSection(input, context.experimental_signal, diagnoseAction));
       }, context);
     },
     addSectionLink(input, context) {
@@ -237,7 +244,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       }, context);
     },
     writeProperties(input, context) { return evidence(() => service.writeProperties(input, context.experimental_signal), context); },
-    movePath(input, context) { return evidence(() => service.movePath(input, context.experimental_signal), context); },
+    movePath(input, context) {
+      return evidence(() => oneDelivery(input.operationId, () => service.movePath(input, context.experimental_signal)), context);
+    },
+    replayLocalMutation({ type, ...input }, context) {
+      gtdOnly(context);
+      return evidence(() => oneDelivery(input.operationId, async () => {
+        const signal = context.experimental_signal;
+        const { revision } = service.receiptScope();
+        service.checkLocalReplay(input.vaultId, input.operationId, revision);
+        await icloud.checkLocalReplay(input.vaultId, revision, input.operationId, signal);
+        service.checkLocalReplay(input.vaultId, input.operationId, revision);
+        if ('heading' in input) return service.writeNoteSection(input, signal, undefined, { revision });
+        return service.movePath(input, signal, { revision });
+      }), context);
+    },
     moveReceipt(input, context) { return evidence(() => service.moveReceipt(input), context); },
     status() { return service.status(); },
     async retryDesktop(_, context) { clientOnly(context); icloud.retryDesktop(); return service.status(); },

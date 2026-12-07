@@ -2286,8 +2286,17 @@ test('authoritative GTD action and save-before-archive approval through iCloud s
     { text: 'Buy a roller [[Contexts/Errands]]' });
 
   let withhold = true;
-  vault.hooks.beforeCohortIdentity = () => {
-    if (withhold && vault.cohortPending()) throw new Error('Synthetic outage after GTD commit');
+  let dropped;
+  const replays = [];
+  vault.hooks.beforeSectionWrite = input => {
+    if (withhold) {
+      dropped = input;
+      throw new Error('Synthetic outage before Obsidian dispatch');
+    }
+  };
+  vault.hooks.beforeLocalReplay = input => {
+    replays.push(input);
+    assert.deepEqual(input, { ...dropped, type: 'section' });
   };
   const delivered = new Map();
   for (const method of ['addAction', 'changeAction']) f.extra[method] = async input => {
@@ -2320,6 +2329,7 @@ test('authoritative GTD action and save-before-archive approval through iCloud s
   assert.deepEqual(await run(), { retry: true });
   assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction']);
   assert.equal(await vault.canonical(), human);
+  assert.equal((await vault.evidence(dropped.operationId)).receipt, null);
   assert.equal(await vault.gtd('addAction', delivered.get('addAction')), 'accepted');
 
   withhold = false;
@@ -2327,6 +2337,8 @@ test('authoritative GTD action and save-before-archive approval through iCloud s
   await vault.drain();
   assert.equal(await vault.gtd('mutationOutcome', { requestId }), 'applied');
   assert.equal(await vault.gtd('mutationOutcome', { requestId: delivered.get('changeAction').requestId }), 'applied');
+  assert.equal(replays.length, 1);
+  assert.equal((await vault.evidence(dropped.operationId)).receipt, 'saved_locally_pending_sync');
   assert.equal((await run()).result.archiveState, 'confirmed');
   assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction', 'archive']);
   const saved = await vault.canonical();

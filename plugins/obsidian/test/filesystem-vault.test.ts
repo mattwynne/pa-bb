@@ -11,6 +11,7 @@ import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugi
 import { plugin } from '../server.ts';
 import { LocalNotes } from '../adapters/local-notes.ts';
 import { DesktopLinks } from '../adapters/desktop-links.ts';
+import { noteOperationId } from '../core/operation-id.ts';
 import { hash } from './fakes.ts';
 
 async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: string) => Promise<void>, indexLookup?: (signal: AbortSignal) => Promise<void>, grantVersion: 1 | null = 1, reactivationClock?: () => number, desktop = false) {
@@ -29,7 +30,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
       local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } }],
   };
   const calls: Array<{ method: string; input: unknown }> = [];
-  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; directoryFailure?: unknown; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
+  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; directoryFailure?: unknown; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean; beforeWriteCheck?: () => Promise<void> } = {};
   const legacyReceipts = [{
     kind: 'save', path: 'Old.md', mirrorId: 'one', operationId: '019b76da-a800-7000-8000-000000000001', at: '2026-01-01T00:00:00Z',
     hash: hash('saved previously'), previousHash: null, outcome: 'saved_locally_pending_sync',
@@ -49,6 +50,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
           return outputSchema.parse({ ok: true, value: { revision: input.revision } });
         case 'mirrorWriteCheck':
           assert.deepEqual(input, { version: 1, mirrorId: 'one', revision: 7 });
+          await controls.beforeWriteCheck?.();
           return outputSchema.parse(controls.writeCheckBusy ? { ok: false, category: 'busy', nextAction: 'Synthetic private details' }
             : { ok: true, value: null });
         case 'mirrorFindDirectories':
@@ -78,6 +80,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
         case 'fileReceipts': return outputSchema.parse(input.operationId && input.operationId[14] !== '7'
           ? { ok: false, category: 'invalid_path', nextAction: 'Synthetic legacy write ID refusal' }
           : { ok: true, value: legacyReceipts.filter(row => (!input.path || row.path === input.path) && (!input.operationId || row.operationId === input.operationId)) });
+        case 'fileMoveReceipts': return outputSchema.parse({ ok: true, value: [] });
         case 'fileRead': return outputSchema.parse({ ok: true, value: { base64: Buffer.from('legacy').toString('base64'), hash: hash('legacy'), complete: true, readAt: new Date().toISOString() } });
         default: throw new Error(`Unexpected iCloud RPC: ${method}`);
       }
@@ -619,6 +622,49 @@ test('a section save preserves the rest of the Area note and checks the displaye
   assert.match(logs, /Obsidian rpc invalid_section/);
   assert.match(logs, /Obsidian rpc ambiguous_link/);
   assert.doesNotMatch(logs, /sentinel|Learning\.md|Ask better/);
+});
+
+test('checked replay refuses in-flight and recorded operations even with the original hash back on disk', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const before = '## TODO\n\n- [ ] sentinel-private-replay\n';
+  const path = 'Replay.md';
+  const file = join(f.directory, path);
+  const input = { vaultId: 'one', path, heading: 'TODO', expectedHash: hash(before),
+    text: '- [x] sentinel-private-replay', operationId: noteOperationId() };
+  const replay = (operationId = input.operationId) => f.harness.behavior.callRpc('replayLocalMutation',
+    { ...input, operationId, type: 'section' }, gtd);
+  await writeFile(file, before);
+  let entered!: () => void, release!: () => void;
+  const entering = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.controls.beforeWriteCheck = async () => { entered(); await blocked; };
+  const original = f.harness.behavior.callRpc('writeNoteSection', input, gtd);
+  try {
+    await entering;
+    await assert.rejects(replay(), /Check source status and reread the note/);
+    assert.equal(await readFile(file, 'utf8'), before);
+  } finally { release(); }
+  assert.deepEqual(await original, { operationId: input.operationId, outcome: 'saved_locally_pending_sync' });
+  f.controls.beforeWriteCheck = undefined;
+  await writeFile(file, before);
+  await assert.rejects(replay());
+
+  const unresolvedId = noteOperationId();
+  f.controls.failFinish = true;
+  assert.deepEqual(await f.harness.behavior.callRpc('writeNoteSection', { ...input, operationId: unresolvedId }, gtd),
+    { operationId: unresolvedId, outcome: 'uncertain' });
+  f.controls.failFinish = false;
+  await writeFile(file, before);
+  await assert.rejects(replay(unresolvedId));
+
+  const legacyId = noteOperationId();
+  f.legacyReceipts.push({ ...f.legacyReceipts[0], operationId: legacyId });
+  await assert.rejects(replay(legacyId));
+  await assert.rejects(replay(noteOperationId(Date.now() - 31 * 86_400_000)));
+  await assert.rejects(f.harness.behavior.callRpc('replayLocalMutation', { ...input, type: 'section' }), /Only GTD/);
+  assert.equal(await readFile(file, 'utf8'), before);
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
 });
 
 test('GTD avatar publication preserves existing notes and binaries, supports exact retries and detects partial writes', async t => {

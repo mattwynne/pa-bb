@@ -75,7 +75,7 @@ export interface VaultFiles {
   vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace, catalog?: Promise<Catalog>): Promise<Inventory>;
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
-  moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<PathMoveReceipt | null>;
+  moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & { localExpectedHash?: string }) | null>;
   configure(configuration: Configuration): Promise<void>;
   children?(vaultId: string, revision: number, folder: string): Promise<{ entries: Array<{ name: string; kind: 'directory' | 'markdown' }>; incomplete: boolean }>;
   vaultRoots(vaultId: string, revision: number): Promise<{ roots: string[]; incomplete: boolean; warnings?: string[] }>;

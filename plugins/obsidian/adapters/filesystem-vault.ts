@@ -145,7 +145,7 @@ export class FilesystemVault {
     }
   }
 
-  async moveReceipt(vaultId: string, revision: number, operationId: string): Promise<PathMoveReceipt | null> {
+  async moveReceipt(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & { localExpectedHash: string }) | null> {
     return this.ledger.run(async () => {
       const entry = this.ledger.get(operationId);
       if (!entry || entry.row.kind !== 'move' || entry.row.mirrorId !== vaultId) return null;
@@ -158,7 +158,7 @@ export class FilesystemVault {
             current = { ...current, outcome: 'uncertain' };
         } catch { current = { ...current, outcome: 'uncertain' }; }
       }
-      return { vaultId, path: current.path, destination: current.destination, operationId, outcome: current.outcome };
+      return { vaultId, path: current.path, destination: current.destination, operationId, outcome: current.outcome, localExpectedHash: current.hash };
     });
   }
 

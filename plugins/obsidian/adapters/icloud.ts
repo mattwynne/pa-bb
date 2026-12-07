@@ -540,6 +540,30 @@ export class ICloud implements MirrorCatalog, VaultFiles {
       ? { vaultId, path: row.path, destination: row.destination, operationId, outcome: row.outcome } : null;
   }
 
+  async checkLocalReplay(mirrorId: string, revision: number, operationId: string, signal: AbortSignal) {
+    const ledger = this.ledger;
+    if (!ledger || operationId !== operationId.toLowerCase() || !z.uuidv7().safeParse(operationId).success)
+      throw new VaultError('uncertain');
+    const issued = Number.parseInt(operationId.slice(0, 8) + operationId.slice(9, 13), 16);
+    const age = Date.now() - issued;
+    // Legacy save receipts may be pruned after the UUIDv7 retention window.
+    if (age < -300_000 || age >= 30 * 86_400_000) throw new VaultError('operation_expired');
+    const catalog = await this.snapshot({ fresh: true, signal });
+    if (catalog.filesystem?.[mirrorId] !== 'ready') throw new VaultError('uncertain');
+    await ledger.run(async () => {
+      // Look up the ID globally in the local ledger, including unresolved
+      // intents and operations still publishing under the ledger lock.
+      if (ledger.get(operationId)) throw new VaultError('uncertain');
+      // The directory grant fences legacy canonical writers in iCloud. A
+      // ready catalog alone cannot rule out a write already entering there.
+      await this.directoryGrant(mirrorId, revision, signal);
+      const saves = await this.request('fileReceipts', { mirrorId, revision, operationId, limit: 1 }, false, signal);
+      const moves = await this.request('fileMoveReceipts', { mirrorId, revision, operationId }, false, signal);
+      if (saves.length || moves.length) throw new VaultError('uncertain');
+      if (Date.now() - issued >= 30 * 86_400_000) throw new VaultError('operation_expired');
+    }, signal);
+  }
+
   snapshot(options?: { fresh: true; signal?: AbortSignal }): Promise<Catalog> {
     if (options?.fresh) return this.checkCatalog(options.signal);
     return this.checking ??= this.checkCatalog().finally(() => { this.checking = undefined; });

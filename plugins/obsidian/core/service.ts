@@ -134,6 +134,11 @@ export class Obsidian {
     this.checkRevision(revision);
     if (vaultId) this.check(vaultId, revision);
   }
+  checkLocalReplay(vaultId: string, operationId: string, revision: number) {
+    this.check(vaultId, revision);
+    if (this.state.pending?.some(row => row.vaultId === vaultId || row.operationId === operationId) ||
+        this.state.moves?.some(row => row.operationId === operationId)) throw new VaultError('uncertain');
+  }
   finalizeReceiptMarker(operationId: string) { return this.clearPending(operationId); }
   private provenance = provenance;
   private async note(vaultId: string, path: string) {
@@ -813,8 +818,8 @@ export class Obsidian {
   }
 
   writeNoteSection(input: { vaultId: string; path: string; heading: string; expectedHash: string; operationId: string; text: string }, signal?: AbortSignal,
-    diagnoseAction?: (stage: 'prepare' | 'commit', category: string) => void) {
-    return this.writeCheckedNote(input, before => replaceNoteSection(this.parser, before, input.heading, input.text), signal, diagnoseAction);
+    diagnoseAction?: (stage: 'prepare' | 'commit', category: string) => void, localReplay?: { revision: number }) {
+    return this.writeCheckedNote(input, before => replaceNoteSection(this.parser, before, input.heading, input.text), signal, diagnoseAction, localReplay);
   }
 
   addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal) {
@@ -831,10 +836,13 @@ export class Obsidian {
 
   private async writeCheckedNote({ vaultId, path, expectedHash, operationId }: {
     vaultId: string; path: string; expectedHash: string; operationId: string;
-  }, prepare: (text: string) => string, signal?: AbortSignal, diagnoseAction?: (stage: 'prepare' | 'commit', category: string) => void) {
+  }, prepare: (text: string) => string, signal?: AbortSignal, diagnoseAction?: (stage: 'prepare' | 'commit', category: string) => void,
+    localReplay?: { revision: number }) {
     let started = false, commitEntered = false;
     try {
       const version = await this.note(vaultId, path);
+      if (localReplay && (version.revision !== localReplay.revision || version.catalog.filesystem?.[vaultId] !== 'ready'))
+        return { operationId, outcome: 'uncertain' as const };
       if (version.catalog.filesystem?.[vaultId] === 'read_only') {
         diagnoseAction?.('prepare', 'source_unavailable');
         return { operationId, outcome: 'not_saved' as const };
@@ -845,7 +853,7 @@ export class Obsidian {
       }
       // Recheck the version in write() and in the adapter commit.
       started = true;
-      const result = await this.write(vaultId, path, expectedHash, prepare, false, signal, '', operationId, false, version.revision, () => { commitEntered = true; });
+      const result = await this.write(vaultId, path, expectedHash, prepare, false, signal, '', operationId, false, version.revision, () => { commitEntered = true; }, localReplay);
       if (result.receipt.outcome !== 'saved_locally_pending_sync') diagnoseAction?.('commit', result.receipt.outcome);
       return { operationId, outcome: result.receipt.outcome };
     } catch (error) {
@@ -884,8 +892,9 @@ export class Obsidian {
     }
   }
 
-  async movePath(input: Omit<PathMove, 'operationId'> & { operationId?: string }, signal?: AbortSignal) {
+  async movePath(input: Omit<PathMove, 'operationId'> & { operationId?: string }, signal?: AbortSignal, localReplay?: { revision: number }) {
     const { revision } = await this.source(input.vaultId);
+    if (localReplay && localReplay.revision !== revision) throw new VaultError('uncertain');
     if (!this.files.movePath) throw new VaultError('desktop_setup');
     const operationId = input.operationId ?? this.operationId();
     await this.update(() => this.assertLegacyFree(input.vaultId, [input.path, input.destination], revision));
@@ -896,12 +905,16 @@ export class Obsidian {
     return result;
   }
 
-  async moveReceipt(input: { vaultId: string; operationId: string }) {
+  async moveReceipt(input: { vaultId: string; operationId: string; includeLocalExpectedHash?: true }) {
     const { revision } = await this.source(input.vaultId);
     const receipt = await this.files.moveReceipt?.(input.vaultId, revision, input.operationId) ?? null;
     const old = this.state.moves?.find(row => row.vaultId === input.vaultId && row.operationId === input.operationId);
     this.check(input.vaultId, revision);
-    if (!old) return receipt;
+    if (!old) {
+      if (input.includeLocalExpectedHash || !receipt) return receipt;
+      const { localExpectedHash, ...result } = receipt;
+      return result;
+    }
     const outcome = old.refused ? 'not_moved' : receipt?.outcome ?? 'uncertain';
     const legacy = { paired: old.project === 'paired', ...(old.expectedHash ? { expectedHash: old.expectedHash } : {}), ...(old.root ? { root: old.root } : {}), outcome: outcome !== 'moved_locally_pending_sync' ? outcome :
       old.repairs.every(row => row.outcome === 'saved') && (old.verification?.state === 'verified' || (!old.project && !old.verifyLinks))
@@ -936,7 +949,7 @@ export class Obsidian {
     if (this.state.pending?.some(p => p.operationId === operationId)) await this.save({ ...this.state, pending: this.state.pending?.filter(p => p.operationId !== operationId) });
   }); }
   private operationId() { return noteOperationId(this.clock(), this.id()); }
-  private async write(vaultId: string, path: string, expectedHash: string | null, prepare: (text: string) => string, create = false, signal?: AbortSignal, reader = '', requestedOperationId?: string, native = false, checkedRevision?: number, beforeCommit?: () => void) {
+  private async write(vaultId: string, path: string, expectedHash: string | null, prepare: (text: string) => string, create = false, signal?: AbortSignal, reader = '', requestedOperationId?: string, native = false, checkedRevision?: number, beforeCommit?: () => void, localReplay?: { revision: number }) {
     if (signal?.aborted) throw new VaultError('cancelled');
     validPath(path); const { revision, source, catalog } = await this.source(vaultId);
     if (catalog.filesystem?.[vaultId] === 'read_only') throw new VaultError('source_unavailable', 'Your notes are available. Local changes are paused while BB checks iCloud recovery.');
@@ -957,6 +970,7 @@ export class Obsidian {
     this.check(vaultId, revision); if (signal?.aborted) throw new VaultError('cancelled');
     const operationId = requestedOperationId ?? this.operationId();
     const local = this.usesLocalReceipts(vaultId, catalog, native);
+    if (localReplay && (localReplay.revision !== revision || !local)) throw new VaultError('uncertain');
     await this.pending(vaultId, path, operationId, revision, 'save', local);
     try {
       this.check(vaultId, revision); if (signal?.aborted) throw new VaultError('cancelled');

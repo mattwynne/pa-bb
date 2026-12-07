@@ -54,6 +54,7 @@ const evidence = noteEvidence.extend({
 const checkedMove = z.object({
   vaultId: z.string(), path, destination: path, operationId: z.uuid(),
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
+  localExpectedHash: hash.optional(),
 });
 
 export function sectionValues(text: string, context: string): ActionValues[] {
@@ -88,6 +89,11 @@ const readMethods = new Set([
   'vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask', 'readSectionLinks',
   'noteEvidence', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity',
 ]);
+const noteWriteMethods = new Set([
+  'applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
+  'addSectionLink', 'moveSectionLink', 'editDatedSectionLinks', 'savePersonAvatar', 'savePersonBio',
+]);
+const writeTarget = z.object({ vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/), path: relativeFolder });
 
 export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, selected: () => Promise<CohortScope>) {
   const m = manifest;
@@ -95,11 +101,11 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
   const pathKey = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
   const protectedPaths = new Set([m.project.path, m.project.renameTo, m.area.path, m.context.path, m.marker.path].map(pathKey));
   const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(sdk, method, input, signal);
-  const matches = ({ vaultId, projectsFolder, areasFolder }: CohortScope) =>
+  const matchesSelection = ({ vaultId, projectsFolder, areasFolder }: CohortScope) =>
     vaultId === rootSelection && projectsFolder === m.projectsFolder && areasFolder === m.areasFolder;
 
   async function checkScope() {
-    if (!matches(await selected())) throw new CohortHold('scope');
+    if (!matchesSelection(await selected())) throw new CohortHold('scope');
   }
   const note = async (path: string, signal: AbortSignal, options: { operationId?: string; requiredSection?: string } = {}) => {
     try {
@@ -145,14 +151,16 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     if (repeated.hash !== project.hash || repeated.properties.id !== m.project.id) throw new CohortHold('observation');
     await identity(signal);
     return { hash: project.hash, text: project.section, actions: sectionValues(project.section, m.context.name),
-      hasCompanion: inventory.folders.includes(current.slice(0, -3)), destinationOccupied:
-        inventory.notes.some(n => n.path === m.project.renameTo) || inventory.folders.includes(m.project.renameTo.slice(0, -3)) };
+      hasCompanion: inventory.folders.some(folder => pathKey(folder) === pathKey(current.slice(0, -3))),
+      destinationOccupied: inventory.notes.some(n => pathKey(n.path) === pathKey(m.project.renameTo)) ||
+        inventory.folders.some(folder => [m.project.renameTo, m.project.renameTo.slice(0, -3)].some(p => pathKey(p) === pathKey(folder))) };
   };
   const callRpc: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
     if (options.pluginId === 'obsidian' && !readMethods.has(options.method)) {
       const raw = options.input as { change?: unknown } | null;
-      const input = (raw?.change ?? raw) as { vaultId?: string; path?: string } | null;
-      if (input?.vaultId === m.vaultId && (options.method === 'movePath' || !input.path || protectedPaths.has(pathKey(input.path))))
+      const target = writeTarget.safeParse(options.method === 'applyNoteChange' ? raw?.change : raw);
+      if (!noteWriteMethods.has(options.method) || !target.success ||
+          (target.data.vaultId === m.vaultId && (options.method === 'movePath' || protectedPaths.has(pathKey(target.data.path)))))
         throw new GtdError('invalid_source');
     }
     return sdk.plugins.callRpc(options);
@@ -163,22 +171,26 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     plugins: { value: Object.create(sdk.plugins, { callRpc: { value: callRpc } }) },
   });
   return {
-    manifest: m, matches, identity, inspect, guardedSdk,
-    booked: (target: ActionTarget) => target.source === m.vaultId &&
+    manifest: m, matchesSelection, identity, inspect, guardedSdk,
+    protectsReference: (target: ActionTarget) => target.source === m.vaultId &&
       (target.kind === 'project' ? [m.project.id, m.project.path, m.project.renameTo].includes(target.id)
         : [m.area.id, m.area.path].includes(target.id)),
-    save: async (path: string, prepared: { operationId: string; expectedHash: string; text: string }, signal: AbortSignal) =>
-      sectionSaveResult.parse(await rpc('writeNoteSection', { vaultId: m.vaultId, path, heading: 'TODO', ...prepared }, signal)),
+    save: async (path: string, { operationId, expectedHash, text }: { operationId: string; expectedHash: string; text: string },
+      signal: AbortSignal, replay = false) => sectionSaveResult.parse(await rpc(replay ? 'replayLocalMutation' : 'writeNoteSection',
+      { vaultId: m.vaultId, path, heading: 'TODO', operationId, expectedHash, text, ...(replay && { type: 'section' }) }, signal)),
     async receipt(path: string, operationId: string, signal: AbortSignal) {
       const result = await note(path, signal, { operationId });
       if (result.properties.id !== m.project.id) throw new CohortHold('binding');
       return result;
     },
-    move: async (operationId: string, expectedHash: string, signal: AbortSignal) =>
-      checkedMove.parse(await rpc('movePath', { vaultId: m.vaultId, path: m.project.path, destination: m.project.renameTo,
-        kind: 'note', operationId, expectedHash }, signal)),
+    move: async (operationId: string, expectedHash: string, signal: AbortSignal, replay = false) =>
+      checkedMove.parse(await rpc(replay ? 'replayLocalMutation' : 'movePath', {
+        vaultId: m.vaultId, path: m.project.path, destination: m.project.renameTo,
+        kind: 'note', operationId, expectedHash, ...(replay && { type: 'move' }),
+      }, signal)),
     async moveReceipt(operationId: string, signal: AbortSignal) {
-      return checkedMove.nullable().parse(await rpc('moveReceipt', { vaultId: m.vaultId, operationId }, signal));
+      return checkedMove.nullable().parse(await rpc('moveReceipt',
+        { vaultId: m.vaultId, operationId, includeLocalExpectedHash: true }, signal));
     },
   };
 }

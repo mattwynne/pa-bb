@@ -162,6 +162,7 @@ process.exitCode = result.status ?? 1;
         mirrorDirectory: { directory: root },
         mirrorDirectoryGrant: { directory: root, rootDev: String(info.dev), rootIno: String(info.ino) },
         fileReceipts: { ok: true, value: [] },
+        fileMoveReceipts: { ok: true, value: [] },
       };
       return outputSchema.parse(replies[method]);
     },
@@ -397,10 +398,21 @@ process.exitCode = result.status ?? 1;
     const gtdModule = '../../gtd/server.ts';
     const { plugin: gtdPlugin } = await import(gtdModule);
     const calls: string[] = [];
+    const dropped = new Map<string, object>();
+    const replays: object[] = [];
     const cohortHost = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: id }, sdk: {
       plugins: { async callRpc({ pluginId, method, input }: any) {
         assert.equal(pluginId, 'obsidian');
         calls.push(method);
+        if (method === 'writeNoteSection' || method === 'movePath') {
+          assert.equal(dropped.has(method), false, 'Recovery must use the checked provider RPC');
+          dropped.set(method, input);
+          throw new Error('sentinel-private failure before provider dispatch');
+        }
+        if (method === 'replayLocalMutation') {
+          replays.push(input);
+          assert.deepEqual(input, { ...dropped.get(input.type === 'move' ? 'movePath' : 'writeNoteSection'), type: input.type });
+        }
         return harness.behavior.callRpc(method, input, gtd);
       } },
     } });
@@ -424,16 +436,21 @@ process.exitCode = result.status ?? 1;
       assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', reference), { text: 'Buy paint [[Contexts/Errands]]' });
       assert.ok(!calls.includes('vaultInventory'));
       const added = await cli('actions', 'add', '--kind', 'project', '--source', id, '--id', projectId, '--text', 'Wash brushes', '--json');
-      assert.equal(added.exitCode, 0, added.stdout);
       const physical = join(root, projectPath);
+      assert.equal(JSON.parse(added.stdout!).outcome, 'uncertain');
+      assert.equal(await readFile(physical, 'utf8'), fixtures[projectPath]);
+      assert.equal((await cli('cohort', 'sync')).exitCode, 0);
       const wrote = await readFile(physical, 'utf8');
       assert.match(wrote, /- \[ \] Wash brushes/);
       assert.match(wrote, /Keep this paragraph/);
       await writeFile(physical, wrote.replace('- [ ] Wash brushes', '- [x] Wash brushes'));
       assert.equal((await cli('cohort', 'sync')).exitCode, 0);
       assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', reference), { text: 'Buy paint [[Contexts/Errands]]' });
+      assert.equal((await cli('cohort', 'rename')).exitCode, 2);
+      assert.equal(await readFile(physical, 'utf8'), wrote.replace('- [ ] Wash brushes', '- [x] Wash brushes'));
       const moved = await cli('cohort', 'rename');
       assert.equal(moved.exitCode, 0, moved.stdout);
+      assert.equal(replays.length, 2);
       assert.match(await readFile(join(root, destination), 'utf8'), /\[x\] Wash brushes/);
       const inbound = await readFile(join(life, 'Referring note.md'), 'utf8');
       assert.match(inbound, /Paint the studio/);

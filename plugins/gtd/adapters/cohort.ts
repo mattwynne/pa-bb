@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
-import { listActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
+import type { ActionChange, ActionTarget } from '../core/actions.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { GtdError } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
@@ -23,8 +23,36 @@ type State = {
   move?: { operationId: string; expectedHash: string };
 };
 type Request = { digest: string; action_id: string | null; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention'; effect: string; save_id: string | null };
+type DirectInput = (ActionChange | (ActionTarget & { operation: 'undoCompletion'; line: number; sectionVersion: string;
+  previousStatus?: 'todo' | 'in_progress' })) | { operation: 'editById'; actionId: string; status: ActionValues['status'] }
+  | { operation: 'editByText'; text: string; status: ActionValues['status'] };
+type ActionView = { text: string; hash: string };
+type HoldReason = CohortHold['reason'] | 'unavailable';
+type ChangeOutcome = Request['state'] | 'changed' | 'missing_action' | 'invalid_section' | 'unavailable';
+interface ActionCohort {
+  manifest: CohortManifest;
+  guardedSdk: BbPluginApi['sdk'];
+  scope: string;
+  matchesSelection(selection: CohortScope): boolean;
+  protectsReference(target: ActionTarget): boolean;
+  projectActionRoute(target: ActionTarget): 'cohort' | 'reserved' | 'legacy';
+  read(signal: AbortSignal): Promise<ActionView>;
+  readEnumeratedProjectActions(target: ActionTarget, signal: AbortSignal): Promise<ActionView | null>;
+  next(signal: AbortSignal): Promise<{ text: string | null }>;
+  change(id: string, input: DirectInput, signal: AbortSignal, inspectResult?: (priorStatus: string | undefined) => void): Promise<ChangeOutcome>;
+  completionVersion(): string;
+  boundArea(path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>): string | undefined;
+  resolve(target: ActionTarget, signal: AbortSignal): Promise<{ id: string; title: string; stableId: string } | undefined>;
+  saveState(id: string): { state: Request['state']; saveId: string | null } | undefined;
+  actionId(requestId: string): string | undefined;
+  commitState(requestId: string): 'committed' | 'not_found';
+  status(): { generation: string; source: string; projectId: string; areaId: string; path: string;
+    observation: number; active: boolean; pending: boolean; hold: HoldReason | null };
+  sync(signal: AbortSignal): Promise<'ready' | HoldReason>;
+  rename(signal: AbortSignal): Promise<boolean>;
+}
 
-export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScope>, manifest: string | undefined) {
+export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScope>, manifest: string | undefined): ActionCohort | undefined {
   const db = bb.storage.database();
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gtd_cohort_scope'").get();
   if (manifest === undefined) {
@@ -69,7 +97,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
   let active = Promise.resolve<unknown>(undefined);
   let closing = false;
-  let lastHold: string | undefined;
+  let lastHold: HoldReason | undefined;
   function serialize<T>(run: () => Promise<T>) {
     const task = active.then(() => {
       if (closing) throw new GtdError('cancelled');
@@ -118,10 +146,17 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     settlePublications.run(project.id);
     put({ ...state, attempt: undefined, baseline });
   });
-  async function confirmAttempt(state: State, signal: AbortSignal) {
+  async function confirmAttempt(state: State, signal: AbortSignal, recover = false) {
     const attempt = state.attempt!;
-    const receipt = await vault.receipt(state.path, attempt.operationId, signal);
+    let receipt = await vault.receipt(state.path, attempt.operationId, signal);
+    if (recover && receipt.receipt === null) {
+      const observed = await vault.inspect(state.path, signal);
+      if (observed.hash !== attempt.expectedHash) throw new CohortHold('receipt');
+      await dispatchSave(state, signal, true);
+      receipt = await vault.receipt(state.path, attempt.operationId, signal);
+    }
     if (receipt.receipt === 'not_saved') {
+      if (receipt.receiptPreviousHash !== attempt.expectedHash) throw new CohortHold('receipt');
       put({ ...state, attempt: undefined });
       return;
     }
@@ -132,22 +167,44 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     settle(state, { hash: receipt.receiptHash, actions: attempt.actions }, true);
   }
 
-  async function confirmMove(state: State, signal: AbortSignal) {
-    const receipt = await vault.moveReceipt(state.move!.operationId, signal);
-    if (!receipt || receipt.operationId !== state.move!.operationId || receipt.vaultId !== parsed.vaultId ||
-        receipt.path !== project.path || receipt.destination !== project.renameTo) throw new CohortHold('move');
+  async function confirmMove(state: State, signal: AbortSignal, recover = false) {
+    const move = state.move!;
+    let receipt = await vault.moveReceipt(move.operationId, signal);
+    if (recover && receipt === null) {
+      const source = await vault.inspect(project.path, signal);
+      if (source.hash !== move.expectedHash || source.hasCompanion || source.destinationOccupied) throw new CohortHold('move');
+      try { await vault.move(move.operationId, move.expectedHash, signal, true); }
+      catch { throw new CohortHold('move'); }
+      receipt = await vault.moveReceipt(move.operationId, signal);
+    }
+    if (!receipt || receipt.operationId !== move.operationId || receipt.vaultId !== parsed.vaultId ||
+        receipt.path !== project.path || receipt.destination !== project.renameTo ||
+        receipt.localExpectedHash !== move.expectedHash) throw new CohortHold('move');
     if (receipt.outcome === 'not_moved') { put({ ...state, move: undefined }); return false; }
     if (receipt.outcome !== 'moved_locally_pending_sync') throw new CohortHold('move');
     const checked = await vault.inspect(project.renameTo, signal);
-    if (checked.hash !== state.move!.expectedHash) throw new CohortHold('move');
+    if (checked.hash !== move.expectedHash) throw new CohortHold('move');
     put({ ...state, path: project.renameTo, move: undefined });
     return true;
   }
 
+  async function dispatchSave(state: State, signal: AbortSignal, replay = false) {
+    const attempt = state.attempt!;
+    const result = await vault.save(state.path, attempt, signal, replay).catch(error => {
+      if (replay) throw new CohortHold('receipt');
+      throw error;
+    });
+    if (result.operationId !== attempt.operationId) throw new CohortHold('receipt');
+    if (result.outcome === 'not_saved') {
+      put({ ...state, attempt: undefined });
+      throw new CohortHold(result.reason === 'changed' ? 'observation' : 'receipt');
+    }
+  }
+
   async function sync(signal: AbortSignal) {
     await vault.identity(signal);
-    if (get().move) await confirmMove(get(), signal);
-    if (get().attempt) await confirmAttempt(get(), signal);
+    if (get().move) await confirmMove(get(), signal, true);
+    if (get().attempt) await confirmAttempt(get(), signal, true);
     const observed = await vault.inspect(get().path, signal);
     if (!observe(get(), observed)) throw new CohortHold('observation');
     const state = get();
@@ -166,12 +223,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       put({ ...state, attempt });
       setSaveId.run(attempt.operationId);
     })();
-    const result = await vault.save(state.path, { operationId: attempt.operationId, expectedHash: attempt.expectedHash, text }, signal);
-    if (result.operationId !== attempt.operationId) throw new CohortHold('receipt');
-    if (result.outcome === 'not_saved') {
-      put({ ...state, attempt: undefined });
-      throw new CohortHold(result.reason === 'changed' ? 'observation' : 'receipt');
-    }
+    await dispatchSave(get(), signal);
     await confirmAttempt(get(), signal);
     if (get().baseline?.hash === observed.hash) throw new CohortHold('receipt');
   }
@@ -197,9 +249,6 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     return result;
   });
 
-  type DirectInput = (ActionChange | (ActionTarget & { operation: 'undoCompletion'; line: number; sectionVersion: string;
-    previousStatus?: 'todo' | 'in_progress' })) | { operation: 'editById'; actionId: string; status: ActionValues['status'] }
-    | { operation: 'editByText'; text: string; status: ActionValues['status'] };
   function translate(id: string, input: DirectInput): Direct | 'changed' | 'missing_action' {
     const base = { owner, requestId: directId(id) };
     const actions = current();
@@ -256,7 +305,10 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     return find.get(id)!.state;
   });
 
-  const owns = (target: ActionTarget) => target.kind === 'project' && vault.booked(target);
+  function projectActionRoute(target: ActionTarget) {
+    if (target.kind !== 'project' || !vault.protectsReference(target)) return 'legacy';
+    return target.id === project.renameTo && get().path !== project.renameTo ? 'reserved' : 'cohort';
+  }
   async function read(signal: AbortSignal) {
     await vault.identity(signal);
     if (!get().baseline) throw new CohortHold('binding');
@@ -268,7 +320,18 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     serialize(() => trySync(AbortSignal.any([stop.signal, AbortSignal.timeout(30000)]))).then(() => {}));
 
   return {
-    ...vault, owns, scope, read, change,
+    manifest: parsed, guardedSdk: vault.guardedSdk, matchesSelection: vault.matchesSelection,
+    protectsReference: vault.protectsReference, projectActionRoute, scope, read, change,
+    async readEnumeratedProjectActions(target, signal) {
+      // Inventory rows name physical occupants. An old alias can only be
+      // used as a reference to the cohort and cannot identify a new row.
+      const state = get();
+      if (state.path !== target.id || state.move) return null;
+      await vault.inspect(state.path, signal);
+      if (get().path !== state.path || get().move) return null;
+      if (!get().baseline) throw new CohortHold('binding');
+      return view();
+    },
     completionVersion: () => digestSection(view().text),
     boundArea(path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>) {
       const state = get();
@@ -276,7 +339,8 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           notes.has(parsed.area.path)) return parsed.area.path;
     },
     async resolve(target: ActionTarget, signal: AbortSignal) {
-      if (!vault.booked(target)) return undefined;
+      if (!vault.protectsReference(target)) return undefined;
+      if (projectActionRoute(target) === 'reserved') throw new CohortHold('binding');
       await vault.identity(signal);
       const state = get();
       if (!state.baseline || state.move) throw new CohortHold('binding');
@@ -296,7 +360,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     rename: (signal: AbortSignal) => serialize(async () => {
       const state = get();
       try {
-        if (state.move) { await vault.identity(signal); return await confirmMove(state, signal); }
+        if (state.move) { await vault.identity(signal); return await confirmMove(state, signal, true); }
         if (state.path === project.renameTo) return true;
         await sync(signal);
         const observed = await vault.inspect(state.path, signal);
@@ -313,10 +377,6 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (!get().baseline) throw new CohortHold('binding');
       const action = app.queries.open(owner)[0];
       return { text: action ? withActionContexts(action.title, '', [...action.contexts]) : null };
-    },
-    list: async (signal: AbortSignal) => {
-      const { text, hash } = await read(signal);
-      return { version: hash, actions: listActions(text) };
     },
   };
 }

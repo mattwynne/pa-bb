@@ -42,6 +42,8 @@ const moveInput = noteInput.extend({
 const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true, operationId: true }).extend({
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
 });
+const sectionWrite = sectionInput.extend({ expectedHash: hash, operationId, text: sectionText });
+const sectionResult = z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict();
 const actionSaveReceipt = z.strictObject({
   source: z.enum(['obsidian_ledger', 'icloud_receipt', 'obsidian_pending']),
   stage: z.enum(['intent_recorded', 'publication_dispatched', 'terminal_receipt']),
@@ -112,8 +114,8 @@ export const rpcContract = defineRpcContract({
       returnDate: linkReturnDate.optional() })).max(40), incomplete: z.boolean() }).strict(),
   },
   writeNoteSection: {
-    input: sectionInput.extend({ expectedHash: hash, operationId, text: sectionText }),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
+    input: sectionWrite,
+    output: sectionResult,
   },
   addSectionLink: {
     input: sectionInput.extend({
@@ -152,7 +154,15 @@ export const rpcContract = defineRpcContract({
     output: z.object({ operationId, outcome }).strict(),
   },
   movePath: { input: moveInput, output: moveOutput },
-  moveReceipt: { input: vault.extend({ operationId }), output: moveOutput.extend({
+  replayLocalMutation: {
+    input: z.discriminatedUnion('type', [
+      sectionWrite.extend({ type: z.literal('section') }),
+      moveInput.extend({ type: z.literal('move'), kind: z.literal('note'), expectedHash: hash }),
+    ]),
+    output: z.union([sectionResult, moveOutput]),
+  },
+  moveReceipt: { input: vault.extend({ operationId, includeLocalExpectedHash: z.literal(true).optional() }), output: moveOutput.extend({
+    localExpectedHash: hash.optional(),
     legacy: z.object({ paired: z.boolean(), expectedHash: hash.optional(), root: consumerFolder.optional(), outcome: z.enum(['moved_supported_links_updated','moved_links_partial','project_move_partial','not_moved','uncertain']) }).strict().optional(),
   }).nullable() },
   listChildren: {

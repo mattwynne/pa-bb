@@ -65,7 +65,8 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy',
           changes.push(input);
           await hooks.beforeNoteChange?.(input);
         }
-        if (id === 'gtd' && method === 'gtdCohortIdentity') await hooks.beforeCohortIdentity?.();
+        if (id === 'gtd' && method === 'writeNoteSection') await hooks.beforeSectionWrite?.(input);
+        if (id === 'gtd' && method === 'replayLocalMutation') await hooks.beforeLocalReplay?.(input);
         // Provide ready-state inventory metadata without Desktop. Guarded
         // inventory and all note mutations/receipts use the actual adapters.
         if (method === 'vaultInventory' && areaId && (await status()).mirrors[0].filesystem === 'ready') {
@@ -149,7 +150,6 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy',
     readReplica: () => readFile(join(remote, project.id), 'utf8'),
     writeConflict: body => writeFile(join(local, project.id + '.icloud-conflict1'), body),
     readConflict: () => readFile(join(local, project.id + '.icloud-conflict1'), 'utf8'),
-    cohortPending: () => Boolean(gtd.bb.storage.database().prepare("SELECT 1 FROM gtd_cohort_requests WHERE state = 'pending'").get()),
     gtd: (method, input, signal) => rpc('inbox-zero', 'gtd', method, input, signal),
     drain: () => gtd.harness.behavior.runSchedule('deliver-mutations'),
     retry: () => gtd.bb.storage.database().prepare('UPDATE gtd_mutations SET retry_at = 0').run(),
