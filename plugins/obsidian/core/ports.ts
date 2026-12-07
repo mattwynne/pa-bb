@@ -99,7 +99,12 @@ export interface NoteParser {
   edit(text: string, replacements: Array<{ oldText: string; newText: string }>): string;
   properties(text: string, input: { set: Record<string, unknown>; remove: string[] }): string;
 }
-export class VaultError extends Error { constructor(readonly category: string, readonly nextAction = 'Check source status and reread the note before preparing a change.', readonly diagnosticReported = false) { super(category); this.name = 'VaultError'; } }
+export class VaultError extends Error {
+  constructor(readonly category: string, readonly nextAction = 'Check source status and reread the note before preparing a change.',
+    readonly diagnosticReported = false, readonly access?: 'binding_changed' | 'temporary') {
+    super(category); this.name = 'VaultError';
+  }
+}
 /** The mirror refused the write check before a save could enter the receipt ledger. */
 export class WriteCheckBusy extends VaultError {
   constructor() { super('busy', 'The iCloud mirror is still busy. Wait for the current operation and try again.', true); }

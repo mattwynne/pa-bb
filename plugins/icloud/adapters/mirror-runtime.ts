@@ -20,6 +20,11 @@ import { CheckpointRecovery } from './checkpoint-recovery.ts';
 import type { PushReceipt } from './direct-push.ts';
 
 const MAX_SAFE_BINDING_ID = BigInt(Number.MAX_SAFE_INTEGER);
+const bindingError = (error: unknown) => {
+  if (error instanceof CloudError) return error;
+  const code = (error as NodeJS.ErrnoException).code;
+  return new CloudError(code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP' ? 'source_changed' : 'unavailable');
+};
 // Only a digest of the account binding is ever compared or persisted.
 export function accountFingerprint(config: Record<string, unknown>) {
   const type = config.type;
@@ -134,8 +139,8 @@ export class MirrorRuntime {
     this.members = new Set(members);
   }
   async startPersistedAccess() {
-    // A second generation or an unavailable binary cannot migrate, recover or
-    // infer a binding. Use only the existing admission and exact direct roots.
+    // An unavailable native worker cannot migrate, recover or infer a
+    // binding. Use only the existing admission and exact direct roots.
     this.loadAdmission();
     const bound = this.db.prepare('SELECT fingerprint FROM icloud_note_account WHERE id=1').get() as { fingerprint: string } | undefined;
     if (!bound || !/^[a-f0-9]{64}$/.test(bound.fingerprint)) throw new CloudError('source_changed');
@@ -207,19 +212,20 @@ export class MirrorRuntime {
       this.verifyBoundRoot(mirror);
       return this.localPath(mirror);
     }
-    if (!mirror.initialized || mirror.phase === 'retained' || (interrupted ? mirror.blocker !== 'rebuild' : ['rebuild', 'initialization', 'configuration'].includes(mirror.blocker ?? ''))) throw new CloudError('source_changed');
+    if (!mirror.initialized || mirror.phase === 'retained') throw new CloudError('source_changed');
+    if (interrupted ? mirror.blocker !== 'rebuild' : ['rebuild', 'initialization', 'configuration'].includes(mirror.blocker ?? '')) throw new CloudError('recovery_required');
     const bound = this.db.prepare('SELECT * FROM icloud_note_bindings WHERE mirror_id=?').get(mirror.id) as { folder_id: string; root_dev: number; root_ino: number; baseline_dev: number; baseline_ino: number } | undefined;
     if (bound ? bound.folder_id !== mirror.folder.id : interrupted || requireBinding) throw new CloudError('source_changed');
     const root = this.localPath(mirror), baseline = join(this.root, 'baselines', mirror.id);
-    const [rootInfo, baselineInfo] = await Promise.all([lstat(root).catch(() => null), lstat(baseline).catch(() => null)]);
+    const [rootInfo, baselineInfo] = await Promise.all([lstat(root), lstat(baseline)]).catch(error => { throw bindingError(error); });
     if ([rootInfo, baselineInfo].some(info => !info?.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.())) throw new CloudError('source_changed');
     if (bound && (bound.root_dev !== rootInfo!.dev || bound.root_ino !== rootInfo!.ino || bound.baseline_dev !== baselineInfo!.dev || bound.baseline_ino !== baselineInfo!.ino)) throw new CloudError('source_changed');
     let marker;
     try {
       marker = await open(join(baseline, 'initialized'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const info = await marker.stat();
-      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size !== 1 || await marker.readFile('utf8') !== '1') throw new Error();
-    } catch { throw new CloudError('source_changed'); }
+      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size !== 1 || await marker.readFile('utf8') !== '1') throw new CloudError('source_changed');
+    } catch (error) { throw bindingError(error); }
     finally { await marker?.close(); }
     if (!bound) this.db.prepare('INSERT INTO icloud_note_bindings(mirror_id, folder_id, root_dev, root_ino, baseline_dev, baseline_ino) VALUES (?, ?, ?, ?, ?, ?)').run(mirror.id, mirror.folder.id, rootInfo!.dev, rootInfo!.ino, baselineInfo!.dev, baselineInfo!.ino);
     return root;
@@ -229,7 +235,9 @@ export class MirrorRuntime {
     const bound = this.db.prepare('SELECT folder_id, root_dev, root_ino FROM icloud_note_bindings WHERE mirror_id=?').safeIntegers().get(mirror.id) as
       { folder_id: string; root_dev: bigint; root_ino: bigint } | undefined;
     if (!bound || bound.folder_id !== mirror.folder.id || [bound.root_dev, bound.root_ino].some(value => typeof value !== 'bigint' || value < 0n || value > MAX_SAFE_BINDING_ID)) throw new CloudError('source_changed');
-    const root = lstatSync(this.localPath(mirror), { bigint: true, throwIfNoEntry: false });
+    let root;
+    try { root = lstatSync(this.localPath(mirror), { bigint: true, throwIfNoEntry: false }); }
+    catch (error) { throw bindingError(error); }
     if (!root?.isDirectory() || root.uid !== BigInt(process.getuid!()) || root.dev !== bound.root_dev || root.ino !== bound.root_ino) throw new CloudError('source_changed');
   }
   // Initial resync creates a previously uninitialized mirror. Only after its
@@ -295,7 +303,10 @@ export class MirrorRuntime {
       }
       await this.local(mirror, { requireBinding: requireBinding || this.persistedOnly });
       return { available: true, reason: null };
-    } catch (error) { return { available: false, reason: error instanceof CloudError && error.category === 'recovery_required' ? 'recovery_required' : 'source_changed' }; }
+    } catch (error) {
+      const failure = bindingError(error).category;
+      return { available: false, reason: failure === 'recovery_required' || failure === 'source_changed' ? failure : 'ownership' };
+    }
   }
   configure(revision: number, mirrorIds: string[]) {
     if (this.storageBlocked) throw new CloudError('recovery_required');
@@ -347,18 +358,19 @@ export class MirrorRuntime {
         const info = fstatSync(marker);
         valid = info.isFile() && info.nlink === 1 && info.size === 1 && info.uid === process.getuid?.() && (info.mode & 0o077) === 0 && readFileSync(marker, 'utf8') === '1';
       } finally { closeSync(marker); }
-      if (!valid || !root.isDirectory() || !baseline.isDirectory() || root.isSymbolicLink() || baseline.isSymbolicLink() || root.dev !== bound.root_dev || root.ino !== bound.root_ino || baseline.dev !== bound.baseline_dev || baseline.ino !== bound.baseline_ino) throw new Error();
-    } catch { throw new CloudError('source_changed'); }
+      if (!valid || !root.isDirectory() || !baseline.isDirectory() || root.isSymbolicLink() || baseline.isSymbolicLink() || root.dev !== bound.root_dev || root.ino !== bound.root_ino || baseline.dev !== bound.baseline_dev || baseline.ino !== bound.baseline_ino) throw new CloudError('source_changed');
+    } catch (error) { throw bindingError(error); }
     return bound;
   }
   async access<T>(id: string, revision: number, action: (root: string) => Promise<T>, { requireBinding = false } = {}): Promise<T> {
     if (this.storageBlocked) throw new CloudError('recovery_required');
     if (this.persistedOnly) this.loadAdmission();
-    if (!this.ready || this.closed || this.revision !== revision || !this.members.has(id)) throw new CloudError('invalid_selection');
+    if (!this.ready || this.closed) throw new CloudError('unavailable');
+    if (this.revision !== revision || !this.members.has(id)) throw new CloudError('invalid_selection');
     if (this.moving) throw new FileError('busy');
     if (this.moves.blocked(id)) throw new FileError('uncertain');
     const availability = await this.availability(id, { requireBinding });
-    if (!availability.available) throw new CloudError('source_changed');
+    if (!availability.available) throw new CloudError(availability.reason === 'recovery_required' || availability.reason === 'source_changed' ? availability.reason : 'unavailable');
     this.guardWithin(id, revision);
     if (this.moving) throw new FileError('busy');
     const task = this.context.run({ revision, mirrorId: id }, () => action(this.localPath(this.mirror(id)!)));
@@ -377,7 +389,7 @@ export class MirrorRuntime {
       if (!mirror) throw new CloudError('source_changed');
       this.verifyBoundRoot(mirror);
       return { available: true, reason: null };
-    } catch { return { available: false, reason: 'source_changed' as const }; }
+    } catch (error) { return { available: false, reason: bindingError(error).category === 'source_changed' ? 'source_changed' as const : 'ownership' as const }; }
   }
   private async localAccess<T>(id: string, revision: number, action: (root: string) => Promise<T>, staging = false) {
     if (!this.ready || this.closed || this.revision !== revision || !this.members.has(id)) throw new CloudError('invalid_selection');

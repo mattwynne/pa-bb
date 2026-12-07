@@ -212,7 +212,8 @@ test('fake-host grant stays additive and authorizes only the current validated b
     await rename(directory, `${directory}-original`);
     await mkdir(directory);
     await assert.rejects(requestGrant(), error => {
-      assert.match(String(error), /mirror directory is unavailable/);
+      assert.ok(error instanceof experimental_PluginRpcCallError);
+      assert.deepEqual(error.issues, [{ path: ['mirrorAccess'], message: 'source_changed' }]);
       assert.ok(!String(error).includes(directory));
       return true;
     });

@@ -3,13 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dirname, join } from 'node:path';
-import { lstat, mkdir, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
 import { MemoryState } from './fakes.ts';
 import { FileStore } from '../adapters/file-store.ts';
 import { MirrorRuntime } from '../adapters/mirror-runtime.ts';
+import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 import { emptyState } from '../core/ports.ts';
 const enabled = process.platform === 'linux' && !!process.env.RCLONE_TEST_BINARY && process.env.ICLOUD_RUNTIME_NATIVE === '1';
 
@@ -51,31 +52,45 @@ test('failed plugin initialization releases acquired ownership without leaking r
   }
 });
 
-test('lockless startup serves only the existing direct grant and observes current revocation and maintenance', { skip: !enabled, timeout: 20000 }, async () => {
+test('a live owner with a persisted grant refuses replacement, then workerless startup serves the exact grant', { skip: !enabled, timeout: 30000 }, async () => {
   const host = createFakePluginHost({ pluginId: 'icloud' });
   const db = host.bb.storage.database();
   const root = join(dirname(db.name), 'sync');
   const directory = join(root, 'mirrors/one');
   const baseline = join(root, 'baselines/one');
+  const cloud = await mkdtemp('/tmp/p34-native-');
   const owner = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY!);
   const candidate = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY!);
+  const unavailable = new RcloneProcess(root, join(root, 'no-rclone'));
+  const returning = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY!);
   const state = emptyState();
   state.mirrors.push({ id: 'one', folder: { id: 'b25l', name: 'Generated', ancestors: [] }, initialized: true,
     enabled: false, phase: 'paused', failure: null, blocker: null, lastSuccess: null });
   const runtime = new MirrorRuntime(root, db, owner, new FileStore(join(root, 'note-operations')), () => state);
+  const returned = new MirrorRuntime(root, db, returning, new FileStore(join(root, 'note-operations')), () => state);
   const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'obsidian' } };
   const rpc = (method: string, input: unknown) => host.harness.behavior.callRpc(method, input, caller);
   const request = { mirrorId: 'one', revision: 7 };
   const repository = { load: async () => structuredClone(state), save: async () => assert.fail('lockless sync state write') };
   try {
     await owner.ensure();
-    await owner.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: root }, opt: { nonInteractive: true } });
-    await mkdir(directory); await mkdir(baseline);
+    await owner.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: cloud }, opt: { nonInteractive: true } });
+    await mkdir(directory); await mkdir(baseline); await mkdir(join(cloud, 'peer'));
+    await writeFile(join(cloud, 'peer', 'Example.md'), 'Before reload');
+    await writeFile(join(cloud, 'peer', 'Witness.md'), 'Unchanged');
+    const args = syncArguments('icloud:peer', directory, baseline, false);
+    await owner.run([...args, '--resync']);
     await writeFile(join(baseline, 'initialized'), '1', { mode: 0o600 });
     await runtime.start(); runtime.configure(7, ['one']);
     const grant = await runtime.mirrorDirectoryGrant('one', 7);
 
-    await plugin(host.bb, { repository, worker: candidate });
+    for (const worker of [candidate, unavailable]) await assert.rejects(plugin(host.bb, { repository, worker }), { category: 'busy' });
+    await writeFile(join(cloud, 'peer', 'Example.md'), 'After attempted reload');
+    await owner.run(args);
+    assert.equal(await readFile(join(directory, 'Example.md'), 'utf8'), 'After attempted reload');
+    await runtime.stop();
+
+    await plugin(host.bb, { repository, worker: unavailable });
     assert.deepEqual(await rpc('mirrorDirectoryGrant', request), grant);
     assert.deepEqual(await rpc('mirrorConfigure', { version: 1, revision: 7, mirrorIds: ['one'] }), { ok: true, value: { revision: 7 } });
     assert.equal((await rpc('mirrorConfigure', { version: 1, revision: 8, mirrorIds: ['one'] }) as { ok: boolean }).ok, false);
@@ -86,12 +101,15 @@ test('lockless startup serves only the existing direct grant and observes curren
 
     const info = await lstat(directory);
     await rename(directory, directory + '-retained'); await mkdir(directory);
-    await assert.rejects(rpc('mirrorDirectoryGrant', request), { code: 'conflict' });
+    await assert.rejects(rpc('mirrorDirectoryGrant', request), { code: 'conflict', issues: [{ path: ['mirrorAccess'], message: 'source_changed' }] });
     await rename(directory, directory + '-replacement'); await rename(directory + '-retained', directory);
     assert.equal((await lstat(directory)).ino, info.ino);
     state.mirrors[0].phase = 'retained';
     await assert.rejects(rpc('mirrorDirectoryGrant', request), { code: 'conflict' });
     state.mirrors[0].phase = 'paused';
+    state.mirrors[0].blocker = 'rebuild';
+    await assert.rejects(rpc('mirrorDirectoryGrant', request), { code: 'conflict', issues: [{ path: ['mirrorAccess'], message: 'recovery_required' }] });
+    state.mirrors[0].blocker = null;
     state.maintenance = { hold: { runId: '528161ae-1ed1-4cbc-99cd-8e8354155310', enabledIds: [] }, lastRestore: null };
     await assert.rejects(rpc('mirrorDirectoryGrant', request), /maintenance/);
     const held = await rpc('status', null) as { maintenance: { admissionPaused: boolean; ready: boolean } };
@@ -99,10 +117,12 @@ test('lockless startup serves only the existing direct grant and observes curren
     assert.equal(held.maintenance.ready, false, 'a generation without ownership cannot attest a drained hold');
     delete state.maintenance;
 
-    runtime.configure(8, []);
+    await returned.start();
+    returned.configure(8, []);
     await assert.rejects(rpc('mirrorDirectoryGrant', request), { code: 'forbidden' });
     await assert.rejects(rpc('mirrorDirectoryGrant', { ...request, revision: 8 }), { code: 'forbidden' });
   } finally {
-    await host.harness.lifecycle.dispose(); await candidate.stop(); await runtime.stop();
+    await host.harness.lifecycle.dispose(); await candidate.stop(); await unavailable.stop(); await returned.stop(); await runtime.stop();
+    await rm(cloud, { recursive: true, force: true });
   }
 });

@@ -118,17 +118,15 @@ export class RcloneProcess {
           if (args.includes('rcd') && args.some((arg, index) => arg === '--rc-addr' && args[index + 1] === `unix://${this.socket}`)) return true;
         } catch { /* A child may exit between the bounded proc reads. */ }
       }
-    } catch { throw new CloudError('unavailable'); }
+    } catch { throw new CloudError('configuration'); }
     return false;
   }
   private async start() {
     if (!isAbsolute(this.root) || Buffer.byteLength(this.socket) > 100) throw new CloudError('unavailable');
-    await this.checkAvailability();
-    await this.secureDirectory(this.root);
-    for (const dir of ['state', 'secrets', 'cache', 'mirrors', 'baselines']) await this.secureDirectory(join(this.root, dir));
     // BB loads the replacement generation before disposing its predecessor.
     // A same-parent daemon is therefore live ownership, not an orphan to kill.
     if (await this.hasLiveParentDaemon()) throw new CloudError('busy');
+    await this.secureDirectory(this.root);
     const lockPath = join(this.root, 'worker.lock');
     try {
       this.lock = await open(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
@@ -137,20 +135,25 @@ export class RcloneProcess {
       // flock operates on the inherited open file description. The lock then
       // remains held by every command child that inherits this descriptor,
       // even if the Node parent crashes, and vanishes when the last holder exits.
-      const acquired = spawnSync(FLOCK_BINARY, ['--exclusive', '--nonblock', '3'], { env: safeEnvironment(), stdio: ['ignore', 'ignore', 'ignore', this.lock.fd] });
-      if (acquired.status !== 0) throw new CloudError('busy');
+      const acquired = spawnSync(FLOCK_BINARY, ['--exclusive', '--nonblock', '--conflict-exit-code', '75', '3'], { env: safeEnvironment(), stdio: ['ignore', 'ignore', 'ignore', this.lock.fd] });
+      if (acquired.status === 75) throw new CloudError('busy');
+      if (acquired.status !== 0) throw new CloudError('configuration');
       this.ownsLock = true;
     } catch (error) {
       await this.lock?.close().catch(() => {}); this.lock = null;
-      throw error instanceof CloudError ? error : new CloudError('unavailable');
+      throw error instanceof CloudError ? error : new CloudError('configuration');
     }
     // Close the race between observing the predecessor and acquiring an
     // unlocked legacy marker. Do not mutate either pathname while it is live.
-    if (await this.hasLiveParentDaemon()) {
+    try {
+      if (await this.hasLiveParentDaemon()) throw new CloudError('busy');
+      await this.checkAvailability();
+    } catch (error) {
       await this.lock.close().catch(() => {}); this.lock = null; this.ownsLock = false;
-      throw new CloudError('busy');
+      throw error;
     }
     try {
+      for (const dir of ['state', 'secrets', 'cache', 'mirrors', 'baselines']) await this.secureDirectory(join(this.root, dir));
       // Start capture only after proving native ownership. Never trace account
       // setup, control-socket bodies, credential helpers or generic commands.
       await this.trace.start();

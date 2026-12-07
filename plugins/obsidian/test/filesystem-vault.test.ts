@@ -29,7 +29,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
       local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } }],
   };
   const calls: Array<{ method: string; input: unknown }> = [];
-  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
+  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; directoryFailure?: unknown; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
   const legacyReceipts = [{
     kind: 'save', path: 'Old.md', mirrorId: 'one', operationId: '019b76da-a800-7000-8000-000000000001', at: '2026-01-01T00:00:00Z',
     hash: hash('saved previously'), previousHash: null, outcome: 'saved_locally_pending_sync',
@@ -63,10 +63,12 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
           return outputSchema.parse({ mirrorDirectoryGrantVersion: grantVersion });
         case 'mirrorDirectory':
           assert.deepEqual(input, { mirrorId: 'one', revision: 7 });
+          if (controls.directoryFailure) throw controls.directoryFailure;
           if (controls.deny) throw new Error(`sentinel-private-failure ${directory}`);
           return outputSchema.parse({ directory: controls.fallbackDirectory ?? directory });
         case 'mirrorDirectoryGrant': {
           assert.deepEqual(input, { mirrorId: 'one', revision: 7 });
+          if (controls.directoryFailure) throw controls.directoryFailure;
           if (controls.deny || controls.denyGrant) throw new Error(`sentinel-private-grant ${directory}`);
           const info = await stat(directory, { bigint: true });
           await controls.onGrant?.();
@@ -477,6 +479,53 @@ test('removal while iCloud cannot confirm revocation fences an entered create an
     assert.deepEqual([saved?.revision, saved?.vaultIds, saved?.unconfirmedRevision], [8, [], 8]);
   } finally { resume(); await Promise.all([first, second]); }
   assert.deepEqual(await readdir(f.directory), []);
+});
+
+test('ordinary reads and saves distinguish temporary refusals from changed bindings', async t => {
+  const f = await fixture(t, 'ready', async root => {
+    await mkdir(join(root, '.obsidian'));
+    await writeFile(join(root, 'Exact.md'), 'Original text\n');
+    await writeFile(join(root, 'Long.md'), 'Generated lines\n'.repeat(4200));
+  }, undefined, 1, undefined, true);
+  t.mock.method(DesktopLinks.prototype, 'run', async (...[_target, operation, check, signal, assertSelected]: Parameters<DesktopLinks['run']>) => {
+    await check('before_command', signal!);
+    assertSelected?.();
+    if (operation.kind === 'start') return { kind: 'start' };
+    assert.equal(operation.kind, 'eval');
+    const app = { vault: {
+      getAbstractFileByPath: (path: string) => ({ path, extension: 'md' }),
+      read: (entry: { path: string }) => readFile(join(f.directory, entry.path), 'utf8'),
+    } };
+    const value = await new Function('app', 'require', 'return ' + operation.code)(app, () => ({ createHash }));
+    await check('after_close', signal!);
+    return { kind: 'eval', value: JSON.parse(value) };
+  });
+  const target = { vaultId: 'one', path: 'Exact.md' }, long = { ...target, path: 'Long.md' };
+  const edit = { ...target, expectedHash: (await f.tool('read_note', target)).hash, append: 'Retained proof' };
+  const { nextCursor } = await f.tool('read_note', long);
+  const refusal = (reason: string) => new experimental_PluginRpcCallError({ code: 'conflict', message: 'synthetic private context',
+    issues: [{ path: ['mirrorAccess'], message: reason }] });
+  for (const [error, category, message] of [
+    [refusal('maintenance'), 'busy', /maintenance/],
+    [refusal('recovery_required'), 'source_unavailable', /requires recovery/],
+    [new experimental_PluginRpcCallError({ code: 'transport_error', message: 'sentinel-private-transport' }), 'source_unavailable', /could not authorize/],
+  ] as const) {
+    f.controls.directoryFailure = error;
+    assert.match((await f.tool('read_note', { ...long, cursor: nextCursor }, category)).nextAction, message);
+    assert.match((await f.tool('edit_note', edit, category)).nextAction, message);
+    assert.equal(await readFile(join(f.directory, target.path), 'utf8'), 'Original text\n');
+  }
+  f.controls.directoryFailure = undefined;
+  const second = await f.tool('read_note', { ...long, cursor: nextCursor });
+  assert.ok(second.offset > 0 && second.nextCursor);
+  assert.equal((await f.tool('edit_note', edit)).receipt.outcome, 'saved_locally_pending_sync');
+
+  const reread = await f.tool('read_note', target);
+  f.controls.directoryFailure = refusal('source_changed');
+  assert.match((await f.tool('read_note', target, 'source_unavailable')).nextAction, /identity changed/);
+  f.controls.directoryFailure = undefined;
+  await f.tool('read_note', { ...long, cursor: second.nextCursor }, 'cursor_expired');
+  await f.tool('edit_note', { ...edit, expectedHash: reread.hash }, 'complete_read_required');
 });
 
 for (const [code, category] of [['ENOSPC', 'capacity'], ['EACCES', 'source_unavailable']] as const) {

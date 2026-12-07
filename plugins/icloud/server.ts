@@ -9,6 +9,7 @@ import { RCLONE_LOG_LIMITS } from './core/rclone-trace.ts';
 import { ICloudSync } from './core/service.ts';
 import { UpdatePause } from './core/update-pause.ts';
 import { CloudError, category, evidence } from './core/ports.ts';
+import type { directoryRefusalReason } from './core/mirror-file-contract.ts';
 import type { CloudProvider, Mirror, StateRepository } from './core/ports.ts';
 import type { RunHistoryRepository } from './core/diagnostics.ts';
 import { bbState, bbRunHistory } from './adapters/bb-state.ts';
@@ -62,7 +63,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
   catch (error) {
     const failure = category(error);
     diagnose('mirror_owner', failure, { evidence: evidence(error) });
-    ownerFailure = new CloudError(failure === 'unknown' ? 'unavailable' : failure);
+    if (failure !== 'unavailable') throw new CloudError(failure === 'unknown' ? 'unavailable' : failure);
+    ownerFailure = new CloudError(failure);
   }
   const sync: ICloudSync = new ICloudSync(provider, dependencies?.repository ?? bbState(bb), () => new Date().toISOString(), randomUUID, diagnose,
     ownerFailure ? undefined : dependencies?.history ?? bbRunHistory(bb));
@@ -358,22 +360,40 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     if (caller.kind !== 'plugin' || caller.pluginId !== 'obsidian')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only the host-verified Obsidian plugin can use mirror access.' });
   };
+  const directoryRefusal = (reason: z.infer<typeof directoryRefusalReason>) => {
+    const messages = {
+      maintenance: 'iCloud maintenance has paused new mirror access. Check maintenance status.',
+      recovery_required: 'The mirror requires recovery. Check its recovery status in iCloud settings.',
+      source_changed: 'The mirror source or directory identity changed. Check its binding in iCloud settings.',
+      invalid_selection: 'Check the current connected folder selection.',
+      busy: 'The mirror directory is busy. Wait for the current file operation to finish.',
+      unavailable: 'The mirror directory is unavailable. Check local access in iCloud settings.',
+    };
+    return new experimental_PluginRpcRefusal({ code: reason === 'invalid_selection' ? 'forbidden' : 'conflict',
+      message: messages[reason], issues: [{ path: ['mirrorAccess'], message: reason }] });
+  };
   const mirrorAccess = async <T>(stage: 'mirror_directory' | 'mirror_directory_grant', context: MirrorCaller, operation: (owner: MirrorRuntime) => Promise<T>) => {
     assertMirrorCaller(context);
     try { await refreshLocalState(); }
     catch {
       diagnose(stage, 'unavailable');
-      throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'The saved iCloud mirror authority is unavailable.' });
+      throw directoryRefusal('unavailable');
     }
-    if (sync.maintenanceHeld) throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'iCloud maintenance has paused new mirror access.' });
+    if (sync.maintenanceHeld) throw directoryRefusal('maintenance');
     try {
       if (!runtime) throw new CloudError('unavailable');
-      return await admit(() => operation(runtime));
+      const result = await admit(() => operation(runtime));
+      if (sync.maintenanceHeld) throw directoryRefusal('maintenance');
+      return result;
     } catch (error) {
+      if (sync.maintenanceHeld) throw directoryRefusal('maintenance');
       const failure = error instanceof FileError ? error.category : category(error);
       diagnose(stage, failure);
-      if (failure === 'invalid_selection') throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Check the current connected folder selection.' });
-      throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'The mirror directory is unavailable. Check iCloud local access and legacy recovery status.' });
+      switch (failure) {
+        case 'invalid_selection': case 'source_changed': case 'busy': case 'recovery_required': throw directoryRefusal(failure);
+        case 'conflict': case 'uncertain': throw directoryRefusal('recovery_required');
+        default: throw directoryRefusal('unavailable');
+      }
     }
   };
   bb.rpc.register(rpcContract, {

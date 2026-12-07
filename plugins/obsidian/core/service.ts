@@ -17,7 +17,7 @@ export const LIMITS = { output: 48000, scanNotes: 500, scanBytes: 16 * 1024 * 10
 export const READ_LIMITS = { sessions: 4, idleMs: 5 * 60000, lifetimeMs: 30 * 60000, bytes: MAX_NOTE_BYTES, serialized: 60000 } as const;
 type SourceContext = { source: Source; revision: number; catalog: Catalog };
 type ReadInput = { vaultId: string; path: string; heading?: string; blockId?: string; selector?: { version: 'incoming' | 'logical'; token: string }; cursor?: string };
-type ReadSession = { vaultId: string; path: string; selector?: ReadInput['selector']; reader: string; hash: string; revision: number; source: string; offset: number; warnings: string[]; started: number; touched: number };
+type ReadSession = { vaultId: string; path: string; selector?: ReadInput['selector']; reader: string; hash: string; revision: number; source: string; offset: number; warnings: string[]; started: number; touched: number; inUse?: boolean };
 const validPath = (path: string, directory?: true) => { if (!path || (!directory && !path.endsWith('.md')) || path.length > 1024 || /[\\\x00-\x1f\x7f]/.test(path) || path.split('/').some(p => !p || p === '.' || p === '..')) throw new VaultError('invalid_path'); return path; };
 const overlaps = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 const lines = (text: string) => Math.max(1, text.replace(/\r?\n$/, '').split('\n').length);
@@ -30,8 +30,7 @@ export class Obsidian {
   private state: Configuration = { revision: 0, vaultIds: [], pending: [] };
   private proofs = new Map<string, { hash: string; revision: number; reader: string }>();
   private reads = new Map<string, ReadSession>();
-  private readReservations = 0;
-  private cursors = new Map<string, { rows: any[]; offset: number; at: number; revision: number; source: string; incomplete: boolean; failures: any[]; warnings: string[] }>();
+  private cursors = new Map<string, { rows: any[]; offset: number; at: number; revision: number; source: string; incomplete: boolean; failures: any[]; warnings: string[]; inUse?: boolean }>();
   private stopped = false;
   private stateQueue: Promise<void> = Promise.resolve();
   private configurationQueue: Promise<void> = Promise.resolve();
@@ -108,9 +107,18 @@ export class Obsidian {
     if (this.stopped || !this.state.vaultIds.includes(vaultId)) throw new VaultError('not_connected', 'Connect this vault in Obsidian settings.');
     const revision = this.state.revision;
     const catalog = desktop && this.catalog.desktopSnapshot ? await this.catalog.desktopSnapshot(desktop.signal) : await this.catalog.snapshot();
-    if (!catalog.compatible) throw new VaultError('incompatible', catalog.nextAction ?? 'Update both plugins for note access v2.');
+    if (!catalog.compatible) {
+      if (catalog.setup === 'incompatible') throw new VaultError('incompatible', catalog.nextAction ?? 'Update both plugins for note access v2.');
+      throw new VaultError('source_unavailable', catalog.nextAction ?? 'Check iCloud status.', false, 'temporary');
+    }
     const source = catalog.sources.find(s => s.id === vaultId);
-    if (!source?.local.available) throw new VaultError('source_unavailable', 'Local note access is unavailable. Check this source in iCloud settings.');
+    if (!source || source.local.reason === 'source_changed') {
+      this.invalidateBinding(vaultId);
+      throw new VaultError('source_unavailable', 'The mirror source or directory identity changed. Check its binding in iCloud settings.', false, 'binding_changed');
+    }
+    if (!source.local.available) throw new VaultError('source_unavailable', source.local.reason === 'recovery_required'
+      ? 'The mirror requires recovery. Check its recovery status in iCloud settings.'
+      : 'Local note access is unavailable. Check this source in iCloud settings.', false, 'temporary');
     this.check(vaultId, revision);
     await this.confirm(this.state); this.check(vaultId, revision);
     await this.remember(catalog); this.check(vaultId, revision);
@@ -301,14 +309,15 @@ export class Obsidian {
     if (input.heading && input.blockId) throw new VaultError('invalid_query', 'Choose a heading or a block, not both.');
     validPath(input.path);
     const now = this.clock();
-    for (const [cursor, session] of this.reads) if (now - session.touched > READ_LIMITS.idleMs || now - session.started > READ_LIMITS.lifetimeMs) this.reads.delete(cursor);
+    for (const [cursor, read] of this.reads)
+      if (!read.inUse && (now - read.touched > READ_LIMITS.idleMs || now - read.started > READ_LIMITS.lifetimeMs)) this.reads.delete(cursor);
     let session = input.cursor ? this.reads.get(input.cursor) : undefined;
     if (input.cursor) {
-      if (!session || session.reader !== reader || session.vaultId !== input.vaultId || session.path !== input.path || session.selector?.token !== input.selector?.token || session.selector?.version !== input.selector?.version || session.revision !== this.state.revision) throw new VaultError('cursor_expired', 'Start a fresh whole-note read; this continuation is unavailable or belongs to another read.');
+      if (!session || session.inUse || session.reader !== reader || session.vaultId !== input.vaultId || session.path !== input.path || session.selector?.token !== input.selector?.token || session.selector?.version !== input.selector?.version || session.revision !== this.state.revision) throw new VaultError('cursor_expired', 'Start a fresh whole-note read; this continuation is unavailable or belongs to another read.');
       // Claim before any await: overlapping/replayed calls cannot skip a page.
-      this.reads.delete(input.cursor);
-      this.readReservations++;
+      session.inUse = true;
     }
+    let interrupted = false;
     try {
     const cancelled = () => { if (signal?.aborted) throw new VaultError('cancelled'); };
     cancelled();
@@ -371,24 +380,32 @@ export class Obsidian {
     const result = resultAt(stop, nextCursor);
     if (JSON.stringify(result).length > READ_LIMITS.serialized || (stop === start && start < end)) throw new VaultError('output_limit', 'This read could not fit a bounded response. No edit proof was issued.');
     this.check(input.vaultId, revision); cancelled();
+    if (input.cursor && this.reads.get(input.cursor) !== session) throw new VaultError('cursor_expired', 'Local access changed. Start a fresh whole-note read.');
     if (session && (this.clock() - session.touched > READ_LIMITS.idleMs || this.clock() - session.started > READ_LIMITS.lifetimeMs)) throw new VaultError('cursor_expired', 'This read expired while checking the source. Start a fresh whole-note read.');
     if (continued) {
       if (!session) {
-        if (this.reads.size + this.readReservations >= READ_LIMITS.sessions) {
-          if (!this.reads.size) throw new VaultError('capacity', 'All whole-note read slots are in use. Finish an active read, then start again.');
-          this.reads.delete(this.reads.keys().next().value!);
+        if (this.reads.size >= READ_LIMITS.sessions) {
+          const oldest = [...this.reads].find(([, read]) => !read.inUse);
+          if (!oldest) throw new VaultError('capacity', 'All whole-note read slots are in use. Finish an active read, then start again.');
+          this.reads.delete(oldest[0]);
         }
         session = { vaultId: input.vaultId, path: input.path, selector: input.selector, reader, hash: note.hash, revision, source: fingerprint, offset: 0, warnings, started: now, touched: now };
       }
-      this.reads.set(token, { ...session, offset: stop, touched: this.clock() });
+      this.reads.set(token, { ...session, offset: stop, touched: this.clock(), inUse: false });
     }
     if (result.editReady) {
       if (this.proofs.size >= LIMITS.proofs) this.proofs.delete(this.proofs.keys().next().value!);
       this.proofs.set(this.key(input.vaultId, input.path), { hash: note.hash, revision, reader });
     }
     return result;
+    } catch (error) {
+      interrupted = error instanceof VaultError && error.access === 'temporary';
+      throw error;
     } finally {
-      if (input.cursor) this.readReservations--;
+      if (input.cursor && session && this.reads.get(input.cursor) === session) {
+        if (interrupted) session.inUse = false;
+        else this.reads.delete(input.cursor);
+      }
     }
   }
   private async desktop(vaultId: string, revision: number, operation: Parameters<NonNullable<VaultFiles['desktop']>>[2], signal?: AbortSignal) {
@@ -425,18 +442,25 @@ export class Obsidian {
     const source = JSON.stringify({kind, ...filters});
     const cursor = input.cursor ?? this.id();
     let state = this.cursors.get(cursor);
-    if (input.cursor && (!state || state.revision !== revision || Object.entries({ kind, ...filters }).some(([key, value]) => JSON.stringify(value) !== JSON.stringify(JSON.parse(state!.source)[key])) || this.clock() - state.at > LIMITS.cursorMs))
+    if (input.cursor && (!state || state.inUse || state.revision !== revision || Object.entries({ kind, ...filters }).some(([key, value]) => JSON.stringify(value) !== JSON.stringify(JSON.parse(state!.source)[key])) || this.clock() - state.at > LIMITS.cursorMs))
       throw new VaultError('cursor_expired', 'Start a fresh query; the cursor expired or the query changed.');
-    this.cursors.delete(cursor);
-    if (state) for (const vaultId of new Set(state.rows.map(row => row.vaultId as string))) {
+    if (state) {
+      state.inUse = true;
       try {
-        const context = await this.source(vaultId);
-        if (!usesGuardedFiles(context.catalog, vaultId)) await this.desktop(vaultId, context.revision, { kind: 'start' });
+        for (const vaultId of new Set(state.rows.map(row => row.vaultId as string))) {
+          const context = await this.source(vaultId);
+          if (!usesGuardedFiles(context.catalog, vaultId)) await this.desktop(vaultId, context.revision, { kind: 'start' });
+        }
+        if (this.cursors.get(cursor) !== state) throw new VaultError('cursor_expired', 'Local access changed. Start the query again.');
       } catch (error) {
+        if (error instanceof VaultError && error.access === 'temporary') { state.inUse = false; throw error; }
+        this.cursors.delete(cursor);
         if (error instanceof VaultError && error.category === 'source_unavailable')
           throw new VaultError('cursor_expired', 'Local access changed. Start the query again.', error.diagnosticReported);
         throw error;
       }
+      state.inUse = false;
+      this.cursors.delete(cursor);
     }
     if (!state) state = { ...await create(), offset: 0, at: this.clock(), revision, source };
     this.checkRevision(revision);

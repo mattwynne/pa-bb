@@ -1,4 +1,7 @@
 import { z } from 'zod';
+// Stable reason codes on expected directory RPC refusals. Older clients can
+// continue using the SDK refusal code and message.
+export const directoryRefusalReason = z.enum(['maintenance', 'recovery_required', 'source_changed', 'invalid_selection', 'busy', 'unavailable']);
 const id = z.string().regex(/^[a-zA-Z0-9-]{1,64}$/);
 const path = z.string().min(1).max(1024);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);

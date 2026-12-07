@@ -75,7 +75,7 @@ export class FilesystemVault {
     return desktop.run({ id, directory: root.directory, identity: [root.dev, root.ino, root.settingsDev, root.settingsIno].join(':') }, operation, async (phase, request) => {
       const current = await this.desktopRoot(id, revision, root.prefix, request);
       if (current.directory !== root.directory || current.dev !== root.dev || current.ino !== root.ino ||
-          current.settingsDev !== root.settingsDev || current.settingsIno !== root.settingsIno) throw new VaultError('source_unavailable');
+          current.settingsDev !== root.settingsDev || current.settingsIno !== root.settingsIno) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
       if (phase === 'before_command') await before?.();
     }, signal, assertSelected, trace);
   }
@@ -173,7 +173,7 @@ export class FilesystemVault {
       const before = await rootIdentity();
       try { return await action(root); }
       finally {
-        if (!identity(before, await rootIdentity())) { throw new VaultError('source_unavailable'); }
+        if (!identity(before, await rootIdentity())) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
       }
     } catch (error) { throw this.report(error); }
   }
@@ -185,7 +185,8 @@ export class FilesystemVault {
       code === 'ENOSPC' || code === 'EDQUOT' ? 'capacity' : code === 'ELOOP' ? 'invalid_path' : 'unavailable';
     this.diagnose('filesystem', category);
     return new VaultError(category, committed ? 'Inspect the exact operation receipt before making another change.' :
-      error instanceof VaultError ? error.nextAction : 'Check the local vault and reread before preparing a change.', true);
+      error instanceof VaultError ? error.nextAction : 'Check the local vault and reread before preparing a change.', true,
+      !committed && error instanceof VaultError ? error.access : undefined);
   }
 
   children(id: string, revision: number, folder: string, signal?: AbortSignal) {
@@ -401,11 +402,11 @@ export class FilesystemVault {
     try {
       (target.directory || target.attachment ? validateRelativePath : validateNotePath)(target.path);
       const rootIdentity = fileIdentity(await this.files.rootIdentity(root));
-      if (String(rootIdentity.dev) !== grant.rootDev || String(rootIdentity.ino) !== grant.rootIno) throw new VaultError('source_unavailable');
+      if (String(rootIdentity.dev) !== grant.rootDev || String(rootIdentity.ino) !== grant.rootIno) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
       const check = async () => {
         const current = await this.grant(mirrorId, revision, signal);
         if (current.directory !== root || current.rootDev !== grant.rootDev || current.rootIno !== grant.rootIno ||
-            !identity(rootIdentity, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
+            !identity(rootIdentity, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
         this.assertSelected(mirrorId, revision);
       };
       const begin = async (row: T) => {

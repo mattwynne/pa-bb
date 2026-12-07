@@ -247,7 +247,8 @@ export class DesktopLinks {
         const category = error instanceof VaultError ? error.category : request.aborted ? 'cancelled' : 'unavailable';
         if (!trace && !(error instanceof VaultError && error.diagnosticReported)) this.diagnose(stage, category);
         if (dispatched) throw new VaultError('uncertain', 'Inspect the move receipt before making another change.', true);
-        throw new VaultError(category, error instanceof VaultError ? error.nextAction : 'Check the configured Obsidian Desktop installation.', true);
+        throw new VaultError(category, error instanceof VaultError ? error.nextAction : 'Check the configured Obsidian Desktop installation.', true,
+          error instanceof VaultError ? error.access : undefined);
       }
     });
     this.queue = task.catch(() => {});
