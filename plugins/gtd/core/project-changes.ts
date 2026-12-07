@@ -83,7 +83,7 @@ type Config = { vaultId: string; projectsFolder: string; areasFolder: string };
 type Reactivation = { owner: string; destination: string; date: string; planId: string; cleanupId?: string };
 type ReactivationFailure = 'inventory_unavailable' | 'candidate_blocked' | 'move_blocked' | 'move_unconfirmed' |
   'links_pending' | 'cleanup_unconfirmed';
-const pacificCalendar = new Intl.DateTimeFormat('sv-SE', {
+export const pacificCalendar = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit', day: '2-digit',
 });
 const reactivationRetryMs = 15 * 60_000;

@@ -2,7 +2,7 @@
 
 Status: accepted.
 
-Succeeded for the disposable GTD action cohort by [ADR 0009](0009-confirm-cohort-action-delivery.md).
+Succeeded for authoritative commands in the disposable GTD cohorts by [ADR 0009](0009-confirm-cohort-action-delivery.md).
 
 Builds on [ADR 0003, Adopt a hexagonal architecture](0003-layered-hexagonal-testing.md).
 

@@ -872,6 +872,21 @@ test('GTD can inspect durable action save stages without reading or settling the
   assert.doesNotMatch(JSON.stringify([saved, interrupted, legacy, logs]), /sentinel-private/);
 });
 
+test('GTD can read an exact terminal save receipt without a destination note', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const receipt = { ...f.legacyReceipts[0], path: 'sentinel-private-absent.md', outcome: 'not_saved' };
+  f.legacyReceipts[0] = receipt;
+  const input = { vaultId: 'one', path: receipt.path, operationId: receipt.operationId };
+  const inspect = (lookup = input) => f.harness.behavior.callRpc('noteSaveReceipt', lookup, gtd);
+  await assert.rejects(readFile(join(f.directory, receipt.path)), { code: 'ENOENT' });
+  assert.deepEqual(await inspect(), { outcome: 'not_saved', hash: receipt.hash, previousHash: null });
+  assert.equal(await inspect({ ...input, path: 'Other.md' }), null);
+  assert.equal(await inspect({ ...input, operationId: randomUUID() }), null);
+  await assert.rejects(() => f.harness.behavior.callRpc('noteSaveReceipt', input), /Only GTD/);
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
+});
+
 test('GTD checked note evidence refuses a conflict without changing either copy', async t => {
   const f = await fixture(t);
   const input = { vaultId: 'one', path: 'Synthetic.md', requireUnconflicted: true };

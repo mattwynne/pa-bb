@@ -1,13 +1,14 @@
-# 9. Separate the GTD action commit from local delivery
+# 9. Separate the GTD commit from local delivery
 
-Status: accepted for the disposable cohort in Plan 033 Phase 3.
+Status: accepted for the disposable cohorts in Plan 033 Phases 3 and 4.
 
 This decision succeeds [ADR 0008](0008-transfer-responsibility-at-mutation-acceptance.md)
-for actions in the explicitly selected cohort. Its legacy handoff still applies
-to other commands.
+within the explicitly selected cohort for its authoritative commands. The legacy
+handoff still applies outside that scope.
 
 Builds on [ADR 0003](0003-layered-hexagonal-testing.md) and applies to the
-[Plan 033 Phase 3 proof](../plans/033-gtd-owned-state-phase-3.md).
+[Phase 3 proof](../plans/033-gtd-owned-state-phase-3.md) and
+[Phase 4 rehearsal](../plans/033-gtd-owned-state-phase-4.md).
 
 ## Context
 
@@ -19,10 +20,13 @@ that wait for the action to reach the local note.
 
 ## Decision
 
-GTD commits the action, its request outcome, the journal and publication intent
-in SQLite. Queries see that commit immediately. GTD owns pending delivery after
-restart. Obsidian owns the checked note save and its durable receipt. iCloud
-owns sync beyond the local save.
+GTD commits domain changes, their request outcomes, the journal and publication
+intent in SQLite. Queries see that commit immediately. This applies to actions,
+roles, saved correspondence, Project creation and changes, and reviewed Person
+bios in the explicitly selected scope. Verified observations import mapped
+fields from Obsidian. The Area Standard remains a checked Obsidian write.
+GTD owns pending delivery after restart. Obsidian owns the checked local save
+or move and its durable receipt. iCloud owns subsequent sync.
 
 An accepted Inbox Zero request is a durable handoff. Its
 `mutationOutcome = applied` requires the exact command to have a confirmed local
@@ -40,9 +44,23 @@ when Obsidian can rule out an earlier effect or an outstanding attempt. The
 original operation ID and checked inputs carry through recovery. Unresolved
 evidence holds further delivery.
 
+Project updates can require several local effects. Each confirmed step survives
+restart, and the Project command stays pending until all required effects
+settle. A proved refusal of a retriable Project field save permits another
+checked attempt with a new operation ID under the original request.
+
+Creation and bio review have terminal refusal outcomes. On a proved creation
+refusal GTD retains the request outcome and retires the proposed Project from
+queries and identity bindings. A fresh request can reuse the title after
+verified destination and thread reference checks. New thread associations bind
+the stable Project ID. On a proved bio refusal GTD compensates the still-current
+proposal in the same transaction as the refusal and journals the restored value.
+A later accepted value takes precedence. Missing or ambiguous evidence keeps
+the original operation held and its request ID reserved.
+
 ## Consequences
 
-GTD can show a committed action while delivery is pending. Inbox Zero keeps
+GTD can show committed values while delivery is pending. Inbox Zero keeps
 the same approval contract, and Obsidian and iCloud retain responsibility for
 local file persistence and later cloud sync.
 
@@ -50,9 +68,9 @@ GTD must retain publication intent and a receipt-backed baseline across
 restarts. Recovery can pause when a note changes, a receipt expires, or a
 provider cannot establish the disposition of an earlier attempt.
 
-The disposable slice keeps one direct command pending at a time for the
-project. A newer observation can change the command's intended field before
-delivery. In that case the archive gate stays held. The slice fences legacy
-GTD writes to the bound Area and all legacy GTD moves in the mirror because
-link rewrites can touch cohort notes. Those limits keep the writer boundary
-small and make some otherwise independent operations unavailable.
+The disposable slice serializes direct commands per bound note. A newer
+observation can supersede a pending change before delivery. In that case the
+archive gate stays held. Legacy writes to owned notes and legacy GTD moves in
+the mirror remain fenced because link rewrites can touch cohort notes. Standalone
+moves use exact physical and identity evidence. Paired moves and callers that
+require complete backlink effects need durable evidence for every affected item.

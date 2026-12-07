@@ -21,7 +21,8 @@ const path = relativeFolder.refine(value => value.endsWith('.md'));
 const stable = (kind: 'project' | 'area') => z.string().refine(value =>
   value.startsWith(kind + '-') && z.uuidv4().safeParse(value.slice(kind.length + 1)).success && value === value.toLowerCase());
 const binding = z.strictObject({ path, hash });
-const pathKey = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+export const cohortNoteLimit = 200;
+export const pathKey = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
 export const cohortManifest = z.strictObject({
   generation: z.uuidv4(),
   vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/),
@@ -109,7 +110,7 @@ export function actionSection(actions: readonly ActionValues[], contexts: Readon
 
 const readMethods = new Set([
   'vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask', 'readSectionLinks',
-  'noteEvidence', 'gtdVaultStatus', 'previewOwnedFields', 'previewCorrespondencePatch', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
+  'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'previewOwnedFields', 'previewCorrespondencePatch', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
 ]);
 const noteWriteMethods = new Set([
   'applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
@@ -180,7 +181,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     await identity(signal);
     const inventory = await readVaultInventory(sdk, { vaultId: m.vaultId, root: m.root, folders: roots,
       metadataFolders: roots, metadataDepth: 2, fields: ['id', 'area'] }, signal);
-    if (inventory.incomplete || inventory.notes.length > 200 || inventory.notes.some(n => n.malformed)
+    if (inventory.incomplete || inventory.notes.length > cohortNoteLimit || inventory.notes.some(n => n.malformed)
       || new Set(inventory.notes.map(n => pathKey(n.path))).size !== inventory.notes.length)
       throw new CohortHold('partial');
     const unique = (id: string, expected: string) => {
@@ -320,6 +321,10 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       (target.kind === 'project' ? [m.project.id, m.project.path, m.project.renameTo].includes(target.id)
         : [m.area.id, m.area.path].includes(target.id)),
     note,
+    async noteSaveReceipt(path: string, operationId: string, signal: AbortSignal) {
+      return z.strictObject({ outcome: sectionSaveResult.shape.outcome, hash, previousHash: hash.nullable() }).nullable()
+        .parse(await rpc('noteSaveReceipt', { vaultId: m.vaultId, path, operationId }, signal));
+    },
     async observeCreatedProject(path: string, id: string, signal: AbortSignal) {
       const checked = await note(path, signal);
       if (checked.properties.id !== id) throw new CohortHold('binding');

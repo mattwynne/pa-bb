@@ -48,6 +48,11 @@ export function observePerson(current: PersonValues, baseline: PersonValues, obs
   };
 }
 
+// Contexts have only verified observations in this cohort.
+export function observeContext({ name, color }: Readonly<ContextValues>): ContextValues {
+  return color === undefined ? { name } : { name, color };
+}
+
 export function projectEffectSuperseded(before: ProjectValues, after: ProjectValues, current: ProjectValues) {
   return before.title !== after.title && current.title !== after.title ||
     before.status !== after.status && current.status !== after.status ||

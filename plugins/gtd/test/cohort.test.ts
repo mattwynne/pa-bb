@@ -72,7 +72,7 @@ const personId = '00000000-0000-4000-8000-000000000004';
 const contextId = '00000000-0000-4000-8000-000000000005';
 const legacyUrl = 'https://app.fastmail.com/mail/legacy';
 async function fixture(t: TestContext, options: {
-  researchBio?: true; oldPending?: true; disabled?: true; additionalContexts?: true; areaActions?: true; roles?: true; secondPerson?: true; correspondence?: true; ownedInventory?: true;
+  researchBio?: true; initialBio?: string; oldPending?: true; disabled?: true; additionalContexts?: true; areaActions?: true; roles?: true; secondPerson?: true; correspondence?: true; ownedInventory?: true;
 } = {}) {
   const temp = await mkdtemp(join(tmpdir(), 'gtd-cohort-'));
   const file = join(temp, 'state.db');
@@ -85,6 +85,7 @@ async function fixture(t: TestContext, options: {
   if (options.roles) {
     notes.set(context, `---\nid: ${contextId}\ncolor: #AA2277\n---\n`);
     notes.set(person, `---\nid: ${personId}\nname: Cat Example\norganization: Fixture Studio\n---\n`);
+    if (options.initialBio) notes.set(person, notes.get(person)! + `\n## Bio\n\n${options.initialBio}\n`);
     if (options.secondPerson) notes.set(secondPerson, `---\nid: ${secondPersonId}\nname: Alex Example\n---\n`);
     notes.set(project, notes.get(project)! + '\n## relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Cat\\|Cat T.]] | Designer |\n');
     notes.set(area, notes.get(area)! + '\n## relationships\n\n| Person | Role |\n| --- | --- |\n');
@@ -108,7 +109,8 @@ async function fixture(t: TestContext, options: {
     dropSavePath: undefined as string | undefined,
     beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
     beforeReplay: undefined as (() => void) | undefined, dropMove: false, loseMoveReply: false,
-    refuseFields: false, refuseReplay: false, automaticReactivation: false, hasCompanion: false,
+    refuseFields: false, refuseCreation: false, refuseReplay: false, automaticReactivation: false, hasCompanion: false,
+    creationReference: undefined as unknown, afterThreadScan: undefined as (() => void) | undefined,
     projectsFolder: 'Projects', destinationThread: false };
   const attempts: { method: string; input: any }[] = [];
   const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string | null; path: string; outcome?: 'not_saved' }>();
@@ -131,12 +133,15 @@ async function fixture(t: TestContext, options: {
           return { archivedThreadIds: [threadId] } as never;
         },
         async experimental_listPluginMetadata({ threadIds }) {
-          return { threads: [
+          const threads = [
             { threadId: 'thr_archived', metadata: { project: { source: target.source, id: project } } },
             { threadId: 'thr_active', metadata: { project: { source: target.source, id: projectId }, area: { source: target.source, id: area } } },
             { threadId: 'thr_wrong_kind', metadata: { area: { source: target.source, id: project },
-              ...(controls.destinationThread && { project: { source: target.source, id: renamed } }) } },
-          ].filter(row => !threadIds || threadIds.includes(row.threadId)) };
+              ...(controls.destinationThread && { project: { source: target.source, id: renamed } }),
+              ...(controls.creationReference !== undefined && { project: controls.creationReference }) } },
+          ].filter(row => !threadIds || threadIds.includes(row.threadId));
+          if (threadIds?.includes('thr_archived')) controls.afterThreadScan?.();
+          return { threads };
         },
       },
       plugins: { async callRpc({ pluginId, input, method }: any) {
@@ -176,8 +181,18 @@ async function fixture(t: TestContext, options: {
             'Life/Projects/Deferred', 'Life/Projects/Done', ...(controls.hasCompanion ? [project.slice(0, -3)] : [])], incomplete: controls.partial,
         };
         if (method === 'moveReceipt') return moves.get(input.operationId) ?? null;
+        if (method === 'noteSaveReceipt') {
+          const receipt = receipts.get(input.operationId);
+          return receipt && receipt.path === input.path ? { outcome: receipt.outcome ?? 'saved_locally_pending_sync',
+            hash: receipt.receiptHash, previousHash: receipt.receiptPreviousHash } : null;
+        }
         if (method === 'createNote') {
           if (controls.dropSavePath === input.path) throw new Error('sentinel-private pre-dispatch failure');
+          if (controls.refuseCreation) {
+            receipts.set(input.operationId, { receiptHash: hash(input.text), receiptPreviousHash: null, path: input.path, outcome: 'not_saved' });
+            if (controls.loseSaveReply) throw new Error('sentinel-private reply');
+            return { operationId: input.operationId, outcome: 'not_saved' };
+          }
           if (notes.has(input.path)) return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
           notes.set(input.path, input.text);
           receipts.set(input.operationId, { receiptHash: hash(input.text), receiptPreviousHash: null, path: input.path });
@@ -218,7 +233,13 @@ async function fixture(t: TestContext, options: {
           }
           if (method === 'previewOwnedFields') return { hash: hash(updated) };
           if (controls.dropSavePath === input.path) throw new Error('sentinel-private pre-dispatch failure');
-          if (controls.refuseFields) return { operationId: input.operationId, outcome: 'not_saved', reason: 'busy' };
+          if (controls.refuseFields) {
+            if (controls.loseSaveReply) {
+              receipts.set(input.operationId, { receiptHash: hash(updated), receiptPreviousHash: previousHash, path: input.path, outcome: 'not_saved' });
+              throw new Error('sentinel-private reply');
+            }
+            return { operationId: input.operationId, outcome: 'not_saved', reason: 'busy' };
+          }
           notes.set(input.path, updated);
           receipts.set(input.operationId, { receiptHash: hash(updated), receiptPreviousHash: previousHash, path: input.path });
           controls.afterSave?.();
@@ -946,6 +967,18 @@ test('held references report partial coverage and inventory fetches status witho
   assert.equal((await f.tool('gtd_list_projects', {})).coverage, 'partial');
   assert.equal((await f.tool('gtd_list_people', {})).complete, false);
   assert.equal((await f.rpc('listContexts', null) as any).complete, false);
+  f.notes.set(context, f.notes.get(context)!.replace('#AA2277', '#1177AA'));
+  f.controls.partial = false;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  await f.open();
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.deepEqual((await f.rpc('listContexts', null) as { colors: object }).colors, { Errands: '#1177AA' });
+  const journal = f.db.prepare(`SELECT source, before_value, after_value FROM gtd_cohort_catalog_journal
+    WHERE kind = 'context' AND id = ? ORDER BY sequence`).all(contextId);
+  assert.deepEqual(journal, [
+    { source: 'obsidian', before_value: null, after_value: '{"name":"Errands","color":"#AA2277"}' },
+    { source: 'obsidian', before_value: '{"name":"Errands","color":"#AA2277"}', after_value: '{"name":"Errands","color":"#1177AA"}' },
+  ]);
 });
 
 test('owned assignment survives a refused save and reconciles a later independent task edit', async t => {
@@ -1042,6 +1075,7 @@ test('project creation and bio keep independent delivery evidence across restart
   f.controls.refuseReplay = true;
   assert.equal((await f.cli('cohort', 'sync')).code, 2);
   assert.equal(f.notes.has(path), false);
+  assert.deepEqual(await f.rpc('createProject', { ...input, operationId: noteOperationId() }), { state: 'exists' });
   assert.equal(f.attempts.filter(row => row.input.operationId === bio.operationId).length, 1);
   const saved = await f.rpc('readPerson', ref) as { name: string; bio: string };
   assert.deepEqual([saved.name, saved.bio], ['Cat Renamed', bio.text]);
@@ -1058,6 +1092,149 @@ test('project creation and bio keep independent delivery evidence across restart
   assert.match(ordinary.operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-7/u);
 });
 
+function restorePreFixBioState(f: Awaited<ReturnType<typeof fixture>>, operationId: string, bio: string) {
+  f.db.prepare('DELETE FROM gtd_cohort_catalog_journal WHERE request = ?').run('bio:' + operationId + ':refused');
+  f.db.prepare("UPDATE gtd_cohort_catalog SET value = json_set(value, '$.bio', ?) WHERE kind = 'person' AND id = ?").run(bio, personId);
+}
+
+for (const lostReply of [false, true]) {
+  test('a terminal bio refusal restores the prior bio once across restart (lost reply: ' + lostReply + ')', async t => {
+    const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true, researchBio: true, initialBio: 'Prior bio.' });
+    assert.equal((await f.cli('cohort', 'sync')).code, 0);
+    const ref = { source: target.source, id: person };
+    const draft = await f.rpc('draftPersonBio', ref) as { draftId: string };
+    const input = { ...ref, draftId: draft.draftId, operationId: noteOperationId(), text: 'Rejected bio.' };
+    const save = () => f.rpc('savePersonBio', input);
+    const read = async () => (await f.rpc('readPerson', ref) as { bio: string }).bio;
+    f.controls.refuseFields = true;
+    f.controls.loseSaveReply = lostReply;
+    assert.deepEqual(await save(), { operationId: input.operationId, outcome: lostReply ? 'uncertain' : 'not_saved' });
+    assert.equal(await read(), lostReply ? input.text : 'Prior bio.');
+    assert.match(f.notes.get(person)!, /Prior bio\./);
+    await f.open();
+    assert.equal((await f.cli('cohort', 'sync')).code, 0);
+    assert.equal(await read(), 'Prior bio.');
+    f.notes.set(person, f.notes.get(person)!.replace('Prior bio.', 'Later valid bio.'));
+    assert.equal((await f.cli('cohort', 'sync')).code, 0);
+    assert.deepEqual(await save(), { operationId: input.operationId, outcome: 'not_saved' });
+    assert.equal(await read(), 'Later valid bio.');
+    assert.equal(f.attempts.length, 1);
+    const journal = f.db.prepare(`SELECT request, source, before_value, after_value FROM gtd_cohort_catalog_journal
+      WHERE kind = 'person' AND id = ? ORDER BY sequence`).all(personId) as { request: string; source: string; before_value: string; after_value: string }[];
+    assert.deepEqual(journal.slice(1).map(row => [row.source, JSON.parse(row.before_value).bio, JSON.parse(row.after_value).bio]), [
+      ['gtd', 'Prior bio.', input.text], ['gtd', input.text, 'Prior bio.'], ['obsidian', 'Prior bio.', 'Later valid bio.'],
+    ]);
+    assert.equal(journal[2].request, 'bio:' + input.operationId + ':refused');
+  });
+
+  test('a terminal creation refusal frees the title and keeps the exact outcome (lost reply: ' + lostReply + ')', async t => {
+    const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+    assert.equal((await f.cli('cohort', 'sync')).code, 0);
+    const path = 'Life/Projects/Paint fence.md';
+    const input = { source: target.source, id: area, name: 'Paint fence', operationId: noteOperationId() };
+    const create = (request = input) => f.rpc('createProject', request);
+    f.controls.refuseCreation = true;
+    f.controls.loseSaveReply = lostReply;
+    assert.deepEqual(await create(), { state: lostReply ? 'uncertain' : 'blocked' });
+    const refusedId = properties(f.attempts[0].input.text).id;
+    assert.equal(f.notes.has(path), false);
+    await f.open();
+    if (lostReply) {
+      const receipt = f.receipts.get(input.operationId)!;
+      f.receipts.set(input.operationId, { ...receipt, receiptHash: hash('Different create intent') });
+      assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+      assert.deepEqual(await create({ ...input, operationId: noteOperationId() }), { state: 'exists' });
+      assert.equal(f.attempts.length, 1);
+      f.receipts.set(input.operationId, receipt);
+    }
+    assert.equal((await f.cli('cohort', 'sync')).code, 0);
+    const inventory = await f.tool('gtd_list_projects', {});
+    assert.equal(inventory.coverage, 'complete');
+    assert.deepEqual(inventory.projects.map((row: { id: string }) => row.id), [project]);
+    assert.equal(f.db.prepare("SELECT id FROM gtd_cohort_catalog WHERE kind = 'project' AND id = ?").get(refusedId), undefined);
+    assert.deepEqual(await create(), { state: 'blocked' });
+    assert.equal(f.attempts.length, 1);
+    f.controls.refuseCreation = f.controls.loseSaveReply = false;
+    f.controls.creationReference = { source: target.source, id: path.toUpperCase() };
+    const fresh = { ...input, operationId: noteOperationId() };
+    assert.deepEqual(await create(fresh), { state: 'exists' });
+    f.controls.creationReference = undefined;
+    assert.deepEqual(await create(fresh), { state: 'created', id: path });
+    assert.notEqual(properties(f.notes.get(path)!).id, refusedId);
+    await f.open();
+    assert.deepEqual(await create(), { state: 'blocked' });
+    assert.deepEqual(await create(fresh), { state: 'created', id: path });
+    assert.equal(f.attempts.length, 2);
+  });
+}
+
+test('reopening an older checkpoint compensates only a refused bio that still needs compensation', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true, researchBio: true, initialBio: 'Prior bio.' });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const ref = { source: target.source, id: person };
+  const refuse = async (bio: string) => {
+    const draft = await f.rpc('draftPersonBio', ref) as { draftId: string };
+    const operationId = noteOperationId();
+    assert.deepEqual(await f.rpc('savePersonBio', { ...ref, draftId: draft.draftId, operationId, text: bio }),
+      { operationId, outcome: 'not_saved' });
+    restorePreFixBioState(f, operationId, bio);
+  };
+  const read = async () => (await f.rpc('readPerson', ref) as { bio: string }).bio;
+  f.controls.refuseFields = true;
+  await refuse('Refused bio.');
+  assert.equal(await read(), 'Refused bio.');
+  await f.open();
+  assert.equal(await read(), 'Prior bio.');
+  await refuse('Eventually valid bio.');
+  f.notes.set(person, f.notes.get(person)!.replace('Prior bio.', 'Eventually valid bio.'));
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  await f.open();
+  assert.equal(await read(), 'Eventually valid bio.');
+  assert.equal(f.attempts.length, 2);
+});
+
+test('project creation rechecks thread paths and resolves new thread links only by stable identity', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const path = 'Life/Projects/Orphan.md';
+  const input = { source: target.source, id: area, name: 'Orphan', operationId: noteOperationId() };
+  const create = () => f.rpc('createProject', input);
+  const links = () => f.rpc('readThreadLinks', { threadIds: ['thr_wrong_kind'] });
+  const stale = { source: target.source, id: path };
+  const emptyProjectLink = { thr_wrong_kind: { area: { source: target.source, id: project } } };
+  f.controls.creationReference = stale;
+  assert.deepEqual(await links(), emptyProjectLink);
+  assert.deepEqual(await create(), { state: 'exists' });
+  f.controls.creationReference = { source: target.source, path };
+  assert.deepEqual(await create(), { state: 'blocked' });
+  assert.equal(f.attempts.length, 0);
+  f.controls.creationReference = undefined;
+  f.controls.afterThreadScan = () => { f.controls.creationReference = { ...stale, id: path.toUpperCase() }; };
+  assert.deepEqual(await create(), { state: 'uncertain' });
+  assert.equal(f.attempts.length, 0);
+  f.controls.afterThreadScan = undefined;
+  await f.open();
+  assert.equal((await f.cli('cohort', 'sync')).code, 2);
+  assert.equal(f.attempts.length, 0);
+  f.controls.creationReference = undefined;
+  f.controls.afterSave = () => { f.controls.creationReference = stale; };
+  assert.deepEqual(await create(), { state: 'uncertain' });
+  assert.deepEqual(await links(), emptyProjectLink);
+  assert.equal(f.attempts.length, 1);
+  await f.open();
+  assert.deepEqual(await create(), { state: 'uncertain' });
+  f.controls.creationReference = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.deepEqual(await create(), { state: 'created', id: path });
+  for (const id of [path, path.toUpperCase()]) {
+    f.controls.creationReference = { ...stale, id };
+    assert.deepEqual(await links(), emptyProjectLink);
+  }
+  f.controls.creationReference = { ...stale, id: properties(f.notes.get(path)!).id };
+  assert.deepEqual(await links(), { thr_wrong_kind: { ...emptyProjectLink.thr_wrong_kind, project: stale } });
+  assert.equal(f.attempts.length, 1);
+});
+
 test('reviewed assignment binds the checked version and idempotent apply survives restart', async t => {
   const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
   await f.cli('cohort', 'sync');
@@ -1065,6 +1242,7 @@ test('reviewed assignment binds the checked version and idempotent apply survive
     { source: target.source, id: project, areaPaths: [], expectedHash: hash(f.notes.get(project)!) });
   const first = await plan();
   assert.equal(first.state, 'prepared');
+  assert.equal((await f.tool('gtd_check_project_change', { planId: first.planId })).state, 'prepared');
   assert.equal(f.attempts.length, 0);
   f.notes.set(project, f.notes.get(project)!.replace('Preserve this paragraph.', 'Preserve this paragraph. Later text.'));
   const apply = (planId: string) => f.tool('gtd_apply_project_change', { planId });

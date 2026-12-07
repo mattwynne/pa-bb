@@ -29,7 +29,7 @@ import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
 import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from './core/person-profile.ts';
 import { Areas, compareAreas, normalizeAreaSnapshot } from './core/areas.ts';
 import { areaRenames, renameAreaInput } from './core/area-renames.ts';
-import { applyInput, browseInput, changeInput, changeNames, checkInput, deferInput, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
+import { applyInput, browseInput, changeInput, changeNames, checkInput, deferInput, pacificCalendar, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
 import { actionTarget, areaStandardInput, createProjectNoteInput, decideThreadSuggestionInput, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, createProjectInput } from './contract.ts';
 import { obsidianNoteHref, panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
 import { ActionChangedError, threadActions, type ProjectReference } from './core/threads.ts';
@@ -1192,12 +1192,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const signal = new AbortController().signal;
     reactivation = (async () => {
       const config = await settings.get();
-      if (cohort?.manifest.ownedInventory && cohort.matchesSelection(config)) {
-        if (config.automaticReactivation) {
-          const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Vancouver' }).format(reactivationClock());
-          await cohort.reactivate(day, signal);
-        }
-      } else await changes.reactivate(signal, startup);
+      if (cohort?.manifest.ownedInventory && cohort.matchesSelection(config))
+        await cohort.reactivate(pacificCalendar.format(reactivationClock()), signal);
+      else await changes.reactivate(signal, startup);
     })()
       .catch(() => { bb.log.warn('GTD reactivation run_unavailable'); })
       .finally(() => { reactivation = undefined; });
@@ -1229,7 +1226,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reads Obsidian’s durable move receipts. With finishLinks:true, resume a companion folder step that never started after the note move was confirmed, and reconcile captured conversations after both moves are confirmed. Inspect an uncertain receipt before starting another change.', async (input, signal) => {
     const result = await cohort?.checkProject(input.planId, signal, input.finishLinks);
-    return result ? { ...result, state: result.state === 'applied' ? 'applied' : result.state } : changes.check(input, signal);
+    return result ?? changes.check(input, signal);
   });
   changeTool(changeNames[3], deferInput, 'Explicitly defer one project in the configured GTD source. Supply the exact project ID and a local calendar date (YYYY-MM-DD). Moves the project to Deferred, verifies existing links and the top-level defer-until field. Use the current Deferred ID to change the date. After uncertainty, inspect the returned operation IDs and retry only the same request to reconcile it.', async (input, signal) => {
     invalidate();
@@ -1237,7 +1234,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const source = (await settings.get()).vaultId?.split('/')[0];
       const owned = source && await ownedProject(source, input.id);
       if (!owned) return await changes.defer(input, signal);
-      const result = await withWrite(() => owned.updateProject(input.id, { kind: 'defer', date: input.deferUntil }, signal));
+      const result = await owned.updateProject(input.id, { kind: 'defer', date: input.deferUntil }, signal);
       return { ...result, state: result.state === 'applied' ? 'deferred' : result.state,
         deferUntil: input.deferUntil, dateVerified: result.state === 'applied' };
     }
@@ -1658,7 +1655,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
             const ref = reference.safeParse(value);
             if (!ref.success || (!cohort || cohort.route({ kind, ...ref.data }, 'reference') === 'legacy')) return value;
             try {
-              const bound = await cohort.resolve({ kind, ...ref.data }, context.experimental_signal);
+              const bound = await cohort.resolve({ kind, ...ref.data }, context.experimental_signal, true);
               return bound && { source: ref.data.source, id: bound.id };
             } catch { return undefined; }
           };

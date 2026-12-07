@@ -14,9 +14,9 @@ import { changeRoles, roleChanges } from '../application/roles.ts';
 import { changeSavedConversations, conversationEffectSatisfied, reconcileConversations, sameConversations,
   type ConversationCommand } from '../application/saved-conversations.ts';
 import type { LinkRequest } from '../application/cohort-values.ts';
-import type { Attempt, Baseline, FieldAttempt, Request, State } from './cohort-checkpoint.ts';
-import { changeProject, observePerson, observeProject, projectEffectSuperseded, sameAreas, type ProjectCommand, type PersonValues, type ProjectValues } from '../application/catalog.ts';
-import { catalogStore } from './catalog-sqlite.ts';
+import type { Attempt, Baseline, Request, State } from './cohort-checkpoint.ts';
+import { changeProject, observeContext, observePerson, observeProject, projectEffectSuperseded, sameAreas, type ProjectCommand, type PersonValues, type ProjectValues } from '../application/catalog.ts';
+import { catalogStore, type BioDelivery, type Creation, type ProjectDelivery, type ProjectReview } from './catalog-sqlite.ts';
 import { inventorySource, projectFromNote } from './obsidian.ts';
 import { correspondenceView } from './owned-correspondence.ts';
 import { conversationId, type CorrespondenceWrite, type LinkResult } from '../core/correspondence-tools.ts';
@@ -24,7 +24,7 @@ import { editRelationships, relationshipTable, relationshipsHeading } from '../c
 import type { areaStandardInput, createProjectResult, relationshipUpdate, standardSaveResult } from '../contract.ts';
 import type { z } from 'zod';
 import { cohortStore, hasCohort } from './cohort-sqlite.ts';
-import { actionSection, cohortManifest, cohortVault, CohortHold, digest, type CohortScope, type CohortManifest } from './cohort-vault.ts';
+import { actionSection, cohortManifest, cohortVault, CohortHold, digest, cohortNoteLimit, pathKey, type CohortScope, type CohortManifest } from './cohort-vault.ts';
 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type DirectInput = (ActionChange | (ActionTarget & { operation: 'undoCompletion'; line: number; sectionVersion: string;
@@ -34,11 +34,7 @@ type ActionView = { text: string; hash: string };
 type HoldReason = CohortHold['reason'] | 'unavailable';
 type ChangeOutcome = Request['state'] | 'changed' | 'missing_action' | 'invalid_section' | 'unavailable';
 type Surface = 'actions' | 'correspondence' | 'roles' | 'standard' | 'reference' | 'legacy-write';
-type ProjectDelivery = { before: ProjectValues; after: ProjectValues; destination: string };
-type ProjectReview = { id: string; command: ProjectCommand; hash: string; effect: ProjectDelivery; expires: number };
 type CatalogOutcome = { state: 'applied' | 'pending' | 'blocked'; id: string; planId?: string };
-type Creation = { operation: string; id: string; path: string; hash: string; text: string;
-  state: 'pending' | 'applied' | 'refused' };
 interface ActionCohort {
   createProject(area: string, title: string, operationId: string, signal: AbortSignal): Promise<z.output<typeof createProjectResult>>;
 
@@ -48,7 +44,7 @@ interface ActionCohort {
       next?: { tool: 'gtd_apply_project_change'; input: { planId: string } } }>;
   applyProject(planId: string, signal: AbortSignal): Promise<CatalogOutcome | undefined>;
   projectThreadReferences(signal: AbortSignal): Promise<string[]>;
-  checkProject(planId: string, signal: AbortSignal, resume?: boolean): Promise<CatalogOutcome | undefined>;
+  checkProject(planId: string, signal: AbortSignal, resume?: boolean): Promise<CatalogOutcome | { state: 'prepared'; id: string; planId: string } | undefined>;
   reactivate(day: string, signal: AbortSignal): Promise<void>;
   personData(path: string, signal: AbortSignal): Promise<{ values: PersonValues; hash: string }>;
   inspectBio(path: string, draftId: string, operationId: string, bio: string, signal: AbortSignal):
@@ -85,7 +81,7 @@ interface ActionCohort {
   change(id: string, target: ActionTarget, input: DirectInput, signal: AbortSignal, inspectResult?: (priorStatus: string | undefined) => void): Promise<ChangeOutcome>;
   completionVersion(target: ActionTarget): string;
   boundArea(path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>): string | undefined;
-  resolve(target: ActionTarget, signal: AbortSignal): Promise<{ id: string; title: string; stableId: string } | undefined>;
+  resolve(target: ActionTarget, signal: AbortSignal, storedThreadLink?: true): Promise<{ id: string; title: string; stableId: string } | undefined>;
   request(id: string): Request | undefined;
   ownerId(target: ActionTarget): string;
   status(): { generation: string; source: string; projectId: string; areaId: string; path: string;
@@ -123,31 +119,13 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   const persistence = cohortStore(db, parsed);
   const { request: find, projectState, transaction } = persistence;
   const catalog = parsed.ownedInventory ? catalogStore(db) : undefined;
-  if (catalog) db.exec(`CREATE TABLE IF NOT EXISTS gtd_cohort_creations (
-    operation TEXT PRIMARY KEY, record TEXT NOT NULL
-  ) STRICT;`);
-  const creations = (): Creation[] => catalog ? db.prepare<[], { record: string }>(
-    'SELECT record FROM gtd_cohort_creations ORDER BY rowid').all().map(row => JSON.parse(row.record)) : [];
-  const saveCreation = (row: Creation) => db.prepare(`INSERT INTO gtd_cohort_creations VALUES (?, ?)
-    ON CONFLICT(operation) DO UPDATE SET record = excluded.record`).run(row.operation, JSON.stringify(row));
   const scope = digest(parsed);
   const projectFolder = posix.join(parsed.root, parsed.projectsFolder);
-  if (catalog) db.exec(`CREATE TABLE IF NOT EXISTS gtd_cohort_bio_delivery (
-    operation TEXT PRIMARY KEY, person TEXT NOT NULL, state TEXT NOT NULL, attempt TEXT NOT NULL
-  ) STRICT;
-  CREATE TABLE IF NOT EXISTS gtd_cohort_catalog_reviews (
-    id TEXT PRIMARY KEY, review TEXT NOT NULL
-  ) STRICT;
-  CREATE UNIQUE INDEX IF NOT EXISTS gtd_cohort_person_pending ON gtd_cohort_bio_delivery(person) WHERE state = 'pending';`);
-  type BioDelivery = { operation: string; person: string; state: 'applied' | 'pending' | 'refused'; attempt: string };
-  const readBioDelivery = (operation: string) => catalog && db.prepare<[string], BioDelivery>(
-    'SELECT * FROM gtd_cohort_bio_delivery WHERE operation = ?').get(operation) || undefined;
-  const pendingBio = () => catalog ? db.prepare<[], BioDelivery>(
-    "SELECT * FROM gtd_cohort_bio_delivery WHERE state = 'pending' ORDER BY rowid").all() : [];
-  const setBioDelivery = (operation: string, state: BioDelivery['state']) =>
-    db.prepare('UPDATE gtd_cohort_bio_delivery SET state = ? WHERE operation = ?').run(state, operation);
+  const liveCreations = () => catalog?.liveCreations() ?? [];
+  const pendingBios = () => catalog?.pendingBios() ?? [];
+  const searchCreatedProject = (target: ActionTarget) =>
+    target.kind === 'project' && target.source === parsed.vaultId ? catalog?.liveCreation(target.id) : undefined;
   const currentProject = () => catalog?.get('project', project.id);
-  const pathKey = (path: string) => path.normalize('NFC').toLocaleLowerCase('und');
   const baselineProject = (state: State) => state.baseline?.project;
 
   const app = actionApplication(persistence.actions, randomUUID);
@@ -159,9 +137,20 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       catalog.put('area', previous.area.id, 'checked_checkpoint', 'checkpoint', { title: previous.area.title });
     }).immediate();
   }
+  if (catalog) {
+    // The previous checkpoint could retain a refused proposal. A later
+    // delivery or an observation confirming that same bio takes precedence.
+    const checkpoint = projectState().references?.people;
+    transaction(() => {
+      for (const row of catalog.latestRefusedBios()) {
+        const baseline = checkpoint?.[row.person];
+        if (baseline && baseline.bio !== row.attempt.patch.bio) compensateBio(row);
+      }
+    }).immediate();
+  }
   const inspect = (projectPath: string, signal: AbortSignal, kind?: ActionTarget['kind'], destination?: string) =>
     vault.inspect(projectPath, signal, kind, !!projectState().references, destination,
-      new Map(creations().map(row => [row.path, row.id])));
+      new Map(liveCreations().map(row => [row.path, row.id])));
 
   let active = Promise.resolve<unknown>(undefined);
   let closing = false;
@@ -182,58 +171,80 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     holds.set(kind, reason);
     return reason;
   };
-  function importReferences(state: State, references: NonNullable<State['references']>) {
-    if (!catalog) return;
-    const pending = new Set(pendingBio().map(row => row.person));
-    for (const row of references.revisions) {
-      const person = row.id && references.people?.[row.id];
-      if (person) {
-        if (pending.has(row.id!)) {
-          const prior = state.references?.revisions.find(revision => revision.id === row.id);
-          if (prior) row.hash = prior.hash;
-          references.people![row.id!] = state.references!.people![row.id!];
-          continue;
-        }
-        const id = row.id!;
-        const current = catalog.get('person', id);
-        const baseline = state.references?.people?.[id];
-        catalog.put('person', id, 'observation:' + row.hash, 'obsidian', current && baseline ? observePerson(current, baseline, person) : person);
-        continue;
-      }
-      const name = posix.basename(row.path, '.md');
-      catalog.put('context', row.id ?? name, 'observation:' + row.hash, 'obsidian', { name, color: references.colors[name] });
+  function importReferences(state: State, evidence: NonNullable<State['references']>) {
+    if (!catalog) {
+      persistence.recordReferenceChange(state.references, evidence);
+      return evidence;
     }
+    const pending = new Set(pendingBios().map(row => row.person));
+    const previous = state.references;
+    const people = { ...evidence.people };
+    const revisions = evidence.revisions.map(row => {
+      const person = row.id && evidence.people?.[row.id];
+      if (!person) {
+        const name = posix.basename(row.path, '.md');
+        const observed = observeContext({ name, color: evidence.colors[name] });
+        catalog.put('context', row.id ?? name, 'observation:' + row.hash, 'obsidian', observed);
+        return row;
+      }
+      const id = row.id!;
+      const baseline = previous?.people?.[id];
+      if (pending.has(id)) {
+        const revision = previous?.revisions.find(revision => revision.id === id);
+        if (!baseline || !revision) throw new CohortHold('receipt');
+        people[id] = baseline;
+        return revision;
+      }
+      const current = catalog.get('person', id);
+      catalog.put('person', id, 'observation:' + row.hash, 'obsidian', current && baseline ? observePerson(current, baseline, person) : person);
+      return row;
+    });
+    const directory = evidence.directory.map(row => pending.has(row.id)
+      ? previous?.directory.find(person => person.id === row.id) ?? row : row);
+    return { ...evidence, revisions, people, directory };
+  }
+
+  function compensateBio(row: BioDelivery) {
+    const request = 'bio:' + row.operation;
+    const before = catalog!.beforeLatestBioChange(row.person, request);
+    const current = catalog!.get('person', row.person);
+    if (before && current?.bio === row.attempt.patch.bio)
+      catalog!.put('person', row.person, request + ':refused', 'gtd', { ...current, bio: before.bio });
   }
 
   async function settleBio(row: BioDelivery, signal: AbortSignal, recover: boolean) {
     const path = vault.pathsByPerson.get(row.person)!;
-    const attempt = JSON.parse(row.attempt) as FieldAttempt & { patch: { type: 'bio'; bio: string } };
+    const attempt = row.attempt;
     const getReceipt = () => vault.note(path, signal, { operationId: attempt.operationId });
-    await vault.identity(signal);
-    const confirmPerson = async () => {
-      const checked = await vault.note(path, signal, { personBio: true });
-      if (checked.properties.id !== row.person) throw new CohortHold('binding');
-      return checked;
-    };
-    if (!recover) {
-      const result = await vault.fieldSave(path, attempt.expectedHash, attempt.operationId, attempt.patch, signal);
-      if (result.operationId !== attempt.operationId) throw new CohortHold('receipt');
-      if (result.outcome === 'not_saved') { setBioDelivery(row.operation, 'refused'); return; }
+    function refuseBio() {
+      transaction(() => {
+        compensateBio(row);
+        catalog!.setBioState(row.operation, 'refused');
+      }).immediate();
     }
+    async function publish(replay: boolean) {
+      const result = await vault.fieldSave(path, attempt.expectedHash, attempt.operationId, attempt.patch, signal, replay);
+      if (result.operationId !== attempt.operationId) throw new CohortHold('receipt');
+      return result.outcome;
+    }
+    await vault.identity(signal);
+    if (!recover && await publish(false) === 'not_saved') { refuseBio(); return; }
     let receipt = await getReceipt();
     if (recover && receipt.receipt === null) {
-      if ((await confirmPerson()).hash !== attempt.expectedHash) throw new CohortHold('receipt');
-      await vault.fieldSave(path, attempt.expectedHash, attempt.operationId, attempt.patch, signal, true);
+      const checked = await vault.note(path, signal, { personBio: true });
+      if (checked.properties.id !== row.person) throw new CohortHold('binding');
+      if (checked.hash !== attempt.expectedHash) throw new CohortHold('receipt');
+      if (await publish(true) === 'not_saved') { refuseBio(); return; }
       receipt = await getReceipt();
     }
     if (receipt.properties.id !== row.person) throw new CohortHold('binding');
     const outcome = checkedSaveOutcome(attempt.expectedHash, receipt);
-    if (outcome.state === 'refused') { setBioDelivery(row.operation, 'refused'); return; }
+    if (outcome.state === 'refused' && receipt.receiptHash === attempt.savedHash) { refuseBio(); return; }
     if (outcome.state !== 'saved' || outcome.hash !== attempt.savedHash) throw new CohortHold('receipt');
     await vault.identity(signal);
     transaction(() => {
       projectOwner.confirmBio(row.person, outcome.hash, attempt.patch.bio);
-      setBioDelivery(row.operation, 'applied');
+      catalog!.setBioState(row.operation, 'applied');
     }).immediate();
   }
   function makeOwner(kind: ActionTarget['kind']) {
@@ -255,7 +266,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     }
     const observe = transaction((state: State, evidence: Awaited<ReturnType<typeof inspect>>) => {
       if (evidence.hash === state.heldHash) throw new CohortHold('observation');
-      const references = kind === 'project' && parsed.people && (digest(state.references?.revisions ?? null) !== digest(evidence.references.revisions) ||
+      const incomingReferences = kind === 'project' && parsed.people && (digest(state.references?.revisions ?? null) !== digest(evidence.references.revisions) ||
         catalog && !state.references?.people)
         ? evidence.references : undefined;
       const inventory = evidence.ownedInventory;
@@ -277,10 +288,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         // Older disposable checkpoints lacked a proved correspondence baseline.
         if (evidence.correspondence && !state.baseline.correspondence &&
             !sameConversations(state.conversations ?? [], evidence.correspondence.rows)) throw new CohortHold('receipt');
-        if (references) {
-          importReferences(state, references);
-          if (!catalog) persistence.recordReferenceChange(state.references, references);
-        }
+        const references = incomingReferences && importReferences(state, incomingReferences);
         importCatalog();
         if (references || evidence.ownedInventory || evidence.correspondence && !state.baseline.correspondence)
           put({ ...state, references: references ?? state.references, inventory: undefined, observedAt: inventory?.observedAt ?? state.observedAt,
@@ -294,10 +302,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         actions: evidence.actions, baseline: state.baseline?.actions });
       const accepted = result.status === 'committed' || result.status === 'unchanged';
       if (accepted && !result.baseline) throw new Error('Missing observation binding.');
-      if (accepted && references) {
-        importReferences(state, references);
-        if (!catalog) persistence.recordReferenceChange(state.references, references);
-      }
+      const references = accepted && incomingReferences && importReferences(state, incomingReferences);
       if (accepted) importCatalog();
       const previousRoles = rolesAt(state.roleTable);
       const roles = accepted && evidence.roleTable !== undefined
@@ -800,22 +805,39 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
   async function confirmCreation(row: Creation, signal: AbortSignal, recover: boolean) {
     await vault.identity(signal);
-    if (!recover) {
-      const result = await vault.create(row.path, row.operation, row.text, signal);
-      if (result.operationId !== row.operation) throw new CohortHold('receipt');
-      if (result.outcome === 'not_saved') { saveCreation({ ...row, state: 'refused' }); return; }
-    } else {
+    const readReceipt = () => vault.noteSaveReceipt(row.path, row.operation, signal);
+    let receipt = recover ? await readReceipt() : null;
+    if (!receipt) {
       const checked = await inspect(projectState().path, signal, 'project', row.path);
-      if (!checked.paths.includes(row.path)) {
-        if (checked.destinationOccupied || !checked.folders.includes(posix.dirname(row.path))) throw new CohortHold('binding');
-        await vault.create(row.path, row.operation, row.text, signal, true);
+      if (checked.destinationOccupied || !checked.folders.includes(posix.dirname(row.path)) ||
+          checked.paths.length >= cohortNoteLimit) throw new CohortHold('binding');
+      if (await creationReferenceConflict(row.path, signal)) throw new CohortHold('binding');
+      const result = await vault.create(row.path, row.operation, row.text, signal, recover);
+      if (result.operationId !== row.operation) throw new CohortHold('receipt');
+      if (result.outcome === 'not_saved') {
+        catalog!.refuseCreation.immediate(row);
+        return;
       }
+      receipt = await readReceipt();
     }
-    const proof = await vault.note(row.path, signal, { operationId: row.operation });
-    if (proof.properties.id !== row.id || proof.receiptPreviousHash !== null || proof.receiptHash !== row.hash ||
-        proof.receipt !== 'saved_locally_pending_sync') throw new CohortHold('receipt');
+    if (receipt?.previousHash !== null || receipt.hash !== row.hash) throw new CohortHold('receipt');
+    if (receipt.outcome === 'not_saved') {
+      catalog!.refuseCreation.immediate(row);
+      return;
+    }
+    if (receipt.outcome !== 'saved_locally_pending_sync') throw new CohortHold('receipt');
+    const checked = await inspect(projectState().path, signal);
+    if (!checked.paths.includes(row.path) || (await vault.note(row.path, signal)).properties.id !== row.id)
+      throw new CohortHold('binding');
+    if (await creationReferenceConflict(row.path, signal)) throw new CohortHold('binding');
+    catalog!.saveCreation({ ...row, state: 'applied' });
+  }
+
+  async function creationReferenceConflict(path: string, signal: AbortSignal) {
+    const { refs, warnings } = await readThreadReferences(bb.sdk, parsed.vaultId, signal, false);
+    if (warnings.length) throw new CohortHold('binding');
     await vault.identity(signal);
-    saveCreation({ ...row, state: 'applied' });
+    return refs.some(ref => pathKey(ref.id) === pathKey(path));
   }
 
   async function syncAll(signal: AbortSignal) {
@@ -824,17 +846,17 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     if (activation !== 'ready') return activation;
     if (areaOwner && !activeBefore) { holds.clear(); return 'ready'; }
     let auxiliaryHold: HoldReason | undefined;
-    for (const row of creations().filter(row => row.state === 'pending')) {
+    for (const row of liveCreations().filter(row => row.state === 'pending')) {
       try { await confirmCreation(row, signal, true); }
       catch (error) { auxiliaryHold = hold(error); }
     }
-    for (const row of pendingBio()) {
+    for (const row of pendingBios()) {
       try { await settleBio(row, signal, true); }
       catch (error) { auxiliaryHold = hold(error); }
     }
     const project = await projectOwner.trySync(signal);
     if (project === 'ready') {
-      for (const row of creations().filter(row => row.state === 'applied')) {
+      for (const row of liveCreations().filter(row => row.state === 'applied')) {
         try {
           const { hash, values } = await vault.observeCreatedProject(row.path, row.id, signal);
           signal.throwIfAborted();
@@ -848,8 +870,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   }
 
   function route(target: ActionTarget, surface: Surface) {
-    if (target.kind === 'project' && target.source === parsed.vaultId &&
-        creations().some(row => row.id === target.id || row.path === target.id))
+    if (searchCreatedProject(target))
       return surface === 'reference' ? 'owned' : 'fenced';
     const knownAlias = target.kind === 'project' && target.source === parsed.vaultId &&
       (projectState().path === target.id || projectState().aliases?.includes(target.id));
@@ -866,12 +887,6 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       case 'legacy-write': return 'fenced';
     }
   }
-  function projectReview(planId: string): ProjectReview | undefined {
-    if (!catalog) return;
-    const row = db.prepare<[string], { review: string }>('SELECT review FROM gtd_cohort_catalog_reviews WHERE id = ?').get(planId);
-    return row && JSON.parse(row.review);
-  }
-
   async function proposeProject(id: string, command: ProjectCommand, signal: AbortSignal): Promise<ProjectReview | undefined> {
     const state = projectState();
     const before = currentProject();
@@ -907,7 +922,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   async function verifyMoveReferences(state: State, destination: string, signal: AbortSignal) {
     const { refs, warnings } = await readThreadReferences(bb.sdk, parsed.vaultId, signal, false);
     const reviewed = destination === project.path || state.aliases?.includes(destination);
-    if (warnings.length || !reviewed && refs.some(ref => ref.id === destination)) throw new CohortHold('move');
+    if (warnings.length || !reviewed && refs.some(ref => pathKey(ref.id) === pathKey(destination))) throw new CohortHold('move');
     await vault.identity(signal);
   }
 
@@ -915,7 +930,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     const blocked = { state: 'blocked' as const, id };
     if (!catalog || !isActive()) return blocked;
     try {
-      const plan = planId && projectReview(planId);
+      const plan = planId && catalog?.review(planId);
       const request = 'catalog:' + (planId ?? randomUUID());
       const previous = planId && find(request);
       const pending = projectOwner.ledger.pending();
@@ -959,7 +974,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     createProject: (area, title, operationId, signal) => serialize(async () => {
       if (!catalog || ![parsed.area.id, parsed.area.path].includes(area) || !isActive()) return { state: 'blocked' };
       const path = posix.join(projectFolder, title + '.md');
-      let row = creations().find(row => row.operation === operationId);
+      let row = catalog.creation(operationId);
       try {
         await vault.identity(signal);
         if (row) {
@@ -967,12 +982,13 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           if (row.state === 'pending') await confirmCreation(row, signal, true);
         } else {
           const reserved = [project.path, project.renameTo, projectState().path, ...(projectState().aliases ?? []),
-            ...creations().map(row => row.path)];
+            ...liveCreations().map(row => row.path)];
           if (reserved.some(value => pathKey(value) === pathKey(path))) return { state: 'exists' };
           if (await projectOwner.trySync(signal) !== 'ready') return { state: 'blocked' };
           const observed = await inspect(projectState().path, signal, 'project', path);
           if (observed.destinationOccupied) return { state: 'exists' };
-          if (observed.paths.length >= 200 || !observed.folders.includes(projectFolder)) return { state: 'blocked' };
+          if (observed.paths.length >= cohortNoteLimit || !observed.folders.includes(projectFolder)) return { state: 'blocked' };
+          if (await creationReferenceConflict(path, signal)) return { state: 'exists' };
           const id = 'project-' + randomUUID();
           const text = `---
 id: ${id}
@@ -990,15 +1006,15 @@ ${relationshipTable}
           signal.throwIfAborted();
           transaction(() => {
             catalog.put('project', id, 'create:' + operationId, 'gtd', { title, status: 'active', areaIds: [parsed.area.id], deferUntil: null });
-            saveCreation(creation);
+            catalog.saveCreation(creation);
           }).immediate();
           await confirmCreation(creation, signal, false);
         }
-        const state = creations().find(row => row.operation === operationId)?.state;
+        const state = catalog.creation(operationId)?.state;
         return state === 'applied' ? { state: 'created', id: path } : state === 'refused' ? { state: 'blocked' } : { state: 'uncertain' };
       } catch (error) {
         hold(error);
-        return { state: creations().some(row => row.operation === operationId) ? 'uncertain' : 'blocked' };
+        return { state: catalog.creation(operationId) ? 'uncertain' : 'blocked' };
       }
     }),
     updateProject: (id, edit, signal) => serialize(() => updateProject(id, edit, signal)),
@@ -1012,17 +1028,12 @@ ${relationshipTable}
         if (isDeepStrictEqual(before, after)) return { state: 'already_complete', id };
         const planId = randomUUID();
         signal.throwIfAborted();
-        transaction(() => {
-          db.prepare(`DELETE FROM gtd_cohort_catalog_reviews WHERE json_extract(review, '$.expires') < ? AND NOT EXISTS (
-            SELECT 1 FROM gtd_cohort_requests WHERE id = 'catalog:' || gtd_cohort_catalog_reviews.id
-          )`).run(Date.now());
-          db.prepare('INSERT INTO gtd_cohort_catalog_reviews VALUES (?, ?)').run(planId, JSON.stringify(plan));
-        }).immediate();
+        catalog.saveReview.immediate(planId, plan, Date.now());
         return { state: 'prepared', id, destination, planId, next: { tool: 'gtd_apply_project_change', input: { planId } } };
       } catch (error) { hold(error); return blocked; }
     }),
     applyProject: (planId, signal) => serialize(async () => {
-      const plan = projectReview(planId);
+      const plan = catalog?.review(planId);
       if (plan) {
         await vault.identity(signal);
         return updateProject(plan.id, plan.command, signal, planId);
@@ -1032,10 +1043,10 @@ ${relationshipTable}
       const request = 'catalog:' + planId;
       const row = find(request);
       if (!row) {
-        const plan = projectReview(planId);
+        const plan = catalog?.review(planId);
         if (plan) {
           await vault.identity(signal);
-          return { state: 'blocked', id: plan.id, planId };
+          return { state: plan.expires > Date.now() ? 'prepared' : 'blocked', id: plan.id, planId };
         }
         return;
       }
@@ -1066,10 +1077,10 @@ ${relationshipTable}
       return { values, hash: revision.hash };
     },
     async inspectBio(path, draftId, operationId, bio, signal) {
-      const row = readBioDelivery(operationId);
+      const row = catalog?.bioDelivery(operationId);
       if (!row) return;
       await vault.identity(signal);
-      const prior = JSON.parse(row.attempt) as FieldAttempt & { draftId?: string };
+      const prior = row.attempt;
       if (vault.peopleByPath.get(path) !== row.person || prior.draftId !== draftId || prior.patch.type !== 'bio' || prior.patch.bio !== bio)
         return { operationId, outcome: 'not_saved' };
       return { operationId, outcome: row.state === 'applied' ? 'saved_locally_pending_sync' : row.state === 'refused' ? 'not_saved' : 'uncertain' };
@@ -1078,16 +1089,16 @@ ${relationshipTable}
       const notSaved = { operationId, outcome: 'not_saved' as const };
       if (!catalog || !vault.peopleByPath.has(path)) return notSaved;
       const person = vault.peopleByPath.get(path)!;
-      let row = readBioDelivery(operationId);
+      let row = catalog.bioDelivery(operationId);
       let recover = true;
       try {
         await vault.identity(signal);
         if (row) {
-          const prior = JSON.parse(row.attempt) as FieldAttempt;
-          if (row.person !== person || prior.expectedHash !== expectedHash || prior.patch.type !== 'bio' || prior.patch.bio !== bio)
+          const prior = row.attempt;
+          if (row.person !== person || prior.draftId !== draftId || prior.expectedHash !== expectedHash || prior.patch.type !== 'bio' || prior.patch.bio !== bio)
             return notSaved;
         } else {
-          if (!isActive() || pendingBio().some(row => row.person === person) || await projectOwner.trySync(signal) !== 'ready')
+          if (!isActive() || pendingBios().some(row => row.person === person) || await projectOwner.trySync(signal) !== 'ready')
             return notSaved;
           const checked = projectState().references?.revisions.find(row => row.id === person);
           const current = catalog.get('person', person);
@@ -1097,20 +1108,20 @@ ${relationshipTable}
           await vault.identity(signal);
           signal.throwIfAborted();
           const state = savedHash === expectedHash ? 'applied' : 'pending';
-          const attempt = JSON.stringify({ operationId, expectedHash, savedHash, patch, draftId });
+          const attempt = { operationId, expectedHash, savedHash, patch, draftId };
           row = { operation: operationId, person, state, attempt };
           transaction(() => {
             catalog.put('person', person, 'bio:' + operationId, 'gtd', { ...current, bio });
-            db.prepare('INSERT INTO gtd_cohort_bio_delivery VALUES (?, ?, ?, ?)').run(operationId, person, state, attempt);
+            catalog.insertBio({ operation: operationId, person, state, attempt });
           }).immediate();
           recover = false;
         }
         if (row.state === 'pending') await settleBio(row, signal, recover);
-        const state = readBioDelivery(operationId)?.state;
+        const state = catalog.bioDelivery(operationId)?.state;
         return { operationId, outcome: state === 'applied' ? 'saved_locally_pending_sync' : state === 'refused' ? 'not_saved' : 'uncertain' };
       } catch (error) {
         hold(error);
-        return readBioDelivery(operationId) ? { operationId, outcome: 'uncertain' } : notSaved;
+        return catalog.bioDelivery(operationId) ? { operationId, outcome: 'uncertain' } : notSaved;
       }
     }),
     async readInventory(signal) {
@@ -1121,13 +1132,14 @@ ${relationshipTable}
       const values = currentProject();
       const area = catalog?.get('area', parsed.area.id);
       if (!isActive() || !observedAt || !values || !area) throw new CohortHold('binding');
-      const warnings = currentHold() || state.move || creations().some(row => row.state !== 'applied') ? ['source_partial' as const] : [];
+      const createdProjects = liveCreations();
+      const warnings = currentHold() || state.move || createdProjects.some(row => row.state === 'pending') ? ['source_partial' as const] : [];
       const coverage = { complete: !warnings.length, warnings };
       return {
         projects: { source: inventorySource(source, parsed.root, parsed.projectsFolder, observedAt), ...coverage, projects: [{
           id: state.path, title: values.title, status: values.status,
           ...(values.areaIds.includes(parsed.area.id) && { areaId: parsed.area.path }),
-        }, ...creations().map(row => {
+        }, ...createdProjects.map(row => {
           const created = catalog!.get('project', row.id)!;
           return { id: row.path, title: created.title, status: created.status,
             ...(created.areaIds.includes(parsed.area.id) && { areaId: parsed.area.path }) };
@@ -1216,15 +1228,17 @@ ${relationshipTable}
       if (state.baseline && state.path === path && properties.id === project.id && properties.area === parsed.area.id &&
           notes.has(parsed.area.path)) return parsed.area.path;
     },
-    async resolve(target: ActionTarget, signal: AbortSignal) {
+    async resolve(target, signal, storedThreadLink) {
       const ownership = route(target, 'reference');
       if (ownership === 'legacy') return undefined;
       if (ownership === 'fenced') throw new CohortHold('binding');
       await vault.identity(signal);
       const state = projectState();
-      const created = target.kind === 'project' && creations().find(row => row.id === target.id || row.path === target.id);
+      const created = searchCreatedProject(target);
       if (created) {
-        if (created.state !== 'applied') throw new CohortHold('binding');
+        // New associations store the stable ID. A late path-only link
+        // cannot establish continuity with a newly allocated identity.
+        if (created.state !== 'applied' || storedThreadLink && target.id !== created.id) throw new CohortHold('binding');
         const proof = await vault.note(created.path, signal);
         if (proof.properties.id !== created.id) throw new CohortHold('binding');
         return { id: created.path, title: catalog!.get('project', created.id)!.title, stableId: created.id };
@@ -1240,7 +1254,7 @@ ${relationshipTable}
     request: find,
     ownerId: target => ownerFor(target).id,
     status: () => ({ generation, source: parsed.vaultId, projectId: project.id, path: projectState().path, areaId: parsed.area.id,
-      observation: projectState().observation, active: isActive(), pending: persistence.pending() || pendingBio().length > 0 || creations().some(row => row.state === 'pending'), hold: currentHold() ?? null }),
+      observation: projectState().observation, active: isActive(), pending: persistence.pending() || pendingBios().length > 0 || liveCreations().some(row => row.state === 'pending'), hold: currentHold() ?? null }),
     sync: (signal: AbortSignal) => serialize(() => syncAll(signal)),
     rename: signal => serialize(async () => {
       if (await activate(signal) !== 'ready') return false;

@@ -131,6 +131,10 @@ export const rpcContract = defineRpcContract({
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
       receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional(), bio: z.string().max(4096).optional() }).strict(),
   },
+  noteSaveReceipt: {
+    input: noteInput.extend({ operationId }),
+    output: z.strictObject({ outcome, hash, previousHash: hash.nullable() }).nullable(),
+  },
   gtdVaultStatus: { input: vault, output: inventorySource },
   previewOwnedFields: { input: ownedFieldPatch, output: z.object({ hash }).strict() },
   writeOwnedProjectFields: { input: projectFields, output: sectionResult },

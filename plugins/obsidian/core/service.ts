@@ -631,6 +631,22 @@ export class Obsidian {
     return { ...result, target, status: 'resolved' as const };
   }
 
+  private async exactSaveReceipt(vaultId: string, path: string, operationId: string, revision: number) {
+    const receipts = await this.files.receipts({ mirrorId: vaultId, revision, operationId, path, limit: 1 });
+    return receipts.find((row): row is Extract<Receipt, { kind: 'save' }> =>
+      row.kind === 'save' && row.mirrorId === vaultId && row.path === path && row.operationId === operationId);
+  }
+
+  async noteSaveReceipt({ vaultId, path, operationId }: { vaultId: string; path: string; operationId: string }, signal?: AbortSignal) {
+    validPath(path);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    const { revision } = await this.source(vaultId);
+    const receipt = await this.exactSaveReceipt(vaultId, path, operationId, revision);
+    this.check(vaultId, revision);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    return receipt ? { outcome: receipt.outcome, hash: receipt.hash, previousHash: receipt.previousHash } : null;
+  }
+
   async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true;
     requiredSection?: string; personBio?: true }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
@@ -644,8 +660,7 @@ export class Obsidian {
     }
     const parsed = this.parser.frontmatter(note.text);
     if (parsed.warnings.length) throw new VaultError('properties_unsupported');
-    const receipt = input.operationId ? (await this.files.receipts({ mirrorId: input.vaultId, revision,
-      operationId: input.operationId, path: input.path, limit: 1 })).find(row => row.kind === 'save') : undefined;
+    const receipt = input.operationId ? await this.exactSaveReceipt(input.vaultId, input.path, input.operationId, revision) : undefined;
     const section = input.requiredSection === undefined ? undefined : noteSection(this.parser, note.text, input.requiredSection);
     if (section && (!note.complete || !section.range || section.text.length > 16000 ||
         !noteSection(this.parser, note.text, input.requiredSection!, 2).range)) throw new VaultError('invalid_section');

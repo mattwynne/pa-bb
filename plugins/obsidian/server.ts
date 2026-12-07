@@ -173,6 +173,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       }, context);
     },
+    noteSaveReceipt(input, context) {
+      gtdOnly(context);
+      return evidence(() => service.noteSaveReceipt(input, context.experimental_signal), context);
+    },
     gtdVaultStatus({ vaultId }, context) {
       gtdOnly(context);
       return evidence(() => service.vaultStatus(vaultId, context.experimental_signal), context);
