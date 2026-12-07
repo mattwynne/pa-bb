@@ -169,7 +169,8 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
   private generation = 0;
 
   constructor(private sdk: BbPluginApi['sdk'], private config: { vaultId: string; folder: string; root?: string; areasFolder?: string },
-    private evidence?: ProjectEvidence) {}
+    private evidence?: ProjectEvidence,
+    private boundArea?: (path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>) => string | undefined) {}
 
   invalidate() { this.generation++; }
 
@@ -508,7 +509,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
         ...(projects ? {} : { folders: [areaFolder] }),
         metadataFolders: projects ? [...new Set([projectFolder, areaFolder])] : [areaFolder],
         metadataDepth: projects ? 2 : 1,
-        fields: projects ? ['area'] : [],
+        fields: projects ? this.boundArea ? ['area', 'id'] : ['area'] : [],
         ...(correlationId ? { correlationId } : {}),
       }, signal);
       this.checkGeneration(generation, signal);
@@ -542,7 +543,8 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
             if (malformed && badProjects.length < 12) badProjects.push(path);
           } else if (project) {
             if (this.config.areasFolder && !projectWarnings.has('source_partial') && !projectWarnings.has('duplicate_id')) {
-              const ids = [...new Set(resolveAreaDeclaration(resolveArea, properties.area, path))];
+              const bound = this.boundArea?.(path, properties, notes);
+              const ids = bound ? [bound] : [...new Set(resolveAreaDeclaration(resolveArea, properties.area, path))];
               if (ids[0]) project.areaId = ids[0];
               if (ids.length > 1) project.areaIds = ids;
             }

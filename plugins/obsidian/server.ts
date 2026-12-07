@@ -1,7 +1,8 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { dirname, join } from 'node:path';
+import { z } from 'zod';
 import { ManagedDesktop } from './adapters/desktop-install.ts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { rpcContract, tools } from './contract.ts';
 import { Obsidian } from './core/service.ts';
 import { VaultError } from './core/ports.ts';
@@ -39,9 +40,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   const service: Obsidian = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
   const admission = new Admission();
   const applyNoteChange = noteChanges(bb, service);
-  // Sync conflicts resolve themselves: notes are merged, other files keep their newest version.
+  // The disposable cohort holds conflicts for explicit resolution.
+  let disposableMirror: string | undefined;
+  const cohort = process.env.PA_GTD_DISPOSABLE_COHORT;
+  if (cohort && cohort.length <= 16000) {
+    try {
+      disposableMirror = z.object({ vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/), generation: z.uuidv4(),
+        fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).parse(JSON.parse(cohort)).vaultId;
+    } catch { diagnose('state', 'unknown'); }
+  }
+  const sweepTargets = () => icloud.conflictAccess().targets.filter(target => target.mirrorId !== disposableMirror);
   const sweepStop = new AbortController();
-  const sweeper = new ConflictSweeper(icloud, () => icloud.conflictAccess().targets, dependencies?.merge ?? agentMerge(bb), (outcome, kind) => {
+  const sweeper = new ConflictSweeper(icloud, sweepTargets, dependencies?.merge ?? agentMerge(bb), (outcome, kind) => {
     const safe = /^[a-z_]{1,32}$/.test(outcome) ? outcome : 'unknown';
     if (['merged', 'kept_local', 'kept_icloud', 'kept_newest'].includes(safe)) bb.log.info(`Obsidian conflict_sweep ${safe} kind=${kind}`);
     else if (safe !== 'gone') bb.log.warn(`Obsidian conflict_sweep ${safe} kind=${kind}`);
@@ -105,7 +115,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     mirrorScanFinished({ mirrorId }, { experimental_caller: caller }) {
       if (caller.kind !== 'plugin' || caller.pluginId !== 'icloud')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only the iCloud plugin reports finished scans.' });
-      if (!sweepStop.signal.aborted && icloud.conflictAccess().targets.some(target => target.mirrorId === mirrorId)) void sweeps.request();
+      if (!sweepStop.signal.aborted && sweepTargets().some(target => target.mirrorId === mirrorId)) void sweeps.request();
       return null;
     },
     mirrorCloudWriteReady({ mirrorId }, { experimental_caller: caller }) {
@@ -136,7 +146,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       });
     },
     noteEvidence(input, context) {
-      if (input.requireUnconflicted) gtdOnly(context);
+      if (input.requireUnconflicted || input.requiredSection !== undefined) gtdOnly(context);
       return evidence(async () => {
         try {
           return await service.noteEvidence(input, context.experimental_signal);
@@ -147,6 +157,15 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           }
           throw error;
         }
+      }, context);
+    },
+    gtdCohortIdentity({ vaultId, root }, context) {
+      gtdOnly(context);
+      return evidence(async () => {
+        const grant = await service.backupVaultDirectory(vaultId, root, context.experimental_signal);
+        const pending = bb.storage.database().prepare('SELECT 1 FROM note_change_requests WHERE outcome IS NULL LIMIT 1');
+        return { fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'),
+          legacyPending: !!pending.get() };
       }, context);
     },
     inboxZeroReadNote(input, context) {

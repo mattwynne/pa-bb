@@ -2269,3 +2269,76 @@ test('older failed correspondence can recover by exact link read-back without re
   await until(() => view().conversations[0]?.status === 'done');
   assert.deepEqual(operationNames(f), ['addCorrespondence', 'addAction', 'archive']);
 });
+
+test('authoritative GTD action and save-before-archive approval through iCloud sync', {
+  skip: process.env.PA_TEST_REVIEW_SYNC !== '1', timeout: 60_000,
+}, async t => {
+  const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
+  const f = fixture();
+  const vault = await reviewSyncFixture(t, project, f.messages[0].url, { areaId: area.id, cohort: true });
+  const seeded = await vault.syncCohort();
+  assert.equal(seeded.exitCode, 0, seeded.stdout);
+  const human = vault.note.replace('Buy paint', 'Buy a roller');
+  await vault.writeReplica(human);
+  await vault.scanAgain();
+  assert.equal((await vault.syncCohort()).exitCode, 0);
+  assert.deepEqual(await vault.gtd('readNextAction', { source: project.source, id: project.id }),
+    { text: 'Buy a roller [[Contexts/Errands]]' });
+
+  let withhold = true;
+  vault.hooks.beforeCohortIdentity = () => {
+    if (withhold && vault.cohortPending()) throw new Error('Synthetic outage after GTD commit');
+  };
+  const delivered = new Map();
+  for (const method of ['addAction', 'changeAction']) f.extra[method] = async input => {
+    delivered.set(method, input);
+    f.operations.push([method, input]);
+    return vault.gtd(method, input);
+  };
+  f.extra.mutationOutcome = input => vault.gtd('mutationOutcome', input);
+  const cc = ['coordinator@example.org'];
+  const envelope = { mode: 'explicit_cc', from: 'organizer@example.org', to: [f.outcomes.sender], cc };
+  const receipt = f.original('Mdraft');
+  f.extra.prepareReplyDraft = () => ({ state: 'ready', envelope, proof: digest(envelope) });
+  f.extra.saveReplyDraft = input => {
+    f.operations.push(['saveReplyDraft', input]);
+    f.messages.push({ ...receipt, text: draft.body });
+    return 'accepted';
+  };
+  f.extra.inspectReplyDraft = () => ({ state: 'confirmed', draft: { emailId: 'Mdraft', threadId: 'T1', url: receipt.url } });
+  const source = await f.review.readMail(target);
+  const rows = await f.review.prepare(target, source, card([{ ...action, context: 'Errands' }, { ...draft, cc, archiveAfterGtd: 'applied' }]));
+  const approval = randomUUID();
+  let progress;
+  const run = () => f.review.execute(target, source, rows, new AbortController().signal, undefined, undefined, undefined,
+    { approval, resume: progress, checkpoint: next => { progress = structuredClone(next); } });
+  assert.deepEqual(await run(), { retry: true });
+  await vault.drain();
+  const { requestId } = delivered.get('addAction');
+  assert.equal(await vault.gtd('mutationCommitState', { requestId }), 'committed');
+  assert.equal(await vault.gtd('mutationOutcome', { requestId }), 'pending');
+  assert.deepEqual(await run(), { retry: true });
+  assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction']);
+  assert.equal(await vault.canonical(), human);
+  assert.equal(await vault.gtd('addAction', delivered.get('addAction')), 'accepted');
+
+  withhold = false;
+  vault.retry();
+  await vault.drain();
+  assert.equal(await vault.gtd('mutationOutcome', { requestId }), 'applied');
+  assert.equal(await vault.gtd('mutationOutcome', { requestId: delivered.get('changeAction').requestId }), 'applied');
+  assert.equal((await run()).result.archiveState, 'confirmed');
+  assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction', 'archive']);
+  const saved = await vault.canonical();
+  assert.match(saved, /\[\/\] Confirm arrival and loading entrance/);
+  assert.match(saved, /\[ \] Buy a roller/);
+  assert.match(saved, /Keep this paragraph/);
+  await vault.scanAgain();
+  assert.equal(await vault.readReplica(), saved);
+  const conflict = saved.replace('Buy a roller', 'Buy a brush');
+  await vault.writeConflict(conflict);
+  const held = await vault.syncCohort();
+  assert.equal(JSON.parse(held.stdout).state, 'conflict');
+  assert.equal(await vault.canonical(), saved);
+  assert.equal(await vault.readConflict(), conflict);
+});

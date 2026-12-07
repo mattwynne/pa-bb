@@ -595,7 +595,8 @@ export class Obsidian {
     return { ...result, target, status: 'resolved' as const };
   }
 
-  async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true }, signal?: AbortSignal) {
+  async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true;
+    requiredSection?: string }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
     const { note, revision } = await this.note(input.vaultId, input.path);
     if (input.requireUnconflicted) {
@@ -609,8 +610,12 @@ export class Obsidian {
     if (parsed.warnings.length) throw new VaultError('properties_unsupported');
     const receipt = input.operationId ? (await this.files.receipts({ mirrorId: input.vaultId, revision,
       operationId: input.operationId, path: input.path, limit: 1 })).find(row => row.kind === 'save') : undefined;
+    const section = input.requiredSection === undefined ? undefined : noteSection(this.parser, note.text, input.requiredSection);
+    if (section && (!note.complete || !section.range || section.text.length > 16000 ||
+        !noteSection(this.parser, note.text, input.requiredSection!, 2).range)) throw new VaultError('invalid_section');
     this.check(input.vaultId, revision);
     return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null,
+      ...(section && { section: section.text }),
       ...(receipt && input.includeReceiptHash ? { receiptHash: receipt.hash, receiptPreviousHash: receipt.previousHash } : {}) };
   }
 

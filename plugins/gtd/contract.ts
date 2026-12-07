@@ -221,6 +221,7 @@ export const rpcContract = defineRpcContract({
   addAction: { input: addActionCommand, output: mutationAcceptance },
   changeAction: { input: changeActionCommand, output: mutationAcceptance },
   mutationOutcome: { input: mutationRequest, output: mutationOutcome },
+  mutationCommitState: { input: mutationRequest, output: z.enum(['committed', 'not_found']) },
   listActions: { input: actionTarget, output: z.array(z.strictObject({ text: standardText, status: actionStatus })) },
   browseActions: { input: z.null(), output: z.object({
     source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(),

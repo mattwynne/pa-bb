@@ -373,5 +373,77 @@ process.exitCode = result.status ?? 1;
     await tool('update_properties', { path: longPath, expectedHash: await readLong(applied), set: { status: 'retry' } }, 'busy');
     assert.deepEqual(await readFile(longFile), Buffer.from(applied));
   }
+  if (process.env.PA_GTD_TEST_NATIVE === '1') {
+    const life = root;
+    await Promise.all(['Projects', 'Areas', 'Contexts'].map(folder => mkdir(join(life, folder), { recursive: true })));
+    const projectId = 'project-' + randomUUID();
+    const areaId = 'area-' + randomUUID();
+    const generation = randomUUID();
+    const projectPath = 'Projects/Paint.md';
+    const destination = 'Projects/Paint the studio.md';
+    const fixtures: Record<string, string> = {
+      [projectPath]: `---\nid: ${projectId}\narea: ${areaId}\n---\n\n## TODO\n\n- [ ] Buy paint [[Contexts/Errands]]\n\n## Notes\n\nKeep this paragraph.\n`,
+      'Areas/Studio.md': `---\nid: ${areaId}\n---\n`,
+      'Contexts/Errands.md': '# Errands\n',
+      'GTD disposable cohort.md': `---\ngtd-cohort-generation: ${generation}\n---\n`,
+      'Referring note.md': '[[Projects/Paint]]\n',
+    };
+    await Promise.all(Object.entries(fixtures).map(([path, text]) => writeFile(join(root, path), text)));
+    await assert.rejects(harness.behavior.callRpc('gtdCohortIdentity', { vaultId: id, root: '' }, caller), /Only GTD/);
+    const { fingerprint, legacyPending } = await harness.behavior.callRpc('gtdCohortIdentity', { vaultId: id, root: '' }, gtd) as
+      { fingerprint: string; legacyPending: boolean };
+    assert.equal(legacyPending, false);
+    const bind = (path: string) => ({ path, hash: digest(fixtures[path]) });
+    const gtdModule = '../../gtd/server.ts';
+    const { plugin: gtdPlugin } = await import(gtdModule);
+    const calls: string[] = [];
+    const cohortHost = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: id }, sdk: {
+      plugins: { async callRpc({ pluginId, method, input }: any) {
+        assert.equal(pluginId, 'obsidian');
+        calls.push(method);
+        return harness.behavior.callRpc(method, input, gtd);
+      } },
+    } });
+    try {
+      await gtdPlugin(cohortHost.bb, { cohortManifest: JSON.stringify({
+        vaultId: id, root: '', generation, projectsFolder: 'Projects', areasFolder: 'Areas', fingerprint,
+        project: { ...bind(projectPath), id: projectId, renameTo: destination },
+        area: { ...bind('Areas/Studio.md'), id: areaId },
+        context: { ...bind('Contexts/Errands.md'), name: 'Errands' },
+        marker: bind('GTD disposable cohort.md'),
+      }) });
+      const cli = (...args: string[]) => cohortHost.harness.behavior.runCli(args);
+      let sync = await cli('cohort', 'sync');
+      for (let attempt = 0; sync.exitCode && attempt < 20; attempt++) {
+        await delay(100);
+        sync = await cli('cohort', 'sync');
+      }
+      assert.equal(sync.exitCode, 0, sync.stdout);
+      calls.length = 0;
+      const reference = { source: id, id: projectId };
+      assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', reference), { text: 'Buy paint [[Contexts/Errands]]' });
+      assert.ok(!calls.includes('vaultInventory'));
+      const added = await cli('actions', 'add', '--kind', 'project', '--source', id, '--id', projectId, '--text', 'Wash brushes', '--json');
+      assert.equal(added.exitCode, 0, added.stdout);
+      const physical = join(root, projectPath);
+      const wrote = await readFile(physical, 'utf8');
+      assert.match(wrote, /- \[ \] Wash brushes/);
+      assert.match(wrote, /Keep this paragraph/);
+      await writeFile(physical, wrote.replace('- [ ] Wash brushes', '- [x] Wash brushes'));
+      assert.equal((await cli('cohort', 'sync')).exitCode, 0);
+      assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', reference), { text: 'Buy paint [[Contexts/Errands]]' });
+      const moved = await cli('cohort', 'rename');
+      assert.equal(moved.exitCode, 0, moved.stdout);
+      assert.match(await readFile(join(root, destination), 'utf8'), /\[x\] Wash brushes/);
+      const inbound = await readFile(join(life, 'Referring note.md'), 'utf8');
+      assert.match(inbound, /Paint the studio/);
+      await writeFile(physical, fixtures[projectPath].replace(projectId, 'project-' + randomUUID()).replace('Buy paint', 'Replacement task'));
+      assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', { source: id, id: projectPath }),
+        { text: 'Buy paint [[Contexts/Errands]]' });
+      assert.match(await readFile(physical, 'utf8'), /Replacement task/);
+    } finally {
+      await cohortHost.harness.lifecycle.dispose();
+    }
+  }
   assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /sentinel/);
 });

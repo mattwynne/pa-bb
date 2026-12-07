@@ -1,3 +1,4 @@
+import { actionCohort } from './adapters/cohort.ts';
 import { previewObsidianShadow, type ShadowScope } from './adapters/obsidian-shadow.ts';
 import { shadowStore } from './adapters/shadow-sqlite.ts';
 import { personSummary } from './core/person-summary.ts';
@@ -74,7 +75,7 @@ export function formatAreas(page: AreaPage): string {
 export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Promise<BackendSelection>; selectAreas?: () => Promise<AreaBackendSelection>;
   chooseEmoji?: (title: string, signal: AbortSignal) => Promise<string>; avatarFetch?: typeof fetch;
   publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
-  askActionThreadTitle?: typeof askGtdHelper }, reactivationClock = Date.now) {
+  askActionThreadTitle?: typeof askGtdHelper; cohortManifest?: string }, reactivationClock = Date.now) {
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
   try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
   // BB only honours a saved select value that is still offered. Keep offering
@@ -97,6 +98,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     bb.log.warn(`GTD ${stage} ${safe}`);
   };
   type Config = Awaited<ReturnType<typeof settings.get>>;
+  const cohort = actionCohort(bb, () => settings.get(), dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT);
+  if (cohort) bb = Object.create(bb, { sdk: { value: cohort.guardedSdk } });
+
   const backends = new Map<string, ObsidianBackend>();
   let sourceSettings: string | undefined;
   const invalidate = () => { for (const backend of backends.values()) backend.invalidate(); };
@@ -116,7 +120,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const backendFor = ({config, key}: Awaited<ReturnType<typeof configured>>) => {
     let backend = backends.get(key);
     if (!backend) {
-      backend = new ObsidianBackend(bb.sdk, scopeFor(config));
+      backend = new ObsidianBackend(bb.sdk, scopeFor(config), undefined, cohort?.matches(config) ? cohort.boundArea : undefined);
       backends.set(key, backend);
     }
     return backend;
@@ -130,7 +134,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const historyAreas = registerFlow(bb, async () => {
     try {
       const selection = await configured('projectsFolder', true);
-      return { scope: flowScope(selection.config), backend: backendFor(selection) };
+      const backend = backendFor(selection);
+      if (!cohort?.matches(selection.config)) return { scope: flowScope(selection.config), backend };
+      return { scope: flowScope(selection.config), backend: {
+        readBoth: signal => backend.readBoth(signal),
+        readActions: (target, signal) => cohort.owns(target) && target.id === cohort.status().path
+          ? cohort.read(signal) : backend.readActions(target, signal),
+      } };
     } catch (error) {
       if (error instanceof GtdError && error.code === 'unconfigured') return null;
       throw error;
@@ -500,6 +510,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const updateRelationships = (input: z.output<typeof relationshipUpdate>, signal: AbortSignal) => withWrite(async () => {
     let operationId: string | undefined;
+    if (cohort?.booked(input)) return { outcome: 'not_saved', reason: 'unavailable' };
     try {
       const { hash, table, backend, checkRelationshipScope } = await relationshipData(input, signal);
       if (hash !== input.version) return { outcome: 'not_saved', reason: 'changed' };
@@ -543,7 +554,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       catch { return { isError: true, content: [{ type: 'text', text: 'The relationships tool is shutting down. Read again before making changes.' }] }; }
     },
   });
-  const saveEvidence = actionSaveEvidence(bb);
+  const saveEvidence = actionSaveEvidence(bb, cohort?.saveState);
   const writeActionSection = async (backend: ObsidianBackend, target: ActionTarget,
     change: Parameters<ObsidianBackend['writeActions']>[1], signal: AbortSignal, alreadyTracked = false) => {
     const { operationId } = change;
@@ -581,6 +592,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const createProjectFromAction = (input: z.output<ActionProjectConversion['input']>, signal: AbortSignal) =>
     withWrite(async (): Promise<z.output<ActionProjectConversion['output']>> => {
       try {
+        if (cohort?.booked(input)) return { state: 'blocked' };
         const selection = await configured('projectsFolder', true);
         const backend = backendFor(selection);
         const { text, hash } = await backend.readActions(input, signal);
@@ -652,7 +664,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     withWrite(async (): Promise<z.output<ActionProjectUndo['output']>> => {
       const undo = actionRemovals.get(undoToken);
       actionRemovals.delete(undoToken);
-      if (!undo || undo.expiresAt <= Date.now()) return { state: 'unavailable' };
+      if (!undo || cohort?.booked(undo.target) || undo.expiresAt <= Date.now()) return { state: 'unavailable' };
       let writing = false;
       try {
         const folder = actionsFolder(undo.target.kind);
@@ -674,6 +686,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     });
   const readActions = async (input: ActionTarget, signal: AbortSignal) => {
     try {
+      if (cohort?.owns(input)) return await cohort.read(signal);
       const folder = actionsFolder(input.kind);
       const selection = await configured(folder);
       const result = await backendFor(selection).readActions(input, signal);
@@ -693,6 +706,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     },
     change: (input: ActionChange | (ActionTarget & UndoCompletion), signal: AbortSignal,
       operationId = noteOperationId(), offerUndo = false) => {
+      if (cohort?.owns(input)) return withWrite(async () => {
+        let previousStatus: 'todo' | 'in_progress' | undefined;
+        const state = await cohort.change(operationId, input, signal, previous => {
+          if (previous === 'todo' || previous === 'in_progress') previousStatus = previous;
+        });
+        if (state === 'applied') return { outcome: 'saved_locally_pending_sync' as const, operationId, reason: undefined,
+          ...(offerUndo && previousStatus && input.operation === 'edit' && (input.status === 'done' || input.complete === true)
+            ? { previousStatus, completionVersion: cohort.completionVersion() } : {}) };
+        if (state === 'unchanged') return { outcome: 'unchanged' as const, operationId, reason: undefined };
+        if (state === 'pending' || state === 'needs_attention') return { outcome: 'uncertain' as const, operationId, reason: undefined };
+        return { outcome: 'not_saved' as const, operationId, reason: state };
+      });
       if (!saveEvidence.begin(operationId)) return Promise.resolve({ outcome: 'uncertain', operationId, reason: undefined } as const);
       const reject = (reason: 'changed' | 'invalid_section' | 'missing_action' | 'nested_actions' | 'unavailable', category: string = reason) => {
         saveEvidence.record(operationId, 'preparing', 'not_saved', category);
@@ -745,6 +770,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const target = command.kind === 'add_action' ? command.target : action?.target;
       const folder = target ? actionsFolder(target.kind) : 'projectsFolder';
       const selection = await configured(folder, command.kind === 'project');
+      if (target && cohort?.owns(target)) {
+        // Previously admitted work has no proof that it belongs to this generation.
+        if (prepared || scope !== cohort.scope || !cohort.matches(selection.config)) return 'needs_attention';
+        const addedBy = command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
+        const actionId = addedBy && cohort.actionId('plugin:' + addedBy);
+        if (addedBy && !actionId) return 'needs_attention';
+        const state = command.kind === 'add_action'
+          ? await cohort.change('plugin:' + command.requestId, { ...target, operation: 'add', text: command.text, contexts: command.contexts }, signal)
+          : command.kind === 'change_action'
+            ? await cohort.change('plugin:' + command.requestId, actionId ? { operation: 'editById', actionId, status: command.status }
+              : { operation: 'editByText', text: action!.text, status: command.status }, signal)
+            : 'needs_attention';
+        return state === 'applied' || state === 'unchanged' ? 'applied'
+          : state === 'pending' || state === 'unavailable' ? 'retry' : 'needs_attention';
+      }
       if (selection.key !== scope) return 'needs_attention';
       const backend = backendFor(selection);
       const deliver = async () => {
@@ -800,13 +840,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     try {
       const selection = await configured(actionsFolder(target.kind), command.kind === 'project');
       const [source, ...root] = selection.config.vaultId!.split('/');
-      if (target.source !== source || !relativeFolder.safeParse(target.id).success || !target.id.endsWith('.md') ||
-          prerequisite && prerequisite.scope !== selection.key) return 'rejected' as const;
+      const owned = command.kind !== 'project' && cohort?.owns(target) ? cohort : undefined;
+      const queueScope = owned?.scope ?? selection.key;
+      if (target.source !== source || (owned ? !owned.matches(selection.config)
+        : !relativeFolder.safeParse(target.id).success || !target.id.endsWith('.md')) ||
+        prerequisite && prerequisite.scope !== queueScope && !(owned && command.kind === 'add_action' && prerequisite.scope === selection.key))
+        return 'rejected' as const;
+      if (command.kind === 'project' && cohort?.booked(target)) return 'rejected' as const;
       if (command.kind === 'project' && posix.join(...root, selection.config.projectsFolder, command.name + '.md') !== target.id)
         return 'rejected' as const;
       signal.throwIfAborted();
       if (closing) return 'rejected' as const;
-      return mutationQueue.accept(caller, command, selection.key, JSON.stringify([target.source, target.id]), dependency);
+      return mutationQueue.accept(caller, command, queueScope,
+        JSON.stringify([target.source, owned ? owned.manifest.project.id : target.id]), dependency);
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code === 'unconfigured' || code === 'invalid_configuration') return 'rejected' as const;
@@ -837,6 +883,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const readNextAction = async (input: z.infer<typeof reference>, signal: AbortSignal) => {
     try {
+      if (cohort?.owns({ ...input, kind: 'project' })) return await cohort.next(signal);
       const selection = await configured('projectsFolder');
       const result = await backendFor(selection).readNextAction(input, signal);
       if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
@@ -884,6 +931,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     read: readCorrespondenceVersion,
     verify: lookupMail,
     write: (input: CorrespondenceWrite, signal: AbortSignal) => withWrite(async () => {
+      if (cohort?.booked({ kind: 'project', source: input.source, id: input.id }))
+        return { operationId: input.operationId, outcome: 'not_saved' as const };
       const selection = await configured('projectsFolder');
       if (closing || signal.aborted) throw new GtdError('cancelled');
       const backend = backendFor(selection);
@@ -909,6 +958,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const mailActions = correspondenceActions(correspondencePorts, reactivationClock, randomUUID);
   registerCorrespondenceTools(bb, correspondencePorts, mailActions);
   const saveStandard = async (input: z.infer<typeof areaStandardInput>, signal: AbortSignal) => {
+    if (cohort?.booked({ kind: 'area', source: input.source, id: input.id }))
+      return { operationId: input.operationId, outcome: 'not_saved' as const };
     if (closing || signal.aborted) throw new GtdError('cancelled');
     const task = (async () => {
       let dispatched = false;
@@ -926,11 +977,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     enteredWrites.add(task);
     try { return await task; } finally { enteredWrites.delete(task); }
   };
-  const threads = threadActions(bb, select, selectAreas, dependencies?.askActionThreadTitle);
+  const threads = threadActions(bb, select, selectAreas, dependencies?.askActionThreadTitle, cohort?.resolve);
   const changes = projectChanges(bb, async () => {
     const config = await settings.get();
+    if (cohort && config.vaultId?.split('/')[0] === cohort.manifest.vaultId)
+      return { ...config, automaticReactivation: false };
     return { ...config, automaticReactivation: !closing && config.automaticReactivation };
-  }, reactivationClock, dependencies?.chooseEmoji);
+  }, reactivationClock, dependencies?.chooseEmoji, (source, id) => !!cohort?.booked({ kind: 'project', source, id }));
   const inboxZeroCaller = (context: { experimental_caller: { kind: string; pluginId?: string } }) => {
     if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'inbox-zero')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can use these review operations.' });
@@ -970,6 +1023,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   }, { experimental_discoverable: false });
   const renames = areaRenames(bb, async () => {
     const {config} = await configured('projectsFolder', true);
+    if (cohort && config.vaultId?.split('/')[0] === cohort.manifest.vaultId) throw new GtdError('invalid_source');
     return { vaultId: config.vaultId, projectsFolder: config.projectsFolder, areasFolder: config.areasFolder };
   });
   const linkChanges = new Map<string, Promise<unknown>>();
@@ -1159,7 +1213,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const results = await Promise.all(entries.slice(offset, offset + 8).map(async owner => {
         const target = { kind: owner.kind, id: owner.id, source };
         try {
-          const { text } = await backend.readActions(target, signal);
+          const owned = cohort?.owns(target) && target.id === cohort.status().path ? cohort : undefined;
+          const { text } = owned ? await owned.read(signal) : await backend.readActions(target, signal);
           return { all: true, next: true, rows: openActions(text, owner.kind).map(action => ({ ...owner, ...action })) };
         } catch {
           // The project lookup reads just the first task, even if its TODO
@@ -1167,6 +1222,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           signal.throwIfAborted();
           if (owner.kind === 'project') {
             try {
+              if (cohort?.owns(target)) return { all: false, next: false, rows: [] };
               const { text } = await backend.readNextAction(target, signal);
               return { all: false, next: true, rows: text ? [{ ...owner, text, line: null, next: true, status: null }] : [] };
             } catch { signal.throwIfAborted(); }
@@ -1215,6 +1271,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     }
   };
   const findDetail = async (panel: PanelPath, ref: z.infer<typeof reference>, signal: AbortSignal) => {
+    const bound = await cohort?.resolve({ ...ref, kind: panel === 'projects' ? 'project' : 'area' }, signal);
+    if (bound) return bound;
     const inventory = await detailInventory(panel, signal);
     if (ref.source === inventory.source) return inventory.records.find(item => item.id === ref.id);
   };
@@ -1447,7 +1505,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const batch = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: threadIds.slice(i, i + 200), signal: context.experimental_signal });
         for (const { threadId, metadata } of batch.threads) {
           const { project, area } = metadata;
-          links[threadId] = { ...(project !== undefined && { project }), ...(area !== undefined && { area }) };
+          const display = async (kind: ActionTarget['kind'], value: unknown) => {
+            const ref = reference.safeParse(value);
+            if (!ref.success || !cohort?.booked({ kind, ...ref.data })) return value;
+            try {
+              const bound = await cohort.resolve({ kind, ...ref.data }, context.experimental_signal);
+              return bound && { source: ref.data.source, id: bound.id };
+            } catch { return undefined; }
+          };
+          const [displayProject, displayArea] = await Promise.all([display('project', project), display('area', area)]);
+          links[threadId] = { ...(displayProject !== undefined && { project: displayProject }), ...(displayArea !== undefined && { area: displayArea }) };
         }
       }
       return links;
@@ -1474,6 +1541,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     changeAction: (input, context) => submitMutation(mutationCaller(context.experimental_caller),
       { ...input, kind: 'change_action' }, context.experimental_signal),
     mutationOutcome: ({ requestId }, context) => mutationQueue.outcome(mutationCaller(context.experimental_caller), requestId),
+    mutationCommitState: ({ requestId }, context) => {
+      const request = mutationQueue.request(mutationCaller(context.experimental_caller), requestId);
+      return request && cohort?.scope === request.scope ? cohort.commitState('plugin:' + requestId) : 'not_found';
+    },
     async listActions(input, context) {
       const result = await readNoteActions(input, context.experimental_signal);
       return result.actions.map(({ text, status }) => ({ text, status }));
@@ -1642,6 +1713,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     ...actionCommands(actionPorts),
+    ...(cohort && {
+      'cohort review': cliCommand({ summary: 'Read the reviewed disposable cohort bindings and sync status', async run() {
+        return { exitCode: 0, stdout: JSON.stringify({ manifest: cohort.manifest, ...cohort.status() }) };
+      } }),
+      'cohort sync': cliCommand({ summary: 'Run a bounded disposable cohort catch-up', async run(_, context) {
+        const state = await cohort.sync(context.signal ?? AbortSignal.timeout(30000));
+        return { exitCode: state === 'ready' ? 0 : 2, stdout: JSON.stringify({ state, ...cohort.status() }) };
+      } }),
+      'cohort rename': cliCommand({ summary: 'Move the disposable cohort project to its reviewed name', async run(_, context) {
+        const moved = await cohort.rename(context.signal ?? AbortSignal.timeout(30000));
+        if (moved) invalidate();
+        return { exitCode: moved ? 0 : 2, stdout: JSON.stringify(cohort.status()) };
+      } }),
+    }),
     'actions inspect-save': saveEvidence.command,
     'mutations needing-attention': cliCommand({ summary: 'List accepted project and action commands that need attention', async run() {
       return { exitCode: 0, stdout: JSON.stringify(mutationQueue.attention()) };

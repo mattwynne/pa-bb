@@ -14,10 +14,13 @@ type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
 
 export class ActionChangedError extends Error {}
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>,
-  askActionThreadTitle?: typeof askGtdHelper) {
+  askActionThreadTitle?: typeof askGtdHelper,
+  cohort?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string } | undefined>) {
   const db = bb.storage.database();
   db.exec('CREATE TABLE IF NOT EXISTS thread_requests (id TEXT PRIMARY KEY, reference TEXT NOT NULL, thread_id TEXT)');
   const resolve = async (ref: ProjectReference, signal: AbortSignal, activeOnly = false) => {
+    const bound = await cohort?.({ ...ref, kind: 'project' }, signal);
+    if (bound) return { ...bound, status: 'active' as const };
     const { backend, key } = await select();
     const snapshot = snapshotSchema.parse(await backend.readProjects(signal));
     const project = snapshot.projects.find(p => p.id === ref.id && (!activeOnly || p.status === 'active'));
@@ -27,6 +30,8 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
     return project;
   };
   const resolveArea = async (ref: ProjectReference, signal: AbortSignal) => {
+    const bound = await cohort?.({ ...ref, kind: 'area' }, signal);
+    if (bound) return bound;
     const { backend, key } = await selectAreas();
     const snapshot = areaSnapshotSchema.parse(await backend.readAreas(signal));
     const area = snapshot.areas.find(item => item.id === ref.id);
@@ -41,15 +46,13 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
     async associate(threadId: string, target: ThreadTarget | null, signal: AbortSignal,
       beforeWrite: () => void | boolean | Promise<void | boolean>, suggestion = false) {
       try {
-        if (target) {
-          if (target.kind === 'area') await resolveArea(target, signal);
-          else await resolve(target, signal, suggestion);
-        }
+        const item = target && await (target.kind === 'area' ? resolveArea(target, signal) : resolve(target, signal, suggestion));
+        const stableId = item && 'stableId' in item && typeof item.stableId === 'string' ? item.stableId : undefined;
         signal.throwIfAborted();
         if (await beforeWrite() === false) return null;
         signal.throwIfAborted();
         await bb.sdk.threads.updatePluginMetadata({ threadId, ...(target
-          ? { set: { [target.kind]: { source: target.source, id: target.id } }, remove: [target.kind === 'project' ? 'area' : 'project'] }
+          ? { set: { [target.kind]: { source: target.source, id: stableId ?? target.id } }, remove: [target.kind === 'project' ? 'area' : 'project'] }
           : { remove: ['project', 'area'] }) });
       } catch { bb.log.warn('GTD association unconfirmed'); throw new Error('Association was not confirmed. Refresh the thread before another change. Its coding environment was not moved.'); }
       bb.rpc.experimental_invalidate([`thread-link:${threadId}`]);
@@ -64,6 +67,7 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
         const ref = { source: input.source, id: input.id };
         const encoded = JSON.stringify(action ? { ...ref, kind, line: action.line, version: action.version }
           : review ? { ...ref, kind, purpose } : kind === 'project' ? ref : { ...ref, kind });
+        const stableId = (await cohort?.({ ...ref, kind }, signal))?.stableId;
         const prior = db.prepare('SELECT reference, thread_id FROM thread_requests WHERE id = ?').get(input.requestId) as { reference: string; thread_id: string | null } | undefined;
         if (prior) {
           if (prior.reference !== encoded) throw new Error('The request belongs to a different reference.');
@@ -72,7 +76,7 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
           if (scan.warnings.length) throw new Error('Thread evidence is incomplete.');
           const matches = [];
           for (const candidate of scan.refs) {
-            if (candidate.kind !== kind || candidate.id !== ref.id) continue;
+            if (candidate.kind !== kind || candidate.id !== ref.id && candidate.id !== stableId) continue;
             const metadata = await bb.sdk.threads.getPluginMetadata({threadId: candidate.threadId, signal});
             if (metadata.creationRequest === input.requestId) matches.push(candidate.threadId);
           }
@@ -106,7 +110,7 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
           title: review ? `${workflow.apply ? 'Update' : 'Review'} relationships · ${item.title}`.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 240).trimEnd()
             : actionTitle ?? (input.title || item.title),
           ...(review ? { visibility: 'visible' as const } : {}),
-          pluginMetadata: { [kind]: ref, creationRequest: input.requestId },
+          pluginMetadata: { [kind]: { ...ref, id: stableId ?? ref.id }, creationRequest: input.requestId },
           prompt,
         });
         const confirmed = db.prepare('UPDATE thread_requests SET thread_id = ? WHERE id = ? AND thread_id IS NULL').run(thread.id, input.requestId);
