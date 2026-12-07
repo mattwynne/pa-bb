@@ -8,7 +8,7 @@ import type { CohortInventory, CorrespondenceSections, FieldWrite, ReferenceData
 import { personSummary } from '../core/person-summary.ts';
 import { GtdError } from '../core/model.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
-import { areaFromNote, noteEvidence, ObsidianBackend, projectFromNote, readVaultInventory, relativeFolder, vaultRpc, vaultStatus } from './obsidian.ts';
+import { areaFromNote, noteEvidence, ObsidianBackend, projectFromNote, readVaultInventory, relativeFolder, vaultRpc, vaultSelection, vaultStatus } from './obsidian.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { isPersonNotePath, parseRelationships, relationshipsHeading } from '../core/relationships.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
@@ -118,25 +118,44 @@ const noteWriteMethods = new Set([
 ]);
 const writeTarget = z.object({ vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/), path: relativeFolder });
 
-export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, selected: () => Promise<CohortScope>) {
+export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, selected: () => Promise<CohortScope>, readOnly = false) {
   const m = manifest;
-  const rootSelection = m.root ? m.vaultId + '/' + m.root : m.vaultId;
+  const rootSelection = vaultSelection(m.vaultId, m.root);
   const contexts = [m.context, ...(m.additionalContexts ?? [])];
   const peopleFolder = posix.join(m.root, 'People');
   const people = m.people ?? [];
   const peopleByPath = new Map(people.map(row => [row.path, row.id]));
   const pathsByPerson = new Map(people.map(row => [row.id, row.path]));
   const contextNames = new Set(contexts.map(row => row.name));
-  const backend = m.correspondence ? new ObsidianBackend(sdk, {
-    vaultId: m.vaultId, root: m.root, folder: m.projectsFolder, areasFolder: m.areasFolder,
-  }) : undefined;
   const protectedPaths = new Set([m.project.path, m.project.renameTo, m.area.path, m.marker.path,
     ...contexts.map(row => row.path), ...people.map(row => row.path)].map(pathKey));
-  const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(sdk, method, input, signal);
   const projectFolder = posix.join(m.root, m.projectsFolder);
   const areaFolder = posix.join(m.root, m.areasFolder);
   const roots = [projectFolder, areaFolder, posix.join(m.root, 'Contexts'), ...(m.people ? [peopleFolder] : [])];
   const under = (path: string, folder: string) => path.startsWith(folder + '/');
+  const callRpc: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
+    if (readOnly && (options.pluginId !== 'obsidian' || !readMethods.has(options.method)))
+      throw new CohortHold('scope');
+    if (options.pluginId === 'obsidian' && !readMethods.has(options.method)) {
+      const raw = options.input as { change?: unknown } | null;
+      const target = writeTarget.safeParse(options.method === 'applyNoteChange' ? raw?.change : raw);
+      if (!noteWriteMethods.has(options.method) || !target.success ||
+          (target.data.vaultId === m.vaultId && (options.method === 'movePath' || protectedPaths.has(pathKey(target.data.path))
+            || m.ownedInventory && roots.some(root => under(pathKey(target.data.path), pathKey(root))))))
+        throw new GtdError('invalid_source');
+    }
+    return sdk.plugins.callRpc(options);
+  };
+  // BB SDK namespaces are lazy. Override the one outbound RPC method while
+  // retaining inherited namespaces and methods on the host objects.
+  const guardedSdk: BbPluginApi['sdk'] = Object.create(sdk, {
+    plugins: { value: Object.create(sdk.plugins, { callRpc: { value: callRpc } }) },
+  });
+  const providerSdk = readOnly ? guardedSdk : sdk;
+  const backend = m.correspondence ? new ObsidianBackend(providerSdk, {
+    vaultId: m.vaultId, root: m.root, folder: m.projectsFolder, areasFolder: m.areasFolder,
+  }) : undefined;
+  const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(providerSdk, method, input, signal);
   const matchesSelection = ({ vaultId, projectsFolder, areasFolder }: CohortScope) =>
     vaultId === rootSelection && projectsFolder === m.projectsFolder && areasFolder === m.areasFolder;
 
@@ -179,7 +198,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
   const inspect = async (current: string, signal: AbortSignal, kind: ActionTarget['kind'] = 'project',
     referenceBaseline = false, destination = m.project.renameTo, extraProjects: ReadonlyMap<string, string> = new Map()) => {
     await identity(signal);
-    const inventory = await readVaultInventory(sdk, { vaultId: m.vaultId, root: m.root, folders: roots,
+    const inventory = await readVaultInventory(providerSdk, { vaultId: m.vaultId, root: m.root, folders: roots,
       metadataFolders: roots, metadataDepth: 2, fields: ['id', 'area'] }, signal);
     if (inventory.incomplete || inventory.notes.length > cohortNoteLimit || inventory.notes.some(n => n.malformed)
       || new Set(inventory.notes.map(n => pathKey(n.path))).size !== inventory.notes.length)
@@ -296,22 +315,6 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       roles: table.rows.map(row => ({ personId: peopleByPath.get(row.person)!, role: row.role })),
     };
   }
-  const callRpc: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
-    if (options.pluginId === 'obsidian' && !readMethods.has(options.method)) {
-      const raw = options.input as { change?: unknown } | null;
-      const target = writeTarget.safeParse(options.method === 'applyNoteChange' ? raw?.change : raw);
-      if (!noteWriteMethods.has(options.method) || !target.success ||
-          (target.data.vaultId === m.vaultId && (options.method === 'movePath' || protectedPaths.has(pathKey(target.data.path))
-            || m.ownedInventory && roots.some(root => under(pathKey(target.data.path), pathKey(root))))))
-        throw new GtdError('invalid_source');
-    }
-    return sdk.plugins.callRpc(options);
-  };
-  // BB SDK namespaces are lazy. Override the one outbound RPC method while
-  // retaining inherited namespaces and methods on the host objects.
-  const guardedSdk: BbPluginApi['sdk'] = Object.create(sdk, {
-    plugins: { value: Object.create(sdk.plugins, { callRpc: { value: callRpc } }) },
-  });
   function fieldInput(path: string, expectedHash: string, operationId: string, patch: FieldWrite) {
     return { vaultId: m.vaultId, path, operationId, expectedHash, ...patch, ...(patch.type === 'bio' && { root: m.root }) };
   }

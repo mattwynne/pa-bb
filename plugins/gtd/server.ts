@@ -1,7 +1,7 @@
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
-import { backupCohort, recoveryGeneration, recoveryManifest } from './adapters/cohort-backup.ts';
+import { backupCohort, recoveryId, recoveryManifest } from './adapters/cohort-backup.ts';
 import { previewObsidianShadow, type ShadowScope } from './adapters/obsidian-shadow.ts';
 import { shadowStore } from './adapters/shadow-sqlite.ts';
 import { rehearseCutover } from './adapters/cutover-manifest.ts';
@@ -21,7 +21,7 @@ import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatu
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
 import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc, noteChange } from './adapters/obsidian.ts';
+import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultSelection, vaultOptions, rememberedVaults, vaultRpc, noteChange } from './adapters/obsidian.ts';
 import { mutations, type Command } from './core/mutations.ts';
 import { splitActionContexts, withActionContexts } from './core/contexts.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, peopleResolveInput, personAvatar, personPage, personReference } from './person-contract.ts';
@@ -81,12 +81,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
   askActionThreadTitle?: typeof askGtdHelper; cohortManifest?: string }, reactivationClock = Date.now) {
   const db = bb.storage.database();
-  const recovery = recoveryGeneration(db);
+  const restored = recoveryId(db);
   const manifest = dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT;
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
-  if (recovery) {
+  if (restored) {
     const { vaultId, root } = recoveryManifest(db);
-    choices.vaults = [{ id: vaultId, root, selection: root ? vaultId + '/' + root : vaultId, name: 'Reviewed recovery vault' }];
+    choices.vaults = [{ id: vaultId, root, selection: vaultSelection(vaultId, root), name: 'Reviewed recovery vault' }];
   } else {
     try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
     // Keep the saved select value available during a discovery outage.
@@ -102,16 +102,33 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
     braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
   });
-  if (recovery) {
-    const cohort = actionCohort(bb, () => settings.get(), manifest, () => true, true)!;
+  if (restored) {
+    const cohort = actionCohort(bb, () => settings.get(), manifest, 'recovery')!;
+    // Inbox Zero preserves its approval on a retryable RPC conflict. Keep
+    // every request held, including known IDs with settled local evidence.
+    const held = () => {
+      throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'GTD is fenced for recovery.' });
+    };
+    bb.rpc.register({
+      requestProjectCreation: rpcContract.requestProjectCreation,
+      addAction: rpcContract.addAction,
+      changeAction: rpcContract.changeAction,
+      mutationOutcome: rpcContract.mutationOutcome,
+      mutationCommitState: rpcContract.mutationCommitState,
+      addCorrespondence: rpcContract.addCorrespondence,
+      inspectReviewCorrespondence: rpcContract.inspectReviewCorrespondence,
+    }, {
+      requestProjectCreation: held, addAction: held, changeAction: held,
+      mutationOutcome: held, mutationCommitState: held, addCorrespondence: held, inspectReviewCorrespondence: held,
+    });
     bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect a fenced GTD recovery copy', commands: {
       'cohort recovery-status': cliCommand({ summary: 'Read the recovery fence without contacting the vault', async run() {
-        const { active, pending } = cohort.status();
-        return { exitCode: 0, stdout: JSON.stringify({ recovery, state: 'fenced', checkpointPresent: active, pending }) };
+        const { pending } = cohort.status();
+        return { exitCode: 0, stdout: JSON.stringify({ recoveryId: restored, state: 'fenced', pending }) };
       } }),
       'cohort recover': cliCommand({ summary: 'Check the vault and settle exact retained receipts in the recovery copy', async run(_, context) {
         const evidence = await cohort.inspectRecovery(context.signal ?? AbortSignal.timeout(30000));
-        return { exitCode: 0, stdout: JSON.stringify({ recovery, state: 'fenced', ...evidence }) };
+        return { exitCode: 0, stdout: JSON.stringify({ recoveryId: restored, state: 'fenced', ...evidence }) };
       } }),
     } }));
     return;
@@ -122,11 +139,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     bb.log.warn(`GTD ${stage} ${safe}`);
   };
   type Config = Awaited<ReturnType<typeof settings.get>>;
-  const cohort = actionCohort(bb, () => settings.get(), manifest,
-    (scope, vault) => {
+  const cohort = actionCohort(bb, () => settings.get(), manifest, {
+    legacyPending(scope, vault) {
       const evidence = mutationQueue.cutoverEvidence('', vault, scope);
       return evidence.pending > 0 || evidence.unresolved > 0;
-    });
+    },
+  });
   if (cohort) bb = Object.create(bb, { sdk: { value: cohort.guardedSdk } });
 
   const backends = new Map<string, ObsidianBackend>();
@@ -1930,7 +1948,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     ...actionCommands(actionPorts),
     ...(cohort && {
-      ...(cohort.manifest.ownedInventory && {
+      ...(cohort.manifest.ownedInventory && cohort.manifest.areaActions && {
         'cohort backup': cliCommand({ summary: 'Create a fenced SQLite backup for the generated cohort', async run() {
           if (!cohort.matchesSelection(await settings.get()) || !cohort.status().active)
             throw new PluginCliError('Select and activate the reviewed cohort before taking a backup.', { code: 'invalid_input' });

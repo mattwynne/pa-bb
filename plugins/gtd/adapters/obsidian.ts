@@ -60,16 +60,18 @@ const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']
 export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInput, signal: AbortSignal) {
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
 }
+export const vaultSelection = (id: string, root: string) => root ? `${id}/${root}` : id;
+
 export async function vaultOptions(sdk: BbPluginApi['sdk'], signal: AbortSignal = AbortSignal.timeout(10000)) {
   const schema = z.object({ vaults: z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240) })),
     incomplete: z.boolean(), inventoryCorrelation: z.literal(true).optional() });
   const value = schema.parse(await vaultRpc(sdk, 'vaultLocations', null, signal));
-  return { ...value, vaults: value.vaults.map(v => ({ ...v, selection: v.root ? `${v.id}/${v.root}` : v.id })) };
+  return { ...value, vaults: value.vaults.map(v => ({ ...v, selection: vaultSelection(v.id, v.root) })) };
 }
 type VaultChoices = Awaited<ReturnType<typeof vaultOptions>>;
 const rememberedKey = 'vault-options-v1';
 const rememberedSchema = z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240), selection: z.string().max(1100) }).strict()
-  .refine(v => v.selection === (v.root ? `${v.id}/${v.root}` : v.id))).max(200);
+  .refine(v => v.selection === vaultSelection(v.id, v.root))).max(200);
 // Store the vaults from a complete discovery. After a failed or partial one, add
 // the stored vaults it missed. Choices stay incomplete, so the settings page says so.
 export async function rememberedVaults(kv: BbPluginApi['storage']['kv'], fresh: VaultChoices, failed: () => void): Promise<VaultChoices> {

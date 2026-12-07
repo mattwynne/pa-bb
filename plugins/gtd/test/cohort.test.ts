@@ -115,7 +115,7 @@ async function fixture(t: TestContext, options: {
     creationReference: undefined as unknown, afterThreadScan: undefined as (() => void) | undefined,
     projectsFolder: 'Projects', destinationThread: false };
   const attempts: { method: string; input: any }[] = [];
-  const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string | null; path: string; outcome?: 'not_saved' }>();
+  const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string | null; path: string; outcome?: 'not_saved' | 'uncertain' }>();
   const moves = new Map();
   const archivedThreads = new Set(['thr_archived']);
   const inbox = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
@@ -372,7 +372,7 @@ test('cohort routes normal action reads and writes through SQLite and preserves 
   assert.deepEqual(browse.actions.find(row => row.id === project)?.areas, [{ id: area, title: 'Studio' }]);
 });
 
-test('a fenced recovery copy settles only exact retained receipts and survives interrupted inspection', async t => {
+test('a fenced recovery copy settles only exact retained receipts and survives unavailable receipt evidence', async t => {
   const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
   assert.equal((await f.cli('cohort', 'rename')).code, 0);
@@ -397,8 +397,10 @@ test('a fenced recovery copy settles only exact retained receipts and survives i
     ).all().map(({ name }) => [name, db.prepare('SELECT * FROM "' + name + '" ORDER BY rowid').all()]));
   }
   const checkpoint = tables(f.db);
-  const backup = (await f.cli('cohort', 'backup')).value as { path: string; generation: string };
+  const backup = (await f.cli('cohort', 'backup')).value as { path: string; recoveryId: string };
   t.after(() => rm(dirname(backup.path), { recursive: true, force: true }));
+  assert.equal(dirname(dirname(backup.path)), dirname(f.db.name));
+  assert.equal((await stat(dirname(backup.path))).mode & 0o777, 0o700);
   assert.equal((await stat(backup.path)).mode & 0o777, 0o600);
   const copy = new Database(backup.path, { readonly: true, fileMustExist: true });
   assert.deepEqual(tables(copy), checkpoint);
@@ -418,23 +420,23 @@ test('a fenced recovery copy settles only exact retained receipts and survives i
   const calls = f.calls.length;
   await f.restore(backup.path);
   assert.deepEqual((await f.cli('cohort', 'recovery-status')).value, {
-    recovery: backup.generation, state: 'fenced', checkpointPresent: true, pending: true,
+    recoveryId: backup.recoveryId, state: 'fenced', pending: true,
   });
   assert.deepEqual(f.host.harness.inspection.registrations.schedules, []);
   assert.equal(f.calls.length, calls);
-  await assert.rejects(f.rpc('addAction', later, f.inbox));
-  await assert.rejects(f.rpc('mutationOutcome', { requestId: later.requestId }, f.inbox));
-  await assert.rejects(f.rpc('mutationOutcome', { requestId: areaAction.requestId }, f.inbox));
-  await assert.rejects(checkLink());
+  await assert.rejects(f.rpc('addAction', later, f.inbox), { code: 'conflict' });
+  await assert.rejects(f.rpc('mutationOutcome', { requestId: later.requestId }, f.inbox), { code: 'conflict' });
+  await assert.rejects(f.rpc('mutationOutcome', { requestId: areaAction.requestId }, f.inbox), { code: 'conflict' });
+  await assert.rejects(checkLink(), { code: 'conflict' });
   await assert.rejects(f.tool('gtd_list_actions', target));
   assert.equal(f.calls.length, calls);
 
   f.controls.unavailableReceiptPath = area;
   const inspect = async () => (await f.cli('cohort', 'recover')).value;
-  const interrupted = await inspect();
-  assert.equal(interrupted.project, 'receipt_checked');
-  assert.equal(interrupted.area, 'unavailable');
-  assert.equal(interrupted.vault, 'newer_or_unconfirmed_revision');
+  const unavailable = await inspect();
+  assert.equal(unavailable.project, 'receipt_checked');
+  assert.equal(unavailable.area, 'unavailable');
+  assert.equal(unavailable.vault, 'newer_or_unconfirmed_revision');
   const logs = JSON.stringify(f.host.harness.inspection.logEntries);
   assert.match(logs, /GTD cohort_recovery area unavailable/);
   assert.doesNotMatch(logs, /sentinel-private|Approved generated link/);
@@ -445,7 +447,6 @@ test('a fenced recovery copy settles only exact retained receipts and survives i
   assert.equal(resumed.project, 'settled');
   assert.equal(resumed.area, 'receipt_checked');
   assert.equal(resumed.vault, 'newer_or_unconfirmed_revision');
-  assert.equal(resumed.legacy, 'unknown_request_ids_held');
   assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 0);
   assert.equal(f.db.prepare('SELECT 1 FROM gtd_mutations WHERE request_id = ?').get(later.requestId), undefined);
   const settled = tables(f.db);
@@ -453,7 +454,7 @@ test('a fenced recovery copy settles only exact retained receipts and survives i
   assert.deepEqual(tables(f.db), settled);
   assert.deepEqual([...f.notes], notes);
   assert.equal(f.attempts.length, writes);
-  await assert.rejects(checkLink());
+  await assert.rejects(checkLink(), { code: 'conflict' });
   await assert.rejects(f.open(false), /manifest is required/u);
 });
 
@@ -471,9 +472,8 @@ test('matching pre-save bytes without a retained receipt never permit replay fro
   await f.restore(path);
   for (const vaultState of ['checkpoint_revisions_match', 'newer_or_unconfirmed_revision']) {
     const evidence = (await f.cli('cohort', 'recover')).value;
-    assert.equal(evidence.project, 'missing_receipt');
+    assert.equal(evidence.project, 'receipt_not_found');
     assert.equal(evidence.vault, vaultState);
-    assert.equal(evidence.legacy, 'unknown_request_ids_held');
     await assert.rejects(f.rpc('inspectReviewCorrespondence', {
       source: input.source, id: input.id, url: input.url, operationId: input.operationId,
     }, f.inbox));
@@ -488,6 +488,79 @@ test('matching pre-save bytes without a retained receipt never permit replay fro
   assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 1);
   assert.equal(f.receipts.size, 0);
   assert.equal(f.attempts.length, writes);
+});
+
+test('fenced recovery settles an exact action receipt after a later action changes the note', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const original = { requestId: randomUUID(), target, text: 'Original approved action' };
+  f.controls.dropSavePath = project;
+  assert.equal(await f.rpc('addAction', original, f.inbox), 'accepted');
+  await f.drain();
+  const { path } = (await f.cli('cohort', 'backup')).value;
+  const [attempt] = f.attempts;
+  const operation = attempt.input.operationId;
+
+  f.controls.dropSavePath = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const retained = f.receipts.get(operation)!;
+  assert.deepEqual(f.attempts[1], { method: 'replayLocalMutation', input: { ...attempt.input, type: 'section' } });
+  assert.equal(retained.receiptPreviousHash, attempt.input.expectedHash);
+  await f.drain();
+  assert.equal(await f.rpc('mutationOutcome', { requestId: original.requestId }, f.inbox), 'applied');
+  const later = { requestId: randomUUID(), target, text: 'Approved after the backup' };
+  assert.equal(await f.rpc('addAction', later, f.inbox), 'accepted');
+  await f.drain();
+  assert.equal(await f.rpc('mutationOutcome', { requestId: later.requestId }, f.inbox), 'applied');
+  const laterNote = f.notes.get(project)!;
+  const laterReceipt = f.receipts.get(f.attempts.at(-1)!.input.operationId)!;
+  assert.equal(laterReceipt.receiptHash, hash(laterNote));
+
+  const writes = f.attempts.length;
+  await f.restore(path);
+  const inspect = async () => (await f.cli('cohort', 'recover')).value;
+  const request = () => f.db.prepare<[string], { state: string; save_id: string }>(
+    'SELECT state, save_id FROM gtd_cohort_requests WHERE id = ?').get('plugin:' + original.requestId);
+  f.receipts.set(operation, laterReceipt);
+  assert.equal((await inspect()).project, 'receipt_mismatch_held');
+  f.receipts.set(operation, { ...retained, outcome: 'uncertain' });
+  assert.equal((await inspect()).project, 'receipt_uncertain_held');
+  f.receipts.set(operation, { ...retained, outcome: 'not_saved' });
+  assert.equal((await inspect()).project, 'receipt_refused_held');
+  assert.deepEqual(request(), { state: 'pending', save_id: operation });
+
+  f.receipts.set(operation, retained);
+  const result = await inspect();
+  assert.equal(result.project, 'receipt_checked');
+  assert.equal(result.vault, 'newer_or_unconfirmed_revision');
+  assert.deepEqual(request(), { state: 'applied', save_id: operation });
+  const checkpoint = JSON.parse(f.db.prepare<[], { state: string }>(
+    'SELECT state FROM gtd_cohort_scope WHERE singleton = 1').get()!.state);
+  assert.equal(checkpoint.baseline.hash, retained.receiptHash);
+  assert.ok(checkpoint.baseline.actions.some((action: { title: string }) => action.title === original.text));
+  assert.ok(!checkpoint.baseline.actions.some((action: { title: string }) => action.title === later.text));
+  for (const input of [original, later, { ...later, requestId: randomUUID() }]) {
+    await assert.rejects(f.rpc('addAction', input, f.inbox), { code: 'conflict' });
+    await assert.rejects(f.rpc('mutationOutcome', { requestId: input.requestId }, f.inbox), { code: 'conflict' });
+  }
+  assert.equal(f.count("gtd_cohort_requests WHERE owner_kind = 'project'"), 1);
+  assert.equal((await inspect()).project, 'settled');
+  assert.equal(f.notes.get(project), laterNote);
+  assert.equal(f.attempts.length, writes);
+});
+
+test('completed catalog creations do not hold fenced recovery revision checks', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const created = await f.tool('gtd_create_project_in_area', { source: target.source, id: area, name: 'Mix colors' });
+  assert.equal(created.state, 'created');
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const { path, recoveryId } = (await f.cli('cohort', 'backup')).value;
+  await f.restore(path);
+  assert.deepEqual((await f.cli('cohort', 'recovery-status')).value, { recoveryId, state: 'fenced', pending: false });
+  assert.deepEqual((await f.cli('cohort', 'recover')).value, {
+    recoveryId, state: 'fenced', project: 'settled', area: 'settled', vault: 'checkpoint_revisions_match',
+  });
 });
 
 test('reopens a save that never reached Obsidian and submits the exact persisted attempt for checked replay', async t => {
