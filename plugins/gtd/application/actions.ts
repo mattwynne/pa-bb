@@ -20,6 +20,7 @@ export interface ActionCommands {
 export interface ActionQueries {
   list(owner: ActionOwner): readonly Action[];
   open(owner: ActionOwner, contexts?: readonly (string | null)[]): readonly Action[];
+  next(owner: ActionOwner, eligibleProjectActions?: ReadonlySet<string>): readonly Action[];
 }
 
 function canonicalValues<T extends Partial<ActionValues>>(values: T): T {
@@ -169,6 +170,12 @@ export function actionApplication(store: ActionStore, newId: () => string): { co
       list: owner => liveActions(store.read(owner)),
       open: (owner, contexts = []) => liveActions(store.read(owner)).filter(action => action.status !== 'done'
         && (!contexts.length || contexts.some(context => context === null ? !action.contexts.length : action.contexts.includes(context)))),
+      next(owner, eligibleProjectActions) {
+        const open = liveActions(store.read(owner)).filter(action => action.status !== 'done');
+        if (owner.kind === 'area') return open;
+        const first = open.find(action => !eligibleProjectActions || eligibleProjectActions.has(action.id));
+        return first ? [first] : [];
+      },
     },
   };
 }

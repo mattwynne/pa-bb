@@ -13,16 +13,19 @@ import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy', rejectBeforeWrite = false, areaId, cohort = false } = {}) {
   assert.ok(mode === 'direct' || mode === 'legacy');
   const scanningFilesystem = mode === 'direct' ? 'ready' : 'guarded';
+  const native = cohort && process.env.PA_GTD_TEST_NATIVE === '1';
   const directory = await mkdtemp('/tmp/pa-review-sync-');
   const remote = join(directory, 'replica/Vault');
   const projectStable = 'project-' + randomUUID(), areaStable = 'area-' + randomUUID(), generation = randomUUID();
+  const personId = randomUUID(), personPath = 'Life/People/Cat.md';
   const note = cohort
     ? `---\nid: ${projectStable}\narea: ${areaStable}\n---\n\n## TODO\n\n- [ ] Buy paint [[Contexts/Errands]]\n\n## Notes\n\nKeep this paragraph.\n`
     : '# Synthetic project\n';
   const contextPath = 'Life/Contexts/Errands.md', markerPath = 'Life/GTD disposable cohort.md';
   const generated = cohort ? {
-    [project.id]: note, [areaId]: `---\nid: ${areaStable}\n---\n`,
+    [project.id]: note, [areaId]: `---\nid: ${areaStable}\n---\n\n## TODO\n\n- [ ] Sweep the studio\n`,
     [contextPath]: '# Errands\n', [markerPath]: `---\ngtd-cohort-generation: ${generation}\n---\n`,
+    [personPath]: `---\nid: ${personId}\nname: Cat Example\n---\n`,
   } : undefined;
   const hash = text => createHash('sha256').update(text).digest('hex');
   const hosts = new Map();
@@ -58,6 +61,7 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy',
         }
         if (method === 'addSectionLink') {
           saves.push(input);
+          await hooks.beforeLinkSave?.(input);
           if (rejectBeforeWrite) await writeFile(join(local, project.id), note + 'Concurrent edit.\n');
         }
         if (method === 'fileCommit') commits.push(input);
@@ -69,13 +73,14 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy',
         if (id === 'gtd' && method === 'replayLocalMutation') await hooks.beforeLocalReplay?.(input);
         // Provide ready-state inventory metadata without Desktop. Guarded
         // inventory and all note mutations/receipts use the actual adapters.
-        if (method === 'vaultInventory' && areaId && (await status()).mirrors[0].filesystem === 'ready') {
+        if (!native && method === 'vaultInventory' && areaId && (await status()).mirrors[0].filesystem === 'ready') {
           return outputSchema.parse({ source: { vaultId: project.source, name: 'Synthetic', cloudConnected: true,
             enabled: true, phase: 'ready', lastSuccess: null, failure: null },
-          notes: [areaId, project.id, ...(cohort ? [contextPath] : [])].map(path => ({ path,
-            properties: cohort ? path === areaId ? { id: areaStable } : path === project.id ? { id: projectStable, area: areaStable } : {} : {},
+          notes: [areaId, project.id, ...(cohort ? [contextPath, personPath] : [])].map(path => ({ path,
+            properties: cohort ? path === areaId ? { id: areaStable } : path === project.id ? { id: projectStable, area: areaStable }
+              : path === personPath ? { id: personId } : {} : {},
             malformed: false })),
-          folders: ['Life/Projects', 'Life/Areas', ...(cohort ? ['Life/Contexts'] : [])], incomplete: false });
+          folders: ['Life/Projects', 'Life/Areas', ...(cohort ? ['Life/Contexts', 'Life/People'] : [])], incomplete: false });
         }
         return outputSchema.parse(await rpc(id, pluginId, method, input, signal));
       },
@@ -117,7 +122,7 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy',
     await writeFile(join(baseline, 'initialized'), '1', { mode: 0o600 });
   } finally { await initial.stop(); }
 
-  const obsidian = host('obsidian', { desktopBinary: '/unused' });
+  const obsidian = host('obsidian', native ? {} : { desktopBinary: '/unused' });
   const gtd = host('gtd', { vaultId: project.source + '/Life' });
   let cloudState = { ...emptyState(), connected: true, mirrors: [{
     id: project.source, folder: { id: 'VmF1bHQ', name: 'Vault', ancestors: [] }, enabled: true,
@@ -136,6 +141,7 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy',
       generation, vaultId: project.source, root: 'Life', projectsFolder: 'Projects', areasFolder: 'Areas', fingerprint,
       project: { ...binding(project.id), id: projectStable, renameTo: 'Life/Projects/Renamed.md' },
       area: { ...binding(areaId), id: areaStable }, context: { ...binding(contextPath), name: 'Errands' }, marker: binding(markerPath),
+      areaActions: true, people: [{ ...binding(personPath), id: personId }], correspondence: true, ownedInventory: true,
     }) });
   } else await gtdPlugin(gtd.bb);
   assert.equal((await status()).mirrors[0].filesystem, 'ready');

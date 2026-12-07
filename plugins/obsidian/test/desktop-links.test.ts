@@ -376,22 +376,24 @@ process.exitCode = result.status ?? 1;
   }
   if (process.env.PA_GTD_TEST_NATIVE === '1') {
     const life = root;
-    await Promise.all(['Projects', 'Areas', 'Contexts'].map(folder => mkdir(join(life, folder), { recursive: true })));
+    await Promise.all(['Projects', 'Areas', 'Contexts', 'People'].map(folder => mkdir(join(life, folder), { recursive: true })));
     const projectId = 'project-' + randomUUID();
     const areaId = 'area-' + randomUUID();
     const generation = randomUUID();
+    const personId = randomUUID();
     const projectPath = 'Projects/Paint.md';
     const destination = 'Projects/Paint the studio.md';
     const fixtures: Record<string, string> = {
       [projectPath]: `---\nid: ${projectId}\narea: ${areaId}\n---\n\n## TODO\n\n- [ ] Buy paint [[Contexts/Errands]]\n\n## Notes\n\nKeep this paragraph.\n`,
-      'Areas/Studio.md': `---\nid: ${areaId}\n---\n`,
+      'Areas/Studio.md': `---\nid: ${areaId}\n---\n\n## TODO\n\n- [ ] Sweep the studio\n`,
       'Contexts/Errands.md': '# Errands\n',
+      'People/Cat.md': `---\nid: ${personId}\nname: Cat Example\n---\n`,
       'GTD disposable cohort.md': `---\ngtd-cohort-generation: ${generation}\n---\n`,
       'Referring note.md': '[[Projects/Paint]]\n',
     };
     await Promise.all(Object.entries(fixtures).map(([path, text]) => writeFile(join(root, path), text)));
     await assert.rejects(harness.behavior.callRpc('gtdCohortIdentity', { vaultId: id, root: '' }, caller), /Only GTD/);
-    const { fingerprint, legacyPending } = await harness.behavior.callRpc('gtdCohortIdentity', { vaultId: id, root: '' }, gtd) as
+    const { fingerprint, legacyPending } = await harness.behavior.callRpc('vaultDirectoryEvidence', { vaultId: id, root: '' }, gtd) as
       { fingerprint: string; legacyPending: boolean };
     assert.equal(legacyPending, false);
     const bind = (path: string) => ({ path, hash: digest(fixtures[path]) });
@@ -402,16 +404,20 @@ process.exitCode = result.status ?? 1;
     const replays: object[] = [];
     const cohortHost = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: id }, sdk: {
       plugins: { async callRpc({ pluginId, method, input }: any) {
+        if (pluginId === 'fastmail' && method === 'fastmailConversationStatus')
+          return { status: 'ok', unread: 0, latestAt: null, sender: null };
         assert.equal(pluginId, 'obsidian');
         calls.push(method);
-        if (method === 'writeNoteSection' || method === 'movePath') {
-          assert.equal(dropped.has(method), false, 'Recovery must use the checked provider RPC');
-          dropped.set(method, input);
+        if (method === 'writeNoteSection' || method === 'movePath' || method === 'addSectionLink') {
+          const key = method === 'writeNoteSection' ? input.path + ':' + input.heading : method;
+          assert.equal(dropped.has(key), false, 'Recovery must use the checked provider RPC');
+          dropped.set(key, input);
           throw new Error('sentinel-private failure before provider dispatch');
         }
         if (method === 'replayLocalMutation') {
           replays.push(input);
-          assert.deepEqual(input, { ...dropped.get(input.type === 'move' ? 'movePath' : 'writeNoteSection'), type: input.type });
+          const key = input.type === 'move' ? 'movePath' : input.type === 'add_link' ? 'addSectionLink' : input.path + ':' + input.heading;
+          assert.deepEqual(input, { ...dropped.get(key), type: input.type });
         }
         return harness.behavior.callRpc(method, input, gtd);
       } },
@@ -422,6 +428,7 @@ process.exitCode = result.status ?? 1;
         project: { ...bind(projectPath), id: projectId, renameTo: destination },
         area: { ...bind('Areas/Studio.md'), id: areaId },
         context: { ...bind('Contexts/Errands.md'), name: 'Errands' },
+        areaActions: true, people: [{ ...bind('People/Cat.md'), id: personId }], correspondence: true, ownedInventory: true,
         marker: bind('GTD disposable cohort.md'),
       }) });
       const cli = (...args: string[]) => cohortHost.harness.behavior.runCli(args);
@@ -446,11 +453,30 @@ process.exitCode = result.status ?? 1;
       await writeFile(physical, wrote.replace('- [ ] Wash brushes', '- [x] Wash brushes'));
       assert.equal((await cli('cohort', 'sync')).exitCode, 0);
       assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', reference), { text: 'Buy paint [[Contexts/Errands]]' });
+      const getRole = await cohortHost.harness.behavior.callRpc('readRelationships', { ...reference, kind: 'project' }) as { version: string };
+      const roleUpdate = { ...reference, kind: 'project', version: getRole.version, operationId: randomUUID(),
+        changes: [{ operation: 'set', person: 'People/Cat.md', role: 'Painter' }] };
+      const changeRole = await cohortHost.harness.behavior.callAgentTool('gtd_update_relationships', roleUpdate);
+      assert.match(JSON.stringify(changeRole), /uncertain/);
+      const inbox = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
+      assert.equal((await cli('cohort', 'sync')).exitCode, 0);
+      const gtdOperationId = await import('../../gtd/core/operation-id.ts');
+      const url = 'https://app.fastmail.com/mail/synthetic';
+      const link = { ...reference, title: 'Generated mail', url, operationId: gtdOperationId.noteOperationId() };
+      assert.equal((await cohortHost.harness.behavior.callRpc('addCorrespondence', link, inbox) as { state: string }).state, 'uncertain');
+      const inspect = () => cohortHost.harness.behavior.callRpc('inspectReviewCorrespondence',
+        { ...reference, url, operationId: link.operationId }, inbox);
+      assert.equal(await inspect(), 'receipt_missing');
+      assert.equal((await cli('cohort', 'sync')).exitCode, 0);
+      assert.equal(await inspect(), 'linked');
+      const beforeMove = await readFile(physical, 'utf8');
+      assert.match(beforeMove, /Painter/);
+      assert.match(beforeMove, /Generated mail/);
       assert.equal((await cli('cohort', 'rename')).exitCode, 2);
-      assert.equal(await readFile(physical, 'utf8'), wrote.replace('- [ ] Wash brushes', '- [x] Wash brushes'));
+      assert.equal(await readFile(physical, 'utf8'), beforeMove);
       const moved = await cli('cohort', 'rename');
       assert.equal(moved.exitCode, 0, moved.stdout);
-      assert.equal(replays.length, 2);
+      assert.equal(replays.length, 4);
       assert.match(await readFile(join(root, destination), 'utf8'), /\[x\] Wash brushes/);
       const inbound = await readFile(join(life, 'Referring note.md'), 'utf8');
       assert.match(inbound, /Paint the studio/);

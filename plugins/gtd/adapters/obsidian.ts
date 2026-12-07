@@ -31,6 +31,16 @@ const inventorySchema = z.object({
   folders: z.array(relativeFolder).max(100000),
   incomplete: z.boolean(),
 });
+type VaultInventorySource = z.infer<typeof inventorySchema>['source'];
+export function inventorySource(vault: VaultInventorySource, root: string, scope: string, observedAt: string) {
+  const vaultName = root.split('/').at(-1) || vault.name;
+  return {
+    backend: 'obsidian' as const, id: vault.vaultId, name: vaultName || 'Obsidian vault',
+    ...(vaultName ? { obsidian: { vault: vaultName, root } } : {}),
+    scope, observedAt, lastSuccessfulSync: vault.lastSuccess,
+    sync: { connected: vault.cloudConnected, enabled: vault.enabled, phase: vault.phase, failure: vault.failure },
+  };
+}
 export const noteEvidence = z.object({
   hash: z.string().regex(/^[0-9a-f]{64}$/),
   properties: z.record(z.string(), z.unknown()),
@@ -170,7 +180,11 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   constructor(private sdk: BbPluginApi['sdk'], private config: { vaultId: string; folder: string; root?: string; areasFolder?: string },
     private evidence?: ProjectEvidence,
-    private boundArea?: (path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>) => string | undefined) {}
+    private boundArea?: (path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>) => string | undefined,
+    private ownedRoles?: (target: ActionTarget, signal: AbortSignal) => Promise<z.output<typeof relationshipRow>[] | undefined>,
+    private ownedInventory?: (signal: AbortSignal) => Promise<{
+      projects: z.output<typeof snapshotSchema>; areas: z.output<typeof areaSnapshotSchema>;
+    }>) {}
 
   invalidate() { this.generation++; }
 
@@ -345,7 +359,13 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
       while (!signal.aborted && next < targets.length) {
         const target = targets[next++];
         try {
-          const { text } = await this.readRelationships({ kind: target.kind, source: this.config.vaultId, id: target.id }, signal);
+          const ref = { kind: target.kind, source: this.config.vaultId, id: target.id };
+          const owned = await this.ownedRoles?.(ref, signal);
+          if (owned) {
+            visit(target, owned);
+            continue;
+          }
+          const { text } = await this.readRelationships(ref, signal);
           const table = parseRelationships(text, this.peopleFolder);
           if (!table) complete = false;
           else visit(target, table.rows);
@@ -432,14 +452,15 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     return noteEvidence.parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId, path, operationId }, signal));
   }
 
-  async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal) {
+  async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal, replay = false) {
     if ('urls' in input) {
       const from = input.kind === 'snooze' ? [correspondenceSections.active, correspondenceSections.legacy] : [correspondenceSections.snoozed];
       const to = input.kind === 'unsnooze' ? correspondenceSections.active : correspondenceSections.snoozed;
       const { vaultId, path } = this.projectSection(input.source, input.id, to);
-      return correspondenceReceipt.parse(await vaultRpc(this.sdk, 'editDatedSectionLinks', {
+      return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : 'editDatedSectionLinks', {
         vaultId, path, from, to, fromDated: input.kind !== 'snooze', urls: input.urls,
         expectedHash: input.expectedHash, operationId: input.operationId,
+        ...(replay && { type: 'edit_dated_links' }),
         ...(input.kind !== 'unsnooze' ? { returnDate: input.returnDate } : {}),
       }, signal));
     }
@@ -447,10 +468,12 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const heading = kind === 'archive' || input.status === 'archived' ? 'Archived conversations' : 'Active conversations';
     const target = this.projectSection(source, id, heading);
     const base = { vaultId: target.vaultId, path: target.path, expectedHash, operationId, url };
-    if (kind === 'archive') return correspondenceReceipt.parse(await vaultRpc(this.sdk, 'moveSectionLink', {
-      ...base, from: ['Active conversations', 'Correspondence'], to: heading,
+    if (kind === 'archive') return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : 'moveSectionLink', {
+      ...base, from: ['Active conversations', 'Correspondence'], to: heading, ...(replay && { type: 'move_link' }),
     }, signal));
-    return correspondenceReceipt.parse(await vaultRpc(this.sdk, 'addSectionLink', { ...base, heading, title: input.title }, signal));
+    return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : 'addSectionLink', {
+      ...base, heading, title: input.title, ...(replay && { type: 'add_link' }),
+    }, signal));
   }
 
   async readAreaStandard({ source, id }: { source: string; id: string }, signal: AbortSignal) {
@@ -472,6 +495,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
   }
 
   async checkAccess(signal: AbortSignal) {
+    if (this.ownedInventory) { await this.ownedInventory(signal); return; }
     const generation = this.generation;
     const result = await readVaultInventory(this.sdk, {
       vaultId: this.config.vaultId, root: this.config.root ?? '', folders: [], fields: [],
@@ -504,6 +528,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const projectFolder = this.scope(this.config.folder);
     const areaFolder = this.scope(this.config.areasFolder ?? this.config.folder);
     try {
+      if (this.ownedInventory) return await this.ownedInventory(signal);
       const inventory = await readVaultInventory(this.sdk, {
         vaultId: this.config.vaultId, root,
         ...(projects ? {} : { folders: [areaFolder] }),
@@ -517,13 +542,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
       const folders = new Set(inventory.folders);
       const vault = inventory.source;
       const observedAt = new Date().toISOString();
-      const vaultName = root.split('/').at(-1) || vault.name;
-      const source = (scope: string) => ({
-        backend: 'obsidian', id: vault.vaultId, name: vaultName || 'Obsidian vault',
-        ...(vaultName ? { obsidian: { vault: vaultName, root } } : {}),
-        scope, observedAt, lastSuccessfulSync: vault.lastSuccess,
-        sync: { connected: vault.cloudConnected, enabled: vault.enabled, phase: vault.phase, failure: vault.failure },
-      });
+      const source = (scope: string) => inventorySource(vault, root, scope, observedAt);
       for (const path of folders) this.evidence?.entries.add(path);
       for (const path of notes) this.evidence?.entries.add(path);
       const warnings = (): Set<Warning> => new Set(notes.size < inventory.notes.length ? ['duplicate_id'] : []);

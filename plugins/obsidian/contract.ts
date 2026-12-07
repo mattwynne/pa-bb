@@ -44,6 +44,25 @@ const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true
 });
 const sectionWrite = sectionInput.extend({ expectedHash: hash, operationId, text: sectionText });
 const sectionResult = z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict();
+const addLinkInput = sectionInput.extend({
+      expectedHash: hash, operationId,
+      title: z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f\x7f]+$/),
+      url: z.string().min(1).max(2048).regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u),
+    });
+const moveLinkInput = noteInput.extend({
+      expectedHash: hash, operationId, url: z.string().min(1).max(2048),
+      from: z.array(sectionHeading).min(1).max(2), to: sectionHeading,
+    }).refine(input => new Set([...input.from, input.to].map(heading => heading.toLocaleLowerCase('und'))).size === input.from.length + 1);
+const editDatedLinksInput = noteInput.extend({
+      expectedHash: hash, operationId,
+      from: z.array(sectionHeading).min(1).max(2), to: sectionHeading,
+      urls: z.array(z.string().min(1).max(2048)).min(1).max(40),
+      fromDated: z.boolean(), returnDate: linkReturnDate.optional(),
+    }).refine(({ from, to, urls, fromDated, returnDate }) =>
+      new Set(urls).size === urls.length && new Set(from.map(heading => heading.toLocaleLowerCase('und'))).size === from.length &&
+      (fromDated || returnDate !== undefined) &&
+      (!from.some(heading => heading.toLocaleLowerCase('und') === to.toLocaleLowerCase('und')) ||
+        (fromDated && returnDate !== undefined && from.length === 1 && from[0] === to)));
 const actionSaveReceipt = z.strictObject({
   source: z.enum(['obsidian_ledger', 'icloud_receipt', 'obsidian_pending']),
   stage: z.enum(['intent_recorded', 'publication_dispatched', 'terminal_receipt']),
@@ -94,6 +113,10 @@ export const rpcContract = defineRpcContract({
     input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
     output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
   },
+  vaultDirectoryEvidence: {
+    input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
+    output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
+  },
   inboxZeroReadNote: {
     input: noteInput,
     output: z.object({ hash, text: z.string().max(64000), properties: z.record(z.string(), z.unknown()),
@@ -117,34 +140,9 @@ export const rpcContract = defineRpcContract({
     input: sectionWrite,
     output: sectionResult,
   },
-  addSectionLink: {
-    input: sectionInput.extend({
-      expectedHash: hash, operationId,
-      title: z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f\x7f]+$/),
-      url: z.string().min(1).max(2048).regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u),
-    }),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
-  },
-  moveSectionLink: {
-    input: noteInput.extend({
-      expectedHash: hash, operationId, url: z.string().min(1).max(2048),
-      from: z.array(sectionHeading).min(1).max(2), to: sectionHeading,
-    }).refine(input => new Set([...input.from, input.to].map(heading => heading.toLocaleLowerCase('und'))).size === input.from.length + 1),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
-  },
-  editDatedSectionLinks: {
-    input: noteInput.extend({
-      expectedHash: hash, operationId,
-      from: z.array(sectionHeading).min(1).max(2), to: sectionHeading,
-      urls: z.array(z.string().min(1).max(2048)).min(1).max(40),
-      fromDated: z.boolean(), returnDate: linkReturnDate.optional(),
-    }).refine(({ from, to, urls, fromDated, returnDate }) =>
-      new Set(urls).size === urls.length && new Set(from.map(heading => heading.toLocaleLowerCase('und'))).size === from.length &&
-      (fromDated || returnDate !== undefined) &&
-      (!from.some(heading => heading.toLocaleLowerCase('und') === to.toLocaleLowerCase('und')) ||
-        (fromDated && returnDate !== undefined && from.length === 1 && from[0] === to))),
-    output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
-  },
+  addSectionLink: { input: addLinkInput, output: sectionResult },
+  moveSectionLink: { input: moveLinkInput, output: sectionResult },
+  editDatedSectionLinks: { input: editDatedLinksInput, output: sectionResult },
   createNote: {
     input: noteInput.extend({ operationId, text: z.string().max(64000) }),
     output: z.object({ operationId, outcome, reason: z.literal('conflict').optional() }).strict(),
@@ -157,6 +155,9 @@ export const rpcContract = defineRpcContract({
   replayLocalMutation: {
     input: z.discriminatedUnion('type', [
       sectionWrite.extend({ type: z.literal('section') }),
+      addLinkInput.extend({ type: z.literal('add_link') }),
+      moveLinkInput.safeExtend({ type: z.literal('move_link') }),
+      editDatedLinksInput.safeExtend({ type: z.literal('edit_dated_links') }),
       moveInput.extend({ type: z.literal('move'), kind: z.literal('note'), expectedHash: hash }),
     ]),
     output: z.union([sectionResult, moveOutput]),

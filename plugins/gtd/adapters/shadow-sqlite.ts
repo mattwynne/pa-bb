@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ShadowStore } from '../application/shadow.ts';
-import type { RecordKind } from '../domain/shadow.ts';
+import type { Candidate, RecordKind } from '../domain/shadow.ts';
 import { sqliteShadowActionStore } from './action-sqlite.ts';
 
 type ShadowDb = Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>;
@@ -22,8 +22,8 @@ export function shadowStore(db: ShadowDb): ShadowStore {
   const identity = db.prepare<[string, RecordKind, string], { id: string }>(
     'SELECT id FROM gtd_shadow_identities WHERE scope = ? AND kind = ? AND evidence_key = ?');
   const reserve = db.prepare('INSERT INTO gtd_shadow_identities VALUES (?, ?, ?, ?)');
-  const read = db.prepare<[string], { evidence: string }>(
-    'SELECT evidence FROM gtd_shadow_snapshots WHERE scope = ?');
+  const read = db.prepare<[string], { records: string; evidence: string }>(
+    'SELECT records, evidence FROM gtd_shadow_snapshots WHERE scope = ?');
   const save = db.prepare(`
     INSERT INTO gtd_shadow_snapshots VALUES (?, ?, ?)
     ON CONFLICT(scope) DO UPDATE SET records = excluded.records, evidence = excluded.evidence
@@ -42,6 +42,7 @@ export function shadowStore(db: ShadowDb): ShadowStore {
         },
         actions,
         save: (records, snapshot) => save.run(scope, JSON.stringify(records), JSON.stringify(snapshot)),
+        readRecords: () => JSON.parse(read.get(scope)!.records) as Candidate[],
       });
     }).immediate(),
   };

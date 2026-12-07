@@ -47,18 +47,20 @@ function writeReply(result: SaveResult, success: Record<string, unknown>) {
 
 type CorrespondencePorts = {
   read: (input: Reference, signal: AbortSignal) => Promise<SavedConversations>;
+  readForWrite?: (input: Reference, signal: AbortSignal) => Promise<SavedConversations>;
   verify: (url: string) => Promise<MailStatus>;
   write: (input: CorrespondenceWrite, signal: AbortSignal) => Promise<SaveResult>;
 };
 
 export function correspondenceActions(ports: CorrespondencePorts, clock: () => number, newOperationId: () => string) {
-  const find = async (input: z.infer<typeof conversation>, signal: AbortSignal) => {
-    const { hash, correspondence } = await ports.read(input, signal);
+  const readForWrite = ports.readForWrite ?? ports.read;
+  const find = async (input: z.infer<typeof conversation>, signal: AbortSignal, forWrite = false) => {
+    const { hash, correspondence } = await (forWrite ? readForWrite : ports.read)(input, signal);
     return { hash, correspondence, row: savedLinks(correspondence).find(link => link.conversationId === input.conversationId) };
   };
   const change = async (input: z.infer<typeof archiveInput>, edit: z.infer<typeof correspondenceChange>,
     signal: AbortSignal): Promise<z.infer<typeof correspondenceChangeResult>> => {
-    const { hash, correspondence, row } = await find(input, signal);
+    const { hash, correspondence, row } = await find(input, signal, true);
     if (!row) return { state: 'blocked', reason: 'not_listed' };
     if (row.status === 'archived') return { state: 'blocked', reason: 'archived' };
     const { source, id, operationId } = input;
@@ -82,7 +84,7 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
     return save({ ...base, kind: row.status === 'snoozed' ? 'reschedule' : 'snooze', returnDate: edit.returnDate }, 'snoozed');
   };
   const refresh = async (input: Reference, signal: AbortSignal): Promise<z.infer<typeof correspondenceRefresh>> => {
-    const { hash, correspondence } = await ports.read(input, signal);
+    const { hash, correspondence } = await readForWrite(input, signal);
     const rows = await lookupCorrespondence([...correspondence.active.links, ...correspondence.snoozed.links], ports.verify, signal);
     const mail = new Map(rows.map(({ url, mail }) => [url, mail]));
     const today = correspondenceDate(clock());
@@ -115,7 +117,7 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
   const add = async (input: z.infer<typeof correspondenceAdd>, signal: AbortSignal): Promise<z.infer<typeof correspondenceAddResult>> => {
     if (!mailProvider(input.url)) return { code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
     let current: SavedConversations;
-    try { current = await ports.read(input, signal); }
+    try { current = await readForWrite(input, signal); }
     catch (error) {
       const safe = safeError(error, signal);
       return { state: 'not_saved', operationId: input.operationId, outcome: 'not_saved',
@@ -137,7 +139,7 @@ export function correspondenceActions(ports: CorrespondencePorts, clock: () => n
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     const result = await ports.write({ ...input, kind: 'add', status, expectedHash: hash }, signal);
     if (result.outcome === 'saved_locally_pending_sync') return { state: 'added', status, conversationId: conversationId(input.url), ...result };
-    if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId, failure: result.failure,
+    if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId, ...(result.failure && { failure: result.failure }),
       nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' };
     return { state: 'not_saved', ...result, nextAction: result.reason === 'busy'
       ? 'The iCloud mirror was busy before Obsidian started the save. Check the project again once the mirror is available.'
@@ -188,7 +190,7 @@ export function registerCorrespondenceTools(bb: BbPluginApi, ports: Corresponden
     description: 'On an explicit request, move one saved email link from active (including legacy Correspondence) to Archived conversations in the exact project note. Supply the conversationId from gtd_list_correspondence and a fresh operationId (UUID). Does not change mailbox state. For uncertain saves, inspect the Obsidian receipt by operationId before retrying.',
     async execute(input, context) {
       try {
-        const { hash, row } = await actions.find(input, context.signal);
+        const { hash, row } = await actions.find(input, context.signal, true);
         if (!row) return missing();
         if (row.status === 'archived') return reply({ state: 'already_archived' });
         if (row.status === 'snoozed') return reply({ code: 'snoozed', nextAction: 'Unsnooze this conversation before archiving it.' }, true);

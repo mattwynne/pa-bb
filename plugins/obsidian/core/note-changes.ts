@@ -12,10 +12,13 @@ type Request = { digest: string; operation_id: string; outcome: 'accepted' | 're
 export function noteChanges(bb: BbPluginApi, vault: Obsidian) {
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS note_change_requests (
-    request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, operation_id TEXT NOT NULL, outcome TEXT
+    request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, operation_id TEXT NOT NULL, outcome TEXT, vault_id TEXT
   )`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('note_change_requests') WHERE name = 'vault_id'").get())
+    db.exec('ALTER TABLE note_change_requests ADD COLUMN vault_id TEXT');
   const find = db.prepare('SELECT digest, operation_id, outcome FROM note_change_requests WHERE request_id = ?');
-  const claim = db.prepare('INSERT INTO note_change_requests VALUES (?, ?, ?, NULL)');
+  const claim = db.prepare('INSERT INTO note_change_requests (request_id, digest, operation_id, vault_id) VALUES (?, ?, ?, ?)');
+  const bindLegacy = db.prepare('UPDATE note_change_requests SET vault_id = ? WHERE request_id = ? AND vault_id IS NULL');
   const finish = db.prepare('UPDATE note_change_requests SET outcome = ? WHERE request_id = ?');
   const active = new Map<string, { digest: string; task: Promise<Outcome> }>();
 
@@ -29,7 +32,8 @@ export function noteChanges(bb: BbPluginApi, vault: Obsidian) {
     if (signal.aborted) return Promise.resolve('retry');
 
     const operationId = prior?.operation_id ?? noteOperationId();
-    if (!prior) claim.run(requestId, digest, operationId);
+    if (!prior) claim.run(requestId, digest, operationId, change.vaultId);
+    else bindLegacy.run(change.vaultId, requestId);
     const task = vault.applyNoteChange(change, operationId, Boolean(prior), signal).then(outcome => {
       if (outcome === 'accepted' || outcome === 'rejected') finish.run(outcome, requestId);
       return outcome;
@@ -37,4 +41,10 @@ export function noteChanges(bb: BbPluginApi, vault: Obsidian) {
     active.set(requestId, { digest, task });
     return task;
   };
+}
+
+export function pendingNoteChanges(db: ReturnType<BbPluginApi['storage']['database']>, vaultId: string) {
+  // A legacy ticket cannot be attributed without its original request.
+  return !!db.prepare('SELECT 1 FROM note_change_requests WHERE outcome IS NULL AND (vault_id IS NULL OR vault_id = ?) LIMIT 1')
+    .get(vaultId);
 }

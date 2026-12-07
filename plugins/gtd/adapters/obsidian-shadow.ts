@@ -18,7 +18,9 @@ import type { Candidate, Conversation, Observation, RecordKind } from '../domain
 import { areaFromNote, areaLookup, noteEvidence, ObsidianBackend, projectFromNote,
   readVaultInventory, resolveAreaDeclaration, vaultRpc } from './obsidian.ts';
 import { compareShadow, identifyObservation, ShadowHold, stageShadow,
-  type Binding, type Comparable, type SharedComparison, type Finding, type LegacyActionQuery, type ShadowStore } from '../application/shadow.ts';
+  type Binding, type Comparable, type SharedComparison, type Finding, type LegacyActionQuery,
+  type LegacyNextQuery, type ShadowStore } from '../application/shadow.ts';
+import { cutoverManifest } from './cutover-manifest.ts';
 
 export type ShadowScope = { vaultId: string; root: string; folder: string; areasFolder: string };
 const noteLimit = 200;
@@ -33,7 +35,9 @@ type ActionEvidence = {
   target: ActionTarget;
   legacy: ActionValues[];
   open: ReturnType<typeof openActions>;
+  topLevel: number[];
   roles: { person: string; name: string; role: string }[];
+  correspondence?: Conversation[];
   legacyLinks?: { title: string; url: string }[];
 };
 
@@ -59,6 +63,7 @@ export async function previewObsidianShadow(
   checkScope: () => Promise<void>,
   readHistoryAreas: (offset: number) => { scope: string; areas: Area[]; nextOffset: number | null },
   signal: AbortSignal,
+  checkDirectory?: () => Promise<{ fingerprint: string; legacyPending: boolean } | null>,
 ) {
   const { vaultId, root, folder, areasFolder } = scope;
   const [projectRoot, areaRoot, contextRoot, peopleRoot] =
@@ -91,6 +96,7 @@ export async function previewObsidianShadow(
   const base = { scope, authority: 'legacy' as const, replacementEligible: false, unsupported };
   try {
     await checkScope();
+    const initialDirectory = await checkDirectory?.();
     requireEvidence(roots.every((value, i) => roots.every((other, j) =>
       i === j || (value !== other && !scopedWithin(value, other)))), 'overlapping_roots');
     const inventory = () => readVaultInventory(sdk, {
@@ -215,7 +221,9 @@ export async function previewObsidianShadow(
       const roles = table!.rows.map(({ person, name, role }) => ({ person, name, role }));
       const layout = actionLayout(actions.text);
       const evidence: ActionEvidence = { target, roles,
-        legacy: listActions(actions.text).map(values), open: openActions(actions.text, target.kind) };
+        legacy: listActions(actions.text).map(values), open: openActions(actions.text, target.kind),
+        topLevel: layout.flatMap((action, index) => action.topLevel ? [index] : []),
+      };
       ownerEvidence.set(binding.key, evidence);
       const candidateRoles = roles.flatMap(({ person, role }) => {
         const linked = byPath.get(person);
@@ -246,7 +254,10 @@ export async function previewObsidianShadow(
       requireEvidence(hash === binding.hash, 'note_changed', row.id);
       const candidate = combineCorrespondence(active, archived, legacy, snoozed);
       requireEvidence(Object.values(candidate).every(section => !section.incomplete), 'partial_correspondence', row.id);
-      ownerEvidence.get(binding.key)!.legacyLinks = legacy.links;
+      const conversations = flattenConversations(candidate);
+      const owner = ownerEvidence.get(binding.key)!;
+      owner.legacyLinks = legacy.links;
+      owner.correspondence = conversations;
       const deferUntil = returnDate.safeParse(properties['defer-until']).data ?? null;
       if (properties['defer-until'] !== undefined && deferUntil === null) {
         findings.push({ reason: 'invalid_deferral_date', path: row.id, surface: 'projects' });
@@ -254,7 +265,7 @@ export async function previewObsidianShadow(
       observations.push({ kind: 'project', key: binding.key, certainty: binding.certainty, title: row.title, status: row.status, deferUntil,
         areas: projectAreaIds(row).map(id => byPath.get(id)!.key),
         areaGroups: projectAreas(areas, row).map(area => byPath.get(area.id)!.key),
-        conversations: flattenConversations(candidate), ...actionAndRoles });
+        conversations, ...actionAndRoles });
     }
 
     stage = 'legacy';
@@ -262,6 +273,14 @@ export async function previewObsidianShadow(
     const [contexts, people] = await Promise.all([backend.listContexts(signal), backend.readPeople(signal)]);
     requireEvidence(legacy.projects.complete && legacy.areas.complete && contexts.complete && people.complete, 'partial_legacy_query');
     requireEvidence(!people.notes.some(note => note.malformed) && new Set(people.notes.map(note => note.path)).size === people.notes.length, 'partial_people');
+    if (checkDirectory) {
+      for (const row of ownerEvidence.values()) {
+        if (row.target.kind !== 'project') continue;
+        const next = await backend.readNextAction(row.target, signal);
+        const expected = row.open.find(action => action.next)?.text ?? null;
+        requireEvidence(next.text === expected, 'next_action_summary_difference', row.target.id);
+      }
+    }
     stage = 'references';
     const threads = await readThreadReferences(sdk, vaultId, signal);
     requireEvidence(!threads.warnings.length, 'partial_thread_references');
@@ -286,12 +305,16 @@ export async function previewObsidianShadow(
       watch = 'matched';
     }
     await checkScope();
+    const finalDirectory = await checkDirectory?.();
+    requireEvidence(initialDirectory?.fingerprint === finalDirectory?.fingerprint, 'physical_scope_changed');
     signal.throwIfAborted();
     scan = 'rechecked';
     requireEvidence(Buffer.byteLength(JSON.stringify([observations, threads.refs])) <= evidenceLimit, 'evidence_limit');
     stage = 'shadow';
     const legacyActions: LegacyActionQuery[] = [];
+    const legacyNext: LegacyNextQuery[] = [];
     for (const [key, source] of ownerEvidence) {
+      legacyNext.push({ key, topLevel: source.topLevel, expected: source.open.filter(action => action.next).map(values) });
       legacyActions.push({ key, expected: source.legacy });
       if (source.target.kind === 'project' && !projects.some(project => project.id === source.target.id && project.status === 'active')) continue;
       const expected = source.open.map(values);
@@ -342,6 +365,9 @@ export async function previewObsidianShadow(
         if (row.kind === 'project') {
           const current = legacy.projects.projects.find(project => project.id === path);
           compare('areas', pathsFor(row.areaGroups), projectAreas(legacy.areas.areas, current).map(area => area.id), path);
+          const linkValues = (links: Conversation[]) => links.map(link =>
+            [link.status, link.title, link.url, link.status === 'snoozed' ? link.returnDate : null]);
+          compare('correspondence', linkValues(row.conversations), linkValues(source.correspondence!), path);
         }
       }
 
@@ -359,7 +385,7 @@ export async function previewObsidianShadow(
     const firstHistory = readHistoryAreas(0);
     const secondHistory = firstHistory.nextOffset === null ? null : readHistoryAreas(firstHistory.nextOffset);
     const result = stageShadow(store, key, {
-      observations, bindings, legacyActions, sharedComparisons, observationFindings: findings,
+      observations, bindings, legacyActions, legacyNext, sharedComparisons, observationFindings: findings,
       visiblePaths: new Set([...notes.keys(), ...[...folders].map(path => path + '/')]),
       legacyReferences: ({ bindings: current, declaredPaths }) => ({
         history: { scope: firstHistory.scope, coverage: secondHistory?.nextOffset != null ? 'partial' : 'complete',
@@ -376,7 +402,12 @@ export async function previewObsidianShadow(
         roles: [...ownerEvidence.values()].filter(row => row.roles.length).map(row => ({ path: row.target.id, rows: row.roles })),
       }),
     }, randomUUID, evidenceLimit);
-    return { ...base, ...result, state: 'staged' as const, scan, watch, checked, findings: result.findings.slice(0, 100) };
+    const manifest = cutoverManifest(scope, result, {
+      watchRevision: startRevision, inventoryRevision: digest(inventoryView(first)),
+      unmappedNotes: inventoryNotes.filter(note => !paths.has(note.path)).map(note => note.path),
+    }, finalDirectory?.fingerprint ?? null);
+    const providerPending = initialDirectory && finalDirectory ? initialDirectory.legacyPending || finalDirectory.legacyPending : null;
+    return { ...base, ...result, manifest, providerPending, state: 'staged' as const, scan, watch, checked, findings: result.findings.slice(0, 100) };
   } catch (error) {
     if (error instanceof ShadowHold) {
       if (error.evidence) {

@@ -9,6 +9,7 @@ import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { flowDay } from '../flow-contract.ts';
+import { openActions } from '../core/actions.ts';
 import type { Candidate } from '../domain/shadow.ts';
 
 const projectId = 'project-00000000-0000-4000-8000-000000000001';
@@ -61,6 +62,7 @@ async function fixture(t: TestContext) {
   const controls = {
     partial: false, conflictAt: 0, noteReads: 0, unknownFailure: false, legacyAreaMismatch: false,
     beforeInventory: undefined as undefined | ((input: any) => Promise<void>),
+    fingerprint: proof('synthetic directory'), providerPending: false,
   };
   const properties = (text: string) => {
     const end = text.indexOf('\n---\n', 3);
@@ -79,6 +81,8 @@ async function fixture(t: TestContext) {
       if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: 'Life', name: 'Generated' }], incomplete: false };
       assert.equal(input.vaultId, 'one');
       if (method === 'inventoryRevision') return null;
+      if (method === 'vaultDirectoryEvidence')
+        return { fingerprint: controls.fingerprint, legacyPending: controls.providerPending };
       if (method === 'vaultInventory') {
         await controls.beforeInventory?.(input);
         const within = (path: string, root: string) => path === root || path.startsWith(root + '/');
@@ -91,7 +95,7 @@ async function fixture(t: TestContext) {
               .filter(([key]) => input.fields.includes(key) && !(controls.legacyAreaMismatch && key === 'area' && !input.fields.includes('id')))) };
           })) };
       }
-      assert.ok(['noteEvidence', 'readNoteSection', 'readSectionLinks'].includes(method), 'unexpected RPC: ' + method);
+      assert.ok(['noteEvidence', 'readNoteSection', 'readSectionLinks', 'readSectionTask'].includes(method), 'unexpected RPC: ' + method);
       const text = await readFile(join(directory, input.path), 'utf8');
       const hash = proof(text);
       if (method === 'noteEvidence') {
@@ -107,6 +111,7 @@ async function fixture(t: TestContext) {
       const next = lines.findIndex((line, i) => i > heading && line.startsWith('## '));
       const section = heading === -1 ? '' : lines.slice(heading + 1, next === -1 ? undefined : next).join('\n').trim();
       if (method === 'readNoteSection') return { hash, text: section };
+      if (method === 'readSectionTask') return { text: openActions(section, 'project').find(row => row.next)?.text ?? null };
       const links = [...section.matchAll(/^- \[(.*)\]\((\S+)\)(?: — (\d{4}-\d\d-\d\d))?$/gm)]
         .map(([, title, url, returnDate]) => ({ title, url, ...(returnDate && { returnDate }) }));
       return { hash, links, incomplete: false };
@@ -150,7 +155,7 @@ test('stages a private ordered candidate and compares legacy semantics on a gene
   assert.deepEqual(initial.coverage, {
     projects: 'shared_rule_round_trip', areas: 'shared_rule_round_trip', actions: 'independent_query_parity',
     contexts: 'shared_rule_round_trip', people: 'shared_rule_round_trip', roles: 'shared_rule_round_trip',
-    correspondence: 'imported', nextActions: 'unverified',
+    correspondence: 'shared_rule_round_trip', nextActions: 'independent_query_parity',
   });
   assert.equal(f.calls.filter(method => method === 'readSectionLinks').length, 4);
   const note = initial.bindings.find((row: any) => row.path === paint);
@@ -185,6 +190,48 @@ test('stages a private ordered candidate and compares legacy semantics on a gene
   assert.deepEqual(reopened.prepare('SELECT records, evidence FROM gtd_shadow_snapshots').all(), snapshot);
   reopened.close();
   f.noWrites();
+});
+
+test('rechecks the exact synthetic cutover manifest and preserves unresolved legacy work', async t => {
+  const f = await fixture(t);
+  const run = async (...args: string[]) => {
+    const result = await f.harness.behavior.runCli(['cutover', ...args]);
+    return { code: result.exitCode, ...JSON.parse(result.stdout!) };
+  };
+  const reviewed = await run('preview');
+  assert.equal(reviewed.code, 0, JSON.stringify(reviewed));
+  const { manifest } = reviewed;
+  assert.equal(manifest.fingerprint, f.controls.fingerprint);
+  const owner = manifest.bindings.find((binding: any) => binding.path === paint);
+  assert.equal(owner.hash, proof(paintText));
+  assert.deepEqual(owner.topLevelActionIds, [owner.actionIds[0], owner.actionIds[2], owner.actionIds[3]]);
+  assert.ok(owner.fields.includes('Snoozed conversations'));
+  assert.ok(manifest.bindings.find((binding: any) => binding.path === cat).fields.includes('organization'));
+  assert.equal(manifest.references.threads.length, 3);
+  const check = () => run('rehearse', '--revision', manifest.revision);
+  const blocked = await check();
+  assert.equal(blocked.code, 2);
+  assert.equal(blocked.observedRevision, manifest.revision);
+  assert.ok(blocked.findings.includes('writer_coverage_unverified'));
+  assert.ok(!blocked.findings.includes('manifest_changed'));
+
+  // The dependency is absent, so the queue will retain the original request
+  // and its prepared evidence even if the background tick runs.
+  f.db.prepare(`INSERT INTO gtd_mutations (request_id, caller, command, scope, target, dependency, state, prepared)
+    VALUES ('request', 'inbox-zero', '{}', ?, 'owner', 'prerequisite', 'pending', 'prepared evidence')`)
+    .run(JSON.stringify(['obsidian', 'one/Life', 'Projects', 'Areas', false]));
+  f.controls.providerPending = true;
+  const pending = await check();
+  assert.ok(pending.findings.includes('legacy_pending'), JSON.stringify(pending));
+  assert.ok(pending.findings.includes('legacy_receipts_unresolved'));
+  assert.ok(pending.findings.includes('provider_pending'));
+  assert.deepEqual(f.db.prepare('SELECT state, prepared FROM gtd_mutations WHERE request_id = ?').get('request'),
+    { state: 'pending', prepared: 'prepared evidence' });
+
+  await f.put(paint, paintText.replace('Buy paint', 'Buy primer'));
+  assert.ok((await check()).findings.includes('manifest_changed'));
+  f.controls.fingerprint = proof('replacement directory');
+  assert.notEqual((await run('preview')).manifest.fingerprint, manifest.fingerprint);
 });
 
 test('keeps exact identities across a move and supported rename, with a different occupant at the old path', async t => {
@@ -256,7 +303,7 @@ test('holds duplicates, malformed, partial, conflicting, and different evidence 
   const different = await held('semantic_difference');
   assert.equal(different.scan, 'rechecked');
   assert.equal(different.coverage.projects, 'different');
-  assert.equal(different.coverage.correspondence, 'unverified');
+  assert.equal(different.coverage.correspondence, 'shared_rule_round_trip');
   f.controls.legacyAreaMismatch = false;
   f.controls.beforeInventory = async () => { throw new Error('sentinel-private-provider content@example.test'); };
   const unknown = await held('unavailable');

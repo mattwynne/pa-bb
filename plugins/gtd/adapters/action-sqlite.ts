@@ -7,10 +7,11 @@ type ActionDb = Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>;
 
 // The caller owns the connection. The preview stores its rows separately and
 // has no publication queue.
-export const sqliteActionStore = (db: ActionDb) => createStore(db, 'gtd_action');
+export const sqliteActionStore = (db: ActionDb, publication: 'queue' | 'cohort' = 'queue') =>
+  createStore(db, 'gtd_action', publication);
 export const sqliteShadowActionStore = (db: ActionDb) => createStore(db, 'gtd_shadow_action');
 
-function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action'): ActionStore {
+function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action', publication: 'queue' | 'cohort' = 'queue'): ActionStore {
   const canPublish = table === 'gtd_action';
   db.transaction(() => db.exec(`
     CREATE TABLE IF NOT EXISTS ${table}_owners (
@@ -106,7 +107,7 @@ function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action'): A
     const sequence = Number(insertReceipt.run(request.id, digest, kind, id, request.kind, request.source,
       JSON.stringify(commit.decision)).lastInsertRowid);
     if (commit.journal) insertJournal.run(sequence, JSON.stringify(commit.journal));
-    if (commit.publish) {
+    if (commit.publish && publication === 'queue') {
       if (!insertPublication) throw new Error('shadow_publication_refused');
       insertPublication.run(sequence);
     }

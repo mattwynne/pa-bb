@@ -4,7 +4,7 @@ import type { ActionStore } from './action-store.ts';
 import { actionApplication } from './actions.ts';
 
 export type Binding = Identity & { path: string; hash: string | null; declaredId: string | null };
-type SavedBinding = Omit<Binding, 'key'> & { id: string; actionIds?: string[] };
+type SavedBinding = Omit<Binding, 'key'> & { id: string; actionIds?: string[]; topLevelActionIds?: string[] };
 type DeclaredPath = { kind: RecordKind; path: string; id: string };
 type Surface = 'projects' | 'areas' | 'actions' | 'contexts' | 'people' | 'roles' | 'correspondence' | 'nextActions';
 type Coverage = 'shared_rule_round_trip' | 'independent_query_parity' | 'imported' | 'different' | 'unverified';
@@ -13,13 +13,13 @@ export type Finding = { reason: string; path?: string; surface?: Surface; id?: s
 // before submitting them, so their source iteration order carries no meaning.
 export type Comparable = string | null | readonly Comparable[];
 export type SharedComparison = {
-  surface: Exclude<Surface, 'actions' | 'correspondence' | 'nextActions'>;
+  surface: Exclude<Surface, 'actions' | 'nextActions'>;
   candidate: Comparable | undefined;
   legacy: Comparable | undefined;
   path?: string;
 };
 
-type Comparison = SharedComparison | (Omit<SharedComparison, 'surface'> & { surface: 'actions' });
+type Comparison = SharedComparison | (Omit<SharedComparison, 'surface'> & { surface: 'actions' | 'nextActions' });
 
 export class ShadowHold extends Error {
   constructor(readonly finding: Finding, readonly evidence?: ReturnType<typeof compareShadow>) { super(finding.reason); }
@@ -37,6 +37,7 @@ export interface ShadowStore {
     reserve(identity: Identity): string;
     actions: ActionStore;
     save(records: Candidate[], snapshot: Snapshot): void;
+    readRecords(): Candidate[];
   }) => T): T;
 }
 
@@ -86,7 +87,7 @@ export function compareShadow(comparisons: readonly Comparison[]) {
       coverage[surface] = 'different';
       findings.push({ reason: 'semantic_difference', surface, ...(path && { path }) });
     } else if (coverage[surface] !== 'different') {
-      coverage[surface] = surface === 'actions' ? 'independent_query_parity' : 'shared_rule_round_trip';
+      coverage[surface] = surface === 'actions' || surface === 'nextActions' ? 'independent_query_parity' : 'shared_rule_round_trip';
     }
   }
   for (const surface of unknown) if (coverage[surface] !== 'different') coverage[surface] = 'unverified';
@@ -96,6 +97,7 @@ export function compareShadow(comparisons: readonly Comparison[]) {
 // The adapter supplies legacy read results translated to domain values. A
 // missing filter means the complete ordered list, and [] means all open rows.
 export type LegacyActionQuery = { key: string; contexts?: (string | null)[]; expected: ActionValues[] };
+export type LegacyNextQuery = { key: string; topLevel: number[]; expected: ActionValues[] };
 const actionValue = ({ title, status, contexts }: ActionValues) => [title, status, contexts] as const;
 
 export function stageShadow(store: ShadowStore, scope: string, input: {
@@ -103,11 +105,12 @@ export function stageShadow(store: ShadowStore, scope: string, input: {
   bindings: ReadonlyMap<string, Binding>;
   visiblePaths: ReadonlySet<string>;
   legacyActions: LegacyActionQuery[];
+  legacyNext: LegacyNextQuery[];
   observationFindings: readonly Finding[];
   sharedComparisons(records: Candidate[]): SharedComparison[];
   legacyReferences(snapshot: Pick<Snapshot, 'bindings' | 'declaredPaths'>): unknown;
 }, newId: () => string, evidenceLimit: number) {
-  return store.transaction(scope, ({ previous, reserve, actions: actionStore, save }) => {
+  return store.transaction(scope, ({ previous, reserve, actions: actionStore, save, readRecords }) => {
     const ids = new Map(input.observations.map(row => [row.key, reserve(row)]));
     const resolve = (key: string) => {
       const id = ids.get(key);
@@ -146,7 +149,27 @@ export function stageShadow(store: ShadowStore, scope: string, input: {
       }
       bindings[index].actionIds = actions.queries.list(owner).map(action => action.id);
     }
-    const comparisons: Comparison[] = input.sharedComparisons(records);
+    const nextComparisons: Comparison[] = [];
+    for (const { key, topLevel, expected } of input.legacyNext) {
+      const owner = owners.get(key);
+      const binding = owner && bindings.find(row => row.id === owner.id);
+      const ids = binding?.actionIds;
+      const eligible = ids && new Set(topLevel.map(index => ids[index]));
+      if (binding && eligible) binding.topLevelActionIds = [...eligible];
+      const actual = owner && actions.queries.next(owner, eligible);
+      nextComparisons.push({ surface: 'nextActions', candidate: actual?.map(actionValue), legacy: expected.map(actionValue),
+        path: input.bindings.get(key)?.path });
+    }
+
+    // Save provisionally inside the same transaction. Parity compares the
+    // persisted query results and any refusal rolls back the entire import.
+    const declaredPaths = [...new Map([...(previous?.declaredPaths ?? []),
+      ...bindings.filter(row => row.declaredId).map(({ kind, path, id }) => ({ kind, path, id }))]
+      .map(row => [JSON.stringify([row.kind, row.path, row.id]), row])).values()];
+    const snapshot = { bindings, declaredPaths, legacyReferences: input.legacyReferences({ bindings, declaredPaths }) };
+    if (new TextEncoder().encode(JSON.stringify(snapshot)).byteLength > evidenceLimit) throw new ShadowHold({ reason: 'evidence_limit' });
+    save(records, snapshot);
+    const comparisons: Comparison[] = [...input.sharedComparisons(readRecords()), ...nextComparisons];
     for (const { key, contexts, expected } of input.legacyActions) {
       const owner = owners.get(key);
       const actual = owner && (contexts === undefined ? actions.queries.list(owner) : actions.queries.open(owner, contexts));
@@ -155,14 +178,6 @@ export function stageShadow(store: ShadowStore, scope: string, input: {
     const compared = compareShadow(comparisons);
     if (compared.findings.length) throw new ShadowHold({ reason: 'parity_difference' }, compared);
 
-    // Prior paths are review evidence and confer no authority over a current occupant.
-    const declaredPaths = [...new Map([...(previous?.declaredPaths ?? []),
-      ...bindings.filter(row => row.declaredId).map(({ kind, path, id }) => ({ kind, path, id }))]
-      .map(row => [JSON.stringify([row.kind, row.path, row.id]), row])).values()];
-    const snapshot = { bindings, declaredPaths, legacyReferences: input.legacyReferences({ bindings, declaredPaths }) };
-    if (new TextEncoder().encode(JSON.stringify(snapshot)).byteLength > evidenceLimit) throw new ShadowHold({ reason: 'evidence_limit' });
-    save(records, snapshot);
-    if (records.some(row => row.kind === 'project')) compared.coverage.correspondence = 'imported';
     return { ...snapshot, coverage: compared.coverage, findings: continuity };
   });
 }

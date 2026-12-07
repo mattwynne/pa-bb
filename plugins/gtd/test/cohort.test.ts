@@ -39,8 +39,39 @@ function section(text: string, heading: string) {
     text.slice(0, from) + '\n' + (next ? next + '\n\n' : '') + text.slice(to) };
 }
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+function fixtureLinks(text: string) {
+  return [...text.matchAll(/^- \[(.*)\]\((\S+?)\)(?: — (\d{4}-\d\d-\d\d))?$/gmu)]
+    .map(([line, title, url, returnDate]) => ({ line, title, url, ...(returnDate && { returnDate }) }));
+}
+function fixtureLinkEdit(text: string, method: string, input: {
+  heading?: string; title?: string; url?: string; urls?: string[]; from?: string[]; to?: string; returnDate?: string;
+}) {
+  const target = input.heading ?? input.to!;
+  const selected = new Set(input.urls ?? [input.url!]);
+  const links = [];
+  if (method === 'addSectionLink') links.push({ title: input.title!, url: input.url! });
+  for (const heading of input.from ?? []) {
+    const at = section(text, heading);
+    if (!at) continue;
+    const found = fixtureLinks(at.text).filter(link => selected.has(link.url));
+    links.push(...found);
+    let remaining = at.text;
+    for (const link of found) remaining = remaining.replace(link.line, '');
+    text = at.replace(remaining.trim());
+  }
+  const at = section(text, target);
+  const combined = [at?.text ?? '', ...links.map(link =>
+    `- [${link.title}](${link.url})${input.returnDate ? ' — ' + input.returnDate : ''}`)].filter(Boolean).join('\n');
+  return at ? at.replace(combined) : text.trimEnd() + `\n\n## ${target}\n\n${combined}\n`;
+}
 
-async function fixture(t: TestContext, options: { oldPending?: true; disabled?: true } = {}) {
+const person = 'Life/People/Cat.md';
+const personId = '00000000-0000-4000-8000-000000000004';
+const contextId = '00000000-0000-4000-8000-000000000005';
+const legacyUrl = 'https://app.fastmail.com/mail/legacy';
+async function fixture(t: TestContext, options: {
+  oldPending?: true; disabled?: true; additionalContexts?: true; areaActions?: true; roles?: true; correspondence?: true; ownedInventory?: true;
+} = {}) {
   const temp = await mkdtemp(join(tmpdir(), 'gtd-cohort-'));
   const file = join(temp, 'state.db');
   let db = new Database(file);
@@ -48,20 +79,36 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
     [context, '# Errands\n'], [marker, `---\ngtd-cohort-generation: ${generation}\n---\n`]]);
   const binding = (path: string) => ({ path, hash: hash(notes.get(path)!) });
   const fingerprints = { expected: hash('physical vault root'), actual: hash('physical vault root') };
+  if (options.areaActions) notes.set(area, notes.get(area)! + '\n## TODO\n\n- [ ] Sweep the studio\n');
+  if (options.roles) {
+    notes.set(context, `---\nid: ${contextId}\ncolor: #AA2277\n---\n`);
+    notes.set(person, `---\nid: ${personId}\nname: Cat Example\norganization: Fixture Studio\n---\n`);
+    notes.set(project, notes.get(project)! + '\n## relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Cat\\|Cat T.]] | Designer |\n');
+    notes.set(area, notes.get(area)! + '\n## relationships\n\n| Person | Role |\n| --- | --- |\n');
+  }
+  if (options.correspondence) notes.set(project, notes.get(project)!.replace('A legacy section.', `- [Legacy](${legacyUrl})`));
+  const callsContext = 'Life/Contexts/Calls.md';
+  if (options.additionalContexts) notes.set(callsContext, '# Calls\n');
   const manifest = {
     generation, vaultId: target.source, root: 'Life', projectsFolder: 'Projects', areasFolder: 'Areas',
     fingerprint: fingerprints.expected, marker: binding(marker), project: { ...binding(project), id: projectId, renameTo: renamed },
-    area: { ...binding(area), id: areaId }, context: { ...binding(context), name: 'Errands' },
+    area: { ...binding(area), id: areaId }, context: { ...binding(context), name: 'Errands', ...(options.roles && { id: contextId }) },
+    ...(options.areaActions && { areaActions: true }),
+    ...(options.roles && { people: [{ ...binding(person), id: personId }] }),
+    ...(options.correspondence && { correspondence: true }),
+    ...(options.ownedInventory && { ownedInventory: true }),
+    ...(options.additionalContexts && { additionalContexts: [{ ...binding(callsContext), name: 'Calls' }] }),
   };
   const calls: string[] = [];
   const controls = { partial: false, conflict: false, legacyPending: false, stopAfterCommit: false, loseSaveReply: false,
+    dropSavePath: undefined as string | undefined,
     beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
     beforeReplay: undefined as (() => void) | undefined, dropMove: false, loseMoveReply: false };
   const attempts: { method: string; input: any }[] = [];
   const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string; path: string; outcome?: 'not_saved' }>();
   const moves = new Map();
   const inbox = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
-  const makeHost = async (selected: boolean) => {
+  const makeHost = async (selected: boolean | string) => {
     const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'fixture/Life' }, sdk: {
       threads: {
         async experimental_listPluginMetadata() {
@@ -74,8 +121,10 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
       },
       plugins: { async callRpc({ pluginId, input, method }: any) {
         calls.push(method);
+        if (pluginId === 'fastmail' && method === 'fastmailConversationStatus')
+          return { status: 'ok', unread: 0, latestAt: null, sender: null };
         assert.equal(pluginId, 'obsidian');
-        if (['writeNoteSection', 'movePath', 'replayLocalMutation'].includes(method)) {
+        if (['writeNoteSection', 'movePath', 'replayLocalMutation', 'addSectionLink', 'moveSectionLink', 'editDatedSectionLinks'].includes(method)) {
           attempts.push({ method, input });
           if (method === 'replayLocalMutation') {
             controls.beforeReplay?.();
@@ -83,7 +132,8 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
             if (receipts.has(prepared.operationId) || moves.has(prepared.operationId))
               throw new Error('Provider holds an existing operation');
             input = prepared;
-            method = type === 'move' ? 'movePath' : 'writeNoteSection';
+            method = ({ move: 'movePath', add_link: 'addSectionLink', move_link: 'moveSectionLink',
+              edit_dated_links: 'editDatedSectionLinks', section: 'writeNoteSection' } as Record<string, string>)[type];
           }
         }
         if (method === 'vaultLocations') return { vaults: [{ id: 'fixture', root: 'Life', name: 'Generated' }], incomplete: false };
@@ -117,8 +167,20 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
             ...(required && { section: required.text }) };
         }
         if (method === 'readNoteSection') return { hash: previousHash, text: section(text, input.heading)?.text ?? '' };
+        if (method === 'readSectionLinks') return { hash: previousHash, incomplete: false,
+          links: fixtureLinks(section(text, input.heading)?.text ?? '').map(({ line: _, ...link }) => link) };
         if (method === 'readSectionTask') return { text: next };
+        if (method === 'addSectionLink' || method === 'moveSectionLink' || method === 'editDatedSectionLinks') {
+          if (controls.dropSavePath === input.path) throw new Error('sentinel-private pre-dispatch failure');
+          if (input.expectedHash !== previousHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+          const updated = fixtureLinkEdit(text, method, input);
+          notes.set(input.path, updated);
+          receipts.set(input.operationId, { receiptHash: hash(updated), receiptPreviousHash: previousHash, path: input.path });
+          if (controls.loseSaveReply) throw new Error('sentinel-private reply');
+          return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+        }
         if (method === 'writeNoteSection') {
+          if (controls.dropSavePath === input.path) throw new Error('sentinel-private pre-dispatch failure');
           controls.beforeSave?.();
           if (input.expectedHash !== hash(notes.get(input.path)!))
             return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
@@ -145,11 +207,11 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
       } },
     } });
     await plugin({ ...host.bb, storage: { ...host.bb.storage, database: () => db } },
-      selected ? { cohortManifest: JSON.stringify(manifest) } : undefined);
+      selected ? { cohortManifest: typeof selected === 'string' ? selected : JSON.stringify(manifest) } : undefined);
     return host;
   };
   let host = await makeHost(!options.oldPending && !options.disabled);
-  const open = async (selected = true) => {
+  const open = async (selected: boolean | string = true) => {
     await host.harness.lifecycle.dispose();
     db.close();
     db = new Database(file);
@@ -173,7 +235,7 @@ async function fixture(t: TestContext, options: { oldPending?: true; disabled?: 
   };
   const listed = () => cli('actions', 'list', '--kind', 'project', '--source', target.source, '--id', target.id, '--json')
     .then(row => row.value as { version: string; actions: { status: string; text: string; line: number }[] });
-  return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox, attempts, moves,
+  return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox, attempts, moves, manifest,
     get host() { return host; }, get db() { return db; } };
 }
 
@@ -338,10 +400,14 @@ test('recovers a commit and a lost save reply, then accepts the later human edit
   f.controls.stopAfterCommit = true;
   const result = await f.tool('gtd_edit_action', { ...target, operationId: id, line: 1, version, status: 'done' });
   assert.equal(result.outcome, 'uncertain');
-  assert.equal(f.count('gtd_action_publications'), 1);
+  assert.equal(f.count('gtd_action_publications'), 0);
   assert.equal(f.receipts.size, 0);
+  // Simulate a Phase 3 database with its duplicate intent still present.
+  f.db.prepare(`INSERT INTO gtd_action_publications
+    SELECT sequence FROM gtd_action_requests WHERE request_id = ?`).run(`direct:${generation}:${id}`);
   f.controls.stopAfterCommit = false;
   await f.open();
+  assert.equal(f.count('gtd_action_publications'), 0);
   assert.equal((await f.listed()).actions[0].status, 'done');
   f.controls.loseSaveReply = true;
   f.controls.afterSave = () => f.notes.set(project, f.notes.get(project)!.replace('[x] Buy paint', '[/] Buy paint'));
@@ -355,6 +421,188 @@ test('recovers a commit and a lost save reply, then accepts the later human edit
   assert.equal((await f.tool('gtd_inspect_action_save', { operationId: id })).status, 'confirmed_local_save');
   assert.equal(f.receipts.size, 1);
   assert.match(f.notes.get(project)!, /Preserve this paragraph/);
+});
+
+test('admits all reviewed action contexts and holds a changed dependency at its old path', async t => {
+  const f = await fixture(t, { additionalContexts: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const change = await f.tool('gtd_add_action', {
+    ...target, text: 'Call the shop', contexts: ['Calls', 'Errands'], operationId: noteOperationId(),
+  });
+  assert.equal(change.outcome, 'saved_locally_pending_sync');
+  assert.match(f.notes.get(project)!, /Call the shop \[\[Contexts\/Calls\]\] \[\[Contexts\/Errands\]\]/u);
+  await f.open();
+  assert.match((await f.listed()).actions[0].text, /Contexts\/Calls/u);
+  f.notes.set('Life/Contexts/Calls.md', '# Replaced context\n');
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'binding');
+  assert.equal(f.receipts.size, 1);
+});
+
+test('activates both owners together and resumes separate checked note deliveries after restart', async t => {
+  const f = await fixture(t, { areaActions: true });
+  const areaTarget = { kind: 'area', source: target.source, id: areaId } as const;
+  const original = f.notes.get(area)!;
+  f.notes.set(area, original.replace('Sweep the studio', 'Clean the studio'));
+  assert.equal((await f.cli('cohort', 'sync')).value.active, false);
+  assert.equal(f.count('gtd_action_owners'), 0);
+  f.notes.set(area, original);
+  assert.equal((await f.cli('cohort', 'sync')).value.active, true);
+  assert.equal(f.count('gtd_action_owners'), 2);
+  const areaList = await f.tool('gtd_list_actions', areaTarget);
+  assert.equal(areaList.actions[0].text, 'Sweep the studio');
+  f.controls.dropSavePath = project;
+  const projectId = noteOperationId();
+  const pending = await f.tool('gtd_add_action', { ...target, text: 'Wash brushes', operationId: projectId });
+  assert.equal(pending.outcome, 'uncertain');
+  const prepared = f.attempts.at(-1)!.input;
+  const areaCommand = noteOperationId();
+  const saved = await f.tool('gtd_add_action', { ...areaTarget, text: 'Put tools away', operationId: areaCommand });
+  assert.equal(saved.outcome, 'saved_locally_pending_sync');
+  assert.match(f.notes.get(area)!, /Put tools away/);
+  assert.match(f.notes.get(area)!, /Keep clean/);
+  const areaSave = f.attempts.at(-1)!.input;
+  assert.notEqual(areaSave.operationId, prepared.operationId);
+  await f.open();
+  f.controls.dropSavePath = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.match(f.notes.get(project)!, /Wash brushes/);
+  assert.equal(f.receipts.size, 2);
+  assert.deepEqual(f.attempts.at(-1)?.input, { ...prepared, type: 'section' });
+  assert.equal(f.attempts.filter(row => row.input.operationId === areaSave.operationId).length, 1);
+  const afterRestart = await f.tool('gtd_list_actions', areaTarget);
+  assert.equal(afterRestart.actions[0].text, 'Put tools away');
+  assert.deepEqual(f.db.prepare('SELECT owner_kind, state FROM gtd_cohort_requests ORDER BY owner_kind').all(),
+    [{ owner_kind: 'area', state: 'applied' }, { owner_kind: 'project', state: 'applied' }]);
+});
+
+test('expanded authority waits for prepared legacy work without consuming its request', async t => {
+  const f = await fixture(t, { oldPending: true, areaActions: true });
+  const requestId = randomUUID();
+  const command = { requestId, target: { ...target, id: project }, text: 'Legacy receipt gap' };
+  assert.equal(await f.rpc('addAction', command, f.inbox), 'accepted');
+  await f.drain();
+  const before = f.db.prepare('SELECT request_id, scope, prepared FROM gtd_mutations WHERE request_id = ?').get(requestId);
+  assert.ok((before as { prepared?: string }).prepared);
+  await f.open();
+  const result = await f.cli('cohort', 'sync');
+  assert.equal(result.value.state, 'legacy_pending');
+  assert.equal(result.value.active, false);
+  assert.equal(f.count('gtd_action_owners'), 0);
+  assert.deepEqual(f.db.prepare('SELECT request_id, scope, prepared FROM gtd_mutations WHERE request_id = ?').get(requestId), before);
+  assert.equal(f.receipts.size, 0);
+});
+
+test('an active expanded database requires the same manifest on restart', async t => {
+  const f = await fixture(t, { areaActions: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const before = (await f.listed()).actions;
+  await assert.rejects(f.open(false), /manifest is required/u);
+  await assert.rejects(f.open(JSON.stringify({ ...f.manifest, version: 99 })), /Invalid GTD disposable cohort manifest/u);
+  await assert.rejects(f.open(JSON.stringify({ ...f.manifest, generation: randomUUID() })), /manifest changed/u);
+  await f.open();
+  assert.deepEqual((await f.listed()).actions, before);
+});
+
+test('role and People queries use owned rows while checked publication preserves aliases and exact receipts', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, additionalContexts: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  f.calls.length = 0;
+  const relationships = await f.tool('gtd_list_relationships', target);
+  assert.deepEqual(relationships.relationships, [{ person, name: 'Cat T.', role: 'Designer' }]);
+  const directory = await f.tool('gtd_list_people', {});
+  assert.deepEqual(directory.people, [{ id: person, name: 'Cat Example', organization: 'Fixture Studio' }]);
+  assert.deepEqual((await f.rpc('listContexts', null) as { names: string[] }).names, ['Calls', 'Errands']);
+  assert.ok(!f.calls.includes('vaultInventory'));
+  assert.ok(!f.calls.includes('readNoteSection'));
+  const op = noteOperationId();
+  const input = { ...target, version: relationships.version, operationId: op,
+    changes: [{ operation: 'set', person, role: 'Painter' }] };
+  f.controls.dropSavePath = project;
+  const uncertain = await f.tool('gtd_update_relationships', input);
+  assert.equal(uncertain.outcome, 'uncertain');
+  const attempt = f.attempts.at(-1)!.input;
+  assert.equal(attempt.heading, 'relationships');
+  assert.equal(uncertain.operationId, attempt.operationId);
+  assert.match(f.notes.get(project)!, /Designer/);
+  assert.equal((await f.tool('gtd_list_relationships', target)).relationships[0].role, 'Painter');
+  await f.open();
+  f.controls.dropSavePath = undefined;
+  const retry = await f.tool('gtd_update_relationships', input);
+  assert.equal(retry.outcome, 'saved_locally_pending_sync');
+  assert.equal(retry.operationId, attempt.operationId);
+  assert.match(f.notes.get(project)!, /\[\[People\/Cat\\\|Cat T\.\]\] \| Painter/u);
+  assert.ok(f.notes.get(project)!.includes(extra));
+  assert.equal(f.receipts.size, 1);
+  f.notes.set(context, f.notes.get(context)!.replace('#AA2277', '#1177AA'));
+  f.notes.set(person, f.notes.get(person)!.replace('Fixture Studio', 'Paint Studio'));
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.deepEqual((await f.rpc('listContexts', null) as { colors: object }).colors, { Errands: '#1177AA' });
+  assert.equal((await f.tool('gtd_list_people', {})).people[0].organization, 'Paint Studio');
+  assert.equal(f.count('gtd_cohort_reference_changes'), 2);
+  f.notes.set(person, f.notes.get(person)!.replace(personId, randomUUID()));
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'binding');
+  const unavailablePeople = await f.host.harness.behavior.callAgentTool('gtd_list_people', {});
+  assert.match(JSON.stringify(unavailablePeople), /Could not load People/u);
+  assert.equal(f.count('gtd_cohort_reference_changes'), 2);
+});
+
+test('correspondence commits independently of local save and Inbox Zero requires vault evidence', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, additionalContexts: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  f.calls.length = 0;
+  const projects = await f.tool('gtd_list_projects', {});
+  assert.equal(projects.coverage, 'complete');
+  assert.deepEqual(projects.projects.map((row: { id: string; areaId: string }) => [row.id, row.areaId]), [[project, area]]);
+  const areas = await f.tool('gtd_list_areas', {});
+  assert.deepEqual(areas.areas, [{ id: area, title: 'Studio' }]);
+  await f.host.harness.behavior.runSchedule('flow-history');
+  const history = await f.tool('gtd_list_flow_areas', {});
+  assert.deepEqual(history.areas, [{ id: area, title: 'Studio' }]);
+  assert.ok(!f.calls.includes('vaultInventory'));
+  const url = 'https://app.fastmail.com/mail/approved';
+  const operationId = noteOperationId();
+  const input = { source: target.source, id: target.id, url, title: 'Generated mail', operationId };
+  f.controls.dropSavePath = project;
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'uncertain');
+  const committed = await f.tool('gtd_list_correspondence', { source: target.source, id: target.id });
+  assert.deepEqual(committed.conversations.map((row: { title: string }) => row.title), ['Generated mail', 'Legacy']);
+  const check = () => f.rpc('inspectReviewCorrespondence', { source: target.source, id: target.id, url, operationId }, f.inbox);
+  assert.equal(await check(), 'receipt_missing');
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'not_saved');
+  await f.open();
+  f.controls.dropSavePath = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal(await check(), 'linked');
+  assert.equal(f.receipts.size, 1);
+  const attempt = f.attempts.at(-1)!;
+  assert.equal(attempt.input.operationId, operationId);
+  assert.equal(attempt.input.type, 'add_link');
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'already_linked');
+  const correspondenceTarget = { source: target.source, id: target.id };
+  assert.equal((await f.tool('gtd_snooze_correspondence', { ...correspondenceTarget,
+    conversationId: hash(url), returnDate: '2099-01-01', operationId: noteOperationId() })).state, 'snoozed');
+  assert.equal((await f.tool('gtd_unsnooze_correspondence', { ...correspondenceTarget,
+    conversationId: hash(url), operationId: noteOperationId() })).state, 'unsnoozed');
+  assert.equal((await f.tool('gtd_archive_correspondence', { ...correspondenceTarget,
+    conversationId: hash(legacyUrl), operationId: noteOperationId() })).state, 'archived');
+  assert.ok(f.notes.get(project)!.includes('Preserve this paragraph.'));
+  assert.equal(f.receipts.size, 4);
+  const standard = await f.rpc('readAreaStandard', { source: target.source, id: areaId }) as { hash: string };
+  const standardSave = await f.rpc('saveAreaStandard', {
+    source: target.source, id: areaId, expectedHash: standard.hash, text: 'Keep the floor clear.', operationId: noteOperationId(),
+  }) as { outcome: string };
+  assert.equal(standardSave.outcome, 'saved_locally_pending_sync');
+  assert.match(f.notes.get(area)!, /Keep the floor clear\./);
+  assert.match(f.notes.get(area)!, /Sweep the studio/);
+
+  const renamedResult = await f.rpc('changeProject', { ...correspondenceTarget, change: { kind: 'rename', name: 'Paint the studio' } }) as { state: string };
+  assert.equal(renamedResult.state, 'renamed');
+  const renamedProjects = await f.tool('gtd_list_projects', {});
+  assert.equal(renamedProjects.projects[0].id, renamed);
+  assert.equal(renamedProjects.projects[0].areaId, area);
+  assert.equal(await check(), 'linked');
+  f.notes.set(renamed, f.notes.get(renamed)!.replace(projectId, 'project-' + randomUUID()));
+  assert.equal(await check(), 'unavailable');
 });
 
 test('checked save reconciles a concurrent addition and fences a conflict without publishing over it', async t => {

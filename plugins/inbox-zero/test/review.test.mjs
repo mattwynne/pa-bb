@@ -2341,10 +2341,21 @@ test('authoritative GTD action and save-before-archive approval through iCloud s
   assert.equal((await vault.evidence(dropped.operationId)).receipt, 'saved_locally_pending_sync');
   assert.equal((await run()).result.archiveState, 'confirmed');
   assert.deepEqual(operationNames(f), ['addAction', 'saveReplyDraft', 'changeAction', 'archive']);
+  const { noteOperationId } = await import('../../gtd/core/operation-id.ts');
+  const fileLink = { source: project.source, id: project.id, url: f.messages[0].url, title: 'Generated conversation', operationId: noteOperationId() };
+  vault.hooks.beforeLinkSave = () => { throw new Error('Synthetic outage before link dispatch'); };
+  assert.equal((await vault.gtd('addCorrespondence', fileLink)).state, 'uncertain');
+  assert.equal(await vault.gtd('inspectReviewCorrespondence', { source: fileLink.source, id: fileLink.id,
+    url: fileLink.url, operationId: fileLink.operationId }), 'receipt_missing');
+  vault.hooks.beforeLinkSave = undefined;
+  vault.hooks.beforeLocalReplay = input => assert.equal(input.type, 'add_link');
+  assert.equal((await vault.syncCohort()).exitCode, 0);
+  assert.equal((await vault.evidence(fileLink.operationId)).receipt, 'saved_locally_pending_sync');
   const saved = await vault.canonical();
   assert.match(saved, /\[\/\] Confirm arrival and loading entrance/);
   assert.match(saved, /\[ \] Buy a roller/);
   assert.match(saved, /Keep this paragraph/);
+  assert.match(saved, /Generated conversation/);
   await vault.scanAgain();
   assert.equal(await vault.readReplica(), saved);
   const conflict = saved.replace('Buy a roller', 'Buy a brush');

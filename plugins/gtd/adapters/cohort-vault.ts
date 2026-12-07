@@ -3,11 +3,15 @@ import { posix } from 'node:path';
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { actionMarkers, listActions, type ActionTarget } from '../core/actions.ts';
-import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
+import { contextColor, contextName, splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { GtdError } from '../core/model.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
-import { noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultRpc } from './obsidian.ts';
+import { areaFromNote, inventorySource, noteEvidence, ObsidianBackend, projectFromNote, readVaultInventory, relativeFolder, vaultRpc } from './obsidian.ts';
 import { sectionSaveResult } from '../contract.ts';
+import { isPersonNotePath, parseRelationships, relationshipsHeading } from '../core/relationships.ts';
+import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
+import { combineCorrespondence } from '../core/correspondence.ts';
+import { conversationRows } from './owned-correspondence.ts';
 
 export const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const hash = noteEvidence.shape.hash;
@@ -15,6 +19,7 @@ const path = relativeFolder.refine(value => value.endsWith('.md'));
 const stable = (kind: 'project' | 'area') => z.string().refine(value =>
   value.startsWith(kind + '-') && z.uuidv4().safeParse(value.slice(kind.length + 1)).success && value === value.toLowerCase());
 const binding = z.strictObject({ path, hash });
+const pathKey = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
 export const cohortManifest = z.strictObject({
   generation: z.uuidv4(),
   vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/),
@@ -25,10 +30,18 @@ export const cohortManifest = z.strictObject({
   marker: binding,
   project: binding.extend({ id: stable('project'), renameTo: path }),
   area: binding.extend({ id: stable('area') }),
-  context: binding.extend({ name: z.literal('Errands') }),
+  areaActions: z.literal(true).optional(),
+  people: z.array(binding.extend({ id: z.uuidv4() })).max(20).optional(),
+  correspondence: z.literal(true).optional(),
+  ownedInventory: z.literal(true).optional(),
+  context: binding.extend({ name: z.literal('Errands'), id: z.uuidv4().optional() }),
+  additionalContexts: z.array(binding.extend({ name: contextName, id: z.uuidv4().optional() })).max(20).optional(),
 }).refine(m => {
   const projects = posix.join(m.root, m.projectsFolder), areas = posix.join(m.root, m.areasFolder);
   const roots = [projects, areas, posix.join(m.root, 'Contexts')];
+  const contexts = [m.context, ...(m.additionalContexts ?? [])];
+  const peopleFolder = posix.join(m.root, 'People');
+  const people = m.people ?? [];
   return roots.every((a, i) => roots.every((b, j) => i === j || a !== b && !a.startsWith(b + '/')))
     && [m.project.path, m.project.renameTo].every(p => {
       const item = projectFromNote(projects, p);
@@ -36,7 +49,14 @@ export const cohortManifest = z.strictObject({
     })
     && m.project.path !== m.project.renameTo && posix.dirname(m.project.path) === posix.dirname(m.project.renameTo)
     && posix.dirname(m.area.path) === areas
-    && m.context.path === posix.join(m.root, 'Contexts', m.context.name + '.md')
+    && new Set(contexts.map(row => pathKey(row.path))).size === contexts.length
+    && contexts.every(row => row.path === posix.join(m.root, 'Contexts', row.name + '.md'))
+    && (!m.people || m.areaActions === true && !roots.some(root => root === peopleFolder || root.startsWith(peopleFolder + '/')
+      || peopleFolder.startsWith(root + '/')))
+    && new Set(people.map(row => row.id)).size === people.length
+    && new Set(people.map(row => pathKey(row.path))).size === people.length
+    && people.every(row => isPersonNotePath(row.path, peopleFolder))
+    && (!m.ownedInventory || m.areaActions === true && m.correspondence === true && m.people !== undefined)
     && m.marker.path === posix.join(m.root, 'GTD disposable cohort.md');
 });
 export type CohortManifest = z.infer<typeof cohortManifest>;
@@ -57,19 +77,19 @@ const checkedMove = z.object({
   localExpectedHash: hash.optional(),
 });
 
-export function sectionValues(text: string, context: string): ActionValues[] {
+export function sectionValues(text: string, contexts: ReadonlySet<string>): ActionValues[] {
   const lines = text.split(/\r?\n/u).filter(line => line.trim());
   const rows = listActions(text);
   if (lines.length !== rows.length || lines.some(line => !/^[-+*] \[[ /xX]\] \S.*$/u.test(line)))
     throw new CohortHold('section');
   return rows.map(row => {
     const { body, names } = splitActionContexts(row.text);
-    if (names.some(name => name !== context)) throw new CohortHold('binding');
+    if (names.some(name => !contexts.has(name))) throw new CohortHold('binding');
     return { title: body.trim(), status: row.status, contexts: names };
   });
 }
 
-export function actionSection(actions: readonly ActionValues[], context: string, observed?: {
+export function actionSection(actions: readonly ActionValues[], contexts: ReadonlySet<string>, observed?: {
   text: string; baseline: readonly BoundAction[];
 }) {
   const raw = observed?.text.split(/\r?\n/u).filter(line => line.trim()) ?? [];
@@ -81,13 +101,13 @@ export function actionSection(actions: readonly ActionValues[], context: string,
     return `- [${actionMarkers[action.status]}] ${withActionContexts(action.title, '', [...action.contexts])}`;
   }).join('\n');
   const values = actions.map(({ title, status, contexts }) => ({ title, status, contexts }));
-  if (text.length > 16000 || digest(sectionValues(text, context)) !== digest(values)) throw new CohortHold('section');
+  if (text.length > 16000 || digest(sectionValues(text, contexts)) !== digest(values)) throw new CohortHold('section');
   return text;
 }
 
 const readMethods = new Set([
   'vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask', 'readSectionLinks',
-  'noteEvidence', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity',
+  'noteEvidence', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
 ]);
 const noteWriteMethods = new Set([
   'applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
@@ -98,9 +118,21 @@ const writeTarget = z.object({ vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/)
 export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, selected: () => Promise<CohortScope>) {
   const m = manifest;
   const rootSelection = m.root ? m.vaultId + '/' + m.root : m.vaultId;
-  const pathKey = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
-  const protectedPaths = new Set([m.project.path, m.project.renameTo, m.area.path, m.context.path, m.marker.path].map(pathKey));
+  const contexts = [m.context, ...(m.additionalContexts ?? [])];
+  const peopleFolder = posix.join(m.root, 'People');
+  const people = m.people ?? [];
+  const peopleByPath = new Map(people.map(row => [row.path, row.id]));
+  const contextNames = new Set(contexts.map(row => row.name));
+  const backend = m.correspondence ? new ObsidianBackend(sdk, {
+    vaultId: m.vaultId, root: m.root, folder: m.projectsFolder, areasFolder: m.areasFolder,
+  }) : undefined;
+  const protectedPaths = new Set([m.project.path, m.project.renameTo, m.area.path, m.marker.path,
+    ...contexts.map(row => row.path), ...people.map(row => row.path)].map(pathKey));
   const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(sdk, method, input, signal);
+  const projectFolder = posix.join(m.root, m.projectsFolder);
+  const areaFolder = posix.join(m.root, m.areasFolder);
+  const roots = [projectFolder, areaFolder, posix.join(m.root, 'Contexts'), ...(m.people ? [peopleFolder] : [])];
+  const under = (path: string, folder: string) => path.startsWith(folder + '/');
   const matchesSelection = ({ vaultId, projectsFolder, areasFolder }: CohortScope) =>
     vaultId === rootSelection && projectsFolder === m.projectsFolder && areasFolder === m.areasFolder;
 
@@ -127,9 +159,9 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       throw new CohortHold('scope');
     await checkScope();
   };
-  const inspect = async (current: string, signal: AbortSignal) => {
+  const inspect = async (current: string, signal: AbortSignal, kind: ActionTarget['kind'] = 'project',
+    referenceBaseline = false) => {
     await identity(signal);
-    const roots = [m.projectsFolder, m.areasFolder, 'Contexts'].map(folder => posix.join(m.root, folder));
     const inventory = await readVaultInventory(sdk, { vaultId: m.vaultId, root: m.root, folders: roots,
       metadataFolders: roots, metadataDepth: 2, fields: ['id', 'area'] }, signal);
     if (inventory.incomplete || inventory.notes.length > 200 || inventory.notes.some(n => n.malformed)
@@ -139,28 +171,112 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       const rows = inventory.notes.filter(row => row.properties.id === id);
       return rows.length === 1 && rows[0].path === expected;
     };
+    const foundPaths = new Set(inventory.notes.map(n => n.path));
     if (!unique(m.project.id, current) || !unique(m.area.id, m.area.path)
-      || !inventory.notes.some(n => n.path === m.context.path)) throw new CohortHold('binding');
-    const [area, context, project] = await Promise.all([
-      note(m.area.path, signal), note(m.context.path, signal), note(current, signal, { requiredSection: 'TODO' }),
-    ]);
-    if (area.hash !== m.area.hash || area.properties.id !== m.area.id || context.hash !== m.context.hash
-      || project.properties.id !== m.project.id || project.properties.area !== m.area.id || project.section === undefined)
+      || contexts.some(row => !foundPaths.has(row.path))) throw new CohortHold('binding');
+    if (m.people && inventory.notes.some(row => {
+      if (isPersonNotePath(row.path, peopleFolder)) return !peopleByPath.has(row.path);
+      const contextFolder = posix.join(m.root, 'Contexts');
+      return posix.dirname(row.path) === contextFolder && row.path.endsWith('.md') &&
+        contextName.safeParse(posix.basename(row.path, '.md')).success && !contexts.some(context => context.path === row.path);
+    })) throw new CohortHold('binding');
+    if (m.ownedInventory && (!inventory.folders.includes(projectFolder) || !inventory.folders.includes(areaFolder)
+      || inventory.notes.some(({ path }) =>
+        path !== current && under(path, projectFolder) && projectFromNote(projectFolder, path) !== null ||
+        path !== m.area.path && under(path, areaFolder) && areaFromNote(areaFolder, path) !== null)
+      || inventory.folders.some(path => posix.dirname(path) === areaFolder && path + '.md' !== m.area.path)))
       throw new CohortHold('binding');
-    const repeated = await note(current, signal);
-    if (repeated.hash !== project.hash || repeated.properties.id !== m.project.id) throw new CohortHold('observation');
+    const [area, project, references] = await Promise.all([
+      note(m.area.path, signal, kind === 'area' ? { requiredSection: 'TODO' } : undefined),
+      note(current, signal, kind === 'project' ? { requiredSection: 'TODO' } : undefined),
+      (async () => {
+        const colors: [string, string][] = [];
+        const directory: { path: string; id: string; properties: Record<string, unknown>; malformed: false }[] = [];
+        const revisions: { id: string | null; path: string; hash: string }[] = [];
+        for (const row of contexts) {
+          const proof = await note(row.path, signal);
+          if ((row.id && (!unique(row.id, row.path) || proof.properties.id !== row.id)) ||
+            ((!row.id || !referenceBaseline) && proof.hash !== row.hash)) throw new CohortHold('binding');
+          const color = contextColor.safeParse(proof.properties.color);
+          if (color.success) colors.push([row.name, color.data]);
+          revisions.push({ id: row.id ?? null, path: row.path, hash: proof.hash });
+        }
+        for (const row of people) {
+          if (!unique(row.id, row.path)) throw new CohortHold('binding');
+          const proof = await note(row.path, signal);
+          if ((!referenceBaseline && proof.hash !== row.hash) || proof.properties.id !== row.id) throw new CohortHold('binding');
+          const { name, organization, organisation } = proof.properties;
+          directory.push({ path: row.path, id: row.id, properties: { name, organization, organisation }, malformed: false });
+          revisions.push({ id: row.id, path: row.path, hash: proof.hash });
+        }
+        return { names: [...contextNames].sort((a, b) => a.localeCompare(b)), colors: Object.fromEntries(colors), directory, revisions };
+      })(),
+    ]);
+    if ((!m.areaActions && area.hash !== m.area.hash) || area.properties.id !== m.area.id
+      || project.properties.id !== m.project.id || project.properties.area !== m.area.id)
+      throw new CohortHold('binding');
+    const owner = kind === 'project' ? project : area;
+    const binding = kind === 'project' ? m.project : m.area;
+    const path = kind === 'project' ? current : m.area.path;
+    let roleTable: string | undefined;
+    if (m.people) {
+      const section = z.object({ hash, text: z.string().max(16000) }).parse(
+        await rpc('readNoteSection', { vaultId: m.vaultId, path, heading: relationshipsHeading }, signal));
+      if (section.hash !== owner.hash) throw new CohortHold('observation');
+      roleTable = section.text;
+      readRoleTable(roleTable);
+    }
+    let correspondence;
+    if (kind === 'project' && backend) {
+      const { hash, active, archived, legacy, snoozed } = await backend.readCorrespondenceSections({ source: m.vaultId, id: path }, signal);
+      const value = combineCorrespondence(active, archived, legacy, snoozed);
+      const urls = [...active.links, ...archived.links, ...legacy.links, ...snoozed.links].map(link => link.url);
+      if (hash !== owner.hash || new Set(urls).size !== urls.length ||
+          Object.values(value).some(section => section.incomplete)) throw new CohortHold('observation');
+      correspondence = {
+        rows: conversationRows(value),
+        legacyUrls: legacy.links.map(link => link.url),
+        snoozedOrder: snoozed.links.map(link => link.url),
+      };
+    }
+    const repeated = await note(path, signal);
+    if (owner.section === undefined || repeated.hash !== owner.hash || repeated.properties.id !== binding.id)
+      throw new CohortHold('observation');
     await identity(signal);
-    return { hash: project.hash, text: project.section, actions: sectionValues(project.section, m.context.name),
+    let ownedInventory;
+    if (m.ownedInventory) {
+      const project = projectFromNote(projectFolder, current);
+      const area = areaFromNote(areaFolder, m.area.path);
+      if (!project || project === 'invalid' || !area || area === 'invalid') throw new CohortHold('binding');
+      const observedAt = new Date().toISOString();
+      ownedInventory = {
+        project: { id: m.project.id, title: project.title, status: project.status, areaIds: [m.area.id] },
+        area: { id: m.area.id, title: area.title },
+        projectSource: inventorySource(inventory.source, m.root, m.projectsFolder, observedAt),
+        areaSource: inventorySource(inventory.source, m.root, m.areasFolder, observedAt),
+      };
+    }
+    return { hash: owner.hash, projectHash: project.hash, areaHash: area.hash, text: owner.section,
+      actions: sectionValues(owner.section, contextNames), roleTable, references, correspondence, ownedInventory,
       hasCompanion: inventory.folders.some(folder => pathKey(folder) === pathKey(current.slice(0, -3))),
       destinationOccupied: inventory.notes.some(n => pathKey(n.path) === pathKey(m.project.renameTo)) ||
         inventory.folders.some(folder => [m.project.renameTo, m.project.renameTo.slice(0, -3)].some(p => pathKey(p) === pathKey(folder))) };
   };
+  function readRoleTable(text: string) {
+    const table = parseRelationships(text, peopleFolder);
+    if (!table || table.rows.some(row => !peopleByPath.has(row.person))) throw new CohortHold('binding');
+    return {
+      table,
+      roles: table.rows.map(row => ({ personId: peopleByPath.get(row.person)!, role: row.role })),
+    };
+  }
   const callRpc: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
     if (options.pluginId === 'obsidian' && !readMethods.has(options.method)) {
       const raw = options.input as { change?: unknown } | null;
       const target = writeTarget.safeParse(options.method === 'applyNoteChange' ? raw?.change : raw);
       if (!noteWriteMethods.has(options.method) || !target.success ||
-          (target.data.vaultId === m.vaultId && (options.method === 'movePath' || protectedPaths.has(pathKey(target.data.path)))))
+          (target.data.vaultId === m.vaultId && (options.method === 'movePath' || protectedPaths.has(pathKey(target.data.path))
+            || m.ownedInventory && roots.some(root => under(pathKey(target.data.path), pathKey(root))))))
         throw new GtdError('invalid_source');
     }
     return sdk.plugins.callRpc(options);
@@ -171,18 +287,26 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     plugins: { value: Object.create(sdk.plugins, { callRpc: { value: callRpc } }) },
   });
   return {
-    manifest: m, matchesSelection, identity, inspect, guardedSdk,
+    manifest: m, contextNames, peopleFolder, peopleByPath, readRoleTable, matchesSelection, identity, inspect, guardedSdk,
     protectsReference: (target: ActionTarget) => target.source === m.vaultId &&
       (target.kind === 'project' ? [m.project.id, m.project.path, m.project.renameTo].includes(target.id)
         : [m.area.id, m.area.path].includes(target.id)),
-    save: async (path: string, { operationId, expectedHash, text }: { operationId: string; expectedHash: string; text: string },
+    save: async (path: string, { operationId, expectedHash, text, heading = 'TODO' }:
+      { operationId: string; expectedHash: string; text: string; heading?: string },
       signal: AbortSignal, replay = false) => sectionSaveResult.parse(await rpc(replay ? 'replayLocalMutation' : 'writeNoteSection',
-      { vaultId: m.vaultId, path, heading: 'TODO', operationId, expectedHash, text, ...(replay && { type: 'section' }) }, signal)),
-    async receipt(path: string, operationId: string, signal: AbortSignal) {
+      { vaultId: m.vaultId, path, heading, operationId, expectedHash, text, ...(replay && { type: 'section' }) }, signal)),
+    async receipt(path: string, operationId: string, signal: AbortSignal, kind: ActionTarget['kind'] = 'project') {
       const result = await note(path, signal, { operationId });
-      if (result.properties.id !== m.project.id) throw new CohortHold('binding');
+      if (result.properties.id !== (kind === 'project' ? m.project.id : m.area.id)) throw new CohortHold('binding');
       return result;
     },
+    async verifyProjectRevision(path: string, expectedHash: string, signal: AbortSignal) {
+      const proof = await note(path, signal);
+      if (proof.hash !== expectedHash || proof.properties.id !== m.project.id) throw new CohortHold('binding');
+      await identity(signal);
+    },
+    saveCorrespondence: (input: CorrespondenceWrite, signal: AbortSignal, replay = false) =>
+      backend!.writeCorrespondence(input, signal, replay),
     move: async (operationId: string, expectedHash: string, signal: AbortSignal, replay = false) =>
       checkedMove.parse(await rpc(replay ? 'replayLocalMutation' : 'movePath', {
         vaultId: m.vaultId, path: m.project.path, destination: m.project.renameTo,

@@ -8,7 +8,7 @@ import { Obsidian } from './core/service.ts';
 import { VaultError } from './core/ports.ts';
 import { InventoryTrace } from './core/inventory-trace.ts';
 import { Admission } from './core/admission.ts';
-import { noteChanges } from './core/note-changes.ts';
+import { noteChanges, pendingNoteChanges } from './core/note-changes.ts';
 import type { MirrorCatalog, VaultFiles, NoteParser, StateRepository } from './core/ports.ts';
 import { LocalReceipts } from './adapters/local-receipts.ts';
 import { recoveryPrompt } from './core/receipt-recovery.ts';
@@ -40,6 +40,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   const service: Obsidian = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
   const admission = new Admission();
   const applyNoteChange = noteChanges(bb, service);
+  const vaultDirectoryEvidence = async (vaultId: string, root: string, signal?: AbortSignal) => {
+    const grant = await service.backupVaultDirectory(vaultId, root, signal);
+    return {
+      fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'),
+      legacyPending: pendingNoteChanges(bb.storage.database(), vaultId),
+    };
+  };
   // The disposable cohort holds conflicts for explicit resolution.
   let disposableMirror: string | undefined;
   const cohort = process.env.PA_GTD_DISPOSABLE_COHORT;
@@ -168,12 +175,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     gtdCohortIdentity({ vaultId, root }, context) {
       gtdOnly(context);
-      return evidence(async () => {
-        const grant = await service.backupVaultDirectory(vaultId, root, context.experimental_signal);
-        const pending = bb.storage.database().prepare('SELECT 1 FROM note_change_requests WHERE outcome IS NULL LIMIT 1');
-        return { fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'),
-          legacyPending: !!pending.get() };
-      }, context);
+      return evidence(() => vaultDirectoryEvidence(vaultId, root, context.experimental_signal), context);
+    },
+    vaultDirectoryEvidence({ vaultId, root }, context) {
+      gtdOnly(context);
+      return evidence(() => vaultDirectoryEvidence(vaultId, root, context.experimental_signal), context);
     },
     inboxZeroReadNote(input, context) {
       inboxZeroOnly(context);
@@ -213,19 +219,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can add a correspondence link.' });
-      return evidence(() => service.addSectionLink(input, context.experimental_signal), context);
+      return evidence(() => oneDelivery(input.operationId, () => service.addSectionLink(input, context.experimental_signal)), context);
     },
     moveSectionLink(input, context) {
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can move a correspondence link.' });
-      return evidence(() => service.moveSectionLink(input, context.experimental_signal), context);
+      return evidence(() => oneDelivery(input.operationId, () => service.moveSectionLink(input, context.experimental_signal)), context);
     },
     editDatedSectionLinks(input, context) {
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can update dated correspondence links.' });
-      return evidence(() => service.editDatedSectionLinks(input, context.experimental_signal), context);
+      return evidence(() => oneDelivery(input.operationId, () => service.editDatedSectionLinks(input, context.experimental_signal)), context);
     },
     createNote(input, context) {
       return evidence(async () => {
@@ -247,7 +253,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     movePath(input, context) {
       return evidence(() => oneDelivery(input.operationId, () => service.movePath(input, context.experimental_signal)), context);
     },
-    replayLocalMutation({ type, ...input }, context) {
+    replayLocalMutation(input, context) {
       gtdOnly(context);
       return evidence(() => oneDelivery(input.operationId, async () => {
         const signal = context.experimental_signal;
@@ -255,8 +261,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         service.checkLocalReplay(input.vaultId, input.operationId, revision);
         await icloud.checkLocalReplay(input.vaultId, revision, input.operationId, signal);
         service.checkLocalReplay(input.vaultId, input.operationId, revision);
-        if ('heading' in input) return service.writeNoteSection(input, signal, undefined, { revision });
-        return service.movePath(input, signal, { revision });
+        switch (input.type) {
+          case 'section': return service.writeNoteSection(input, signal, undefined, { revision });
+          case 'add_link': return service.addSectionLink(input, signal, { revision });
+          case 'move_link': return service.moveSectionLink(input, signal, { revision });
+          case 'edit_dated_links': return service.editDatedSectionLinks(input, signal, { revision });
+          case 'move': {
+            const { type: _, ...move } = input;
+            return service.movePath(move, signal, { revision });
+          }
+        }
       }), context);
     },
     moveReceipt(input, context) { return evidence(() => service.moveReceipt(input), context); },

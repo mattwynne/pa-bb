@@ -822,16 +822,19 @@ export class Obsidian {
     return this.writeCheckedNote(input, before => replaceNoteSection(this.parser, before, input.heading, input.text), signal, diagnoseAction, localReplay);
   }
 
-  addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal) {
-    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal);
+  addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal,
+    localReplay?: { revision: number }) {
+    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal, undefined, localReplay);
   }
 
-  moveSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; from: string[]; to: string; url: string }, signal?: AbortSignal) {
-    return this.writeCheckedNote(input, before => moveNoteSectionLink(this.parser, before, input), signal);
+  moveSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; from: string[]; to: string; url: string }, signal?: AbortSignal,
+    localReplay?: { revision: number }) {
+    return this.writeCheckedNote(input, before => moveNoteSectionLink(this.parser, before, input), signal, undefined, localReplay);
   }
 
-  editDatedSectionLinks(input: { vaultId: string; path: string; expectedHash: string; operationId: string } & DatedLinkEdit, signal?: AbortSignal) {
-    return this.writeCheckedNote(input, before => editDatedNoteSectionLinks(this.parser, before, input), signal);
+  editDatedSectionLinks(input: { vaultId: string; path: string; expectedHash: string; operationId: string } & DatedLinkEdit, signal?: AbortSignal,
+    localReplay?: { revision: number }) {
+    return this.writeCheckedNote(input, before => editDatedNoteSectionLinks(this.parser, before, input), signal, undefined, localReplay);
   }
 
   private async writeCheckedNote({ vaultId, path, expectedHash, operationId }: {

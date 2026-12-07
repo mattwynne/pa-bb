@@ -7,6 +7,7 @@ import { CatalogFake, FilesFake, MemoryState, hash } from './fakes.ts';
 import { settingsSchema, tools } from '../contract.ts';
 import { VaultError, type VaultFiles } from '../core/ports.ts';
 import { MarkdownNotes } from '../adapters/markdown-notes.ts';
+import { pendingNoteChanges } from '../core/note-changes.ts';
 const names = ['obsidian_recover_receipts', 'obsidian_list_vaults', 'obsidian_status', 'obsidian_orphaned_conflict', 'obsidian_search_notes', 'obsidian_read_note', 'obsidian_get_note_metadata', 'obsidian_resolve_link', 'obsidian_list_tasks', 'obsidian_move_note', 'obsidian_move_folder', 'obsidian_move_status', 'obsidian_create_note', 'obsidian_edit_note', 'obsidian_update_properties'];
 async function setup() { const host = createFakePluginHost({ pluginId: 'obsidian', agentSkillIds: ['obsidian-links'] }); const catalog = new CatalogFake(); const files = new FilesFake(); const repository = new MemoryState(); await plugin(host.bb, { catalog, files, repository }); return { ...host, catalog, files, repository }; }
 test('registers the ordinary tools and starts with no connected vault', async () => {
@@ -51,7 +52,7 @@ test('plugin note creation preserves existing notes and attributes the local rec
 });
 
 test('plugin note commands allocate their own operation ID and reconcile a lost publication reply', async () => {
-  const { harness, files } = await setup();
+  const { bb, harness, files } = await setup();
   try {
     const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
     await harness.behavior.callRpc('connect', { vaultId: 'one' });
@@ -64,7 +65,10 @@ test('plugin note commands allocate their own operation ID and reconcile a lost 
     };
     const apply = (args = input) => harness.behavior.callRpc('applyNoteChange', args, caller);
     assert.equal(await apply(), 'unresolved');
+    assert.equal(pendingNoteChanges(bb.storage.database(), 'one'), true);
+    assert.equal(pendingNoteChanges(bb.storage.database(), 'two'), false);
     assert.equal(await apply(), 'accepted');
+    assert.equal(pendingNoteChanges(bb.storage.database(), 'one'), false);
     assert.equal(await apply(), 'accepted');
     assert.equal(await apply({ ...input, change: { ...input.change, text: 'Different text' } }), 'rejected');
     assert.equal(files.saved.length, 1);
@@ -72,6 +76,21 @@ test('plugin note commands allocate their own operation ID and reconcile a lost 
     assert.notEqual(files.saved[0].operationId, input.requestId);
     assert.equal(files.notes.get('one/Projects/Book club.md'), input.change.text);
   } finally { await harness.lifecycle.dispose(); }
+});
+
+test('an old note-change ticket with unknown vault still holds directory evidence', async () => {
+  const host = createFakePluginHost({ pluginId: 'obsidian' });
+  const db = host.bb.storage.database();
+  db.exec(`CREATE TABLE note_change_requests (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL,
+    operation_id TEXT NOT NULL, outcome TEXT);
+    INSERT INTO note_change_requests VALUES ('old', 'digest', 'operation', NULL)`);
+  try {
+    await plugin(host.bb, { catalog: new CatalogFake(), files: new FilesFake(), repository: new MemoryState() });
+    assert.equal(pendingNoteChanges(db, 'one'), true);
+    assert.equal(pendingNoteChanges(db, 'two'), true);
+    assert.deepEqual(db.prepare('SELECT operation_id, outcome FROM note_change_requests').get(),
+      { operation_id: 'operation', outcome: null });
+  } finally { await host.harness.lifecycle.dispose(); }
 });
 
 test('handled tool failures and partial scans diagnose safely without private error details', async () => {
