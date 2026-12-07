@@ -1,23 +1,24 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { posix } from 'node:path';
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { actionLayout, listActions, openActions, type ActionTarget } from '../core/actions.ts';
 import { projectAreas } from '../core/area-presentation.ts';
 import { compareAreas } from '../core/areas.ts';
 import { contextColor, contextName, contextsFolder, matchesActionContexts, splitActionContexts } from '../core/contexts.ts';
-import { combineCorrespondence, returnDate, type projectCorrespondence } from '../core/correspondence.ts';
-import { projectAreaIds, statuses, type Area, type Project } from '../core/model.ts';
+import { combineCorrespondence, returnDate } from '../core/correspondence.ts';
+import { GtdError, projectAreaIds, statuses, type Area, type Project } from '../core/model.ts';
 import { personSummary } from '../core/person-summary.ts';
 import { compareProjects } from '../core/projects.ts';
 import { isPersonNotePath, parseRelationships } from '../core/relationships.ts';
 import { readThreadReferences } from '../core/thread-references.ts';
 import { type ActionValues } from '../domain/action.ts';
-import type { Conversation, Identity, Observation, RecordKind } from '../domain/shadow.ts';
+import type { Candidate, Conversation, Observation, RecordKind } from '../domain/shadow.ts';
 import { areaFromNote, areaLookup, noteEvidence, ObsidianBackend, projectFromNote,
   readVaultInventory, resolveAreaDeclaration, vaultRpc } from './obsidian.ts';
-import { ShadowHold, type shadowStore } from './shadow-sqlite.ts';
+import { compareShadow, identifyObservation, ShadowHold, stageShadow,
+  type Binding, type Comparable, type SharedComparison, type Finding, type LegacyActionQuery, type ShadowStore } from '../application/shadow.ts';
 
 export type ShadowScope = { vaultId: string; root: string; folder: string; areasFolder: string };
 const noteLimit = 200;
@@ -25,21 +26,16 @@ const inventoryLimit = 2_000_000;
 const evidenceLimit = 512_000;
 const fields = ['id', 'area', 'defer-until', 'color', 'name', 'organization', 'organisation'] as const;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const declaredId = /^(project|area)[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const scopedWithin = (path: string, folder: string) => path.startsWith(folder + '/');
 const child = (path: string, folder: string) => scopedWithin(path, folder) && posix.dirname(path) === folder;
 
-type Binding = Identity & { path: string; hash: string | null; declaredId: string | null };
 type ActionEvidence = {
   target: ActionTarget;
   legacy: ActionValues[];
   open: ReturnType<typeof openActions>;
   roles: { person: string; name: string; role: string }[];
-  correspondence?: z.infer<typeof projectCorrespondence>;
   legacyLinks?: { title: string; url: string }[];
 };
-type Coverage = 'matched' | 'different' | 'unverified';
-type Surface = 'projects' | 'areas' | 'actions' | 'contexts' | 'people' | 'roles' | 'correspondence';
 
 function values({ text, status }: { text: string; status: ActionValues['status'] }): ActionValues {
   const { body, names } = splitActionContexts(text);
@@ -50,7 +46,7 @@ function noteProperties(properties: Record<string, unknown>) {
   return Object.fromEntries(fields.filter(key => Object.hasOwn(properties, key)).map(key => [key, properties[key]]));
 }
 
-function flattenConversations(value: z.infer<typeof projectCorrespondence>): Conversation[] {
+function flattenConversations(value: ReturnType<typeof combineCorrespondence>): Conversation[] {
   return [
     ...value.active.links.map(link => ({ ...link, status: 'active' as const })),
     ...value.archived.links.map(link => ({ ...link, status: 'archived' as const })),
@@ -59,7 +55,7 @@ function flattenConversations(value: z.infer<typeof projectCorrespondence>): Con
 }
 
 export async function previewObsidianShadow(
-  sdk: BbPluginApi['sdk'], scope: ShadowScope, store: ReturnType<typeof shadowStore>,
+  sdk: BbPluginApi['sdk'], scope: ShadowScope, backend: ObsidianBackend, store: ShadowStore,
   checkScope: () => Promise<void>,
   readHistoryAreas: (offset: number) => { scope: string; areas: Area[]; nextOffset: number | null },
   signal: AbortSignal,
@@ -69,42 +65,30 @@ export async function previewObsidianShadow(
     [folder, areasFolder, contextsFolder, 'People'].map(value => posix.join(root, value));
   const roots = [projectRoot, areaRoot, contextRoot, peopleRoot];
   const key = digest([vaultId, root, ...roots]);
-  const backend = new ObsidianBackend(sdk, scope);
-  const coverage: Record<Surface, Coverage> = {
-    projects: 'unverified', areas: 'unverified', actions: 'unverified', contexts: 'unverified',
-    people: 'unverified', roles: 'unverified', correspondence: 'unverified',
-  };
   const unsupported = [
     'atomic_vault_snapshot', 'identity_rollout_and_reviewed_aliases', 'folder_context_and_person_identity_continuity',
     'history_and_bookmark_resolution', 'person_profiles', 'mailbox_status', 'deferral_jobs_and_write_round_trip',
     'native_runtime', 'text_only_next_action_fallback',
   ];
-  const findings: { reason: string; path?: string; surface?: Surface }[] = [];
+  const findings: Finding[] = [];
+  let coverage = compareShadow([]).coverage;
   const bindings = new Map<string, Binding>();
   const unresolvedAssignments: { path: string; declaration: unknown }[] = [];
   const observe = (kind: RecordKind, path: string, hash: string | null, idValue?: unknown): Binding => {
-    const stable = (kind === 'project' || kind === 'area') && idValue !== undefined;
-    if (stable && (typeof idValue !== 'string' || !declaredId.test(idValue) || !idValue.startsWith(kind))) {
-      throw new ShadowHold('invalid_declared_identity', undefined, path);
-    }
-    const declared = stable ? idValue as string : null;
-    const key = digest([kind, declared ?? path, declared ? null : hash]);
-    const identity = { kind, key, path, hash, declaredId: declared, certainty: declared ? 'declared' : 'provisional' } as const;
-    if (bindings.has(key)) throw new ShadowHold('duplicate_declared_identity', identity);
+    const identity = identifyObservation(kind, path, hash, idValue, digest);
+    const { key, declaredId } = identity;
+    if (bindings.has(key)) throw new ShadowHold({ reason: 'duplicate_declared_identity', path, ...(declaredId && { declaredId }) });
     bindings.set(key, identity);
     return identity;
   };
   const requireEvidence = (condition: unknown, reason: string, path?: string) => {
-    if (!condition) {
-      findings.push({ reason, ...(path && { path }) });
-      throw new ShadowHold(reason);
-    }
+    if (!condition) throw new ShadowHold({ reason, ...(path && { path }) });
   };
   let checked = 0;
   let scan: 'rechecked' | 'unverified' = 'unverified';
   let watch: 'matched' | 'unverified' = 'unverified';
   let stage: 'scope' | 'inventory' | 'note' | 'legacy' | 'references' | 'recheck' | 'shadow' = 'scope';
-  const base = { scope, authority: 'legacy' as const, replacementEligible: false, unsupported, coverage };
+  const base = { scope, authority: 'legacy' as const, replacementEligible: false, unsupported };
   try {
     await checkScope();
     requireEvidence(roots.every((value, i) => roots.every((other, j) =>
@@ -112,7 +96,16 @@ export async function previewObsidianShadow(
     const inventory = () => readVaultInventory(sdk, {
       vaultId, root, folders: roots, metadataFolders: roots, metadataDepth: 2, fields: [...fields],
     }, signal);
-    const evidence = async (path: string) => noteEvidence.parse(await vaultRpc(sdk, 'noteEvidence', { vaultId, path, requireUnconflicted: true }, signal));
+    const evidence = async (path: string) => {
+      try {
+        return noteEvidence.parse(await vaultRpc(sdk, 'noteEvidence', { vaultId, path, requireUnconflicted: true }, signal));
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const reason = error instanceof experimental_PluginRpcCallError && error.code === 'conflict'
+          ? 'note_conflict' : 'note_evidence_unavailable';
+        throw new ShadowHold({ reason, path });
+      }
+    };
     stage = 'inventory';
     // Keep the existing Projects/Areas watch scope. Whole-note hashes also
     // cover dependencies outside that watch and backends with no watch token.
@@ -170,24 +163,17 @@ export async function previewObsidianShadow(
     requireEvidence(new Set([...paths, ...areas.map(area => area.id), ...areaReferences]).size <= noteLimit, 'note_limit');
     const hashes = new Map<string, string>();
     stage = 'note';
-    let checking: string | undefined;
-    try {
-      for (const path of paths) {
-        checking = path;
-        signal.throwIfAborted();
-        const note = notes.get(path)!;
-        requireEvidence(!note.malformed, 'malformed_note', path);
-        const proof = await evidence(path);
-        // Nested assignment targets may be beyond the inventory's metadata depth.
-        if (child(path, contextRoot) || child(path, peopleRoot) || projects.some(row => row.id === path) || areas.some(row => row.id === path)) {
-          requireEvidence(isDeepStrictEqual(noteProperties(note.properties), noteProperties(proof.properties)), 'inventory_metadata_changed', path);
-        }
-        hashes.set(path, proof.hash);
-        checked++;
+    for (const path of paths) {
+      signal.throwIfAborted();
+      const note = notes.get(path)!;
+      requireEvidence(!note.malformed, 'malformed_note', path);
+      const proof = await evidence(path);
+      // Nested assignment targets may be beyond the inventory's metadata depth.
+      if (child(path, contextRoot) || child(path, peopleRoot) || projects.some(row => row.id === path) || areas.some(row => row.id === path)) {
+        requireEvidence(isDeepStrictEqual(noteProperties(note.properties), noteProperties(proof.properties)), 'inventory_metadata_changed', path);
       }
-    } catch (error) {
-      if (error instanceof ShadowHold) throw error;
-      throw new ShadowHold('note_evidence_unavailable', undefined, checking);
+      hashes.set(path, proof.hash);
+      checked++;
     }
 
     const observations: Observation[] = [];
@@ -243,7 +229,7 @@ export async function previewObsidianShadow(
       if (candidateActions.some(action => action.contexts.some(context => !contextKeys.has(context)))) {
         findings.push({ reason: 'unresolved_context_binding', path: target.id, surface: 'actions' });
       }
-      return { actions: candidateActions, nextEligible: layout.map(action => target.kind === 'area' || action.topLevel), roles: candidateRoles };
+      return { actions: candidateActions, roles: candidateRoles };
     };
 
     for (const area of observations) {
@@ -260,11 +246,7 @@ export async function previewObsidianShadow(
       requireEvidence(hash === binding.hash, 'note_changed', row.id);
       const candidate = combineCorrespondence(active, archived, legacy, snoozed);
       requireEvidence(Object.values(candidate).every(section => !section.incomplete), 'partial_correspondence', row.id);
-      const reference = ownerEvidence.get(binding.key)!;
-      const current = await backend.readCorrespondenceVersion(target, signal);
-      requireEvidence(current.hash === hash && Object.values(current.correspondence).every(section => !section.incomplete), 'partial_correspondence', row.id);
-      reference.correspondence = current.correspondence;
-      reference.legacyLinks = legacy.links;
+      ownerEvidence.get(binding.key)!.legacyLinks = legacy.links;
       const deferUntil = returnDate.safeParse(properties['defer-until']).data ?? null;
       if (properties['defer-until'] !== undefined && deferUntil === null) {
         findings.push({ reason: 'invalid_deferral_date', path: row.id, surface: 'projects' });
@@ -306,16 +288,24 @@ export async function previewObsidianShadow(
     await checkScope();
     signal.throwIfAborted();
     scan = 'rechecked';
-    requireEvidence(!findings.length, 'unresolved_observation');
     requireEvidence(Buffer.byteLength(JSON.stringify([observations, threads.refs])) <= evidenceLimit, 'evidence_limit');
     stage = 'shadow';
-    const result = store.stage(key, observations, (records, previous, actions) => {
-      const match = (surface: Surface, candidate: unknown, current: unknown, path?: string) => {
-        if (!isDeepStrictEqual(candidate, current)) {
-          coverage[surface] = 'different';
-          findings.push({ reason: 'semantic_difference', surface, ...(path && { path }) });
-        } else if (coverage[surface] !== 'different') coverage[surface] = 'matched';
-      };
+    const legacyActions: LegacyActionQuery[] = [];
+    for (const [key, source] of ownerEvidence) {
+      legacyActions.push({ key, expected: source.legacy });
+      if (source.target.kind === 'project' && !projects.some(project => project.id === source.target.id && project.status === 'active')) continue;
+      const expected = source.open.map(values);
+      legacyActions.push({ key, contexts: [], expected });
+      for (const context of [null, ...new Set(expected.flatMap(action => action.contexts))]) {
+        legacyActions.push({ key, contexts: [context],
+          expected: expected.filter(action => matchesActionContexts([...action.contexts], [context])) });
+      }
+    }
+
+    const sharedComparisons = (records: Candidate[]) => {
+      const comparisons: SharedComparison[] = [];
+      const compare = (surface: SharedComparison['surface'], candidate: Comparable, legacy: Comparable, path?: string) =>
+        comparisons.push({ surface, candidate, legacy, path });
       const pathFor = new Map(records.map(row => [row.id, bindings.get(row.key)!.path]));
       const pathsFor = (ids: string[]) => ids.map(id => pathFor.get(id)!);
       const candidateProjects = records.flatMap((row): Project[] => row.kind === 'project' ? [{
@@ -324,82 +314,54 @@ export async function previewObsidianShadow(
         ...(row.areas.length > 1 && { areaIds: pathsFor(row.areas) }),
       }] : []);
       const filters = (rows: Project[]) => ['all', ...statuses].map(status => rows.filter(row =>
-        status === 'all' || status === row.status).sort(compareProjects));
-      match('projects', filters(candidateProjects), filters(legacy.projects.projects));
+        status === 'all' || status === row.status).sort(compareProjects)
+        .map(row => [row.id, row.title, row.status, row.areaId ?? null, row.areaIds ?? []]));
+      compare('projects', filters(candidateProjects), filters(legacy.projects.projects));
       const candidateAreas = records.flatMap(row => row.kind === 'area' && row.listed ? [{ id: pathFor.get(row.id)!, title: row.title }] : []);
-      match('areas', candidateAreas.sort(compareAreas), legacy.areas.areas.sort(compareAreas));
+      const areaList = (rows: Area[]) => [...rows].sort(compareAreas).map(row => [row.id, row.title]);
+      compare('areas', areaList(candidateAreas), areaList(legacy.areas.areas));
       const contextSort = (a: string, b: string) => a.localeCompare(b);
       const candidateContexts = records.filter(row => row.kind === 'context');
-      match('contexts', { names: candidateContexts.map(row => row.title).sort(contextSort),
-        colors: Object.fromEntries(candidateContexts.flatMap(row => row.color === null ? [] : [[row.title, row.color]])) },
-      { names: contexts.names, colors: contexts.colors });
+      const colorEntries = (colors: [string, string][]) => colors.sort(([a], [b]) => contextSort(a, b));
+      compare('contexts', [candidateContexts.map(row => row.title).sort(contextSort),
+        colorEntries(candidateContexts.flatMap(row => row.color === null ? [] : [[row.title, row.color]]))],
+      [contexts.names, colorEntries(Object.entries(contexts.colors))]);
       const directory = (rows: [string, ReturnType<typeof personSummary>][]) => rows.sort(([id, a], [other, b]) =>
-        a.name.localeCompare(b.name) || id.localeCompare(other));
-      match('people', directory(records.flatMap(row => row.kind === 'person' ? [[pathFor.get(row.id)!,
+        a.name.localeCompare(b.name) || id.localeCompare(other))
+        .map(([path, person]) => [path, person.name, person.organization ?? null]);
+      compare('people', directory(records.flatMap(row => row.kind === 'person' ? [[pathFor.get(row.id)!,
         { name: row.title, ...(row.organization && { organization: row.organization }) }]] : [])),
       directory(people.notes.map(({ path, properties }) => [path, personSummary(path, properties)])));
-      const actionValues = ({ title, status, contexts }: ActionValues) => ({ title, status, contexts });
       const ownerRows = records.flatMap(row => row.kind === 'project' || row.kind === 'area' ? [row] : []);
       for (const row of ownerRows) {
         const source = ownerEvidence.get(row.key);
         if (!source) continue;
         const path = source.target.id;
-        const owner = { kind: row.kind, id: row.id };
-        const list = actions.list(owner);
-        match('actions', list.map(actionValues), source.legacy, path);
-        match('roles', (row.roles ?? []).map(role => ({ person: pathFor.get(role.person), role: role.role })),
-          source.roles.map(({ person, role }) => ({ person, role })), path);
+        compare('roles', (row.roles ?? []).map(role => [pathFor.get(role.person)!, role.role]),
+          source.roles.map(({ person, role }) => [person, role]), path);
         if (row.kind === 'project') {
           const current = legacy.projects.projects.find(project => project.id === path);
-          match('areas', pathsFor(row.areaGroups), projectAreas(legacy.areas.areas, current).map(area => area.id), path);
-          match('correspondence', row.conversations, flattenConversations(source.correspondence!), path);
-        }
-        if (row.kind === 'project' && row.status !== 'active') continue;
-        const nextId = list.find((action, i) => action.status !== 'done' && row.nextEligible?.[i])?.id;
-        const expected = source.open.map(action => ({ ...values(action), next: action.next }));
-        const query = (contexts: (string | null)[]) => actions.open(owner, contexts).map(action => ({
-          ...actionValues(action), next: row.kind === 'area' || action.id === nextId,
-        }));
-        match('actions', query([]), expected, path);
-        for (const context of [null, ...new Set(expected.flatMap(action => action.contexts))]) {
-          match('actions', query([context]), expected.filter(action => matchesActionContexts([...action.contexts], [context])), path);
+          compare('areas', pathsFor(row.areaGroups), projectAreas(legacy.areas.areas, current).map(area => area.id), path);
         }
       }
 
       for (const area of candidateAreas) {
         const candidatePeople = new Set(ownerRows.filter(row => row.kind === 'area' ? pathFor.get(row.id) === area.id
-          : pathsFor(row.areaGroups).includes(area.id)).flatMap(row => (row.roles ?? []).map(role => pathFor.get(role.person))));
+          : pathsFor(row.areaGroups).includes(area.id)).flatMap(row => (row.roles ?? []).map(role => pathFor.get(role.person)!)));
         const expected = new Set([...ownerEvidence.values()].filter(row => row.target.kind === 'area' ? row.target.id === area.id
           : projectAreas(legacy.areas.areas, legacy.projects.projects.find(p => p.id === row.target.id)).some(a => a.id === area.id))
           .flatMap(row => row.roles.map(role => role.person)));
-        match('people', candidatePeople, expected, area.id);
+        compare('people', [...candidatePeople].sort(), [...expected].sort(), area.id);
       }
-      if (findings.length) throw new ShadowHold('parity_difference');
+      return comparisons;
+    };
 
-      const current = records.map(row => {
-        const { path, hash, declaredId } = bindings.get(row.key)!;
-        return { kind: row.kind, path, hash, declaredId, id: row.id, certainty: row.certainty,
-          ...((row.kind === 'project' || row.kind === 'area') && row.actions !== undefined && {
-            actionIds: actions.list({ kind: row.kind, id: row.id }).map(action => action.id),
-          }) };
-      });
-      // Prior paths are review evidence, never a redirect or permission to
-      // attach a path-only thread to the current occupant.
-      const old = previous as { bindings: typeof current } | null;
-      const visible = new Set([...notes.keys(), ...[...folders].map(path => path + '/')]);
-      for (const prior of old?.bindings ?? []) {
-        if (prior.certainty === 'provisional' && !visible.has(prior.path)) {
-          findings.push({ reason: 'previous_path_missing', path: prior.path });
-        }
-      }
-      if (findings.length) throw new ShadowHold('unresolved_missing_path');
-      const previousBindings = (previous as { declaredPaths: { kind: RecordKind; path: string; id: string }[] } | null)?.declaredPaths ?? [];
-      const declaredPaths = [...new Map([...previousBindings,
-        ...current.filter(row => row.declaredId).map(({ kind, path, id }) => ({ kind, path, id }))]
-        .map(row => [JSON.stringify([row.kind, row.path, row.id]), row])).values()];
-      const firstHistory = readHistoryAreas(0);
-      const secondHistory = firstHistory.nextOffset === null ? null : readHistoryAreas(firstHistory.nextOffset);
-      const legacyReferences = {
+    const firstHistory = readHistoryAreas(0);
+    const secondHistory = firstHistory.nextOffset === null ? null : readHistoryAreas(firstHistory.nextOffset);
+    const result = stageShadow(store, key, {
+      observations, bindings, legacyActions, sharedComparisons, observationFindings: findings,
+      visiblePaths: new Set([...notes.keys(), ...[...folders].map(path => path + '/')]),
+      legacyReferences: ({ bindings: current, declaredPaths }) => ({
         history: { scope: firstHistory.scope, coverage: secondHistory?.nextOffset != null ? 'partial' : 'complete',
           areas: [...firstHistory.areas, ...(secondHistory?.areas ?? [])] },
 
@@ -412,19 +374,21 @@ export async function previewObsidianShadow(
           path: row.target.id, links: row.legacyLinks!,
         })),
         roles: [...ownerEvidence.values()].filter(row => row.roles.length).map(row => ({ path: row.target.id, rows: row.roles })),
-      };
-      const saved = { bindings: current, declaredPaths, legacyReferences };
-      requireEvidence(Buffer.byteLength(JSON.stringify(saved)) <= evidenceLimit, 'evidence_limit');
-      return saved;
-    });
-    return { ...base, state: 'staged' as const, scan, watch, checked, findings, ...result };
+      }),
+    }, randomUUID, evidenceLimit);
+    return { ...base, ...result, state: 'staged' as const, scan, watch, checked, findings: result.findings.slice(0, 100) };
   } catch (error) {
-    if (error instanceof ShadowHold && !findings.some(row => row.reason === error.reason)) {
-      const path = error.path ?? (error.record && bindings.get(error.record.key)?.path);
-      findings.push({ reason: error.reason, ...(path && { path }) });
-    } else if (!(error instanceof ShadowHold)) {
-      findings.push({ reason: signal.aborted ? 'cancelled' : 'unavailable' });
+    if (error instanceof ShadowHold) {
+      if (error.evidence) {
+        coverage = error.evidence.coverage;
+        findings.unshift(...error.evidence.findings);
+      }
+      if (!findings.some(row => row.reason === error.finding.reason)) findings.push(error.finding);
+    } else {
+      findings.push({ reason: signal.aborted ? 'cancelled' : error instanceof GtdError ? error.code : 'unavailable' });
     }
-    return { ...base, state: 'held' as const, scan, watch, stage, checked, findings: findings.slice(0, 100), unresolvedAssignments };
+    const category = error instanceof ShadowHold ? error.finding.reason
+      : signal.aborted ? 'cancelled' : error instanceof GtdError ? error.code : 'unknown';
+    return { ...base, state: 'held' as const, scan, watch, stage, category, coverage, checked, findings: findings.slice(0, 100), unresolvedAssignments };
   }
 }

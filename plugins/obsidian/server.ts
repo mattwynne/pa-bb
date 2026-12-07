@@ -61,6 +61,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return result;
     }
     catch (error) {
+      if (error instanceof experimental_PluginRpcRefusal) throw error;
       if (report) report({ error });
       else if (!(error instanceof VaultError && error.diagnosticReported)) diagnose('rpc', error instanceof VaultError ? error.category : 'unavailable');
       if (error instanceof VaultError) throw new Error(error.nextAction);
@@ -136,7 +137,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     noteEvidence(input, context) {
       if (input.requireUnconflicted) gtdOnly(context);
-      return evidence(() => service.noteEvidence(input, context.experimental_signal), context);
+      return evidence(async () => {
+        try {
+          return await service.noteEvidence(input, context.experimental_signal);
+        } catch (error) {
+          if (input.requireUnconflicted && error instanceof VaultError && error.category === 'conflict') {
+            diagnose('rpc', 'conflict');
+            throw new experimental_PluginRpcRefusal({ code: 'conflict', message: error.nextAction });
+          }
+          throw error;
+        }
+      }, context);
     },
     inboxZeroReadNote(input, context) {
       inboxZeroOnly(context);

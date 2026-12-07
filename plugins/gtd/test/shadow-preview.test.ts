@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { flowDay } from '../flow-contract.ts';
@@ -58,7 +59,7 @@ async function fixture(t: TestContext) {
     phase: 'paused', failure: null, lastSuccess: null };
   const calls: string[] = [];
   const controls = {
-    partial: false, conflict: false, legacyAreaMismatch: false,
+    partial: false, conflictAt: 0, noteReads: 0, unknownFailure: false, legacyAreaMismatch: false,
     beforeInventory: undefined as undefined | ((input: any) => Promise<void>),
   };
   const properties = (text: string) => {
@@ -95,7 +96,10 @@ async function fixture(t: TestContext) {
       const hash = proof(text);
       if (method === 'noteEvidence') {
         assert.equal(input.requireUnconflicted, true);
-        if (controls.conflict && input.path === paint) throw new Error('sentinel-private-conflict content@example.test');
+        if (input.path === paint && ++controls.noteReads === controls.conflictAt) {
+          throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'sentinel-private-conflict content@example.test' });
+        }
+        if (controls.unknownFailure) throw new Error('sentinel-private-failure content@example.test');
         return { hash, properties: properties(text).properties, receipt: null };
       }
       const lines = text.split('\n');
@@ -143,9 +147,12 @@ test('stages a private ordered candidate and compares legacy semantics on a gene
   assert.equal(initial.state, 'staged', JSON.stringify(initial));
   assert.equal(initial.authority, 'legacy');
   assert.equal(initial.replacementEligible, false);
-  for (const field of ['projects', 'areas', 'actions', 'contexts', 'people', 'roles', 'correspondence']) {
-    assert.equal(initial.coverage[field], 'matched');
-  }
+  assert.deepEqual(initial.coverage, {
+    projects: 'shared_rule_round_trip', areas: 'shared_rule_round_trip', actions: 'independent_query_parity',
+    contexts: 'shared_rule_round_trip', people: 'shared_rule_round_trip', roles: 'shared_rule_round_trip',
+    correspondence: 'imported', nextActions: 'unverified',
+  });
+  assert.equal(f.calls.filter(method => method === 'readSectionLinks').length, 4);
   const note = initial.bindings.find((row: any) => row.path === paint);
   assert.equal(note.declaredId, projectId);
   assert.equal(note.certainty, 'declared');
@@ -207,7 +214,7 @@ test('keeps exact identities across a move and supported rename, with a differen
   f.noWrites();
 });
 
-test('holds duplicates, malformed, partial, conflicting, absent, and different evidence without replacing the candidate', async t => {
+test('holds duplicates, malformed, partial, conflicting, and different evidence without replacing the candidate', async t => {
   const f = await fixture(t);
   const initial = await f.preview();
   assert.equal(initial.state, 'staged', JSON.stringify(initial));
@@ -232,20 +239,35 @@ test('holds duplicates, malformed, partial, conflicting, absent, and different e
   f.controls.partial = true;
   await held('partial_inventory');
   f.controls.partial = false;
-  f.controls.conflict = true;
-  await held('note_evidence_unavailable');
-  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private|content@example.test/);
-  f.controls.conflict = false;
+  f.controls.conflictAt = f.controls.noteReads + 1;
+  assert.equal((await held('note_conflict')).stage, 'note');
+  f.controls.conflictAt = f.controls.noteReads + 2;
+  assert.equal((await held('note_conflict')).stage, 'recheck');
+  f.controls.unknownFailure = true;
+  const unavailable = await held('note_evidence_unavailable');
+  assert.equal(unavailable.coverage.actions, 'unverified');
+  f.controls.unknownFailure = false;
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /shadow_preview note held note_conflict/);
+  assert.match(logs, /shadow_preview recheck held note_conflict/);
+  assert.match(logs, /shadow_preview note held note_evidence_unavailable/);
+  assert.doesNotMatch(logs, /sentinel-private|content@example.test|Paint\.md/);
   f.controls.legacyAreaMismatch = true;
   const different = await held('semantic_difference');
   assert.equal(different.scan, 'rechecked');
   assert.equal(different.coverage.projects, 'different');
+  assert.equal(different.coverage.correspondence, 'unverified');
   f.controls.legacyAreaMismatch = false;
+  f.controls.beforeInventory = async () => { throw new Error('sentinel-private-provider content@example.test'); };
+  const unknown = await held('unavailable');
+  assert.equal(unknown.category, 'unknown');
+  const unknownLogs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(unknownLogs, /shadow_preview inventory held unknown/);
+  assert.doesNotMatch(unknownLogs, /sentinel-private|content@example.test/);
+  f.controls.beforeInventory = undefined;
   await f.put('Life/Projects/Duplicate.md', markdown({ id: projectId }));
   await held('duplicate_declared_identity');
   f.paths.delete('Life/Projects/Duplicate.md');
-  f.paths.delete(paint);
-  await held('established_identity_missing');
   f.noWrites();
 });
 
@@ -299,5 +321,82 @@ test('path-only revisions stay provisional, while established action IDs follow 
   const requests = f.count('gtd_shadow_action_requests');
   assert.deepEqual(await f.preview(), next);
   assert.deepEqual(f.count('gtd_shadow_action_requests'), requests);
+  f.noWrites();
+});
+
+test('ordinary legacy status moves stage with missing-path evidence and independent identities', async t => {
+  const f = await fixture(t);
+  let path = 'Life/Projects/Loose.md';
+  await f.put(path, markdown({}, '## TODO\n- [ ] Do something\n'));
+  let previous = await f.preview();
+  assert.equal(previous.state, 'staged', JSON.stringify(previous));
+  for (const [status, folder] of [['deferred', 'Deferred'], ['done', 'Done']]) {
+    const prior = previous.bindings.find((row: any) => row.path === path);
+    const destination = `Life/Projects/${folder}/Loose.md`;
+    await f.move(path, destination);
+    const staged = await f.preview();
+    assert.equal(staged.state, 'staged', JSON.stringify(staged));
+    assert.deepEqual(staged.findings, [{ reason: 'previous_path_missing', path, id: prior.id }]);
+    const current = staged.bindings.find((row: any) => row.path === destination);
+    assert.notEqual(current.id, prior.id);
+    assert.notEqual(current.actionIds[0], prior.actionIds[0]);
+    const record = f.records().find(row => row.id === current.id);
+    assert.ok(record?.kind === 'project');
+    assert.equal(record.status, status);
+    previous = staged;
+    path = destination;
+  }
+  f.noWrites();
+});
+
+test('a confirmed missing declared record holds with prior evidence and resumes when it reappears', async t => {
+  const f = await fixture(t);
+  const initial = await f.preview();
+  assert.equal(initial.state, 'staged', JSON.stringify(initial));
+  const prior = initial.bindings.find((row: any) => row.path === paint);
+  const saved = f.snapshots();
+  const requests = f.count('gtd_shadow_action_requests');
+  const ids = f.count('gtd_shadow_identities');
+  await rm(join(f.directory, paint));
+  f.paths.delete(paint);
+  const held = await f.preview();
+  assert.equal(held.exitCode, 2);
+  assert.equal(held.scan, 'rechecked');
+  assert.deepEqual(held.findings, [{ reason: 'established_identity_missing', path: paint, id: prior.id, declaredId: projectId }]);
+  assert.deepEqual(f.snapshots(), saved);
+  assert.deepEqual(f.count('gtd_shadow_action_requests'), requests);
+  assert.deepEqual(f.count('gtd_shadow_identities'), ids);
+  await f.put(paint, markdown({ id: otherId }, '## TODO\n- [ ] Different project\n'));
+  assert.deepEqual((await f.preview()).findings, held.findings);
+  assert.deepEqual(f.snapshots(), saved);
+  assert.deepEqual(f.count('gtd_shadow_identities'), ids);
+  await f.put(moved, paintText);
+  const recovered = await f.preview();
+  assert.equal(recovered.state, 'staged', JSON.stringify(recovered));
+  const restored = recovered.bindings.find((row: any) => row.path === moved);
+  assert.equal(restored.id, prior.id);
+  assert.deepEqual(restored.actionIds, prior.actionIds);
+  assert.notEqual(recovered.bindings.find((row: any) => row.path === paint).id, prior.id);
+  assert.ok(recovered.declaredPaths.some((row: any) => row.path === paint && row.id === prior.id));
+  f.noWrites();
+});
+
+test('a missing declared Area is reported even when its legacy assignment becomes unresolved', async t => {
+  const f = await fixture(t);
+  const area = 'Life/Areas/Studio.md';
+  const studioId = 'area-00000000-0000-4000-8000-000000000004';
+  await f.put(area, markdown({ id: studioId }));
+  await f.put(paint, markdown({ id: projectId, area: '[[Areas/Studio]]' }, taskBody));
+  const initial = await f.preview();
+  assert.equal(initial.state, 'staged', JSON.stringify(initial));
+  const prior = initial.bindings.find((row: any) => row.path === area);
+  const saved = f.snapshots();
+  await rm(join(f.directory, area));
+  f.paths.delete(area);
+  const held = await f.preview();
+  assert.equal(held.state, 'held', JSON.stringify(held));
+  assert.deepEqual(held.findings[0], { reason: 'established_identity_missing', path: area, id: prior.id, declaredId: studioId });
+  assert.ok(held.findings.some((finding: any) => finding.reason === 'unresolved_area_assignment'));
+  assert.deepEqual(f.snapshots(), saved);
   f.noWrites();
 });

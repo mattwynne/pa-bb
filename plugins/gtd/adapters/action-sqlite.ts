@@ -3,11 +3,15 @@ import type Database from 'better-sqlite3';
 import type { Action, ActionOwner } from '../domain/action.ts';
 import { replayActionReceipt, type ActionDecision, type ActionState, type ActionStore } from '../application/action-store.ts';
 
-// The caller owns the connection. Use one database per dataset in this proof.
-export function sqliteActionStore(
-  db: Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>, mode: 'standalone' | 'shadow' = 'standalone',
-): ActionStore {
-  const table = mode === 'shadow' ? 'gtd_shadow_action' : 'gtd_action';
+type ActionDb = Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>;
+
+// The caller owns the connection. The preview stores its rows separately and
+// has no publication queue.
+export const sqliteActionStore = (db: ActionDb) => createStore(db, 'gtd_action');
+export const sqliteShadowActionStore = (db: ActionDb) => createStore(db, 'gtd_shadow_action');
+
+function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action'): ActionStore {
+  const canPublish = table === 'gtd_action';
   db.transaction(() => db.exec(`
     CREATE TABLE IF NOT EXISTS ${table}_owners (
       kind TEXT NOT NULL CHECK (kind IN ('project', 'area')),
@@ -43,7 +47,7 @@ export function sqliteActionStore(
       sequence INTEGER PRIMARY KEY REFERENCES ${table}_requests(sequence),
       effects TEXT NOT NULL
     ) STRICT;
-    ${mode === 'standalone' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
+    ${canPublish ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
       sequence INTEGER PRIMARY KEY REFERENCES gtd_action_journal(sequence)
     ) STRICT;` : ''}
   `)).immediate();
@@ -63,7 +67,7 @@ export function sqliteActionStore(
   const insertReceipt = db.prepare(`
     INSERT INTO ${table}_requests(request_id, input_digest, owner_kind, owner_id, command, source, decision) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const insertJournal = db.prepare(`INSERT INTO ${table}_journal VALUES (?, ?)`);
-  const insertPublication = mode === 'standalone' ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
+  const insertPublication = canPublish ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
 
   function read({ kind, id }: ActionOwner): ActionState | null {
     const owner = readOwner.get(kind, id);

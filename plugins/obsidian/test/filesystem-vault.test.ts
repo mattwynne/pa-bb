@@ -839,7 +839,7 @@ test('GTD checked note evidence refuses a conflict without changing either copy'
   assert.deepEqual(await evidence(), { hash: hash(text), properties: { id: 'synthetic' }, receipt: null });
   await assert.rejects(() => f.harness.behavior.callRpc('noteEvidence', input, other), /Only GTD/);
   await writeFile(incoming, 'Sentinel incoming edit');
-  await assert.rejects(evidence, /conflict/i);
+  await assert.rejects(evidence, { code: 'conflict', message: /conflict/i });
   assert.equal(await readFile(canonical, 'utf8'), text);
   assert.equal(await readFile(incoming, 'utf8'), 'Sentinel incoming edit');
   assert.ok(!f.calls.some(call => call.method === 'mirrorWriteCheck'));

@@ -109,13 +109,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         (includeAreas && !relativeFolder.safeParse(config.areasFolder).success)) throw new GtdError('invalid_configuration');
     return { config, key };
   };
+  const scopeFor = (config: Config): ShadowScope => {
+    const [vaultId, ...path] = config.vaultId.split('/');
+    return { vaultId, root: path.join('/'), folder: config.projectsFolder, areasFolder: config.areasFolder };
+  };
   const backendFor = ({config, key}: Awaited<ReturnType<typeof configured>>) => {
     let backend = backends.get(key);
     if (!backend) {
-      const [vaultId, ...path] = config.vaultId.split('/');
-      backend = new ObsidianBackend(bb.sdk, {
-        vaultId, root: path.join('/'), folder: config.projectsFolder, areasFolder: config.areasFolder,
-      });
+      backend = new ObsidianBackend(bb.sdk, scopeFor(config));
       backends.set(key, backend);
     }
     return backend;
@@ -1621,19 +1622,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     try {
       const selected = await configured('projectsFolder', true);
       const backend = backendFor(selected);
-      const { vaultId: selection, projectsFolder: folder, areasFolder } = selected.config;
-      const [vaultId, ...parts] = selection.split('/');
-      const scope: ShadowScope = { vaultId, root: parts.join('/'), folder, areasFolder };
+      const selection = selected.config.vaultId;
+      const scope = scopeFor(selected.config);
       const checkScope = async () => {
         const discovery = await vaultOptions(bb.sdk, signal);
+        // The backend instance also detects a settings change observed and then reverted.
         if (discovery.incomplete || !discovery.vaults.some(vault => vault.selection === selection) ||
             (await configured('projectsFolder', true)).key !== selected.key || backendFor(selected) !== backend) {
           throw new GtdError('source_unavailable');
         }
       };
-      const result = await previewObsidianShadow(bb.sdk, scope, shadowStore(bb.storage.database()), checkScope, offset =>
+      const result = await previewObsidianShadow(bb.sdk, scope, backend, shadowStore(bb.storage.database()), checkScope, offset =>
         historyAreas(flowScope(selected.config), offset), signal);
-      if (result.state === 'held') bb.log.warn(`GTD shadow_preview ${result.stage} held`);
+      if (result.state === 'held') bb.log.warn(`GTD shadow_preview ${result.stage} held ${result.category}`);
       return result;
     } finally {
       shadowRunning = false;
@@ -1718,7 +1719,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       } catch (error) { const safe = safeError(error, context.signal); diagnose('sources', safe.code); throw new PluginCliError(safe.message, { code: safe.code, hint: safe.hint }); }
     } }),
     'shadow-preview': cliCommand({
-      summary: 'Compare the configured GTD source with a private, read-only-vault shadow import',
+      summary: 'Stage a private shadow import that only reads the configured vault',
       options: { json: { type: 'boolean', description: 'Include private identity and reference evidence in the output' } },
       async run({ options }, context) {
         try {

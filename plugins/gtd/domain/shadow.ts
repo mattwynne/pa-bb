@@ -11,7 +11,6 @@ export type Conversation = { title: string; url: string } & (
 );
 type OwnerFields = {
   actions: readonly ActionValues[];
-  nextEligible: readonly boolean[];
   roles: { person: string; role: string }[];
 };
 
