@@ -1,6 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { ActionOwner, BoundAction } from '../domain/action.ts';
-import type { CorrespondenceSections, LinkWrite, Request, State } from '../application/cohort-values.ts';
+import type { LinkWrite } from '../application/cohort-values.ts';
+import type { CorrespondenceSections, Request, State } from './cohort-checkpoint.ts';
 import { sqliteActionStore } from './action-sqlite.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;

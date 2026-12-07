@@ -42,8 +42,19 @@ const moveInput = noteInput.extend({
 const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true, operationId: true }).extend({
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
 });
+const createWrite = noteInput.extend({ operationId, text: z.string().max(64000) });
 const sectionWrite = sectionInput.extend({ expectedHash: hash, operationId, text: sectionText });
 const sectionResult = z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict();
+const bioWrite = personTarget.extend({ expectedHash: hash, operationId,
+  bio: z.string().trim().min(1).max(600).regex(/^[^\x00-\x1f\x7f]+$/) });
+const projectFields = noteInput.extend({ expectedHash: hash, operationId,
+  area: z.string().regex(/^area-[a-f0-9-]{36}$/).nullable().optional(),
+  deferUntil: z.iso.date().nullable().optional(),
+}).refine(input => input.area !== undefined || input.deferUntil !== undefined);
+export const ownedFieldPatch = z.discriminatedUnion('type', [
+  bioWrite.extend({ type: z.literal('bio') }),
+  projectFields.safeExtend({ type: z.literal('project_fields') }),
+]);
 const addLinkInput = sectionInput.extend({
       expectedHash: hash, operationId,
       title: z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f\x7f]+$/),
@@ -96,7 +107,7 @@ export const rpcContract = defineRpcContract({
     avatar: z.object({ path: consumerFolder, mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
       base64: imageBase64, source: sourcePage.optional() }).nullable(), avatarUnavailable: z.literal(true).optional() }) },
   savePersonBio: {
-    input: personTarget.extend({ expectedHash: hash, operationId, bio: z.string().trim().min(1).max(600).regex(/^[^\x00-\x1f\x7f]+$/) }),
+    input: bioWrite,
     output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   savePersonAvatar: { input: personTarget.extend({ expectedHash: hash, operationId, attachmentOperationId: operationId,
@@ -116,11 +127,13 @@ export const rpcContract = defineRpcContract({
   },
   noteEvidence: {
     input: noteInput.extend({ operationId: operationId.optional(), includeReceiptHash: z.literal(true).optional(), requireUnconflicted: z.literal(true).optional(),
-      requiredSection: sectionHeading.optional() }),
+      requiredSection: sectionHeading.optional(), personBio: z.literal(true).optional() }),
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
-      receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional() }).strict(),
+      receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional(), bio: z.string().max(4096).optional() }).strict(),
   },
   gtdVaultStatus: { input: vault, output: inventorySource },
+  previewOwnedFields: { input: ownedFieldPatch, output: z.object({ hash }).strict() },
+  writeOwnedProjectFields: { input: projectFields, output: sectionResult },
   previewCorrespondencePatch: {
     input: correspondencePatch,
     output: z.object({ hash, sections: z.array(sectionLinks).length(correspondenceHeadings.length) }).strict(),
@@ -159,7 +172,7 @@ export const rpcContract = defineRpcContract({
   moveSectionLink: { input: moveLinkInput, output: sectionResult },
   editDatedSectionLinks: { input: editDatedLinksInput, output: sectionResult },
   createNote: {
-    input: noteInput.extend({ operationId, text: z.string().max(64000) }),
+    input: createWrite,
     output: z.object({ operationId, outcome, reason: z.literal('conflict').optional() }).strict(),
   },
   writeProperties: {
@@ -169,6 +182,8 @@ export const rpcContract = defineRpcContract({
   movePath: { input: moveInput, output: moveOutput },
   replayLocalMutation: {
     input: z.discriminatedUnion('type', [
+      ...ownedFieldPatch.options,
+      createWrite.extend({ type: z.literal('create') }),
       sectionWrite.extend({ type: z.literal('section') }),
       addLinkInput.extend({ type: z.literal('add_link') }),
       moveLinkInput.safeExtend({ type: z.literal('move_link') }),

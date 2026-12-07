@@ -4,7 +4,8 @@ import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugi
 import { z } from 'zod';
 import { actionMarkers, listActions, type ActionTarget } from '../core/actions.ts';
 import { contextColor, contextName, splitActionContexts, withActionContexts } from '../core/contexts.ts';
-import type { CohortInventory, CorrespondenceSections, ReferenceData } from '../application/cohort-values.ts';
+import type { CohortInventory, CorrespondenceSections, FieldWrite, ReferenceData } from './cohort-checkpoint.ts';
+import { personSummary } from '../core/person-summary.ts';
 import { GtdError } from '../core/model.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import { areaFromNote, noteEvidence, ObsidianBackend, projectFromNote, readVaultInventory, relativeFolder, vaultRpc, vaultStatus } from './obsidian.ts';
@@ -61,7 +62,7 @@ export const cohortManifest = z.strictObject({
     && m.marker.path === posix.join(m.root, 'GTD disposable cohort.md');
 });
 export type CohortManifest = z.infer<typeof cohortManifest>;
-export type CohortScope = { vaultId?: string; projectsFolder: string; areasFolder: string };
+export type CohortScope = { vaultId?: string; projectsFolder: string; areasFolder: string; automaticReactivation?: boolean };
 
 export class CohortHold extends Error {
   constructor(readonly reason: 'scope' | 'partial' | 'binding' | 'section' | 'conflict' | 'observation' | 'receipt' | 'move' | 'legacy_pending') {
@@ -70,7 +71,7 @@ export class CohortHold extends Error {
 }
 
 const evidence = noteEvidence.extend({
-  receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: z.string().max(16000).optional(),
+  receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: z.string().max(16000).optional(), bio: z.string().max(4096).optional(),
 });
 const checkedMove = z.object({
   vaultId: z.string(), path, destination: path, operationId: z.uuid(),
@@ -108,7 +109,7 @@ export function actionSection(actions: readonly ActionValues[], contexts: Readon
 
 const readMethods = new Set([
   'vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask', 'readSectionLinks',
-  'noteEvidence', 'gtdVaultStatus', 'previewCorrespondencePatch', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
+  'noteEvidence', 'gtdVaultStatus', 'previewOwnedFields', 'previewCorrespondencePatch', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
 ]);
 const noteWriteMethods = new Set([
   'applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
@@ -138,10 +139,23 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
   const matchesSelection = ({ vaultId, projectsFolder, areasFolder }: CohortScope) =>
     vaultId === rootSelection && projectsFolder === m.projectsFolder && areasFolder === m.areasFolder;
 
+  const ownsPath = (target: ActionTarget) => m.ownedInventory && target.source === m.vaultId &&
+    under(pathKey(target.id), pathKey(target.kind === 'project' ? projectFolder : areaFolder));
+
+  function projectValues(path: string, properties: Record<string, unknown>) {
+    const project = projectFromNote(projectFolder, path);
+    if (!project || project === 'invalid' || properties.area != null && properties.area !== m.area.id)
+      throw new CohortHold('binding');
+    const date = z.iso.date().safeParse(properties['defer-until']);
+    if (properties['defer-until'] != null && !date.success) throw new CohortHold('section');
+    return { title: project.title, status: project.status,
+      areaIds: properties.area === m.area.id ? [m.area.id] : [], deferUntil: date.data ?? null };
+  }
+
   async function checkScope() {
     if (!matchesSelection(await selected())) throw new CohortHold('scope');
   }
-  const note = async (path: string, signal: AbortSignal, options: { operationId?: string; requiredSection?: string } = {}) => {
+  const note = async (path: string, signal: AbortSignal, options: { operationId?: string; requiredSection?: string; personBio?: true } = {}) => {
     try {
       return evidence.parse(await rpc('noteEvidence', { vaultId: m.vaultId, path, ...options,
         ...(options.operationId ? { includeReceiptHash: true } : { requireUnconflicted: true }) }, signal));
@@ -162,7 +176,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     await checkScope();
   };
   const inspect = async (current: string, signal: AbortSignal, kind: ActionTarget['kind'] = 'project',
-    referenceBaseline = false) => {
+    referenceBaseline = false, destination = m.project.renameTo, extraProjects: ReadonlyMap<string, string> = new Map()) => {
     await identity(signal);
     const inventory = await readVaultInventory(sdk, { vaultId: m.vaultId, root: m.root, folders: roots,
       metadataFolders: roots, metadataDepth: 2, fields: ['id', 'area'] }, signal);
@@ -174,6 +188,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       return rows.length === 1 && rows[0].path === expected;
     };
     const foundPaths = new Set(inventory.notes.map(n => n.path));
+    if ([...extraProjects].some(([path, id]) => foundPaths.has(path) && !unique(id, path))) throw new CohortHold('binding');
     if (!unique(m.project.id, current) || !unique(m.area.id, m.area.path)
       || contexts.some(row => !foundPaths.has(row.path))) throw new CohortHold('binding');
     if (m.people && inventory.notes.some(row => {
@@ -184,7 +199,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     })) throw new CohortHold('binding');
     if (m.ownedInventory && (!inventory.folders.includes(projectFolder) || !inventory.folders.includes(areaFolder)
       || inventory.notes.some(({ path }) =>
-        path !== current && under(path, projectFolder) && projectFromNote(projectFolder, path) !== null ||
+        path !== current && !extraProjects.has(path) && under(path, projectFolder) && projectFromNote(projectFolder, path) !== null ||
         path !== m.area.path && under(path, areaFolder) && areaFromNote(areaFolder, path) !== null)
       || inventory.folders.some(path => posix.dirname(path) === areaFolder && path + '.md' !== m.area.path)))
       throw new CohortHold('binding');
@@ -194,6 +209,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       (async (): Promise<ReferenceData> => {
         const colors: [string, string][] = [];
         const directory: { path: string; id: string; properties: Record<string, unknown>; malformed: false }[] = [];
+        const values: NonNullable<ReferenceData['people']> = {};
         const revisions: { id: string | null; path: string; hash: string }[] = [];
         for (const row of contexts) {
           const proof = await note(row.path, signal);
@@ -205,17 +221,22 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
         }
         for (const row of people) {
           if (!unique(row.id, row.path)) throw new CohortHold('binding');
-          const proof = await note(row.path, signal);
+          const proof = await note(row.path, signal, m.ownedInventory ? { personBio: true } : undefined);
           if ((!referenceBaseline && proof.hash !== row.hash) || proof.properties.id !== row.id) throw new CohortHold('binding');
           const { name, organization, organisation } = proof.properties;
+          if (m.ownedInventory) values[row.id] = { ...personSummary(row.path, proof.properties),
+            email: z.email().safeParse(typeof proof.properties.email === 'string' ? proof.properties.email.trim() : undefined).data,
+            bio: proof.bio };
           directory.push({ path: row.path, id: row.id, properties: { name, organization, organisation }, malformed: false });
           revisions.push({ id: row.id, path: row.path, hash: proof.hash });
         }
-        return { names: [...contextNames].sort((a, b) => a.localeCompare(b)), colors: Object.fromEntries(colors), directory, revisions };
+        return { names: [...contextNames].sort((a, b) => a.localeCompare(b)), colors: Object.fromEntries(colors), directory, revisions, ...(m.ownedInventory && { people: values }) };
       })(),
     ]);
     if ((!m.areaActions && area.hash !== m.area.hash) || area.properties.id !== m.area.id
-      || project.properties.id !== m.project.id || project.properties.area !== m.area.id)
+      || project.properties.id !== m.project.id || (m.ownedInventory
+        ? project.properties.area != null && project.properties.area !== m.area.id
+        : project.properties.area !== m.area.id))
       throw new CohortHold('binding');
     const owner = kind === 'project' ? project : area;
     const binding = kind === 'project' ? m.project : m.area;
@@ -240,12 +261,11 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     await identity(signal);
     let ownedInventory: CohortInventory | undefined;
     if (m.ownedInventory) {
-      const project = projectFromNote(projectFolder, current);
       const area = areaFromNote(areaFolder, m.area.path);
-      if (!project || project === 'invalid' || !area || area === 'invalid') throw new CohortHold('binding');
+      if (!area || area === 'invalid') throw new CohortHold('binding');
       const observedAt = new Date().toISOString();
       ownedInventory = {
-        project: { id: m.project.id, title: project.title, status: project.status, areaIds: [m.area.id] },
+        project: { id: m.project.id, ...projectValues(current, project.properties) },
         area: { id: m.area.id, title: area.title },
         observedAt,
       };
@@ -254,8 +274,10 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       actions: sectionValues(owner.section, contextNames), roleTable, references, correspondence, ownedInventory,
       sourceOccupied: inventory.notes.some(note => pathKey(note.path) === pathKey(m.project.path)),
       hasCompanion: inventory.folders.some(folder => pathKey(folder) === pathKey(current.slice(0, -3))),
-      destinationOccupied: inventory.notes.some(n => pathKey(n.path) === pathKey(m.project.renameTo)) ||
-        inventory.folders.some(folder => [m.project.renameTo, m.project.renameTo.slice(0, -3)].some(p => pathKey(p) === pathKey(folder))) };
+      folders: inventory.folders,
+      paths: inventory.notes.map(row => row.path),
+      destinationOccupied: inventory.notes.some(n => pathKey(n.path) === pathKey(destination)) ||
+        inventory.folders.some(folder => [destination, destination.slice(0, -3)].some(p => pathKey(p) === pathKey(folder))) };
   };
   function checkedCorrespondence({ active, archived, legacy, snoozed }: Awaited<ReturnType<ObsidianBackend['previewCorrespondence']>>): CorrespondenceSections {
     const value = combineCorrespondence(active, archived, legacy, snoozed);
@@ -289,11 +311,34 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
   const guardedSdk: BbPluginApi['sdk'] = Object.create(sdk, {
     plugins: { value: Object.create(sdk.plugins, { callRpc: { value: callRpc } }) },
   });
+  function fieldInput(path: string, expectedHash: string, operationId: string, patch: FieldWrite) {
+    return { vaultId: m.vaultId, path, operationId, expectedHash, ...patch, ...(patch.type === 'bio' && { root: m.root }) };
+  }
   return {
-    manifest: m, contextNames, peopleFolder, peopleByPath, pathsByPerson, readRoleTable, matchesSelection, identity, inspect, guardedSdk,
+    manifest: m, contextNames, peopleFolder, peopleByPath, pathsByPerson, readRoleTable, matchesSelection, identity, inspect, guardedSdk, ownsPath,
     protectsReference: (target: ActionTarget) => target.source === m.vaultId &&
       (target.kind === 'project' ? [m.project.id, m.project.path, m.project.renameTo].includes(target.id)
         : [m.area.id, m.area.path].includes(target.id)),
+    note,
+    async observeCreatedProject(path: string, id: string, signal: AbortSignal) {
+      const checked = await note(path, signal);
+      if (checked.properties.id !== id) throw new CohortHold('binding');
+      await identity(signal);
+      return { hash: checked.hash, values: projectValues(path, checked.properties) };
+    },
+    async create(path: string, operationId: string, text: string, signal: AbortSignal, replay = false) {
+      return z.object({ operationId: z.uuid(), outcome: sectionSaveResult.shape.outcome,
+        reason: z.literal('conflict').optional() }).parse(await rpc(replay ? 'replayLocalMutation' : 'createNote',
+        { vaultId: m.vaultId, path, operationId, text, ...(replay && { type: 'create' }) }, signal));
+    },
+    async fieldPreview(path: string, expectedHash: string, operationId: string, patch: FieldWrite, signal: AbortSignal) {
+      return z.object({ hash }).parse(await rpc('previewOwnedFields', fieldInput(path, expectedHash, operationId, patch), signal)).hash;
+    },
+    async fieldSave(path: string, expectedHash: string, operationId: string, patch: FieldWrite, signal: AbortSignal, replay = false) {
+      const { type, ...input } = fieldInput(path, expectedHash, operationId, patch);
+      return sectionSaveResult.parse(await rpc(replay ? 'replayLocalMutation' : type === 'bio' ? 'savePersonBio' : 'writeOwnedProjectFields',
+        replay ? { ...input, type } : input, signal));
+    },
     save: async (path: string, { operationId, expectedHash, text, heading = 'TODO' }:
       { operationId: string; expectedHash: string; text: string; heading?: string },
       signal: AbortSignal, replay = false) => sectionSaveResult.parse(await rpc(replay ? 'replayLocalMutation' : 'writeNoteSection',
@@ -325,9 +370,10 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     },
     saveCorrespondence: (input: CorrespondenceWrite, signal: AbortSignal, replay = false) =>
       backend!.writeCorrespondence(input, signal, replay),
-    move: async (operationId: string, expectedHash: string, signal: AbortSignal, replay = false) =>
+    move: async (operationId: string, expectedHash: string, signal: AbortSignal, replay = false,
+      from = m.project.path, destination = m.project.renameTo) =>
       checkedMove.parse(await rpc(replay ? 'replayLocalMutation' : 'movePath', {
-        vaultId: m.vaultId, path: m.project.path, destination: m.project.renameTo,
+        vaultId: m.vaultId, path: from, destination,
         kind: 'note', operationId, expectedHash, ...(replay && { type: 'move' }),
       }, signal)),
     async moveReceipt(operationId: string, signal: AbortSignal) {

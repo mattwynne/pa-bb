@@ -376,7 +376,7 @@ process.exitCode = result.status ?? 1;
   }
   if (process.env.PA_GTD_TEST_NATIVE === '1') {
     const life = root;
-    await Promise.all(['Projects', 'Areas', 'Contexts', 'People'].map(folder => mkdir(join(life, folder), { recursive: true })));
+    await Promise.all(['Projects/Deferred', 'Areas', 'Contexts', 'People'].map(folder => mkdir(join(life, folder), { recursive: true })));
     const projectId = 'project-' + randomUUID();
     const areaId = 'area-' + randomUUID();
     const generation = randomUUID();
@@ -402,13 +402,16 @@ process.exitCode = result.status ?? 1;
     const calls: string[] = [];
     const dropped = new Map<string, object>();
     const replays: object[] = [];
+    let holdCatalogFields = false;
     const cohortHost = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: id }, sdk: {
+      threads: { async list() { return []; } },
       plugins: { async callRpc({ pluginId, method, input }: any) {
         if (pluginId === 'fastmail' && method === 'fastmailConversationStatus')
           return { status: 'ok', unread: 0, latestAt: null, sender: null };
         assert.equal(pluginId, 'obsidian');
         calls.push(method);
-        if (method === 'writeNoteSection' || method === 'movePath' || method === 'addSectionLink') {
+        if (method === 'writeNoteSection' || method === 'movePath' && !dropped.has(method) || method === 'addSectionLink' ||
+            method === 'writeOwnedProjectFields' && holdCatalogFields) {
           const key = method === 'writeNoteSection' ? input.path + ':' + input.heading : method;
           assert.equal(dropped.has(key), false, 'Recovery must use the checked provider RPC');
           dropped.set(key, input);
@@ -416,7 +419,7 @@ process.exitCode = result.status ?? 1;
         }
         if (method === 'replayLocalMutation') {
           replays.push(input);
-          const key = input.type === 'move' ? 'movePath' : input.type === 'add_link' ? 'addSectionLink' : input.path + ':' + input.heading;
+          const key = input.type === 'move' ? 'movePath' : input.type === 'add_link' ? 'addSectionLink' : input.type === 'project_fields' ? 'writeOwnedProjectFields' : input.path + ':' + input.heading;
           assert.deepEqual(input, { ...dropped.get(key), type: input.type });
         }
         return harness.behavior.callRpc(method, input, gtd);
@@ -430,6 +433,8 @@ process.exitCode = result.status ?? 1;
         context: { ...bind('Contexts/Errands.md'), name: 'Errands' },
         areaActions: true, people: [{ ...bind('People/Cat.md'), id: personId }], correspondence: true, ownedInventory: true,
         marker: bind('GTD disposable cohort.md'),
+      }), researchBio: async () => ({
+        outcome: 'draft', text: 'A generated bio.', sources: [{ title: 'Example', url: 'https://example.com/artist' }],
       }) });
       const cli = (...args: string[]) => cohortHost.harness.behavior.runCli(args);
       let sync = await cli('cohort', 'sync');
@@ -483,6 +488,34 @@ process.exitCode = result.status ?? 1;
       assert.match(await readFile(join(root, destination), 'utf8'), /\[x\] Wash brushes/);
       const inbound = await readFile(join(life, 'Referring note.md'), 'utf8');
       assert.match(inbound, /Paint the studio/);
+      const behavior = cohortHost.harness.behavior;
+      holdCatalogFields = true;
+      const assignment = await behavior.callRpc('changeProject', { source: id, id: destination,
+        change: { kind: 'area', areaPaths: [] } }) as { state: string };
+      assert.equal(assignment.state, 'unconfirmed');
+      assert.match(await readFile(join(root, destination), 'utf8'), new RegExp(areaId));
+      holdCatalogFields = false;
+      assert.equal((await cli('cohort', 'sync')).exitCode, 0);
+      assert.doesNotMatch(await readFile(join(root, destination), 'utf8'), /^area:/m);
+
+      const personRef = { source: id, id: 'People/Cat.md' };
+      const draft = await behavior.callRpc('draftPersonBio', personRef) as { draftId: string };
+      const bio = await behavior.callRpc('savePersonBio', { ...personRef, draftId: draft.draftId,
+        operationId: gtdOperationId.noteOperationId(), text: 'The generated studio painter.' }) as { outcome: string };
+      assert.equal(bio.outcome, 'saved_locally_pending_sync');
+      assert.match(await readFile(join(root, personRef.id), 'utf8'), /The generated studio painter/);
+      assert.equal((await behavior.callRpc('readPerson', personRef) as { bio: string }).bio, 'The generated studio painter.');
+
+      const defer = await behavior.callAgentTool('gtd_defer_project', { id: destination, deferUntil: '2099-04-05' });
+      assert.match(JSON.stringify(defer), /"deferred"|deferred/);
+      const deferredPath = 'Projects/Deferred/Paint the studio.md';
+      assert.match(await readFile(join(root, deferredPath), 'utf8'), /^defer-until: .*2099-04-05/m);
+      const backlink = (await readFile(join(root, 'Referring note.md'), 'utf8')).trim();
+      assert.equal((await tool('resolve_link', { path: 'Referring note.md', link: backlink })).target, deferredPath);
+      const creation = await behavior.callRpc('createProject', { source: id, id: 'Areas/Studio.md',
+        name: 'Build shelves', operationId: gtdOperationId.noteOperationId() });
+      assert.deepEqual(creation, { state: 'created', id: 'Projects/Build shelves.md' });
+      assert.match(await readFile(join(root, 'Projects/Build shelves.md'), 'utf8'), /^id: project-[a-f0-9-]{36}$/m);
       await writeFile(physical, fixtures[projectPath].replace(projectId, 'project-' + randomUUID()).replace('Buy paint', 'Replacement task'));
       assert.deepEqual(await cohortHost.harness.behavior.callRpc('readNextAction', { source: id, id: projectPath }),
         { text: 'Buy paint [[Contexts/Errands]]' });

@@ -1,3 +1,4 @@
+import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
@@ -223,7 +224,7 @@ function CreateProjectDialog({ area, source, onClose }: {
   };
   const submit = async () => {
     if (!name.success || saving.current || unconfirmed) return;
-    const operationId = crypto.randomUUID();
+    const operationId = noteOperationId();
     saving.current = true;
     setPending(true);
     setError('');

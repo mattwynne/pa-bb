@@ -1,3 +1,4 @@
+import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -206,7 +207,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
 
   async function saveBio(text: string) {
     if (!draft || bioUnconfirmed) return;
-    const operationId = crypto.randomUUID();
+    const operationId = noteOperationId();
     try {
       const result = await rpc.call('savePersonBio', { ...record, draftId: draft.draftId, text, operationId });
       if (!alive.current) return;

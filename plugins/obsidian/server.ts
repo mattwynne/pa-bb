@@ -124,7 +124,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     savePersonBio(input, context) {
       gtdOnly(context);
-      return evidence(() => service.savePersonBio(input, context.experimental_signal), context);
+      return evidence(() => oneDelivery(input.operationId, () => service.savePersonBio(input, context.experimental_signal)), context);
     },
     mirrorScanFinished({ mirrorId }, { experimental_caller: caller }) {
       if (caller.kind !== 'plugin' || caller.pluginId !== 'icloud')
@@ -160,7 +160,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       });
     },
     noteEvidence(input, context) {
-      if (input.requireUnconflicted || input.requiredSection !== undefined) gtdOnly(context);
+      if (input.requireUnconflicted || input.requiredSection !== undefined || input.personBio) gtdOnly(context);
       return evidence(async () => {
         try {
           return await service.noteEvidence(input, context.experimental_signal);
@@ -176,6 +176,15 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     gtdVaultStatus({ vaultId }, context) {
       gtdOnly(context);
       return evidence(() => service.vaultStatus(vaultId, context.experimental_signal), context);
+    },
+    previewOwnedFields(input, context) {
+      gtdOnly(context);
+      return evidence(() => service.previewOwnedFields(input, context.experimental_signal), context);
+    },
+    writeOwnedProjectFields(input, context) {
+      gtdOnly(context);
+      return evidence(() => oneDelivery(input.operationId, () =>
+        service.writeOwnedFields({ ...input, type: 'project_fields' }, context.experimental_signal)), context);
     },
     previewCorrespondencePatch(input, context) {
       gtdOnly(context);
@@ -242,7 +251,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return evidence(() => oneDelivery(input.operationId, () => service.editDatedSectionLinks(input, context.experimental_signal)), context);
     },
     createNote(input, context) {
-      return evidence(async () => {
+      return evidence(() => oneDelivery(input.operationId, async () => {
         const { operationId } = input;
         try {
           const { receipt } = await service.create(input, context.experimental_signal);
@@ -255,7 +264,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
             return { operationId, outcome: 'not_saved' as const };
           return { operationId, outcome: 'uncertain' as const };
         }
-      }, context);
+      }), context);
     },
     writeProperties(input, context) { return evidence(() => service.writeProperties(input, context.experimental_signal), context); },
     movePath(input, context) {
@@ -270,6 +279,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         await icloud.checkLocalReplay(input.vaultId, revision, input.operationId, signal);
         service.checkLocalReplay(input.vaultId, input.operationId, revision);
         switch (input.type) {
+          case 'bio':
+          case 'project_fields': return service.writeOwnedFields(input, signal, { revision });
+          case 'create': {
+            const { receipt } = await service.replayCreate(input, signal, revision);
+            return { operationId: input.operationId, outcome: receipt.outcome };
+          }
           case 'section': return service.writeNoteSection(input, signal, undefined, { revision });
           case 'add_link': return service.addSectionLink(input, signal, { revision });
           case 'move_link': return service.moveSectionLink(input, signal, { revision });

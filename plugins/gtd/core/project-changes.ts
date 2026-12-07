@@ -621,22 +621,23 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     }
   }
   const panelChanges = new Map<string, symbol>();
-  async function archiveConversations(source: string, id: string, signal: AbortSignal) {
+  async function archiveConversations(source: string, id: string, signal: AbortSignal, aliases: string[] = []) {
+    const ids = new Set([id, ...aliases]);
     const { refs, warnings } = await readThreadReferences(bb.sdk, source, signal, false);
     if (warnings.length) throw new Error('Incomplete thread listing.');
     for (const ref of refs) {
-      if (ref.archived || ref.id !== id) continue;
+      if (ref.archived || !ids.has(ref.id)) continue;
       signal.throwIfAborted();
       const metadata = await bb.sdk.threads.getPluginMetadata({ threadId: ref.threadId });
       const linked = reference.safeParse(metadata.project).data;
-      if (linked?.source !== source || linked.id !== id) continue;
+      if (linked?.source !== source || !ids.has(linked.id)) continue;
       const result = await bb.sdk.threads.archive({ threadId: ref.threadId, signal });
       if (!result.archivedThreadIds.includes(ref.threadId) &&
           !(await bb.sdk.threads.get({ threadId: ref.threadId, signal })).archivedAt)
         throw new Error('Thread archive unconfirmed.');
     }
     const result = await readThreadReferences(bb.sdk, source, signal, false);
-    if (result.warnings.length || result.refs.some(ref => ref.id === id && !ref.archived))
+    if (result.warnings.length || result.refs.some(ref => ids.has(ref.id) && !ref.archived))
       throw new Error('Thread archive incomplete.');
   }
 
@@ -1034,5 +1035,5 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     for (const [stage, { count, operations }] of failures)
       bb.log.warn(`GTD reactivation ${stage} count=${count}${operations.length ? ` move_operations=${operations.join(',')}` : ''}`);
   }
-  return { browse, prepare, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate };
+  return { browse, prepare, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate, archiveConversations };
 }

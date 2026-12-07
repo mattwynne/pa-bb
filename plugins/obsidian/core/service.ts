@@ -9,6 +9,7 @@ import { MAX_NOTE_BYTES, VaultError, WriteCheckBusy, usesGuardedFiles } from './
 import { taskStatus, type TaskStatus } from './task-status.ts';
 import { linkReference } from './vault-links.ts';
 import { compilePathGlob } from './path-glob.ts';
+import type { ownedFieldPatch } from '../contract.ts';
 import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths, personBio, personBioEdit } from './person-avatar.ts';
 import { sourcePage } from './person-contract.ts';
 import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, OrphanAction, OrphanInspection, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
@@ -631,7 +632,7 @@ export class Obsidian {
   }
 
   async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true;
-    requiredSection?: string }, signal?: AbortSignal) {
+    requiredSection?: string; personBio?: true }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
     const { note, revision } = await this.note(input.vaultId, input.path);
     if (input.requireUnconflicted) {
@@ -649,7 +650,9 @@ export class Obsidian {
     if (section && (!note.complete || !section.range || section.text.length > 16000 ||
         !noteSection(this.parser, note.text, input.requiredSection!, 2).range)) throw new VaultError('invalid_section');
     this.check(input.vaultId, revision);
+    const bio = input.personBio && personBio(this.parser, note.text, this.parser.parse(note.text, 'move').links, parsed.properties.bio);
     return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null,
+      ...(bio && bio.length <= 4096 && { bio }),
       ...(section && { section: section.text }),
       ...(receipt && input.includeReceiptHash ? { receiptHash: receipt.hash, receiptPreviousHash: receipt.previousHash } : {}) };
   }
@@ -833,9 +836,36 @@ export class Obsidian {
     }
   }
 
+  private patchOwnedFields(text: string, input: z.output<typeof ownedFieldPatch>) {
+    if (input.type === 'bio') {
+      personPath(input);
+      return personBioEdit(this.parser, text, input.bio);
+    }
+    const set: Record<string, string> = {};
+    const remove: string[] = [];
+    for (const [key, value] of [['area', input.area], ['defer-until', input.deferUntil]] as const) {
+      if (value === null) remove.push(key);
+      else if (value !== undefined) set[key] = value;
+    }
+    return this.parser.properties(text, { set, remove });
+  }
+
+  async previewOwnedFields(input: z.output<typeof ownedFieldPatch>, signal?: AbortSignal) {
+    const { note, revision } = await this.note(input.vaultId, input.path);
+    if (!note.complete || note.hash !== input.expectedHash) throw new VaultError('conflict');
+    if (await this.files.inspect(input.vaultId, revision, input.path)) throw new VaultError('conflict');
+    signal?.throwIfAborted();
+    this.check(input.vaultId, revision);
+    return { hash: createHash('sha256').update(this.patchOwnedFields(note.text, input)).digest('hex') };
+  }
+
   savePersonBio(input: PersonTarget & { expectedHash: string; operationId: string; bio: string }, signal?: AbortSignal) {
-    personPath(input);
-    return this.writeCheckedNote(input, text => personBioEdit(this.parser, text, input.bio), signal);
+    return this.writeOwnedFields({ ...input, type: 'bio' }, signal);
+  }
+
+  writeOwnedFields(input: z.output<typeof ownedFieldPatch>, signal?: AbortSignal, localReplay?: { revision: number }) {
+    if (input.type === 'bio') personPath(input);
+    return this.writeCheckedNote(input, text => this.patchOwnedFields(text, input), signal, undefined, localReplay);
   }
 
   async readSectionTask(input: { vaultId: string; path: string; heading: string }, signal?: AbortSignal) {
@@ -1056,7 +1086,15 @@ export class Obsidian {
       throw e;
     }
   }
-  create(input: { vaultId: string; path: string; text: string; operationId?: string }, signal?: AbortSignal) { return this.write(input.vaultId, input.path, null, () => input.text, true, signal, undefined, input.operationId); }
+  create(input: { vaultId: string; path: string; text: string; operationId?: string }, signal?: AbortSignal) {
+    return this.write(input.vaultId, input.path, null, () => input.text, true, signal, undefined, input.operationId);
+  }
+
+  replayCreate(input: { vaultId: string; path: string; text: string; operationId: string }, signal: AbortSignal, revision: number) {
+    return this.write(input.vaultId, input.path, null, () => input.text, true, signal, undefined, input.operationId,
+      false, undefined, undefined, { revision });
+  }
+
   edit(input: { vaultId: string; path: string; expectedHash?: string; resolution?: { token: string; expectedLogicalHash: string; expectedIncomingHash: string | null; choice: Resolution['choice']; text?: string }; append?: string; replacements?: Array<{ oldText: string; newText: string }>; task?: { line: number; marker: string } }, signal?: AbortSignal, reader = '') {
     if (input.resolution) { if (input.expectedHash !== undefined || input.append !== undefined || input.replacements !== undefined || input.task !== undefined) throw new VaultError('ambiguous_edit'); return this.recover({ vaultId: input.vaultId, path: input.path, ...input.resolution }, signal); }
     if (!input.expectedHash) throw new VaultError('complete_read_required');
