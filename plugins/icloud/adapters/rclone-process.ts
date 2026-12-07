@@ -126,7 +126,9 @@ export class RcloneProcess {
     // BB loads the replacement generation before disposing its predecessor.
     // A same-parent daemon is therefore live ownership, not an orphan to kill.
     if (await this.hasLiveParentDaemon()) throw new CloudError('busy');
-    await this.secureDirectory(this.root);
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const root = await lstat(this.root);
+    if (!root.isDirectory() || root.uid !== process.getuid?.()) throw new CloudError('configuration');
     const lockPath = join(this.root, 'worker.lock');
     try {
       this.lock = await open(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
@@ -153,6 +155,7 @@ export class RcloneProcess {
       throw error;
     }
     try {
+      await this.secureDirectory(this.root);
       for (const dir of ['state', 'secrets', 'cache', 'mirrors', 'baselines']) await this.secureDirectory(join(this.root, dir));
       // Start capture only after proving native ownership. Never trace account
       // setup, control-socket bodies, credential helpers or generic commands.

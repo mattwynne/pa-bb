@@ -184,9 +184,9 @@ export class FilesystemVault {
     const category = committed ? 'uncertain' : error instanceof VaultError ? error.category :
       code === 'ENOSPC' || code === 'EDQUOT' ? 'capacity' : code === 'ELOOP' ? 'invalid_path' : 'unavailable';
     this.diagnose('filesystem', category);
+    const access = error instanceof VaultError && (!committed || error.access === 'binding_changed') ? error.access : undefined;
     return new VaultError(category, committed ? 'Inspect the exact operation receipt before making another change.' :
-      error instanceof VaultError ? error.nextAction : 'Check the local vault and reread before preparing a change.', true,
-      !committed && error instanceof VaultError ? error.access : undefined);
+      error instanceof VaultError ? error.nextAction : 'Check the local vault and reread before preparing a change.', true, access);
   }
 
   children(id: string, revision: number, folder: string, signal?: AbortSignal) {

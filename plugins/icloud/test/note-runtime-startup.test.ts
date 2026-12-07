@@ -90,7 +90,9 @@ test('a live owner with a persisted grant refuses replacement, then workerless s
     assert.equal(await readFile(join(directory, 'Example.md'), 'utf8'), 'After attempted reload');
     await runtime.stop();
 
+    const rootBefore = await lstat(root, { bigint: true });
     await plugin(host.bb, { repository, worker: unavailable });
+    assert.equal((await lstat(root, { bigint: true })).ctimeNs, rootBefore.ctimeNs, 'workerless startup must not change the native root metadata');
     assert.deepEqual(await rpc('mirrorDirectoryGrant', request), grant);
     assert.deepEqual(await rpc('mirrorConfigure', { version: 1, revision: 7, mirrorIds: ['one'] }), { ok: true, value: { revision: 7 } });
     assert.equal((await rpc('mirrorConfigure', { version: 1, revision: 8, mirrorIds: ['one'] }) as { ok: boolean }).ok, false);

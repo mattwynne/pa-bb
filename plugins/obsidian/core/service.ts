@@ -400,6 +400,8 @@ export class Obsidian {
     return result;
     } catch (error) {
       interrupted = error instanceof VaultError && error.access === 'temporary';
+      if (input.cursor && error instanceof VaultError && error.access === 'binding_changed')
+        throw new VaultError('cursor_expired', 'The mirror binding changed. Start a fresh whole-note read.', error.diagnosticReported);
       throw error;
     } finally {
       if (input.cursor && session && this.reads.get(input.cursor) === session) {
