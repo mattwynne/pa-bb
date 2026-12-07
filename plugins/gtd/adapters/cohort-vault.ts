@@ -4,9 +4,10 @@ import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugi
 import { z } from 'zod';
 import { actionMarkers, listActions, type ActionTarget } from '../core/actions.ts';
 import { contextColor, contextName, splitActionContexts, withActionContexts } from '../core/contexts.ts';
+import type { CohortInventory, CorrespondenceSections, ReferenceData } from '../application/cohort-values.ts';
 import { GtdError } from '../core/model.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
-import { areaFromNote, inventorySource, noteEvidence, ObsidianBackend, projectFromNote, readVaultInventory, relativeFolder, vaultRpc } from './obsidian.ts';
+import { areaFromNote, noteEvidence, ObsidianBackend, projectFromNote, readVaultInventory, relativeFolder, vaultRpc, vaultStatus } from './obsidian.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { isPersonNotePath, parseRelationships, relationshipsHeading } from '../core/relationships.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
@@ -107,7 +108,7 @@ export function actionSection(actions: readonly ActionValues[], contexts: Readon
 
 const readMethods = new Set([
   'vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask', 'readSectionLinks',
-  'noteEvidence', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
+  'noteEvidence', 'gtdVaultStatus', 'previewCorrespondencePatch', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
 ]);
 const noteWriteMethods = new Set([
   'applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
@@ -122,6 +123,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
   const peopleFolder = posix.join(m.root, 'People');
   const people = m.people ?? [];
   const peopleByPath = new Map(people.map(row => [row.path, row.id]));
+  const pathsByPerson = new Map(people.map(row => [row.id, row.path]));
   const contextNames = new Set(contexts.map(row => row.name));
   const backend = m.correspondence ? new ObsidianBackend(sdk, {
     vaultId: m.vaultId, root: m.root, folder: m.projectsFolder, areasFolder: m.areasFolder,
@@ -189,7 +191,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     const [area, project, references] = await Promise.all([
       note(m.area.path, signal, kind === 'area' ? { requiredSection: 'TODO' } : undefined),
       note(current, signal, kind === 'project' ? { requiredSection: 'TODO' } : undefined),
-      (async () => {
+      (async (): Promise<ReferenceData> => {
         const colors: [string, string][] = [];
         const directory: { path: string; id: string; properties: Record<string, unknown>; malformed: false }[] = [];
         const revisions: { id: string | null; path: string; hash: string }[] = [];
@@ -228,22 +230,15 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     }
     let correspondence;
     if (kind === 'project' && backend) {
-      const { hash, active, archived, legacy, snoozed } = await backend.readCorrespondenceSections({ source: m.vaultId, id: path }, signal);
-      const value = combineCorrespondence(active, archived, legacy, snoozed);
-      const urls = [...active.links, ...archived.links, ...legacy.links, ...snoozed.links].map(link => link.url);
-      if (hash !== owner.hash || new Set(urls).size !== urls.length ||
-          Object.values(value).some(section => section.incomplete)) throw new CohortHold('observation');
-      correspondence = {
-        rows: conversationRows(value),
-        legacyUrls: legacy.links.map(link => link.url),
-        snoozedOrder: snoozed.links.map(link => link.url),
-      };
+      const sections = await backend.readCorrespondenceSections({ source: m.vaultId, id: path }, signal);
+      if (sections.hash !== owner.hash) throw new CohortHold('observation');
+      correspondence = checkedCorrespondence(sections);
     }
     const repeated = await note(path, signal);
     if (owner.section === undefined || repeated.hash !== owner.hash || repeated.properties.id !== binding.id)
       throw new CohortHold('observation');
     await identity(signal);
-    let ownedInventory;
+    let ownedInventory: CohortInventory | undefined;
     if (m.ownedInventory) {
       const project = projectFromNote(projectFolder, current);
       const area = areaFromNote(areaFolder, m.area.path);
@@ -252,16 +247,24 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       ownedInventory = {
         project: { id: m.project.id, title: project.title, status: project.status, areaIds: [m.area.id] },
         area: { id: m.area.id, title: area.title },
-        projectSource: inventorySource(inventory.source, m.root, m.projectsFolder, observedAt),
-        areaSource: inventorySource(inventory.source, m.root, m.areasFolder, observedAt),
+        observedAt,
       };
     }
     return { hash: owner.hash, projectHash: project.hash, areaHash: area.hash, text: owner.section,
       actions: sectionValues(owner.section, contextNames), roleTable, references, correspondence, ownedInventory,
+      sourceOccupied: inventory.notes.some(note => pathKey(note.path) === pathKey(m.project.path)),
       hasCompanion: inventory.folders.some(folder => pathKey(folder) === pathKey(current.slice(0, -3))),
       destinationOccupied: inventory.notes.some(n => pathKey(n.path) === pathKey(m.project.renameTo)) ||
         inventory.folders.some(folder => [m.project.renameTo, m.project.renameTo.slice(0, -3)].some(p => pathKey(p) === pathKey(folder))) };
   };
+  function checkedCorrespondence({ active, archived, legacy, snoozed }: Awaited<ReturnType<ObsidianBackend['previewCorrespondence']>>): CorrespondenceSections {
+    const value = combineCorrespondence(active, archived, legacy, snoozed);
+    const urls = [...active.links, ...archived.links, ...legacy.links, ...snoozed.links].map(link => link.url);
+    if (new Set(urls).size !== urls.length || Object.values(value).some(section => section.incomplete))
+      throw new CohortHold('observation');
+    return { rows: conversationRows(value), legacyUrls: legacy.links.map(link => link.url),
+      snoozedOrder: snoozed.links.map(link => link.url) };
+  }
   function readRoleTable(text: string) {
     const table = parseRelationships(text, peopleFolder);
     if (!table || table.rows.some(row => !peopleByPath.has(row.person))) throw new CohortHold('binding');
@@ -287,7 +290,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     plugins: { value: Object.create(sdk.plugins, { callRpc: { value: callRpc } }) },
   });
   return {
-    manifest: m, contextNames, peopleFolder, peopleByPath, readRoleTable, matchesSelection, identity, inspect, guardedSdk,
+    manifest: m, contextNames, peopleFolder, peopleByPath, pathsByPerson, readRoleTable, matchesSelection, identity, inspect, guardedSdk,
     protectsReference: (target: ActionTarget) => target.source === m.vaultId &&
       (target.kind === 'project' ? [m.project.id, m.project.path, m.project.renameTo].includes(target.id)
         : [m.area.id, m.area.path].includes(target.id)),
@@ -304,6 +307,21 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       const proof = await note(path, signal);
       if (proof.hash !== expectedHash || proof.properties.id !== m.project.id) throw new CohortHold('binding');
       await identity(signal);
+    },
+    async sourceStatus(signal: AbortSignal) {
+      const status = vaultStatus.parse(await rpc('gtdVaultStatus', { vaultId: m.vaultId }, signal));
+      if (status.vaultId !== m.vaultId) throw new CohortHold('scope');
+      await checkScope();
+      return status;
+    },
+    async previewCorrespondence(input: CorrespondenceWrite, signal: AbortSignal) {
+      const result = await backend!.previewCorrespondence(input, signal);
+      return { hash: result.hash, sections: checkedCorrespondence(result) };
+    },
+    async readSavedCorrespondence(path: string, hash: string, signal: AbortSignal) {
+      const sections = await backend!.readCorrespondenceSections({ source: m.vaultId, id: path }, signal);
+      if (sections.hash !== hash) throw new CohortHold('receipt');
+      return checkedCorrespondence(sections);
     },
     saveCorrespondence: (input: CorrespondenceWrite, signal: AbortSignal, replay = false) =>
       backend!.writeCorrespondence(input, signal, replay),

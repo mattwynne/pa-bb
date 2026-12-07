@@ -20,11 +20,12 @@ export const vaultSelectionSchema = z.string().min(1).max(1100).refine(value => 
   const [id, ...parts] = value.split('/');
   return vaultIdSchema.safeParse(id).success && (!parts.length || relativeFolder.safeParse(parts.join('/')).success);
 });
-const inventorySchema = z.object({
-  source: z.object({
+export const vaultStatus = z.object({
     vaultId: vaultIdSchema, name: z.string().nullable(), cloudConnected: z.boolean(), enabled: z.boolean(),
     phase: z.string().max(64), lastSuccess: z.string().nullable(), failure: z.string().max(128).nullable(),
-  }),
+});
+const inventorySchema = z.object({
+  source: vaultStatus,
   notes: z.array(z.object({
     path: relativeFolder, properties: z.record(z.string(), z.unknown()), malformed: z.boolean(),
   })).max(100000),
@@ -452,28 +453,39 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     return noteEvidence.parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId, path, operationId }, signal));
   }
 
-  async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal, replay = false) {
+  private correspondencePatch(input: CorrespondenceWrite) {
     if ('urls' in input) {
       const from = input.kind === 'snooze' ? [correspondenceSections.active, correspondenceSections.legacy] : [correspondenceSections.snoozed];
       const to = input.kind === 'unsnooze' ? correspondenceSections.active : correspondenceSections.snoozed;
       const { vaultId, path } = this.projectSection(input.source, input.id, to);
-      return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : 'editDatedSectionLinks', {
+      return { type: 'edit_dated_links' as const,
         vaultId, path, from, to, fromDated: input.kind !== 'snooze', urls: input.urls,
         expectedHash: input.expectedHash, operationId: input.operationId,
-        ...(replay && { type: 'edit_dated_links' }),
         ...(input.kind !== 'unsnooze' ? { returnDate: input.returnDate } : {}),
-      }, signal));
+      };
     }
     const { kind, source, id, url, expectedHash, operationId } = input;
     const heading = kind === 'archive' || input.status === 'archived' ? 'Archived conversations' : 'Active conversations';
     const target = this.projectSection(source, id, heading);
     const base = { vaultId: target.vaultId, path: target.path, expectedHash, operationId, url };
-    if (kind === 'archive') return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : 'moveSectionLink', {
-      ...base, from: ['Active conversations', 'Correspondence'], to: heading, ...(replay && { type: 'move_link' }),
-    }, signal));
-    return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : 'addSectionLink', {
-      ...base, heading, title: input.title, ...(replay && { type: 'add_link' }),
-    }, signal));
+    return kind === 'archive'
+      ? { ...base, type: 'move_link' as const, from: ['Active conversations', 'Correspondence'], to: heading }
+      : { ...base, type: 'add_link' as const, heading, title: input.title };
+  }
+
+  async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal, replay = false) {
+    const { type, ...patch } = this.correspondencePatch(input);
+    const method = { add_link: 'addSectionLink', move_link: 'moveSectionLink', edit_dated_links: 'editDatedSectionLinks' }[type];
+    return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : method,
+      replay ? { ...patch, type } : patch, signal));
+  }
+
+  async previewCorrespondence(input: CorrespondenceWrite, signal: AbortSignal) {
+    const result = z.object({ hash: noteEvidence.shape.hash, sections: z.tuple([
+      correspondenceLinks, correspondenceLinks, correspondenceLinks, snoozedLinks,
+    ]) }).parse(await vaultRpc(this.sdk, 'previewCorrespondencePatch', this.correspondencePatch(input), signal));
+    const [active, archived, legacy, snoozed] = result.sections;
+    return { hash: result.hash, active, archived, legacy, snoozed };
   }
 
   async readAreaStandard({ source, id }: { source: string; id: string }, signal: AbortSignal) {

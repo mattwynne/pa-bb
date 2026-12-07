@@ -1,30 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { ActionOwner, BoundAction } from '../domain/action.ts';
-import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
-import type { relationshipsHeading } from '../core/relationships.ts';
-import type { Role } from '../application/roles.ts';
+import type { CorrespondenceSections, LinkWrite, Request, State } from '../application/cohort-values.ts';
 import { sqliteActionStore } from './action-sqlite.ts';
-import type { CohortManifest, cohortVault } from './cohort-vault.ts';
-
-export type Baseline = { hash: string; actions: readonly BoundAction[] };
-export type Attempt = { operationId: string; expectedHash: string; text: string; actions: readonly BoundAction[];
-  heading?: typeof relationshipsHeading | 'Standard';
-  correspondence?: { input: CorrespondenceWrite; before: NonNullable<State['correspondence']> };
-};
-export type State = {
-  path: string;
-  baseline?: Baseline;
-  observation: number;
-  heldHash?: string;
-  attempt?: Attempt;
-  move?: { operationId: string; expectedHash: string };
-  roles?: Role[];
-  roleTable?: string;
-  references?: Awaited<ReturnType<ReturnType<typeof cohortVault>['inspect']>>['references'];
-  correspondence?: Awaited<ReturnType<ReturnType<typeof cohortVault>['inspect']>>['correspondence'];
-  inventory?: Awaited<ReturnType<ReturnType<typeof cohortVault>['inspect']>>['ownedInventory'];
-};
-export type Request = { digest: string; action_id: string | null; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention'; effect: string; save_id: string | null };
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
 
@@ -32,7 +9,7 @@ export function hasCohort(db: Database) {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gtd_cohort_scope'").get();
 }
 
-export function cohortStore(db: Database, parsed: CohortManifest) {
+export function cohortStore(db: Database, parsed: { project: { id: string; path: string }; generation: string; areaActions?: true; area: { id: string; path: string }; people?: unknown }) {
   const { project, generation } = parsed;
   const manifestRecord = JSON.stringify(parsed);
   db.exec(`
@@ -51,7 +28,24 @@ export function cohortStore(db: Database, parsed: CohortManifest) {
     JSON.stringify({ path: project.path, observation: 0 }));
   const load = db.prepare<[], { manifest: string; state: string }>('SELECT manifest, state FROM gtd_cohort_scope WHERE singleton = 1');
   if (load.get()?.manifest !== manifestRecord) throw new Error('GTD disposable cohort manifest changed. Recover in the original generation.');
-  type Values = Pick<State, 'roles' | 'correspondence' | 'references' | 'inventory'>;
+  type Values = Pick<State, 'roles' | 'conversations' | 'references' | 'inventory'>;
+  // Decode older checkpoints without granting old attempts new provider evidence.
+  type EarlierAttempt = { operationId: string; expectedHash: string; text: string; actions: BoundAction[];
+    heading?: string; correspondence?: { input: LinkWrite } };
+  function decode(checkpoint: string, values: Values): State {
+    const { attempt, ...state } = JSON.parse(checkpoint) as Omit<State, 'attempt'> & { attempt?: State['attempt'] | EarlierAttempt };
+    const { correspondence, ...records } = values as Values & { correspondence?: CorrespondenceSections };
+    const baseline = state.baseline;
+    const delivery = !attempt || 'delivery' in attempt ? attempt : attempt.correspondence
+      ? { operationId: attempt.operationId, expectedHash: attempt.expectedHash, delivery: 'links' as const, input: attempt.correspondence.input }
+      : { ...attempt, delivery: attempt.heading === 'relationships' ? 'roles' as const :
+        attempt.heading === 'Standard' ? 'standard' as const : 'actions' as const };
+    const inventory = records.inventory as (State['inventory'] & { projectSource?: { observedAt: string } }) | undefined;
+    return { ...state, ...records, baseline, attempt: delivery,
+      conversations: records.conversations ?? correspondence?.rows,
+      inventory: inventory && { project: inventory.project, area: inventory.area,
+        observedAt: inventory.observedAt ?? inventory.projectSource!.observedAt } };
+  }
   const readValues = db.prepare<[ActionOwner['kind'], string], { records: string }>(
     'SELECT records FROM gtd_cohort_values WHERE kind = ? AND id = ?');
   const saveValues = db.prepare(`INSERT INTO gtd_cohort_values VALUES (?, ?, ?)
@@ -60,7 +54,7 @@ export function cohortStore(db: Database, parsed: CohortManifest) {
     const row = readValues.get(kind, id);
     return row ? JSON.parse(row.records) : {};
   };
-  const projectState = () => ({ ...JSON.parse(load.get()!.state), ...values('project', project.id) }) as State;
+  const projectState = () => decode(load.get()!.state, values('project', project.id));
   db.transaction(() => {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('gtd_cohort_requests') WHERE name = 'owner_kind'").get())
       db.exec("ALTER TABLE gtd_cohort_requests ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'project'");
@@ -71,14 +65,19 @@ export function cohortStore(db: Database, parsed: CohortManifest) {
       db.prepare('INSERT OR IGNORE INTO gtd_cohort_area_state VALUES (?, ?)').run(parsed.area.id,
         JSON.stringify({ path: parsed.area.path, observation: 0 }));
     }
+    db.exec(`CREATE TABLE IF NOT EXISTS gtd_cohort_owned_changes (
+      sequence INTEGER PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+      request_id TEXT NOT NULL, surface TEXT NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL,
+      UNIQUE(owner_kind, owner_id, request_id, surface)
+    ) STRICT`);
     if (parsed.people) db.exec(`CREATE TABLE IF NOT EXISTS gtd_cohort_reference_changes (
       sequence INTEGER PRIMARY KEY, before_state TEXT NOT NULL, after_state TEXT NOT NULL
     ) STRICT`);
   }).immediate();
   // Request effects and the checked checkpoint are the delivery ledger.
   // The action store retains its exact command receipt and journal.
-  const actions = sqliteActionStore(db, 'cohort');
-  const find = db.prepare<[string], Request & { owner_kind: ActionOwner['kind'] }>('SELECT * FROM gtd_cohort_requests WHERE id = ?');
+  const actions = sqliteActionStore(db, 'baseline-projection');
+  const find = db.prepare<[string], Request>('SELECT * FROM gtd_cohort_requests WHERE id = ?');
   db.transaction(() => {
     const publications = db.prepare<[string], { request_id: string; source: string }>(`
       SELECT command.request_id, command.source FROM gtd_action_publications work
@@ -109,19 +108,22 @@ export function cohortStore(db: Database, parsed: CohortManifest) {
     },
     owner(kind: ActionOwner['kind'], id: string) {
       const areaState = kind === 'area' ? db.prepare<[string], { state: string }>('SELECT state FROM gtd_cohort_area_state WHERE id = ?') : null;
-      const get = () => areaState ? ({ ...JSON.parse(areaState.get(id)!.state), ...values(kind, id) }) as State : projectState();
+      const get = () => areaState ? decode(areaState.get(id)!.state, values(kind, id)) : projectState();
       const save = kind === 'project' ? db.prepare('UPDATE gtd_cohort_scope SET state = ? WHERE singleton = 1') :
         db.prepare('UPDATE gtd_cohort_area_state SET state = ? WHERE id = ?');
-      const put = db.transaction(({ roles, correspondence, references, inventory, ...checkpoint }: State) => {
+      const put = db.transaction(({ roles, conversations, references, inventory, ...checkpoint }: State) => {
         if (kind === 'project') save.run(JSON.stringify(checkpoint));
         else save.run(JSON.stringify(checkpoint), id);
-        if (roles || correspondence || references || inventory)
-          saveValues.run(kind, id, JSON.stringify({ roles, correspondence, references, inventory }));
+        if (roles || conversations || references || inventory)
+          saveValues.run(kind, id, JSON.stringify({ roles, conversations, references, inventory }));
       });
       return {
         get, put,
         pending: () => pending.get(kind),
-        find: (id: string) => find.get(id),
+        journal(requestId: string, surface: 'roles' | 'links', before: unknown, after: unknown) {
+          db.prepare('INSERT INTO gtd_cohort_owned_changes (owner_kind, owner_id, request_id, surface, before_state, after_state) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(kind, id, requestId, surface, JSON.stringify(before ?? null), JSON.stringify(after));
+        },
         submit(id: string, fingerprint: string, state: Request['state'], actionId: string | null, effect: unknown) {
           insert.run(id, fingerprint, state, actionId, JSON.stringify(effect), kind);
         },
@@ -130,6 +132,6 @@ export function cohortStore(db: Database, parsed: CohortManifest) {
       };
     },
     pending: () => !!pending.get('project') || !!pending.get('area'),
-    find: (id: string) => find.get(id),
+    request: (id: string) => find.get(id),
   };
 }

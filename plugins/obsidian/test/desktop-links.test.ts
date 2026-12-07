@@ -467,8 +467,11 @@ process.exitCode = result.status ?? 1;
       const inspect = () => cohortHost.harness.behavior.callRpc('inspectReviewCorrespondence',
         { ...reference, url, operationId: link.operationId }, inbox);
       assert.equal(await inspect(), 'receipt_missing');
+      assert.equal((await cohortHost.harness.behavior.callRpc('addCorrespondence', link, inbox) as { state: string }).state, 'uncertain');
       assert.equal((await cli('cohort', 'sync')).exitCode, 0);
       assert.equal(await inspect(), 'linked');
+      assert.equal((await cohortHost.harness.behavior.callRpc('addCorrespondence', link, inbox) as { state: string }).state, 'added');
+      assert.ok(calls.includes('previewCorrespondencePatch'));
       const beforeMove = await readFile(physical, 'utf8');
       assert.match(beforeMove, /Painter/);
       assert.match(beforeMove, /Generated mail/);

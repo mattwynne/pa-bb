@@ -8,15 +8,17 @@ import { GtdError, type AreaSnapshot, type ProjectSnapshot } from '../core/model
 import { noteOperationId } from '../core/operation-id.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection } from '../application/action-delivery.ts';
-import { changeRoles } from '../application/roles.ts';
-import { changeSavedConversations } from '../application/saved-conversations.ts';
+import { changeRoles, roleChanges } from '../application/roles.ts';
+import { changeSavedConversations, conversationEffectSatisfied, reconcileConversations, sameConversations,
+  type ConversationCommand } from '../application/saved-conversations.ts';
+import type { Attempt, Baseline, LinkRequest, Request, State } from '../application/cohort-values.ts';
+import { inventorySource } from './obsidian.ts';
 import { correspondenceView } from './owned-correspondence.ts';
-import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
-import type { correspondenceReceipt } from '../contract.ts';
+import { conversationId, type CorrespondenceWrite, type LinkResult } from '../core/correspondence-tools.ts';
 import { editRelationships, relationshipsHeading } from '../core/relationships.ts';
 import type { areaStandardInput, relationshipUpdate, standardSaveResult } from '../contract.ts';
 import type { z } from 'zod';
-import { cohortStore, hasCohort, type State, type Request, type Baseline, type Attempt } from './cohort-sqlite.ts';
+import { cohortStore, hasCohort } from './cohort-sqlite.ts';
 import { actionSection, cohortManifest, cohortVault, CohortHold, digest, type CohortScope, type CohortManifest } from './cohort-vault.ts';
 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
@@ -26,24 +28,22 @@ type DirectInput = (ActionChange | (ActionTarget & { operation: 'undoCompletion'
 type ActionView = { text: string; hash: string };
 type HoldReason = CohortHold['reason'] | 'unavailable';
 type ChangeOutcome = Request['state'] | 'changed' | 'missing_action' | 'invalid_section' | 'unavailable';
+type Surface = 'actions' | 'correspondence' | 'roles' | 'standard' | 'reference' | 'legacy-write';
 interface ActionCohort {
   manifest: CohortManifest;
   guardedSdk: BbPluginApi['sdk'];
   scope: string;
   matchesSelection(selection: CohortScope): boolean;
-  protectsReference(target: ActionTarget): boolean;
-  actionRoute(target: ActionTarget): 'cohort' | 'reserved' | 'legacy';
+  route(target: ActionTarget, surface: Surface): 'owned' | 'fenced' | 'legacy';
   readInventory(signal: AbortSignal): Promise<{ projects: ProjectSnapshot; areas: AreaSnapshot }>;
-  ownsCorrespondence(target: ActionTarget): boolean;
-  verifyCorrespondenceNote(path: string, hash: string, signal: AbortSignal): Promise<void>;
+  verifyCorrespondenceNote(target: string, path: string, hash: string, signal: AbortSignal): Promise<void>;
   readCorrespondence(signal: AbortSignal, settled?: true): Promise<{
-    hash: string; correspondence: NonNullable<ReturnType<typeof correspondenceView>>;
+    hash: string; version: string; correspondence: NonNullable<ReturnType<typeof correspondenceView>>;
   }>;
-  changeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal): Promise<z.output<typeof correspondenceReceipt>>;
-  ownsRelationships(target: ActionTarget): boolean;
-  ownsAreaStandard(target: ActionTarget): boolean;
+  inspectCorrespondence(input: LinkRequest): LinkResult | undefined;
+  changeCorrespondence(input: CorrespondenceWrite, request: LinkRequest | undefined, signal: AbortSignal): Promise<LinkResult>;
   saveAreaStandard(input: z.output<typeof areaStandardInput>, signal: AbortSignal): Promise<z.output<typeof standardSaveResult>>;
-  referenceData(signal: AbortSignal): Promise<NonNullable<State['references']>>;
+  referenceData(signal: AbortSignal): Promise<NonNullable<State['references']> & { complete: boolean }>;
   readEnumeratedRelationships(target: ActionTarget, signal: AbortSignal): Promise<{ person: string; name: string; role: string }[] | undefined>;
   readRelationships(target: ActionTarget, signal: AbortSignal): Promise<{
     state: 'ready'; version: string; peopleFolder: string; relationships: { person: string; name: string; role: string }[];
@@ -60,14 +60,23 @@ interface ActionCohort {
   completionVersion(target: ActionTarget): string;
   boundArea(path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>): string | undefined;
   resolve(target: ActionTarget, signal: AbortSignal): Promise<{ id: string; title: string; stableId: string } | undefined>;
-  saveState(id: string): { state: Request['state']; saveId: string | null } | undefined;
+  request(id: string): Request | undefined;
   ownerId(target: ActionTarget): string;
-  actionId(requestId: string): string | undefined;
-  commitState(requestId: string): 'committed' | 'not_found';
   status(): { generation: string; source: string; projectId: string; areaId: string; path: string;
     observation: number; active: boolean; pending: boolean; hold: HoldReason | null };
   sync(signal: AbortSignal): Promise<'ready' | HoldReason>;
   rename(signal: AbortSignal): Promise<boolean>;
+}
+
+function matchesLinkIntent(request: LinkRequest, command: ConversationCommand) {
+  if (request.kind === 'add')
+    return command.kind === 'add' && command.url === request.url && command.title === request.title && command.status === request.status;
+  if (request.kind === 'archive')
+    return command.kind === 'archive' && conversationId(command.url) === request.conversationId;
+  if (!('urls' in command) || command.urls.length !== 1 || conversationId(command.urls[0]) !== request.conversationId)
+    return false;
+  if (request.kind === 'unsnooze') return command.kind === 'unsnooze';
+  return (command.kind === 'snooze' || command.kind === 'reschedule') && command.returnDate === request.returnDate;
 }
 
 export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScope>, manifest: string | undefined,
@@ -86,7 +95,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   const vault = cohortVault(bb.sdk, parsed, selected);
   const { project, generation } = parsed;
   const persistence = cohortStore(db, parsed);
-  const { find, projectState, transaction } = persistence;
+  const { request: find, projectState, transaction } = persistence;
   const scope = digest(parsed);
   const app = actionApplication(persistence.actions, randomUUID);
   const inspect = (projectPath: string, signal: AbortSignal, kind?: ActionTarget['kind']) =>
@@ -121,17 +130,28 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     const version = () => digest(kind === 'area' ? [generation, owner.id, current()] : [generation, current()]);
     const view = () => ({ text: actionSection(current(), vault.contextNames), hash: version() });
     const directId = (id: string) => `direct:${generation}:${id}`;
+    const rolesAt = (table: string | undefined) => table === undefined ? [] : vault.readRoleTable(table).roles;
+    function rolesSatisfied(request: Request, rows: ReturnType<typeof rolesAt>) {
+      const { before, after } = JSON.parse(request.effect) as { before: ReturnType<typeof rolesAt>; after: ReturnType<typeof rolesAt> };
+      const actual = new Map(rows.map(row => [row.personId, row.role]));
+      return roleChanges(before, after).every(change => actual.get(change.personId) ===
+        (change.operation === 'set' ? change.role : undefined));
+    }
     const observe = transaction((state: State, evidence: Awaited<ReturnType<typeof inspect>>) => {
       if (evidence.hash === state.heldHash) throw new CohortHold('observation');
       const references = kind === 'project' && parsed.people && digest(state.references?.revisions ?? null) !== digest(evidence.references.revisions)
         ? evidence.references : undefined;
       if (!state.heldHash && evidence.hash === state.baseline?.hash) {
-        if (references) {
-          persistence.recordReferenceChange(state.references, references);
-          put({ ...state, references });
-        }
+        // Older disposable checkpoints lacked a proved correspondence baseline.
+        if (evidence.correspondence && !state.baseline.correspondence &&
+            !sameConversations(state.conversations ?? [], evidence.correspondence.rows)) throw new CohortHold('receipt');
+        if (references) persistence.recordReferenceChange(state.references, references);
+        if (references || evidence.ownedInventory || evidence.correspondence && !state.baseline.correspondence)
+          put({ ...state, references: references ?? state.references, inventory: evidence.ownedInventory ?? state.inventory,
+            baseline: { ...state.baseline, correspondence: evidence.correspondence } });
         return true;
       }
+      if (state.baseline && evidence.correspondence && !state.baseline.correspondence) throw new CohortHold('receipt');
       if (!state.baseline && binding.hash !== evidence.hash) throw new CohortHold('binding');
       const observation = state.observation + 1;
       const result = app.commands.execute({ kind: 'reconcile', owner, requestId: `observation:${generation}:${kind === 'area' ? 'area:' : ''}${observation}`,
@@ -139,52 +159,85 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       const accepted = result.status === 'committed' || result.status === 'unchanged';
       if (accepted && !result.baseline) throw new Error('Missing observation binding.');
       if (accepted && references) persistence.recordReferenceChange(state.references, references);
+      const previousRoles = rolesAt(state.roleTable);
+      const roles = accepted && evidence.roleTable !== undefined
+        ? changeRoles(state.roles ?? [], roleChanges(previousRoles, rolesAt(evidence.roleTable))) ?? state.roles ?? []
+        : state.roles;
+      const conversations = accepted && evidence.correspondence
+        ? reconcileConversations(state.conversations ?? [], state.baseline?.correspondence?.rows ?? [], evidence.correspondence.rows)
+        : state.conversations;
+      const observationId = 'observation:' + observation;
+      if (roles && digest(roles) !== digest(state.roles ?? null)) ledger.journal(observationId, 'roles', state.roles, roles);
+      if (conversations && digest(conversations) !== digest(state.conversations ?? null))
+        ledger.journal(observationId, 'links', state.conversations, conversations);
       put({ ...state, observation, heldHash: accepted ? undefined : evidence.hash,
         ...(accepted && references && { references }),
         ...(accepted && evidence.ownedInventory && { inventory: evidence.ownedInventory }),
-        ...(accepted && evidence.correspondence && { correspondence: evidence.correspondence }),
-        ...(accepted && evidence.roleTable !== undefined && {
-          roleTable: evidence.roleTable, roles: vault.readRoleTable(evidence.roleTable).roles,
-        }),
-        baseline: accepted ? { hash: evidence.hash, actions: result.baseline! } : state.baseline });
+        roles, conversations,
+        roleTable: accepted ? evidence.roleTable : state.roleTable,
+        baseline: accepted ? { hash: evidence.hash, actions: result.baseline!, correspondence: evidence.correspondence } : state.baseline });
       return accepted;
     });
 
-    const settle = transaction((state: State, baseline: Baseline, saved: boolean) => {
-      const request = ledger.pending();
-      if (request) ledger.settle(actionEffectOutcome(JSON.parse(request.effect), baseline.actions, saved));
-      put({ ...state, attempt: undefined, baseline });
-    });
-    const settleAttempt = transaction((state: State, attempt: Attempt, savedHash?: string) => {
-      if (!attempt.heading && !attempt.correspondence) {
-        if (savedHash) settle(state, { hash: savedHash, actions: attempt.actions }, true);
-        else put({ ...state, attempt: undefined });
-        return;
-      }
-      ledger.settle(savedHash ? 'applied' : 'needs_attention');
-      const roleTable = attempt.heading === relationshipsHeading && savedHash ? attempt.text : state.roleTable;
-      put({ ...state, attempt: undefined,
-        ...(attempt.heading === relationshipsHeading && { roleTable, roles: vault.readRoleTable(roleTable!).roles }),
-        ...(attempt.correspondence && !savedHash && { correspondence: attempt.correspondence.before }),
-        baseline: savedHash ? { hash: savedHash, actions: attempt.actions } : state.baseline });
-    });
+    const isAction = (row: Request) => row.action_id !== null;
+    function clearRefused(state: State, attempt: Attempt) {
+      transaction(() => {
+        if (attempt.delivery === 'standard') ledger.settle('needs_attention');
+        put({ ...state, attempt: undefined });
+      })();
+    }
+
     async function confirmAttempt(state: State, signal: AbortSignal, recover = false) {
       const attempt = state.attempt!;
       let receipt = await vault.receipt(state.path, attempt.operationId, signal, kind);
       if (recover && receipt.receipt === null) {
         const observed = await inspect(projectState().path, signal, kind);
         if (observed.hash !== attempt.expectedHash) throw new CohortHold('receipt');
+        if (attempt.delivery === 'links' && !attempt.projection) {
+          // Earlier attempts did not retain a preview. Exact pre-save bytes
+          // let the provider prepare the original operation now.
+          const projection = await vault.previewCorrespondence(attempt.input, signal);
+          if (!state.conversations || !sameConversations(state.conversations, projection.sections.rows))
+            throw new CohortHold('receipt');
+          attempt.projection = projection;
+          put(state);
+        }
         await dispatchSave(state, signal, true);
         receipt = await vault.receipt(state.path, attempt.operationId, signal, kind);
       }
       const outcome = checkedSaveOutcome(attempt.expectedHash, receipt);
       if (outcome.state === 'refused') {
-        settleAttempt(state, attempt);
-        return;
+        clearRefused(state, attempt);
+        throw new CohortHold('receipt');
       }
       if (outcome.state !== 'saved') throw new CohortHold('receipt');
+      const baseline: Baseline = { ...state.baseline!, hash: outcome.hash };
+      let roleTable = state.roleTable;
+      let conversations = state.conversations;
+      switch (attempt.delivery) {
+        case 'actions': baseline.actions = attempt.actions; break;
+        case 'roles': roleTable = attempt.text; break;
+        case 'standard': break;
+        case 'links': {
+          const projected = attempt.projection;
+          if (projected && projected.hash !== outcome.hash) throw new CohortHold('receipt');
+          const saved = projected?.sections ?? await vault.readSavedCorrespondence(state.path, outcome.hash, signal);
+          if (!conversations || !sameConversations(conversations, saved.rows)) throw new CohortHold('receipt');
+          baseline.correspondence = saved;
+          conversations = saved.rows;
+          break;
+        }
+      }
       await vault.identity(signal);
-      settleAttempt(state, attempt, outcome.hash);
+      transaction(() => {
+        const request = ledger.pending();
+        if (attempt.delivery === 'actions') {
+          if (request && isAction(request)) ledger.settle(actionEffectOutcome(JSON.parse(request.effect), baseline.actions, true));
+        } else if (request && attempt.delivery === 'roles') {
+          ledger.settle(rolesSatisfied(request, rolesAt(roleTable)) ? 'applied' : 'needs_attention');
+        } else ledger.settle('applied');
+        put({ ...state, attempt: undefined, baseline, roleTable, conversations });
+      })();
     }
 
     async function confirmMove(state: State, signal: AbortSignal, recover = false) {
@@ -211,16 +264,19 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
     async function dispatchSave(state: State, signal: AbortSignal, replay = false) {
       const attempt = state.attempt!;
-      const saving = attempt.correspondence
-        ? vault.saveCorrespondence(attempt.correspondence.input, signal, replay)
-        : vault.save(state.path, attempt, signal, replay);
+      const saving = attempt.delivery === 'links'
+        ? vault.saveCorrespondence(attempt.input, signal, replay)
+        : vault.save(state.path, { ...attempt, heading: attempt.delivery === 'roles' ? relationshipsHeading :
+          attempt.delivery === 'standard' ? 'Standard' : 'TODO' }, signal, replay);
       const result = await saving.catch(error => {
         if (replay) throw new CohortHold('receipt');
         throw error;
       });
       if (result.operationId !== attempt.operationId) throw new CohortHold('receipt');
       if (result.outcome === 'not_saved') {
-        settleAttempt(state, attempt);
+        // A missing receipt is not negative evidence during replay. The
+        // provider's recovery gate may have declined an expired operation.
+        if (!replay) clearRefused(state, attempt);
         throw new CohortHold(result.reason === 'changed' ? 'observation' : 'receipt');
       }
     }
@@ -234,22 +290,56 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (!observe(get(), observed)) throw new CohortHold('observation');
       const state = get();
       const baseline = state.baseline!;
+      const request = ledger.pending();
+      if (request?.id.startsWith('roles:')) {
+        const changes = roleChanges(rolesAt(state.roleTable), state.roles!);
+        if (!changes.length) {
+          ledger.settle(rolesSatisfied(request, rolesAt(state.roleTable)) ? 'unchanged' : 'needs_attention');
+        } else {
+          const text = renderRoles(state, changes);
+          await publish(state, { delivery: 'roles', operationId: noteOperationId(), expectedHash: baseline.hash, text }, signal);
+        }
+        return;
+      }
+      if (request?.id.startsWith('correspondence:')) {
+        const { command, operationId } = JSON.parse(request.effect) as { command?: ConversationCommand; operationId?: string };
+        if (!command || !operationId || !state.conversations || !baseline.correspondence) throw new CohortHold('receipt');
+        if (sameConversations(state.conversations, baseline.correspondence.rows)) {
+          ledger.settle(conversationEffectSatisfied(command, baseline.correspondence.rows) ? 'unchanged' : 'needs_attention');
+          return;
+        }
+        if (!conversationEffectSatisfied(command, state.conversations)) throw new CohortHold('observation');
+        const saveId = request.save_id ? noteOperationId() : operationId;
+        const input = { ...command, source: parsed.vaultId, id: state.path, expectedHash: baseline.hash, operationId: saveId };
+        const projection = await vault.previewCorrespondence(input, signal);
+        if (!sameConversations(state.conversations, projection.sections.rows)) throw new CohortHold('observation');
+        await publish(state, { delivery: 'links', operationId: saveId, expectedHash: baseline.hash, input, projection }, signal);
+        return;
+      }
+      if (request?.id.startsWith('standard:')) {
+        const { text, expectedHash, operationId } = JSON.parse(request.effect);
+        if (expectedHash !== baseline.hash) ledger.settle('needs_attention');
+        else await publish(state, { delivery: 'standard', text, expectedHash, operationId }, signal);
+        return;
+      }
       const actions = bound();
       if (!hasActionProjection(actions, baseline.actions)) {
-        settle(state, baseline, false);
+        if (request && isAction(request)) ledger.settle(actionEffectOutcome(JSON.parse(request.effect), baseline.actions, false));
         return;
       }
       const text = actionSection(actions, vault.contextNames, { text: observed.text, baseline: baseline.actions });
+      await publish(state, { delivery: 'actions', operationId: noteOperationId(), expectedHash: baseline.hash, text, actions }, signal);
+    }
+
+    async function publish(state: State, attempt: Attempt, signal: AbortSignal) {
       await vault.identity(signal);
       signal.throwIfAborted();
-      const attempt = { operationId: noteOperationId(), expectedHash: baseline.hash, text, actions };
       transaction(() => {
         put({ ...state, attempt });
         ledger.recordAttempt(attempt.operationId);
-      })();
+      }).immediate();
       await dispatchSave(get(), signal);
       await confirmAttempt(get(), signal);
-      if (get().baseline?.hash === observed.hash) throw new CohortHold('receipt');
     }
     async function trySync(signal: AbortSignal) {
       try { await sync(signal); holds.delete(kind); return 'ready' as const; }
@@ -351,72 +441,74 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     };
     function correspondenceSnapshot() {
       const state = get();
-      const correspondence = state.correspondence && correspondenceView(state.correspondence.rows);
+      const correspondence = state.conversations && correspondenceView(state.conversations);
       if (!isActive() || !correspondence || !state.baseline) throw new CohortHold('binding');
-      return { hash: state.baseline.hash, correspondence };
+      return { hash: state.baseline.hash, version: digest([generation, owner.id, state.conversations]), correspondence };
     }
-    async function publishAttempt(id: string, fingerprint: string, effect: unknown, state: State,
-      attempt: Attempt, signal: AbortSignal) {
-      await vault.identity(signal);
-      signal.throwIfAborted();
-      transaction(() => {
-        ledger.submit(id, fingerprint, 'pending', null, effect);
-        ledger.recordAttempt(attempt.operationId);
-        put({ ...state, attempt });
-      }).immediate();
-      try {
-        await dispatchSave(get(), signal);
-        await confirmAttempt(get(), signal);
-      } catch (error) { hold(error, kind); }
-      return find(id)!;
-    }
-    const changeCorrespondence: ActionCohort['changeCorrespondence'] = async (input, signal) => {
-      const { operationId, ...command } = input;
-      const id = 'correspondence:' + operationId;
-      // expectedHash is a precondition for new admissions. The same command
-      // can be retried after its delivery changes the current note version.
-      const { expectedHash, ...intent } = command;
-      const fingerprint = digest(intent);
-      const prior = find(id);
-      const savedResult = () => {
-        const row = find(id)!;
-        return { operationId, outcome: row.state === 'applied' ? 'saved_locally_pending_sync' as const :
-          row.state === 'needs_attention' ? 'not_saved' as const : 'uncertain' as const };
-      };
-      if (prior) {
-        if (prior.digest !== fingerprint) return { operationId, outcome: 'not_saved', reason: 'changed' };
-        if (prior.state === 'pending') await trySync(signal);
-        return savedResult();
-      }
-      if (await trySync(signal) !== 'ready') return { operationId, outcome: 'not_saved' };
-      const state = get();
-      if (!state.correspondence || state.baseline?.hash !== expectedHash)
-        return { operationId, outcome: 'not_saved', reason: 'changed' };
-      const before = state.correspondence;
-      const snoozed = new Map(before.rows.filter(row => row.status === 'snoozed').map(row => [row.url, row]));
-      const rows = changeSavedConversations([
-        ...before.rows.filter(row => row.status !== 'snoozed'), ...before.snoozedOrder.map(url => snoozed.get(url)!),
-      ], intent);
-      if (!rows || !correspondenceView(rows)) return { operationId, outcome: 'not_saved', reason: 'invalid_section' };
-      const affected = new Set('urls' in intent ? intent.urls : [intent.url]);
-      const legacyUrls = before.legacyUrls.filter(url => !affected.has(url));
-      const inLegacy = new Set(legacyUrls);
-      const ordered = [...rows.filter(row => !inLegacy.has(row.url)), ...rows.filter(row => inLegacy.has(row.url))];
-      const snoozedOrder = ordered.filter(row => row.status === 'snoozed').map(row => row.url);
-      const attempt: Attempt = { operationId, expectedHash, actions: state.baseline.actions, text: '',
-        correspondence: { input: { ...input, id: state.path }, before } };
-      await publishAttempt(id, fingerprint, { before: before.rows, after: ordered },
-        { ...state, correspondence: { rows: ordered, legacyUrls, snoozedOrder } }, attempt, signal);
-      return savedResult();
+    const commitOwned = transaction((id: string, fingerprint: string, surface: 'roles' | 'links',
+      before: unknown, after: unknown, effect: unknown, state: State) => {
+      ledger.submit(id, fingerprint, 'pending', null, effect);
+      ledger.journal(id, surface, before, after);
+      put(state);
+    });
+    const linkResult = (operationId: string, row: Request): LinkResult => ({
+      operationId, outcome: row.state === 'applied' ? 'saved_locally_pending_sync' : row.state === 'unchanged' ? 'unchanged' :
+        row.state === 'needs_attention' ? 'not_saved' : 'uncertain',
+    });
+    const inspectCorrespondence = (input: LinkRequest) => {
+      const prior = find('correspondence:' + input.operationId);
+      if (!prior) return;
+      if (prior.owner_kind !== kind || prior.digest !== digest(input))
+        return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' } as const;
+      return linkResult(input.operationId, prior);
     };
+    const changeCorrespondence: ActionCohort['changeCorrespondence'] = async (input, request, signal) => {
+      const { operationId, source, id: target, expectedHash, ...command } = input;
+      const id = 'correspondence:' + operationId;
+      if (request) {
+        const sameTarget = request.source === source && request.id === target && request.operationId === operationId;
+        if (!sameTarget || !matchesLinkIntent(request, command))
+          return { operationId, outcome: 'not_saved', reason: 'changed' };
+        const prior = inspectCorrespondence(request);
+        if (prior) return prior;
+      } else if (find(id)) {
+        return { operationId, outcome: 'not_saved', reason: 'changed' };
+      }
+      if (await trySync(signal) !== 'ready' || ledger.pending()) return { operationId, outcome: 'not_saved' };
+      const state = get();
+      if (!state.conversations || state.baseline?.hash !== expectedHash)
+        return { operationId, outcome: 'not_saved', reason: 'changed' };
+      const before = state.conversations;
+      const changed = changeSavedConversations(before, command);
+      if (!changed || !correspondenceView(changed)) return { operationId, outcome: 'not_saved', reason: 'invalid_section' };
+      if (target === project.path && state.path !== target && (await inspect(state.path, signal)).sourceOccupied)
+        return { operationId, outcome: 'not_saved', reason: 'changed' };
+      const affected = new Set('urls' in command ? command.urls : [command.url]);
+      const legacy = new Set(state.baseline.correspondence?.legacyUrls.filter(url => !affected.has(url)));
+      const rows = [...changed.filter(row => !legacy.has(row.url)), ...changed.filter(row => legacy.has(row.url))];
+      signal.throwIfAborted();
+      commitOwned(id, digest(request ?? { source, target, operationId, command }), 'links', before, rows,
+        { before, after: rows, command, operationId, request }, { ...state, conversations: rows });
+      await trySync(signal);
+      return linkResult(operationId, find(id)!);
+    };
+    function renderRoles(state: State, changes: ReturnType<typeof roleChanges>) {
+      const { table } = vault.readRoleTable(state.roleTable!);
+      if (!changes.length) return state.roleTable!;
+      const text = editRelationships(table, changes.map(change => ({
+        ...change, person: vault.pathsByPerson.get(change.personId)!,
+      })));
+      if (!text || text.length > 16000 || roleChanges(vault.readRoleTable(text).roles, state.roles!).length)
+        throw new CohortHold('section');
+      return text;
+    }
     function rolesView() {
       const state = get();
-      const text = state.attempt?.heading === relationshipsHeading ? state.attempt.text : state.roleTable;
-      if (!isActive() || !state.roles || text === undefined) throw new CohortHold('binding');
+      if (!isActive() || !state.roles || state.roleTable === undefined) throw new CohortHold('binding');
+      const text = renderRoles(state, roleChanges(rolesAt(state.roleTable), state.roles));
       const { table } = vault.readRoleTable(text);
-      const roles = new Map(state.roles.map(row => [row.personId, row.role]));
       return { state: 'ready' as const, version: digest([generation, owner.id, state.roles, text]), peopleFolder: vault.peopleFolder,
-        relationships: table.rows.map(({ person, name }) => ({ person, name, role: roles.get(vault.peopleByPath.get(person)!)! })) };
+        relationships: table.rows.map(({ person, name, role }) => ({ person, name, role })) };
     }
     const changeRelationships: ActionCohort['changeRelationships'] = async (input, signal) => {
       const id = 'roles:' + input.operationId;
@@ -425,33 +517,33 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (prior) {
         if (prior.digest !== fingerprint || prior.owner_kind !== kind) return { outcome: 'not_saved', reason: 'changed' };
         if (prior.state === 'pending') await trySync(signal);
-        return roleSaveResult(id);
+        return roleSaveResult(find(id)!);
       }
-      if (await trySync(signal) !== 'ready') return { outcome: 'not_saved', reason: 'unavailable' };
+      if (await trySync(signal) !== 'ready' || ledger.pending()) return { outcome: 'not_saved', reason: 'unavailable' };
       if (rolesView().version !== input.version) return { outcome: 'not_saved', reason: 'changed' };
       if (input.changes.some(change => !vault.peopleByPath.has(change.person)))
         return { outcome: 'not_saved', reason: 'person_missing' };
       const state = get();
-      const baseline = state.baseline!;
       const roles = changeRoles(state.roles!, input.changes.map(change => ({ ...change, personId: vault.peopleByPath.get(change.person)! })));
-      if (!roles) {
+      if (!roles || !roleChanges(state.roles!, roles).length) {
         ledger.submit(id, fingerprint, 'unchanged', null, { roles: [] });
         return { outcome: 'unchanged' };
       }
-      const { table } = vault.readRoleTable(state.roleTable!);
-      const text = editRelationships(table, input.changes);
-      if (!text || text.length > 16000 || digest(vault.readRoleTable(text).roles) !== digest(roles))
-        return { outcome: 'not_saved', reason: 'invalid_section' };
-      const attempt: Attempt = { operationId: noteOperationId(), expectedHash: baseline.hash, text,
-        actions: baseline.actions, heading: relationshipsHeading };
-      await publishAttempt(id, fingerprint, { before: state.roles, after: roles }, { ...state, roles }, attempt, signal);
-      return roleSaveResult(id);
+      try { renderRoles({ ...state, roles }, roleChanges(rolesAt(state.roleTable), roles)); }
+      catch (error) {
+        if (error instanceof CohortHold) return { outcome: 'not_saved', reason: 'invalid_section' };
+        throw error;
+      }
+      signal.throwIfAborted();
+      commitOwned(id, fingerprint, 'roles', state.roles, roles, { before: state.roles, after: roles }, { ...state, roles });
+      await trySync(signal);
+      return roleSaveResult(find(id)!);
     };
-    function roleSaveResult(id: string): Awaited<ReturnType<ActionCohort['changeRelationships']>> {
-      const saved = find(id)!;
+    function roleSaveResult(saved: Request): Awaited<ReturnType<ActionCohort['changeRelationships']>> {
       if (saved.state === 'unchanged') return { outcome: 'unchanged' };
       if (saved.state === 'needs_attention') return { outcome: 'not_saved', reason: 'changed' };
-      return { operationId: saved.save_id!, outcome: saved.state === 'applied' ? 'saved_locally_pending_sync' : 'uncertain' };
+      return { operationId: saved.save_id ?? saved.id.slice('roles:'.length),
+        outcome: saved.state === 'applied' ? 'saved_locally_pending_sync' : 'uncertain' };
     }
     const saveAreaStandard: ActionCohort['saveAreaStandard'] = async (input, signal) => {
       const { operationId, expectedHash, text } = input;
@@ -469,14 +561,17 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         if (await trySync(signal) !== 'ready') return { operationId, outcome: 'not_saved' };
         const state = get();
         if (state.baseline?.hash !== expectedHash) return { operationId, outcome: 'not_saved', reason: 'changed' };
-        const attempt: Attempt = { operationId, expectedHash, text, actions: state.baseline.actions, heading: 'Standard' };
-        result = await publishAttempt(id, fingerprint, { heading: 'Standard' }, state, attempt, signal);
+        signal.throwIfAborted();
+        ledger.submit(id, fingerprint, 'pending', null, { text, expectedHash, operationId });
+        try { await publish(state, { operationId, expectedHash, text, delivery: 'standard' }, signal); }
+        catch (error) { hold(error, kind); }
+        result = find(id)!;
       }
       return { operationId, outcome: result.state === 'applied' ? 'saved_locally_pending_sync' :
         result.state === 'needs_attention' ? 'not_saved' : 'uncertain' };
     };
     return { id: owner.id, get, view, observe, trySync, change, rename, next, rolesView, changeRelationships,
-      correspondenceSnapshot, changeCorrespondence, saveAreaStandard,
+      correspondenceSnapshot, inspectCorrespondence, changeCorrespondence, saveAreaStandard,
       completionVersion: () => digestSection(view().text),
       async read(signal: AbortSignal) {
         await vault.identity(signal);
@@ -519,10 +614,19 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     return project !== 'ready' ? project : area ?? 'ready';
   }
 
-  function actionRoute(target: ActionTarget) {
+  function route(target: ActionTarget, surface: Surface) {
     if (!vault.protectsReference(target)) return 'legacy';
-    if (target.kind === 'area') return parsed.areaActions ? 'cohort' : 'legacy';
-    return target.id === project.renameTo && projectState().path !== project.renameTo ? 'reserved' : 'cohort';
+    if (target.kind === 'project' && target.id === project.renameTo && projectState().path !== project.renameTo)
+      return 'fenced';
+    const hasOwner = target.kind === 'project' || !!areaOwner;
+    switch (surface) {
+      case 'reference': return 'owned';
+      case 'actions': return hasOwner ? 'owned' : 'legacy';
+      case 'roles': return hasOwner && parsed.people ? 'owned' : 'fenced';
+      case 'correspondence': return target.kind === 'project' && parsed.correspondence ? 'owned' : 'fenced';
+      case 'standard': return target.kind === 'area' && areaOwner ? 'owned' : 'fenced';
+      case 'legacy-write': return 'fenced';
+    }
   }
   const stop = new AbortController();
   bb.onDispose(async () => { closing = true; stop.abort(); await active; });
@@ -531,26 +635,28 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
   return {
     manifest: parsed, guardedSdk: vault.guardedSdk, matchesSelection: vault.matchesSelection,
-    protectsReference: vault.protectsReference, actionRoute, scope,
+    route, scope,
     async readInventory(signal) {
       await vault.identity(signal);
+      const source = await vault.sourceStatus(signal);
       const state = projectState();
       const data = state.inventory;
       if (!isActive() || !data || state.move) throw new CohortHold('binding');
       const warnings = currentHold() ? ['source_partial' as const] : [];
       const coverage = { complete: !warnings.length, warnings };
       return {
-        projects: { source: data.projectSource, ...coverage, projects: [{
+        projects: { source: inventorySource(source, parsed.root, parsed.projectsFolder, data.observedAt), ...coverage, projects: [{
           id: state.path, title: data.project.title, status: data.project.status,
           ...(data.project.areaIds.includes(data.area.id) && { areaId: parsed.area.path }),
         }] },
-        areas: { source: data.areaSource, ...coverage, areas: [{ id: parsed.area.path, title: data.area.title }] },
+        areas: { source: inventorySource(source, parsed.root, parsed.areasFolder, data.observedAt), ...coverage, areas: [{ id: parsed.area.path, title: data.area.title }] },
       };
     },
-    ownsCorrespondence: target => !!parsed.correspondence && target.kind === 'project' && actionRoute(target) === 'cohort',
-    async verifyCorrespondenceNote(path, hash, signal) {
+    async verifyCorrespondenceNote(target, path, hash, signal) {
       const before = projectState();
       if (before.path !== path || before.move) throw new CohortHold('binding');
+      if (target === project.path && path !== target && (await inspect(path, signal)).sourceOccupied)
+        throw new CohortHold('binding');
       await vault.verifyProjectRevision(path, hash, signal);
       const after = projectState();
       if (after.path !== path || after.move) throw new CohortHold('binding');
@@ -564,12 +670,11 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       await vault.identity(signal);
       return projectOwner.correspondenceSnapshot();
     },
-    changeCorrespondence: (input, signal) => serialize(async () => {
+    inspectCorrespondence: projectOwner.inspectCorrespondence,
+    changeCorrespondence: (input, request, signal) => serialize(async () => {
       if (await activate(signal) !== 'ready') return { operationId: input.operationId, outcome: 'not_saved' };
-      return projectOwner.changeCorrespondence(input, signal);
+      return projectOwner.changeCorrespondence(input, request, signal);
     }),
-    ownsRelationships: target => !!parsed.people && actionRoute(target) === 'cohort',
-    ownsAreaStandard: target => target.kind === 'area' && actionRoute(target) === 'cohort',
     saveAreaStandard: (input, signal) => serialize(async () => {
       if (!areaOwner || await activate(signal) !== 'ready') return { operationId: input.operationId, outcome: 'not_saved' };
       return areaOwner.saveAreaStandard(input, signal);
@@ -578,10 +683,10 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       await vault.identity(signal);
       const data = projectState().references;
       if (!isActive() || !data || referenceHeld()) throw new CohortHold('binding');
-      return data;
+      return { ...data, complete: !currentHold() };
     },
     async readEnumeratedRelationships(target, signal) {
-      if (!parsed.people || !vault.protectsReference(target)) return undefined;
+      if (route(target, 'roles') !== 'owned') return undefined;
       const selected = ownerFor(target);
       if (selected.get().path !== target.id || selected.get().move) throw new CohortHold('binding');
       if (parsed.ownedInventory) await vault.identity(signal);
@@ -622,8 +727,9 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           notes.has(parsed.area.path)) return parsed.area.path;
     },
     async resolve(target: ActionTarget, signal: AbortSignal) {
-      if (!vault.protectsReference(target)) return undefined;
-      if (actionRoute(target) === 'reserved') throw new CohortHold('binding');
+      const ownership = route(target, 'reference');
+      if (ownership === 'legacy') return undefined;
+      if (ownership === 'fenced') throw new CohortHold('binding');
       await vault.identity(signal);
       const state = projectState();
       if (!state.baseline || state.move) throw new CohortHold('binding');
@@ -631,13 +737,8 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       const path = target.kind === 'project' ? state.path : binding.path;
       return { id: path, title: posix.basename(path, '.md'), stableId: binding.id };
     },
-    saveState(id: string) {
-      const row = find(id);
-      return row && { state: row.state, saveId: row.save_id };
-    },
+    request: find,
     ownerId: target => ownerFor(target).id,
-    actionId: (requestId: string) => find(requestId)?.action_id ?? undefined,
-    commitState: (requestId: string) => find(requestId)?.state ? 'committed' as const : 'not_found' as const,
     status: () => ({ generation, source: parsed.vaultId, projectId: project.id, path: projectState().path, areaId: parsed.area.id,
       observation: projectState().observation, active: isActive(), pending: persistence.pending(), hold: currentHold() ?? null }),
     sync: (signal: AbortSignal) => serialize(() => syncAll(signal)),

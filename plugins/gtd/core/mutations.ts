@@ -120,13 +120,13 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
         requestId: row.request_id, command: mutationCommand.parse(JSON.parse(row.command)),
       }));
     },
-    cutoverEvidence(scope: string, vaultId: string, newScope = '') {
+    cutoverEvidence(scope: string, vaultId: string, excludedScope = '') {
       return db.prepare<[string, string, string], { pending: number; unresolved: number }>(`SELECT
         count(*) FILTER (WHERE state = 'pending') AS pending,
         count(*) FILTER (WHERE state != 'applied' AND prepared IS NOT NULL) AS unresolved
         FROM gtd_mutations WHERE state != 'applied' AND (scope = ? OR
           CASE WHEN json_valid(target) THEN json_extract(target, '$[0]') = ? ELSE true END)
-          AND scope != ?`).get(scope, vaultId, newScope)!;
+          AND scope != ?`).get(scope, vaultId, excludedScope)!;
     },
   };
 }

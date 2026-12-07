@@ -2347,10 +2347,16 @@ test('authoritative GTD action and save-before-archive approval through iCloud s
   assert.equal((await vault.gtd('addCorrespondence', fileLink)).state, 'uncertain');
   assert.equal(await vault.gtd('inspectReviewCorrespondence', { source: fileLink.source, id: fileLink.id,
     url: fileLink.url, operationId: fileLink.operationId }), 'receipt_missing');
+  assert.equal((await vault.gtd('addCorrespondence', fileLink)).state, 'uncertain');
+  assert.equal(await vault.gtd('inspectReviewCorrespondence', { source: fileLink.source, id: fileLink.id,
+    url: fileLink.url + '-different', operationId: fileLink.operationId }), 'unavailable');
   vault.hooks.beforeLinkSave = undefined;
   vault.hooks.beforeLocalReplay = input => assert.equal(input.type, 'add_link');
   assert.equal((await vault.syncCohort()).exitCode, 0);
   assert.equal((await vault.evidence(fileLink.operationId)).receipt, 'saved_locally_pending_sync');
+  assert.equal((await vault.gtd('addCorrespondence', fileLink)).state, 'added');
+  assert.equal(await vault.gtd('inspectReviewCorrespondence', { source: fileLink.source, id: fileLink.id,
+    url: fileLink.url, operationId: fileLink.operationId }), 'linked');
   const saved = await vault.canonical();
   assert.match(saved, /\[\/\] Confirm arrival and loading entrance/);
   assert.match(saved, /\[ \] Buy a roller/);

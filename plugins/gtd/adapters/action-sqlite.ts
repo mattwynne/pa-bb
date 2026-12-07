@@ -7,12 +7,12 @@ type ActionDb = Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>;
 
 // The caller owns the connection. The preview stores its rows separately and
 // has no publication queue.
-export const sqliteActionStore = (db: ActionDb, publication: 'queue' | 'cohort' = 'queue') =>
-  createStore(db, 'gtd_action', publication);
-export const sqliteShadowActionStore = (db: ActionDb) => createStore(db, 'gtd_shadow_action');
+export const sqliteActionStore = (db: ActionDb, publication: 'queue' | 'baseline-projection' = 'queue') =>
+  createStore(db, publication);
+export const sqliteShadowActionStore = (db: ActionDb) => createStore(db, 'shadow');
 
-function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action', publication: 'queue' | 'cohort' = 'queue'): ActionStore {
-  const canPublish = table === 'gtd_action';
+function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shadow'): ActionStore {
+  const table = mode === 'shadow' ? 'gtd_shadow_action' : 'gtd_action';
   db.transaction(() => db.exec(`
     CREATE TABLE IF NOT EXISTS ${table}_owners (
       kind TEXT NOT NULL CHECK (kind IN ('project', 'area')),
@@ -48,7 +48,7 @@ function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action', pu
       sequence INTEGER PRIMARY KEY REFERENCES ${table}_requests(sequence),
       effects TEXT NOT NULL
     ) STRICT;
-    ${canPublish ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
+    ${mode !== 'shadow' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
       sequence INTEGER PRIMARY KEY REFERENCES gtd_action_journal(sequence)
     ) STRICT;` : ''}
   `)).immediate();
@@ -68,7 +68,7 @@ function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action', pu
   const insertReceipt = db.prepare(`
     INSERT INTO ${table}_requests(request_id, input_digest, owner_kind, owner_id, command, source, decision) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const insertJournal = db.prepare(`INSERT INTO ${table}_journal VALUES (?, ?)`);
-  const insertPublication = canPublish ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
+  const insertPublication = mode !== 'shadow' ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
 
   function read({ kind, id }: ActionOwner): ActionState | null {
     const owner = readOwner.get(kind, id);
@@ -107,9 +107,9 @@ function createStore(db: ActionDb, table: 'gtd_action' | 'gtd_shadow_action', pu
     const sequence = Number(insertReceipt.run(request.id, digest, kind, id, request.kind, request.source,
       JSON.stringify(commit.decision)).lastInsertRowid);
     if (commit.journal) insertJournal.run(sequence, JSON.stringify(commit.journal));
-    if (commit.publish && publication === 'queue') {
-      if (!insertPublication) throw new Error('shadow_publication_refused');
-      insertPublication.run(sequence);
+    if (commit.publish) {
+      if (mode === 'shadow') throw new Error('shadow_publication_refused');
+      if (mode === 'queue') insertPublication!.run(sequence);
     }
     return { ...commit.decision, sequence, owner: { kind, id } };
   });

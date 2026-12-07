@@ -173,6 +173,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       }, context);
     },
+    gtdVaultStatus({ vaultId }, context) {
+      gtdOnly(context);
+      return evidence(() => service.vaultStatus(vaultId, context.experimental_signal), context);
+    },
+    previewCorrespondencePatch(input, context) {
+      gtdOnly(context);
+      return evidence(() => service.previewCorrespondencePatch(input, context.experimental_signal), context);
+    },
     gtdCohortIdentity({ vaultId, root }, context) {
       gtdOnly(context);
       return evidence(() => vaultDirectoryEvidence(vaultId, root, context.experimental_signal), context);

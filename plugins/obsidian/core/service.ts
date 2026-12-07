@@ -1,3 +1,5 @@
+import { sectionLinks } from './section-links.ts';
+import { correspondenceHeadings, type correspondencePatch } from '../contract.ts';
 import { noteOperationId } from './operation-id.ts';
 import { addNoteSectionLink, editDatedNoteSectionLinks, firstSectionTask, moveNoteSectionLink, noteSection, replaceNoteSection, type DatedLinkEdit } from './note-section.ts';
 import { posix } from 'node:path';
@@ -289,6 +291,34 @@ export class Obsidian {
     const { id: vaultId, name, lastSuccess, cloudConnected, enabled, phase, failure } = source;
     return { ...result, source: { vaultId, name, lastSuccess, cloudConnected, enabled, phase, failure } };
   }
+  async vaultStatus(vaultId: string, signal?: AbortSignal) {
+    const { source, revision } = await this.source(vaultId, { signal });
+    this.check(vaultId, revision);
+    const { name, lastSuccess, cloudConnected, enabled, phase, failure } = source;
+    return { vaultId, name, lastSuccess, cloudConnected, enabled, phase, failure };
+  }
+
+  async previewCorrespondencePatch(input: z.output<typeof correspondencePatch>, signal?: AbortSignal) {
+    const { note, revision } = await this.note(input.vaultId, input.path);
+    if (!note.complete || note.hash !== input.expectedHash) throw new VaultError('conflict');
+    if (await this.files.inspect(input.vaultId, revision, input.path)) throw new VaultError('conflict');
+    signal?.throwIfAborted();
+    this.check(input.vaultId, revision);
+    const text = this.patchCorrespondence(note.text, input);
+    return {
+      hash: createHash('sha256').update(text).digest('hex'),
+      sections: correspondenceHeadings.map(heading => sectionLinks(noteSection(this.parser, text, heading).text, heading === 'Snoozed conversations')),
+    };
+  }
+
+  private patchCorrespondence(text: string, patch: z.output<typeof correspondencePatch>) {
+    switch (patch.type) {
+      case 'add_link': return addNoteSectionLink(this.parser, text, patch);
+      case 'move_link': return moveNoteSectionLink(this.parser, text, patch);
+      case 'edit_dated_links': return editDatedNoteSectionLinks(this.parser, text, patch);
+    }
+  }
+
   async inventoryRevision(input: { vaultId: string; folders: string[] }, signal?: AbortSignal) {
     const revision = this.state.revision;
     this.check(input.vaultId, revision);
@@ -824,17 +854,17 @@ export class Obsidian {
 
   addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal,
     localReplay?: { revision: number }) {
-    return this.writeCheckedNote(input, before => addNoteSectionLink(this.parser, before, input), signal, undefined, localReplay);
+    return this.writeCheckedNote(input, before => this.patchCorrespondence(before, { ...input, type: 'add_link' }), signal, undefined, localReplay);
   }
 
   moveSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; from: string[]; to: string; url: string }, signal?: AbortSignal,
     localReplay?: { revision: number }) {
-    return this.writeCheckedNote(input, before => moveNoteSectionLink(this.parser, before, input), signal, undefined, localReplay);
+    return this.writeCheckedNote(input, before => this.patchCorrespondence(before, { ...input, type: 'move_link' }), signal, undefined, localReplay);
   }
 
   editDatedSectionLinks(input: { vaultId: string; path: string; expectedHash: string; operationId: string } & DatedLinkEdit, signal?: AbortSignal,
     localReplay?: { revision: number }) {
-    return this.writeCheckedNote(input, before => editDatedNoteSectionLinks(this.parser, before, input), signal, undefined, localReplay);
+    return this.writeCheckedNote(input, before => this.patchCorrespondence(before, { ...input, type: 'edit_dated_links' }), signal, undefined, localReplay);
   }
 
   private async writeCheckedNote({ vaultId, path, expectedHash, operationId }: {

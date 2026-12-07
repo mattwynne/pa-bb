@@ -14,3 +14,13 @@ export function changeRoles(current: readonly Role[], changes: readonly RoleChan
   }
   return changed ? [...byPerson.values()] : null;
 }
+
+// Only changed cells carry an edit. Missing rows in a complete table carry removals.
+export function roleChanges(baseline: readonly Role[], observed: readonly Role[]): RoleChange[] {
+  const before = new Map(baseline.map(row => [row.personId, row.role]));
+  const after = new Set(observed.map(row => row.personId));
+  return [
+    ...baseline.filter(row => !after.has(row.personId)).map(({ personId }) => ({ personId, operation: 'remove' as const })),
+    ...observed.filter(row => before.get(row.personId) !== row.role).map(row => ({ ...row, operation: 'set' as const })),
+  ];
+}

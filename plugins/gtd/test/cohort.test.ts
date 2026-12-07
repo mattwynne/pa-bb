@@ -66,11 +66,13 @@ function fixtureLinkEdit(text: string, method: string, input: {
 }
 
 const person = 'Life/People/Cat.md';
+const secondPerson = 'Life/People/Alex.md';
+const secondPersonId = '00000000-0000-4000-8000-000000000006';
 const personId = '00000000-0000-4000-8000-000000000004';
 const contextId = '00000000-0000-4000-8000-000000000005';
 const legacyUrl = 'https://app.fastmail.com/mail/legacy';
 async function fixture(t: TestContext, options: {
-  oldPending?: true; disabled?: true; additionalContexts?: true; areaActions?: true; roles?: true; correspondence?: true; ownedInventory?: true;
+  oldPending?: true; disabled?: true; additionalContexts?: true; areaActions?: true; roles?: true; secondPerson?: true; correspondence?: true; ownedInventory?: true;
 } = {}) {
   const temp = await mkdtemp(join(tmpdir(), 'gtd-cohort-'));
   const file = join(temp, 'state.db');
@@ -83,6 +85,7 @@ async function fixture(t: TestContext, options: {
   if (options.roles) {
     notes.set(context, `---\nid: ${contextId}\ncolor: #AA2277\n---\n`);
     notes.set(person, `---\nid: ${personId}\nname: Cat Example\norganization: Fixture Studio\n---\n`);
+    if (options.secondPerson) notes.set(secondPerson, `---\nid: ${secondPersonId}\nname: Alex Example\n---\n`);
     notes.set(project, notes.get(project)! + '\n## relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Cat\\|Cat T.]] | Designer |\n');
     notes.set(area, notes.get(area)! + '\n## relationships\n\n| Person | Role |\n| --- | --- |\n');
   }
@@ -94,13 +97,14 @@ async function fixture(t: TestContext, options: {
     fingerprint: fingerprints.expected, marker: binding(marker), project: { ...binding(project), id: projectId, renameTo: renamed },
     area: { ...binding(area), id: areaId }, context: { ...binding(context), name: 'Errands', ...(options.roles && { id: contextId }) },
     ...(options.areaActions && { areaActions: true }),
-    ...(options.roles && { people: [{ ...binding(person), id: personId }] }),
+    ...(options.roles && { people: [{ ...binding(person), id: personId },
+      ...(options.secondPerson ? [{ ...binding(secondPerson), id: secondPersonId }] : [])] }),
     ...(options.correspondence && { correspondence: true }),
     ...(options.ownedInventory && { ownedInventory: true }),
     ...(options.additionalContexts && { additionalContexts: [{ ...binding(callsContext), name: 'Calls' }] }),
   };
   const calls: string[] = [];
-  const controls = { partial: false, conflict: false, legacyPending: false, stopAfterCommit: false, loseSaveReply: false,
+  const controls = { phase: 'paused', corruptLinkSave: false, partial: false, conflict: false, legacyPending: false, stopAfterCommit: false, loseSaveReply: false,
     dropSavePath: undefined as string | undefined,
     beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
     beforeReplay: undefined as (() => void) | undefined, dropMove: false, loseMoveReply: false };
@@ -144,9 +148,11 @@ async function fixture(t: TestContext, options: {
             throw new Error('sentinel-private dataset');
           return { fingerprint: fingerprints.actual, legacyPending: controls.legacyPending };
         }
+        const source = { vaultId: 'fixture', name: 'Generated', lastSuccess: null, cloudConnected: false, enabled: false,
+          phase: controls.phase, failure: controls.phase === 'failed' ? 'fixture_failure' : null };
+        if (method === 'gtdVaultStatus') return source;
         if (method === 'vaultInventory') return {
-          source: { vaultId: 'fixture', name: 'Generated', lastSuccess: null, cloudConnected: false, enabled: false,
-            phase: 'paused', failure: null },
+          source,
           notes: [...notes].filter(([path]) => !input.folders || input.folders.some((root: string) => path.startsWith(root + '/')))
             .map(([path, text]) => ({ path, properties: properties(text), malformed: false })),
           folders: ['Life', 'Life/Projects', 'Life/Areas', 'Life/Contexts'], incomplete: controls.partial,
@@ -167,15 +173,26 @@ async function fixture(t: TestContext, options: {
             ...(required && { section: required.text }) };
         }
         if (method === 'readNoteSection') return { hash: previousHash, text: section(text, input.heading)?.text ?? '' };
-        if (method === 'readSectionLinks') return { hash: previousHash, incomplete: false,
-          links: fixtureLinks(section(text, input.heading)?.text ?? '').map(({ line: _, ...link }) => link) };
+        const readLinks = (text: string, heading: string) => ({ incomplete: false,
+          links: fixtureLinks(section(text, heading)?.text ?? '').map(({ line: _, ...link }) => link) });
+        if (method === 'readSectionLinks') return { hash: previousHash, ...readLinks(text, input.heading) };
+        if (method === 'previewCorrespondencePatch') {
+          assert.equal(input.expectedHash, previousHash);
+          const method = { add_link: 'addSectionLink', move_link: 'moveSectionLink', edit_dated_links: 'editDatedSectionLinks' }[input.type as string];
+          const updated = fixtureLinkEdit(text, method!, input);
+          return { hash: hash(updated), sections: ['Active conversations', 'Archived conversations', 'Correspondence', 'Snoozed conversations']
+            .map(heading => readLinks(updated, heading)) };
+        }
         if (method === 'readSectionTask') return { text: next };
         if (method === 'addSectionLink' || method === 'moveSectionLink' || method === 'editDatedSectionLinks') {
           if (controls.dropSavePath === input.path) throw new Error('sentinel-private pre-dispatch failure');
-          if (input.expectedHash !== previousHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
-          const updated = fixtureLinkEdit(text, method, input);
+          controls.beforeSave?.();
+          if (input.expectedHash !== hash(notes.get(input.path)!)) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+          const prepared = fixtureLinkEdit(text, method, input);
+          const updated = controls.corruptLinkSave ? prepared.replace(input.title, 'Different saved title') : prepared;
           notes.set(input.path, updated);
           receipts.set(input.operationId, { receiptHash: hash(updated), receiptPreviousHash: previousHash, path: input.path });
+          controls.afterSave?.();
           if (controls.loseSaveReply) throw new Error('sentinel-private reply');
           return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
@@ -568,7 +585,15 @@ test('correspondence commits independently of local save and Inbox Zero requires
   assert.deepEqual(committed.conversations.map((row: { title: string }) => row.title), ['Generated mail', 'Legacy']);
   const check = () => f.rpc('inspectReviewCorrespondence', { source: target.source, id: target.id, url, operationId }, f.inbox);
   assert.equal(await check(), 'receipt_missing');
-  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'not_saved');
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'uncertain');
+  const calls = f.calls.length;
+  for (const change of [{ title: 'Other title' }, { url: legacyUrl }, { id: renamed }, { source: 'other' }, { status: 'archived' }]) {
+    const reused = await f.rpc('addCorrespondence', { ...input, ...change }, f.inbox);
+    assert.equal((reused as any).reason, 'changed', JSON.stringify({ change, reused }));
+  }
+  assert.equal((await f.rpc('addCorrespondence', input) as any).reason, 'changed');
+  assert.equal((await f.rpc('addCorrespondence', { ...input, expectedHash: hash('old revision') }, f.inbox) as any).state, 'uncertain');
+  assert.equal(f.calls.length, calls);
   await f.open();
   f.controls.dropSavePath = undefined;
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
@@ -577,7 +602,9 @@ test('correspondence commits independently of local save and Inbox Zero requires
   const attempt = f.attempts.at(-1)!;
   assert.equal(attempt.input.operationId, operationId);
   assert.equal(attempt.input.type, 'add_link');
-  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'already_linked');
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'added');
+  assert.equal(await f.rpc('inspectReviewCorrespondence', { source: input.source, id: input.id,
+    url: legacyUrl, operationId }, f.inbox), 'unavailable');
   const correspondenceTarget = { source: target.source, id: target.id };
   assert.equal((await f.tool('gtd_snooze_correspondence', { ...correspondenceTarget,
     conversationId: hash(url), returnDate: '2099-01-01', operationId: noteOperationId() })).state, 'snoozed');
@@ -778,4 +805,88 @@ test('fences legacy sections on the cohort while an unrelated project keeps its 
   assert.match(f.notes.get(path)!, /Ordinary legacy action/);
   assert.equal(f.notes.get(project), initial);
   assert.equal((await f.listed()).actions.length, 1);
+});
+
+for (const mode of ['refused', 'later edit', 'wrong saved hash'] as const) {
+  test('link publication and restart with ' + mode, async t => {
+    const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+    assert.equal((await f.cli('cohort', 'sync')).code, 0);
+    const { source, id } = target;
+    const url = 'https://app.fastmail.com/mail/generated-publication';
+    const operationId = noteOperationId();
+    const input = { source, id, url, title: 'Prepared title', operationId };
+    const appendEdit = () => f.notes.set(project, f.notes.get(project)!.replace('[Legacy]', '[Human title]'));
+    if (mode === 'refused') f.controls.beforeSave = () => {
+      f.controls.beforeSave = undefined;
+      appendEdit();
+    };
+    if (mode === 'later edit') {
+      f.controls.loseSaveReply = true;
+      f.controls.afterSave = appendEdit;
+    }
+    f.controls.corruptLinkSave = mode === 'wrong saved hash';
+    const lookup = () => f.rpc('inspectReviewCorrespondence', { source, id, url, operationId }, f.inbox);
+    const add = () => f.rpc('addCorrespondence', input, f.inbox) as Promise<{ state: string }>;
+    assert.equal((await add()).state, 'uncertain');
+    assert.equal(await lookup(), mode === 'refused' ? 'receipt_missing' : 'receipt_uncertain');
+    const journal = f.count('gtd_cohort_owned_changes');
+    const list = () => f.tool('gtd_list_correspondence', { source, id });
+    assert.equal((await list()).conversations[0].title, 'Prepared title');
+    await f.open();
+    assert.equal((await add()).state, 'uncertain');
+    assert.equal((await f.cli('cohort', 'sync')).value.state, mode === 'wrong saved hash' ? 'receipt' : 'ready');
+    assert.equal(f.receipts.size, 1);
+    if (mode === 'wrong saved hash') {
+      assert.equal(f.attempts.length, 1);
+      assert.equal(await lookup(), 'receipt_uncertain');
+      assert.equal(f.count('gtd_cohort_owned_changes'), journal);
+    } else {
+      assert.equal((await add()).state, 'added');
+      assert.equal(await lookup(), 'linked');
+      assert.equal(f.receipts.has(operationId), mode === 'later edit');
+      assert.equal((await list()).conversations[1].title, 'Human title');
+      assert.equal(f.count('gtd_cohort_owned_changes'), journal + 1);
+    }
+  });
+}
+
+test('a refused role save keeps the committed value and projects with an independent role after restart', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, secondPerson: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const input = { ...target, operationId: noteOperationId(), version: (await f.tool('gtd_list_relationships', target)).version,
+    changes: [{ operation: 'set', person, role: 'Painter' }] };
+  f.controls.beforeSave = () => {
+    f.controls.beforeSave = undefined;
+    f.notes.set(project, f.notes.get(project)!.replace('Cat T.', 'Human alias') + '| [[People/Alex]] | Reviewer |\n');
+  };
+  const refused = await f.tool('gtd_update_relationships', input);
+  assert.equal(refused.outcome, 'uncertain');
+  assert.equal((await f.tool('gtd_list_relationships', target)).relationships[0].role, 'Painter');
+  assert.match(f.notes.get(project)!, /Designer/);
+  const journal = f.count('gtd_cohort_owned_changes');
+  await f.open();
+  const retry = await f.tool('gtd_update_relationships', input);
+  assert.equal(retry.outcome, 'saved_locally_pending_sync');
+  assert.notEqual(retry.operationId, refused.operationId);
+  assert.equal(f.count('gtd_cohort_owned_changes'), journal + 1);
+  assert.deepEqual((await f.tool('gtd_list_relationships', target)).relationships,
+    [{ person, name: 'Human alias', role: 'Painter' }, { person: secondPerson, name: 'Alex', role: 'Reviewer' }]);
+});
+
+test('held references report partial coverage and inventory fetches status without scanning', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const initial = await f.tool('gtd_list_projects', {});
+  f.controls.phase = 'failed';
+  f.calls.length = 0;
+  const inventory = await f.tool('gtd_list_projects', {});
+  assert.equal(inventory.source.sync.phase, 'failed');
+  assert.equal(inventory.source.sync.failure, 'fixture_failure');
+  assert.equal(inventory.source.observedAt, initial.source.observedAt);
+  assert.equal(f.calls.includes('vaultInventory'), false);
+  f.controls.partial = true;
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'partial');
+  assert.equal((await f.tool('gtd_list_projects', {})).coverage, 'partial');
+  assert.equal((await f.tool('gtd_list_people', {})).complete, false);
+  assert.equal((await f.rpc('listContexts', null) as any).complete, false);
 });

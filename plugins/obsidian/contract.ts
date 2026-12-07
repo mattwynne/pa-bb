@@ -63,12 +63,23 @@ const editDatedLinksInput = noteInput.extend({
       (fromDated || returnDate !== undefined) &&
       (!from.some(heading => heading.toLocaleLowerCase('und') === to.toLocaleLowerCase('und')) ||
         (fromDated && returnDate !== undefined && from.length === 1 && from[0] === to)));
+export const correspondencePatch = z.union([
+  addLinkInput.extend({ type: z.literal('add_link') }),
+  moveLinkInput.safeExtend({ type: z.literal('move_link') }),
+  editDatedLinksInput.safeExtend({ type: z.literal('edit_dated_links') }),
+]);
+const inventorySource = z.object({ vaultId: vault.shape.vaultId, name: z.string().nullable(), lastSuccess: z.string().nullable(),
+  cloudConnected: z.boolean(), enabled: z.boolean(), phase: z.string(), failure: z.string().nullable() }).strict();
+const correspondenceHeadings = ['Active conversations', 'Archived conversations', 'Correspondence', 'Snoozed conversations'] as const;
+export { correspondenceHeadings };
 const actionSaveReceipt = z.strictObject({
   source: z.enum(['obsidian_ledger', 'icloud_receipt', 'obsidian_pending']),
   stage: z.enum(['intent_recorded', 'publication_dispatched', 'terminal_receipt']),
   outcome,
   at: z.iso.datetime(),
 });
+const sectionLinks = z.object({ links: z.array(z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048),
+      returnDate: linkReturnDate.optional() })).max(40), incomplete: z.boolean() }).strict();
 export const rpcContract = defineRpcContract({
   applyNoteChange: {
     input: z.strictObject({ requestId: z.uuid(), change: noteChange }),
@@ -100,7 +111,7 @@ export const rpcContract = defineRpcContract({
   vaultInventory: {
     input: vault.extend({ root: z.union([z.literal(''), consumerFolder]), folders: z.array(consumerFolder).max(16).optional(), metadataFolders: z.array(consumerFolder).max(16).optional(), metadataDepth: z.number().int().min(1).max(16).optional(), fields, correlationId: z.uuidv4().optional() }),
     output: z.object({
-      source: z.object({ vaultId: vault.shape.vaultId, name: z.string().nullable(), lastSuccess: z.string().nullable(), cloudConnected: z.boolean(), enabled: z.boolean(), phase: z.string(), failure: z.string().nullable() }).strict(),
+      source: inventorySource,
       notes: z.array(z.object({ path: consumerFolder, properties: z.record(z.string(), z.unknown()), malformed: z.boolean() }).strict()).max(10000), folders: z.array(consumerFolder).max(10000), incomplete: z.boolean() }).strict(),
   },
   noteEvidence: {
@@ -108,6 +119,11 @@ export const rpcContract = defineRpcContract({
       requiredSection: sectionHeading.optional() }),
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
       receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional() }).strict(),
+  },
+  gtdVaultStatus: { input: vault, output: inventorySource },
+  previewCorrespondencePatch: {
+    input: correspondencePatch,
+    output: z.object({ hash, sections: z.array(sectionLinks).length(correspondenceHeadings.length) }).strict(),
   },
   gtdCohortIdentity: {
     input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
@@ -133,8 +149,7 @@ export const rpcContract = defineRpcContract({
   readSectionTask: { input: sectionInput, output: z.object({ text: sectionText.nullable() }).strict() },
   readSectionLinks: {
     input: sectionInput.extend({ dated: z.literal(true).optional() }),
-    output: z.object({ hash, links: z.array(z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048),
-      returnDate: linkReturnDate.optional() })).max(40), incomplete: z.boolean() }).strict(),
+    output: sectionLinks.extend({ hash }),
   },
   writeNoteSection: {
     input: sectionWrite,
