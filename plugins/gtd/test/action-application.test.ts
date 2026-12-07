@@ -99,7 +99,48 @@ for (const [name, store] of Object.entries(stores)) {
       assert.equal(f.list()[0].title, 'Buy a roller');
       assert.equal(f.list().length, 2);
     }
-    assert.equal(f.list()[1].status, 'done', 'the separately identified edit still applies');
+    assert.equal(f.list()[1].status, 'todo');
+  });
+
+  test(name + ' holds an ambiguous snapshot and cannot replay its completion after BB reopens', t => {
+    const f = fixture(store(t));
+    const baseline = f.seed(todo('Roller'), todo('Tarp'));
+    const tarp = baseline[1].id;
+    f.execute({ kind: 'edit', actionId: tarp, patch: { status: 'done' } });
+    const observe = (requestId: string) => f.execute({
+      kind: 'reconcile', baseline, actions: [todo('Brushes'), todo('Tarp', 'done')],
+    }, requestId);
+    const held = observe('ambiguous');
+    assert.ok(held.status === 'unresolved');
+    assert.equal(f.execute({ kind: 'edit', actionId: tarp, patch: { status: 'todo' } }).status, 'committed');
+    const reopened = f.list();
+    const rescanned = observe('rescan');
+    assert.ok(rescanned.status === 'unresolved' && rescanned.sequence > held.sequence);
+    assert.deepEqual(observe('ambiguous'), held);
+    assert.deepEqual(f.list(), reopened);
+    assert.equal(f.list()[1].status, 'todo');
+  });
+
+  test(name + ' reuses the unbound live addition and accepts a completion from the same scan', t => {
+    const f = fixture(store(t));
+    const baseline = f.seed(todo('A'));
+    f.execute({ kind: 'add', title: 'B' });
+    const [b] = f.list();
+    assert.equal(f.execute({ kind: 'reconcile', baseline, actions: [todo('B'), todo('A')] }).status, 'unchanged');
+    const result = f.execute({ kind: 'reconcile', baseline, actions: [todo('B'), todo('A', 'done')] });
+    assert.ok(result.status === 'committed' && result.baseline);
+    assert.deepEqual(result.baseline.map(({ id }) => id), [b.id, baseline[0].id]);
+    assert.deepEqual(f.list(), [b, { ...baseline[0], present: true, version: 2, status: 'done' }]);
+  });
+
+  test(name + ' reserves the baseline ID when a BB rename matches an observed addition', t => {
+    const f = fixture(store(t));
+    const baseline = f.seed(todo('A'));
+    f.execute({ kind: 'edit', actionId: baseline[0].id, patch: { title: 'B' } });
+    const before = f.list();
+    const result = f.execute({ kind: 'reconcile', baseline, actions: [todo('B'), todo('A', 'done')] });
+    assert.ok(result.status === 'rejected' && result.reason === 'duplicate_title');
+    assert.deepEqual(f.list(), before);
   });
 
   test(name + ' preserves independent order changes and resolves conflicting fields by receipt order', t => {
@@ -163,10 +204,39 @@ for (const [name, store] of Object.entries(stores)) {
     const prior = f.list();
     const duplicate = f.execute({ kind: 'reconcile', baseline, actions: [todo('Buy paint'), todo('Buy paint', 'done')] });
     assert.ok(duplicate.status === 'rejected' && duplicate.reason === 'duplicate_title');
+    assert.equal(f.execute({ kind: 'reconcile', baseline, actions: [todo(' Buy paint '), todo('Buy paint')] }).status, 'rejected');
+    const long = todo('A'.repeat(2001));
+    assert.equal(f.execute({ kind: 'add', title: long.title }).status, 'rejected');
+    assert.equal(f.execute({ kind: 'reconcile', baseline, actions: [long] }).status, 'rejected');
+    assert.equal(f.execute({ kind: 'reconcile', baseline: [{ ...long, id: baseline[0].id }], actions: [] }).status, 'rejected');
     assert.equal(f.execute({ kind: 'reconcile', baseline, actions: [todo('')] }).status, 'rejected');
     assert.equal(f.execute({ kind: 'reconcile', baseline: [{ ...baseline[0], id: 'other-owner-id' }], actions: [] }).status, 'rejected');
     assert.equal(f.execute({ kind: 'reconcile', actions: [] }).status, 'rejected');
     assert.deepEqual(f.list(), prior);
+  });
+
+  test(name + ' uses canonical values for reconciliation and request reuse', t => {
+    const f = fixture(store(t));
+    const added = f.execute({ kind: 'add', title: ' A ' }, 'add');
+    assert.deepEqual(f.execute({ kind: 'add', title: 'A', contexts: [] }, 'add'), added);
+    const other = { ...project, id: 'shed' };
+    const observed = f.execute({ kind: 'reconcile', actions: [todo(' B ', 'done', ['Home', 'Home'])] }, 'observe', other);
+    assert.deepEqual(f.execute({ kind: 'reconcile', actions: [todo('B', 'done', ['Home'])] }, 'observe', other), observed);
+    assert.deepEqual(f.queries.list(other).map(({ title, contexts }) => ({ title, contexts })), [{ title: 'B', contexts: ['Home'] }]);
+  });
+
+  test(name + ' rolls back a cross-owner allocator collision and permits a retry', t => {
+    const ids = ['taken', 'new', 'taken', 'new', 'unused'];
+    const app = actionApplication(store(t), () => ids.shift()!);
+    app.commands.execute({ kind: 'add', requestId: 'first', owner: project, title: 'A' });
+    const other = { ...project, id: 'shed' };
+    const importList = { kind: 'reconcile', requestId: 'second', owner: other, actions: [todo('B'), todo('C')] } as const;
+    assert.throws(() => app.commands.execute(importList), { message: 'action_id_allocation_failed' });
+    assert.deepEqual(app.queries.list(other), []);
+    const retried = app.commands.execute(importList);
+    assert.equal(retried.status, 'committed');
+    assert.equal(retried.sequence, 2);
+    assert.deepEqual(app.queries.list(other).map(({ id }) => id), ['new', 'unused']);
   });
 
   test(name + ' retains identity for every generated single-slot rename and its independent edits', t => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Action, ActionOwner } from '../domain/action.ts';
-import type { ActionDecision, ActionState, ActionStore } from '../application/action-store.ts';
+import { replayActionReceipt, type ActionDecision, type ActionState, type ActionStore } from '../application/action-store.ts';
 
 // The caller owns the connection. Use one database per dataset in this proof.
 export function sqliteActionStore(db: Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>): ActionStore {
@@ -53,7 +53,7 @@ export function sqliteActionStore(db: Pick<Database.Database, 'exec' | 'prepare'
   const upsertOwner = db.prepare(`
     INSERT INTO gtd_action_owners VALUES (?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET action_order = excluded.action_order`);
   const hideRow = db.prepare('UPDATE gtd_action_rows SET present = 0 WHERE id = ?');
-  const insertRow = db.prepare('INSERT INTO gtd_action_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertRow = db.prepare('INSERT INTO gtd_action_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING');
   const updateRow = db.prepare('UPDATE gtd_action_rows SET title = ?, status = ?, contexts = ?, version = ?, present = ? WHERE id = ?');
   const readReceipt = db.prepare<[string], { sequence: number; owner_kind: ActionOwner['kind']; owner_id: string; decision: string; input_digest: string }>(
     'SELECT sequence, owner_kind, owner_id, decision, input_digest FROM gtd_action_requests WHERE request_id = ?');
@@ -74,14 +74,15 @@ export function sqliteActionStore(db: Pick<Database.Database, 'exec' | 'prepare'
   const submit = db.transaction<ActionStore['submit']>((request, decide) => {
     const digest = createHash('sha256').update(request.input).digest('hex');
     const receipt = readReceipt.get(request.id);
-    if (receipt) {
-      if (receipt.input_digest !== digest) throw new Error('action_request_reused');
-      return { ...JSON.parse(receipt.decision) as ActionDecision, sequence: receipt.sequence,
-        owner: { kind: receipt.owner_kind, id: receipt.owner_id } };
-    }
+    if (receipt) return replayActionReceipt(digest, receipt.input_digest, () => ({
+      ...JSON.parse(receipt.decision) as ActionDecision, sequence: receipt.sequence,
+      owner: { kind: receipt.owner_kind, id: receipt.owner_id },
+    }));
     const { owner: { kind, id } } = request;
     const commit = decide(read(request.owner));
-    if (commit.state) upsertOwner.run(kind, id, JSON.stringify(commit.state.order));
+    if (commit.initializeOwner || commit.journal?.order) {
+      upsertOwner.run(kind, id, JSON.stringify(commit.journal?.order?.after ?? []));
+    }
     if (commit.journal) {
       // Free old titles before assigning any new ones inside the transaction.
       for (const { before, after } of commit.journal.changes) {
@@ -90,7 +91,9 @@ export function sqliteActionStore(db: Pick<Database.Database, 'exec' | 'prepare'
       for (const { before, after } of commit.journal.changes) {
         const fields = [after.title, after.status, JSON.stringify(after.contexts), after.version, Number(after.present)];
         if (before) updateRow.run(...fields, after.id);
-        else insertRow.run(after.id, kind, id, ...fields);
+        else if (insertRow.run(after.id, kind, id, ...fields).changes === 0) {
+          throw new Error('action_id_allocation_failed');
+        }
       }
     }
     const sequence = Number(insertReceipt.run(request.id, digest, kind, id, request.kind, request.source,

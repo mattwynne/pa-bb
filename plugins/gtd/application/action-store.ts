@@ -5,11 +5,12 @@ export type ActionState = {
   rows: readonly Action[];
   order: readonly string[];
 };
-export type ActionDecision =
-  | { status: 'committed' | 'unchanged'; actionId?: string; baseline?: readonly BoundAction[] }
+export type ActionDetails = { actionId?: string; baseline?: readonly BoundAction[] };
+export type ActionRefusal =
   | { status: 'unresolved'; reason: 'ambiguous_rename'; removedIds: readonly string[]; addedTitles: readonly string[] }
   | { status: 'rejected'; reason: 'invalid_values' | 'invalid_baseline' | 'missing_action' | 'version_changed' }
   | { status: 'rejected'; reason: 'duplicate_title'; title: string };
+export type ActionDecision = ({ status: 'committed' | 'unchanged' } & ActionDetails) | ActionRefusal;
 
 export type ActionOutcome = ActionDecision & { sequence: number; owner: ActionOwner };
 export type ActionJournal = {
@@ -18,7 +19,7 @@ export type ActionJournal = {
 };
 export type ActionCommit = {
   decision: ActionDecision;
-  state?: ActionState;
+  initializeOwner?: true;
   journal?: ActionJournal;
   publish?: true;
 };
@@ -37,11 +38,7 @@ export interface ActionStore {
   submit(request: ActionRequest, decide: (current: ActionState | null) => ActionCommit): ActionOutcome;
 }
 
-export function liveActions(state: ActionState | null): Action[] {
-  if (!state) return [];
-  const rows = new Map(state.rows.filter(row => row.present).map(row => [row.id, row]));
-  return state.order.flatMap(id => {
-    const row = rows.get(id);
-    return row ? [row] : [];
-  });
+export function replayActionReceipt(input: string, savedInput: string, outcome: () => ActionOutcome): ActionOutcome {
+  if (input !== savedInput) throw new Error('action_request_reused');
+  return outcome();
 }

@@ -2,7 +2,7 @@ import {
   actionStatuses, actionTextCharacters, actionTextLimit, duplicateTitle, sameOrder, sameValues,
   type Action, type ActionOwner, type ActionValues, type BoundAction,
 } from '../domain/action.ts';
-import { liveActions, type ActionCommit, type ActionDecision, type ActionOutcome, type ActionState, type ActionStore } from './action-store.ts';
+import type { ActionCommit, ActionDetails, ActionOutcome, ActionRefusal, ActionState, ActionStore } from './action-store.ts';
 import { reconcileActions } from './reconcile-actions.ts';
 
 type Target = { actionId: string; expectedVersion?: number };
@@ -22,23 +22,50 @@ export interface ActionQueries {
   open(owner: ActionOwner, contexts?: readonly (string | null)[]): readonly Action[];
 }
 
+function canonicalValues<T extends Partial<ActionValues>>(values: T): T {
+  if (values == null) return values;
+  const { title, contexts } = values;
+  return {
+    ...values,
+    ...(typeof title === 'string' && { title: title.trim() }),
+    ...(Array.isArray(contexts) && { contexts: [...new Set(contexts)] }),
+  };
+}
+
+function canonicalCommand(command: ActionCommand): ActionCommand {
+  switch (command.kind) {
+    case 'add': return canonicalValues({ ...command, contexts: command.contexts === undefined ? [] : command.contexts });
+    case 'edit': return { ...command, patch: canonicalValues(command.patch) };
+    case 'reconcile': return {
+      ...command, actions: command.actions.map(canonicalValues), baseline: command.baseline?.map(canonicalValues),
+    };
+    case 'delete': return command;
+  }
+}
+
 function validValues(action: ActionValues) {
-  return typeof action?.title === 'string' && !!action.title.trim() && actionTextCharacters.test(action.title)
+  return typeof action?.title === 'string' && action.title.length <= actionTextLimit && actionTextCharacters.test(action.title)
     && actionStatuses.includes(action.status) && Array.isArray(action.contexts)
     && action.contexts.every(context => typeof context === 'string' && !!context.trim());
 }
 
+function liveActions(state: ActionState | null): Action[] {
+  if (!state) return [];
+  const rows = new Map(state.rows.filter(row => row.present).map(row => [row.id, row]));
+  return state.order.flatMap(id => rows.get(id) ?? []);
+}
+
 function directChange(
   command: Exclude<ActionCommand, { kind: 'reconcile' }>, rows: Map<string, Action>, order: string[], allocate: () => string,
-): ActionDecision {
+): ({ status: 'accepted' } & ActionDetails) | ActionRefusal {
   if (command.kind === 'add') {
-    const title = command.title.trim();
-    const action: ActionValues = { title, status: 'todo', contexts: [...new Set(command.contexts)] };
-    if (title.length > actionTextLimit || !validValues(action)) return { status: 'rejected', reason: 'invalid_values' };
+    const { title, contexts = [] } = command;
+    const action: ActionValues = { title, status: 'todo', contexts };
+    if (!validValues(action)) return { status: 'rejected', reason: 'invalid_values' };
     const id = allocate();
     rows.set(id, { ...action, id, present: true, version: 1 });
     order.unshift(id);
-    return { status: 'unchanged', actionId: id };
+    return { status: 'accepted', actionId: id };
   }
 
   const row = rows.get(command.actionId);
@@ -51,17 +78,14 @@ function directChange(
 
   if (command.kind === 'delete') rows.set(row.id, { ...row, present: false });
   else {
-    const { title, status, contexts } = command.patch;
-    const edited = {
-      ...row, present: true, title: title?.trim() ?? row.title, status: status ?? row.status,
-      contexts: contexts === undefined ? row.contexts : [...new Set(contexts)],
-    };
-    if ((title !== undefined && edited.title.length > actionTextLimit) || !validValues(edited)) {
+    const { title = row.title, status = row.status, contexts = row.contexts } = command.patch;
+    const edited = { ...row, present: true, title, status, contexts };
+    if (!validValues(edited)) {
       return { status: 'rejected', reason: 'invalid_values' };
     }
     rows.set(row.id, edited);
   }
-  return { status: 'unchanged', actionId: row.id };
+  return { status: 'accepted', actionId: row.id };
 }
 
 function decide(command: ActionCommand, current: ActionState | null, newId: () => string): ActionCommit {
@@ -74,7 +98,7 @@ function decide(command: ActionCommand, current: ActionState | null, newId: () =
     return id;
   };
 
-  let decision: ActionDecision;
+  let result;
   if (command.kind === 'reconcile') {
     const { actions, baseline } = command;
     if (!actions.every(validValues)) return { decision: { status: 'rejected', reason: 'invalid_values' } };
@@ -84,57 +108,57 @@ function decide(command: ActionCommand, current: ActionState | null, newId: () =
       || duplicateTitle(baseline) !== undefined || new Set(baseline.map(({ id }) => id)).size !== baseline.length) {
       return { decision: { status: 'rejected', reason: 'invalid_baseline' } };
     }
-    decision = reconcileActions(rows, order, actions, baseline ?? [], allocate);
-  } else decision = directChange(command, rows, order, allocate);
+    result = reconcileActions(rows, order, actions, baseline ?? [], allocate);
+  } else result = directChange(command, rows, order, allocate);
 
-  if (decision.status === 'rejected') return { decision };
-  const actions = [...rows.values()];
-  const duplicate = duplicateTitle(actions.filter(action => action.present));
+  if (result.status !== 'accepted') return { decision: result };
+  const final = liveActions({ rows: [...rows.values()], order });
+  const duplicate = duplicateTitle(final);
   if (duplicate !== undefined) return { decision: { status: 'rejected', reason: 'duplicate_title', title: duplicate } };
 
-  const changes = actions.flatMap(action => {
+  const changes = [...rows.values()].flatMap(action => {
     const before = previous.get(action.id) ?? null;
     if (before && before.present === action.present && sameValues(before, action)) return [];
     const after = before ? { ...action, version: before.version + 1 } : action;
-    rows.set(after.id, after);
     return [{ before, after }];
   });
-  const state = { rows: [...rows.values()], order };
-  const final = liveActions(state);
-  const beforeOrder = liveActions(current).map(({ id }) => id);
-  const afterOrder = final.map(({ id }) => id);
-  const orderChange = sameOrder(beforeOrder, afterOrder) ? undefined : { before: beforeOrder, after: afterOrder };
-  if (!changes.length && !orderChange) return { decision, state: current === null ? state : undefined };
+  const beforeOrder = current?.order ?? [];
+  const orderChange = sameOrder(beforeOrder, order) ? undefined : { before: beforeOrder, after: order };
+  const { status: _accepted, ...details } = result;
+  if (!changes.length && !orderChange) {
+    return { decision: { ...details, status: 'unchanged' }, initializeOwner: current === null ? true : undefined };
+  }
 
-  const publish = decision.status !== 'unresolved' && (command.kind !== 'reconcile'
-    || final.length !== command.actions.length || final.some((row, i) => !sameValues(row, command.actions[i])));
+  const publish = command.kind !== 'reconcile'
+    || final.length !== command.actions.length || final.some((row, i) => !sameValues(row, command.actions[i]));
   return {
-    decision: decision.status === 'unchanged' ? { ...decision, status: 'committed' } : decision,
-    state, journal: { changes, ...(orderChange && { order: orderChange }) }, publish: publish ? true : undefined,
+    decision: { ...details, status: 'committed' }, initializeOwner: current === null ? true : undefined,
+    journal: { changes, ...(orderChange && { order: orderChange }) }, publish: publish ? true : undefined,
   };
 }
 
 function requestInput(command: ActionCommand) {
   const owner = [command.owner.kind, command.owner.id];
-  const values = ({ title, status, contexts }: ActionValues) => [title, status, contexts];
+  const values = (action: ActionValues) => action && [action.title, action.status, action.contexts];
   switch (command.kind) {
     case 'add':
       return JSON.stringify([owner, command.kind, command.title, command.contexts]);
     case 'edit':
       return JSON.stringify([owner, command.kind, command.actionId, command.expectedVersion,
-        command.patch.title, command.patch.status, command.patch.contexts]);
+        { title: command.patch.title, status: command.patch.status, contexts: command.patch.contexts }]);
     case 'delete':
       return JSON.stringify([owner, command.kind, command.actionId, command.expectedVersion]);
     case 'reconcile':
       return JSON.stringify([owner, command.kind, command.actions.map(values),
-        command.baseline?.map(action => [action.id, ...values(action)])]);
+        command.baseline?.map(action => [action?.id, values(action)])]);
   }
 }
 
 export function actionApplication(store: ActionStore, newId: () => string): { commands: ActionCommands; queries: ActionQueries } {
   return {
     commands: {
-      execute(command) {
+      execute(input) {
+        const command = canonicalCommand(input);
         return store.submit({
           id: command.requestId, owner: command.owner, kind: command.kind, input: requestInput(command),
           source: command.kind === 'reconcile' ? 'observation' : 'direct',

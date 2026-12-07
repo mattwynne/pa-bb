@@ -1,28 +1,40 @@
 import { sameOrder, sameValues, type Action, type ActionValues, type BoundAction } from '../domain/action.ts';
-import type { ActionDecision } from './action-store.ts';
+import type { ActionRefusal } from './action-store.ts';
 
 export function reconcileActions(
   rows: Map<string, Action>, order: string[], incoming: readonly ActionValues[],
   baseline: readonly BoundAction[], allocate: () => string,
-): ActionDecision {
+): { status: 'accepted'; baseline: readonly BoundAction[] } | ActionRefusal {
   const beforeByTitle = new Map(baseline.map(action => [action.title, action]));
   const incomingTitles = new Set(incoming.map(action => action.title));
   const removed = baseline.filter(action => !incomingTitles.has(action.title));
   const added = incoming.filter(action => !beforeByTitle.has(action.title));
   const rename = removed.length === 1 && added.length === 1 && incoming.length === baseline.length
     && incoming.every((action, index) => sameValues(action === added[0] ? { ...action, title: removed[0].title } : action, baseline[index]));
-  const ambiguous = !rename && removed.length > 0 && added.length > 0;
-  if (rename) beforeByTitle.set(added[0].title, removed[0]);
-
-  if (!rename && !ambiguous) {
+  if (rename) {
+    beforeByTitle.set(added[0].title, removed[0]);
+  } else {
+    // A held list has no new baseline. Applying even its matched edits would
+    // let the same snapshot replay them after a later direct change.
+    if (removed.length && added.length) return {
+      status: 'unresolved', reason: 'ambiguous_rename',
+      removedIds: removed.map(({ id }) => id), addedTitles: added.map(({ title }) => title),
+    };
     for (const { id } of removed) {
       const row = rows.get(id)!;
       rows.set(id, { ...row, present: false });
     }
   }
 
+  const boundIds = new Set(baseline.map(({ id }) => id));
+  const unboundByTitle = new Map<string, Action>();
+  for (const row of rows.values()) {
+    // Live titles are unique. A baseline binding takes precedence even when
+    // its current row has been renamed and now matches an incoming addition.
+    if (row.present && !boundIds.has(row.id)) unboundByTitle.set(row.title, row);
+  }
   const observed: BoundAction[] = [];
-  const inserted = new Set<string>();
+  const additions = new Set<string>();
   for (const { title, status, contexts } of incoming) {
     const action = { title, status, contexts };
     const before = beforeByTitle.get(action.title);
@@ -37,15 +49,20 @@ export function reconcileActions(
         present: row.present || (statusChanged && action.status === 'done'),
       });
       observed.push({ ...action, id: row.id });
-    } else if (!ambiguous) {
-      const id = allocate();
-      rows.set(id, { ...action, id, present: true, version: 1 });
+    } else {
+      const current = unboundByTitle.get(title);
+      const id = current?.id ?? allocate();
       observed.push({ ...action, id });
-      inserted.add(id);
+      // The match establishes identity. Only a baseline can establish an
+      // observed field or order change for a row GTD already knows.
+      if (!current) {
+        rows.set(id, { ...action, id, present: true, version: 1 });
+        additions.add(id);
+      }
     }
   }
 
-  const retained = observed.filter(({ id }) => !inserted.has(id) && rows.get(id)!.present);
+  const retained = observed.filter(({ id }) => boundIds.has(id) && rows.get(id)!.present);
   reconcileOrder(order, retained, baseline);
 
   // Place runs of new actions against their next surviving observed neighbor.
@@ -53,7 +70,7 @@ export function reconcileActions(
   let pending: string[] = [];
   let previous: string | undefined;
   for (const { id } of observed) {
-    if (inserted.has(id)) pending.push(id);
+    if (additions.has(id)) pending.push(id);
     else if (rows.get(id)!.present) {
       if (pending.length) order.splice(order.indexOf(id), 0, ...pending);
       pending = [];
@@ -62,9 +79,7 @@ export function reconcileActions(
   }
   if (pending.length) order.splice(previous === undefined ? order.length : order.indexOf(previous) + 1, 0, ...pending);
 
-  return ambiguous
-    ? { status: 'unresolved', reason: 'ambiguous_rename', removedIds: removed.map(({ id }) => id), addedTitles: added.map(({ title }) => title) }
-    : { status: 'unchanged', baseline: observed };
+  return { status: 'accepted', baseline: observed };
 }
 
 // An inversion is a changed pair of surviving actions. Apply those constraints
