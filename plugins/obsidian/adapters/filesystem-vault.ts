@@ -49,7 +49,8 @@ export class FilesystemVault {
   private tokens = new Map<string, Token>();
   constructor(private directory: DirectoryLookup, private grant: (id: string, revision: number, signal?: AbortSignal) => Promise<DirectoryGrant>,
     private ledger: LocalReceipts, private diagnose: Diagnose, private applied: (row: LocalReceipt) => void = () => {},
-    private writeCheck: (id: string, revision: number, signal?: AbortSignal) => Promise<unknown> = async () => {}) {}
+    private writeCheck: (id: string, revision: number, signal?: AbortSignal) => Promise<unknown> = async () => {},
+    private assertSelected: (id: string, revision: number) => void = () => {}) {}
 
   cloudWriteReady(mirrorId: string) {
     return this.ledger.run(async () => this.ledger.outstanding([mirrorId], 1).length === 0);
@@ -348,7 +349,8 @@ export class FilesystemVault {
   }
 
   private async mutate<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true },
-    plan: (root: string, mutation: Mutation<T>) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    plan: (root: string, mutation: Mutation<T>) => Promise<T>, signal?: AbortSignal, resolveConflict = false): Promise<T> {
+    if (!resolveConflict) return this.ledger.run(() => this.publishMutation(target, plan, signal), signal);
     const caller = signal ?? new AbortController().signal;
     let retryBudget: AbortSignal | undefined;
     for (let attempt = 0; ; attempt++) {
@@ -391,22 +393,30 @@ export class FilesystemVault {
 
   private async publishMutation<T extends LocalReceipt>(target: Target & { directory?: true; attachment?: true },
     plan: (root: string, mutation: Mutation<T>) => Promise<T>, signal?: AbortSignal) {
-    const root = await this.directory(target.mirrorId, target.revision);
+    const { mirrorId, revision } = target;
+    this.assertSelected(mirrorId, revision);
+    const grant = await this.grant(mirrorId, revision, signal);
+    const root = grant.directory;
     let intent: T | undefined, changed = false;
     try {
       (target.directory || target.attachment ? validateRelativePath : validateNotePath)(target.path);
       const rootIdentity = fileIdentity(await this.files.rootIdentity(root));
+      if (String(rootIdentity.dev) !== grant.rootDev || String(rootIdentity.ino) !== grant.rootIno) throw new VaultError('source_unavailable');
       const check = async () => {
-        const authorized = await this.directory(target.mirrorId, target.revision);
-        if (authorized !== root || !identity(rootIdentity, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
+        const current = await this.grant(mirrorId, revision, signal);
+        if (current.directory !== root || current.rootDev !== grant.rootDev || current.rootIno !== grant.rootIno ||
+            !identity(rootIdentity, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
+        this.assertSelected(mirrorId, revision);
       };
       const begin = async (row: T) => {
         if (signal?.aborted) throw new VaultError('cancelled');
+        this.assertSelected(mirrorId, revision);
         this.ledger.begin(row);
         intent = row;
       };
       const result = await plan(root, { check, begin, rootIdentity, dispatch: () => {
         if (signal?.aborted) throw new VaultError('cancelled');
+        this.assertSelected(mirrorId, revision);
         if (!intent) throw new VaultError('uncertain');
         this.ledger.dispatch(intent);
       }, committed: () => { changed = true; } });
@@ -531,7 +541,7 @@ export class FilesystemVault {
       this.tokens.delete(token);
       const outcome = input.choice === 'accept_incoming' ? 'adopted_content' : 'saved_locally_pending_sync';
       return { ...base, inode, birthtime, outcome };
-    }, signal);
+    }, signal, true);
     return { hash: row.hash, outcome: row.outcome as 'adopted_content' | 'saved_locally_pending_sync' };
   }
 

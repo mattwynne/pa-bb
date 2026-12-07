@@ -42,19 +42,18 @@ export class ICloudSync {
     private diagnose: Diagnose, history?: RunHistoryRepository, elapsed = () => performance.now()) {
     this.history = new SyncDiagnostics(history, clock, elapsed, diagnose);
   }
-  async start() {
-    this.state = await this.repository.load() ?? emptyState();
-    if (this.state.maintenance !== undefined) {
-      const parsed = maintenanceRecord.safeParse(this.state.maintenance);
+  async readPersistedState() {
+    const state = await this.repository.load() ?? emptyState();
+    if (state.maintenance !== undefined) {
+      const parsed = maintenanceRecord.safeParse(state.maintenance);
       if (!parsed.success) throw new CloudError('unavailable');
-      this.state.maintenance = parsed.data;
+      state.maintenance = parsed.data;
     }
-    this.state.lastSignInCompletedAt = verifiedDate(this.state.lastSignInCompletedAt, Date.parse(this.clock()));
-    this.state.attentionState = loadAttention(this.state.attentionState, Date.parse(this.clock()));
-    await this.history.start();
+    state.lastSignInCompletedAt = verifiedDate(state.lastSignInCompletedAt, Date.parse(this.clock()));
+    state.attentionState = loadAttention(state.attentionState, Date.parse(this.clock()));
     // Authentication continuations live only inside the provider instance.
-    this.state.challenge = null;
-    for (const mirror of this.state.mirrors) {
+    state.challenge = null;
+    for (const mirror of state.mirrors) {
       // The field is deliberately additive: old records are accepted without a
       // migration framework, but their prior failure is never silently cleared.
       if ((mirror as Partial<Mirror>).blocker === undefined) mirror.blocker = this.blockerFor(mirror.failure, !mirror.initialized);
@@ -78,12 +77,17 @@ export class ICloudSync {
           mirror.retry.after = Date.parse(this.clock()) + MAX_RETRY_DELAY;
         }
       }
-      if (mirror.phase === 'running') {
-        mirror.phase = 'failed'; if (mirror.blocker !== 'rebuild' || mirror.failure === null) mirror.failure = 'interrupted';
-        mirror.blocker = mirror.initialized ? mirror.blocker : 'initialization';
-        if (!mirror.initialized) mirror.enabled = false;
-        this.diagnose('restart', 'interrupted');
-      }
+    }
+    this.state = state;
+  }
+  async start() {
+    await this.readPersistedState();
+    await this.history.start();
+    for (const mirror of this.state.mirrors.filter(item => item.phase === 'running')) {
+      mirror.phase = 'failed'; if (mirror.blocker !== 'rebuild' || mirror.failure === null) mirror.failure = 'interrupted';
+      mirror.blocker = mirror.initialized ? mirror.blocker : 'initialization';
+      if (!mirror.initialized) mirror.enabled = false;
+      this.diagnose('restart', 'interrupted');
     }
     await this.save();
     // Remote Apple listing must not hold startup or ordinary local file admission.

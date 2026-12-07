@@ -18,7 +18,7 @@ import { MemoryState } from './fakes.ts';
 import { diagnosticMessage } from '../adapters/diagnostic-log.ts';
 
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
-async function fixture(native = false, initialized = true) {
+async function fixture(native = false, initialized = true, drainConsumer?: (id: string) => Promise<boolean>) {
   const root = await mkdtemp('/tmp/icloud-lifecycle-');
   const db = new Database(':memory:');
   const state = emptyState(); state.connected = true;
@@ -35,7 +35,7 @@ async function fixture(native = false, initialized = true) {
     worker.call = async () => ({ type: 'alias', remote: 'generated' });
     worker.withFiles = async action => action(new AbortController().signal);
   }
-  const newRuntime = () => new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => state);
+  const newRuntime = () => new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => state, undefined, undefined, drainConsumer);
   const runtime = newRuntime();
   await runtime.start();
   return { root, db, state, runtime, worker, newRuntime, async close() { await runtime.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
@@ -105,6 +105,38 @@ test('directory grant cannot create a missing binding or fence', async () => {
     assert.deepEqual(f.db.prepare('SELECT mirror_id FROM icloud_note_bindings').all(), []);
     assert.deepEqual(f.db.prepare('SELECT mirror_id FROM icloud_note_direct').all(), []);
   } finally { await f.close(); }
+});
+
+test('an ordinary scan keeps an exact direct grant open and retains staging exclusions and the resolver fence', async () => {
+  let drains = 0;
+  const f = await fixture(false, true, async () => { drains++; return true; });
+  const directory = join(f.root, 'mirrors/one');
+  const entered = deferred(), release = deferred();
+  const { runtime } = f;
+  let scan: Promise<string> | undefined;
+  try {
+    runtime.configure(1, ['one']);
+    const grant = await runtime.mirrorDirectoryGrant('one', 1);
+    const baseline = join(f.root, 'baselines/one');
+    await writeFile(join(baseline, 'generated.path1.lst'), '');
+    await writeFile(join(baseline, 'generated.path2.lst'), '');
+    f.worker.run = async args => {
+      assert.equal(args.filter(arg => arg === '--exclude').length, 2);
+      assert.ok(args.some(arg => arg.startsWith('.obsidian-bb-')));
+      assert.ok(args.some(arg => arg.startsWith('.bb-mirror-')));
+      entered.resolve(); await release.promise; return '';
+    };
+    scan = runtime.run(['bisync', 'generated:', directory, '--workdir', baseline]);
+    await Promise.race([entered.promise, scan]);
+    assert.equal(drains, 0);
+    assert.equal(runtime.filesystemStatus('one', true), 'ready');
+    assert.deepEqual(await runtime.mirrorDirectoryGrant('one', 1), grant);
+    await assert.rejects(runtime.writeCheck('one', 1), /busy/);
+    await assert.rejects(runtime.commit(1, { mirrorId: 'one', path: 'Note.md', kind: 'create', expectedHash: null,
+      bytes: Buffer.from('Generated'), operationId: randomUUID() }), /unsupported/);
+    release.resolve(); await scan;
+    assert.equal(await runtime.writeCheck('one', 1), null);
+  } finally { release.resolve(); await scan?.catch(() => {}); await f.close(); }
 });
 
 test('grant rejects unsafe legacy IDs even when exact filesystem IDs match stored rounded values', async t => {

@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { lstat } from 'node:fs/promises';
 import { FilesystemVault } from '../adapters/filesystem-vault.ts';
 import { LocalReceipts, type LocalReceipt } from '../adapters/local-receipts.ts';
 
@@ -26,6 +27,9 @@ export function receiptsFixture(root: string, dbPath: string, legacy?: unknown, 
     },
   };
   const ledger = new LocalReceipts(storage);
-  const fs = new FilesystemVault(async () => root, async () => { throw new Error('Unexpected Desktop grant'); }, ledger, () => {}, applied);
+  const fs = new FilesystemVault(async () => root, async () => {
+    const { dev, ino } = await lstat(root, { bigint: true });
+    return { directory: root, rootDev: String(dev), rootIno: String(ino) };
+  }, ledger, () => {}, applied);
   return { db, ledger, fs };
 }

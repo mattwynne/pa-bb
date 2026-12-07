@@ -77,13 +77,13 @@ async function fixture() {
       callRpc: async (req: { method: string; input: unknown; outputSchema: { parse(data: unknown): unknown } }) =>
         req.outputSchema.parse(await host.harness.behavior.callRpc(req.method, req.input, { experimental_caller: { kind: 'plugin', pluginId: 'obsidian' } })) } };
     const adapter = new ICloud(sdk as unknown as ConstructorParameters<typeof ICloud>[0], () => {}, vault.ledger);
-    // Stand in only for Desktop. Both routes still use the production write check and receipt path.
+    // Stand in for Desktop, leaving this mirror outside direct mode so these
+    // cases continue to exercise the guarded overlay and its retained receipts.
     adapter.desktopNote = async () => readFile(join(local, path), 'utf8');
     adapter.desktopCommit = input => adapter.commit(input);
     const service = new Obsidian(adapter, adapter, new MarkdownNotes(), state, randomUUID, Date.now, () => {});
     await service.start();
     await adapter.configure(state.get());
-    if (runtime.filesystemStatus('one', true) === 'ready') await runtime.mirrorDirectory('one', 1);
     let merge: Merge = async () => { throw new Error('unexpected merge'); };
     const completed = barrier(), outcomes: string[] = [];
     const observe = (message: string) => {
@@ -101,7 +101,7 @@ async function fixture() {
 }
 
 for (const scenario of ['restart', 'merge', 'binary incoming', 'resolver failure', 'unusable result', 'local changes again', 'incoming changes again'] as const)
-  test('normal note edit during bisync: ' + scenario, { skip: process.platform !== 'linux', timeout: 60_000 }, async () => {
+  test('legacy overlay edit during bisync: ' + scenario, { skip: process.platform !== 'linux', timeout: 60_000 }, async () => {
     const f = await fixture();
     let app = await f.boot();
     const started = barrier(), release = barrier();

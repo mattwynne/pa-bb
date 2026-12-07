@@ -45,6 +45,11 @@ export class Obsidian {
   async stop() { this.stopped = true; this.proofs.clear(); this.reads.clear(); this.cursors.clear(); }
   private key(vaultId: string, path: string) { return `${vaultId}/${path}`; }
   private invalidate() { this.proofs.clear(); this.reads.clear(); this.cursors.clear(); this.files.desktopConfiguration?.(this.state); }
+  invalidateBinding(vaultId: string) {
+    for (const key of this.proofs.keys()) if (key.startsWith(`${vaultId}/`)) this.proofs.delete(key);
+    for (const [token, read] of this.reads) if (read.vaultId === vaultId) this.reads.delete(token);
+    for (const [token, cursor] of this.cursors) if (cursor.rows.some(row => row.vaultId === vaultId)) this.cursors.delete(token);
+  }
   // Only durable state transitions enter this queue. Never await a note RPC in it.
   private update<T>(action: () => Promise<T>): Promise<T> {
     const task = this.stateQueue.then(async () => { if (this.stopped) throw new VaultError('unavailable'); return action(); });

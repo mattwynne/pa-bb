@@ -229,10 +229,10 @@ test('fake-host grant stays additive and authorizes only the current validated b
 const binary = process.env.RCLONE_TEST_BINARY;
 test('wired direct mirror pushes an Obsidian change at once, scans on schedule and keeps staging out of the replica', { skip: !binary, timeout: 20000 }, async () => {
   const host = createFakePluginHost({ pluginId: 'icloud' });
-  let checking: () => void = () => {};
+  let drains = 0;
   host.harness.sdk.stub('plugins.callRpc', async (request: { method: string }) => {
     if (request.method !== 'mirrorCloudWriteReady') return null;
-    checking();
+    drains++;
     return true;
   });
   const root = join(dirname(host.bb.storage.database().name), 'sync');
@@ -250,8 +250,10 @@ test('wired direct mirror pushes an Obsidian change at once, scans on schedule a
   let confirm!: () => void, verificationStarted!: () => void;
   const verify = new Promise<void>(resolve => { confirm = resolve; });
   const verifying = new Promise<void>(resolve => { verificationStarted = resolve; });
+  let scanStarted!: () => void;
+  const entered = new Promise<void>(resolve => { scanStarted = resolve; });
   worker.run = async (...args) => {
-    if (args[0][0] === 'bisync') runs++;
+    if (args[0][0] === 'bisync') { runs++; scanStarted(); }
     if (args[0][0] === 'hashsum') { verificationStarted(); await verify; }
     return run(...args);
   };
@@ -284,13 +286,13 @@ test('wired direct mirror pushes an Obsidian change at once, scans on schedule a
     assert.equal(await behavior.callRpc('pushChange', push, caller), null);
     await verifying;
     await writeFile(join(remote, 'Inbound.md'), 'cloud-only edit');
-    const entered = new Promise<void>(resolve => { checking = resolve; });
     const scan = behavior.runSchedule('selected-folder-sync');
     assert.equal(runs, 0, 'bisync waits for push verification');
     const during = await behavior.callRpc('fileRead', { ...target, version: 1, path: 'Existing.md' }, caller) as { ok: boolean };
     assert.equal(during.ok, true, 'local reads stay responsive');
     confirm();
-    await entered;
+    await Promise.race([entered, scan]);
+    assert.equal(drains, 0, 'routine sync does not drain the local publisher');
     assert.equal(await readFile(join(remote, 'Published.md'), 'utf8'), 'direct local edit');
     assert.ok(host.harness.inspection.logEntries.some(entry => /iCloud direct_push sent kind=write elapsedMs=\d+/.test(JSON.stringify(entry))));
     await scan;

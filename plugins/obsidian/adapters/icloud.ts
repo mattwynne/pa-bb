@@ -46,14 +46,22 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   private readonly installStop = new AbortController();
 
   constructor(private sdk: BbPluginApi['sdk'], private diagnose: Diagnose, private ledger?: LocalReceipts,
-    private parser: NoteParser = new MarkdownNotes(), private setup?: DesktopConfiguration, private managed?: ManagedDesktop) {
+    private parser: NoteParser = new MarkdownNotes(), private setup?: DesktopConfiguration, private managed?: ManagedDesktop,
+    private bindingLost: (vaultId: string) => void = () => {}) {
     if (ledger) {
       this.localReceiptWrites = true;
       this.filesystem = new FilesystemVault(this.directory.bind(this), this.directoryGrant.bind(this), ledger, diagnose,
-        row => this.push(row), (id, revision, signal) => this.request('mirrorWriteCheck', { mirrorId: id, revision }, false, signal));
+        row => this.push(row), (id, revision, signal) => this.request('mirrorWriteCheck', { mirrorId: id, revision }, false, signal),
+        this.assertSelected.bind(this));
       const binaries = setup?.binaries ?? managed?.binaries;
       if (binaries) this.desktopRunner = new DesktopLinks(binaries, diagnose, !!managed);
     }
+  }
+  private forgetRoot(vaultId: string) {
+    if (!this.roots.delete(vaultId)) return;
+    this.bindingLost(vaultId);
+    if (this.desktopRunner?.activeVaultId === vaultId)
+      void this.desktopRunner.reset().catch(() => this.diagnose('desktop_cleanup', 'unavailable'));
   }
   cloudWriteReady(mirrorId: string) { return this.filesystem?.cloudWriteReady(mirrorId) ?? false; }
   async conflictPaths(mirrorId: string, revision: number, signal?: AbortSignal) {
@@ -211,10 +219,7 @@ export class ICloud implements MirrorCatalog, VaultFiles {
         const result = await filesystem.desktopRun(vaultId, revision, root, runner, operation, request, check, before, trace);
         return 'value' in result ? result.value : undefined;
       } catch (error) {
-        if (error instanceof VaultError && error.category === 'source_unavailable') {
-          this.roots.delete(vaultId);
-          await runner.reset();
-        }
+        if (error instanceof VaultError && error.category === 'source_unavailable') this.forgetRoot(vaultId);
         throw error;
       }
     };
@@ -566,6 +571,10 @@ export class ICloud implements MirrorCatalog, VaultFiles {
         } })) };
       if (catalog.compatible && state.mirrors.some(m => !m.local)) throw new Error('Invalid local capability');
       if (!catalog.compatible) return { ...catalog, setup: 'incompatible', nextAction: 'Update iCloud and Obsidian together for compatible vault access.' };
+      for (const id of this.roots.keys()) {
+        const source = catalog.sources.find(item => item.id === id);
+        if (!source || source.local.reason === 'source_changed') this.forgetRoot(id);
+      }
       if (!state.available) return { ...catalog, setup: 'host_prerequisite', nextAction: 'Ask the operator to check the host requirements shown in iCloud settings.' };
       if (!state.mirrors.length) return { ...catalog, setup: 'no_folder', nextAction: 'Choose a vault folder in iCloud settings.' };
       if (state.mirrors.some(m => !m.initialized && m.phase === 'running')) return { ...catalog, setup: 'initial_sync_running', nextAction: 'Wait for initial sync to finish in iCloud settings.' };
@@ -589,26 +598,39 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return this.request(method, input, uncertain);
   }
   private async directory(mirrorId: string, revision: number, signal?: AbortSignal): Promise<string> {
+    this.assertSelected(mirrorId, revision);
+    let value;
     try {
-      const value = await this.sdk.plugins.callRpc({ pluginId: 'icloud', method: 'mirrorDirectory',
+      value = await this.sdk.plugins.callRpc({ pluginId: 'icloud', method: 'mirrorDirectory',
         input: { mirrorId, revision }, outputSchema: directoryResult, signal });
-      return value.directory;
     } catch {
       if (signal?.aborted) throw new VaultError('cancelled');
       this.diagnose('rpc', 'source_unavailable');
       throw new VaultError('source_unavailable', 'iCloud could not authorize direct local access. Check the mirror in iCloud settings.', true);
     }
+    this.assertSelected(mirrorId, revision);
+    return value.directory;
+  }
+
+  private assertSelected(mirrorId: string, revision: number) {
+    if (this.stopping.signal.aborted || this.configuration &&
+        (this.configuration.revision !== revision || !this.configuration.vaultIds.includes(mirrorId))) throw new VaultError('not_connected');
   }
 
   private async directoryGrant(mirrorId: string, revision: number, signal?: AbortSignal) {
+    this.assertSelected(mirrorId, revision);
+    let grant;
     try {
-      return await this.sdk.plugins.callRpc({ pluginId: 'icloud', method: 'mirrorDirectoryGrant',
+      grant = await this.sdk.plugins.callRpc({ pluginId: 'icloud', method: 'mirrorDirectoryGrant',
         input: { mirrorId, revision }, outputSchema: directoryGrantResult, signal });
     } catch {
       if (signal?.aborted) throw new VaultError('cancelled');
+      this.forgetRoot(mirrorId);
       this.diagnose('rpc', 'source_unavailable');
       throw new VaultError('source_unavailable', 'iCloud could not grant the local root identity. Check compatible plugin versions and local source access.', true);
     }
+    this.assertSelected(mirrorId, revision);
+    return grant;
   }
 
   private async route<T>(mirrorId: string, local: (filesystem: FilesystemVault) => Promise<T>, legacy: () => Promise<T>, expectedLocal?: boolean) {

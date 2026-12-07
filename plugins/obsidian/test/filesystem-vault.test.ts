@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import timers, { setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { plugin } from '../server.ts';
@@ -29,7 +29,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
       local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } }],
   };
   const calls: Array<{ method: string; input: unknown }> = [];
-  const controls: { fallbackDirectory?: string; onLookup?: () => Promise<void>; deny?: boolean; denyGrant?: boolean; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
+  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
   const legacyReceipts = [{
     kind: 'save', path: 'Old.md', mirrorId: 'one', operationId: '019b76da-a800-7000-8000-000000000001', at: '2026-01-01T00:00:00Z',
     hash: hash('saved previously'), previousHash: null, outcome: 'saved_locally_pending_sync',
@@ -44,6 +44,8 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
           return outputSchema.parse({ ...state, localFolder: directory });
         case 'mirrorConfigure':
           if (signal) controls.afterAreaConfigure?.();
+          if (controls.lockless && input.revision !== 7)
+            return outputSchema.parse({ ok: false, category: 'not_connected', nextAction: 'Wait for native ownership.' });
           return outputSchema.parse({ ok: true, value: { revision: input.revision } });
         case 'mirrorWriteCheck':
           assert.deepEqual(input, { version: 1, mirrorId: 'one', revision: 7 });
@@ -62,12 +64,12 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
         case 'mirrorDirectory':
           assert.deepEqual(input, { mirrorId: 'one', revision: 7 });
           if (controls.deny) throw new Error(`sentinel-private-failure ${directory}`);
-          if (!signal) await controls.onLookup?.();
           return outputSchema.parse({ directory: controls.fallbackDirectory ?? directory });
         case 'mirrorDirectoryGrant': {
           assert.deepEqual(input, { mirrorId: 'one', revision: 7 });
           if (controls.deny || controls.denyGrant) throw new Error(`sentinel-private-grant ${directory}`);
           const info = await stat(directory, { bigint: true });
+          await controls.onGrant?.();
           if (signal) await indexLookup?.(signal);
           return outputSchema.parse({ directory, rootDev: controls.malformedGrant ? '01' : info.dev.toString(), rootIno: info.ino.toString() });
         }
@@ -355,14 +357,14 @@ test('no-follow paths, exclusive create and commit-time authorization protect su
   await f.tool('create_note', { ...loose, text: 'Overwrite' }, 'conflict');
   const note = await evidence(loose);
   let count = 0;
-  f.controls.onLookup = async () => { if (++count === 4) throw new Error('authorization revoked'); };
+  f.controls.onGrant = async () => { if (++count === 2) throw new Error('authorization revoked'); };
   const checked = (value: string) => f.harness.behavior.callRpc('writeProperties',
     { ...loose, expectedHash: note.hash, set: { value, other: true } }, caller);
   const refused = await checked('Unauthorized') as { outcome: string };
   assert.equal(refused.outcome, 'uncertain');
   assert.equal(await readFile(join(f.directory, loose.path), 'utf8'), 'Exact');
   count = 0;
-  f.controls.onLookup = async () => { if (++count === 4) await writeFile(join(f.directory, loose.path), 'Disk wins'); };
+  f.controls.onGrant = async () => { if (++count === 2) await writeFile(join(f.directory, loose.path), 'Disk wins'); };
   const stale = await checked('Stale') as { outcome: string };
   assert.equal(stale.outcome, 'not_saved');
   assert.equal(await readFile(join(f.directory, loose.path), 'utf8'), 'Disk wins');
@@ -414,78 +416,84 @@ test('GTD reads only the first open task in a top-level section, even when the s
   await assert.rejects(next(), /Keep one matching heading/);
 });
 
-for (const scenario of ['clears', 'stays busy', 'cancelled', 'note changes', 'receipt uncertain'] as const) {
-  test('an approved correspondence save handles the local write fence when ' + scenario, async t => {
+for (const scenario of ['healthy scan', 'cancelled', 'note changes', 'receipt uncertain'] as const) {
+  test('a direct correspondence save uses the local grant during ' + scenario, async t => {
     const f = await fixture(t);
     const controller = new AbortController();
     const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' }, signal: controller.signal };
     const target = { vaultId: 'one', path: 'Synthetic project.md' };
     const note = '# Synthetic project\n\n## TODO\n\n- [ ] Check the plan\n';
-    const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
     const heading = 'Active conversations';
-    const input = { ...target, heading, title: 'Synthetic plan', url, expectedHash: hash(note), operationId: randomUUID() };
+    const input = { ...target, heading, title: 'Synthetic plan', url: 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd',
+      expectedHash: hash(note), operationId: randomUUID() };
     const file = join(f.directory, target.path);
     const rpc = f.harness.behavior.callRpc;
-    const status = () => f.tool('status', { ...target, operationId: input.operationId });
     await writeFile(file, note);
 
     f.controls.writeCheckBusy = true;
-    const waits: number[] = [];
-    t.mock.method(timers, 'setTimeout', async (ms: number, _value: undefined, options: { signal: AbortSignal }) => {
-      waits.push(ms);
-      // iCloud's drain check also takes the ledger lock. It must run while the save waits.
-      assert.equal(await rpc('mirrorCloudWriteReady', { mirrorId: 'one' },
-        { experimental_caller: { kind: 'plugin', pluginId: 'icloud' } }), true);
-      if (scenario === 'stays busy') return;
-      if (scenario === 'cancelled') {
-        controller.abort();
-        assert.equal(options.signal.aborted, true);
-        options.signal.throwIfAborted();
-      }
+    let grants = 0;
+    f.controls.onGrant = async () => {
+      if (++grants !== 2) return;
+      if (scenario === 'cancelled') controller.abort();
       if (scenario === 'note changes') await writeFile(file, 'New version');
       if (scenario === 'receipt uncertain') f.controls.failFinish = true;
-      f.controls.writeCheckBusy = false;
-    });
-
+    };
     const saved = await rpc('addSectionLink', input, caller);
-    assert.deepEqual(waits, scenario === 'stays busy' ? [1000, 2000, 4000, 8000] : [1000]);
-    assert.equal(f.calls.filter(call => call.method === 'mirrorWriteCheck').length,
-      scenario === 'stays busy' ? 5 : scenario === 'cancelled' ? 1 : 2);
-
-    if (scenario === 'receipt uncertain' || scenario === 'clears') {
+    assert.equal(f.calls.filter(call => call.method === 'mirrorWriteCheck').length, 0);
+    f.controls.failFinish = false;
+    const status = await f.tool('status', { ...target, operationId: input.operationId });
+    if (scenario === 'healthy scan' || scenario === 'receipt uncertain') {
       assert.deepEqual(saved, { operationId: input.operationId,
-        outcome: scenario === 'clears' ? 'saved_locally_pending_sync' : 'uncertain' });
-      f.controls.failFinish = false;
+        outcome: scenario === 'healthy scan' ? 'saved_locally_pending_sync' : 'uncertain' });
+      assert.equal(status.receipts[0].outcome, 'saved_locally_pending_sync');
       const section = await rpc('readSectionLinks', { ...target, heading }, caller);
-      assert.deepEqual(section, { hash: hash(await readFile(file, 'utf8')), links: [{ title: input.title, url }], incomplete: false });
-      assert.equal((await status()).receipts[0].outcome, 'saved_locally_pending_sync');
+      assert.deepEqual(section, { hash: hash(await readFile(file, 'utf8')), links: [{ title: input.title, url: input.url }], incomplete: false });
     } else {
-      if (scenario === 'stays busy') assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved', reason: 'busy' });
-      if (scenario === 'cancelled') assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved' });
-      if (scenario === 'note changes') assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' });
+      assert.deepEqual(saved, { operationId: input.operationId, outcome: 'not_saved',
+        ...(scenario === 'note changes' ? { reason: 'changed' } : {}) });
       assert.equal(await readFile(file, 'utf8'), scenario === 'note changes' ? 'New version' : note);
-      const inspected = await status();
-      assert.deepEqual(inspected.receipts, []);
-      assert.deepEqual(inspected.receiptFailures, []);
-      assert.deepEqual(inspected.uncertainOperations, []);
+      assert.equal(status.receipts[0].outcome, 'not_saved');
     }
-    const logs = JSON.stringify(f.harness.inspection.logEntries);
-    if (scenario === 'stays busy') assert.match(logs, /Obsidian filesystem busy/);
-    else assert.doesNotMatch(logs, /Obsidian (rpc|filesystem) busy/);
-    assert.doesNotMatch(logs, /Synthetic private details|T_example|Synthetic project|sentinel-private/);
+    assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /Synthetic private details|T_example|Synthetic project|sentinel-private/);
   });
 }
 
-test('creating a note directly in Obsidian waits for the same local write fence', async t => {
+test('removal while iCloud cannot confirm revocation fences an entered create and a queued create', async t => {
   const f = await fixture(t);
-  const target = { vaultId: 'one', path: 'Example.md' };
-  f.controls.writeCheckBusy = true;
-  const wait = t.mock.method(timers, 'setTimeout', async () => { f.controls.writeCheckBusy = false; });
-  const result = await f.tool('create_note', { ...target, text: 'New note' });
-  assert.equal(result.receipt.outcome, 'saved_locally_pending_sync');
-  assert.equal(wait.mock.callCount(), 1);
-  assert.equal(await readFile(join(f.directory, target.path), 'utf8'), 'New note');
+  f.controls.lockless = true;
+  let enter!: () => void, resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  let grants = 0;
+  f.controls.onGrant = async () => {
+    if (++grants === 2) { enter(); await release; }
+  };
+  const first = f.tool('create_note', { vaultId: 'one', path: 'Entered.md', text: 'Entered' }, 'not_connected');
+  await entered;
+  const second = f.tool('create_note', { vaultId: 'one', path: 'Queued.md', text: 'Queued' }, 'not_connected');
+  try {
+    await assert.rejects(f.harness.behavior.callRpc('remove', { vaultId: 'one' }), /Removal was not confirmed/);
+    const saved = await f.bb.storage.kv.get<{ revision: number; vaultIds: string[]; unconfirmedRevision: number }>('connected-vaults');
+    assert.deepEqual([saved?.revision, saved?.vaultIds, saved?.unconfirmedRevision], [8, [], 8]);
+  } finally { resume(); await Promise.all([first, second]); }
+  assert.deepEqual(await readdir(f.directory), []);
 });
+
+for (const [code, category] of [['ENOSPC', 'capacity'], ['EACCES', 'source_unavailable']] as const) {
+  test(`direct publication reports ${code} without a receipt or partially created note`, async t => {
+    const f = await fixture(t);
+    t.mock.method(LocalNotes.prototype, 'publish', async () => {
+      throw Object.assign(new Error('sentinel-private-disk-error'), { code });
+    });
+    const target = { vaultId: 'one', path: 'Storage.md' };
+    await f.tool('create_note', { ...target, text: 'Generated bytes' }, category);
+    const status = await f.tool('status', target);
+    assert.deepEqual(status.receipts, []);
+    assert.deepEqual(status.uncertainOperations, []);
+    assert.deepEqual(await readdir(f.directory), []);
+    assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private-disk-error/);
+  });
+}
 
 test('a section save preserves the rest of the Area note and checks the displayed version', async t => {
   const f = await fixture(t);

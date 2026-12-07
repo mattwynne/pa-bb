@@ -44,6 +44,7 @@ export class MirrorRuntime {
   private queue: Promise<void> = Promise.resolve();
   private turnsPending = 0;
   private nativeRunning = false;
+  private sharedScan: string | null = null;
   private directoryReads = new Set<Promise<unknown>>();
   private orphanedCopies: OrphanedCopies;
   private checkpoints: CheckpointRecovery;
@@ -51,6 +52,7 @@ export class MirrorRuntime {
   private closed = false;
   private stopped: Promise<void> | null = null;
   private ready = false;
+  private persistedOnly = false;
   private wakeScheduled = false;
   private maintenanceScheduled = false;
   private maintenance: Promise<void> | null = null;
@@ -97,13 +99,7 @@ export class MirrorRuntime {
       this.moves.start();
       this.checkpoints.start();
       await this.overlay.start();
-      const config = this.db.prepare('SELECT revision, members FROM icloud_note_admission WHERE id=1').get() as { revision: number; members: string } | undefined;
-      if (config) {
-        let members: unknown;
-        try { members = JSON.parse(config.members); } catch { throw new FileError('uncertain'); }
-        if (!Number.isSafeInteger(config.revision) || config.revision < 0 || !Array.isArray(members) || members.length > 20 || members.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(id)) || new Set(members).size !== members.length) throw new FileError('uncertain');
-        this.revision = config.revision; this.members = new Set(members);
-      }
+      this.loadAdmission();
       for (const mirror of this.state().mirrors.filter(m => m.initialized && m.phase !== 'retained')) {
         try {
           const bound = this.db.prepare('SELECT 1 FROM icloud_note_bindings WHERE mirror_id=?').get(mirror.id) !== undefined;
@@ -127,6 +123,36 @@ export class MirrorRuntime {
       await this.worker.stop();
       throw new CloudError(failure === 'uncertain' ? 'recovery_required' : failure === 'source_changed' ? 'source_changed' : 'unavailable');
     }
+  }
+  private loadAdmission() {
+    const config = this.db.prepare('SELECT revision, members FROM icloud_note_admission WHERE id=1').get() as { revision: number; members: string } | undefined;
+    let members: unknown;
+    try { members = config ? JSON.parse(config.members) : []; } catch { throw new FileError('uncertain'); }
+    if ((config && (!Number.isSafeInteger(config.revision) || config.revision < 0)) || !Array.isArray(members) || members.length > 20 ||
+        members.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(id)) || new Set(members).size !== members.length) throw new FileError('uncertain');
+    this.revision = config?.revision ?? null;
+    this.members = new Set(members);
+  }
+  async startPersistedAccess() {
+    // A second generation or an unavailable binary cannot migrate, recover or
+    // infer a binding. Use only the existing admission and exact direct roots.
+    this.loadAdmission();
+    const bound = this.db.prepare('SELECT fingerprint FROM icloud_note_account WHERE id=1').get() as { fingerprint: string } | undefined;
+    if (!bound || !/^[a-f0-9]{64}$/.test(bound.fingerprint)) throw new CloudError('source_changed');
+    this.accountHash = bound.fingerprint;
+    this.persistedOnly = true;
+    const initialized = this.state().mirrors.filter(mirror => mirror.initialized && mirror.phase !== 'retained' && this.members.has(mirror.id));
+    if (!(await Promise.all(initialized.map(async mirror => {
+      try { this.verifyPersistedAuthority(mirror.id); this.verifyBoundRoot(mirror); await this.local(mirror, { requireBinding: true }); return true; }
+      catch { return false; }
+    }))).some(Boolean)) throw new CloudError('source_changed');
+    this.ready = true;
+  }
+  private verifyPersistedAuthority(id: string) {
+    const bound = this.db.prepare('SELECT fingerprint FROM icloud_note_account WHERE id=1').get() as { fingerprint: string } | undefined;
+    if (!bound || bound.fingerprint !== this.accountHash || !this.db.prepare('SELECT 1 FROM icloud_note_direct WHERE mirror_id=?').get(id))
+      throw new CloudError('source_changed');
+    if (this.moves.blocked(id) || this.overlay.filesystemGate(id) !== 'ready') throw new CloudError('recovery_required');
   }
   private async bindAccount() {
     // RC config/get is local encrypted configuration, not an Apple listing.
@@ -261,14 +287,26 @@ export class MirrorRuntime {
     if (this.storageBlocked || this.blocked.has(id) || this.nativeBlocked.get(id) === 'uncertain' || this.mirror(id)?.blocker === 'rebuild') return { available: false, reason: 'recovery_required' };
     const mirror = this.mirror(id);
     if (!mirror) return { available: false, reason: 'source_changed' };
-    try { await this.local(mirror, { requireBinding }); return { available: true, reason: null }; }
-    catch { return { available: false, reason: 'source_changed' }; }
+    try {
+      if (this.persistedOnly) {
+        this.loadAdmission();
+        if (!this.members.has(id)) throw new CloudError('source_changed');
+        this.verifyPersistedAuthority(id);
+      }
+      await this.local(mirror, { requireBinding: requireBinding || this.persistedOnly });
+      return { available: true, reason: null };
+    } catch (error) { return { available: false, reason: error instanceof CloudError && error.category === 'recovery_required' ? 'recovery_required' : 'source_changed' }; }
   }
   configure(revision: number, mirrorIds: string[]) {
     if (this.storageBlocked) throw new CloudError('recovery_required');
     if (!this.ready || this.closed) throw new CloudError('unavailable');
     if (!Number.isSafeInteger(revision) || revision < 0 || mirrorIds.length > 20 || mirrorIds.some(id => !/^[a-zA-Z0-9-]{1,64}$/.test(id))) throw new CloudError('invalid_selection');
     const ids = [...new Set(mirrorIds)].sort();
+    if (this.persistedOnly) {
+      this.loadAdmission();
+      if (revision !== this.revision || JSON.stringify(ids) !== JSON.stringify([...this.members].sort())) throw new CloudError('invalid_selection');
+      return { revision };
+    }
     this.db.transaction(() => {
       if (this.revision !== null && (revision < this.revision || (revision === this.revision && JSON.stringify(ids) !== JSON.stringify([...this.members].sort())))) throw new CloudError('invalid_selection');
       this.db.prepare('INSERT INTO icloud_note_admission(id, revision, members) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, members=excluded.members').run(revision, JSON.stringify(ids));
@@ -279,7 +317,9 @@ export class MirrorRuntime {
   }
   private guard(id: string, exactIdentity = false) {
     const active = this.context.getStore();
+    if (this.persistedOnly) this.loadAdmission();
     if (!this.ready || this.closed || !active || active.mirrorId !== id || active.revision !== this.revision || !this.members.has(id)) throw new CloudError('invalid_selection');
+    if (this.persistedOnly) this.verifyPersistedAuthority(id);
     const mirror = this.mirror(id);
     if (!mirror) throw new CloudError('source_changed');
     if (active.scanPath && (this.moving || this.moves.blocked(id) ||
@@ -305,7 +345,7 @@ export class MirrorRuntime {
       let valid = false;
       try {
         const info = fstatSync(marker);
-        valid = info.isFile() && info.size === 1 && info.uid === process.getuid?.() && (info.mode & 0o077) === 0 && readFileSync(marker, 'utf8') === '1';
+        valid = info.isFile() && info.nlink === 1 && info.size === 1 && info.uid === process.getuid?.() && (info.mode & 0o077) === 0 && readFileSync(marker, 'utf8') === '1';
       } finally { closeSync(marker); }
       if (!valid || !root.isDirectory() || !baseline.isDirectory() || root.isSymbolicLink() || baseline.isSymbolicLink() || root.dev !== bound.root_dev || root.ino !== bound.root_ino || baseline.dev !== bound.baseline_dev || baseline.ino !== bound.baseline_ino) throw new Error();
     } catch { throw new CloudError('source_changed'); }
@@ -313,6 +353,7 @@ export class MirrorRuntime {
   }
   async access<T>(id: string, revision: number, action: (root: string) => Promise<T>, { requireBinding = false } = {}): Promise<T> {
     if (this.storageBlocked) throw new CloudError('recovery_required');
+    if (this.persistedOnly) this.loadAdmission();
     if (!this.ready || this.closed || this.revision !== revision || !this.members.has(id)) throw new CloudError('invalid_selection');
     if (this.moving) throw new FileError('busy');
     if (this.moves.blocked(id)) throw new FileError('uncertain');
@@ -330,7 +371,7 @@ export class MirrorRuntime {
   }
   async readAvailability(id: string, available?: Awaited<ReturnType<MirrorRuntime['availability']>>) {
     available ??= await this.availability(id, { requireBinding: true });
-    if (available.reason === 'ownership') return available;
+    if (available.reason === 'ownership' || this.persistedOnly) return available;
     try {
       const mirror = this.mirror(id);
       if (!mirror) throw new CloudError('source_changed');
@@ -367,7 +408,7 @@ export class MirrorRuntime {
   async writeCheck(id: string, revision: number) {
     return this.access(id, revision, async () => {
       this.guard(id);
-      if (this.canonicalHeld.has(id)) throw new FileError('busy');
+      if (this.canonicalHeld.has(id) || this.sharedScan === id) throw new FileError('busy');
       return null;
     }, { requireBinding: true });
   }
@@ -399,11 +440,12 @@ export class MirrorRuntime {
     return this.access(id, revision, async directory => {
       // An entered move may have finished uncertain while availability awaited.
       if (this.moves.blocked(id)) throw new FileError('uncertain');
+      if (this.canonicalHeld.has(id)) throw new FileError('busy');
       const authorized = authorize(directory);
       // No await separates the checks and durable fence. A legacy writer
       // either entered first or sees the fence.
       if (this.overlay.filesystemGate(id) !== 'ready') throw new FileError('conflict');
-      if (!this.direct.has(id)) {
+      if (!this.persistedOnly && !this.direct.has(id)) {
         // A transfer already in progress may lack the staging-file exclusion.
         if (this.nativeRunning || this.legacyWrites.has(id)) throw new FileError('busy');
         this.db.prepare('INSERT INTO icloud_note_direct(mirror_id) VALUES (?)').run(id);
@@ -460,12 +502,14 @@ export class MirrorRuntime {
   }
   async receipts(id: string, revision: number, query: { mirrorId: string; operationId?: string; path?: string; since?: string; limit: number }) {
     if (this.storageBlocked) throw new CloudError('recovery_required');
+    if (this.persistedOnly) this.loadAdmission();
     if (!this.ready || this.closed || this.revision !== revision || !this.members.has(id) || query.mirrorId !== id) throw new CloudError('invalid_selection');
     // Receipts are durable historical facts, not a read of a possibly absent
     // mirror. Revocation still fences them and the scope is always mandatory.
     return this.overlay.receipts(query);
   }
   async moveReceipts(id: string, revision: number, operationId: string) {
+    if (this.persistedOnly) this.loadAdmission();
     if (this.closed || revision !== this.revision || !this.members.has(id)) throw new CloudError('invalid_selection');
     if (this.moving) throw new FileError('busy');
     if (!this.moves.blocked(id)) return this.moves.receipts(id, operationId);
@@ -505,7 +549,7 @@ export class MirrorRuntime {
   async commit(revision: number, input: CommitInput) {
     if (this.moves.has(input.operationId)) throw new FileError('operation_reused');
     const id = input.mirrorId;
-    if (input.path.endsWith('.md') && !this.canStage(id) &&
+    if (!this.direct.has(id) && input.path.endsWith('.md') && !this.canStage(id) &&
         (this.scanningNotes.has(id) || this.overlay.scanNote(id, input.path))) {
       const result = await this.access(id, revision, root => {
         // Recheck the scan or existing overlay head at the durable pointer transaction.
@@ -573,6 +617,7 @@ export class MirrorRuntime {
   // The bounded application quantum follows every command, even failed commands.
   private turn<T>(action: () => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(new CloudError('interrupted'));
+    if (this.persistedOnly) return Promise.reject(new CloudError('unavailable'));
     this.turnsPending++;
     const task = this.queue.then(async () => {
       if (this.closed) throw new CloudError('interrupted');
@@ -627,18 +672,24 @@ export class MirrorRuntime {
     for (const mirror of this.state().mirrors) if (mirror.initialized && args.includes(this.localPath(mirror)) && this.moves.blocked(mirror.id)) throw new FileError('uncertain');
     const mirror = args[0] === 'bisync' ? this.state().mirrors.find(m => this.localPath(m) === args[2]) : undefined;
     const direct = mirror && this.direct.has(mirror.id) ? mirror : undefined;
+    // Ordinary scans share a directly bound directory with Obsidian. Explicit
+    // recovery keeps the native fence and the existing legacy application rules.
+    const shared = direct && ordinary && !direct.blocker &&
+      this.overlay.filesystemGate(direct.id) === 'ready';
     const run = async () => {
       if (direct) await this.local(direct, { interrupted: direct.blocker === 'rebuild' });
-      if (mirror && ordinary && (!direct || this.drainConsumer) && !mirror.blocker && !mirror.failure) this.scanningNotes.add(mirror.id);
+      if (mirror && ordinary && !direct && !mirror.blocker && !mirror.failure) this.scanningNotes.add(mirror.id);
+      if (shared) this.sharedScan = direct.id;
       this.nativeRunning = true;
       try { return await this.worker.run(direct ? [...args, ...stageExcludes] : args, capture, report); }
       finally {
         if (mirror) this.scanningNotes.delete(mirror.id);
+        this.sharedScan = null;
         this.nativeRunning = false;
         await Promise.allSettled([...this.directoryReads]);
       }
     };
-    return direct ? this.withCanonicalFence(direct, run) : run();
+    return direct && !shared ? this.withCanonicalFence(direct, run) : run();
   }
   run(args: string[], capture?: boolean, report?: Parameters<RcloneProcess['run']>[2]) {
     return this.turn(async () => {
@@ -857,7 +908,7 @@ export class MirrorRuntime {
       busy: this.closed || !this.ready || this.nativeRunning || this.entered.size > 0 || this.turnsPending > 0 || this.directoryReads.size > 0 || this.moving || this.wakeScheduled || this.maintenanceScheduled || this.maintenance !== null };
   }
   canRestoreScheduling(id: string) {
-    return this.ready && !this.closed && !this.storageBlocked && !this.blocked.has(id) &&
+    return this.ready && !this.closed && !this.persistedOnly && !this.storageBlocked && !this.blocked.has(id) &&
       !this.nativeBlocked.has(id) && !this.moves.blocked(id) && !this.overlay.hasUnresolvedJournals(id);
   }
   pendingAgeMs(id: string) { return this.overlay.pendingAgeMs(id); }

@@ -35,8 +35,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   let ledger;
   try { ledger = dependencies?.files ? undefined : new LocalReceipts(bb.storage); }
   catch { diagnose('state', 'unavailable'); throw new Error('Obsidian receipt storage could not be opened.'); }
-  const icloud = new ICloud(bb.sdk, diagnose, ledger, parser, desktop, managed);
-  const service = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
+  const icloud = new ICloud(bb.sdk, diagnose, ledger, parser, desktop, managed, id => service.invalidateBinding(id));
+  const service: Obsidian = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
   const admission = new Admission();
   const applyNoteChange = noteChanges(bb, service);
   // Sync conflicts resolve themselves: notes are merged, other files keep their newest version.
