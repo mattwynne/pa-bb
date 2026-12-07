@@ -134,7 +134,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       });
     },
-    noteEvidence(input, context) { return evidence(() => service.noteEvidence(input, context.experimental_signal), context); },
+    noteEvidence(input, context) {
+      if (input.requireUnconflicted) gtdOnly(context);
+      return evidence(() => service.noteEvidence(input, context.experimental_signal), context);
+    },
     inboxZeroReadNote(input, context) {
       inboxZeroOnly(context);
       return evidence(() => service.inboxZeroReadNote(input, context.experimental_signal), context);

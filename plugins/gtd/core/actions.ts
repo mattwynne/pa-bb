@@ -53,6 +53,12 @@ export function listActions(section: string) {
   return actionSpans(section).map(span => span.action);
 }
 
+export function actionLayout(section: string) {
+  return actionSpans(section).map(({ action, itemStart }) => ({
+    ...action, topLevel: itemStart === 0 || section[itemStart - 1] === '\n',
+  }));
+}
+
 export function openActions(section: string, kind: ActionTarget['kind']) {
   let foundNext = false;
   return actionSpans(section).flatMap(({ action, itemStart }) => {

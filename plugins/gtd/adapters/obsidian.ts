@@ -404,7 +404,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     return noteChangeOutcome.parse(await vaultRpc(this.sdk, 'applyNoteChange', { requestId, change }, signal));
   }
 
-  async readCorrespondenceVersion({ source, id }: { source: string; id: string }, signal: AbortSignal) {
+  async readCorrespondenceSections({ source, id }: { source: string; id: string }, signal: AbortSignal) {
     const section = correspondenceLinks.extend({ hash: noteEvidence.shape.hash });
     const read = async (heading: string) => section.parse(
       await vaultRpc(this.sdk, 'readSectionLinks', this.projectSection(source, id, heading), signal));
@@ -414,7 +414,12 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     const snoozed = snoozedLinks.extend({ hash: noteEvidence.shape.hash }).parse(await vaultRpc(this.sdk,
       'readSectionLinks', { ...this.projectSection(source, id, correspondenceSections.snoozed), dated: true }, signal));
     if (active.hash !== archived.hash || active.hash !== legacy.hash || active.hash !== snoozed.hash) throw new GtdError('source_unavailable');
-    return { hash: active.hash, correspondence: combineCorrespondence(active, archived, legacy, snoozed) };
+    return { hash: active.hash, active, archived, legacy, snoozed };
+  }
+
+  async readCorrespondenceVersion(input: { source: string; id: string }, signal: AbortSignal) {
+    const { hash, active, archived, legacy, snoozed } = await this.readCorrespondenceSections(input, signal);
+    return { hash, correspondence: combineCorrespondence(active, archived, legacy, snoozed) };
   }
 
   async readCorrespondence(input: { source: string; id: string }, signal: AbortSignal) {

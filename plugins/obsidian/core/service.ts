@@ -595,9 +595,16 @@ export class Obsidian {
     return { ...result, target, status: 'resolved' as const };
   }
 
-  async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true }, signal?: AbortSignal) {
+  async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
     const { note, revision } = await this.note(input.vaultId, input.path);
+    if (input.requireUnconflicted) {
+      if (!note.complete) throw new VaultError('output_limit');
+      if (await this.files.inspect(input.vaultId, revision, input.path)) {
+        throw new VaultError('conflict', 'Inspect and resolve the note conflict before retrying.');
+      }
+      if (signal?.aborted) throw new VaultError('cancelled');
+    }
     const parsed = this.parser.frontmatter(note.text);
     if (parsed.warnings.length) throw new VaultError('properties_unsupported');
     const receipt = input.operationId ? (await this.files.receipts({ mirrorId: input.vaultId, revision,

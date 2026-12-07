@@ -825,3 +825,25 @@ test('GTD can inspect durable action save stages without reading or settling the
   assert.match(logs, new RegExp(`Obsidian action_save commit uncertain operationId=${interruptedId}`));
   assert.doesNotMatch(JSON.stringify([saved, interrupted, legacy, logs]), /sentinel-private/);
 });
+
+test('GTD checked note evidence refuses a conflict without changing either copy', async t => {
+  const f = await fixture(t);
+  const input = { vaultId: 'one', path: 'Synthetic.md', requireUnconflicted: true };
+  const canonical = join(f.directory, input.path);
+  const incoming = canonical + '.icloud-conflict1';
+  const text = '---\nid: synthetic\n---\n## TODO\n- [ ] Paint\n';
+  await writeFile(canonical, text);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const other = { experimental_caller: { kind: 'plugin' as const, pluginId: 'verifier' } };
+  const evidence = () => f.harness.behavior.callRpc('noteEvidence', input, gtd);
+  assert.deepEqual(await evidence(), { hash: hash(text), properties: { id: 'synthetic' }, receipt: null });
+  await assert.rejects(() => f.harness.behavior.callRpc('noteEvidence', input, other), /Only GTD/);
+  await writeFile(incoming, 'Sentinel incoming edit');
+  await assert.rejects(evidence, /conflict/i);
+  assert.equal(await readFile(canonical, 'utf8'), text);
+  assert.equal(await readFile(incoming, 'utf8'), 'Sentinel incoming edit');
+  assert.ok(!f.calls.some(call => call.method === 'mirrorWriteCheck'));
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /Obsidian rpc conflict/);
+  assert.doesNotMatch(logs, /Synthetic\.md|Sentinel incoming edit/);
+});

@@ -83,7 +83,7 @@ export const rpcContract = defineRpcContract({
       notes: z.array(z.object({ path: consumerFolder, properties: z.record(z.string(), z.unknown()), malformed: z.boolean() }).strict()).max(10000), folders: z.array(consumerFolder).max(10000), incomplete: z.boolean() }).strict(),
   },
   noteEvidence: {
-    input: noteInput.extend({ operationId: operationId.optional(), includeReceiptHash: z.literal(true).optional() }),
+    input: noteInput.extend({ operationId: operationId.optional(), includeReceiptHash: z.literal(true).optional(), requireUnconflicted: z.literal(true).optional() }),
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
       receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional() }).strict(),
   },
