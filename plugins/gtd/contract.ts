@@ -1,3 +1,5 @@
+import { actionStatuses, actionTextCharacters, actionTextLimit, openActionStatuses } from './domain/action.ts';
+export { actionTextLimit, type ActionStatus } from './domain/action.ts';
 import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -69,14 +71,12 @@ export const createProjectResult = z.discriminatedUnion('state', [
 export const standardTextLimit = 16000;
 const standardText = z.string().max(standardTextLimit);
 const noteHash = z.string().regex(/^[0-9a-f]{64}$/);
-export const actionTextLimit = 2000;
-export const actionText = z.string().trim().min(1).max(actionTextLimit).regex(/^[^\u0000-\u001f\u007f]+$/u);
+export const actionText = z.string().trim().min(1).max(actionTextLimit).regex(actionTextCharacters);
 export const actionLine = z.number().int().min(1).max(standardTextLimit);
 export const actionTarget = reference.extend({ kind: z.enum(['project', 'area']) });
 const versionedAction = actionTarget.extend({ line: actionLine, version: noteHash });
-export const openActionStatus = z.enum(['todo', 'in_progress']);
-export const actionStatus = z.enum([...openActionStatus.options, 'done']);
-export type ActionStatus = z.infer<typeof actionStatus>;
+export const openActionStatus = z.enum(openActionStatuses);
+export const actionStatus = z.enum(actionStatuses);
 const mutationRequest = z.strictObject({ requestId: z.uuid() });
 export const projectCommand = mutationRequest.extend({
   area: reference, projectId: reference.shape.id, name: projectName,

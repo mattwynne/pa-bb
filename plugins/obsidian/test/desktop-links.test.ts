@@ -157,6 +157,8 @@ process.exitCode = result.status ?? 1;
             local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } },
         ] },
         mirrorConfigure: { ok: true, value: { revision: input?.revision } },
+        mirrorWriteCheck: { ok: true, value: null },
+        pushChange: null,
         mirrorDirectory: { directory: root },
         mirrorDirectoryGrant: { directory: root, rootDev: String(info.dev), rootIno: String(info.ino) },
         fileReceipts: { ok: true, value: [] },
@@ -225,10 +227,42 @@ process.exitCode = result.status ?? 1;
     assert.fail('Desktop did not publish an indexed inventory change');
   };
   const added = join(root, 'Active/Watched.md');
-  await writeFile(added, '---\nstatus: active\ntitle: Before\n---\n# Watched\n');
+  const draft = '---\nstatus: active\ntitle: Before\n---\n# Watched\n\n## TODO\n\n- [ ] Check inventory\n\n## Notes\n\nPreserve this paragraph.\n';
+  await writeFile(added, draft);
   await observed();
-  assert.equal((await vaultInventory()).notes.find((note: any) => note.path === 'Active/Watched.md')?.properties.status, 'active');
-  await writeFile(added, '---\nstatus: active\ntitle: After\n---\n# Watched\n');
+  const indexed = (await vaultInventory()).notes.find((note: any) => note.path === 'Active/Watched.md');
+  assert.equal(indexed?.properties.status, 'active');
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const target = { vaultId: id, path: 'Active/Watched.md' };
+  const taskSection = { ...target, heading: 'TODO' };
+  const readSection = () => harness.behavior.callRpc('readNoteSection', taskSection, gtd) as Promise<{ text: string; hash: string }>;
+  const initialSection = await readSection();
+  const marked = draft.replace('[ ]', '[/]');
+  await writeFile(added, marked);
+  await observed();
+  assert.deepEqual((await vaultInventory()).notes.find((note: any) => note.path === target.path), indexed);
+  const changedSection = await readSection();
+  assert.notEqual(changedSection.hash, initialSection.hash);
+  assert.match(changedSection.text, /\[\/\] Check inventory/);
+
+  const operationId = randomUUID();
+  const write = { ...taskSection, expectedHash: changedSection.hash, operationId, text: '- [x] Check inventory\n' };
+  const saved = await harness.behavior.callRpc('writeNoteSection', write, gtd);
+  assert.deepEqual(saved, { operationId, outcome: 'saved_locally_pending_sync' });
+  const savedBody = await readFile(added, 'utf8');
+  assert.equal(savedBody, marked.replace('[/]', '[x]'));
+  const laterBody = savedBody.replace('[x]', '[ ]').replace('title: Before', 'title: After');
+  await writeFile(added, laterBody);
+  const receipt = await harness.behavior.callRpc('noteEvidence', { ...target, operationId, includeReceiptHash: true }, gtd);
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  assert.deepEqual(receipt, {
+    hash: digest(laterBody), properties: { status: 'active', title: 'After' }, receipt: 'saved_locally_pending_sync',
+    receiptHash: digest(savedBody), receiptPreviousHash: changedSection.hash,
+  });
+  const staleId = randomUUID();
+  assert.deepEqual(await harness.behavior.callRpc('writeNoteSection', { ...write, operationId: staleId }, gtd),
+    { operationId: staleId, outcome: 'not_saved', reason: 'changed' });
+  assert.equal(await readFile(added, 'utf8'), laterBody);
   await observed();
   assert.equal((await vaultInventory()).notes.find((note: any) => note.path === 'Active/Watched.md')?.properties.title, 'After');
   await rename(added, join(root, 'Elsewhere/Watched.md'));
