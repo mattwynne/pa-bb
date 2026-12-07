@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test, { type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
@@ -77,6 +77,8 @@ async function fixture(t: TestContext, options: {
   const temp = await mkdtemp(join(tmpdir(), 'gtd-cohort-'));
   const file = join(temp, 'state.db');
   let db = new Database(file);
+  db.pragma('journal_mode = WAL');
+  let openedFile = file;
   const notes = new Map([[project, initial], [area, `---\nid: ${areaId}\n---\n\n## Standard\n\nKeep clean.\n`],
     [context, '# Errands\n'], [marker, `---\ngtd-cohort-generation: ${generation}\n---\n`]]);
   const binding = (path: string) => ({ path, hash: hash(notes.get(path)!) });
@@ -106,7 +108,7 @@ async function fixture(t: TestContext, options: {
   };
   const calls: string[] = [];
   const controls = { phase: 'paused', corruptLinkSave: false, partial: false, conflict: false, legacyPending: false, stopAfterCommit: false, loseSaveReply: false,
-    dropSavePath: undefined as string | undefined,
+    dropSavePath: undefined as string | undefined, unavailableReceiptPath: undefined as string | undefined,
     beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
     beforeReplay: undefined as (() => void) | undefined, dropMove: false, loseMoveReply: false,
     refuseFields: false, refuseCreation: false, refuseReplay: false, automaticReactivation: false, hasCompanion: false,
@@ -204,6 +206,8 @@ async function fixture(t: TestContext, options: {
         if (text === undefined) throw new Error('missing fixture note');
         const previousHash = hash(text);
         if (method === 'noteEvidence') {
+          if (input.operationId && input.path === controls.unavailableReceiptPath)
+            throw new Error('sentinel-private unavailable receipt');
           if (controls.conflict && input.requireUnconflicted && [project, renamed].includes(input.path))
             throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'sentinel-private conflict' });
           const receipt = receipts.get(input.operationId);
@@ -309,7 +313,7 @@ async function fixture(t: TestContext, options: {
   const open = async (selected: boolean | string = true) => {
     await host.harness.lifecycle.dispose();
     db.close();
-    db = new Database(file);
+    db = new Database(openedFile, { fileMustExist: true });
     host = await makeHost(selected);
   };
   t.after(async () => { await host.harness.lifecycle.dispose(); db.close(); await rm(temp, { recursive: true, force: true }); });
@@ -331,6 +335,7 @@ async function fixture(t: TestContext, options: {
   const listed = () => cli('actions', 'list', '--kind', 'project', '--source', target.source, '--id', target.id, '--json')
     .then(row => row.value as { version: string; actions: { status: string; text: string; line: number }[] });
   return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox, attempts, moves, manifest, archivedThreads,
+    async restore(path: string) { openedFile = path; await open(); },
     get host() { return host; }, get db() { return db; } };
 }
 
@@ -365,6 +370,124 @@ test('cohort routes normal action reads and writes through SQLite and preserves 
   assert.equal(f.count('gtd_action_requests'), requests);
   const browse = await f.rpc('browseActions', null) as { actions: { id: string; text: string; areas: { id: string; title: string }[] }[] };
   assert.deepEqual(browse.actions.find(row => row.id === project)?.areas, [{ id: area, title: 'Studio' }]);
+});
+
+test('a fenced recovery copy settles only exact retained receipts and survives interrupted inspection', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal((await f.cli('cohort', 'rename')).code, 0);
+  const areaTarget = { kind: 'area', source: target.source, id: areaId };
+  const areaAction = { requestId: randomUUID(), target: areaTarget, text: 'Store the brushes' };
+  const input = { source: target.source, id: projectId, url: 'https://app.fastmail.com/mail/recovery',
+    title: 'Approved generated link', operationId: noteOperationId() };
+  const checkLink = () => f.rpc('inspectReviewCorrespondence', {
+    source: input.source, id: input.id, url: input.url, operationId: input.operationId,
+  }, f.inbox);
+  f.controls.dropSavePath = renamed;
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'uncertain');
+  f.controls.dropSavePath = area;
+  assert.equal(await f.rpc('addAction', areaAction, f.inbox), 'accepted');
+  await f.drain();
+  assert.equal(await f.rpc('mutationOutcome', { requestId: areaAction.requestId }, f.inbox), 'pending');
+  assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 2);
+
+  function tables(db: Database.Database) {
+    return Object.fromEntries(db.prepare<[], { name: string }>(
+      "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT IN ('sqlite_sequence', 'gtd_cohort_recovery') ORDER BY name"
+    ).all().map(({ name }) => [name, db.prepare('SELECT * FROM "' + name + '" ORDER BY rowid').all()]));
+  }
+  const checkpoint = tables(f.db);
+  const backup = (await f.cli('cohort', 'backup')).value as { path: string; generation: string };
+  t.after(() => rm(dirname(backup.path), { recursive: true, force: true }));
+  assert.equal((await stat(backup.path)).mode & 0o777, 0o600);
+  const copy = new Database(backup.path, { readonly: true, fileMustExist: true });
+  assert.deepEqual(tables(copy), checkpoint);
+  copy.close();
+
+  assert.equal(f.receipts.size, 0);
+  f.controls.dropSavePath = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal(f.receipts.size, 2);
+  const later = { requestId: randomUUID(), target, text: 'Accepted after the backup' };
+  assert.equal(await f.rpc('addAction', later, f.inbox), 'accepted');
+  await f.drain();
+  assert.equal(await f.rpc('mutationOutcome', { requestId: later.requestId }, f.inbox), 'applied');
+  assert.equal(await checkLink(), 'linked');
+  const notes = [...f.notes];
+  const writes = f.attempts.length;
+  const calls = f.calls.length;
+  await f.restore(backup.path);
+  assert.deepEqual((await f.cli('cohort', 'recovery-status')).value, {
+    recovery: backup.generation, state: 'fenced', checkpointPresent: true, pending: true,
+  });
+  assert.deepEqual(f.host.harness.inspection.registrations.schedules, []);
+  assert.equal(f.calls.length, calls);
+  await assert.rejects(f.rpc('addAction', later, f.inbox));
+  await assert.rejects(f.rpc('mutationOutcome', { requestId: later.requestId }, f.inbox));
+  await assert.rejects(f.rpc('mutationOutcome', { requestId: areaAction.requestId }, f.inbox));
+  await assert.rejects(checkLink());
+  await assert.rejects(f.tool('gtd_list_actions', target));
+  assert.equal(f.calls.length, calls);
+
+  f.controls.unavailableReceiptPath = area;
+  const inspect = async () => (await f.cli('cohort', 'recover')).value;
+  const interrupted = await inspect();
+  assert.equal(interrupted.project, 'receipt_checked');
+  assert.equal(interrupted.area, 'unavailable');
+  assert.equal(interrupted.vault, 'newer_or_unconfirmed_revision');
+  const logs = JSON.stringify(f.host.harness.inspection.logEntries);
+  assert.match(logs, /GTD cohort_recovery area unavailable/);
+  assert.doesNotMatch(logs, /sentinel-private|Approved generated link/);
+  assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 1);
+  await f.open();
+  f.controls.unavailableReceiptPath = undefined;
+  const resumed = await inspect();
+  assert.equal(resumed.project, 'settled');
+  assert.equal(resumed.area, 'receipt_checked');
+  assert.equal(resumed.vault, 'newer_or_unconfirmed_revision');
+  assert.equal(resumed.legacy, 'unknown_request_ids_held');
+  assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 0);
+  assert.equal(f.db.prepare('SELECT 1 FROM gtd_mutations WHERE request_id = ?').get(later.requestId), undefined);
+  const settled = tables(f.db);
+  assert.equal((await inspect()).area, 'settled');
+  assert.deepEqual(tables(f.db), settled);
+  assert.deepEqual([...f.notes], notes);
+  assert.equal(f.attempts.length, writes);
+  await assert.rejects(checkLink());
+  await assert.rejects(f.open(false), /manifest is required/u);
+});
+
+test('matching pre-save bytes without a retained receipt never permit replay from recovery', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  await f.cli('cohort', 'sync');
+  f.controls.dropSavePath = project;
+  const input = { source: target.source, id: projectId, url: 'https://app.fastmail.com/mail/missing-receipt',
+    title: 'Unconfirmed generated link', operationId: noteOperationId() };
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as { state: string }).state, 'uncertain');
+  const { path } = (await f.cli('cohort', 'backup')).value;
+  t.after(() => rm(dirname(path), { recursive: true, force: true }));
+  f.controls.dropSavePath = undefined;
+  const writes = f.attempts.length;
+  await f.restore(path);
+  for (const vaultState of ['checkpoint_revisions_match', 'newer_or_unconfirmed_revision']) {
+    const evidence = (await f.cli('cohort', 'recover')).value;
+    assert.equal(evidence.project, 'missing_receipt');
+    assert.equal(evidence.vault, vaultState);
+    assert.equal(evidence.legacy, 'unknown_request_ids_held');
+    await assert.rejects(f.rpc('inspectReviewCorrespondence', {
+      source: input.source, id: input.id, url: input.url, operationId: input.operationId,
+    }, f.inbox));
+    await f.open();
+    if (vaultState === 'checkpoint_revisions_match') {
+      // Even identical projected bytes do not establish who saved them.
+      f.notes.set(project, fixtureLinkEdit(f.notes.get(project)!, 'addSectionLink', {
+        ...input, heading: 'Active conversations',
+      }));
+    }
+  }
+  assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 1);
+  assert.equal(f.receipts.size, 0);
+  assert.equal(f.attempts.length, writes);
 });
 
 test('reopens a save that never reached Obsidian and submits the exact persisted attempt for checked replay', async t => {
@@ -1090,6 +1213,19 @@ test('project creation and bio keep independent delivery evidence across restart
   const ordinary = await f.tool('gtd_create_project_in_area', { source: target.source, id: area, name: 'Mix colors' });
   assert.equal(ordinary.state, 'created');
   assert.match(ordinary.operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-7/u);
+
+  const reviewedBio = 'A painter and workshop instructor.';
+  const saves = f.attempts.length;
+  const approval = f.tool('gtd_draft_person_bio', ref);
+  for (let retry = 0; retry < 100 && !f.host.harness.inspection.pendingInteractions.length; retry++)
+    await new Promise(resolve => setTimeout(resolve, 5));
+  const [form] = f.host.harness.inspection.pendingInteractions;
+  assert.ok(form, 'Expected the owned bio approval form');
+  assert.equal(f.attempts.length, saves);
+  f.host.harness.behavior.submitInteraction(form.id, reviewedBio);
+  assert.equal((await approval).outcome, 'saved_locally_pending_sync');
+  assert.equal(f.attempts.length, saves + 1);
+  assert.equal((await f.rpc('readPerson', ref) as { bio: string }).bio, reviewedBio);
 });
 
 function restorePreFixBioState(f: Awaited<ReturnType<typeof fixture>>, operationId: string, bio: string) {

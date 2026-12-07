@@ -87,6 +87,9 @@ interface ActionCohort {
   status(): { generation: string; source: string; projectId: string; areaId: string; path: string;
     observation: number; active: boolean; pending: boolean; hold: HoldReason | null };
   sync(signal: AbortSignal): Promise<'ready' | HoldReason>;
+  inspectRecovery(signal: AbortSignal): Promise<{
+    project: string; area: string; vault: string; legacy: string;
+  }>;
   rename(signal: AbortSignal): Promise<boolean>;
 }
 
@@ -102,7 +105,7 @@ function matchesLinkIntent(request: LinkRequest, command: ConversationCommand) {
 }
 
 export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScope>, manifest: string | undefined,
-  legacyPending: (scope: string, vault: string) => boolean): ActionCohort | undefined {
+  legacyPending: (scope: string, vault: string) => boolean, recovering = false): ActionCohort | undefined {
   const db = bb.storage.database();
   if (manifest === undefined) {
     // A restart without the reviewed manifest cannot reactivate a legacy writer.
@@ -114,7 +117,16 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   try { parsed = cohortManifest.parse(JSON.parse(manifest)); }
   catch { throw new Error('Invalid GTD disposable cohort manifest.'); }
 
-  const vault = cohortVault(bb.sdk, parsed, selected);
+  const evidenceMethods = new Set(['gtdCohortIdentity', 'vaultInventory', 'noteEvidence', 'readNoteSection', 'readSectionLinks']);
+  const sdk: BbPluginApi['sdk'] = recovering ? Object.create(bb.sdk, {
+    plugins: { value: {
+      callRpc: (input: Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]) => {
+        if (input.pluginId !== 'obsidian' || !evidenceMethods.has(input.method)) throw new CohortHold('scope');
+        return bb.sdk.plugins.callRpc(input);
+      },
+    } },
+  }) : bb.sdk;
+  const vault = cohortVault(sdk, parsed, selected);
   const { project, generation } = parsed;
   const persistence = cohortStore(db, parsed);
   const { request: find, projectState, transaction } = persistence;
@@ -129,7 +141,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   const baselineProject = (state: State) => state.baseline?.project;
 
   const app = actionApplication(persistence.actions, randomUUID);
-  if (catalog && !currentProject()) {
+  if (catalog && !currentProject() && !recovering) {
     const previous = projectState().inventory;
     if (previous) transaction(() => {
       const { id, title, status, areaIds, deferUntil } = previous.project;
@@ -137,7 +149,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       catalog.put('area', previous.area.id, 'checked_checkpoint', 'checkpoint', { title: previous.area.title });
     }).immediate();
   }
-  if (catalog) {
+  if (catalog && !recovering) {
     // The previous checkpoint could retain a refused proposal. A later
     // delivery or an observation confirming that same bio takes precedence.
     const checkpoint = projectState().references?.people;
@@ -332,9 +344,10 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       })();
     }
 
-    async function confirmAttempt(state: State, signal: AbortSignal, recover = false) {
+    async function confirmAttempt(state: State, signal: AbortSignal, recover = false,
+      verifiedReceipt?: Awaited<ReturnType<typeof vault.receipt>>) {
       const attempt = state.attempt!;
-      let receipt = await vault.receipt(state.path, attempt.operationId, signal, kind);
+      let receipt = verifiedReceipt ?? await vault.receipt(state.path, attempt.operationId, signal, kind);
       if (recover && receipt.receipt === null) {
         const observed = await inspect(projectState().path, signal, kind);
         if (observed.hash !== attempt.expectedHash) throw new CohortHold('receipt');
@@ -387,6 +400,31 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         } else if (attempt.delivery !== 'project_fields') ledger.settle('applied');
         put({ ...state, attempt: undefined, baseline, roleTable, conversations });
       })();
+    }
+
+    async function inspectRecovery(signal: AbortSignal) {
+      const state = get();
+      const request = ledger.pending();
+      const attempt = state.attempt;
+      if (state.move) return 'move_held';
+      if (!attempt) return request ? 'unprepared_held' : 'settled';
+      if (!state.baseline || !request || request.save_id !== attempt.operationId ||
+          state.baseline.hash !== attempt.expectedHash ||
+          !(attempt.delivery === 'actions' && isAction(request) ||
+            attempt.delivery === 'links' && request.id.startsWith('correspondence:') && attempt.projection))
+        return 'unsupported_attempt';
+      const receipt = await vault.receipt(state.path, attempt.operationId, signal, kind);
+      if (receipt.receipt === null) return 'missing_receipt';
+      const outcome = checkedSaveOutcome(attempt.expectedHash, receipt);
+      if (outcome.state !== 'saved') return 'unconfirmed_receipt';
+      if (attempt.delivery === 'actions') {
+        const checked = await inspect(projectState().path, signal, kind);
+        if (checked.hash !== outcome.hash || checked.text.trim() !== attempt.text.trim())
+          return 'action_revision_held';
+      }
+      signal.throwIfAborted();
+      await confirmAttempt(state, signal, false, receipt);
+      return ledger.pending() ? 'pending' : 'receipt_checked';
     }
 
     async function confirmMove(state: State, signal: AbortSignal, recover = false) {
@@ -769,7 +807,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         const people = references.people!;
         put({ ...state, references: { ...references, people: { ...people, [person]: { ...people[person], bio } },
           revisions: references.revisions.map(row => row.id === person ? { ...row, hash } : row) } });
-      }, trySync, change, rename, next, rolesView, changeRelationships,
+      }, trySync, change, rename, next, rolesView, changeRelationships, inspectRecovery,
       correspondenceSnapshot, inspectCorrespondence, changeCorrespondence, saveAreaStandard,
       completionVersion: () => digestSection(view().text),
       async read(signal: AbortSignal) {
@@ -841,6 +879,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   }
 
   async function syncAll(signal: AbortSignal) {
+    if (recovering) throw new CohortHold('scope');
     const activeBefore = isActive();
     const activation = await activate(signal);
     if (activation !== 'ready') return activation;
@@ -965,7 +1004,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
   const stop = new AbortController();
   bb.onDispose(async () => { closing = true; stop.abort(); await active; });
-  bb.background.schedule('sync-disposable-action-cohort', '* * * * *', () =>
+  if (!recovering) bb.background.schedule('sync-disposable-action-cohort', '* * * * *', () =>
     serialize(() => syncAll(AbortSignal.any([stop.signal, AbortSignal.timeout(30000)]))).then(() => {}));
 
   return {
@@ -1256,6 +1295,34 @@ ${relationshipTable}
     status: () => ({ generation, source: parsed.vaultId, projectId: project.id, path: projectState().path, areaId: parsed.area.id,
       observation: projectState().observation, active: isActive(), pending: persistence.pending() || pendingBios().length > 0 || liveCreations().some(row => row.state === 'pending'), hold: currentHold() ?? null }),
     sync: (signal: AbortSignal) => serialize(() => syncAll(signal)),
+    inspectRecovery: callerSignal => serialize(async () => {
+      if (!recovering || !areaOwner || !isActive()) throw new CohortHold('scope');
+      const signal = AbortSignal.any([callerSignal, stop.signal]);
+      const check = async (surface: 'project' | 'area' | 'vault', run: () => Promise<string>) => {
+        try { return await run(); }
+        catch (error) {
+          const reason = error instanceof CohortHold ? error.reason : 'unavailable';
+          bb.log.warn(`GTD cohort_recovery ${surface} ${reason}`);
+          return reason;
+        }
+      };
+      const project = await check('project', () => projectOwner.inspectRecovery(signal));
+      const area = await check('area', () => areaOwner.inspectRecovery(signal));
+      const vaultState = await check('vault', async () => {
+        const current = projectState();
+        if (current.move || pendingBios().length || liveCreations().length) return 'catalog_evidence_held';
+        const projectNote = await inspect(current.path, signal);
+        const areaNote = await inspect(current.path, signal, 'area');
+        if (projectNote.hash !== areaNote.projectHash || projectNote.areaHash !== areaNote.hash ||
+            !isDeepStrictEqual(projectNote.references.revisions, areaNote.references.revisions))
+          return 'observation_changed';
+        if (projectNote.hash !== current.baseline?.hash || areaNote.hash !== areaOwner.get().baseline?.hash ||
+            !isDeepStrictEqual(projectNote.references.revisions, current.references?.revisions))
+          return 'newer_or_unconfirmed_revision';
+        return 'checkpoint_revisions_match';
+      });
+      return { project, area, vault: vaultState, legacy: 'unknown_request_ids_held' };
+    }),
     rename: signal => serialize(async () => {
       if (await activate(signal) !== 'ready') return false;
       if (areaOwner?.get().attempt) return false;

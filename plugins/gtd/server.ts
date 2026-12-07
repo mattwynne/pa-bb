@@ -1,6 +1,7 @@
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
+import { backupCohort, recoveryGeneration, recoveryManifest } from './adapters/cohort-backup.ts';
 import { previewObsidianShadow, type ShadowScope } from './adapters/obsidian-shadow.ts';
 import { shadowStore } from './adapters/shadow-sqlite.ts';
 import { rehearseCutover } from './adapters/cutover-manifest.ts';
@@ -79,12 +80,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   chooseEmoji?: (title: string, signal: AbortSignal) => Promise<string>; avatarFetch?: typeof fetch;
   publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
   askActionThreadTitle?: typeof askGtdHelper; cohortManifest?: string }, reactivationClock = Date.now) {
+  const db = bb.storage.database();
+  const recovery = recoveryGeneration(db);
+  const manifest = dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT;
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
-  try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
-  // BB only honours a saved select value that is still offered. Keep offering
-  // the vaults from the last complete discovery while Obsidian is unavailable,
-  // so a brief outage at startup doesn't make the saved vault look unset.
-  choices = await rememberedVaults(bb.storage.kv, choices, () => bb.log.warn('GTD sources unknown'));
+  if (recovery) {
+    const { vaultId, root } = recoveryManifest(db);
+    choices.vaults = [{ id: vaultId, root, selection: root ? vaultId + '/' + root : vaultId, name: 'Reviewed recovery vault' }];
+  } else {
+    try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
+    // Keep the saved select value available during a discovery outage.
+    choices = await rememberedVaults(bb.storage.kv, choices, () => bb.log.warn('GTD sources unknown'));
+  }
   const labels = Object.fromEntries(choices.vaults.map(v => [v.selection, choices.vaults.filter(other => other.name === v.name).length > 1 ? `${v.name} — ${v.id}/${v.root}` : v.name]));
   const settings = bb.settings.define({
     backend: { type: 'select', label: 'Backend', description: 'Read projects and Areas from your vault. First connect your vault in Obsidian settings.', options: ['obsidian'], experimental_optionLabels: { obsidian: 'Obsidian' }, default: 'obsidian' },
@@ -95,13 +102,27 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
     braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
   });
+  if (recovery) {
+    const cohort = actionCohort(bb, () => settings.get(), manifest, () => true, true)!;
+    bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect a fenced GTD recovery copy', commands: {
+      'cohort recovery-status': cliCommand({ summary: 'Read the recovery fence without contacting the vault', async run() {
+        const { active, pending } = cohort.status();
+        return { exitCode: 0, stdout: JSON.stringify({ recovery, state: 'fenced', checkpointPresent: active, pending }) };
+      } }),
+      'cohort recover': cliCommand({ summary: 'Check the vault and settle exact retained receipts in the recovery copy', async run(_, context) {
+        const evidence = await cohort.inspectRecovery(context.signal ?? AbortSignal.timeout(30000));
+        return { exitCode: 0, stdout: JSON.stringify({ recovery, state: 'fenced', ...evidence }) };
+      } }),
+    } }));
+    return;
+  }
   const diagnose = (stage: 'list' | 'areas' | 'sources' | 'standard_read' | 'standard_save' | 'watch' | 'next_action_read' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_recovery' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
     const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
       'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
     bb.log.warn(`GTD ${stage} ${safe}`);
   };
   type Config = Awaited<ReturnType<typeof settings.get>>;
-  const cohort = actionCohort(bb, () => settings.get(), dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT,
+  const cohort = actionCohort(bb, () => settings.get(), manifest,
     (scope, vault) => {
       const evidence = mutationQueue.cutoverEvidence('', vault, scope);
       return evidence.pending > 0 || evidence.unresolved > 0;
@@ -1909,6 +1930,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     ...actionCommands(actionPorts),
     ...(cohort && {
+      ...(cohort.manifest.ownedInventory && {
+        'cohort backup': cliCommand({ summary: 'Create a fenced SQLite backup for the generated cohort', async run() {
+          if (!cohort.matchesSelection(await settings.get()) || !cohort.status().active)
+            throw new PluginCliError('Select and activate the reviewed cohort before taking a backup.', { code: 'invalid_input' });
+          try {
+            return { exitCode: 0, stdout: JSON.stringify(await backupCohort(db)) };
+          } catch {
+            bb.log.warn('GTD cohort_backup unavailable');
+            throw new PluginCliError('The fenced cohort backup could not be published.', { code: 'unavailable' });
+          }
+        } }),
+      }),
       'cohort review': cliCommand({ summary: 'Read the reviewed disposable cohort bindings and sync status', async run() {
         return { exitCode: 0, stdout: JSON.stringify({ manifest: cohort.manifest, ...cohort.status() }) };
       } }),
