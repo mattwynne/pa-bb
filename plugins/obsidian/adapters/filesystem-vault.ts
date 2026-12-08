@@ -4,7 +4,7 @@ import { readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import timers from 'node:timers/promises';
 import { VaultError, WriteCheckBusy } from '../core/ports.ts';
-import type { AttachmentWrite, Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
+import type { AttachmentWrite, AvatarDelivery, AvatarDeliveryEvidence, AvatarSaveEvidence, Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
 import { digest, equivalent, identity, LocalNotes, validateNotePath, validateRelativePath } from './local-notes.ts';
 import type { DirectoryGrant } from './local-notes.ts';
 import { fileIdentity, LocalReceipts } from './local-receipts.ts';
@@ -38,6 +38,7 @@ const outcome = (row: LocalReceipt) => row.outcome === 'uncertain' ? 'unresolved
   row.outcome === 'not_saved' || row.outcome === 'not_moved' ? 'not_applied' : 'applied';
 const notApplied = (row: LocalReceipt): LocalReceipt => row.kind === 'move' ? { ...row, outcome: 'not_moved' } : { ...row, outcome: 'not_saved' };
 const statWitness = (info: Stats) => [info.dev, info.ino, info.birthtimeMs, info.mtimeMs, info.ctimeMs, info.nlink];
+const observationIdentity = (info: Stats) => digest(JSON.stringify(statWitness(info)));
 const matchesVersion = (info: Stats, expected: FileIdentity & { birthtime?: number }) =>
   identity(info, expected) && info.birthtimeMs === expected.birthtime;
 
@@ -249,6 +250,68 @@ export class FilesystemVault {
       if (!equivalent(observed, await this.files.observeBytes(root, path))) throw new VaultError('conflict');
       return observed.bytes;
     }, signal);
+  }
+
+  private async avatarScope(input: AvatarDelivery, grant: DirectoryGrant) {
+    const root = await this.files.desktopRoot(grant, input.root);
+    return digest(JSON.stringify([input.mirrorId, input.root, String(root.dev), String(root.ino)]));
+  }
+
+  private async avatarReceipt(input: AvatarDelivery, root: FileIdentity, path: string, physical: string,
+    operationId: string, live: { hash: string; info: Stats } | null): Promise<AvatarSaveEvidence> {
+    const entry = this.ledger.get(operationId);
+    if (!entry) return { state: 'absent' };
+    const row = entry.row;
+    if (row.kind !== 'save' || row.mirrorId !== input.mirrorId || !identity(row.root, root) ||
+        row.path !== path || (row.physicalPath ?? row.path) !== physical)
+      return { state: 'contradictory' };
+    const settled = await this.reconcile(entry, input.revision) as Save;
+    return { state: 'recorded', receipt: this.saveReceipt(settled),
+      liveVersion: !!live && settled.hash === live.hash && matchesVersion(live.info, { ...settled.inode, birthtime: settled.birthtime }) };
+  }
+
+  avatarDeliveryEvidence(input: AvatarDelivery, signal?: AbortSignal): Promise<AvatarDeliveryEvidence> {
+    const { mirrorId, revision, path, operationId, attachmentPath, attachmentOperationId } = input;
+    return this.ledger.run(async () => {
+      const grant = await this.grant(mirrorId, revision, signal);
+      const { directory } = grant;
+      const fingerprint = await this.avatarScope(input, grant);
+      const root = await this.files.rootIdentity(directory);
+      const physicalPath = await this.files.resolveNotePath(directory, path);
+      const note = await this.files.observe(directory, physicalPath);
+      const file = await this.files.observeBytes(directory, attachmentPath);
+      if (!note) throw new VaultError('conflict');
+      const noteReceipt = await this.avatarReceipt(input, root, path, physicalPath, operationId, note);
+      const attachmentReceipt = await this.avatarReceipt(input, root, attachmentPath, attachmentPath, attachmentOperationId, file);
+      if (attachmentReceipt.state === 'absent') this.ledger.assertFree(mirrorId, [attachmentPath]);
+      const latest = await this.grant(mirrorId, revision, signal);
+      if (latest.directory !== directory || latest.rootDev !== grant.rootDev || latest.rootIno !== grant.rootIno ||
+          await this.avatarScope(input, latest) !== fingerprint || !identity(root, await this.files.rootIdentity(directory)))
+        throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+      await this.clearPath(directory, physicalPath);
+      await this.clearPath(directory, attachmentPath, true);
+      if (physicalPath !== await this.files.resolveNotePath(directory, path) ||
+          !equivalent(note, await this.files.observe(directory, physicalPath)) ||
+          !equivalent(file, await this.files.observeBytes(directory, attachmentPath))) throw new VaultError('conflict');
+      return { fingerprint, note: { text: note.text, hash: note.hash, identity: observationIdentity(note.info), physicalPath, receipt: noteReceipt },
+        attachment: { file: file && { hash: file.hash, byteLength: file.bytes.length, identity: observationIdentity(file.info) }, receipt: attachmentReceipt } };
+    }, signal);
+  }
+
+  resumeAvatarNote(input: Parameters<NonNullable<VaultFiles['resumeAvatarNote']>>[0], signal?: AbortSignal) {
+    const { mirrorId, revision, path, operationId, attachmentPath, expectedHash, text } = input;
+    return this.commitContent({ mirrorId, revision, path, operationId, expectedHash, kind: 'replace' }, text, signal, undefined,
+      async (directory, physical, current) => {
+        const grant = await this.grant(mirrorId, revision, signal);
+        if (grant.directory !== directory || await this.avatarScope(input, grant) !== input.fingerprint)
+          throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+        this.ledger.assertFree(mirrorId, [attachmentPath]);
+        const file = await this.files.observeBytes(directory, attachmentPath);
+        await this.clearPath(directory, attachmentPath, true);
+        if (physical !== input.notePhysicalPath || !current || observationIdentity(current.info) !== input.noteIdentity ||
+            !file || file.hash !== input.attachmentHash || observationIdentity(file.info) !== input.attachmentIdentity)
+          throw new VaultError('conflict');
+      });
   }
 
   private async conflict(root: string, { mirrorId, path }: Target, manual: boolean) {
@@ -482,7 +545,8 @@ export class FilesystemVault {
   }
 
   private async commitContent(input: Target & { operationId: string; expectedHash: string | null; expectedNoteIdentity?: string; kind: 'create' | 'replace' }, content: string | Buffer,
-    signal?: AbortSignal, desktop?: (before: () => Promise<void>) => Promise<unknown>) {
+    signal?: AbortSignal, desktop?: (before: () => Promise<void>) => Promise<unknown>,
+    verifyDependency?: (root: string, physical: string, previous: { hash: string; info: Stats } | null) => Promise<void>) {
     const { mirrorId, path, operationId, expectedHash, expectedNoteIdentity } = input;
     const binary = typeof content !== 'string';
     const target = binary ? { ...input, attachment: true as const } : input;
@@ -496,6 +560,7 @@ export class FilesystemVault {
         await check();
         if (replacing && await this.files.resolveNotePath(root, path) !== physical) throw new VaultError('conflict');
         await this.clearPath(root, physical, binary);
+        await verifyDependency?.(root, physical, current);
       };
       await this.clearPath(root, physical, binary);
       const base = { kind: 'save' as const, mirrorId, path, ...(physical !== path ? { physicalPath: physical } : {}),

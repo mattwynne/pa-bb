@@ -94,10 +94,15 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
   });
   await storage.kv.set('connected-vaults', { revision: 7, vaultIds: ['one'], pending: [] });
   const start = (hostApi: BbPluginApi) => plugin({ ...hostApi, sdk });
+  let active = harness;
+  const restart = async () => {
+    active = (await active.lifecycle.reload(start)).harness;
+    return active;
+  };
   await start(bb);
   db.exec(`CREATE TEMP TRIGGER synthetic_fail_terminal BEFORE INSERT ON obsidian_receipt_events
     WHEN NEW.event = 'terminal' BEGIN SELECT synthetic_receipt_failure(); END`);
-  t.after(async () => { await harness.lifecycle.dispose(); await rm(owner, { recursive: true, force: true }); });
+  t.after(async () => { await active.lifecycle.dispose(); await rm(owner, { recursive: true, force: true }); });
   const tool = async (name: string, input: unknown, expectedError?: string) => {
     const r = await harness.behavior.callAgentTool(`obsidian_${name}`, input, { threadId: 'reader' });
     assert.ok(typeof r !== 'string');
@@ -109,7 +114,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
     } else assert.equal(r.isError, undefined, JSON.stringify(result));
     return result;
   };
-  return { ...host, tool, calls, controls, state, owner, directory, legacyReceipts };
+  return { ...host, tool, calls, controls, state, owner, directory, legacyReceipts, restart };
 }
 const target = { vaultId: 'one', path: 'Notes/Agenda: July.md' };
 
@@ -913,6 +918,173 @@ test('GTD avatar publication preserves existing notes and binaries, supports exa
     assert.equal(nativeRendered, true, 'Obsidian reading view loaded the stored image');
   }
   assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /synthetic sentinel|sentinel-private/);
+});
+
+test('checked avatar evidence recovers exact operations across reload and resumes only the unfinished note', async t => {
+  const f = await fixture(t);
+  const person = { vaultId: 'one', root: 'Synthetic', path: 'Synthetic/People/Avery.md' };
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  let host = f.harness;
+  const call = (method: string, input: unknown) => host.behavior.callRpc(method, input, caller) as Promise<any>;
+  const path = join(f.directory, person.path);
+  await mkdir(join(f.directory, 'Synthetic/.obsidian'), { recursive: true });
+  await mkdir(join(f.directory, 'Synthetic/People'));
+  const before = '# Avery\n\n## Bio\n\nSynthetic bio\n';
+  await writeFile(path, before);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtgAAAAASUVORK5CYII=', 'base64');
+  const change = { ...person, expectedHash: hash(before), base64: png.toString('base64'),
+    source: 'https://example.org/sentinel-private-avatar', operationId: noteOperationId(), attachmentOperationId: noteOperationId() };
+  await assert.rejects(host.behavior.callRpc('personAvatarEvidence', change), { code: 'forbidden' });
+  const preview = await call('personAvatarEvidence', change);
+  const { fingerprint, note, attachment } = preview;
+  const savedRevision = note.projectedRevision;
+  const checked = { ...change, savedRevision };
+  const resume = { ...checked, fingerprint, noteIdentity: note.identity, notePhysicalPath: note.physicalPath };
+  const evidence = () => call('personAvatarEvidence', checked);
+  const attachmentFile = join(f.directory, attachment.path);
+  const digest = createHash('sha256').update(png).digest('hex');
+  assert.equal(preview.provider, 'obsidian_local_ledger');
+  assert.equal((await call('gtdOwnershipScope', { vaultId: person.vaultId, root: person.root })).fingerprint, fingerprint);
+  assert.deepEqual(attachment, { operationId: change.attachmentOperationId, path: `Synthetic/People/avatar-${digest}.png`,
+    filename: `avatar-${digest}.png`, digest, byteLength: png.length, mime: 'image/png', observation: 'missing', proof: { state: 'absent' } });
+  assert.equal(note.path, person.path);
+  assert.equal(note.currentRevision, change.expectedHash);
+  assert.deepEqual(note.proof, { state: 'absent' });
+  assert.match(savedRevision, /^[a-f0-9]{64}$/);
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+
+  f.controls.failFinish = true;
+  assert.equal((await call('savePersonAvatar', change)).outcome, 'uncertain');
+  assert.equal((await evidence()).attachment.proof.receipt.outcome, 'uncertain');
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+  assert.equal(await readFile(path, 'utf8'), before);
+  f.controls.failFinish = false;
+  host = await f.restart();
+  const partial = await evidence();
+  assert.deepEqual(partial.attachment.proof, { state: 'recorded', liveVersion: true, receipt: {
+    operationId: change.attachmentOperationId, mirrorId: 'one', path: attachment.path, previousHash: null, hash: digest,
+    at: partial.attachment.proof.receipt.at, outcome: 'saved_locally_pending_sync',
+  } });
+  assert.deepEqual(partial.note.proof, { state: 'absent' });
+  assert.deepEqual(await call('personAvatarEvidence', { ...checked, operationId: change.attachmentOperationId,
+    attachmentOperationId: change.operationId }).then(({ note, attachment }) => [note.proof, attachment.proof]),
+  [{ state: 'contradictory' }, { state: 'absent' }]);
+
+  // A legacy receipt for the proposed note ID, even at a different path, blocks replay.
+  f.legacyReceipts.push({ ...f.legacyReceipts[0]!, operationId: change.operationId });
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+  f.legacyReceipts.pop();
+  await rename(attachmentFile, attachmentFile + '.moved');
+  assert.equal((await evidence()).attachment.observation, 'missing');
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+  await writeFile(attachmentFile, png);
+  assert.equal((await evidence()).attachment.proof.liveVersion, false);
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+  await rename(attachmentFile + '.moved', attachmentFile);
+  assert.equal(await readFile(path, 'utf8'), before);
+
+  // Discard the reply and edit the note before checking the original save.
+  await call('resumePersonAvatarNote', resume);
+  const saved = await readFile(path, 'utf8');
+  assert.equal(hash(saved), savedRevision);
+  if (process.env.PA_OBSIDIAN_TEST_DESKTOP && process.env.PA_OBSIDIAN_TEST_CLI) {
+    const runner = new DesktopLinks({ desktop: process.env.PA_OBSIDIAN_TEST_DESKTOP,
+      cli: process.env.PA_OBSIDIAN_TEST_CLI }, () => {});
+    t.after(() => runner.stop());
+    const target = { id: 'avatar-evidence', directory: join(f.directory, person.root), identity: 'avatar-evidence' };
+    await runner.run(target, { kind: 'start' }, async () => {});
+    const reply = await runner.run(target, { kind: 'eval', code: `(async () => {
+      const note = app.vault.getAbstractFileByPath('People/Avery.md');
+      const file = app.vault.getAbstractFileByPath(${JSON.stringify('People/' + attachment.filename)});
+      const text = await app.vault.read(note);
+      const bytes = new Uint8Array(await app.vault.readBinary(file));
+      return { embed: text.includes(${JSON.stringify(`![Avatar](<./${attachment.filename}>)`)}), bytes: Array.from(bytes) };
+    })()` }, async () => {}) as { value: { embed: boolean; bytes: number[] } };
+    assert.equal(reply.value.embed, true);
+    assert.deepEqual(Buffer.from(reply.value.bytes), png);
+  }
+  const edited = saved + '\nHuman edit\n';
+  await writeFile(path, edited);
+  host = await f.restart();
+  const recovered = await evidence();
+  assert.equal(recovered.note.currentRevision, hash(edited));
+  assert.equal(recovered.note.projectedRevision, undefined);
+  assert.deepEqual(recovered.note.proof, { state: 'recorded', liveVersion: false, receipt: {
+    operationId: change.operationId, mirrorId: 'one', path: person.path, previousHash: change.expectedHash, hash: savedRevision,
+    at: recovered.note.proof.receipt.at, outcome: 'saved_locally_pending_sync',
+  } });
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'saved_locally_pending_sync');
+  assert.equal(await readFile(path, 'utf8'), edited);
+  assert.equal((await call('personAvatarEvidence', { ...checked, savedRevision: hash('other save') })).note.proof.state, 'contradictory');
+
+  await writeFile(attachmentFile, 'sentinel-private-changed-bytes');
+  assert.equal((await evidence()).attachment.observation, 'changed');
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+  assert.equal(await readFile(path, 'utf8'), edited);
+  assert.doesNotMatch(JSON.stringify(host.inspection.logEntries), /sentinel-private/);
+});
+
+test('checked avatar evidence separates a reviewed existing file from a receipt and holds a sealed note failure', async t => {
+  const f = await fixture(t);
+  const person = { vaultId: 'one', root: '', path: 'People/Avery.md' };
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const call = (method: string, input: unknown) => f.harness.behavior.callRpc(method, input, caller) as Promise<any>;
+  await mkdir(join(f.directory, '.obsidian'));
+  await mkdir(join(f.directory, 'People'));
+  const path = join(f.directory, person.path);
+  const before = '# Avery\n';
+  await writeFile(path, before);
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  const change = { ...person, expectedHash: hash(before), base64: gif.toString('base64'),
+    operationId: noteOperationId(), attachmentOperationId: noteOperationId() };
+  const read = () => call('personAvatarEvidence', change);
+  const { attachment } = await read();
+  const file = join(f.directory, attachment.path);
+  await writeFile(file, 'collision');
+  assert.equal((await read()).attachment.observation, 'changed');
+  assert.equal((await call('savePersonAvatar', change)).reason, 'attachment_conflict');
+  await writeFile(file, gif);
+  const preview = await read();
+  const resume = { ...change, savedRevision: preview.note.projectedRevision, fingerprint: preview.fingerprint,
+    noteIdentity: preview.note.identity, notePhysicalPath: preview.note.physicalPath };
+  assert.equal(preview.attachment.observation, 'matching');
+  assert.deepEqual(preview.attachment.proof, { state: 'absent' });
+  assert.equal((await call('resumePersonAvatarNote', resume)).outcome, 'uncertain');
+  assert.equal((await call('resumePersonAvatarNote', { ...resume, preexistingAttachmentIdentity: hash('other file') })).outcome, 'uncertain');
+
+  const db = f.bb.storage.database();
+  // Fail before dispatch and retain the terminal nonpublication receipt.
+  db.exec(`CREATE TEMP TRIGGER synthetic_fail_dispatch BEFORE INSERT ON obsidian_receipt_events
+    WHEN NEW.event = 'dispatch' BEGIN SELECT RAISE(ABORT, 'sentinel-private-dispatch'); END`);
+  const reviewed = { ...resume, preexistingAttachmentIdentity: preview.attachment.identity };
+  assert.equal((await call('resumePersonAvatarNote', reviewed)).outcome, 'uncertain');
+  db.exec('DROP TRIGGER synthetic_fail_dispatch');
+  const failed = await read();
+  assert.equal(failed.note.proof.receipt.operationId, change.operationId);
+  assert.equal(failed.note.proof.receipt.outcome, 'not_saved');
+  assert.deepEqual(failed.attachment.proof, { state: 'absent' });
+  assert.equal((await call('resumePersonAvatarNote', reviewed)).outcome, 'not_saved');
+  assert.equal(await readFile(path, 'utf8'), before);
+  assert.deepEqual(await readFile(file), gif);
+
+  // When the note reached disk without a terminal receipt, a later edit
+  // prevents reconstructing publication from current bytes.
+  const fresh = { ...reviewed, operationId: noteOperationId(), attachmentOperationId: noteOperationId() };
+  f.controls.failFinish = true;
+  assert.equal((await call('resumePersonAvatarNote', fresh)).outcome, 'uncertain');
+  const published = await readFile(path, 'utf8');
+  assert.equal(hash(published), fresh.savedRevision);
+  const human = published + '\nIndependent change\n';
+  await writeFile(path, human);
+  f.controls.failFinish = false;
+  const unsettled = await call('personAvatarEvidence', { ...change, operationId: fresh.operationId,
+    attachmentOperationId: fresh.attachmentOperationId });
+  assert.equal(unsettled.note.proof.receipt.outcome, 'uncertain');
+  assert.equal(unsettled.note.proof.receipt.operationId, fresh.operationId);
+  assert.deepEqual(unsettled.attachment.proof, { state: 'absent' });
+  assert.equal((await call('resumePersonAvatarNote', fresh)).outcome, 'uncertain');
+  assert.equal(await readFile(path, 'utf8'), human);
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
 });
 
 test('GTD can read the People bio and public reference fields and update just the bio', async t => {

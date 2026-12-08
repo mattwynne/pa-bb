@@ -138,7 +138,23 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     savePersonAvatar(input, context) {
       gtdOnly(context);
-      return writeEvidence(input, () => service.savePersonAvatar(input, context.experimental_signal), context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => oneDelivery(input.attachmentOperationId,
+        () => service.savePersonAvatar(input, context.experimental_signal))), context);
+    },
+    personAvatarEvidence(input, context) {
+      gtdOnly(context);
+      return evidence(() => service.personAvatarEvidence(input, context.experimental_signal), context);
+    },
+    resumePersonAvatarNote(input, context) {
+      gtdOnly(context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => oneDelivery(input.attachmentOperationId, () => {
+        const signal = context.experimental_signal;
+        return service.resumePersonAvatarNote(input, async (revision, operationId) => {
+          service.checkLocalReplay(input.vaultId, operationId, revision);
+          await icloud.checkLocalReplay(input.vaultId, revision, operationId, signal);
+          service.checkLocalReplay(input.vaultId, operationId, revision);
+        }, signal);
+      })), context);
     },
     savePersonBio(input, context) {
       gtdOnly(context);

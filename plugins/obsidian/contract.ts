@@ -29,12 +29,22 @@ const sectionHeading = z.string().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/);
 const sectionInput = noteInput.extend({ heading: sectionHeading });
 const sectionText = z.string().max(16000);
 const operationId = z.string().uuid();
+const personAvatarWrite = personTarget.extend({ expectedHash: hash, operationId, attachmentOperationId: operationId,
+  base64: imageBase64, source: sourcePage.optional() });
+const personAvatarWriteResult = avatarReceipt.extend({ attachmentOperationId: operationId, attachmentPath: consumerFolder.optional() });
 export const noteChange = z.discriminatedUnion('kind', [
   noteInput.extend({ kind: z.literal('create'), text: z.string().max(64000) }),
   sectionInput.extend({ kind: z.literal('section'), expectedHash: hash, text: sectionText }),
 ]);
 export const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']);
 const outcome = z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']);
+const avatarSaveEvidence = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.literal('absent') }),
+  z.strictObject({ state: z.literal('contradictory') }),
+  z.strictObject({ state: z.literal('recorded'), liveVersion: z.boolean(), receipt: z.strictObject({
+    operationId, mirrorId: vault.shape.vaultId, path: consumerFolder, at: z.iso.datetime(), outcome, hash, previousHash: hash.nullable(),
+  }) }),
+]);
 const moveStep = noteInput.pick({ path: true }).extend({
   destination: consumerFolder,
   kind: z.enum(['note', 'folder']),
@@ -120,9 +130,28 @@ export const rpcContract = defineRpcContract({
     input: bioWrite,
     output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
-  savePersonAvatar: { input: personTarget.extend({ expectedHash: hash, operationId, attachmentOperationId: operationId,
-    base64: imageBase64, source: sourcePage.optional() }),
-    output: avatarReceipt.extend({ attachmentOperationId: operationId, attachmentPath: consumerFolder.optional() }) },
+  savePersonAvatar: { input: personAvatarWrite, output: personAvatarWriteResult },
+  // Retain the preview's fingerprint, projected revision and identities with
+  // the caller's original IDs. A matching file with an absent local receipt
+  // can only prove a no-write attachment effect when checked before dispatch.
+  personAvatarEvidence: {
+    input: personAvatarWrite.extend({ savedRevision: hash.optional() }),
+    output: z.strictObject({ provider: z.literal('obsidian_local_ledger'), vaultId: vault.shape.vaultId,
+      root: personTarget.shape.root, fingerprint: hash,
+      attachment: z.strictObject({ operationId, path: consumerFolder, filename: z.string(), digest: hash,
+        byteLength: z.int().positive(), mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+        observation: z.enum(['matching', 'missing', 'changed']), identity: hash.optional(), proof: avatarSaveEvidence }),
+      note: z.strictObject({ operationId, path: consumerFolder, physicalPath: consumerFolder,
+        currentRevision: hash, identity: hash, projectedRevision: hash.optional(), proof: avatarSaveEvidence }),
+    }),
+  },
+  // Only the unfinished note may be replayed. The attachment is a checked
+  // dependency, and an absent local note receipt alone cannot authorize replay.
+  resumePersonAvatarNote: {
+    input: personAvatarWrite.extend({ fingerprint: hash, savedRevision: hash, noteIdentity: hash,
+      notePhysicalPath: consumerFolder, preexistingAttachmentIdentity: hash.optional() }),
+    output: personAvatarWriteResult,
+  },
   mirrorScanFinished: { input: z.object({ mirrorId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/) }).strict(), output: z.null() },
   mirrorCloudWriteReady: { input: z.object({ mirrorId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/) }).strict(), output: z.boolean() },
   inventoryRevision: {

@@ -25,12 +25,21 @@ export type CompleteNote = { text: string; hash: string; readAt: string; complet
 // The iCloud note store applies this UTF-8 byte limit to whole reads and saves.
 export const MAX_NOTE_BYTES = 1024 * 1024;
 export type AttachmentWrite = { mirrorId: string; revision: number; operationId: string; path: string; bytes: Buffer };
+export type AvatarDelivery = { mirrorId: string; revision: number; root: string; path: string; operationId: string;
+  attachmentPath: string; attachmentOperationId: string };
 export type IncomingRead = { absent: true } | (CompleteNote & { absent: false });
 export type ConflictVersion = { source: 'canonical' | 'bb_conflict_copy' | 'icloud_conflict_copy'; modifiedMs: number; matchingSaveAt?: string };
 export type ConflictInspection = { token: string; logicalHash: string; incomingHash: string | null; incomingAbsent: boolean; logicalVersion?: ConflictVersion; incomingVersion?: ConflictVersion };
 export type OrphanInspection = { token: string; duplicatePath: string; hash: string; bytes: number; expiresAt: string };
 export type OrphanAction = { mirrorId: string; revision: number; path: string; token: string; action: 'cleanup' | 'verify' };
 export type SaveReceipt = { kind: 'save'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; hash: string; previousHash: string | null };
+export type AvatarSaveEvidence = { state: 'absent' | 'contradictory' } |
+  { state: 'recorded'; receipt: Omit<SaveReceipt, 'kind'>; liveVersion: boolean };
+export type AvatarDeliveryEvidence = {
+  fingerprint: string;
+  note: { text: string; hash: string; identity: string; physicalPath: string; receipt: AvatarSaveEvidence };
+  attachment: { file: { hash: string; byteLength: number; identity: string } | null; receipt: AvatarSaveEvidence };
+};
 export type ResolutionReceipt = { kind: 'resolution'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'adopted_content' | 'adopted_absence'; hash: string | null };
 export type Receipt = SaveReceipt | ResolutionReceipt;
 export type Resolution = { local?: boolean; mirrorId: string; revision: number; path: string; operationId: string; token: string; expectedLogicalHash: string; expectedIncomingHash: string | null; choice: 'keep_local' | 'accept_incoming' | 'replace'; text?: string };
@@ -61,6 +70,9 @@ export type PendingStatus = {
 export interface VaultFiles {
   readAttachment?(vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<Buffer | null>;
   createAttachment?(input: AttachmentWrite, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
+  avatarDeliveryEvidence?(input: AvatarDelivery, signal?: AbortSignal): Promise<AvatarDeliveryEvidence>;
+  resumeAvatarNote?(input: AvatarDelivery & { fingerprint: string; expectedHash: string; text: string;
+    noteIdentity: string; notePhysicalPath: string; attachmentIdentity: string; attachmentHash: string }, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   localReceiptWrites?: true;
   statusPending?(vaultIds: string[], filter: { path?: string; operationId?: string; limit: number }, markers: PendingOperation[]): Promise<PendingStatus>;
 

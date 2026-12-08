@@ -12,7 +12,7 @@ import { compilePathGlob } from './path-glob.ts';
 import type { ownedFieldPatch } from '../contract.ts';
 import { avatarEdit, avatarFields, avatarFilename, imageExtension, imageType, localImagePaths, personBio, personBioEdit } from './person-avatar.ts';
 import { sourcePage } from './person-contract.ts';
-import type { Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, OrphanAction, OrphanInspection, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
+import type { AvatarSaveEvidence, Catalog, Configuration, Diagnose, InventoryInput, MirrorCatalog, VaultFiles, NoteParser, OrphanAction, OrphanInspection, StateRepository, Source, Metadata, PathMove, Receipt, Resolution, SearchQuery } from './ports.ts';
 import type { InventoryTrace } from './inventory-trace.ts';
 import type { z } from 'zod';
 import type { noteChange, noteChangeOutcome } from '../contract.ts';
@@ -25,6 +25,7 @@ const validPath = (path: string, directory?: true) => { if (!path || (!directory
 const overlaps = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 const lines = (text: string) => Math.max(1, text.replace(/\r?\n$/, '').split('\n').length);
 type PersonTarget = { vaultId: string; root: string; path: string };
+type AvatarWrite = PersonTarget & { expectedHash: string; operationId: string; attachmentOperationId: string; base64: string; source?: string };
 function personPath({ root, path }: PersonTarget) {
   if (root) validPath(root, true);
   if (!validPath(path).startsWith(posix.join(root, 'People') + '/')) throw new VaultError('invalid_path');
@@ -766,7 +767,7 @@ export class Obsidian {
     return { ...noAvatar, ...(avatarUnavailable ? { avatarUnavailable: true as const } : {}) };
   }
 
-  async savePersonAvatar(input: PersonTarget & { expectedHash: string; operationId: string; attachmentOperationId: string; base64: string; source?: string }, signal?: AbortSignal) {
+  async savePersonAvatar(input: AvatarWrite, signal?: AbortSignal) {
     personPath(input);
     const { vaultId, path, operationId, attachmentOperationId, source, expectedHash } = input;
     if (operationId === attachmentOperationId) throw new VaultError('invalid_query');
@@ -814,6 +815,82 @@ export class Obsidian {
     }
     const receipt = await this.writeCheckedNote(input, text => avatarEdit(this.parser, text, filename, source), signal);
     return result(receipt.outcome, receipt.reason);
+  }
+
+  private async inspectAvatarDelivery(input: AvatarWrite & { savedRevision?: string }, signal?: AbortSignal) {
+    personPath(input);
+    const { vaultId, root, path, operationId, attachmentOperationId, expectedHash } = input;
+    if (operationId === attachmentOperationId) throw new VaultError('invalid_query');
+    const bytes = Buffer.from(input.base64, 'base64');
+    const image = imageType(bytes);
+    const filename = avatarFilename(bytes);
+    if (!image || !filename) throw new VaultError('invalid_image');
+    if (!this.files.avatarDeliveryEvidence) throw new VaultError('unsupported');
+    const { revision } = await this.source(vaultId, { signal });
+    const attachmentPath = posix.join(posix.dirname(path), filename);
+    const delivery = { mirrorId: vaultId, root, revision, path, operationId, attachmentPath, attachmentOperationId };
+    const { fingerprint, note, attachment } = await this.files.avatarDeliveryEvidence(delivery, signal);
+    this.check(vaultId, revision);
+    if (signal?.aborted) throw new VaultError('cancelled');
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const matching = attachment.file?.hash === digest && attachment.file.byteLength === bytes.byteLength;
+    const checkedProof = (proof: AvatarSaveEvidence, previousHash: string | null, savedHash?: string): AvatarSaveEvidence =>
+      proof.state === 'recorded' && (proof.receipt.previousHash !== previousHash || (savedHash && proof.receipt.hash !== savedHash))
+        ? { state: 'contradictory' } : proof;
+    let next: string | undefined;
+    if (note.hash === expectedHash && !this.parser.frontmatter(note.text).warnings.length) {
+      try { next = avatarEdit(this.parser, note.text, filename, input.source); }
+      catch (error) {
+        if (!(error instanceof VaultError) || error.category !== 'invalid_section') throw error;
+      }
+    }
+    const projectedRevision = next === undefined ? undefined : createHash('sha256').update(next).digest('hex');
+    const evidence = {
+      provider: 'obsidian_local_ledger' as const, vaultId, root, fingerprint,
+      attachment: { operationId: attachmentOperationId, path: attachmentPath, filename, digest,
+        byteLength: bytes.byteLength, mime: image.mime, observation: matching ? 'matching' as const : attachment.file ? 'changed' as const : 'missing' as const,
+        ...(matching && { identity: attachment.file!.identity }), proof: checkedProof(attachment.receipt, null, digest) },
+      note: { operationId, path, physicalPath: note.physicalPath, currentRevision: note.hash, identity: note.identity,
+        ...(projectedRevision && { projectedRevision }), proof: checkedProof(note.receipt, expectedHash, input.savedRevision ?? projectedRevision) },
+    };
+    return { delivery, evidence, next };
+  }
+
+  async personAvatarEvidence(input: AvatarWrite & { savedRevision?: string }, signal?: AbortSignal) {
+    return (await this.inspectAvatarDelivery(input, signal)).evidence;
+  }
+
+  async resumePersonAvatarNote(input: AvatarWrite & {
+    fingerprint: string; savedRevision: string; noteIdentity: string; notePhysicalPath: string; preexistingAttachmentIdentity?: string;
+  }, checkNonpublication: (revision: number, operationId: string) => Promise<void>, signal?: AbortSignal) {
+    const { delivery, evidence, next } = await this.inspectAvatarDelivery(input, signal);
+    const { attachment, note } = evidence;
+    const { operationId, attachmentOperationId, expectedHash } = input;
+    const result = (outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain') =>
+      ({ operationId, attachmentOperationId, attachmentPath: attachment.path, outcome });
+    if (evidence.fingerprint !== input.fingerprint || note.physicalPath !== input.notePhysicalPath ||
+        !attachment.identity || !this.files.resumeAvatarNote) return result('uncertain');
+    const attached = input.preexistingAttachmentIdentity === undefined
+      ? attachment.proof.state === 'recorded' && attachment.proof.receipt.outcome === 'saved_locally_pending_sync' && attachment.proof.liveVersion
+      : attachment.proof.state === 'absent' && attachment.identity === input.preexistingAttachmentIdentity;
+    if (!attached) return result('uncertain');
+    // A terminal failure seals the original ID too. Only a missing local
+    // intent, with the provider's nonpublication checks, allows this replay.
+    if (note.proof.state === 'recorded') return result(note.proof.receipt.outcome);
+    if (note.proof.state !== 'absent' || note.identity !== input.noteIdentity || next === undefined ||
+        note.projectedRevision !== input.savedRevision || input.savedRevision === expectedHash) return result('uncertain');
+    try {
+      await checkNonpublication(delivery.revision, operationId);
+      if (input.preexistingAttachmentIdentity !== undefined) await checkNonpublication(delivery.revision, attachmentOperationId);
+      const receipt = await this.files.resumeAvatarNote({ ...delivery, text: next, expectedHash,
+        fingerprint: input.fingerprint, noteIdentity: note.identity, notePhysicalPath: note.physicalPath, attachmentIdentity: attachment.identity,
+        attachmentHash: attachment.digest }, signal);
+      this.check(input.vaultId, delivery.revision);
+      return result(receipt.outcome);
+    } catch (error) {
+      if (!(error instanceof VaultError && error.diagnosticReported)) this.diagnose('rpc', error instanceof VaultError ? error.category : 'uncertain');
+      return result('uncertain');
+    }
   }
 
   async inboxZeroReadNote({ vaultId, path }: { vaultId: string; path: string }, signal?: AbortSignal) {
