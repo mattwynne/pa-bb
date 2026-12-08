@@ -131,9 +131,9 @@ export const rpcContract = defineRpcContract({
     output: z.object({ operationId, outcome, reason: z.enum(['changed', 'invalid_section', 'busy']).optional() }).strict(),
   },
   savePersonAvatar: { input: personAvatarWrite, output: personAvatarWriteResult },
-  // Retain the preview's fingerprint, projected revision and identities with
-  // the caller's original IDs. A matching file with an absent local receipt
-  // can only prove a no-write attachment effect when checked before dispatch.
+  // Query recorded outcomes here, including after the note or image changes.
+  // Preserve the preview's fingerprint, projected revision and identities with
+  // the original IDs. An unreceipted matching file needs pre-dispatch evidence.
   personAvatarEvidence: {
     input: personAvatarWrite.extend({ savedRevision: hash.optional() }),
     output: z.strictObject({ provider: z.literal('obsidian_local_ledger'), vaultId: vault.shape.vaultId,
@@ -145,8 +145,11 @@ export const rpcContract = defineRpcContract({
         currentRevision: hash, identity: hash, projectedRevision: hash.optional(), proof: avatarSaveEvidence }),
     }),
   },
-  // Only the unfinished note may be replayed. The attachment is a checked
-  // dependency, and an absent local note receipt alone cannot authorize replay.
+  // Checked permission to write the unfinished note. Even a recorded outcome
+  // requires the attachment checks here, so query personAvatarEvidence for status.
+  // Owned GTD recovery needs fresh lowercase UUIDv7 IDs when preparing the
+  // original delivery. Reuse those IDs for exact replay. Legacy UUIDv4 callers
+  // can continue using savePersonAvatar.
   resumePersonAvatarNote: {
     input: personAvatarWrite.extend({ fingerprint: hash, savedRevision: hash, noteIdentity: hash,
       notePhysicalPath: consumerFolder, preexistingAttachmentIdentity: hash.optional() }),

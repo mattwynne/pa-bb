@@ -2,7 +2,7 @@ import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi,
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { ManagedDesktop } from './adapters/desktop-install.ts';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { rpcContract, tools } from './contract.ts';
 import { Obsidian } from './core/service.ts';
 import { VaultError } from './core/ports.ts';
@@ -21,9 +21,7 @@ import { diagnosticCategory, diagnosticLogger } from './adapters/diagnostic-log.
 import { ConflictSweeper, SweepTrigger, resolveNoteConflict, type Merge } from './adapters/conflict-sweeper.ts';
 import { agentMerge } from './adapters/conflict-merge.ts';
 import { fileMerge } from './adapters/file-conflict-merge.ts';
-import { validateNotePath } from './adapters/local-notes.ts';
-const vaultFingerprint = (vaultId: string, root: string, grant: { rootDev: string; rootIno: string }) =>
-  createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex');
+import { validateNotePath, vaultScopeFingerprint } from './adapters/local-notes.ts';
 
 export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorCatalog; files?: VaultFiles; parser?: NoteParser; repository?: StateRepository; merge?: Merge }) {
   const diagnose = diagnosticLogger(message => bb.log.warn(message)); const parser = dependencies?.parser ?? new MarkdownNotes();
@@ -91,7 +89,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return evidence(async () => {
         const grant = await service.backupVaultDirectory(vaultId, root, context.experimental_signal);
         return {
-          fingerprint: vaultFingerprint(vaultId, root, grant),
+          fingerprint: vaultScopeFingerprint(vaultId, root, grant),
           legacyPending: pendingNoteChanges(bb.storage.database(), vaultId),
         };
       }, context);
@@ -239,7 +237,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return evidence(async () => {
         try {
           const grant = await service.ownershipVaultDirectory(vaultId, root, context.experimental_signal);
-          return { state: 'granted' as const, fingerprint: vaultFingerprint(vaultId, root, grant) };
+          return { state: 'granted' as const, fingerprint: vaultScopeFingerprint(vaultId, root, grant) };
         } catch (error) {
           if (error instanceof VaultError && error.access === 'binding_changed') return { state: 'denied' as const };
           throw error;
@@ -266,7 +264,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           catch (error) { if (error instanceof VaultError && error.category === 'busy') return true; throw error; }
           return false;
         }, signal);
-        return { fingerprint: vaultFingerprint(vaultId, root, grant), pending };
+        return { fingerprint: vaultScopeFingerprint(vaultId, root, grant), pending };
       }, context);
     },
     inboxZeroReadNote(input, context) {

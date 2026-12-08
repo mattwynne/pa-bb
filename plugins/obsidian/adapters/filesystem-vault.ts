@@ -5,7 +5,7 @@ import { join, relative } from 'node:path';
 import timers from 'node:timers/promises';
 import { VaultError, WriteCheckBusy } from '../core/ports.ts';
 import type { AttachmentWrite, AvatarDelivery, AvatarDeliveryEvidence, AvatarSaveEvidence, Diagnose, DesktopLinkOperation, PathMove, PathMoveReceipt, Receipt, Resolution, VaultFiles } from '../core/ports.ts';
-import { digest, equivalent, identity, LocalNotes, validateNotePath, validateRelativePath } from './local-notes.ts';
+import { digest, equivalent, identity, LocalNotes, validateNotePath, validateRelativePath, vaultScopeFingerprint } from './local-notes.ts';
 import type { DirectoryGrant } from './local-notes.ts';
 import { fileIdentity, LocalReceipts } from './local-receipts.ts';
 import type { FileIdentity, LocalReceipt } from './local-receipts.ts';
@@ -253,8 +253,8 @@ export class FilesystemVault {
   }
 
   private async avatarScope(input: AvatarDelivery, grant: DirectoryGrant) {
-    const root = await this.files.desktopRoot(grant, input.root);
-    return digest(JSON.stringify([input.mirrorId, input.root, String(root.dev), String(root.ino)]));
+    const root = await this.files.desktopRoot(grant, input.root, 'caller');
+    return vaultScopeFingerprint(input.mirrorId, input.root, { rootDev: String(root.dev), rootIno: String(root.ino) });
   }
 
   private async avatarReceipt(input: AvatarDelivery, root: FileIdentity, path: string, physical: string,
@@ -286,8 +286,9 @@ export class FilesystemVault {
       if (attachmentReceipt.state === 'absent') this.ledger.assertFree(mirrorId, [attachmentPath]);
       const latest = await this.grant(mirrorId, revision, signal);
       if (latest.directory !== directory || latest.rootDev !== grant.rootDev || latest.rootIno !== grant.rootIno ||
-          await this.avatarScope(input, latest) !== fingerprint || !identity(root, await this.files.rootIdentity(directory)))
+          !identity(root, await this.files.rootIdentity(directory)))
         throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+      if (await this.avatarScope(input, latest) !== fingerprint) throw new VaultError('source_unavailable');
       await this.clearPath(directory, physicalPath);
       await this.clearPath(directory, attachmentPath, true);
       if (physicalPath !== await this.files.resolveNotePath(directory, path) ||
@@ -303,8 +304,8 @@ export class FilesystemVault {
     return this.commitContent({ mirrorId, revision, path, operationId, expectedHash, kind: 'replace' }, text, signal, undefined,
       async (directory, physical, current) => {
         const grant = await this.grant(mirrorId, revision, signal);
-        if (grant.directory !== directory || await this.avatarScope(input, grant) !== input.fingerprint)
-          throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+        if (grant.directory !== directory) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+        if (await this.avatarScope(input, grant) !== input.fingerprint) throw new VaultError('source_unavailable');
         this.ledger.assertFree(mirrorId, [attachmentPath]);
         const file = await this.files.observeBytes(directory, attachmentPath);
         await this.clearPath(directory, attachmentPath, true);

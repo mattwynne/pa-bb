@@ -29,6 +29,8 @@ type Observation = Version & { text: string };
 export const equivalent = (a: Version | null, b: Version | null) => a === null || b === null ? a === b : a.hash === b.hash && same(a.info, b.info);
 export type SearchReader = { file: FileHandle; info: Stats; text: string; hash: string; readAt: string; verify(): Promise<void>; close(): Promise<void> };
 export type DirectoryGrant = { directory: string; rootDev: string; rootIno: string };
+export const vaultScopeFingerprint = (vaultId: string, root: string, { rootDev, rootIno }: Pick<DirectoryGrant, 'rootDev' | 'rootIno'>) =>
+  digest(JSON.stringify([vaultId, root, rootDev, rootIno]));
 // Positional reads never advance a descriptor inherited by ripgrep. Recheck the
 // same pinned inode and exact bytes, not a replacement opened by its pathname.
 async function pinFile(file: FileHandle, named: (info: Stats) => Promise<void>) {
@@ -205,21 +207,24 @@ export class LocalNotes {
     } catch (e) { throw e instanceof VaultError ? e : new VaultError('conflict', 'Inspect the conflict copies in the vault directory.'); }
     finally { await parent.close(); }
   }
-  async desktopRoot(grant: DirectoryGrant, prefix: string) {
+  async desktopRoot(grant: DirectoryGrant, prefix: string, selection: 'desktop' | 'caller' = 'desktop') {
     let root: FileHandle | undefined;
+    let access: 'binding_changed' | undefined = 'binding_changed';
     try {
       root = await open(grant.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       const mirror = await root.stat({ bigint: true });
       if (mirror.dev.toString() !== grant.rootDev || mirror.ino.toString() !== grant.rootIno) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+      // A caller's path can fail independently of the verified mirror binding.
+      if (selection === 'caller') access = undefined;
       const parent = await this.parent(root, prefix ? prefix + '/.obsidian' : '.obsidian', false, 'filesystem');
       try {
         const settings = await lstat(parent.path, { bigint: true });
-        if (!settings.isDirectory()) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+        if (!settings.isDirectory()) throw new VaultError('source_unavailable', undefined, false, access);
         const info = await parent.folder.stat({ bigint: true });
         return { prefix, directory: join(grant.directory, prefix), dev: info.dev, ino: info.ino, settingsDev: settings.dev, settingsIno: settings.ino };
       } finally { await parent.close(); }
     } catch (error) {
-      if (directoryBindingLost(error)) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+      if (directoryBindingLost(error)) throw new VaultError('source_unavailable', undefined, false, access);
       if (error instanceof VaultError) throw error;
       throw new VaultError('source_unavailable', undefined, false, 'temporary');
     } finally { await root?.close(); }
