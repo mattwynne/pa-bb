@@ -87,9 +87,9 @@ const checkedMove = z.object({
   localExpectedTree: hash.optional(),
 });
 const moveProjection = z.strictObject({ revision: hash, noteHash: hash, current: hash, projected: z.array(hash).max(2) });
-const moveEvidence = moveProjection.extend({ noteIdentity: hash, affected: z.literal(true).optional(),
+export const projectMoveEvidenceSchema = moveProjection.extend({ noteIdentity: hash, affected: z.literal(true).optional(),
   afterSave: moveProjection.optional(), savedRevision: hash.optional() });
-export type ProjectMoveEvidence = z.output<typeof moveEvidence>;
+export type ProjectMoveEvidence = z.output<typeof projectMoveEvidenceSchema>;
 export type MoveStep = { path: string; destination: string; kind: 'note' | 'folder' };
 export const projectMoveSteps = (path: string, destination: string): [MoveStep, MoveStep] => [
   { path, destination, kind: 'note' },
@@ -422,7 +422,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     async moveEvidence(path: string, steps: MoveStep[], signal: AbortSignal,
       field?: { deferUntil: string | null; saveOperationId?: never } | { saveOperationId: string; deferUntil?: never },
       pair?: Pick<MoveStep, 'path' | 'destination'>) {
-      const proof = moveEvidence.parse(await rpc('projectMoveEvidence', {
+      const proof = projectMoveEvidenceSchema.parse(await rpc('projectMoveEvidence', {
         vaultId: m.vaultId, path, steps,
         ...(field?.deferUntil !== undefined && { deferUntil: field.deferUntil }),
         ...(field?.saveOperationId && { saveOperationId: field.saveOperationId }),

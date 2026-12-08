@@ -64,9 +64,17 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   let access: 'online' | 'temporary' | 'denied' | 'older' = 'online';
   let scopeFingerprint: string | undefined, inventoryIncomplete = false;
   let onScopeGrant: (() => void) | undefined;
+  let moveFailure: Error | undefined;
+  const moveCalls: unknown[] = [];
+  let linkedProject: string | undefined;
   const makeHost = async () => {
     const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source + '/Life' },
-      sdk: { plugins: { async callRpc({ method, input }: any) {
+      sdk: { threads: {
+        async list({ archived, offset } = {}) { return archived && !offset && linkedProject ? [{ id: 'linked' } as never] : []; },
+        async experimental_listPluginMetadata() {
+          return { threads: [{ threadId: 'linked', metadata: { project: { source, id: linkedProject } } }] };
+        },
+      }, plugins: { async callRpc({ method, input }: any) {
         if (method === 'vaultLocations') return { vaults: [{ id: source, root: 'Life', name: 'Generated' }], incomplete: false };
         if (method === 'vaultDirectoryEvidence') { fingerprintsRead++; return { fingerprint, legacyPending: false }; }
         if (method === 'gtdOwnershipScope') {
@@ -77,6 +85,13 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           return access === 'denied' ? { state: 'denied' } : { state: 'granted', fingerprint: scopeFingerprint ?? fingerprint };
         }
         if (method === 'gtdOwnershipEvidence') return { fingerprint, pending: providerPending };
+        if (method === 'projectMoveEvidence') {
+          moveCalls.push(input);
+          if (moveFailure) throw moveFailure;
+          return { revision: sha('tree'), noteHash: sha(notes.get(input.path)!), noteIdentity: sha('identity'),
+            current: sha('current'), projected: input.steps.map((step: unknown) => sha(JSON.stringify(step))),
+            ...(input.pair && { affected: true }) };
+        }
         if (method === 'inventoryRevision') return null;
         if (method === 'vaultInventory') {
           inventoryReads++;
@@ -225,6 +240,67 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   assert.deepEqual(savedAccess(), { fingerprint });
   assert.equal((await control('activate', confirmed.reviewRevision)).reason, 'active_owner_exists');
   assert.equal((await rpc('readNextAction', { source, id: selected.id }) as { text: string }).text, 'Legacy handoff');
+
+  await t.test('move readiness reads one exact candidate and sanitizes provider refusals', async () => {
+    const check = (path = selected.id, status = 'done') => cli('ownership', 'move-readiness', '--project', path, '--status', status);
+    const totalChanges = () => db.prepare('SELECT total_changes() AS writes').get();
+    const before = totalChanges();
+    const dispatchedBefore = dispatched.length;
+    const notesBefore = [...notes];
+    const destination = projectRoot + '/Done/Paint.md';
+    const step = { path: selected.id, destination, kind: 'note' };
+    const pair = { path: selected.id, destination };
+    assert.deepEqual(await check(), { state: 'ready', provider: 'ok', companion: 'present' });
+    assert.deepEqual(moveCalls, [{ vaultId: source, path: selected.id, pair, steps: [
+      step, { path: selected.id.slice(0, -3), destination: destination.slice(0, -3), kind: 'folder' },
+    ] }]);
+    const companion = folders.pop()!;
+    assert.equal(companion, selected.id.slice(0, -3));
+    assert.deepEqual(await check(), { state: 'ready', provider: 'ok', companion: 'absent' });
+    assert.deepEqual(moveCalls.at(-1), { vaultId: source, path: selected.id, steps: [step] });
+    folders.push(companion);
+    assert.deepEqual(await check(selected.id, 'active'), { state: 'held', reason: 'already_at_destination' });
+    assert.deepEqual(await check(legacy.id), { state: 'held', reason: 'not_owned' });
+    assert.deepEqual(await check(selected.id.toLowerCase()), { state: 'held', reason: 'not_owned' });
+    assert.equal((await check(selected.id, 'deferred')).reason, 'destination_occupied');
+    folders.push(projectRoot + '/Completed');
+    assert.equal((await check()).reason, 'status_folder_ambiguous');
+    folders.pop();
+    folders[2] = projectRoot + '/Completed';
+    assert.equal((await check()).state, 'ready');
+    assert.deepEqual((moveCalls.at(-1) as { pair: unknown }).pair, { ...pair, destination: projectRoot + '/Completed/Paint.md' });
+    folders[2] = projectRoot + '/Done';
+    notes.set(projectRoot + '/Done/paint.md', '# Synthetic case variant');
+    assert.equal((await check()).reason, 'destination_occupied');
+    notes.delete(projectRoot + '/Done/paint.md');
+    linkedProject = destination.toLowerCase();
+    assert.equal((await check()).reason, 'destination_referenced');
+    linkedProject = undefined;
+    providerPending = true;
+    assert.equal((await check()).reason, 'legacy_pending');
+    providerPending = false;
+    assert.equal(moveCalls.length, 3);
+    for (const category of ['capacity', 'unsupported', 'conflict', 'ambiguous_link', 'desktop_setup', 'unavailable']) {
+      moveFailure = new experimental_PluginRpcCallError({ code: category === 'conflict' ? 'conflict' : 'invalid',
+        message: 'project_move_evidence:' + category, issues: [{ message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' }] });
+      assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: category, companion: 'present' });
+    }
+    moveFailure = new experimental_PluginRpcCallError({ code: 'handler_error', message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' });
+    assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: 'refused', companion: 'present' });
+    moveFailure = Object.assign(new Error('GENERATED_PRIVATE_MOVE_EVIDENCE'), {
+      body: { ok: false, error: { code: 'handler_error', message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' } },
+    });
+    assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: 'refused', companion: 'present' });
+    moveFailure = Object.assign(new Error('GENERATED_PRIVATE_MOVE_EVIDENCE'), {
+      body: { ok: false, error: { code: 'invalid', message: 'project_move_evidence:capacity' } },
+    });
+    assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: 'capacity', companion: 'present' });
+    moveFailure = undefined;
+    assert.deepEqual(totalChanges(), before);
+    assert.deepEqual([...notes], notesBefore);
+    assert.equal(dispatched.length, dispatchedBefore);
+    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /GENERATED_PRIVATE_MOVE_EVIDENCE/);
+  });
 
   const crossed = randomUUID();
   assert.equal(await inbox('changeAction', { requestId: crossed, action: { addedBy: oldAdd.requestId }, status: 'in_progress' }), 'accepted');

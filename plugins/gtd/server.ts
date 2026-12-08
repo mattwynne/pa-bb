@@ -2236,6 +2236,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       'ownership activate': ownershipControl('activate', true),
       'ownership release-preview': ownershipControl('release', false),
       'ownership release': ownershipControl('release', true),
+      'ownership move-readiness': cliCommand({
+        summary: 'Check one owned Project and prospective status move at the time of the read',
+        options: {
+          project: { type: 'string', required: true, description: 'Exact owned Project landing-note path in the selected vault' },
+          status: { type: 'enum', values: statuses, required: true, description: 'Prospective status for a normal Project move' },
+        },
+        async run({ options: { project, status } }, context) {
+          if (!relativeFolder.safeParse(project).success || !project.endsWith('.md'))
+            throw new PluginCliError('Use the exact Project landing-note path.', { code: 'invalid_input' });
+          const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(90_000)]);
+          const result = await production.moveReadiness(project, status, signal);
+          return { exitCode: result.state === 'ready' ? 0 : 2, stdout: JSON.stringify(result) };
+        },
+      }),
       'ownership backup': cliCommand({ summary: 'Create and verify an inspection-only backup of the local GTD database', async run() {
         try { return { exitCode: 0, stdout: JSON.stringify(await withWrite(backupProduction!)) }; }
         catch (error) {

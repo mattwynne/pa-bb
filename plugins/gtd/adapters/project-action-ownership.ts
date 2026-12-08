@@ -8,14 +8,16 @@ import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource, changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { correspondenceSections } from '../core/correspondence.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
-import { GtdError } from '../core/model.ts';
+import { GtdError, type ProjectStatus } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
+import { hasProjectCompanion, statusMoveDestination } from '../core/project-move-target.ts';
 import { relationshipsHeading } from '../core/relationships.ts';
+import { readThreadReferences } from '../core/thread-references.ts';
 import { ActionChangedError } from '../core/threads.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
-import { pathKey } from './cohort-vault.ts';
+import { pathKey, projectMoveEvidenceSchema, projectMoveSteps } from './cohort-vault.ts';
 import { noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
@@ -32,6 +34,28 @@ const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unw
 const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 type Selection = { vaultId: string; projectsFolder: string; areasFolder: string };
 class Hold extends Error { constructor(readonly reason: HoldReason) { super(reason); } }
+const moveProviderCategories = ['capacity', 'unsupported', 'conflict', 'ambiguous_link', 'desktop_setup', 'unavailable'] as const;
+const moveErrorEnvelope = z.object({ body: z.object({ ok: z.literal(false), error: z.object({
+  code: z.enum(['invalid', 'conflict', 'handler_error', 'forbidden']),
+  message: z.string(),
+}) }) });
+function moveRpcError(error: unknown) {
+  if (error instanceof experimental_PluginRpcCallError) return error;
+  // Stock BB's server SDK preserves RPC failures in its HTTP error body.
+  return moveErrorEnvelope.safeParse(error).data?.body.error;
+}
+function moveProviderFailure(error: unknown) {
+  const refusal = moveRpcError(error);
+  if (refusal) {
+    if (refusal.code === 'invalid' || refusal.code === 'conflict') {
+      const category = moveProviderCategories.find(value => refusal.message === `project_move_evidence:${value}`);
+      if (category) return category;
+      if (refusal.code === 'conflict') return 'conflict';
+    }
+    if (['handler_error', 'invalid', 'forbidden'].includes(refusal.code)) return 'refused';
+  }
+  return 'unavailable';
+}
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention';
   action_id: string; effect: string; save_id: string | null };
 type Status = 'todo' | 'in_progress' | 'done';
@@ -196,11 +220,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   const checkedSnapshot = (binding: Registry, signal: AbortSignal) =>
     checkedNote(binding, signal, () => snapshot(binding, signal));
-  const checkedIdentity = (binding: Registry, signal: AbortSignal) => checkedNote(binding, signal, async () => {
+  async function readIdentity(binding: Binding, signal: AbortSignal) {
     const evidence = await rpc('noteEvidence', noteInput(binding), signal);
     if (evidence === null) throw new Hold('binding');
-    return noteEvidence.parse(evidence);
-  });
+    const note = noteEvidence.parse(evidence);
+    if (note.properties.id !== binding.projectId) throw new Hold('binding');
+    return note;
+  }
+  const checkedIdentity = (binding: Registry, signal: AbortSignal) =>
+    checkedNote(binding, signal, () => readIdentity(binding, signal));
   async function verifyNext(binding: Binding, note: z.infer<typeof noteSnapshot>, signal: AbortSignal) {
     const { text } = z.object({ text: z.string().max(16000).nullable() }).parse(await rpc('readSectionTask',
       { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
@@ -228,7 +256,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const key = pathKey(path);
       folders.set(key, [...folders.get(key) ?? [], path]);
     }
-    return { paths, identities, folders, projectRoot };
+    return { paths, identities, folders, projectRoot, notes: value.notes };
   }
   type Inventory = Awaited<ReturnType<typeof inventory>>;
   function identity(evidence: Inventory, path: string, expectedId?: string) {
@@ -555,6 +583,85 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
   }
 
+  async function moveReadiness(path: string, status: ProjectStatus, signal: AbortSignal) {
+    const blocked = <R extends string>(reason: R, category?: ReturnType<typeof moveProviderFailure> | 'invalid_evidence') => {
+      bb.log.warn(`GTD ownership stage=move_readiness outcome=held reason=${reason}${category ? ` provider=${category}` : ''}`);
+      return { state: 'held' as const, reason };
+    };
+    try {
+      const selected = await selection();
+      const target = { kind: 'project' as const, source: selected.source, id: path };
+      const row = activeTarget(target);
+      if (!row) return blocked('not_owned');
+      return await serial(row.generation, async () => {
+        const checkOwner = () => {
+          signal.throwIfAborted();
+          const current = activeTarget(target);
+          if (current?.generation !== row.generation) throw new Hold('binding');
+          if (current.attempt || pending(row.generation)) throw new Hold('pending');
+          if (current.identityHeld) throw new Hold('binding');
+          if (current.hold) throw new Hold(current.hold);
+          assertAccess(row);
+        };
+        await scope(row);
+        checkOwner();
+        const evidence = await inventory(selected, signal);
+        identity(evidence, path, row.projectId);
+        const entries = new Set([...evidence.folders.values()].flat().concat(evidence.notes.map(note => note.path)));
+        const move = statusMoveDestination(evidence.projectRoot, path, status, entries);
+        if (move.reason) return blocked(move.reason);
+        const destination = move.stem + '.md';
+        if (destination === path) return blocked('already_at_destination');
+        if (!relativeFolder.safeParse(destination).success) return blocked('invalid_destination');
+        const destinationKey = pathKey(destination);
+        const stemKey = pathKey(move.stem);
+        if ([...entries].some(entry => [destinationKey, stemKey].includes(pathKey(entry))))
+          return blocked('destination_occupied');
+        if (registry.activeBindings(row.source).some(owner => owner.path !== path && overlapsOwner(owner.path, destination)))
+          return blocked('destination_owned');
+        const paired = hasProjectCompanion(path, entries);
+        if (paired && !evidence.folders.has(pathKey(path.slice(0, -3)))) return blocked('binding');
+        const companion = paired ? 'present' as const : 'absent' as const;
+        const checkPending = async () => {
+          for (const candidate of [row, { ...row, path: destination }]) {
+            const access = await guard(candidate, signal); // The RPC covers the note and its companion stem.
+            if (access.fingerprint !== row.fingerprint) throw new Hold('scope');
+            if (access.pending || legacyEvidence(candidate).held) throw new Hold('legacy_pending');
+          }
+        };
+        await checkPending();
+        const note = await readIdentity(row, signal).catch(error => {
+          const refusal = moveRpcError(error);
+          if (refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
+              refusal.message === 'Inspect and resolve the note conflict before retrying.') throw new Hold('conflict');
+          throw error;
+        });
+        const threads = await readThreadReferences(bb.sdk, row.source, signal, false);
+        if (threads.warnings.length) return blocked('thread_coverage');
+        if (threads.refs.some(ref => pathKey(ref.id) === destinationKey)) return blocked('destination_referenced');
+        if (threads.refs.filter(ref => ref.id === path).length > 20) return blocked('too_many_linked_threads');
+        const steps = projectMoveSteps(path, destination).slice(0, paired ? 2 : 1);
+        let raw: unknown;
+        try {
+          raw = await rpc('projectMoveEvidence', { vaultId: row.source, path, steps,
+            ...(paired && { pair: { path, destination } }) }, signal);
+        } catch (error) {
+          const provider = moveProviderFailure(error);
+          return { ...blocked('provider', provider), provider, companion };
+        }
+        const proof = projectMoveEvidenceSchema.safeParse(raw);
+        if (!proof.success || !!proof.data.affected !== paired || proof.data.projected.length !== steps.length ||
+            proof.data.afterSave || proof.data.savedRevision)
+          return { ...blocked('provider', 'invalid_evidence'), provider: 'invalid_evidence' as const, companion };
+        if (proof.data.noteHash !== note.hash) return blocked('revision_changed');
+        await checkPending();
+        await scope(row);
+        checkOwner();
+        return { state: 'ready' as const, provider: 'ok' as const, companion };
+      });
+    } catch (error) { return blocked(reason(error)); }
+  }
+
   function checkRelease(row: Registry | undefined, path: string, result?: Review) {
     if (row?.path !== path) throw new Hold('binding');
     if (row.attempt || pending(row.generation)) throw new Hold('pending');
@@ -786,7 +893,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
   }
   let observationOffset = 0;
-  return { route, read, change, request: find, status, control, guardedSdk, activeTarget, checkLegacyTodo,
+  return { route, read, change, request: find, status, control, guardedSdk, activeTarget, checkLegacyTodo, moveReadiness,
     fence(source: string, id: string) {
       return registry.hasId(source, id) || registry.activeBindings(source).some(row => touches(row.path, id));
     },

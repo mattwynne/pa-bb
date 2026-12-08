@@ -10,6 +10,7 @@ import { noteSaveReceipt } from '../contract.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from './project-emoji.ts';
 import { noteOperationId as operationId } from './operation-id.ts';
+import { hasProjectCompanion, statusMoveDestination } from './project-move-target.ts';
 
 export const changeNames = [
   'gtd_browse_area_targets',
@@ -286,19 +287,15 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         p.status = item.status;
       } else {
         const statusName = input.status![0].toUpperCase() + input.status!.slice(1);
-        const dirs = [...e.entries].filter(
-          (path) => path.startsWith(s.projects + '/') &&
-            !path.slice(s.projects.length + 1).includes('/') &&
-            [statusName.toLowerCase(), ...(input.status === 'done' ? ['completed'] : [])].includes(
-              path.slice(s.projects.length + 1).toLowerCase(),
-            ),
-        );
-        if (dirs.length === 0) refuse(`Create a ${statusName} folder directly under the configured Projects folder in Obsidian, then retry.`);
-        if (dirs.length > 1) refuse(`Resolve the duplicate ${statusName} folders under the configured Projects folder in Obsidian, then retry.`);
-        destinationStem = dirs[0] + '/' + posix.basename(owner, '.md');
+        const target = statusMoveDestination(s.projects, owner, input.status!, e.entries);
+        if (target.reason === 'status_folder_missing')
+          return refuse(`Create a ${statusName} folder directly under the configured Projects folder in Obsidian, then retry.`);
+        if (target.reason === 'status_folder_ambiguous')
+          return refuse(`Resolve the duplicate ${statusName} folders under the configured Projects folder in Obsidian, then retry.`);
+        destinationStem = target.stem;
         p.status = input.status;
       }
-      p.project = e.entries.has(owner.slice(0, -3)) ? 'paired' : 'standalone';
+      p.project = hasProjectCompanion(owner, e.entries) ? 'paired' : 'standalone';
       p.destination = destinationStem + '.md';
       if (p.destination === owner && item.status === p.status) return { state: 'already_complete', owner };
       if (productionFence?.(p.source, p.owner) || productionFence?.(p.source, p.destination))

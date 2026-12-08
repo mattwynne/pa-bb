@@ -29,6 +29,7 @@ const checkout = resolve(gtd, '../..');
 const pilotCommit = 'e5d10562af46db3619664610d4e9c347efb254fd';
 const v2Commit = '24eadd1ba35bb7cb061096f3b85472c0db69d90c';
 const deployedCommit = '3648024c71eface5809de11db6d857ca8d4ddba1';
+const candidateCommit = process.env.BB_REVIEW_GTD_COMMIT;
 const code = join(root, 'code');
 const installPath = (plugin: string) => join(code, 'plugins', plugin);
 const run = promisify(execFile);
@@ -46,7 +47,7 @@ const third = { ...target, id: 'Projects/Active/Prime.md' };
 const heldPath = 'Projects/Active/Unreviewable.md';
 const projectId = 'project-7502585e-65a4-4cf6-93d0-61af616d9336';
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
-await Promise.all(['.obsidian', 'Projects/Active/Paint', 'Projects/Deferred', 'Projects/Done', 'Areas/Workshop/Stores', 'Contexts']
+await Promise.all(['.obsidian', 'Projects/Active/Paint', 'Projects/Active/Prime', 'Projects/Deferred', 'Projects/Done', 'Areas/Workshop/Stores', 'Contexts']
   .map(path => mkdir(join(vault, path), { recursive: true })));
 await mkdir(home);
 const synthetic = [
@@ -57,6 +58,7 @@ const synthetic = [
   [third.id, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Prime shelves\n`],
   [heldPath, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Duplicate\n- [ ] Duplicate\n`],
   ['Projects/Deferred/Paint.md', '## TODO\n\n- [ ] Deferred namesake\n'],
+  ['Projects/Deferred/Prime.md', '## TODO\n\n- [ ] Deferred namesake\n'],
   ['Areas/Reading.md', '## TODO\n\n- [ ] Shelve a book\n'],
   ['Areas/Workshop.md', '## TODO\n\n- [ ] Lock up\n'],
   ['Areas/Workshop/Stores/Index.md', '# Supplies\n'],
@@ -134,6 +136,17 @@ async function extract(commit: string, ...paths: string[]) {
   const path = join(root, commit + '.tar');
   await writeFile(path, archive);
   await run('tar', ['-xf', path, '-C', code]);
+}
+
+async function loadCandidate() {
+  if (candidateCommit) {
+    await rm(installPath('gtd'), { recursive: true, force: true });
+    await extract(candidateCommit, 'plugins/gtd');
+    await symlink(join(gtd, 'node_modules'), join(installPath('gtd'), 'node_modules'));
+  } else {
+    await cp(join(checkout, 'plugins/gtd'), installPath('gtd'), { recursive: true,
+      filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
+  }
 }
 
 try {
@@ -292,6 +305,7 @@ try {
   assert.equal(inaccessible.actions, undefined);
   await rpc('obsidian', 'connect', { vaultId: source });
   await waitFor(() => ownership('sync', second.id), result => result.state === 'owned');
+  await waitFor(() => ownership('sync', third.id), result => result.state === 'owned');
   assert.equal((await list(third.id)).actions[0].text, 'Project delivery 3');
   const logs = pilotLogs + await cli('plugin', 'logs', 'gtd', '--lines', '40') + await cli('plugin', 'logs', 'obsidian', '--lines', '40');
 
@@ -314,8 +328,7 @@ try {
   assert.deepEqual(await readNotes(), beforeDowngradeNotes);
   await stopServer();
 
-  await cp(join(checkout, 'plugins/gtd'), installPath('gtd'), { recursive: true,
-    filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
+  await loadCandidate();
   await cli('plugin', 'build', installPath('gtd'));
   startServer();
   await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
@@ -325,6 +338,34 @@ try {
   assert.deepEqual(await Promise.all(ownerTargets.map(owner => list(owner.id))), beforeDowngradeActions);
   assert.equal(await inbox('mutationOutcome', { requestId: action.requestId }), 'applied');
   assert.equal(await inbox('mutationOutcome', { requestId: follow.requestId }), 'applied');
+  const moveReadiness = (id: string, status = 'done') =>
+    command('gtd', 'ownership', 'move-readiness', '--project', id, '--status', status);
+  assert.deepEqual(await moveReadiness(third.id), { state: 'ready', provider: 'ok', companion: 'present' });
+  assert.deepEqual(await moveReadiness(second.id), { state: 'ready', provider: 'ok', companion: 'absent' });
+  assert.deepEqual(await moveReadiness(third.id, 'deferred'), { state: 'held', reason: 'destination_occupied' });
+  const moveDiagnostic = (category: string) => new RegExp(`Obsidian rpc ${category}\\b`, 'g');
+  const diagnosticCount = async (category: string) =>
+    (await cli('plugin', 'logs', 'obsidian', '--lines', '200')).match(moveDiagnostic(category))?.length ?? 0;
+  for (const [category, paths] of [
+    ['capacity', Array.from({ length: 40 }, (_, index) => `Capacity ${index}.md`)],
+    ['unsupported', ['unsupported.txt']],
+    ['conflict', ['.hidden-evidence.md']],
+  ] as const) {
+    const before = await diagnosticCount(category);
+    try {
+      await Promise.all(paths.map(path => writeFile(join(vault, path), '# Generated move evidence\n')));
+      assert.deepEqual(await moveReadiness(third.id), { state: 'held', reason: 'provider', provider: 'refused', companion: 'present' });
+      await waitFor(() => diagnosticCount(category), count => count > before);
+    } finally {
+      await Promise.all(paths.map(path => rm(join(vault, path), { force: true })));
+    }
+  }
+  assert.deepEqual(await ownership('status'), beforeDowngrade);
+  assert.deepEqual(await readNotes(), beforeDowngradeNotes);
+  assert.ok((await lstat(join(vault, third.id.slice(0, -3)))).isDirectory());
+  await assert.rejects(lstat(join(vault, 'Projects/Done/Prime.md')), { code: 'ENOENT' });
+  await assert.rejects(lstat(join(vault, 'Projects/Done/Prime')), { code: 'ENOENT' });
+  console.log('Verified stock BB managed Desktop move readiness and deployed refusal diagnostics.');
   const restoredRelease = await ownership('release-preview', second.id);
   assert.equal(restoredRelease.state, 'reviewed');
   assert.equal((await command('gtd', 'ownership', 'release', '--project', second.id, '--revision', restoredRelease.reviewRevision)).state, 'released');
@@ -369,8 +410,7 @@ try {
     await stopServer();
   }
 
-  await cp(join(checkout, 'plugins/gtd'), installPath('gtd'), { recursive: true,
-    filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
+  await loadCandidate();
   await cli('plugin', 'build', installPath('gtd'));
   await rm(database);
   await rename(original, database);
