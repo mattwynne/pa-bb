@@ -387,8 +387,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const reactivations = (db.prepare('SELECT scope, owner, request, plan_id FROM project_reactivations')
       .all() as { scope: string; owner: string; request: string; plan_id: string }[])
       .some(row => row.plan_id !== planId && scopeSource(row.scope) === source && [row.owner, JSON.parse(row.request).destination].some(touches));
-    const renaming = (db.prepare('SELECT plan FROM area_renames WHERE vault = ? AND completed = 0')
-      .all(source) as { plan: string }[]).some(({ plan }) => JSON.parse(plan).assignments.some((row: { path: string }) => touches(row.path)));
+    const renaming = (db.prepare('SELECT source, destination, plan FROM area_renames WHERE vault = ? AND completed = 0')
+      .all(source) as { source: string; destination: string; plan: string }[]).some(row =>
+      touches(row.source) || touches(row.destination) || JSON.parse(row.plan).assignments.some((assignment: { path: string }) => touches(assignment.path)));
     const undo = [...actionRemovals.values()].some(row => row.expiresAt > Date.now() && row.target.source === source && touches(row.target.id));
     return { revision: createHash('sha256').update(JSON.stringify(commands.rows)).digest('hex'),
       held: commands.held || unfinishedMoves || deferrals || reactivations || renaming || undo };
@@ -1420,7 +1421,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const {config} = await configured('projectsFolder', true);
     if (cohort && config.vaultId?.split('/')[0] === cohort.manifest.vaultId) throw new GtdError('invalid_source');
     return { vaultId: config.vaultId, projectsFolder: config.projectsFolder, areasFolder: config.areasFolder };
-  });
+  }, production?.blocksAreaRename);
   const linkChanges = new Map<string, Promise<unknown>>();
   const explicitLinkChanges = new Map<string, number>();
   const changeLink = <T>(threadId: string, action: () => Promise<T>, automatic = false) => withWrite(async () => {
@@ -2226,19 +2227,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       } };
     });
   const ownershipControl = (mode: 'activate' | 'release', apply: boolean) => cliCommand({
-    summary: `${apply ? 'Apply' : 'Review'} checked Project TODO ownership ${mode === 'activate' ? 'activation' : 'release'}`,
+    summary: `${apply ? 'Apply' : 'Review'} checked ${mode === 'activate' ? 'Project or Area TODO import' : 'Project TODO ownership release'}`,
     options: {
-      project: { type: 'string', required: true, repeatable: true, description: 'Exact Project landing note path in any status. Repeat to review several.' },
+      project: { type: 'string', repeatable: true, description: 'Exact Project landing note path in any status. Repeat to review several.' },
+      area: { type: 'string', repeatable: true, description: 'Exact top-level Area landing note path for preview or activation. Repeat to review several.' },
       revision: { type: 'string', repeatable: true, description: 'Exact reviewRevision for each chosen path, in the same order' },
     },
     async run({ options }, context) {
-      const paths = options.project ?? [], revisions = options.revision ?? [];
-      if (!paths.length || paths.length > ownershipBatchLimit || new Set(paths).size !== paths.length ||
+      const areas = options.area ?? [], projects = options.project ?? [], revisions = options.revision ?? [];
+      const paths = areas.length ? areas : projects;
+      if (areas.length && (projects.length || mode === 'release') || !paths.length || paths.length > ownershipBatchLimit || new Set(paths).size !== paths.length ||
           (apply ? revisions.length !== paths.length || revisions.some(revision => !/^[a-f0-9]{64}$/.test(revision)) : revisions.length !== 0))
-        throw new PluginCliError(`Supply 1–${ownershipBatchLimit} distinct Project paths${apply ? ' with one reviewed revision per path' : ''}.`,
+        throw new PluginCliError(`Supply 1–${ownershipBatchLimit} distinct ${mode === 'activate' ? 'Project or Area' : 'Project'} paths of one kind${apply ? ' with one reviewed revision per path' : ''}.`,
           { code: 'invalid_input' });
       const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(120_000)]);
-      const review = () => production!.control(mode, paths, apply ? revisions : undefined, signal);
+      const review = () => production!.control(mode, paths, apply ? revisions : undefined, signal, areas.length ? 'area' : 'project');
       const result = await (apply ? withOwnershipTransition(review) : review());
       return { exitCode: result.state === 'held' || result.state === 'batch' && result.results.some(row => row.state === 'held') ? 2 : 0,
         stdout: JSON.stringify(result) };
@@ -2246,6 +2249,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   const ownershipSelection = {
     project: { type: 'string', description: 'Exact Project note path' },
+    area: { type: 'string', description: 'Exact Area landing note path' },
     source: { type: 'string', description: 'Exact mirror source, when a path exists in more than one source' },
     offset: { type: 'integer', min: 0, max: 1_000_000, description: 'Continue at the returned nextOffset' },
   } as const;
@@ -2280,17 +2284,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason }) };
         }
       } }),
-      'ownership status': cliCommand({ summary: 'Read durable Project TODO ownership and delivery status',
-        options: ownershipSelection, async run({ options: { project, source, offset } }) {
-          if (!project && source || project && offset) throw new PluginCliError('Use --source with --project or page with --offset.', { code: 'invalid_input' });
-          const result = production.status(project, source, offset);
+      'ownership status': cliCommand({ summary: 'Read durable TODO ownership and delivery status',
+        options: ownershipSelection, async run({ options: { project, area, source, offset } }) {
+          const path = project ?? area;
+          if (project && area || !path && source || path && offset)
+            throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
+          const result = production.status(path, source, offset, area ? 'area' : 'project');
           return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
         } }),
-      'ownership sync': cliCommand({ summary: 'Check Project identities and reconcile pending TODO delivery',
-        options: ownershipSelection, async run({ options: { project, source, offset } }, context) {
-          if (!project && source || project && offset) throw new PluginCliError('Use --source with --project or page with --offset.', { code: 'invalid_input' });
+      'ownership sync': cliCommand({ summary: 'Check owner identities and reconcile pending TODO delivery',
+        options: ownershipSelection, async run({ options: { project, area, source, offset } }, context) {
+          const path = project ?? area;
+          if (project && area || !path && source || path && offset)
+            throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
           const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(90_000)]);
-          const result = await withWrite(() => production.sync(project, source, offset ?? 0, signal));
+          const result = await withWrite(() => production.sync(path, source, offset ?? 0, signal, area ? 'area' : 'project'));
           return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
             stdout: JSON.stringify(result) };
         } }),

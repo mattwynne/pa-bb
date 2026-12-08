@@ -48,7 +48,8 @@ function requireEvidence(value: unknown, stage: string, message: string): assert
   if (!value) throw new RenameIssue(stage, message);
 }
 
-export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
+export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>,
+  blocksRename?: (source: string, path: string, destination: string, declaredId?: unknown) => boolean) {
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS area_renames (
     vault TEXT NOT NULL, source TEXT NOT NULL, destination TEXT NOT NULL, request_id TEXT NOT NULL, scope TEXT NOT NULL,
@@ -96,6 +97,8 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
           !within(projects, stem(id)) && !within(projects, stem(destination)) &&
           projectFromNote(projects, id) === 'invalid' && projectFromNote(projects, destination) === 'invalid', stage,
         'Choose an exact top-level Area note and a distinct filename in its configured Areas folder.');
+        const checkTodoOwner = (declaredId?: unknown) => requireEvidence(!blocksRename?.(vaultId, id, destination, declaredId),
+          'todo_ownership', 'An Area with imported TODOs must keep its current landing-note path.');
         const scopeKey = storedScope(scope);
         const checkScope = async () => {
           signal.throwIfAborted();
@@ -184,13 +187,15 @@ export function areaRenames(bb: BbPluginApi, settings: () => Promise<Scope>) {
           }
           return { ...result('renamed'), assignmentsVerified: plan!.assignments.length, threadsVerified: plan!.threads.length };
         }
+        checkTodoOwner();
         if (!plan) {
           const pending = db.prepare('SELECT source,destination FROM area_renames WHERE vault=? AND completed=0').all(vaultId) as
             {source: string; destination: string}[];
           requireEvidence(!pending.some(entry => [entry.source, entry.destination].some(path => [id, destination].map(pathKey).includes(pathKey(path)))),
             'busy', 'An unfinished rename overlaps these paths. Repeat that original request to inspect it.');
           const prepared = preflight(await inventory());
-          const { hash } = await observe(id);
+          const { hash, properties } = await observe(id);
+          checkTodoOwner(properties.id);
           const direct = await refs();
           requireEvidence(!direct.some(ref => ref.id === destination), 'threads', 'Direct BB threads already point to the destination.');
           const candidate: Plan = { ...prepared, hash, threads: direct.filter(ref => ref.id === id).map(ref => ref.threadId), threadAttempts: [] };

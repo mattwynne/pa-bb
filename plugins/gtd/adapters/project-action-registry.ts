@@ -4,7 +4,9 @@ import { pathKey } from './cohort-vault.ts';
 import type { TodoNewline } from './todo-section.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
-export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; projectId: string; fingerprint: string };
+export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; fingerprint: string } &
+  ({ kind?: 'project'; projectId: string } | { kind: 'area'; areaId: string });
+export const bindingId = (binding: Binding) => binding.kind === 'area' ? binding.areaId : binding.projectId;
 export type Attempt = { requestId: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
 export type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
@@ -32,7 +34,7 @@ export function productionActionRegistry(db: Db) {
     (generation, source, path, path_key, project_key, active, checkpoint) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(generation) DO UPDATE SET path = excluded.path, path_key = excluded.path_key,
       active = excluded.active, checkpoint = excluded.checkpoint`)
-    .run(row.generation, row.source, row.path, pathKey(row.path), projectIdKey(row.projectId), Number(row.active), JSON.stringify(row));
+    .run(row.generation, row.source, row.path, pathKey(row.path), projectIdKey(bindingId(row)), Number(row.active), JSON.stringify(row));
   db.transaction(() => {
     const prior = pilot(db);
     if (!exists(db, 'gtd_production_owners')) {
@@ -91,8 +93,9 @@ export function productionActionRegistry(db: Db) {
     hasId: (source: string, id: string) => !!db.prepare(
       'SELECT 1 FROM gtd_production_owners WHERE active = 1 AND source = ? AND project_key = ?').get(source, projectIdKey(id)),
     activeBindings: (source: string) => db.prepare<[string], {
-      path: string; project_key: string; move_destination: string | null; move_plan: string | null;
+      path: string; project_key: string; kind: 'project' | 'area'; move_destination: string | null; move_plan: string | null;
     }>(`SELECT path, project_key, json_extract(checkpoint, '$.move.destination') AS move_destination,
+        coalesce(json_extract(checkpoint, '$.kind'), 'project') AS kind,
         json_extract(checkpoint, '$.move.planId') AS move_plan
       FROM gtd_production_owners WHERE active = 1 AND source = ?`).all(source),
     path: (path: string, source?: string) => db.prepare<[string, string | null], { checkpoint: string }>(

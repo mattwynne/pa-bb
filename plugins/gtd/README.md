@@ -41,6 +41,20 @@ Use `--review-stdin` with single-line JSON of up to 16 KiB to include optional r
 
 GTD stores only proposal reservations for this review. Obsidian's checked reads may refresh its receipt or conflict records. The strict `cutover preview` and `cutover rehearse` commands retain their existing gates.
 
+## Import existing Area TODOs
+
+Use the production TODO import for exact top-level Area landing notes with unique, existing `area-` or `area_` IDs. Area import requires an Obsidian plugin build that reports support for the checked Area ID exclusion. Before importing, verify the vault backup contains the notes and their IDs. Create and verify an inspection backup of the GTD database with `bb gtd ownership backup`. Keep using the original database for edits.
+
+```sh
+bb gtd ownership preview --area 'Areas/Workshop.md'
+bb gtd ownership activate --area 'Areas/Workshop.md' --revision '<reviewRevision>'
+bb gtd ownership status --area 'Areas/Workshop.md'
+```
+
+Repeat `--area` for up to 16 exact paths and pass one matching `--revision` per selected path, in the same order. Check each result in a batch. Import leaves the notes intact and records their TODOs in GTD. From then on, edit those TODOs in GTD. Obsidian shows the projected section after a checked local save. An independent change to the Obsidian TODO section holds projection. Use `bb gtd ownership sync --area <path>` to check identity and delivery.
+
+An imported Area must keep its landing-note path. GTD refuses an owned Area rename before dispatch, including its companion folder. Area Standard, relationships, project assignments, and folder-only and nested Area targets continue through their ordinary paths. Area import supports action add, edit, delete, and undo completion. The existing action-to-project conversion workflow requires an unowned TODO. Keep an Area-capable GTD build on a database with imported Areas.
+
 ## Move one project or change its Areas
 
 Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of exact Area paths in `areaPaths`. Use an empty list to clear the assignments. `bb gtd area-targets --json` lists one level of Area note and folder paths. Pass `--folder` to descend and `--offset` for the next page.

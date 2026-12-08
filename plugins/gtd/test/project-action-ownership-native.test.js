@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { productionActionRegistry } from '../adapters/project-action-registry.ts';
 import { plugin } from '../server.ts';
@@ -22,7 +23,7 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const header = () => `---\r\nid: project-${randomUUID()}\r\n---\r\n\r\n`;
   const originalFirst = header() + '## Journal\r\n\r\nKeep this.\r\n';
   const originalDelete = header() + '## TODO\r\n\r\n- [ ] Parent\r\n- [ ] Other\r\n\r\n## Journal\r\n\r\nKeep this.\r\n';
-  await Promise.all(['.obsidian', 'Projects/Active', 'Projects/Done', 'Areas']
+  await Promise.all(['.obsidian', 'Projects/Active', 'Projects/Done', 'Areas', 'People']
     .map(folder => mkdir(join(directory, folder), { recursive: true })));
   await writeFile(join(directory, '.obsidian/app.json'), '{"alwaysUpdateLinks":true}');
   const bytes = path => readFile(join(directory, path), 'utf8');
@@ -52,7 +53,7 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
     threads: { async list() { return []; } }, plugins: {
     async callRpc({ pluginId, method, input }) {
       assert.equal(pluginId, 'obsidian');
-      const fault = method === 'writeNoteSection' ? drop : undefined;
+      const fault = method === 'writeNoteSection' || method === 'applyNoteChange' ? drop : undefined;
       if (fault) drop = undefined;
       if (fault === 'before') throw new Error('Generated failure before provider dispatch');
       const result = await vault.harness.behavior.callRpc(method, input, peer);
@@ -70,9 +71,18 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   assert.equal(connected.desktop.mode, 'managed');
   await plugin(gtd.bb);
   const cli = async (...args) => JSON.parse((await gtd.harness.behavior.runCli(args)).stdout);
+  const poll = async (read, ready) => {
+    const deadline = performance.now() + 10_000;
+    let result;
+    do {
+      result = await read();
+      if (ready(result)) return result;
+      await setTimeout(100);
+    } while (performance.now() < deadline);
+    assert.fail(JSON.stringify(result));
+  };
   const own = async id => {
-    const preview = await cli('ownership', 'preview', '--project', id);
-    assert.equal(preview.state, 'reviewed', JSON.stringify(preview));
+    const preview = await poll(() => cli('ownership', 'preview', '--project', id), result => result.state === 'reviewed');
     assert.equal((await cli('ownership', 'activate', '--project', id, '--revision', preview.reviewRevision)).state, 'owned');
   };
   const sync = id => cli('ownership', 'sync', '--project', id);
@@ -82,8 +92,101 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const ids = id => db.prepare('SELECT id FROM gtd_production_action_rows WHERE owner_id = ? AND present = 1 ORDER BY id')
     .pluck().all(owner(id).generation);
   const state = request => db.prepare('SELECT state FROM gtd_production_requests WHERE id = ?').pluck().get('direct:' + request);
-
   await own(first.id);
+
+  const area = { source, kind: 'area', id: 'Areas/Workshop.md' };
+  const areaRef = { source, id: area.id };
+  const areaId = 'area_' + randomUUID();
+  const originalArea = `---\nid: ${areaId}\n---\n\n## TODO\n\n- [ ] Arrange shelves\n\n## Standard\n\nCheck the shelves.\n\n## relationships\n\n| Person | Role |\n|---|---|\n`;
+  await edit(area.id, originalArea);
+  await edit('People/Helper.md', '# Helper\n');
+  const areaControl = (verb, ...args) => cli('ownership', verb, '--area', area.id, ...args);
+  const reviewed = await areaControl('preview');
+  assert.equal(reviewed.state, 'reviewed', JSON.stringify(reviewed));
+  assert.equal(reviewed.areaId, areaId);
+  assert.equal((await areaControl('activate', '--revision', reviewed.reviewRevision)).state, 'owned');
+  assert.equal(await bytes(area.id), originalArea);
+  const areaActions = () => rpc('readAreaActions', areaRef);
+  const imported = await areaActions();
+  const importedIds = ids(area.id);
+  const renameArea = await gtd.harness.behavior.callAgentTool('gtd_rename_area', { ...areaRef, newFilename: 'New Workshop.md' }, { threadId: 'synthetic' });
+  assert.equal(JSON.parse(renameArea.content[0].text).stage, 'todo_ownership');
+  assert.equal(await bytes(area.id), originalArea);
+  const standard = await rpc('readAreaStandard', areaRef);
+  const saveStandard = await rpc('saveAreaStandard', { ...areaRef, expectedHash: standard.hash,
+    operationId: randomUUID(), text: 'Check the top shelf.' });
+  assert.equal(saveStandard.outcome, 'saved_locally_pending_sync');
+  const relationships = await rpc('readRelationships', area);
+  const role = await gtd.harness.behavior.callAgentTool('gtd_update_relationships', { ...area, version: relationships.version,
+    operationId: randomUUID(), changes: [{ operation: 'set', person: 'People/Helper.md', role: 'Keeper' }] }, { threadId: 'synthetic' });
+  assert.equal(JSON.parse(role.content[0].text).outcome, 'saved_locally_pending_sync');
+  assert.equal((await rpc('readAreaStandard', areaRef)).text, 'Check the top shelf.');
+  assert.equal((await rpc('readRelationships', area)).relationships[0].role, 'Keeper');
+  assert.deepEqual(await areaActions(), imported);
+  const beforeAreaChange = await bytes(area.id);
+  const areaChange = { ...areaRef, operationId: randomUUID(), change: { operation: 'edit', version: imported.version,
+    line: imported.actions[0].line, status: 'done' } };
+  drop = 'after';
+  assert.equal((await rpc('changeAreaAction', areaChange)).outcome, 'uncertain');
+  const projected = beforeAreaChange.replace('- [ ] Arrange shelves', '- [x] Arrange shelves');
+  assert.equal(await bytes(area.id), projected);
+  assert.equal(state(areaChange.operationId), 'pending');
+  assert.equal((await rpc('changeAreaAction', areaChange)).outcome, 'saved_locally_pending_sync');
+  assert.equal(state(areaChange.operationId), 'applied');
+  assert.deepEqual(ids(area.id), importedIds);
+  assert.equal(await bytes(area.id), projected);
+
+  const adjacent = { ...area, id: 'Areas/Adjacent.md' };
+  await edit(adjacent.id, '## TODO\n\n- [ ] Adjacent legacy task\n');
+  const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
+  const addAdjacent = { requestId: randomUUID(), target: adjacent, text: 'Save in the adjacent note' };
+  const adjacentOutcome = () => gtd.harness.behavior.callRpc('mutationOutcome', { requestId: addAdjacent.requestId }, caller);
+  assert.equal(await gtd.harness.behavior.callRpc('addAction', addAdjacent, caller), 'accepted');
+  drop = 'after';
+  await gtd.harness.behavior.runSchedule('deliver-mutations');
+  assert.equal(await adjacentOutcome(), 'pending');
+  const adjacentSaved = await bytes(adjacent.id);
+  assert.match(adjacentSaved, /Save in the adjacent note/);
+  db.exec('UPDATE gtd_mutations SET retry_at = 0');
+  await gtd.harness.behavior.runSchedule('deliver-mutations');
+  assert.equal(await adjacentOutcome(), 'applied');
+  assert.equal(await bytes(adjacent.id), adjacentSaved);
+
+  const clone = { ...area, id: 'Areas/Workshop copy.md' };
+  await edit(clone.id, projected);
+  assert.equal((await areaControl('sync')).reason, 'binding');
+  const add = target => rpc('changeNoteAction', { ...target, operationId: randomUUID(), change: { operation: 'add', text: 'Blocked synthetic Area action' } });
+  assert.equal((await add(area)).outcome, 'not_saved');
+  assert.equal((await add(clone)).outcome, 'not_saved');
+  const cloneRequest = { requestId: randomUUID(), target: clone, text: 'Blocked Area approval' };
+  assert.equal(await gtd.harness.behavior.callRpc('addAction', cloneRequest, caller), 'accepted');
+  await gtd.harness.behavior.runSchedule('deliver-mutations');
+  assert.equal(await gtd.harness.behavior.callRpc('mutationOutcome', { requestId: cloneRequest.requestId }, caller), 'needs_attention');
+  assert.match(JSON.stringify(vault.harness.inspection.logEntries), /area_identity_bound/);
+  assert.doesNotMatch(JSON.stringify(vault.harness.inspection.logEntries), /Blocked Area approval|Arrange shelves|Workshop copy/);
+  assert.equal(await bytes(clone.id), projected);
+  await rm(join(directory, clone.id));
+  await poll(() => areaControl('sync'), result => result.state === 'owned');
+  const external = projected.replace('Arrange shelves', 'Independent TODO text');
+  await edit(area.id, external);
+  assert.equal((await areaControl('sync')).reason, 'observation');
+  assert.equal((await add(area)).outcome, 'not_saved');
+  assert.equal((await areaActions()).actions[0].text, 'Arrange shelves');
+  assert.equal(await bytes(area.id), external);
+  await edit(area.id, projected);
+  await poll(() => areaControl('sync'), result => result.state === 'owned');
+  await gtd.harness.behavior.runSchedule('flow-history');
+  const history = await rpc('readFlow', { dataset: 'actions', areaId: area.id });
+  assert.deepEqual(history.samples.at(-1)?.counts, { todo: 0, in_progress: 0, done: 1 });
+  const agentAdd = await gtd.harness.behavior.callAgentTool('gtd_add_action', { ...area, text: 'Generated agent task' }, { threadId: 'synthetic' });
+  assert.notEqual(agentAdd.isError, true, JSON.stringify(agentAdd));
+  const withAgentAction = await areaActions();
+  const newAction = withAgentAction.actions.find(row => row.text === 'Generated agent task');
+  const deleted = await cli('actions', 'delete', '--kind', 'area', '--source', source, '--id', area.id,
+    '--line', String(newAction.line), '--version', withAgentAction.version, '--json');
+  assert.equal(deleted.outcome, 'saved_locally_pending_sync');
+  assert.equal(await bytes(area.id), projected);
+
   assert.equal(owner(first.id).baseline.missing, true);
   const addId = randomUUID();
   drop = 'after';

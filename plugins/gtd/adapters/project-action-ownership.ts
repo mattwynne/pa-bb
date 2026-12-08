@@ -4,6 +4,7 @@ import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugi
 import { z } from 'zod';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
+import { isDeclaredIdentity } from '../application/shadow.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource, changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { correspondenceSections } from '../core/correspondence.ts';
@@ -16,9 +17,9 @@ import { readThreadReferences } from '../core/thread-references.ts';
 import { ActionChangedError } from '../core/threads.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
-import { productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type OwnedMove, type Registry } from './project-action-registry.ts';
+import { bindingId, productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type OwnedMove, type Registry } from './project-action-registry.ts';
 import { pathKey } from './cohort-vault.ts';
-import { noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
+import { areaFromNote, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
@@ -52,6 +53,8 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type LegacyEvidence = { held: boolean; revision: string };
 type Selected = Pick<Binding, 'source' | 'root' | 'projectsFolder' | 'areasFolder'>;
+type OwnerKind = ActionTarget['kind'];
+const ownerKind = (binding: Binding): OwnerKind => binding.kind ?? 'project';
 type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
 export const ownershipBatchLimit = 16;
@@ -64,6 +67,7 @@ const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevis
 const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSectionLinks']);
 const linkHeading = z.enum(Object.values(correspondenceSections));
 const sectionWriter = z.object({ expectedHash: hash, operationId: z.uuid(), heading: z.literal(relationshipsHeading) });
+const areaSectionWriter = sectionWriter.extend({ heading: z.enum(['Standard', relationshipsHeading]) });
 const todoWriter = z.object({ heading: z.string(), expectedHash: hash });
 const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
   set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
@@ -92,8 +96,10 @@ function reason(error: unknown): HoldReason {
   return 'unavailable';
 }
 function bindingOf(row: Registry): Binding {
-  const { source, root, projectsFolder, areasFolder, path, projectId, fingerprint } = row;
-  return { source, root, projectsFolder, areasFolder, path, projectId, fingerprint };
+  const { source, root, projectsFolder, areasFolder, path, fingerprint } = row;
+  const target = { source, root, projectsFolder, areasFolder, path };
+  return row.kind === 'area' ? { ...target, kind: 'area', areaId: row.areaId, fingerprint }
+    : { ...target, projectId: row.projectId, fingerprint };
 }
 
 type MoveTarget = OwnedMove & { source: string; path: string; generation?: string };
@@ -125,14 +131,14 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const tails = new Map<string, Promise<unknown>>();
   const enteredWrites = new Set<{ source: string; path: string; destination?: string }>();
   const identityHeldAt = new Map<string, number>();
-  let lastInventory: { key: string; checkedAt: number; evidence: Inventory } | undefined;
+  const lastInventory = new Map<OwnerKind, { key: string; checkedAt: number; evidence: Inventory }>();
   function serial<T>(generation: string, run: () => Promise<T>) {
     const task = (tails.get(generation) ?? Promise.resolve()).then(run);
     const tail = task.catch(() => {});
     tails.set(generation, tail);
     return task.finally(() => { if (tails.get(generation) === tail) tails.delete(generation); });
   }
-  const owner = (row: Registry) => ({ kind: 'project' as const, id: row.generation });
+  const owner = (row: Registry) => ({ kind: ownerKind(row), id: row.generation });
   const current = (row: Registry): BoundAction[] => actions.queries.list(owner(row))
     .map(({ id, title, status, contexts }) => ({ id, title, status, contexts }));
   const activePath = ({ source, id }: Pick<ActionTarget, 'source' | 'id'>) => registry.activePath(source, pathKey(id));
@@ -143,20 +149,20 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     registry.hasId(source, path) || registry.activeBindings(source).some(row => touches(row.path, path));
   const activeTarget = (target: ActionTarget) => {
     const row = activePath(target);
-    return target.kind === 'project' && row?.path === target.id && !row.move ? row : undefined;
+    return row?.path === target.id && target.kind === ownerKind(row) && !row.move ? row : undefined;
   };
   function dependentOwner(id: string, scope: string, original: ActionTarget): Registry | undefined {
     const request = find(id);
     if (!request || scope !== 'production:' + request.generation ||
         request.state !== 'applied' && request.state !== 'unchanged') return;
     const row = registry.generation(request.generation);
-    if (row?.active && row.source === original.source && original.kind === 'project' &&
+    if (row?.active && row.source === original.source && original.kind === ownerKind(row) &&
         (!row.move || current(row).some(action => action.id === request.action_id))) return row;
   }
   const route = (target: ActionTarget) => {
     if (moveFence(target.source, target.id)) return 'fenced' as const;
     const row = activePath(target);
-    if (row) return target.kind === 'project' && target.id === row.path ? 'owned' as const : 'fenced' as const;
+    if (row) return target.kind === ownerKind(row) && target.id === row.path ? 'owned' as const : 'fenced' as const;
     return registry.hasId(target.source, target.id) ? 'fenced' as const : 'legacy' as const;
   };
   const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(bb.sdk, method, input, signal);
@@ -232,7 +238,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     await scope(binding);
     await directory(binding, signal);
     const note = await read();
-    if (note.properties.id !== binding.projectId) throw new Hold('binding');
+    if (note.properties.id !== bindingId(binding)) throw new Hold('binding');
     await scope(binding);
     return note;
   }
@@ -242,7 +248,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const evidence = await rpc('noteEvidence', noteInput(binding), signal);
     if (evidence === null) throw new Hold('binding');
     const note = noteEvidence.parse(evidence);
-    if (note.properties.id !== binding.projectId) throw new Hold('binding');
+    if (note.properties.id !== bindingId(binding)) throw new Hold('binding');
     return note;
   }
   const checkedIdentity = (binding: Registry, signal: AbortSignal) =>
@@ -250,18 +256,21 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function verifyNext(binding: Binding, note: z.infer<typeof noteSnapshot>, signal: AbortSignal) {
     const { text } = z.object({ text: z.string().max(16000).nullable() }).parse(await rpc('readSectionTask',
       { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
+    // The provider reads the first open item for a section. Area browsing
+    // applies its existing rule for which items count as Next Actions.
     if ((openActions(note.section, 'project').find(row => row.next)?.text ?? null) !== text) throw new Hold('section');
   }
-  async function inventory(selected: Selected, signal: AbortSignal) {
+  async function inventory(selected: Selected, signal: AbortSignal, kind: OwnerKind = 'project') {
     const projectRoot = posix.join(selected.root, selected.projectsFolder);
+    const folder = kind === 'area' ? posix.join(selected.root, selected.areasFolder) : projectRoot;
     const value = await readVaultInventory(bb.sdk, { vaultId: selected.source, root: selected.root,
-      folders: [projectRoot], metadataFolders: [projectRoot], metadataDepth: 2, fields: ['id'] }, signal);
+      folders: [folder], metadataFolders: [folder], metadataDepth: kind === 'area' ? 1 : 2, fields: ['id'] }, signal);
     if (value.incomplete || value.notes.length > inventoryLimit || value.folders.length > inventoryLimit ||
-        !value.folders.includes(projectRoot)) throw new Hold('inventory');
+        !value.folders.includes(folder)) throw new Hold('inventory');
     const paths = new Map<string, typeof value.notes>();
     const identities = new Map<string, typeof value.notes>();
     for (const entry of value.notes) {
-      if (projectFromNote(projectRoot, entry.path) === null) continue;
+      if ((kind === 'area' ? areaFromNote(folder, entry.path) : projectFromNote(folder, entry.path)) === null) continue;
       const key = pathKey(entry.path);
       paths.set(key, [...paths.get(key) ?? [], entry]);
       const id = entry.properties.id;
@@ -274,59 +283,78 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const key = pathKey(path);
       folders.set(key, [...folders.get(key) ?? [], path]);
     }
-    return { paths, identities, folders, projectRoot, notes: value.notes };
+    return { kind, paths, identities, folders, folder, projectRoot, notes: value.notes };
   }
   type Inventory = Awaited<ReturnType<typeof inventory>>;
   function identity(evidence: Inventory, path: string, expectedId?: string) {
     const rows = evidence.paths.get(pathKey(path));
     const note = rows?.[0];
-    const parsed = stableProjectId.safeParse(note?.properties.id);
-    if (rows?.length !== 1 || note?.path !== path || note.malformed || !parsed.success ||
-        expectedId !== undefined && parsed.data !== expectedId ||
-        evidence.identities.get(projectIdKey(parsed.data))?.length !== 1) throw new Hold('binding');
+    const id = note?.properties.id;
+    const valid = evidence.kind === 'area' ? isDeclaredIdentity('area', id) : stableProjectId.safeParse(id).success;
+    if (rows?.length !== 1 || note?.path !== path || note.malformed || typeof id !== 'string' || !valid ||
+        expectedId !== undefined && id !== expectedId ||
+        evidence.identities.get(projectIdKey(id))?.length !== 1) throw new Hold('binding');
     const companion = path.slice(0, -3);
     const companions = evidence.folders.get(pathKey(companion));
     if (companions && (companions.length !== 1 || companions[0] !== companion) ||
         evidence.folders.has(pathKey(path))) throw new Hold('binding');
-    return { projectId: parsed.data, revision: digest([path, parsed.data, companions ?? []]) };
+    return { id, revision: digest([path, id, companions ?? []]) };
   }
-  const guard = async ({ source, root, path }: Pick<Binding, 'source' | 'root' | 'path'>, signal: AbortSignal) =>
-    z.object({ fingerprint: hash, pending: z.boolean() }).parse(
-      await rpc('gtdOwnershipEvidence', { vaultId: source, root, path }, signal));
+  const guardEvidence = z.object({ fingerprint: hash, pending: z.boolean() });
+  const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
+  const guard = async ({ source, root, path }: Pick<Binding, 'source' | 'root' | 'path'>, signal: AbortSignal, kind: OwnerKind = 'project') => {
+    const input = { vaultId: source, root, path };
+    return kind === 'area'
+      ? areaGuardEvidence.parse(await rpc('gtdOwnershipEvidence', { ...input, requireAreaIdentityExclusions: true }, signal))
+      : guardEvidence.parse(await rpc('gtdOwnershipEvidence', input, signal));
+  };
   async function inspect(selected: Selected, evidence: Inventory, path: string, signal: AbortSignal): Promise<Review> {
     const project = projectFromNote(evidence.projectRoot, path);
-    if (path !== path.normalize('NFC') || !project || project === 'invalid')
-      throw new Hold('binding');
-    const { projectId, revision: identityRevision } = identity(evidence, path);
+    const projectLanding = !!project && project !== 'invalid';
+    const area = evidence.kind === 'area' && areaFromNote(evidence.folder, path);
+    const eligible = evidence.kind === 'area' ? !!area && area !== 'invalid' && !projectLanding : projectLanding;
+    if (!eligible || path !== path.normalize('NFC')) throw new Hold('binding');
+    const { id, revision: identityRevision } = identity(evidence, path);
     const target = { ...selected, path };
-    const first = await guard(target, signal);
+    const first = await guard(target, signal, evidence.kind);
     if (first.pending) throw new Hold('legacy_pending');
-    const binding = { ...target, projectId, fingerprint: first.fingerprint };
+    const binding: Binding = evidence.kind === 'area'
+      ? { ...target, kind: 'area', areaId: id, fingerprint: first.fingerprint }
+      : { ...target, projectId: id, fingerprint: first.fingerprint };
     const legacy = legacyEvidence(binding);
     if (legacy.held) throw new Hold('legacy_pending');
     const note = await snapshot(binding, signal);
-    if (note.properties.id !== projectId) throw new Hold('binding');
+    if (note.properties.id !== id) throw new Hold('binding');
     const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);
     return { binding, note, values, legacyRevision: legacy.revision, identityRevision };
   }
   async function recheck({ binding, note }: Review, signal: AbortSignal) {
-    const last = await guard(binding, signal);
+    const last = await guard(binding, signal, ownerKind(binding));
     if (last.pending) throw new Hold('legacy_pending');
     await verifyNext(binding, note, signal);
     const repeated = await snapshot(binding, signal);
-    if (last.fingerprint !== binding.fingerprint || digest(repeated) !== digest(note) || repeated.properties.id !== binding.projectId)
+    if (last.fingerprint !== binding.fingerprint || digest(repeated) !== digest(note) || repeated.properties.id !== bindingId(binding))
       throw new Hold('revision_changed');
   }
   function view(row: Registry) {
     const items = current(row);
     const text = hasActionProjection(items, row.baseline.actions)
       ? renderTodo(row.baseline, items) : row.baseline.text;
-    return { text, hash: digest([row.generation, row.baseline.hash, items]) };
+    return { text, hash: digest([row.generation, row.kind === 'area' ? text : row.baseline.hash, items]) };
   }
   const completionVersion = (row: Registry) => digest([row.generation, view(row).text]);
   async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
     if (note.sectionMissing && !row.baseline.missing) throw new Hold('section');
     const section = { text: note.section, newline: note.sectionNewline, missing: note.sectionMissing };
+    if (row.kind === 'area') {
+      const baseline = row.baseline.newline === undefined
+        ? normalizedTodo(row.baseline.text, section.newline ?? todoNewline(section.text)) : row.baseline.text;
+      if (section.missing !== row.baseline.missing || section.text !== baseline) throw new Hold('observation');
+      if (note.hash === row.baseline.hash) return row;
+      const updated = { ...row, baseline: { ...row.baseline, ...section, hash: note.hash } };
+      put(updated);
+      return updated;
+    }
     const project = projectFromNote(posix.join(row.root, row.projectsFolder), row.path);
     if (project && project !== 'invalid' && project.status !== 'active' &&
         (section.missing !== row.baseline.missing ||
@@ -416,7 +444,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const savedHash = result.hash;
     const identity = await checkedIdentity(row, signal);
     const readback = identity.hash === savedHash ? await snapshot(row, signal) : undefined;
-    if (readback && (readback.hash !== savedHash || readback.properties.id !== row.projectId || readback.sectionMissing ||
+    if (readback && (readback.hash !== savedHash || readback.properties.id !== bindingId(row) || readback.sectionMissing ||
         normalizedTodo(attempt.text, readback.sectionNewline ?? todoNewline(readback.section)) !== readback.section))
       throw new Hold('receipt');
     await scope(row);
@@ -426,8 +454,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         text: readback?.section ?? attempt.text, newline: readback?.sectionNewline } });
     }).immediate();
   }
-  async function syncDelivery(row: Registry, signal: AbortSignal) {
+  async function syncDelivery(row: Registry, signal: AbortSignal, evidence?: Inventory) {
     if (row.identityHeld) throw new Hold('binding');
+    if (row.kind === 'area') {
+      await scope(row);
+      identity(evidence ?? await inventory(row, signal, 'area'), row.path, row.areaId);
+    }
     if (row.attempt) {
       await scope(row);
       await directory(row, signal);
@@ -475,9 +507,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (hold === 'binding' && !row.identityHeld) identityHeldAt.set(row.generation, performance.now());
     if (row.hold !== hold) bb.log.warn(`GTD ownership stage=sync outcome=held reason=${hold}`);
   }
-  async function syncOrHold(row: Registry, signal: AbortSignal, auditIncomplete = false) {
+  async function syncOrHold(row: Registry, signal: AbortSignal, auditIncomplete = false, evidence?: Inventory) {
     try {
-      await syncDelivery(row, signal);
+      await syncDelivery(row, signal, evidence);
       const next = registry.generation(row.generation)!;
       if (auditIncomplete) recordHold(next, 'inventory');
       else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });
@@ -597,8 +629,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       ...(row.move && { move: { planId: row.move.planId, destination: row.move.destination } }),
       pending: request ? { requestId: request.id, saveOperationId: request.save_id } : null };
   }
-  function status(path?: string, source?: string, offset = 0) {
-    const rows = path ? registry.path(path, source).filter(row => row.path === path)
+  function status(path?: string, source?: string, offset = 0, kind: OwnerKind = 'project') {
+    const rows = path ? registry.path(path, source).filter(row => row.path === path && ownerKind(row) === kind)
       : registry.page(ownershipBatchLimit + 1, offset, false);
     if (path && rows.length !== 1) return { state: 'held' as const, path, reason: 'binding' as const };
     if (!rows.length && offset === 0) return { state: 'legacy' as const };
@@ -610,7 +642,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   function moveOwner(source: string, path: string, destination: string, planId?: string) {
     if (moveFence(source, path, planId) || moveFence(source, destination, planId)) throw new Hold('pending');
     const row = activePath({ source, id: path });
-    if ((row?.path !== path && ownerFence(source, path)) ||
+    if (row?.kind === 'area' || (row?.path !== path && ownerFence(source, path)) ||
         registry.activeBindings(source).some(owner => owner.path !== row?.path && overlapsOwner(owner.path, destination)))
       throw new Hold('binding');
     return row;
@@ -632,7 +664,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function checkMoveTodo(row: Registry, path: string, signal: AbortSignal, expectedHash?: string) {
     const target = { ...row, path };
     const note = await snapshot(target, signal);
-    if (note.properties.id !== row.projectId) throw new Hold('binding');
+    if (note.properties.id !== bindingId(row)) throw new Hold('binding');
     if (expectedHash !== undefined && note.hash !== expectedHash) throw new Hold('revision_changed');
     if (note.section !== row.baseline.text || note.sectionMissing !== row.baseline.missing ||
         row.baseline.newline !== undefined && note.sectionNewline !== row.baseline.newline)
@@ -669,7 +701,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     settledTodo(row);
     await checkMoveAccess(row, destination, signal);
     evidence ??= await inventory(row, signal);
-    identity(evidence, row.path, row.projectId);
+    identity(evidence, row.path, bindingId(row));
     if (evidence.folders.has(pathKey(row.path.slice(0, -3))) !== paired) throw new Hold('binding');
     if (!vacant(evidence, destination)) throw new Hold('binding');
     await checkMoveTodo(row, row.path, signal, expectedHash);
@@ -725,7 +757,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       // continue to hit the two-endpoint fence, even if they supply a move ID.
       const verifyDestination = async () => {
         const active = stillBound();
-        identity(await inventory(active, signal), move.destination, active.projectId);
+        identity(await inventory(active, signal), move.destination, bindingId(active));
         await checkMoveTodo(active, move.destination, signal);
       };
       const checkedWrite = async (method: string, input: Parameters<typeof vaultRpc>[2], atDestination: boolean, dispatching: () => void) => {
@@ -767,7 +799,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           const empty = moved ? path : move.destination;
           await checkMoveAccess(active, move.destination, signal);
           const evidence = await inventory(active, signal);
-          identity(evidence, location, active.projectId);
+          identity(evidence, location, bindingId(active));
           if (!vacant(evidence, empty) || evidence.folders.has(pathKey(location.slice(0, -3))) !== !!move.folderOperation)
             throw new Hold('binding');
           const note = await checkMoveTodo(active, location, signal, moved ? undefined : move.expectedHash);
@@ -780,7 +812,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
             rebindAdmissions({ planId: move.planId, generation: active.generation, source, path: location });
             recordPlan();
           }).immediate();
-          lastInventory = undefined;
+          lastInventory.delete('project');
         },
       });
     });
@@ -821,7 +853,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
 
   function checkRelease(row: Registry | undefined, path: string, result?: Review) {
-    if (row?.path !== path) throw new Hold('binding');
+    if (row?.path !== path || row.kind === 'area') throw new Hold('binding');
     if (row.move || row.attempt || pending(row.generation)) throw new Hold('pending');
     if (result?.note.sectionMissing && !row.baseline.missing) throw new Hold('section');
     if (result && (digest(bindingOf(row)) !== digest(result.binding) || result.note.hash !== row.baseline.hash ||
@@ -833,7 +865,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   function checkActivation(binding: Binding) {
     const active = registry.activeBindings(binding.source);
     if (moveFence(binding.source, binding.path) ||
-        active.some(row => overlapsOwner(row.path, binding.path) || row.project_key === projectIdKey(binding.projectId)))
+        active.some(row => overlapsOwner(row.path, binding.path) || row.project_key === projectIdKey(bindingId(binding))))
       throw new Hold('active_owner_exists');
     if (active.length >= inventoryLimit) throw new Hold('inventory');
   }
@@ -844,7 +876,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       assertAccess(binding);
       const generation = randomUUID();
       const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:1`,
-        owner: { kind: 'project', id: generation }, actions: values });
+        owner: { kind: ownerKind(binding), id: generation }, actions: values });
       if (!('baseline' in seeded) || !seeded.baseline) throw new Hold('section');
       const row = { ...binding, generation, active: true, observation: 1,
         baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section, newline: note.sectionNewline,
@@ -853,8 +885,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       return statusRow(row);
     }).immediate();
   }
-  async function control(mode: 'activate' | 'release', paths: string[], revisions: string[] | undefined, signal: AbortSignal) {
-    const perProject = async <T>(run: (path: string, index: number) => Promise<T>) => {
+  async function control(mode: 'activate' | 'release', paths: string[], revisions: string[] | undefined, signal: AbortSignal,
+    kind: OwnerKind = 'project') {
+    const perPath = async <T>(run: (path: string, index: number) => Promise<T>) => {
       const results: (T | ReturnType<typeof held>)[] = [];
       // Cap simultaneous Desktop requests as well as the number of reviewed paths.
       for (let i = 0; i < paths.length; i += 4)
@@ -868,9 +901,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       : { state: 'batch' as const, results };
     try {
       const selected = await selection();
-      const readInventory = () => inventory(selected, signal);
+      const readInventory = () => inventory(selected, signal, kind);
       const first = await readInventory();
-      const inspected = await perProject(async path => {
+      const inspected = await perPath(async path => {
         const row = activePath({ source: selected.source, id: path });
         if (mode === 'release') checkRelease(row, path);
         else if (row) throw new Hold('active_owner_exists');
@@ -882,14 +915,13 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         return summary(inspected.filter(row => row.state === 'held'));
       const last = await readInventory();
       if (digest(await selection()) !== digest(selected)) throw new Hold('revision_changed');
-      return summary(await perProject(async (path, index) => {
+      return summary(await perPath(async (path, index) => {
         const candidate = inspected[index];
         if (candidate.state === 'held') return candidate;
         const result = candidate.result;
         const { binding, note, identityRevision } = result;
-        if (identity(last, path, binding.projectId).revision !== identityRevision) throw new Hold('revision_changed');
-        // Include only evidence for this Project. An unrelated edit or enabling
-        // another reviewed Project does not invalidate this revision.
+        if (identity(last, path, bindingId(binding)).revision !== identityRevision) throw new Hold('revision_changed');
+        // Another owner's review or activation leaves this revision valid.
         const generation = registry.path(path, selected.source)[0]?.generation ?? null;
         const reviewRevision = digest([mode, binding, note.hash, result.legacyRevision, identityRevision, generation]);
         if (revisions) {
@@ -906,7 +938,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         signal.throwIfAborted();
         if (!row) {
           const activated = activate(result);
-          lastInventory = undefined;
+          lastInventory.delete(kind);
           return activated;
         }
         const released = { ...row, active: false, hold: undefined, identityHeld: undefined };
@@ -948,7 +980,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       if (moveFence(vaultId, path) || destination && moveFence(vaultId, destination))
         throw new GtdError('source_unavailable');
       const bindings = registry.activeBindings(vaultId);
-      const touching = bindings.filter(row => touches(row.path, path) || destination && touches(row.path, destination));
+      const touching = bindings.filter(row => row.kind === 'area' && !destination
+        ? pathKey(row.path) === pathKey(path) : touches(row.path, path) || destination && touches(row.path, destination));
       const signal = options.signal ?? AbortSignal.timeout(30_000);
       if (!touching.length) {
         const entered = { source: vaultId, path, destination };
@@ -958,11 +991,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
               options.method === 'replayLocalMutation' && raw?.type === 'section')) {
             const todo = todoWriter.safeParse(change);
             if (todo.success && todo.data.heading.toLowerCase() === 'todo') {
-              // Settle prior command receipts before checking the current note ID.
-              // The pilot Obsidian contract accepts the singular field only.
+              // Obsidian settles prior receipts first and checks the exclusions
+              // on the exact bytes admitted by the CAS for a fresh write.
               if (options.method === 'applyNoteChange' && options.input && typeof options.input === 'object' && !Array.isArray(options.input)) {
-                const exclusion: Record<string, string | string[]> = bindings.length === 1 ? { excludedProjectId: bindings[0].project_key }
-                  : { excludedProjectIds: bindings.map(row => row.project_key) };
+                const projects = bindings.filter(row => row.kind === 'project').map(row => row.project_key);
+                const areas = bindings.filter(row => row.kind === 'area').map(row => row.project_key);
+                // The pilot Obsidian contract accepts the singular Project field only.
+                const exclusion: Record<string, string | string[]> = projects.length === 1 ? { excludedProjectId: projects[0] }
+                  : projects.length ? { excludedProjectIds: projects } : {};
+                if (areas.length) exclusion.excludedAreaIds = areas;
                 return await bb.sdk.plugins.callRpc({ ...options, input: { ...options.input, ...exclusion } });
               }
               await checkLegacyTodo({ vaultId, path, expectedHash: todo.data.expectedHash }, signal);
@@ -976,9 +1013,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           : options.method === 'addSectionLink' ? linkAdd
             : linkWrites.has(options.method) ? linkMove : undefined;
       const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;
+      if (row?.kind === 'area' && row.path === path && options.method === 'writeNoteSection' && areaSectionWriter.safeParse(raw).success)
+        return serial(row.generation, call);
       const allowed = format?.safeParse(raw).success ||
         options.method === 'writeProperties' && deferDateWriter.safeParse(raw).success;
-      if (!row || path !== row.path || !allowed) throw new GtdError('invalid_source');
+      if (!row || row.kind === 'area' || path !== row.path || !allowed) throw new GtdError('invalid_source');
       return serial(row.generation, async () => {
         const current = registry.generation(row.generation);
         if (!current?.active || current.path !== path || current.move || current.identityHeld || current.attempt || pending(row.generation))
@@ -997,18 +1036,20 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     plugins: { value: Object.create(bb.sdk.plugins, { callRpc: { value: guardedCall } }) },
   });
 
-  async function audit(selected: Selected, fingerprint: string, signal: AbortSignal, fresh: boolean) {
+  async function audit(selected: Selected, fingerprint: string, signal: AbortSignal, fresh: boolean, kind: OwnerKind) {
     const key = digest([selected, fingerprint]);
     const startedAt = performance.now();
-    if (!fresh && lastInventory?.key === key && startedAt - lastInventory.checkedAt < inventoryMaxAge)
-      return lastInventory;
-    lastInventory = undefined;
+    const previous = lastInventory.get(kind);
+    if (!fresh && previous?.key === key && startedAt - previous.checkedAt < inventoryMaxAge) return previous;
+    lastInventory.delete(kind);
     try {
       // Leave time for checked delivery even when the catalog stalls.
       const auditSignal = AbortSignal.any([signal, AbortSignal.timeout(fresh ? 60_000 : 12_000)]);
-      const evidence = await inventory(selected, auditSignal);
+      const evidence = await inventory(selected, auditSignal, kind);
       auditSignal.throwIfAborted();
-      return lastInventory = { key, checkedAt: startedAt, evidence };
+      const audited = { key, checkedAt: startedAt, evidence };
+      lastInventory.set(kind, audited);
+      return audited;
     } catch {
       return undefined;
     }
@@ -1019,8 +1060,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const inScope = (row: Registry) => selectedScope === digest(scopeOf(row));
     const selectedRows = rows.filter(row => row.active && inScope(row));
     const access = selected && selectedRows.length ? await refreshAccess(selected, true) : undefined;
-    const inventoryForScope = selected && access && selectedRows.some(row => row.fingerprint === access)
-      ? await audit(selected, access, signal, fresh) : undefined;
+    const kinds = [...new Set(selectedRows.filter(row => row.fingerprint === access).map(ownerKind))];
+    const audits = new Map(selected && access ? await Promise.all(kinds.map(async kind =>
+      [kind, await audit(selected, access, signal, fresh || kind === 'area', kind)] as const)) : []);
     const results: ReturnType<typeof statusRow>[] = [];
     for (let i = 0; i < rows.length; i += 4) {
       if (signal.aborted) break;
@@ -1028,10 +1070,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const current = registry.generation(row.generation)!;
         if (!current.active || current.move || current.path !== row.path) return statusRow(current);
         const ownerSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+        const inventoryForScope = audits.get(ownerKind(current));
         if (inScope(current)) {
           try {
             requireGrant(current, access);
-            if (inventoryForScope) identity(inventoryForScope.evidence, current.path, current.projectId);
+            if (inventoryForScope) identity(inventoryForScope.evidence, current.path, bindingId(current));
+            else if (current.kind === 'area') throw new Hold('inventory');
             // A complete audit can clear a hold on a later page only if its
             // scan started after this process learned of the identity problem.
             if (current.identityHeld && (!inventoryForScope ||
@@ -1045,14 +1089,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
             return statusRow(registry.generation(row.generation)!);
           }
         }
-        await syncOrHold(registry.generation(row.generation)!, ownerSignal, inScope(current) && !inventoryForScope);
+        await syncOrHold(registry.generation(row.generation)!, ownerSignal, inScope(current) && !inventoryForScope, inventoryForScope?.evidence);
         return statusRow(registry.generation(row.generation)!);
       }))));
     }
     return results;
   }
-  async function sync(path: string | undefined, source: string | undefined, offset: number, signal: AbortSignal) {
-    const rows = path ? registry.path(path, source) : registry.page(ownershipBatchLimit + 1, offset, true);
+  async function sync(path: string | undefined, source: string | undefined, offset: number, signal: AbortSignal, kind: OwnerKind = 'project') {
+    const rows = path ? registry.path(path, source).filter(row => ownerKind(row) === kind)
+      : registry.page(ownershipBatchLimit + 1, offset, true);
     if (path && rows.length !== 1) return { state: 'held' as const, path, reason: 'binding' as const };
     const results = await serial('audit', () => syncRows(rows.slice(0, ownershipBatchLimit), signal, true));
     if (signal.aborted) return { state: 'held' as const, reason: 'unavailable' as const, owners: results };
@@ -1064,6 +1109,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   let observationOffset = 0;
   return { route, read, change, request: find, status, control, guardedSdk, activeTarget, dependentOwner, checkLegacyTodo, moveReadiness,
     reviewMove, runMove, moveFence,
+    blocksAreaRename: (source: string, path: string, destination: string, declaredId?: unknown) =>
+      registry.activeBindings(source).some(row => row.kind === 'area' &&
+        (overlapsOwner(row.path, path) || overlapsOwner(row.path, destination) ||
+          typeof declaredId === 'string' && projectIdKey(declaredId) === row.project_key)),
     fence: (source: string, id: string) => moveFence(source, id) || ownerFence(source, id),
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {

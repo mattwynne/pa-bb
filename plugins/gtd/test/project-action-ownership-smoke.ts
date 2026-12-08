@@ -30,6 +30,8 @@ const pilotCommit = 'e5d10562af46db3619664610d4e9c347efb254fd';
 const v2Commit = '24eadd1ba35bb7cb061096f3b85472c0db69d90c';
 const deployedCommit = '3648024c71eface5809de11db6d857ca8d4ddba1';
 const candidateCommit = process.env.BB_REVIEW_GTD_COMMIT;
+const areaProviderCommit = process.env.BB_REVIEW_AREA_PROVIDER_COMMIT;
+const areaBase = '4877ca91fa3ec873261e7d6d2c8700baa9947d3d';
 const code = join(root, 'code');
 const installPath = (plugin: string) => join(code, 'plugins', plugin);
 const run = promisify(execFile);
@@ -47,6 +49,11 @@ const third = { ...target, id: 'Projects/Active/Prime.md' };
 const heldPath = 'Projects/Active/Unreviewable.md';
 const projectId = 'project-7502585e-65a4-4cf6-93d0-61af616d9336';
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const areaNotes = ['Workshop', 'Reading', ...Array.from({ length: 10 }, (_, i) => 'Area ' + (i + 3))]
+  .map((name, i) => ({
+    source, id: 'Areas/' + name + '.md', kind: 'area' as const,
+    stable: (i % 2 ? 'area-' : 'area_') + randomUUID(), taskCount: i < 6 ? 4 : i < 9 ? 3 : 0,
+  }));
 await Promise.all(['.obsidian', 'Projects/Active/Paint', 'Projects/Active/Prime', 'Projects/Deferred', 'Projects/Done', 'Areas/Workshop/Stores', 'Contexts']
   .map(path => mkdir(join(vault, path), { recursive: true })));
 await mkdir(home);
@@ -69,6 +76,12 @@ const synthetic = [
   ...Array.from({ length: 320 }, (_, i) => ['Projects/Active/Paint/Support ' + i + '.md', '# Generated support\n']),
 ];
 await Promise.all(synthetic.map(([path, text]) => writeFile(join(vault, path), text)));
+if (areaProviderCommit) {
+  await mkdir(join(vault, 'Areas/Folder only'));
+  await Promise.all(areaNotes.map(({ id, stable, taskCount }, i) => writeFile(join(vault, id),
+    `---\nid: ${stable}\n---\n\n## Standard\n\nGenerated standard.\n` + (taskCount ? '\n## TODO\n\n' +
+      Array.from({ length: taskCount }, (_, j) => `- [${[' ', '/', 'x'][j % 3]}] Generated Area task ${i + 1}.${j + 1}\n`).join('') : ''))));
+}
 let server: ReturnType<typeof spawn> | undefined;
 let stopped: Promise<unknown> | undefined;
 function startServer() {
@@ -154,9 +167,9 @@ async function loadCandidate() {
   }
 }
 
-try {
+async function runSmoke() {
   await mkdir(code);
-  await extract(pilotCommit, 'plugins/gtd', 'plugins/obsidian', 'shared');
+  await extract(areaProviderCommit ? areaBase : pilotCommit, 'plugins/gtd', 'plugins/obsidian', 'shared');
   for (const plugin of ['gtd', 'obsidian']) {
     await symlink(join(checkout, 'plugins', plugin, 'node_modules'), join(installPath(plugin), 'node_modules'));
   }
@@ -204,6 +217,101 @@ try {
   const inbox = (method: string, input: unknown) => rpc('inbox-zero', 'forward', { method, input });
   const desktop = await waitFor(() => rpc('obsidian', 'status'), data => data.desktop?.state === 'ready') as any;
   assert.equal(desktop.desktop.mode, 'managed');
+  if (areaProviderCommit) {
+    const projectPreview = await control('preview');
+    assert.equal(projectPreview.state, 'reviewed', JSON.stringify(projectPreview));
+    const projectCheckpoint = await control('activate', projectPreview.reviewRevision);
+    assert.equal(projectCheckpoint.state, 'owned');
+    const projectActions = await list();
+    const areaPaths = areaNotes.flatMap(note => ['--area', note.id]);
+    const checkArea = (verb: string, id: string) => command('gtd', 'ownership', verb, '--area', id);
+    const workshop = { source, id: areaNotes[0].id, kind: 'area' as const };
+    const restart = async () => {
+      startServer();
+      await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
+      await waitFor(() => rpc('obsidian', 'status'), data => data.desktop?.state === 'ready');
+    };
+    await stopServer();
+    await loadCandidate();
+    await cli('plugin', 'build', installPath('gtd'));
+    await restart();
+    assert.deepEqual(await ownership('status', target.id), projectCheckpoint);
+    assert.equal((await checkArea('preview', workshop.id)).reason, 'unavailable');
+    await stopServer();
+    await extract(areaProviderCommit, 'plugins/obsidian');
+    await cli('plugin', 'build', installPath('obsidian'));
+    await restart();
+
+    const areaBytes = () => Promise.all(areaNotes.map(({ id }) => readFile(join(vault, id), 'utf8')));
+    const originals = await areaBytes();
+    const reviewed = await command('gtd', 'ownership', 'preview', ...areaPaths);
+    assert.deepEqual(reviewed.results.map((row: any) => row.state), areaNotes.map(() => 'reviewed'));
+    assert.deepEqual(reviewed.results.map((row: any) => row.areaId), areaNotes.map(note => note.stable));
+    const revisions = reviewed.results.flatMap((row: any) => ['--revision', row.reviewRevision]);
+    await writeFile(join(vault, workshop.id), originals[0] + '\nChanged during review.\n');
+    assert.equal((await command('gtd', 'ownership', 'activate', '--area', workshop.id, ...revisions.slice(0, 2))).reason, 'revision_changed');
+    await writeFile(join(vault, workshop.id), originals[0]);
+    const imported = await command('gtd', 'ownership', 'activate', ...areaPaths, ...revisions);
+    assert.deepEqual(imported.results.map((row: any) => row.state), areaNotes.map(() => 'owned'));
+    assert.deepEqual(await areaBytes(), originals);
+    assert.equal((await checkArea('preview', 'Areas/Folder only/')).reason, 'binding');
+    assert.equal((await checkArea('preview', 'Areas/Workshop/Stores/Index.md')).reason, 'binding');
+    const areasActions = () => Promise.all(areaNotes.map(({ source, id }) => rpc('gtd', 'readAreaActions', { source, id })));
+    const snapshots = await areasActions();
+    assert.deepEqual(snapshots.map(row => row.actions.length), areaNotes.map(note => note.taskCount));
+    assert.equal(snapshots.reduce((count, row) => count + row.actions.length, 0), 33);
+    const browse = await rpc('gtd', 'browseActions');
+    assert.equal(browse.complete, true);
+    assert.equal(browse.actions.filter((row: any) => row.kind === 'area' && row.next).length, 24);
+
+    const request = { requestId: randomUUID(), target: workshop, text: 'Approved Area follow-up' };
+    assert.equal(await inbox('addAction', request), 'accepted');
+    await waitFor(() => inbox('mutationOutcome', { requestId: request.requestId }), value => value === 'applied', 85_000);
+    const follow = { requestId: randomUUID(), action: { addedBy: request.requestId }, status: 'done' };
+    assert.equal(await inbox('changeAction', follow), 'accepted');
+    await waitFor(() => inbox('mutationOutcome', { requestId: follow.requestId }), value => value === 'applied', 85_000);
+    assert.match((await areaBytes())[0], /- \[x\] Approved Area follow-up/);
+    const projected = await areaBytes();
+    const afterActions = await areasActions();
+    const afterStatus = await checkArea('status', workshop.id);
+    await stopServer();
+    await restart();
+    assert.deepEqual(await ownership('status', target.id), projectCheckpoint);
+    assert.deepEqual(await list(), projectActions);
+    assert.deepEqual(await checkArea('status', workshop.id), afterStatus);
+    assert.deepEqual(await areasActions(), afterActions);
+    for (const [method, command] of [['addAction', request], ['changeAction', follow]] as const) {
+      assert.equal(await inbox(method, command), 'accepted');
+      assert.equal(await inbox('mutationOutcome', { requestId: command.requestId }), 'applied');
+    }
+    assert.deepEqual(await areaBytes(), projected);
+    const backup = await ownership('backup');
+    assert.equal(backup.verification, 'verified');
+    assert.equal(backup.activeOwners, 13);
+    assert.equal(backup.pendingProduction, 0);
+    const database = join(env.BB_DATA_DIR, 'plugins', 'gtd', 'data.db');
+    const original = join(root, 'original.db');
+    await stopServer();
+    await rename(database, original);
+    await copyFile(backup.path, database);
+    await restart();
+    assert.deepEqual((await ownership('recovery-status')).receipt, backup.receipt);
+    const unknown = { ...request, requestId: randomUUID() };
+    assert.deepEqual(await inbox('addAction', unknown), { code: 'conflict' });
+    assert.deepEqual(await areaBytes(), projected);
+    await stopServer();
+    await rm(database);
+    await rename(original, database);
+    await restart();
+    assert.equal(await inbox('mutationOutcome', { requestId: request.requestId }), 'applied');
+    assert.deepEqual(await checkArea('status', workshop.id), afterStatus);
+    const evidence = { base: areaBase, gtd: candidateCommit, provider: areaProviderCommit, areas: 12, importedTasks: 33, projectCheckpointPreserved: true,
+      sameRequestsAfterColdRestart: true, confirmedLocalDelivery: true, backup: 'verified and fenced on cold open' };
+    await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });
+    console.log(JSON.stringify(evidence));
+    console.log('Evidence: ' + artifacts);
+    return;
+  }
   const initial = await list();
   assert.equal(initial.actions[0].text, 'Sand boards');
   const preview = await control('preview');
@@ -491,6 +599,9 @@ try {
   await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n');
   console.log(JSON.stringify(evidence));
   console.log('Evidence: ' + artifacts);
+}
+try {
+  await runSmoke();
 } finally {
   await stopServer();
   await rm(root, { force: true, recursive: true });
