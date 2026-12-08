@@ -22,7 +22,8 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const header = () => `---\r\nid: project-${randomUUID()}\r\n---\r\n\r\n`;
   const originalFirst = header() + '## Journal\r\n\r\nKeep this.\r\n';
   const originalDelete = header() + '## TODO\r\n\r\n- [ ] Parent\r\n- [ ] Other\r\n\r\n## Journal\r\n\r\nKeep this.\r\n';
-  await Promise.all(['.obsidian', 'Projects', 'Areas'].map(folder => mkdir(join(directory, folder))));
+  await Promise.all(['.obsidian', 'Projects/Active', 'Projects/Done', 'Areas']
+    .map(folder => mkdir(join(directory, folder), { recursive: true })));
   await writeFile(join(directory, '.obsidian/app.json'), '{"alwaysUpdateLinks":true}');
   const bytes = path => readFile(join(directory, path), 'utf8');
   const edit = (path, text) => writeFile(join(directory, path), text);
@@ -47,7 +48,8 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   } } });
   const peer = { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } };
   let drop;
-  const gtd = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source }, sdk: { plugins: {
+  const gtd = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source }, sdk: {
+    threads: { async list() { return []; } }, plugins: {
     async callRpc({ pluginId, method, input }) {
       assert.equal(pluginId, 'obsidian');
       const fault = method === 'writeNoteSection' ? drop : undefined;
@@ -128,4 +130,51 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   assert.equal(state(operationId), 'applied');
   assert.equal(await bytes(deletion.id), originalDelete.replace('- [ ] Parent\r\n', ''));
   assert.deepEqual(ids(deletion.id), [other.id]);
+
+  const paired = target('Active/Pair');
+  const pairedDone = target('Done/Pair');
+  const companion = 'Projects/Active/Pair/Companion target.md';
+  const companionDone = 'Projects/Done/Pair/Companion target.md';
+  await mkdir(join(directory, 'Projects/Active/Pair'));
+  await edit(companion, '# Companion');
+  await edit(paired.id, header() + '## TODO\r\n\r\n- [ ] Sort contents\r\n');
+  const referrer = 'Reference.md';
+  await edit(referrer, '[[Projects/Active/Pair|project]] and [[Projects/Active/Pair/Companion target|companion]].\n');
+  await own(paired.id);
+  const pairedIds = ids(paired.id);
+  const moved = await rpc('changeProject', { source, id: paired.id, change: { kind: 'done' } });
+  assert.equal(moved.state, 'done', JSON.stringify(moved));
+  assert.deepEqual(ids(pairedDone.id), pairedIds);
+  const repaired = await bytes(referrer);
+  const links = repaired.match(/\[\[[^\]]+\]\]/g);
+  assert.equal(links.length, 2);
+  assert.match(links[1], /\[\[Companion target\|companion\]\]/);
+  for (const [index, path] of [pairedDone.id, companionDone].entries()) {
+    const reply = await vault.harness.behavior.callAgentTool('obsidian_resolve_link', {
+      vaultId: source, path: referrer, link: links[index],
+    }, { threadId: 'synthetic' });
+    assert.notEqual(reply.isError, true, JSON.stringify(reply));
+    const resolved = JSON.parse(reply.content[0].text);
+    assert.equal(resolved.status, 'resolved');
+    assert.equal(resolved.target, path);
+  }
+
+  const linked = target('Active/Linked task');
+  const linkedDone = target('Done/Linked task');
+  await mkdir(join(directory, 'Projects/Active/Linked task'));
+  await edit('Projects/Active/Linked task/Checklist target.md', '# Checklist target');
+  await edit(linked.id, header() +
+    '## TODO\r\n\r\n- [ ] See [[Projects/Active/Linked task/Checklist target]]\r\n');
+  await own(linked.id);
+  const linkedIds = ids(linked.id);
+  const result = await rpc('changeProject', { source, id: linked.id, change: { kind: 'done' } });
+  assert.equal(result.state, 'unconfirmed', JSON.stringify(result));
+  assert.match(await bytes(linkedDone.id), /- \[ \] See \[\[Checklist target\]\]/);
+  assert.deepEqual(ids(linked.id), linkedIds);
+  assert.equal(owner(linkedDone.id), undefined);
+  for (const endpoint of [linked, linkedDone]) {
+    const write = await rpc('changeNoteAction', { ...endpoint, operationId: randomUUID(),
+      change: { operation: 'add', text: 'Do not write during unsettled move' } });
+    assert.equal(write.outcome, 'not_saved');
+  }
 });

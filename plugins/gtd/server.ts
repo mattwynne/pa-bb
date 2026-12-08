@@ -362,28 +362,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     transition = task;
     try { return await task; } finally { transition = undefined; invalidate(); }
   }
-  function legacyOwnershipEvidence({ source, path }: { source: string; path: string }) {
+  function legacyOwnershipEvidence({ source, path }: { source: string; path: string }, planId?: string) {
     // Called once by preview and again inside the drained transition. The
     // original admission rows survive activation and release.
     const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
     const touches = (value: unknown) => typeof value === 'string' && [path, path.slice(0, -3)].some(candidate =>
       key(value) === key(candidate) || key(value).startsWith(key(candidate) + '/') || key(candidate).startsWith(key(value) + '/'));
     const commands = mutationQueue.ownershipEvidence(source, touches);
-    const unfinishedMoves = (db.prepare(`SELECT plan, move_op, attempted FROM project_change_plans
+    const unfinishedMoves = (db.prepare(`SELECT id, plan, move_op, attempted FROM project_change_plans
       WHERE json_extract(plan, '$.source') = ? AND coalesce(json_extract(plan, '$.settled'), 0) = 0`).all(source) as
-      { plan: string; move_op: string | null; attempted: string }[]).some(row => {
+      { id: string; plan: string; move_op: string | null; attempted: string }[]).some(row => {
+        if (row.id === planId) return false;
         const plan = JSON.parse(row.plan);
         // An attempted standalone Area assignment never dispatches again.
         // The provider check accounts for any unsettled effects of its first write.
         return !!plan.destination && [plan.id, plan.owner, plan.destination].some(touches) &&
-          !!(row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || plan.areaOperation);
+          !!(row.move_op || row.attempted !== '[]' || plan.ownedGeneration || plan.noteAttempted || plan.folderAttempted || plan.areaOperation);
       });
-    const deferrals = (db.prepare('SELECT scope, owner, destination FROM project_deferrals WHERE complete = 0')
-      .all() as { scope: string; owner: string; destination: string }[])
-      .some(row => scopeSource(row.scope) === source && [row.owner, row.destination].some(touches));
-    const reactivations = (db.prepare('SELECT scope, owner, request FROM project_reactivations')
-      .all() as { scope: string; owner: string; request: string }[])
-      .some(row => scopeSource(row.scope) === source && [row.owner, JSON.parse(row.request).destination].some(touches));
+    const deferrals = (db.prepare('SELECT scope, owner, destination, move_plan FROM project_deferrals WHERE complete = 0')
+      .all() as { scope: string; owner: string; destination: string; move_plan: string | null }[])
+      .some(row => row.move_plan !== planId && scopeSource(row.scope) === source && [row.owner, row.destination].some(touches));
+    const reactivations = (db.prepare('SELECT scope, owner, request, plan_id FROM project_reactivations')
+      .all() as { scope: string; owner: string; request: string; plan_id: string }[])
+      .some(row => row.plan_id !== planId && scopeSource(row.scope) === source && [row.owner, JSON.parse(row.request).destination].some(touches));
     const renaming = (db.prepare('SELECT plan FROM area_renames WHERE vault = ? AND completed = 0')
       .all(source) as { plan: string }[]).some(({ plan }) => JSON.parse(plan).assignments.some((row: { path: string }) => touches(row.path)));
     const undo = [...actionRemovals.values()].some(row => row.expiresAt > Date.now() && row.target.source === source && touches(row.target.id));
@@ -1059,7 +1060,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     if ('target' in action) return { target: action.target, text: action.text };
     const addition = mutationQueue.request(caller, action.addedBy);
     if (addition?.command.kind === 'add_action') return {
-      target: addition.command.target,
+      target: production?.dependentTarget('plugin:' + action.addedBy, addition.scope, addition.command.target) ?? addition.command.target,
       text: withActionContexts(addition.command.text, '', addition.command.contexts),
     };
   }
@@ -1367,7 +1368,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { ...config, automaticReactivation: false };
     return { ...config, automaticReactivation: !closing && config.automaticReactivation };
   }, reactivationClock, dependencies?.chooseEmoji, (source, id) => cohort?.route({ kind: 'project', source, id }, 'legacy-write') === 'fenced',
-    production?.fence);
+    production);
   const ownedProject = async (source: string, id: string) =>
     cohort?.manifest.ownedInventory && cohort.matchesSelection(await settings.get()) &&
       cohort.route({ kind: 'project', source, id }, 'reference') !== 'legacy' ? cohort : undefined;
@@ -1502,8 +1503,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     return owned ? owned.prepareProject(input.id, projectCommand(input), input.expectedHash, signal) : changes.prepare(input, signal);
   });
   changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reports available move progress and exact operation IDs. With finishLinks:true, recheck and continue checked local delivery from its saved steps. This can replay an exact original attempt when Obsidian proves nonpublication. The disposable GTD cohort also checks pending delivery automatically. Inspect an uncertain receipt before starting another change.', async (input, signal) => {
-    const result = await cohort?.checkProject(input.planId, signal, input.finishLinks);
-    return result ?? changes.check(input, signal);
+    try {
+      const result = await cohort?.checkProject(input.planId, signal, input.finishLinks);
+      return result ?? await changes.check(input, signal);
+    } finally { if (input.finishLinks) invalidate(); }
   });
   changeTool(changeNames[3], deferInput, 'Explicitly defer one project in the configured GTD source. Supply the exact project ID and a local calendar date (YYYY-MM-DD). Moves the project to Deferred, verifies existing links and the top-level defer-until field. Use the current Deferred ID to change the date. After uncertainty, inspect the returned operation IDs and retry only the same request to reconcile it.', async (input, signal) => {
     invalidate();
@@ -1519,15 +1522,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   changeTool(changeNames[4], changeInput, 'Apply one requested project change directly. Use its exact source and ID. Set areaPaths to the complete list of exact Area paths ([] clears), or status to a status folder. areaPath is also accepted for a single Area note (null clears). Keep the returned plan ID for recovery.', async (input, signal) => {
     const owned = await ownedProject(input.source, input.id);
-    if (!owned) return changes.change(input, signal);
+    if (!owned) {
+      try { return await changes.change(input, signal); }
+      finally { invalidate(); }
+    }
     const result = await owned.updateProject(input.id, projectCommand(input), signal);
     invalidate();
     return result;
   });
   changeTool(changeNames[5], applyInput, 'Apply a previously reviewed GTD project change once. Supply its exact plan ID. Inspect any unconfirmed result before taking further action.', async (input, signal) => {
-    const result = await cohort?.applyProject(input.planId, signal);
-    if (result) invalidate();
-    return result ?? changes.apply(input, signal);
+    try {
+      const result = await cohort?.applyProject(input.planId, signal);
+      return result ?? await changes.apply(input, signal);
+    } finally { invalidate(); }
   });
   const renameTool = 'gtd_rename_area';
   bb.agents.registerTool({

@@ -48,7 +48,7 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
     ...Array.from({ length: 152 }, (_, i): [string, string] => [projectRoot + '/Example ' + i + '.md', '## TODO\n\n- [ ] Example\n']),
     ...Array.from({ length: 320 }, (_, i): [string, string] => [selected.id.slice(0, -3) + '/Support ' + i + '.md', '# Generated support\n']),
   ]);
-  const props = (text: string) => Object.fromEntries([...text.matchAll(/^(id|area): (.+)$/gm)].map(m => [m[1], m[2]]));
+  const props = (text: string) => Object.fromEntries([...text.matchAll(/^(id|area|defer-until): (.+)$/gm)].map(m => [m[1], m[2]]));
   const receipts = new Map<string, { path: string; outcome: string; previousHash: string; hash: string }>();
   const dispatched: { path: string; id: string; method: string; expectedHash: string }[] = [];
   let fingerprint = sha('fixture directory'), providerPending = false;
@@ -66,7 +66,13 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   let onScopeGrant: (() => void) | undefined;
   let moveFailure: Error | undefined;
   const moveCalls: unknown[] = [];
+  const moveReceipts = new Map<string, {
+    vaultId: string; path: string; destination: string; operationId: string; outcome: string; localExpectedHash?: string;
+  }>();
+  const moveDispatches: { operationId: string; kind: string; path: string; destination: string }[] = [];
+  let duringMove: ((kind: string) => Promise<'lose_before' | 'lose_after' | 'refuse' | undefined>) | undefined;
   let linkedProject: string | undefined;
+  let reactivationTime = Date.parse('2026-11-24T20:00:00Z');
   const makeHost = async () => {
     const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source + '/Life' },
       sdk: { threads: {
@@ -84,13 +90,45 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           onScopeGrant?.();
           return access === 'denied' ? { state: 'denied' } : { state: 'granted', fingerprint: scopeFingerprint ?? fingerprint };
         }
-        if (method === 'gtdOwnershipEvidence') return { fingerprint, pending: providerPending };
+        if (method === 'gtdOwnershipEvidence') {
+          if (moveFailure) throw moveFailure;
+          return { fingerprint, pending: providerPending };
+        }
         if (method === 'projectMoveEvidence') {
           moveCalls.push(input);
-          if (moveFailure) throw moveFailure;
           return { revision: sha('tree'), noteHash: sha(notes.get(input.path)!), noteIdentity: sha('identity'),
             current: sha('current'), projected: input.steps.map((step: unknown) => sha(JSON.stringify(step))),
             ...(input.pair && { affected: true }) };
+        }
+        if (method === 'moveReceipt') return moveReceipts.get(input.operationId) ?? null;
+        if (method === 'movePath' || method === 'replayLocalMutation' && input.type === 'move') {
+          const { path, destination, operationId, kind, expectedHash } = input;
+          moveDispatches.push({ operationId, kind, path, destination });
+          const fault = await duringMove?.(kind);
+          if (fault === 'lose_before') throw new Error('synthetic private withheld move dispatch');
+          const endpoints = { vaultId: source, path, destination, operationId };
+          if (fault === 'refuse') return { ...endpoints, outcome: 'not_moved' };
+          assert.equal(moveReceipts.has(operationId), false);
+          assert.ok(!notes.has(destination) && !folders.includes(destination));
+          if (kind === 'note') {
+            assert.equal(sha(notes.get(path)!), expectedHash);
+            notes.set(destination, notes.get(path)!);
+            notes.delete(path);
+          } else {
+            const index = folders.indexOf(path);
+            assert.notEqual(index, -1);
+            folders[index] = destination;
+            for (const [child, text] of [...notes]) {
+              if (!child.startsWith(path + '/')) continue;
+              notes.delete(child);
+              notes.set(destination + child.slice(path.length), text);
+            }
+          }
+          const receipt = { ...endpoints, outcome: 'moved_locally_pending_sync',
+            ...(expectedHash && { localExpectedHash: expectedHash }) };
+          moveReceipts.set(operationId, receipt);
+          if (fault === 'lose_after') throw new Error('synthetic private lost move reply');
+          return receipt;
         }
         if (method === 'inventoryRevision') return null;
         if (method === 'vaultInventory') {
@@ -125,7 +163,8 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           return { hash: sha(alternateObservation), properties: props(alternateObservation), receipt: null };
         }
         if (method === 'noteEvidence') {
-          const proof = { hash: sha(before!), properties: props(before!), receipt: null };
+          const record = receipts.get(input.operationId);
+          const proof = { hash: sha(before!), properties: props(before!), receipt: record?.path === input.path ? record?.outcome : null };
           if (!input.requiredSection) return proof;
           if (olderSectionProof && input.allowMissingSection)
             throw new experimental_PluginRpcCallError({ code: 'invalid_input', message: 'Unsupported opt-in' });
@@ -139,6 +178,15 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           const { section } = windows(before!);
           const match = /^(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ /]\][ \t]+(\S[^\r\n]*)/m.exec(section);
           return { text: match?.[1].trimEnd() ?? null };
+        }
+        if (method === 'writeProperties') {
+          assert.equal(sha(before!), input.expectedHash);
+          const saved = before!.replace(/^defer-until: .+\n/m, '')
+            .replace(/^---\n/, '---\n' + (input.set ? 'defer-until: ' + input.set['defer-until'] + '\n' : ''));
+          notes.set(input.path, saved);
+          receipts.set(input.operationId, { path: input.path, outcome: 'saved_locally_pending_sync',
+            previousHash: input.expectedHash, hash: sha(saved) });
+          return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
         if (method === 'writeNoteSection' || method === 'replayLocalMutation') {
           dispatched.push({ path: input.path, id: input.operationId, method, expectedHash: input.expectedHash });
@@ -169,7 +217,7 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
         throw new Error('Unexpected synthetic method ' + method);
       } } },
     });
-    await plugin({ ...host.bb, storage: { ...host.bb.storage, database: () => db } });
+    await plugin({ ...host.bb, storage: { ...host.bb.storage, database: () => db } }, undefined, () => reactivationTime);
     return host;
   };
   let host = await makeHost();
@@ -248,16 +296,10 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
     const dispatchedBefore = dispatched.length;
     const notesBefore = [...notes];
     const destination = projectRoot + '/Done/Paint.md';
-    const step = { path: selected.id, destination, kind: 'note' };
-    const pair = { path: selected.id, destination };
     assert.deepEqual(await check(), { state: 'ready', provider: 'ok', companion: 'present' });
-    assert.deepEqual(moveCalls, [{ vaultId: source, path: selected.id, pair, steps: [
-      step, { path: selected.id.slice(0, -3), destination: destination.slice(0, -3), kind: 'folder' },
-    ] }]);
     const companion = folders.pop()!;
     assert.equal(companion, selected.id.slice(0, -3));
     assert.deepEqual(await check(), { state: 'ready', provider: 'ok', companion: 'absent' });
-    assert.deepEqual(moveCalls.at(-1), { vaultId: source, path: selected.id, steps: [step] });
     folders.push(companion);
     assert.deepEqual(await check(selected.id, 'active'), { state: 'held', reason: 'already_at_destination' });
     assert.deepEqual(await check(legacy.id), { state: 'held', reason: 'not_owned' });
@@ -268,7 +310,6 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
     folders.pop();
     folders[2] = projectRoot + '/Completed';
     assert.equal((await check()).state, 'ready');
-    assert.deepEqual((moveCalls.at(-1) as { pair: unknown }).pair, { ...pair, destination: projectRoot + '/Completed/Paint.md' });
     folders[2] = projectRoot + '/Done';
     notes.set(projectRoot + '/Done/paint.md', '# Synthetic case variant');
     assert.equal((await check()).reason, 'destination_occupied');
@@ -279,22 +320,14 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
     providerPending = true;
     assert.equal((await check()).reason, 'legacy_pending');
     providerPending = false;
-    assert.equal(moveCalls.length, 3);
-    for (const category of ['capacity', 'unsupported', 'conflict', 'ambiguous_link', 'desktop_setup', 'unavailable']) {
-      moveFailure = new experimental_PluginRpcCallError({ code: category === 'conflict' ? 'conflict' : 'invalid',
-        message: 'project_move_evidence:' + category, issues: [{ message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' }] });
-      assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: category, companion: 'present' });
-    }
-    moveFailure = new experimental_PluginRpcCallError({ code: 'handler_error', message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' });
-    assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: 'refused', companion: 'present' });
+    assert.equal(moveCalls.length, 0);
+    moveFailure = new experimental_PluginRpcCallError({ code: 'conflict',
+      message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' });
+    assert.deepEqual(await check(), { state: 'held', reason: 'conflict' });
     moveFailure = Object.assign(new Error('GENERATED_PRIVATE_MOVE_EVIDENCE'), {
       body: { ok: false, error: { code: 'handler_error', message: 'GENERATED_PRIVATE_MOVE_EVIDENCE' } },
     });
-    assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: 'refused', companion: 'present' });
-    moveFailure = Object.assign(new Error('GENERATED_PRIVATE_MOVE_EVIDENCE'), {
-      body: { ok: false, error: { code: 'invalid', message: 'project_move_evidence:capacity' } },
-    });
-    assert.deepEqual(await check(), { state: 'held', reason: 'provider', provider: 'capacity', companion: 'present' });
+    assert.deepEqual(await check(), { state: 'held', reason: 'unavailable' });
     moveFailure = undefined;
     assert.deepEqual(totalChanges(), before);
     assert.deepEqual([...notes], notesBefore);
@@ -456,10 +489,12 @@ id: ${projectId.toUpperCase()}
   assert.equal(dispatched.length, noteWrites);
   assert.equal((await rpc('createProjectFromAction', { ...selected, name: 'Fenced conversion', line: 1,
     version: (await list()).version, operationId: randomUUID() }) as { state: string }).state, 'blocked');
+  providerPending = true;
   const blockedMove = await host.harness.behavior.callAgentTool('gtd_change_project',
     { source, id: selected.id, status: 'done' }, { threadId: 'test' });
   assert.notEqual(typeof blockedMove, 'string');
-  if (typeof blockedMove !== 'string') assert.match(JSON.stringify(blockedMove.content), /Release GTD TODO ownership/);
+  if (typeof blockedMove !== 'string') assert.match(JSON.stringify(blockedMove.content), /could not verify settled TODOs/);
+  providerPending = false;
 
   fault = 'changed';
   const beforeRace = await list();
@@ -617,6 +652,178 @@ id: ${projectId.toUpperCase()}
   assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
   assert.match(logs, /stage=sync outcome=held reason=binding/);
   assert.doesNotMatch(logs, /synthetic private|Paint\.md|Fence alternate|Independently edited diary/);
+
+  await t.test('the ordinary move plan fences both endpoints through a lost reply and cold reopen', async t => {
+    const original = { ...selected, id: projectRoot + '/Active/Move checkpoint.md' };
+    const destination = { ...original, id: projectRoot + '/Done/Move checkpoint.md' };
+    const originalStem = original.id.slice(0, -3);
+    const destinationStem = destination.id.slice(0, -3);
+    const originalText = `---
+id: project-${randomUUID()}
+---
+
+## TODO
+
+- [ ] Keep the action
+`;
+    notes.set(original.id, originalText);
+    folders.push(originalStem);
+    notes.set(originalStem + '/Support.md', '# Generated companion');
+    const ownership = (verb: string, path = original.id, revision?: string) =>
+      cli('ownership', verb, '--project', path, ...(revision ? ['--revision', revision] : []));
+    const preview = await ownership('preview');
+    const activated = await ownership('activate', original.id, preview.reviewRevision);
+    assert.equal(activated.state, 'owned');
+    const tool = async (name: string, input: Record<string, unknown>) => {
+      const reply = await host.harness.behavior.callAgentTool(name, input, { threadId: 'test' });
+      assert.notEqual(typeof reply, 'string');
+      if (typeof reply === 'string') throw new Error(reply);
+      assert.notEqual(reply.isError, true, JSON.stringify(reply));
+      return JSON.parse((reply.content[0] as { text: string }).text);
+    };
+    const write = (target = original, operationId = randomUUID()) =>
+      rpc('changeNoteAction', { ...target, operationId, change: { operation: 'add', text: 'Preserve original request' } });
+    const added = randomUUID();
+    const ready = () => cli('ownership', 'move-readiness', '--project', original.id, '--status', 'done');
+    withheldPath = original.id;
+    try {
+      assert.equal((await write(original, added) as { outcome: string }).outcome, 'uncertain');
+      assert.equal((await ready()).reason, 'pending');
+      assert.equal(moveDispatches.length, 0);
+    } finally { withheldPath = undefined; }
+    assert.equal((await sync(original.id)).state, 'owned');
+    const rows = () => db.prepare('SELECT id, title, status FROM gtd_production_action_rows WHERE owner_id = ? ORDER BY id')
+      .all(activated.generation);
+    const before = rows();
+    const note = notes.get(original.id)!;
+    const requests = () => db.prepare('SELECT * FROM gtd_production_requests WHERE generation = ? ORDER BY id')
+      .all(activated.generation);
+    const savedRequests = requests();
+    const checkpoint = () => productionActionRegistry(db).generation(activated.generation);
+    assert.equal((await ready()).state, 'ready');
+    const prepared = await tool('gtd_prepare_project_change', { source, id: original.id, status: 'done', expectedHash: sha(note) });
+
+    let dispatchEntered!: () => void;
+    const entered = new Promise<void>(resolve => { dispatchEntered = resolve; });
+    let releaseDispatch!: () => void;
+    const release = new Promise<void>(resolve => { releaseDispatch = resolve; });
+    duringMove = async kind => {
+      assert.equal(kind, 'note');
+      const plan = JSON.parse((db.prepare('SELECT plan FROM project_change_plans WHERE id = ?')
+        .get(prepared.planId) as { plan: string }).plan);
+      assert.equal(plan.ownedGeneration, activated.generation);
+      assert.equal(plan.noteAttempted, true);
+      assert.equal(checkpoint()?.move?.planId, prepared.planId);
+      assert.equal(checkpoint()?.move?.destination, destination.id);
+      dispatchEntered();
+      await release;
+      return 'lose_after';
+    };
+    const moving = tool('gtd_apply_project_change', { planId: prepared.planId });
+    await entered;
+    try {
+      assert.equal((await write() as { outcome: string }).outcome, 'not_saved');
+      assert.equal((await write(destination) as { outcome: string }).outcome, 'not_saved');
+      assert.equal(await inbox('addAction', { requestId: randomUUID(), target: destination, text: 'Blocked during move' }), 'rejected');
+      assert.equal((await ready()).reason, 'pending');
+    } finally { releaseDispatch(); }
+    const partial = await moving;
+    assert.equal(partial.moveOutcome, 'project_move_partial');
+    assert.equal(moveDispatches.length, 1);
+    duringMove = undefined;
+    assert.equal(notes.get(destination.id), note);
+
+    await host.harness.lifecycle.dispose();
+    db.close();
+    db = new Database(file, { fileMustExist: true });
+    host = await makeHost();
+    assert.equal((await ownership('status')).move.planId, prepared.planId);
+    assert.equal((await sync(original.id)).reason, 'pending');
+    assert.equal((await write() as { outcome: string }).outcome, 'not_saved');
+    assert.equal((await write(destination) as { outcome: string }).outcome, 'not_saved');
+    assert.equal((await tool('gtd_check_project_change', { planId: prepared.planId })).moveOutcome, 'project_move_partial');
+
+    const finish = () => tool('gtd_check_project_change', { planId: prepared.planId, finishLinks: true });
+    notes.set(projectRoot + '/Duplicate move ID.md', note);
+    assert.equal((await finish()).moveOutcome, 'project_move_partial');
+    notes.delete(projectRoot + '/Duplicate move ID.md');
+    notes.set(destination.id, note.replace(/id: project-.+/, 'id: project-' + randomUUID()));
+    assert.equal((await finish()).moveOutcome, 'project_move_partial');
+    assert.equal(moveDispatches.length, 1, 'An incompatible owner must not trigger the folder operation');
+    notes.set(destination.id, note + '\n## Journal\n\nUnrelated link repair.\n');
+    assert.equal((await finish()).state, 'links_verified');
+    assert.deepEqual(moveDispatches.map(step => step.operationId), [prepared.planId, partial.folderOperationId]);
+    assert.equal(notes.has(original.id), false);
+    assert.equal(notes.get(destinationStem + '/Support.md'), '# Generated companion');
+    const after = await ownership('status', destination.id);
+    assert.equal(after.generation, activated.generation);
+    assert.equal(after.projectId, activated.projectId);
+    assert.equal(after.baselineHash, sha(notes.get(destination.id)!));
+    assert.equal(checkpoint()?.move, undefined);
+    assert.equal(productionActionRegistry(db).activePath(source, original.id.toLowerCase()), undefined);
+    assert.deepEqual(rows(), before);
+    assert.deepEqual(requests(), savedRequests);
+    assert.equal((await write(original, added) as { outcome: string }).outcome, 'saved_locally_pending_sync');
+    assert.equal((await sync(destination.id)).state, 'owned');
+    await t.test('a native refusal restores the same owner after checked nonpublication', async () => {
+      const checked = () => tool('gtd_change_project', { source, id: destination.id, status: 'active' });
+      const count = moveDispatches.length;
+      duringMove = async () => 'refuse';
+      try { assert.equal((await checked()).moveOutcome, 'not_moved'); }
+      finally { duringMove = undefined; }
+      assert.equal(moveDispatches.length - count, 1);
+      assert.equal(checkpoint()?.path, destination.id);
+      assert.equal(checkpoint()?.move, undefined);
+      assert.deepEqual(rows(), before);
+    });
+
+    await t.test('an absent folder receipt after dispatch holds both paths and does not replay the folder', async () => {
+      const other = { ...original, id: projectRoot + '/Active/Uncertain folder.md' };
+      const otherDone = { ...other, id: projectRoot + '/Done/Uncertain folder.md' };
+      notes.set(other.id, originalText.replace(/id: project-.+/, 'id: project-' + randomUUID()));
+      folders.push(other.id.slice(0, -3));
+      const { reviewRevision } = await ownership('preview', other.id);
+      assert.equal((await ownership('activate', other.id, reviewRevision)).state, 'owned');
+      const count = moveDispatches.length;
+      duringMove = async kind => kind === 'folder' ? 'lose_before' : undefined;
+      let incomplete;
+      try { incomplete = await tool('gtd_change_project', { source, id: other.id, status: 'done' }); }
+      finally { duringMove = undefined; }
+      assert.equal(incomplete.moveOutcome, 'project_move_partial');
+      assert.equal((await tool('gtd_check_project_change', { planId: incomplete.planId, finishLinks: true })).moveOutcome, 'project_move_partial');
+      assert.equal(moveDispatches.length - count, 2);
+      assert.equal((await ownership('status', other.id)).move.planId, incomplete.planId);
+      assert.equal((await write(other) as { outcome: string }).outcome, 'not_saved');
+      assert.equal((await write(otherDone) as { outcome: string }).outcome, 'not_saved');
+    });
+
+    await t.test('the ordinary deferral and due reactivation preserve the moved owner', async () => {
+      const deferral = await tool('gtd_defer_project', { id: destination.id, deferUntil: '2026-11-25' });
+      assert.equal(deferral.state, 'deferred', JSON.stringify(deferral));
+      assert.equal(deferral.dateVerified, true);
+      assert.equal(checkpoint()?.path, deferral.id);
+      assert.match(notes.get(deferral.id)!, /defer-until: 2026-11-25/);
+      assert.deepEqual(rows(), before);
+      const rename = await rpc('changeProject', { source, id: deferral.id, change: { kind: 'rename', name: 'Renamed checkpoint' } }) as {
+        state: string; id: string;
+      };
+      assert.equal(rename.state, 'renamed', JSON.stringify(rename));
+      assert.equal(checkpoint()?.path, rename.id);
+      await host.harness.behavior.setSettings({ automaticReactivation: true });
+      await host.harness.behavior.runSchedule('project-reactivation');
+      assert.equal(checkpoint()?.path, rename.id);
+      reactivationTime = Date.parse('2026-11-25T20:00:00Z');
+      await host.harness.behavior.runSchedule('project-reactivation');
+      const active = projectRoot + '/Active/Renamed checkpoint.md';
+      assert.equal(checkpoint()?.path, active);
+      assert.doesNotMatch(notes.get(active)!, /defer-until:/);
+      assert.equal(checkpoint()?.baseline.hash, sha(notes.get(active)!));
+      assert.deepEqual(rows(), before);
+      await host.harness.behavior.setSettings({ automaticReactivation: false });
+    });
+
+    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /synthetic private|Move checkpoint/);
+  });
 
   await t.test('sectioned and absent TODOs deliver changes under checked ownership', async t => {
     const sectioned = { ...selected, id: projectRoot + '/Active/Sectioned.md' };

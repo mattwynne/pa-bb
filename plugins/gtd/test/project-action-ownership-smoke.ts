@@ -63,6 +63,8 @@ const synthetic = [
   ['Areas/Workshop.md', '## TODO\n\n- [ ] Lock up\n'],
   ['Areas/Workshop/Stores/Index.md', '# Supplies\n'],
   ['Contexts/Errands.md', '# Errands\n'],
+  ['Projects/Active/Prime/Coat.md', '# Coat\n'],
+  ['Backlinks.md', '[[Projects/Active/Prime|prime]] and [[Projects/Active/Prime/Coat|coat]].\n'],
   ...Array.from({ length: 152 }, (_, i) => ['Projects/Active/Example ' + i + '.md', '## TODO\n\n- [ ] Example\n']),
   ...Array.from({ length: 320 }, (_, i) => ['Projects/Active/Paint/Support ' + i + '.md', '# Generated support\n']),
 ];
@@ -343,29 +345,16 @@ try {
   assert.deepEqual(await moveReadiness(third.id), { state: 'ready', provider: 'ok', companion: 'present' });
   assert.deepEqual(await moveReadiness(second.id), { state: 'ready', provider: 'ok', companion: 'absent' });
   assert.deepEqual(await moveReadiness(third.id, 'deferred'), { state: 'held', reason: 'destination_occupied' });
-  const moveDiagnostic = (category: string) => new RegExp(`Obsidian rpc ${category}\\b`, 'g');
-  const diagnosticCount = async (category: string) =>
-    (await cli('plugin', 'logs', 'obsidian', '--lines', '200')).match(moveDiagnostic(category))?.length ?? 0;
-  for (const [category, paths] of [
-    ['capacity', Array.from({ length: 40 }, (_, index) => `Capacity ${index}.md`)],
-    ['unsupported', ['unsupported.txt']],
-    ['conflict', ['.hidden-evidence.md']],
-  ] as const) {
-    const before = await diagnosticCount(category);
-    try {
-      await Promise.all(paths.map(path => writeFile(join(vault, path), '# Generated move evidence\n')));
-      assert.deepEqual(await moveReadiness(third.id), { state: 'held', reason: 'provider', provider: 'refused', companion: 'present' });
-      await waitFor(() => diagnosticCount(category), count => count > before);
-    } finally {
-      await Promise.all(paths.map(path => rm(join(vault, path), { force: true })));
-    }
-  }
+  // The stock native route stays available above the separate whole-tree evidence limit.
+  await Promise.all(Array.from({ length: 80 }, (_, index) =>
+    writeFile(join(vault, 'Projects/Active/Paint', 'Additional ' + index + '.md'), '# Generated support\n')));
+  assert.deepEqual(await moveReadiness(third.id), { state: 'ready', provider: 'ok', companion: 'present' });
   assert.deepEqual(await ownership('status'), beforeDowngrade);
   assert.deepEqual(await readNotes(), beforeDowngradeNotes);
   assert.ok((await lstat(join(vault, third.id.slice(0, -3)))).isDirectory());
   await assert.rejects(lstat(join(vault, 'Projects/Done/Prime.md')), { code: 'ENOENT' });
   await assert.rejects(lstat(join(vault, 'Projects/Done/Prime')), { code: 'ENOENT' });
-  console.log('Verified stock BB managed Desktop move readiness and deployed refusal diagnostics.');
+  console.log('Verified stock BB managed Desktop move readiness above the whole-tree evidence limit.');
   const restoredRelease = await ownership('release-preview', second.id);
   assert.equal(restoredRelease.state, 'reviewed');
   assert.equal((await command('gtd', 'ownership', 'release', '--project', second.id, '--revision', restoredRelease.reviewRevision)).state, 'released');
@@ -424,6 +413,33 @@ try {
   await waitFor(() => inbox('mutationOutcome', { requestId: unknown.requestId }), value => value === 'applied');
   assert.match(await readFile(join(vault, third.id), 'utf8'), /Fenced generated delivery/);
 
+  const sourceBefore = await readFile(join(vault, third.id), 'utf8');
+  const actionsBefore = await list(third.id);
+  const ownerBefore = await ownership('status', third.id);
+  const donePath = 'Projects/Done/Prime.md';
+  const done = await rpc('gtd', 'changeProject', { source, id: third.id, change: { kind: 'done' } });
+  assert.equal(done.state, 'done', JSON.stringify(done));
+  assert.equal(done.movedToDone, true);
+  await assert.rejects(lstat(join(vault, third.id)), { code: 'ENOENT' });
+  await assert.rejects(lstat(join(vault, third.id.slice(0, -3))), { code: 'ENOENT' });
+  assert.equal(await readFile(join(vault, donePath), 'utf8'), sourceBefore);
+  assert.equal(await readFile(join(vault, 'Projects/Done/Prime/Coat.md'), 'utf8'), '# Coat\n');
+  assert.equal(await readFile(join(vault, 'Backlinks.md'), 'utf8'),
+    '[[Projects/Done/Prime|prime]] and [[Coat|coat]].\n');
+  const ownerAfter = await ownership('status', donePath);
+  assert.equal(ownerAfter.generation, ownerBefore.generation);
+  assert.equal(ownerAfter.projectId, ownerBefore.projectId);
+  assert.deepEqual(await list(donePath), actionsBefore);
+  assert.equal((await command('gtd', 'projects', '--status', 'done', '--json')).projects.some((project: { id: string }) => project.id === donePath), true);
+  assert.equal(await inbox('addAction', unknown), 'accepted');
+  assert.equal(await inbox('mutationOutcome', { requestId: unknown.requestId }), 'applied');
+  assert.equal(await readFile(join(vault, donePath), 'utf8'), sourceBefore);
+  const followMoved = { requestId: randomUUID(), action: { addedBy: unknown.requestId }, status: 'done' };
+  assert.equal(await inbox('changeAction', followMoved), 'accepted');
+  await waitFor(() => inbox('mutationOutcome', { requestId: followMoved.requestId }), value => value === 'applied');
+  assert.match(await readFile(join(vault, donePath), 'utf8'), /- \[x\] Fenced generated delivery/);
+  console.log('Verified native Panel Done, companion, backlinks, TODO identity and Inbox Zero follow-up.');
+
   const evidence = { stockBb: '0.50.1', desktop: desktop.desktop, generatedFiles: synthetic.length, project: target.id,
     generation: active.generation, activationRevision: preview.reviewRevision, releaseRevision: pair.reviewRevision,
     upgradedFrom: pilotCommit, additionalOwners: batch.results.map((row: any) => ({ path: row.path, generation: row.generation })),
@@ -432,6 +448,7 @@ try {
     alternatePath: { duplicateDirect: 'not_saved', movedDirect: 'not_saved', movedInboxZero: 'needs_attention', canonical: 'binding' },
     adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' }, scope: 'disconnected then restored',
     downgrade: { build: pilotCommit, startup: 'refused', restored: 'owners, actions, receipts and release verified' },
+    move: { from: third.id, to: donePath, generation: ownerAfter.generation, projectId: ownerAfter.projectId },
     inspection: { receipt: inspected.receipt, originalColdOpen: 'known and fresh requests verified',
       copyColdOpen: 'verified and retryable conflict', copyDowngrades: [pilotCommit, v2Commit, deployedCommit] } };
   await writeFile(join(artifacts, 'plugin.log'), logs, { mode: 0o600 });

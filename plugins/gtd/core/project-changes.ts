@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from './project-emoji.ts';
 import { noteOperationId as operationId } from './operation-id.ts';
 import { hasProjectCompanion, statusMoveDestination } from './project-move-target.ts';
+import type { OwnedProjectMove, projectActionOwnership } from '../adapters/project-action-ownership.ts';
 
 export const changeNames = [
   'gtd_browse_area_targets',
@@ -71,6 +72,7 @@ export const checkInput = z
 const moveReceipt = z.object({
   operationId: z.string().uuid(), vaultId: z.string(), path: relativeFolder, destination: relativeFolder,
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
+  localExpectedHash: hash.optional(),
   legacy: z.object({
     paired: z.boolean(),
     expectedHash: hash.optional(),
@@ -104,6 +106,8 @@ type Plan = {
   threads: string[];
   direct?: true;
   noteAttempted?: boolean;
+  noteRefused?: true;
+  ownedGeneration?: string;
   folderOperation?: string;
   folderAttempted?: boolean;
   relativeAreaDeclaration?: unknown;
@@ -138,7 +142,8 @@ export function safeChangeError(e: unknown) {
     : 'Evidence unavailable or changed. Inspect the plan, note and receipts before any further write.';
 }
 export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>,
-  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean, productionFence?: (source: string, id: string) => boolean) {
+  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean,
+  production?: Pick<ReturnType<typeof projectActionOwnership>, 'reviewMove' | 'runMove' | 'moveFence'>) {
   const db = bb.storage.database();
   db.exec(
     `CREATE TABLE IF NOT EXISTS project_change_plans (id TEXT PRIMARY KEY, created INTEGER NOT NULL, plan TEXT NOT NULL, move_op TEXT, attempted TEXT NOT NULL DEFAULT '[]')`,
@@ -252,6 +257,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     s ??= await scope();
     if (input.source !== s.source) refuse('Wrong project source.');
     if (cohortFence?.(input.source, input.id)) refuse('The disposable cohort owns this project note.');
+    if (production?.moveFence(input.source, input.id)) refuse('Inspect the existing project move before starting another change.');
     const { e, rows } = observed ?? await inventory(s, signal);
     const item = rows.find((p) => p.id === input.id);
     if (!item) return refuse('Exact project not found. If already moved, inspect the original plan.');
@@ -298,8 +304,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       p.project = hasProjectCompanion(owner, e.entries) ? 'paired' : 'standalone';
       p.destination = destinationStem + '.md';
       if (p.destination === owner && item.status === p.status) return { state: 'already_complete', owner };
-      if (productionFence?.(p.source, p.owner) || productionFence?.(p.source, p.destination))
-        refuse('Release GTD TODO ownership before moving this project or its supporting folder.');
       if (!relativeFolder.safeParse(p.destination).success) refuse('Use a shorter project name.');
       p.originalArea = item.areaId;
       p.originalAreas = item.areaIds;
@@ -314,6 +318,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       p.threads = refs.refs.filter((r) => r.id === item.id).map((r) => r.threadId);
       if (!fromPanel && p.threads.length > 20) refuse('More than 20 linked conversations; manual review required.');
       if (p.project === 'paired') p.folderOperation = operationId(now);
+      await production?.reviewMove(p.source, p.owner, p.destination, p.project === 'paired', p.expectedHash, signal)
+        .catch(() => refuse('GTD could not verify settled TODOs and the exact project destination. Check ownership status and any pending delivery.'));
       next = { tool: 'gtd_apply_project_change' as const, input: { planId: id } };
     }
     await unchanged(s.config);
@@ -322,7 +328,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     if (previewOnly) return { state: 'prepared', owner, destination: p.destination, linkedThreads: p.threads.length, reviewProof };
     db.prepare(`DELETE FROM project_change_plans WHERE created < ? AND (
       json_extract(plan, '$.settled') = 1 OR (move_op IS NULL AND attempted = '[]'
-      AND json_extract(plan, '$.direct') = 1 AND NOT coalesce(json_extract(plan, '$.noteAttempted'),0) AND NOT coalesce(json_extract(plan, '$.folderAttempted'),0))
+      AND json_extract(plan, '$.direct') = 1 AND json_extract(plan, '$.ownedGeneration') IS NULL
+      AND NOT coalesce(json_extract(plan, '$.noteAttempted'),0) AND NOT coalesce(json_extract(plan, '$.folderAttempted'),0))
     ) AND NOT EXISTS (
       SELECT 1 FROM project_deferrals WHERE move_plan = project_change_plans.id AND complete = 0
     ) AND NOT EXISTS (
@@ -357,9 +364,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     const plan = JSON.parse(row.plan) as Plan;
     if (cohortFence?.(plan.source, plan.owner) || plan.destination && cohortFence?.(plan.source, plan.destination))
       refuse('The disposable cohort fences this plan. Inspect its original Obsidian receipts.');
-    if (plan.destination && (productionFence?.(plan.source, plan.owner) || productionFence?.(plan.source, plan.destination)))
-      refuse('Release GTD TODO ownership before applying or resuming this move.');
-    const pending = !plan.settled && (row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || !plan.direct);
+    const pending = !plan.settled && (plan.ownedGeneration || row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || !plan.direct);
     if (!recovering && !pending && row.created < Date.now() - planLifetime)
       return refuse('Plan expired. Inspect the original operation receipt.');
     return { ...row, plan };
@@ -368,11 +373,15 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     db.prepare('UPDATE project_change_plans SET plan=? WHERE id=?').run(JSON.stringify(plan), planId);
   }
   async function moveRecord(plan: Plan, operationId: string, path: string, destination: string,
-    signal: AbortSignal, dispatch?: 'note' | 'folder') {
-    const result = dispatch
-      ? await rpc('movePath', { vaultId: plan.source, operationId, path, destination, kind: dispatch,
-          ...(dispatch === 'note' ? { expectedHash: plan.expectedHash } : {}) }, signal)
-      : await rpc('moveReceipt', { vaultId: plan.source, operationId }, signal);
+    signal: AbortSignal, dispatch?: { step: 'note' | 'folder' | 'replay_note'; entering: () => void; owned?: OwnedProjectMove }) {
+    let result;
+    if (dispatch?.owned) result = await dispatch.owned.deliver(dispatch.step, dispatch.entering);
+    else if (dispatch) {
+      dispatch.entering();
+      result = await rpc('movePath', { vaultId: plan.source, operationId, path, destination, kind: dispatch.step,
+        ...(dispatch.step === 'note' ? { expectedHash: plan.expectedHash } : {}) }, signal);
+    } else result = await rpc('moveReceipt', { vaultId: plan.source, operationId,
+      ...(plan.ownedGeneration && path === plan.owner && { includeLocalExpectedHash: true }) }, signal);
     const receipt = moveReceipt.nullable().parse(result);
     if (receipt && (receipt.operationId !== operationId || receipt.vaultId !== plan.source ||
         receipt.path !== path || receipt.destination !== destination || (plan.direct && receipt.legacy)))
@@ -381,6 +390,10 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         receipt.legacy.expectedHash !== plan.expectedHash ||
         (receipt.legacy.root ?? '') !== plan.config.vaultId.split('/').slice(1).join('/')))
       refuse('The earlier move receipt does not match the recorded project change.');
+    if (receipt && !dispatch && plan.ownedGeneration && path === plan.owner &&
+        (receipt.localExpectedHash !== undefined && receipt.localExpectedHash !== plan.expectedHash ||
+        receipt.outcome === 'moved_locally_pending_sync' && receipt.localExpectedHash !== plan.expectedHash))
+      refuse('The move receipt does not match the original project revision.');
     return receipt;
   }
   async function confirmMoveDestination(planId: string, signal: AbortSignal) {
@@ -389,12 +402,13 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     if (!plan.destination || !operation) return false;
     return (await moveRecord(plan, operation, plan.owner, plan.destination, signal))?.outcome === 'moved_locally_pending_sync';
   }
-  async function advanceMove(planId: string, signal: AbortSignal, startNote: boolean, beforeWrite?: () => Promise<void>) {
+  async function advanceMove(planId: string, signal: AbortSignal, startNote: boolean,
+    beforeWrite?: () => Promise<void>, owned?: OwnedProjectMove) {
     if (active.has(planId)) refuse('A project change is already in use.');
     active.add(planId);
     try {
       const { plan } = storedPlan(planId, true);
-      if (!plan.direct || !plan.destination) return;
+      if (!plan.direct || !plan.destination || plan.settled) return;
       await unchanged(plan.config);
       const { owner, destination } = plan;
       const verifyBeforeWrite = async () => {
@@ -403,21 +417,30 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         signal.throwIfAborted();
       };
       let noteReceipt = await moveRecord(plan, planId, owner, destination, signal);
-      if (!noteReceipt && startNote && !plan.noteAttempted) {
+      if (!noteReceipt && !plan.noteRefused && (startNote && !plan.noteAttempted || owned)) {
         await verifyBeforeWrite();
-        plan.noteAttempted = true;
-        recordPlan(planId, plan);
-        noteReceipt = await moveRecord(plan, planId, owner, destination, signal, 'note');
+        const step = plan.noteAttempted ? 'replay_note' : 'note';
+        noteReceipt = await moveRecord(plan, planId, owner, destination, signal, { step, owned, entering() {
+          plan.noteAttempted = true;
+          recordPlan(planId, plan);
+        } });
+        if (owned && noteReceipt?.outcome === 'not_moved') {
+          plan.noteRefused = true;
+          recordPlan(planId, plan);
+        }
+        if (owned && noteReceipt?.outcome === 'moved_locally_pending_sync')
+          noteReceipt = await moveRecord(plan, planId, owner, destination, signal);
       }
-      if (noteReceipt?.outcome !== 'moved_locally_pending_sync') return;
+      if (noteReceipt?.outcome !== 'moved_locally_pending_sync' || plan.noteRefused) return;
       if (plan.folderOperation) {
         const folderFrom = owner.slice(0, -3), folderTo = destination.slice(0, -3);
         let folderReceipt = await moveRecord(plan, plan.folderOperation, folderFrom, folderTo, signal);
         if (!folderReceipt && !plan.folderAttempted) {
           await verifyBeforeWrite();
-          plan.folderAttempted = true;
-          recordPlan(planId, plan);
-          folderReceipt = await moveRecord(plan, plan.folderOperation, folderFrom, folderTo, signal, 'folder');
+          folderReceipt = await moveRecord(plan, plan.folderOperation, folderFrom, folderTo, signal, { step: 'folder', owned, entering() {
+            plan.folderAttempted = true;
+            recordPlan(planId, plan);
+          } });
         }
         if (folderReceipt?.outcome !== 'moved_locally_pending_sync') return;
       }
@@ -440,21 +463,25 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       }
       await verifyBeforeWrite();
       if (!await confirmMoveDestination(planId, signal)) return;
-      plan.areaOperation = operationId();
-      recordPlan(planId, plan);
-      await writeProperties(plan.source, destination, current.hash, { set: { area: areaValue(paths) } }, signal, plan.areaOperation);
+      const areaOperation = operationId();
+      const entering = () => {
+        plan.areaOperation = areaOperation;
+        recordPlan(planId, plan);
+      };
+      const area = areaValue(paths);
+      if (owned) {
+        const result = noteSaveReceipt.parse(await owned.repairArea({ expectedHash: current.hash, operationId: areaOperation, area }, entering));
+        if (result.operationId !== areaOperation) refuse('Unexpected property write receipt.');
+      } else {
+        entering();
+        await writeProperties(plan.source, destination, current.hash, { set: { area } }, signal, areaOperation);
+      }
     } finally {
       active.delete(planId);
     }
   }
-  async function check(input: z.infer<typeof checkInput>, signal: AbortSignal, recovering = false, beforeWrite?: () => Promise<void>) {
-    if (input.finishLinks) {
-      const { plan, move_op } = storedPlan(input.planId, recovering);
-      if (input.receipt && (input.receipt.operationId !== (plan.direct || plan.project ? input.planId : move_op ?? input.receipt.operationId) || input.receipt.vaultId !== plan.source ||
-          input.receipt.path !== plan.owner || input.receipt.destination !== plan.destination))
-        refuse('The receipt does not match this project plan.');
-      await advanceMove(input.planId, signal, false, beforeWrite);
-    }
+  async function checkPlan(input: z.infer<typeof checkInput>, signal: AbortSignal, recovering: boolean,
+    beforeWrite?: () => Promise<void>, owned?: OwnedProjectMove) {
     if (active.has(input.planId)) refuse('Plan already in use.');
     active.add(input.planId);
     try {
@@ -484,7 +511,25 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       const folderReceipt = p.folderOperation ? await moveRecord(
         p, p.folderOperation, p.owner.slice(0, -3), p.destination.slice(0, -3), signal,
       ) : undefined;
-      const moveOutcome = outcomeFor(receipt);
+      const moveOutcome = outcomeFor(receipt) ?? (p.noteRefused ? 'not_moved' : null);
+      const settleOwned = async (moved: boolean) => {
+        try {
+          await owned!.settle(moved, () => { p.settled = true; recordPlan(input.planId, p); });
+          return true;
+        } catch {
+          bb.log.warn('GTD project_move ownership_settlement_held');
+          return false;
+        }
+      };
+      const held = () => ({
+        state: 'move_not_verified' as const, operationId: operationId ?? null,
+        folderOperationId: p.folderOperation ?? null, moveOutcome: 'uncertain' as const,
+        action: 'The project TODO binding remains held. Inspect the move, exact owner and TODO section before continuing.',
+      });
+      if (p.noteRefused && receipt && receipt.outcome !== 'not_moved') return held();
+      if (owned && moveOutcome === 'not_moved') {
+        if (p.folderAttempted || folderReceipt || !await settleOwned(false)) return held();
+      }
       if (receipt?.outcome !== 'moved_locally_pending_sync' ||
           (p.folderOperation && folderReceipt?.outcome !== 'moved_locally_pending_sync')) return {
         state: 'move_not_verified', operationId: operationId ?? null,
@@ -523,13 +568,20 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         ? 'links_verified' : 'move_repairs_pending';
       if (!input.finishLinks)
         return {
-          state: before.length ? 'links_pending' : completedState,
+          state: before.length || p.ownedGeneration && !p.settled && completedState === 'links_verified' ? 'links_pending' : completedState,
           remaining: before.length,
           atDestination: after.length,
           moveOutcome: moveOutcome,
           operationId: receipt.operationId,
         };
       if (moveOutcome === 'uncertain') return refuse('Inspect the uncertain move before finishing conversations.');
+      if (owned && before.length) {
+        try { await owned.verifyDestination(); }
+        catch {
+          bb.log.warn('GTD project_move ownership_destination_held');
+          return held();
+        }
+      }
       db.prepare('UPDATE project_change_plans SET move_op=? WHERE id=?').run(receipt.operationId, input.planId);
       const attempted = JSON.parse(row.attempted) as string[];
       for (const ref of before) {
@@ -564,23 +616,53 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
           refuse('Thread write not verified. Inspect before continuing.');
       }
       if (completedState === 'links_verified') {
-        p.settled = true;
-        recordPlan(input.planId, p);
+        if (owned) {
+          if (p.areaOperation && (await observeNote(p.source, destinationId, signal, p.areaOperation)).receipt !== savedLocally ||
+              !await settleOwned(true)) return held();
+        } else if (p.ownedGeneration && !p.settled) return held();
+        else {
+          p.settled = true;
+          recordPlan(input.planId, p);
+        }
       }
       return { state: completedState, atDestination: ids.size, moveOutcome: moveOutcome, operationId: receipt.operationId };
     } finally {
       active.delete(input.planId);
     }
   }
+  async function finishMove(input: z.infer<typeof checkInput>, signal: AbortSignal, start: boolean,
+    recovering = false, beforeWrite?: () => Promise<void>) {
+    const { plan, move_op } = storedPlan(input.planId, recovering);
+    if (input.receipt && (input.receipt.operationId !== (plan.direct || plan.project ? input.planId : move_op ?? input.receipt.operationId) ||
+        input.receipt.vaultId !== plan.source || input.receipt.path !== plan.owner || input.receipt.destination !== plan.destination))
+      refuse('The receipt does not match this project plan.');
+    const run = async (owned?: OwnedProjectMove) => {
+      const deliver = () => advanceMove(input.planId, signal, start, beforeWrite, owned);
+      if (start || owned) await deliver().catch(() => bb.log.warn('GTD project_move reply_unconfirmed'));
+      if (!owned) await advanceMove(input.planId, signal, false, beforeWrite);
+      return checkPlan({ ...input, finishLinks: true }, signal, recovering, beforeWrite, owned);
+    };
+    if (!production || !plan.direct || !plan.destination || plan.settled) return run();
+    return production.runMove({ source: plan.source, path: plan.owner, destination: plan.destination,
+      planId: input.planId, expectedHash: plan.expectedHash, folderOperation: plan.folderOperation, generation: plan.ownedGeneration },
+    signal, start, generation => {
+      const { plan: original } = storedPlan(input.planId, recovering);
+      if (original.noteAttempted || original.folderAttempted) refuse('Inspect the earlier move before binding TODO ownership.');
+      original.ownedGeneration = generation;
+      recordPlan(input.planId, original);
+    }, run);
+  }
+
+  const check = (input: z.infer<typeof checkInput>, signal: AbortSignal, recovering = false, beforeWrite?: () => Promise<void>) =>
+    input.finishLinks ? finishMove(input, signal, false, recovering, beforeWrite)
+      : checkPlan(input, signal, recovering);
+
   async function apply(input: z.infer<typeof applyInput>, signal: AbortSignal) {
     const { plan } = storedPlan(input.planId);
     const s = await scope();
     await unchanged(plan.config);
     if (!plan.direct) return check(input, signal);
-    if (plan.destination) {
-      await advanceMove(input.planId, signal, true).catch(() => bb.log.warn('GTD project_move reply_unconfirmed'));
-      return check({ ...input, finishLinks: true }, signal);
-    }
+    if (plan.destination) return finishMove(input, signal, true);
 
     if (active.has(input.planId)) refuse('A project change is already in use.');
     active.add(input.planId);
@@ -756,7 +838,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
   async function defer(input: z.infer<typeof deferInput>, signal: AbortSignal) {
     const s = await scope();
     if (cohortFence?.(s.source, input.id)) refuse('The disposable cohort owns this project note.');
-    if (productionFence?.(s.source, input.id)) refuse('Release GTD TODO ownership before deferring this project.');
     const key = JSON.stringify([s.config.vaultId, s.config.projectsFolder]);
     if (deferring.has(key)) refuse('A deferral is in progress in this Projects folder. Wait for its result before retrying.');
     deferring.add(key);
@@ -846,17 +927,12 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     if (request.movePlan) {
       try {
         const operation = { planId: request.movePlan };
-        try { await advanceMove(operation.planId, signal, true); }
-        catch { bb.log.warn('GTD defer_move reply_unconfirmed'); }
-        let checked = await check(operation, signal, true);
-        if (checked.moveOutcome === 'project_move_partial') checked = await check({ ...operation, finishLinks: true }, signal, true);
+        const checked = await finishMove(operation, signal, true, true);
         moveOutcome = checked.moveOutcome ?? null;
         if (checked.state === 'move_not_verified' && checked.moveOutcome === 'not_moved') {
           forgetRequest();
           return partial('not_moved', 'Obsidian confirmed that the project stayed in place. Inspect the move receipt before preparing a fresh deferral.');
         }
-        if (checked.state === 'links_pending' && checked.moveOutcome !== 'uncertain')
-          checked = await check({ ...operation, finishLinks: true }, signal, true);
         if (checked.state !== 'links_verified' && checked.state !== 'move_repairs_pending')
           return partial('move_unconfirmed', 'Inspect the Obsidian move receipt and captured conversation updates. Retry the same deferral after reconciling any partial or uncertain work.');
         outcome = checked.state === 'links_verified' ? 'deferred' : 'move_repairs_pending';
@@ -950,10 +1026,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       const operation = { planId: request.planId };
       let stage: ReactivationFailure = 'move_unconfirmed';
       try {
-        try { await advanceMove(operation.planId, signal, true, beforeWrite); }
-        catch { /* Inspect the original receipts before any other write. */ }
-        let checked = await check(operation, signal, true);
-        if (checked.moveOutcome === 'project_move_partial') checked = await check({ ...operation, finishLinks: true }, signal, true, beforeWrite);
+        const checked = await finishMove(operation, signal, true, true, beforeWrite);
         if (checked.moveOutcome === 'not_moved') {
           finish(request);
           return fail('move_blocked', request.planId);
@@ -961,10 +1034,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         if (checked.state === 'move_not_verified') return fail(stage, request.planId);
 
         stage = 'links_pending';
-        if (checked.state === 'links_pending' && checked.moveOutcome !== 'uncertain') {
-          await check({ ...operation, finishLinks: true }, signal, true, beforeWrite);
-          checked = await check(operation, signal, true);
-        }
         if (checked.state !== 'links_verified') return fail(stage, request.planId);
 
         stage = 'cleanup_unconfirmed';

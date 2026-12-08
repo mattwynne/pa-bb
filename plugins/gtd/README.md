@@ -213,6 +213,12 @@ Snoozed links live in the note's `## Snoozed conversations` section. A bullet us
 
 Area project lists check active conversations for the selected Area and status. Each refresh reads up to 12 project notes, three at a time, and checks up to 16 distinct supported mailbox links. **Unread email** means a mailbox confirmed at least one unread message. **Mail status incomplete** means some evidence was unavailable or skipped and no unread mail was confirmed. An empty list or a complete zero count needs no badge.
 
+## Moving Projects with GTD TODO ownership
+
+Use the ordinary Project status or rename controls. GTD checks that the current TODO is saved before it moves the note. The owner generation and action IDs follow the Project once GTD verifies the destination.
+
+If a move is interrupted, inspect its original plan with `gtd_check_project_change`. Set `finishLinks` to continue with the same plan. GTD holds TODO writes at both paths until the move and TODO view are confirmed. An attempted companion-folder move with an inconclusive receipt stays held. A native Obsidian link rewrite inside the moved note's `## TODO` also holds the move if it changes the section text. Link repairs elsewhere can proceed through the normal Obsidian move.
+
 ## Production ownership inspection backup
 
 Run `bb gtd ownership backup` on the existing production GTD installation. It takes a consistent SQLite snapshot of GTD's plugin database while BB is running. It verifies that the snapshot matches the source's logical contents, writes the inspection receipt and compatibility marker into the copy, checks SQLite integrity, then syncs and publishes `inspection.db` in a private directory beside the database. The command prints the completed path and version 1 receipt. All GTD records are included, including retired owners, observations, saved outcomes, and pending attempts. The output reports retained attempts and unresolved admissions separately. BB settings, Obsidian files, the Obsidian receipt ledger, and Inbox Zero state live elsewhere.

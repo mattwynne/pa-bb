@@ -6,11 +6,12 @@ import type { TodoNewline } from './todo-section.ts';
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; projectId: string; fingerprint: string };
 export type Attempt = { requestId: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
+export type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
   | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';
 export type Registry = Binding & { generation: string; active: boolean;
   baseline: { hash: string; text: string; actions: BoundAction[]; newline?: TodoNewline; missing?: true };
-  observation: number; attempt?: Attempt;
+  observation: number; attempt?: Attempt; move?: OwnedMove;
   hold?: HoldReason; identityHeld?: boolean };
 
 const exists = (db: Db, table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
@@ -29,7 +30,8 @@ export function hasProductionActionOwners(db: Db) {
 export function productionActionRegistry(db: Db) {
   const write = (row: Registry) => db.prepare(`INSERT INTO gtd_production_owners
     (generation, source, path, path_key, project_key, active, checkpoint) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(generation) DO UPDATE SET active = excluded.active, checkpoint = excluded.checkpoint`)
+    ON CONFLICT(generation) DO UPDATE SET path = excluded.path, path_key = excluded.path_key,
+      active = excluded.active, checkpoint = excluded.checkpoint`)
     .run(row.generation, row.source, row.path, pathKey(row.path), projectIdKey(row.projectId), Number(row.active), JSON.stringify(row));
   db.transaction(() => {
     const prior = pilot(db);
@@ -88,8 +90,11 @@ export function productionActionRegistry(db: Db) {
       'SELECT checkpoint FROM gtd_production_owners WHERE active = 1 AND source = ? AND path_key = ?', source, key),
     hasId: (source: string, id: string) => !!db.prepare(
       'SELECT 1 FROM gtd_production_owners WHERE active = 1 AND source = ? AND project_key = ?').get(source, projectIdKey(id)),
-    activeBindings: (source: string) => db.prepare<[string], { path: string; project_key: string }>(
-      'SELECT path, project_key FROM gtd_production_owners WHERE active = 1 AND source = ?').all(source),
+    activeBindings: (source: string) => db.prepare<[string], {
+      path: string; project_key: string; move_destination: string | null; move_plan: string | null;
+    }>(`SELECT path, project_key, json_extract(checkpoint, '$.move.destination') AS move_destination,
+        json_extract(checkpoint, '$.move.planId') AS move_plan
+      FROM gtd_production_owners WHERE active = 1 AND source = ?`).all(source),
     path: (path: string, source?: string) => db.prepare<[string, string | null], { checkpoint: string }>(
       `SELECT checkpoint FROM gtd_production_owners
        WHERE rowid IN (SELECT max(rowid) FROM gtd_production_owners
