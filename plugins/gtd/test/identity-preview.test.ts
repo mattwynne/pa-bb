@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { posix } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
@@ -15,16 +16,26 @@ const stableArea = 'area_00000000-0000-4000-8000-000000000002';
 const nestedId = 'area-00000000-0000-4000-8000-000000000003';
 const missingHistory = 'Sample/Domains/Previous/Area 8.md';
 
+type InventoryInput = {
+  root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[];
+};
+type InventoryResult = {
+  notes: { path: string; malformed: boolean; properties: Record<string, unknown> }[];
+  folders: string[]; incomplete: boolean;
+};
+
 async function fixture(t: TestContext) {
   const data = identityFixture();
   const calls: string[] = [];
   const controls = {
     incomplete: false, flipInventory: false, inventoryCalls: 0, conflict: false,
     beforeInventory: undefined as undefined | (() => Promise<void>),
+    changeInventory: undefined as undefined | ((inventory: InventoryResult, call: number) => void),
     noteRead: undefined as undefined | ((path: string, read: number) => void),
     receipts: new Map<string, Record<string, unknown>>(), directoryMissing: false, threadChange: false,
     providerPending: () => false,
   };
+  const inventoryRequests: InventoryInput[] = [];
   const noteReads = new Map<string, number>();
   const threads: { threadId: string; archived: boolean; metadata: Record<string, unknown> }[] = [
     { threadId: 'thr_identity_hidden', archived: false, metadata: { project: { source: 'fixture', id: oldPath } } },
@@ -42,15 +53,25 @@ async function fixture(t: TestContext) {
       if (method === 'inventoryRevision') return null;
       if (method === 'vaultInventory') {
         await controls.beforeInventory?.();
-        const selected = (path: string) => path.startsWith(input.root + '/') &&
-          (!input.folders || input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/')));
+        const request: InventoryInput = input;
+        inventoryRequests.push(request);
+        const within = (path: string, folder: string) => path === folder || path.startsWith(folder + '/');
+        const selected = (path: string) => path.startsWith(request.root + '/') &&
+          (!request.folders || request.folders.some(folder => within(path, folder)));
+        const selectedMetadata = (path: string) => (request.metadataFolders ?? [request.root]).some(folder =>
+          within(path, folder) && (!request.metadataDepth || path.slice(folder.length + 1).split('/').length <= request.metadataDepth));
         const notes = [...data.notes].filter(([path]) => selected(path)).map(([path, { properties }]) => ({
-          path, malformed: false, properties: Object.fromEntries(Object.entries(properties).filter(([key]) => input.fields.includes(key))),
+          path, malformed: false, properties: selectedMetadata(path)
+            ? Object.fromEntries(Object.entries(properties).filter(([key]) => request.fields.includes(key))) : {},
         }));
-        const reverse = ++controls.inventoryCalls % 2;
-        if (controls.flipInventory && !reverse) notes.pop();
-        return { source: syntheticSource, incomplete: controls.incomplete, notes: reverse ? notes.reverse() : notes,
-          folders: [...data.folders].filter(selected) };
+        const call = ++controls.inventoryCalls;
+        if (controls.flipInventory && call === 4) notes.pop();
+        const recursivePeopleMetadata = request.folders?.includes(posix.join(request.root, 'People')) &&
+          request.fields.length > 0 && request.metadataDepth === undefined;
+        const inventory = { incomplete: controls.incomplete || !!recursivePeopleMetadata, notes: call % 2 ? notes.reverse() : notes,
+          folders: request.folders?.length === 0 ? [] : [request.root, ...[...data.folders].filter(selected)] };
+        controls.changeInventory?.(inventory, call);
+        return { source: syntheticSource, ...inventory };
       }
       if (method === 'moveReceipt') {
         assert.equal(input.includeLocalExpectedHash, true);
@@ -93,7 +114,7 @@ async function fixture(t: TestContext) {
     const result = await host.harness.behavior.runCli(args);
     return { exitCode: result.exitCode, ...JSON.parse(result.stdout!) };
   };
-  return { ...data, ...host, calls, controls, db, run, threads, addHistory };
+  return { ...data, ...host, calls, controls, db, run, threads, addHistory, inventoryRequests, noteReads };
 }
 
 test('reviews all 330 generated notes with stable proposals and exact legacy Area declarations', async t => {
@@ -104,6 +125,7 @@ test('reviews all 330 generated notes with stable proposals and exact legacy Are
   assert.equal(result.checked, 330);
   assert.equal(result.rows.length, 330);
   assert.equal(result.identityCandidates, 167);
+  assert.equal(result.inventory.folderCount, f.folders.size);
   assert.equal(result.replacementEligible, false);
   assert.equal(result.rows.filter((row: any) => row.identity === 'provisional').length, 158);
   assert.equal(result.rows.filter((row: any) => row.target === 'nested_target').length, 5);
@@ -143,7 +165,7 @@ test('reviews all 330 generated notes with stable proposals and exact legacy Are
   const shadow = await f.harness.behavior.runCli(['cutover', 'preview']);
   assert.equal(JSON.parse(shadow.stdout!).category, 'note_limit');
   const projects = JSON.parse((await f.harness.behavior.runCli(['projects', '--json', '--limit', '20'])).stdout!);
-  assert.equal(projects.totalProjects, 155);
+  assert.equal(projects.totalProjects, 155, JSON.stringify(projects));
   const ownerInLegacy = projects.projects.find((row: any) => row.id === oldPath);
   assert.deepEqual(ownerInLegacy.areaIds, [nestedPath(0), areaPath(1)]);
   const unstableInLegacy = projects.projects.find((row: any) => row.id === projectPath(7));
@@ -309,6 +331,7 @@ test('reports held and missing references and observes only canonical stable dec
       { value: areaPath(1), currentPath: areaPath(1) }] });
   assert.equal(report.assignments[9].members[0].observedStableId, undefined);
   const legacy = JSON.parse((await f.harness.behavior.runCli(['projects', '--json', '--limit', '20'])).stdout!);
+  assert.equal(legacy.totalProjects, 155, JSON.stringify(legacy));
   assert.equal(legacy.projects.find((row: any) => row.id === projectPath(8)).areaId, undefined);
 });
 
@@ -336,6 +359,83 @@ test('reports provider and scoped GTD legacy work before and after the checked s
   const summary = await f.harness.behavior.runCli(['cutover', 'identity-preview']);
   assert.match(summary.stdout!, /167 identity candidates.*10 findings/u);
   assert.doesNotMatch(summary.stdout!, /Sample\/|fixture-legacy-private-request/u);
+});
+
+test('checks recursive catalog and direct dependency metadata with the nested vault root sentinel', async t => {
+  const f = await fixture(t);
+  const deep = ['Sample/People/Support/Detail.md', 'Sample/Contexts/Support/Detail.md'];
+  for (const path of deep) f.put(path, { id: stableArea });
+  f.put(areaPath(8), { id: stableArea });
+  f.put(nestedPath(0), { aliases: ['Nested evidence'] });
+  f.put('Sample/People/Person 0.md', { aliases: ['Direct person evidence'] });
+  f.put('Sample/Contexts/Context 0.md', { aliases: ['Direct context evidence'] });
+  const report = await f.run();
+  assert.equal(report.state, 'reviewed', JSON.stringify(report.findings));
+  const catalog = { root: 'Sample', folders: ['Sample/Plans', 'Sample/Domains'], fields: ['id', 'area', 'aliases'] };
+  const dependencyFolders = ['Sample/People', 'Sample/Contexts'];
+  const dependencies = { ...catalog, folders: dependencyFolders, metadataFolders: dependencyFolders, metadataDepth: 1 };
+  assert.deepEqual(f.inventoryRequests.map(({ root, folders, fields, metadataFolders, metadataDepth }) => ({
+    root, folders, fields, ...(metadataDepth && { metadataFolders, metadataDepth }),
+  })), [catalog, dependencies, catalog, dependencies]);
+  assert.equal(report.checked, 330);
+  assert.equal(report.inventory.noteCount, 332);
+  assert.equal(report.inventory.folderCount, f.folders.size);
+  assert.equal(report.inventory.dependencyMetadataDepth, 1);
+  assert.deepEqual(report.inventory.unmappedNotePaths, [...deep].sort());
+  const row = (path: string) => report.rows.find((item: any) => item.path === path);
+  assert.equal(row(areaPath(8)).observedStableId, stableArea);
+  for (const [path, alias] of [[nestedPath(0), 'Nested evidence'], ['Sample/People/Person 0.md', 'Direct person evidence'],
+    ['Sample/Contexts/Context 0.md', 'Direct context evidence']]) {
+    assert.deepEqual(row(path).aliases, [alias]);
+    assert.equal(f.noteReads.get(path), 2);
+  }
+  assert.ok(deep.every(path => !f.noteReads.has(path)));
+});
+
+test('holds when either required partition is partial on either pass', async t => {
+  const f = await fixture(t);
+  for (const partialCall of [1, 2, 3, 4]) {
+    const initialPass = partialCall <= 2;
+    f.controls.inventoryCalls = 0;
+    f.noteReads.clear();
+    f.controls.changeInventory = (view, call) => {
+      if (call === partialCall) view.incomplete = true;
+    };
+    const result = await f.run();
+    assert.equal(result.category, 'partial_inventory');
+    assert.equal(result.stage, initialPass ? 'inventory' : 'recheck');
+    assert.equal(f.noteReads.size, initialPass ? 0 : 330);
+    assert.equal(f.controls.inventoryCalls, partialCall);
+    assert.equal(result.rows, undefined);
+  }
+  assert.deepEqual(f.db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'gtd_shadow_%'").all(), []);
+});
+
+test('validates each partition before merging and tolerates only the exact root sentinel across partitions', async t => {
+  const f = await fixture(t);
+  const checks: [string, (view: InventoryResult) => void][] = [
+    ['out_of_scope_inventory', view => view.folders.push('Sample/Other')],
+    ['out_of_scope_inventory', view => view.folders.push('Sample/Domains')],
+    ['out_of_scope_inventory', view => view.notes.push({ path: oldPath, malformed: false, properties: {} })],
+    ['duplicate_inventory_entry', view => view.folders.push('Sample')],
+    ['duplicate_inventory_entry', view => view.folders.push('Sample/People')],
+    ['duplicate_inventory_entry', view => view.notes.push(view.notes[0])],
+  ];
+  for (const [category, change] of checks) {
+    f.controls.inventoryCalls = 0;
+    f.controls.changeInventory = (view, call) => {
+      if (call === 2) change(view);
+    };
+    const held = await f.run();
+    assert.equal(held.category, category);
+    assert.equal(held.checked, 0);
+    assert.equal(held.rows, undefined);
+  }
+  f.controls.inventoryCalls = 0;
+  f.controls.changeInventory = (view, call) => {
+    if (call === 4) view.folders = view.folders.filter(path => path !== 'Sample');
+  };
+  assert.equal((await f.run()).category, 'inventory_changed');
 });
 
 test('holds stale, conflicted or incomplete evidence and keeps private content out of diagnostics', async t => {
@@ -381,7 +481,7 @@ test('withholds the report and reservations when GTD selection changes during re
   const f = await fixture(t);
   let reads = 0;
   f.controls.beforeInventory = async () => {
-    if (++reads === 2) await f.harness.behavior.setSettings({ areasFolder: 'Other' });
+    if (++reads === 3) await f.harness.behavior.setSettings({ areasFolder: 'Other' });
   };
   const result = await f.run();
   assert.equal(result.category, 'source_unavailable');

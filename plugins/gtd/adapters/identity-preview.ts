@@ -116,17 +116,30 @@ export async function previewIdentities(
     const watch = () => backend.inventoryRevision(signal).catch(() => { signal.throwIfAborted(); return null; });
     const watchRevision = await watch();
     stage = 'inventory';
+    const readPartition = async (folders: string[], metadataDepth?: 1) => {
+      const view = await readVaultInventory(sdk, { vaultId, root, folders, fields,
+        ...(metadataDepth && { metadataFolders: folders, metadataDepth }),
+      }, signal);
+      requireEvidence(!view.incomplete, 'partial_inventory');
+      // Desktop may return the selected logical vault root with each scoped listing.
+      requireEvidence(view.notes.every(note => folders.some(dir => within(note.path, dir))) &&
+        view.folders.every(path => (root && path === root) || folders.some(dir => path === dir || within(path, dir))),
+      'out_of_scope_inventory');
+      const paths = [...view.notes.map(note => note.path), ...view.folders];
+      requireEvidence(new Set(paths).size === paths.length, 'duplicate_inventory_entry');
+      const notes = view.notes.map(note => metadataDepth && !folders.includes(posix.dirname(note.path))
+        ? { path: note.path, properties: {}, malformed: false } : { ...note, properties: metadata(note.properties) });
+      return { notes, folders: view.folders };
+    };
     const readInventory = async () => {
-      const view = await readVaultInventory(sdk, { vaultId, root, folders: roots, fields }, signal);
-      requireEvidence(!view.incomplete && view.folders.includes(projectsRoot) && view.folders.includes(areasRoot), 'partial_inventory');
-      const notes = view.notes.map(note => ({ ...note, properties: metadata(note.properties) })).sort((a, b) => order(a.path, b.path));
-      const folders = view.folders.sort(order);
-      requireEvidence(notes.every(note => roots.some(dir => within(note.path, dir))) &&
-        folders.every(path => roots.some(dir => path === dir || within(path, dir))), 'out_of_scope_inventory');
-      requireEvidence(new Set(notes.map(note => note.path)).size === notes.length &&
-        new Set(folders).size === folders.length, 'duplicate_inventory_entry');
+      const catalog = await readPartition([projectsRoot, areasRoot]);
+      requireEvidence(catalog.folders.includes(projectsRoot) && catalog.folders.includes(areasRoot), 'partial_inventory');
+      const dependencies = await readPartition([peopleRoot, contextsRoot], 1);
+      const notes = [...catalog.notes, ...dependencies.notes].sort((a, b) => order(a.path, b.path));
+      const rootSentinels = [catalog.folders.includes(root), dependencies.folders.includes(root)];
+      const folders = [...catalog.folders, ...dependencies.folders.filter(path => path !== root || !rootSentinels[0])].sort(order);
       requireEvidence(Buffer.byteLength(JSON.stringify([notes, folders])) <= evidenceLimit, 'inventory_limit');
-      return { notes, folders };
+      return { notes, folders, rootSentinels };
     };
     const first = await readInventory();
     const notes = new Map(first.notes.map(note => [note.path, note]));
@@ -372,7 +385,7 @@ export async function previewIdentities(
       if (reason) findings.push({ reason, kind: 'area', id: area.id });
       return { ...area, ...evidence };
     });
-    const inventory = { coverage: 'complete_visible' as const, revision: digest(first), watchRevision, noteCount: first.notes.length,
+    const inventory = { coverage: 'complete_visible' as const, dependencyMetadataDepth: 1, revision: digest(first), watchRevision, noteCount: first.notes.length,
       folderCount: first.folders.length, unmappedNotePaths: first.notes.filter(note => !rows.has(note.path)).map(note => note.path) };
     const { pendingFindings, ...pending } = pendingEvidence();
     const report = {

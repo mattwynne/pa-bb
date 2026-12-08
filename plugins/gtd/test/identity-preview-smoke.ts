@@ -74,11 +74,16 @@ const handlers = {
   vaultDirectoryEvidence: () => (${JSON.stringify(syntheticDirectory)}),
   inventoryRevision: () => null,
   vaultInventory(input) {
+    const within = (path, folder) => path === folder || path.startsWith(folder + '/');
     const selected = path => path.startsWith(input.root + '/') &&
-      (!input.folders || input.folders.some(folder => path === folder || path.startsWith(folder + '/')));
-    return { source: ${JSON.stringify(syntheticSource)}, incomplete: false, folders: folders.filter(selected),
+      (!input.folders || input.folders.some(folder => within(path, folder)));
+    const selectedMetadata = path => (input.metadataFolders ?? [input.root]).some(folder =>
+      within(path, folder) && (!input.metadataDepth || path.slice(folder.length + 1).split('/').length <= input.metadataDepth));
+    const incomplete = input.folders?.includes(input.root + '/People') && input.fields.length > 0 && input.metadataDepth === undefined;
+    return { source: ${JSON.stringify(syntheticSource)}, incomplete: !!incomplete,
+      folders: input.folders?.length === 0 ? [] : [input.root, ...folders.filter(selected)],
       notes: [...notes].filter(([path]) => selected(path)).map(([path, {properties}]) => ({path, malformed: false,
-        properties: Object.fromEntries(Object.entries(properties).filter(([key]) => input.fields.includes(key)))})) };
+        properties: selectedMetadata(path) ? Object.fromEntries(Object.entries(properties).filter(([key]) => input.fields.includes(key))) : {}})) };
   },
   noteEvidence(input) {
     if (!input.requireUnconflicted) throw new Error('Expected conflict-checked note evidence.');
@@ -101,6 +106,8 @@ export default bb => bb.rpc.register(defineRpcContract(Object.fromEntries(Object
   assert.equal(report.checked, 330);
   assert.equal(report.rows.length, 330);
   assert.equal(report.identityCandidates, 167);
+  assert.equal(report.inventory.folderCount, folders.size);
+  assert.equal(report.inventory.dependencyMetadataDepth, 1);
   const nestedRows = report.rows.filter((row: { target: string }) => row.target === 'nested_target');
   assert.equal(nestedRows.length, 5);
   assert.ok(nestedRows.every((row: { identity: string; reservedId: string | null }) =>
