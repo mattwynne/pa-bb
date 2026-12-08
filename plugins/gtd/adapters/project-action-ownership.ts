@@ -5,18 +5,19 @@ import { z } from 'zod';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
 import { sectionSaveResult } from '../contract.ts';
-import { listActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
+import { changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { correspondenceSections } from '../core/correspondence.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { GtdError } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipsHeading } from '../core/relationships.ts';
 import { ActionChangedError } from '../core/threads.ts';
-import type { BoundAction } from '../domain/action.ts';
+import type { ActionValues, BoundAction } from '../domain/action.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
-import { actionSection, CohortHold, pathKey, sectionValues } from './cohort-vault.ts';
+import { pathKey } from './cohort-vault.ts';
 import { noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
+import { hasNestedTodo, normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
 const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
@@ -24,7 +25,9 @@ const pathInput = z.object({ vaultId: vaultIdSchema, path: relativeFolder, desti
 const scopeEvidence = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('granted'), fingerprint: hash }), z.strictObject({ state: z.literal('denied') }),
 ]);
-const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000) });
+const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000), sectionMissing: z.literal(true).optional(),
+  sectionNewline: z.enum(['\n', '\r\n']).optional(),
+}).refine(note => !note.sectionMissing || note.section === '' && note.sectionNewline !== undefined);
 const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
 const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 type Selection = { vaultId: string; projectsFolder: string; areasFolder: string };
@@ -38,7 +41,7 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type LegacyEvidence = { held: boolean; revision: string };
 type Selected = Pick<Binding, 'source' | 'root' | 'projectsFolder' | 'areasFolder'>;
-type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ReturnType<typeof sectionValues>;
+type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
 export const ownershipBatchLimit = 16;
 const inventoryLimit = 2000;
@@ -67,7 +70,7 @@ function overlapsOwner(a: string, b: string) {
 }
 function reason(error: unknown): HoldReason {
   if (error instanceof Hold) return error.reason;
-  if (error instanceof CohortHold && error.reason === 'section') return 'section';
+  if (error instanceof TodoSectionError) return 'section';
   if (error instanceof experimental_PluginRpcCallError && error.code === 'conflict') return 'conflict';
   return 'unavailable';
 }
@@ -169,18 +172,39 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     signal.throwIfAborted();
     requireGrant(binding, access);
   }
-  const snapshot = async ({ source, path }: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) => {
-    const evidence = await rpc('noteEvidence', { vaultId: source, path, requiredSection: 'TODO', requireUnconflicted: true, reportMissing: true }, signal);
+  const noteInput = ({ source, path }: Pick<Binding, 'source' | 'path'>) =>
+    ({ vaultId: source, path, requireUnconflicted: true, reportMissing: true });
+  async function snapshot(binding: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) {
+    const input = { ...noteInput(binding), requiredSection: 'TODO' };
+    const evidence = await rpc('noteEvidence', { ...input, allowMissingSection: true }, signal).catch(error => {
+      // Older Obsidian rejects the opt-in field. Its strict requiredSection
+      // proof still works for existing headings.
+      if (!(error instanceof experimental_PluginRpcCallError) || error.code !== 'invalid_input') throw error;
+      return rpc('noteEvidence', input, signal);
+    });
     if (evidence === null) throw new Hold('binding');
     return noteSnapshot.parse(evidence);
-  };
-  async function checkedSnapshot(binding: Registry, signal: AbortSignal) {
+  }
+  async function checkedNote<T extends { properties: Record<string, unknown> }>(
+    binding: Registry, signal: AbortSignal, read: () => Promise<T>) {
     await scope(binding);
     await directory(binding, signal);
-    const note = await snapshot(binding, signal);
+    const note = await read();
     if (note.properties.id !== binding.projectId) throw new Hold('binding');
     await scope(binding);
     return note;
+  }
+  const checkedSnapshot = (binding: Registry, signal: AbortSignal) =>
+    checkedNote(binding, signal, () => snapshot(binding, signal));
+  const checkedIdentity = (binding: Registry, signal: AbortSignal) => checkedNote(binding, signal, async () => {
+    const evidence = await rpc('noteEvidence', noteInput(binding), signal);
+    if (evidence === null) throw new Hold('binding');
+    return noteEvidence.parse(evidence);
+  });
+  async function verifyNext(binding: Binding, note: z.infer<typeof noteSnapshot>, signal: AbortSignal) {
+    const { text } = z.object({ text: z.string().max(16000).nullable() }).parse(await rpc('readSectionTask',
+      { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
+    if ((openActions(note.section, 'project').find(row => row.next)?.text ?? null) !== text) throw new Hold('section');
   }
   async function inventory(selected: Selected, signal: AbortSignal) {
     const projectRoot = posix.join(selected.root, selected.projectsFolder);
@@ -236,39 +260,70 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (legacy.held) throw new Hold('legacy_pending');
     const note = await snapshot(binding, signal);
     if (note.properties.id !== projectId) throw new Hold('binding');
-    const values = sectionValues(note.section, undefined);
-    if (new Set(values.map(row => row.title)).size !== values.length) throw new Hold('section');
-    actionSection(values, undefined);
+    const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);
     return { binding, note, values, legacyRevision: legacy.revision, identityRevision };
   }
   async function recheck({ binding, note }: Review, signal: AbortSignal) {
     const last = await guard(binding, signal);
     if (last.pending) throw new Hold('legacy_pending');
+    await verifyNext(binding, note, signal);
     const repeated = await snapshot(binding, signal);
-    const legacy = z.object({ hash, text: z.string().max(16000) }).parse(await rpc('readNoteSection',
-      { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
-    if (legacy.hash !== repeated.hash || legacy.text !== repeated.section) throw new Hold('observation');
-    if (last.fingerprint !== binding.fingerprint || repeated.hash !== note.hash || repeated.properties.id !== binding.projectId)
+    if (last.fingerprint !== binding.fingerprint || digest(repeated) !== digest(note) || repeated.properties.id !== binding.projectId)
       throw new Hold('revision_changed');
   }
   function view(row: Registry) {
     const items = current(row);
     const text = hasActionProjection(items, row.baseline.actions)
-      ? actionSection(items, undefined, { text: row.baseline.text, baseline: row.baseline.actions }) : row.baseline.text;
+      ? renderTodo(row.baseline, items) : row.baseline.text;
     return { text, hash: digest([row.generation, row.baseline.hash, items]) };
   }
   const completionVersion = (row: Registry) => digest([row.generation, view(row).text]);
-  function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>) {
-    if (note.hash === row.baseline.hash) return row;
-    return db.transaction(() => {
+  async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
+    const rows = observeTodo(note.section, note.sectionNewline);
+    if (note.hash === row.baseline.hash) {
+      if (note.section === row.baseline.text && note.sectionNewline === row.baseline.newline) return row;
+      // An older saved attempt may have retained the draft before provider
+      // newline normalisation. Refill the bytes for the same verified revision.
+      if (normalizedTodo(row.baseline.text, note.sectionNewline ?? todoNewline(note.section)) !== note.section)
+        throw new Hold('observation');
+      const updated = { ...row, baseline: { ...row.baseline, text: note.section, newline: note.sectionNewline } };
+      put(updated);
+      return updated;
+    }
+    await verifyNext(row, note, signal);
+    const repeated = await snapshot(row, signal);
+    if (digest(repeated) !== digest(note)) throw new Hold('observation');
+    await scope(row);
+    assertAccess(row);
+    signal.throwIfAborted();
+    let restoredDelete = false;
+    const updated = db.transaction(() => {
       const observation = row.observation + 1;
+      const request = pending(row.generation);
+      const effect = request && JSON.parse(request.effect) as ActionEffect;
+      if (request && effect?.values === null) {
+        const parent = row.baseline.actions.find(action => action.id === effect.actionId);
+        const index = parent ? rows.findIndex(({ value }) => value.title === parent.title) : -1;
+        if (index >= 0 && hasNestedTodo(rows, index)) {
+          // The note kept this action and now gives it a child. Roll back the
+          // undelivered deletion by ID before accepting the new document order.
+          const restored = actions.commands.execute({ kind: 'edit', restore: true, patch: {},
+            owner: owner(row), actionId: effect.actionId, requestId: `production:${row.generation}:restore:${request.id}` });
+          if (!('actionId' in restored)) throw new Hold('observation');
+          settle(request.id, 'needs_attention');
+          restoredDelete = true;
+        }
+      }
       const result = actions.commands.execute({ kind: 'reconcile', requestId: `production:${row.generation}:observe:${observation}`,
-        owner: owner(row), baseline: row.baseline.actions, actions: sectionValues(note.section, undefined) });
+        owner: owner(row), baseline: row.baseline.actions, actions: rows.map(row => row.value) });
       if (!('baseline' in result) || !result.baseline) throw new Hold('observation');
-      const updated = { ...row, observation, baseline: { hash: note.hash, text: note.section, actions: [...result.baseline] } };
+      const updated = { ...row, observation, baseline: { hash: note.hash, text: note.section, actions: [...result.baseline],
+        newline: note.sectionNewline } };
       put(updated);
       return updated;
     }).immediate();
+    if (restoredDelete) bb.log.warn('GTD ownership stage=sync outcome=needs_attention reason=nested_actions');
+    return updated;
   }
   const readReceipt = async (row: Binding, operationId: string, signal: AbortSignal) =>
     receiptEvidence.nullable().parse(await rpc('noteSaveReceipt',
@@ -283,7 +338,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function settleAttempt(row: Registry, attempt: Attempt, signal: AbortSignal, replay: boolean) {
     let result = await receipt(row, attempt, signal);
     if (result.state === 'absent' && replay) {
-      await checkedSnapshot(row, signal);
+      await checkedIdentity(row, signal);
       const { operationId, expectedHash, text } = attempt;
       // The provider checks nonpublication before replaying the original CAS.
       // A later note edit can cause a conclusive refusal without a receipt.
@@ -297,14 +352,17 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (!request || request.id !== attempt.requestId || request.save_id !== attempt.operationId) throw new Hold('receipt');
     if (result.state === 'refused') { put({ ...row, attempt: undefined }); return; }
     if (result.state !== 'saved') throw new Hold('receipt');
-    const readback = await checkedSnapshot(row, signal);
-    if (readback.hash === result.hash &&
-        digest(sectionValues(readback.section, undefined)) !== digest(sectionValues(attempt.text, undefined))) throw new Hold('receipt');
     const savedHash = result.hash;
+    const identity = await checkedIdentity(row, signal);
+    const readback = identity.hash === savedHash ? await snapshot(row, signal) : undefined;
+    if (readback && (readback.hash !== savedHash || readback.properties.id !== row.projectId || readback.sectionMissing ||
+        normalizedTodo(attempt.text, readback.sectionNewline ?? todoNewline(readback.section)) !== readback.section))
+      throw new Hold('receipt');
+    await scope(row);
     db.transaction(() => {
       settle(request.id, actionEffectOutcome(JSON.parse(request.effect), attempt.actions, true));
       put({ ...row, attempt: undefined, baseline: { hash: savedHash, actions: attempt.actions,
-        text: readback.hash === savedHash ? readback.section : attempt.text } });
+        text: readback?.section ?? attempt.text, newline: readback?.sectionNewline } });
     }).immediate();
   }
   async function syncDelivery(row: Registry, signal: AbortSignal) {
@@ -316,7 +374,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
-    row = observe(row, observed);
+    row = await observe(row, observed, signal);
     const request = pending(row.generation);
     const values = current(row);
     if (!request) {
@@ -335,7 +393,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }
     signal.throwIfAborted();
     const attempt: Attempt = { requestId: request.id, operationId: noteOperationId(),
-      expectedHash: observed.hash, text: actionSection(values, undefined, { text: row.baseline.text, baseline: row.baseline.actions }), actions: values };
+      expectedHash: observed.hash, text: renderTodo({ ...row.baseline, newline: observed.sectionNewline ?? row.baseline.newline }, values), actions: values };
     db.transaction(() => {
       put({ ...row, attempt });
       db.prepare('UPDATE gtd_production_requests SET save_id = ? WHERE id = ?').run(attempt.operationId, request.id);
@@ -368,7 +426,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       return false;
     }
   }
-  function translate(row: Registry, id: string, input: Change): Direct | 'changed' | 'missing_action' {
+  function translate(row: Registry, id: string, input: Change): Direct | 'changed' | 'missing_action' | 'nested_actions' {
     const base = { owner: owner(row), requestId: 'production:request:' + id };
     const snapshot = view(row);
     if ('version' in input && input.version !== undefined && input.version !== snapshot.hash ||
@@ -384,7 +442,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         : listed.findIndex(item => item.line === input.line);
     if (index < 0) return 'missing_action';
     const target = { ...base, actionId: items[index].id };
-    if (input.operation === 'delete') return { ...target, kind: 'delete' };
+    if (input.operation === 'delete') {
+      const result = changeActions(snapshot.text, input);
+      return 'reason' in result ? result.reason! : { ...target, kind: 'delete' };
+    }
     if (input.operation === 'undoCompletion') return { ...target, kind: 'edit', patch: { status: input.previousStatus ?? 'todo' } };
     if (input.operation !== 'edit') return { ...target, kind: 'edit', patch: { status: input.status } };
     const original = listed[index].text;
@@ -431,7 +492,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           if (!('actionId' in result) || !result.actionId) return false;
           const actionId = result.actionId;
           const item = current(ready).find(action => action.id === actionId);
-          actionSection(current(ready), undefined, { text: ready.baseline.text, baseline: ready.baseline.actions });
+          renderTodo(ready.baseline, current(ready));
           const values = command.kind === 'delete' ? null : command.kind === 'add'
             ? { title: item!.title, status: item!.status, contexts: item!.contexts }
             : Object.fromEntries(Object.keys(command.patch).map(key => [key, item![key as keyof BoundAction]]));
@@ -509,7 +570,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         owner: { kind: 'project', id: generation }, actions: values });
       if (!('baseline' in seeded) || !seeded.baseline) throw new Hold('section');
       const row = { ...binding, generation, active: true, observation: 1,
-        baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section } };
+        baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section, newline: note.sectionNewline } };
       put(row);
       return statusRow(row);
     }).immediate();
@@ -638,7 +699,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const result = await call();
         // The adjacent write may advance the whole-note hash. Keep local
         // action versions aligned with a checked readback under the same lock.
-        try { observe(current, await checkedSnapshot(current, signal)); }
+        try { await observe(current, await checkedSnapshot(current, signal), signal); }
         catch (error) { recordHold(current, reason(error)); }
         return result;
       });

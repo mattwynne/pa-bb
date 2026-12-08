@@ -21,10 +21,18 @@ const projectRoot = 'Life/Projects';
 const folders = [projectRoot, projectRoot + '/Active', projectRoot + '/Done', projectRoot + '/Deferred', 'Life/Areas',
   'Life/Areas/Workshop', 'Life/Areas/Workshop/Stores', selected.id.slice(0, -3)];
 const windows = (note: string) => {
-  const start = note.indexOf('## TODO\n') + '## TODO\n'.length;
-  const end = note.indexOf('\n## ', start);
-  return { section: note.slice(start, end < 0 ? note.length : end).trim(),
-    put: (text: string) => note.slice(0, start) + '\n' + text + '\n' + (end < 0 ? '' : note.slice(end)) };
+  const newline = note.match(/\r?\n/)?.[0] ?? '\n';
+  const headings = [...note.matchAll(/^#{1,6} TODO(?=\r?$)/gim)];
+  const range = headings.length === 1 && headings[0][0].startsWith('## ') ? headings[0] : undefined;
+  const start = range ? range.index + range[0].length + newline.length : note.length;
+  const end = /^(?:#|##) /m.exec(note.slice(start))?.index ?? note.length - start;
+  const trim = (text: string) => text.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+  return { section: range ? trim(note.slice(start, start + end)) : '', newline, headings: headings.length, valid: !!range,
+    put: (draft: string) => {
+      const text = trim(draft.replace(/\r\n?/g, '\n')).replace(/\n/g, newline);
+      return range ? note.slice(0, start) + newline + (text ? text + newline + newline : '') + note.slice(start + end)
+        : note + (note.endsWith('\n') ? '' : newline) + newline + '## TODO' + newline + newline + text + newline;
+    } };
 };
 
 test('production ownership drains legacy work, keeps exact receipts across reload, and releases checked parity', async t => {
@@ -45,8 +53,10 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   const dispatched: { path: string; id: string; method: string; expectedHash: string }[] = [];
   let fingerprint = sha('fixture directory'), providerPending = false;
   let fault: 'changed' | 'lose_before' | 'lose_after' | undefined;
+  let faultPath = selected.id;
   let replayFault: 'unproved' | 'uncertain' | 'wrong_id' | 'wrong_receipt' | undefined;
   let withheldPath: string | undefined;
+  let olderSectionProof = false;
   let alternateObservation: string | undefined;
   let heldLegacy: Promise<void> | undefined;
   let legacyStarted: (() => void) | undefined;
@@ -99,39 +109,46 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
         if (method === 'noteEvidence' && alternateObservation && input.path === legacy.id) {
           return { hash: sha(alternateObservation), properties: props(alternateObservation), receipt: null };
         }
-        if (method === 'noteEvidence') return { hash: sha(before!), properties: props(before!), receipt: null,
-          ...(input.requiredSection && { section: windows(before!).section }) };
+        if (method === 'noteEvidence') {
+          const proof = { hash: sha(before!), properties: props(before!), receipt: null };
+          if (!input.requiredSection) return proof;
+          if (olderSectionProof && input.allowMissingSection)
+            throw new experimental_PluginRpcCallError({ code: 'invalid_input', message: 'Unsupported opt-in' });
+          const { section, valid, headings, newline } = windows(before!);
+          if (!valid && (!input.allowMissingSection || headings) || section.length > 16000)
+            throw new Error('synthetic invalid section');
+          return { ...proof, section, ...(input.allowMissingSection && { sectionNewline: newline, ...(!valid && { sectionMissing: true }) }) };
+        }
         if (method === 'readNoteSection') return { hash: sha(before!), text: windows(before!).section };
+        if (method === 'readSectionTask') {
+          const { section } = windows(before!);
+          const match = /^(?:[-+*]|\d{1,9}[.)])[ \t]+\[[ /]\][ \t]+(\S[^\r\n]*)/m.exec(section);
+          return { text: match?.[1].trimEnd() ?? null };
+        }
         if (method === 'writeNoteSection' || method === 'replayLocalMutation') {
           dispatched.push({ path: input.path, id: input.operationId, method, expectedHash: input.expectedHash });
           if (input.path === withheldPath) throw new Error('synthetic private withheld dispatch');
-          if (input.path === selected.id) {
-            if (method === 'replayLocalMutation' && replayFault === 'unproved') throw new Error('synthetic private replay refusal');
-            const failure = fault;
-            if (failure === 'lose_before') throw new Error('synthetic private failed transport');
-            fault = undefined;
-            if (failure === 'changed') {
-              notes.set(input.path, before + 'Independent Obsidian edit.\n');
-              return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
-            }
-            if (method === 'replayLocalMutation' && sha(before!) !== input.expectedHash) {
-              if (replayFault === 'uncertain') return { operationId: input.operationId, outcome: 'uncertain' };
-              if (replayFault === 'wrong_receipt') receipts.set(input.operationId, { path: selected.id,
-                outcome: 'not_saved', previousHash: sha('unrelated attempt'), hash: sha(before!) });
-              return { operationId: replayFault === 'wrong_id' ? randomUUID() : input.operationId, outcome: 'not_saved', reason: 'changed' };
-            }
-            assert.equal(sha(before!), input.expectedHash);
-            const saved = windows(before!).put(input.text);
-            notes.set(input.path, saved);
-            receipts.set(input.operationId, { path: input.path, outcome: 'saved_locally_pending_sync',
-              previousHash: input.expectedHash, hash: sha(saved) });
-            if (failure === 'lose_after') throw new Error('synthetic private lost reply');
-          } else {
-            const saved = windows(before!).put(input.text);
-            notes.set(input.path, saved);
-            receipts.set(input.operationId, { path: input.path, outcome: 'saved_locally_pending_sync',
-              previousHash: input.expectedHash, hash: sha(saved) });
+          const replay = input.path === faultPath ? replayFault : undefined;
+          if (method === 'replayLocalMutation' && replay === 'unproved') throw new Error('synthetic private replay refusal');
+          const failure = input.path === faultPath ? fault : undefined;
+          if (failure === 'lose_before') throw new Error('synthetic private failed transport');
+          if (failure) fault = undefined;
+          if (failure === 'changed') {
+            notes.set(input.path, before + 'Independent Obsidian edit.\n');
+            return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
           }
+          if (method === 'replayLocalMutation' && sha(before!) !== input.expectedHash) {
+            if (replay === 'uncertain') return { operationId: input.operationId, outcome: 'uncertain' };
+            if (replay === 'wrong_receipt') receipts.set(input.operationId, { path: input.path,
+              outcome: 'not_saved', previousHash: sha('unrelated attempt'), hash: sha(before!) });
+            return { operationId: replay === 'wrong_id' ? randomUUID() : input.operationId, outcome: 'not_saved', reason: 'changed' };
+          }
+          assert.equal(sha(before!), input.expectedHash);
+          const saved = windows(before!).put(input.text);
+          notes.set(input.path, saved);
+          receipts.set(input.operationId, { path: input.path, outcome: 'saved_locally_pending_sync',
+            previousHash: input.expectedHash, hash: sha(saved) });
+          if (failure === 'lose_after') throw new Error('synthetic private lost reply');
           return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
         throw new Error('Unexpected synthetic method ' + method);
@@ -524,6 +541,113 @@ id: ${projectId.toUpperCase()}
   assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
   assert.match(logs, /stage=sync outcome=held reason=binding/);
   assert.doesNotMatch(logs, /synthetic private|Paint\.md|Fence alternate|Independently edited diary/);
+
+  await t.test('sectioned and absent TODOs deliver changes under checked ownership', async () => {
+    const sectioned = { ...selected, id: projectRoot + '/Active/Sectioned.md' };
+    const absent = { ...selected, id: projectRoot + '/Absent.md' };
+    const wrongLevel = { ...selected, id: projectRoot + '/Wrong level.md' };
+    const partial = { ...selected, id: projectRoot + '/Partial.md' };
+    const unproved = { ...selected, id: projectRoot + '/Unproved.md' };
+    const note = (body: string) => (`---\nid: project-${randomUUID()}\n---\n\n` + body).replaceAll('\n', '\r\n');
+    const original = note('## TODO\n\nPreparation prose.\n\n### Work\n\n- [X] Group\n  * [ ] Nested child\n\n' +
+      '1. [ ] Top action\n\n* [?] Legacy marker\n\n- [ ] Parent to remove\n\n## Journal\n\nKeep this paragraph.\n');
+    const absentBefore = note('## Journal\n\n- [ ] Journal checklist\n');
+    notes.set(sectioned.id, original);
+    notes.set(absent.id, absentBefore);
+    notes.set(wrongLevel.id, note('### TODO\n'));
+    notes.set(partial.id, note('## TODO\n\n' + 'p'.repeat(16001)));
+    notes.set(unproved.id, note('## TODO\n\n- [ ] Clearly visible\n\n%%\n- [ ] Hidden action\n%%\n'));
+    const preview = async (id: string) => cli('ownership', 'preview', '--project', id);
+    const activate = async (id: string) => {
+      const { reviewRevision } = await preview(id);
+      assert.ok(reviewRevision);
+      assert.equal((await cli('ownership', 'activate', '--project', id, '--revision', reviewRevision)).state, 'owned');
+    };
+    olderSectionProof = true;
+    assert.equal((await preview(sectioned.id)).state, 'reviewed');
+    assert.equal((await preview(absent.id)).state, 'held');
+    olderSectionProof = false;
+    for (const item of [wrongLevel, partial, unproved]) assert.equal((await preview(item.id)).state, 'held');
+    await activate(sectioned.id);
+    await activate(absent.id);
+    const read = (target = sectioned) => rpc('readNoteActions', target) as Promise<{
+      version: string; actions: { line: number; text: string; status: string }[];
+    }>;
+    const send = (target = sectioned, ...args: string[]) =>
+      cli('actions', args[0], '--kind', 'project', '--source', source, '--id', target.id, ...args.slice(1), '--json');
+    const next = () => rpc('readNextAction', { source, id: sectioned.id });
+    assert.deepEqual(await next(), { text: 'Top action' });
+    const listed = await read();
+    assert.equal(listed.actions.find(action => action.text === 'Nested child')?.line, 6);
+    const deleted = () => send(sectioned, 'delete', '--line', '5', '--version', listed.version);
+    const beforeDelete = dispatched.length;
+    assert.equal((await deleted()).reason, 'nested_actions');
+    assert.equal(dispatched.length, beforeDelete);
+
+    const top = listed.actions.find(action => action.text === 'Top action')!;
+    faultPath = sectioned.id;
+    fault = 'lose_before';
+    const completion = await send(sectioned, 'edit', '--line', String(top.line), '--version', listed.version, '--status', 'done');
+    assert.equal(completion.outcome, 'uncertain');
+    const firstAttempt = dispatched.at(-1)!;
+    const laterLayout = original.replace('Preparation prose.', 'Edited independent prose.')
+      .replace('1. [ ] Top action\r\n\r\n* [?] Legacy marker', '* [?] Legacy marker\r\n\r\n### Later\r\n\r\n1. [ ] Top action');
+    notes.set(sectioned.id, laterLayout);
+    fault = undefined;
+    assert.equal((await sync(sectioned.id)).state, 'owned');
+    assert.deepEqual(dispatched.at(-2), { ...firstAttempt, method: 'replayLocalMutation' });
+    assert.notEqual(dispatched.at(-1)!.id, firstAttempt.id);
+    const afterCompletion = laterLayout.replace('1. [ ] Top action', '1. [x] Top action');
+    assert.equal(notes.get(sectioned.id), afterCompletion);
+    assert.deepEqual(await next(), { text: 'Parent to remove' });
+    assert.equal((await send(sectioned, 'delete', '--line', '5', '--version', listed.version)).reason, 'changed');
+    const afterMove = await read();
+    const child = afterMove.actions.find(action => action.text === 'Nested child')!;
+    const done = await rpc('changeNoteAction', { ...sectioned, operationId: randomUUID(),
+      change: { operation: 'edit', line: child.line, version: afterMove.version, status: 'done' } }) as {
+        outcome: string; completionVersion: string; previousStatus?: 'in_progress';
+      };
+    assert.equal(done.outcome, 'saved_locally_pending_sync');
+    assert.equal(notes.get(sectioned.id), afterCompletion.replace('* [ ] Nested child', '* [x] Nested child'));
+    assert.deepEqual(await rpc('changeNoteAction', { ...sectioned, operationId: randomUUID(),
+      change: { operation: 'undoCompletion', line: child.line, sectionVersion: done.completionVersion } }),
+    { outcome: 'saved_locally_pending_sync' });
+    assert.equal(notes.get(sectioned.id), afterCompletion);
+
+    const beforeRace = await read();
+    const parent = beforeRace.actions.find(action => action.text === 'Parent to remove')!;
+    const rows = () => productionActionRegistry(db).activePath(source, sectioned.id.toLowerCase())!.baseline.actions;
+    const parentId = rows().find(action => action.title === parent.text)!.id;
+    fault = 'lose_before';
+    const remove = await send(sectioned, 'delete', '--line', String(parent.line), '--version', beforeRace.version);
+    assert.equal(remove.outcome, 'uncertain');
+    const concurrent = afterCompletion.replace('- [ ] Parent to remove', '- [ ] Parent to remove\r\n  + [/] Concurrent child');
+    notes.set(sectioned.id, concurrent);
+    fault = undefined;
+    const beforeRaceSync = dispatched.length;
+    assert.equal((await sync(sectioned.id)).state, 'owned');
+    assert.equal(dispatched.length, beforeRaceSync + 1, 'Only the refused exact replay reached the provider');
+    assert.equal(notes.get(sectioned.id), concurrent);
+    assert.equal(rows().find(action => action.title === parent.text)!.id, parentId);
+    assert.equal(db.prepare('SELECT state FROM gtd_production_requests WHERE id = ?')
+      .pluck().get('direct:' + remove.operationId), 'needs_attention');
+
+    const ambiguous = concurrent.replace('Nested child', 'Renamed child').replace('  + [/] Concurrent child',
+      '  + [/] Concurrent child\r\n  + [ ] Additional child');
+    notes.set(sectioned.id, ambiguous);
+    const beforeAmbiguity = rows();
+    assert.equal((await sync(sectioned.id)).reason, 'observation');
+    assert.deepEqual(rows(), beforeAmbiguity);
+    assert.equal(notes.get(sectioned.id), ambiguous);
+    assert.deepEqual((await read(absent)).actions, []);
+    assert.equal((await send(absent, 'add', '--text', 'First action')).outcome, 'saved_locally_pending_sync');
+    assert.equal(notes.get(absent.id), absentBefore + '\r\n## TODO\r\n\r\n- [ ] First action\r\n');
+    assert.equal((await read(absent)).actions[0].text, 'First action');
+    assert.equal((await read(sectioned)).actions.find(action => action.text === 'Nested child')?.status, 'todo');
+    const nestedLogs = JSON.stringify(host.harness.inspection.logEntries);
+    assert.match(nestedLogs, /stage=sync outcome=needs_attention reason=nested_actions/);
+    assert.doesNotMatch(nestedLogs, /Concurrent child|Parent to remove|Renamed child/);
+  });
 });
 
 test('pilot migration preserves denials and archives the original checkpoint', () => {

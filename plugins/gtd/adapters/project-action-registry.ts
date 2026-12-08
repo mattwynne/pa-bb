@@ -1,6 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { BoundAction } from '../domain/action.ts';
 import { pathKey } from './cohort-vault.ts';
+import type { TodoNewline } from './todo-section.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; projectId: string; fingerprint: string };
@@ -8,7 +9,7 @@ export type Attempt = { requestId: string; operationId: string; expectedHash: st
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
   | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';
 export type Registry = Binding & { generation: string; active: boolean;
-  baseline: { hash: string; text: string; actions: BoundAction[] }; observation: number; attempt?: Attempt;
+  baseline: { hash: string; text: string; actions: BoundAction[]; newline?: TodoNewline }; observation: number; attempt?: Attempt;
   hold?: HoldReason; identityHeld?: boolean };
 
 const exists = (db: Db, table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);

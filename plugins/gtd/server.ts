@@ -979,7 +979,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const undo = input.operation === 'undoCompletion';
         if (undo ? input.sectionVersion !== actionSectionVersion(text) : input.version !== undefined && input.version !== hash)
           return reject('changed');
-        const updated = changeActions(text, undo ? { ...input, operation: 'edit', version: hash, status: input.previousStatus ?? 'todo' } : input);
+        const updated = changeActions(text, undo ? { ...input, operation: 'edit', status: input.previousStatus ?? 'todo' } : input);
         if (updated.reason) return reject(updated.reason);
         if (updated.text === text) {
           await production?.checkLegacyTodo({ vaultId: input.source, path: input.id, expectedHash: hash }, signal);
@@ -1074,8 +1074,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           const matches = add ? actions.filter(row => splitActionContexts(row.text).body === splitActionContexts(command.text).body)
             : actions.filter(row => row.text === action!.text);
           if (add ? matches.length : matches.length !== 1) return 'needs_attention';
-          const updated = changeActions(text, add ? { ...target!, operation: 'add', text: command.text, contexts: command.contexts }
-            : { ...target!, operation: 'edit', line: matches[0].line, version: hash, status: command.status });
+          const updated = changeActions(text, add ? { operation: 'add', text: command.text, contexts: command.contexts }
+            : { operation: 'edit', line: matches[0].line, status: command.status });
           if (updated.reason || updated.text.length > standardTextLimit) return 'needs_attention';
           if (updated.text === text) {
             await production?.checkLegacyTodo({ vaultId: target!.source, path: target!.id, expectedHash: hash }, signal);
@@ -1173,7 +1173,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       if (owned === 'fenced') throw new GtdError('invalid_source');
       if (owned === 'owned') {
         const { text } = await production!.read(target, signal);
-        return { text: openActions(text, 'project')[0]?.text ?? null };
+        return { text: openActions(text, 'project').find(action => action.next)?.text ?? null };
       }
       const route = cohort?.route(target, 'actions');
       if (route === 'fenced') throw new GtdError('invalid_source');
@@ -1183,7 +1183,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
       if (production?.route(target) === 'owned') {
         const { text } = await production.read(target, signal);
-        return { text: openActions(text, 'project')[0]?.text ?? null };
+        return { text: openActions(text, 'project').find(action => action.next)?.text ?? null };
       }
       if (production?.route(target) === 'fenced') throw new GtdError('invalid_source');
       return result;

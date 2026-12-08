@@ -8,7 +8,7 @@ import { reconcileActions } from './reconcile-actions.ts';
 type Target = { actionId: string; expectedVersion?: number };
 export type ActionCommand = { requestId: string; owner: ActionOwner } & (
   | { kind: 'add'; title: string; contexts?: readonly string[] }
-  | ({ kind: 'edit'; patch: Partial<ActionValues> } & Target)
+  | ({ kind: 'edit'; patch: Partial<ActionValues>; restore?: true } & Target)
   | ({ kind: 'delete' } & Target)
   | { kind: 'reconcile'; actions: readonly ActionValues[]; baseline?: readonly BoundAction[] }
 );
@@ -70,7 +70,7 @@ function directChange(
   }
 
   const row = rows.get(command.actionId);
-  if (!row || (!row.present && !(command.kind === 'edit' && command.patch.status === 'done'))) {
+  if (!row || (!row.present && !(command.kind === 'edit' && (command.restore || command.patch.status === 'done')))) {
     return { status: 'rejected', reason: 'missing_action' };
   }
   if (command.expectedVersion !== undefined && command.expectedVersion !== row.version) {
@@ -146,7 +146,7 @@ function requestInput(command: ActionCommand) {
       return JSON.stringify([owner, command.kind, command.title, command.contexts]);
     case 'edit':
       return JSON.stringify([owner, command.kind, command.actionId, command.expectedVersion,
-        { title: command.patch.title, status: command.patch.status, contexts: command.patch.contexts }]);
+        { title: command.patch.title, status: command.patch.status, contexts: command.patch.contexts, restore: command.restore }]);
     case 'delete':
       return JSON.stringify([owner, command.kind, command.actionId, command.expectedVersion]);
     case 'reconcile':

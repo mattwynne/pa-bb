@@ -15,12 +15,15 @@ export type ActionChange =
   | ({ operation: 'add'; version?: string } & z.infer<typeof addAction>)
   | ({ operation: 'edit' } & z.infer<typeof editActionInput>)
   | ({ operation: 'delete' } & z.infer<typeof actionIdentity>);
+type SectionChange = { operation: 'add'; text: string; contexts?: string[] }
+  | { operation: 'edit'; line: number; text?: string; contexts?: string[]; status?: ActionStatus; complete?: boolean }
+  | { operation: 'delete'; line: number };
 
 export const actionMarkers: Record<ActionStatus, string> = { todo: ' ', in_progress: '/', done: 'x' };
 type Action = { line: number; text: string; status: ActionStatus; complete: boolean };
 type ActionSpan = { action: Action; itemStart: number; itemEnd: number; markerStart: number; textStart: number; lineEnd: number };
 
-function actionSpans(section: string) {
+export function actionSpans(section: string) {
   const spans: ActionSpan[] = [];
   const tree = fromMarkdown(section);
   const nodes = [...tree.children];
@@ -53,18 +56,21 @@ export function listActions(section: string) {
   return actionSpans(section).map(span => span.action);
 }
 
+function startsOnTaskLine(section: string, { itemStart, markerStart }: ActionSpan) {
+  return (itemStart === 0 || section[itemStart - 1] === '\n') &&
+    /^(?:[-+*]|\d{1,9}[.)])[ \t]+$/u.test(section.slice(itemStart, markerStart));
+}
+
 export function actionLayout(section: string) {
-  return actionSpans(section).map(({ action, itemStart }) => ({
-    ...action, topLevel: itemStart === 0 || section[itemStart - 1] === '\n',
-  }));
+  return actionSpans(section).map(span => ({ ...span.action, topLevel: startsOnTaskLine(section, span) }));
 }
 
 export function openActions(section: string, kind: ActionTarget['kind']) {
   let foundNext = false;
-  return actionSpans(section).flatMap(({ action, itemStart }) => {
+  return actionSpans(section).flatMap(span => {
+    const { action } = span;
     if (action.status === 'done') return [];
-    const topLevel = itemStart === 0 || section[itemStart - 1] === '\n';
-    const next = kind === 'area' || (!foundNext && topLevel);
+    const next = kind === 'area' || (!foundNext && startsOnTaskLine(section, span));
     foundNext ||= next;
     return [{ line: action.line, text: action.text, status: action.status, next }];
   });
@@ -83,7 +89,7 @@ export function prepareActionProject(section: string, line: number) {
   return { state: 'ready', action: splitActionContexts(span.action.text).body, text: removeAction(section, span) } as const;
 }
 
-export function changeActions(section: string, change: ActionChange) {
+export function changeActions(section: string, change: SectionChange) {
   const newline = section.includes('\r\n') ? '\r\n' : '\n';
   if (change.operation === 'add') return { text: '- [ ] ' + withActionContexts(change.text, '', change.contexts) + (section ? newline + newline + section : '') };
 
