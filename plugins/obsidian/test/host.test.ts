@@ -7,7 +7,7 @@ import { CatalogFake, FilesFake, MemoryState, hash } from './fakes.ts';
 import { settingsSchema, tools } from '../contract.ts';
 import { VaultError, type VaultFiles } from '../core/ports.ts';
 import { MarkdownNotes } from '../adapters/markdown-notes.ts';
-import { pendingNoteChanges } from '../core/note-changes.ts';
+import { pendingNoteChangeAt, pendingNoteChanges } from '../core/note-changes.ts';
 const names = ['obsidian_recover_receipts', 'obsidian_list_vaults', 'obsidian_status', 'obsidian_orphaned_conflict', 'obsidian_search_notes', 'obsidian_read_note', 'obsidian_get_note_metadata', 'obsidian_resolve_link', 'obsidian_list_tasks', 'obsidian_move_note', 'obsidian_move_folder', 'obsidian_move_status', 'obsidian_create_note', 'obsidian_edit_note', 'obsidian_update_properties'];
 async function setup() { const host = createFakePluginHost({ pluginId: 'obsidian', agentSkillIds: ['obsidian-links'] }); const catalog = new CatalogFake(); const files = new FilesFake(); const repository = new MemoryState(); await plugin(host.bb, { catalog, files, repository }); return { ...host, catalog, files, repository }; }
 test('registers the ordinary tools and starts with no connected vault', async () => {
@@ -116,6 +116,53 @@ test('both GTD directory evidence aliases retain authorization, cancellation and
     assert.deepEqual(db.prepare('SELECT operation_id, outcome FROM note_change_requests').get(),
       { operation_id: 'operation', outcome: null });
   } finally { await host.harness.lifecycle.dispose(); }
+});
+
+test('single and multiple excluded GTD identities fence new writes while outstanding legacy receipts settle', async () => {
+  const { bb, harness, files } = await setup();
+  try {
+    const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+    await harness.behavior.callRpc('connect', { vaultId: 'one' });
+    const first = 'project-' + requestId(), second = 'project-' + requestId();
+    const path = 'Projects/Synthetic.md';
+    const key = `one/${path}`;
+    const unowned = '## TODO\n\n- [ ] Original\n';
+    const owned = `---\nid: ${second.toUpperCase()}\n---\n\n${unowned}`;
+    const commit = (before: string) => ({ requestId: requestId(), change: { vaultId: 'one', path,
+      kind: 'section', heading: 'TODO', expectedHash: hash(before), text: '- [x] Original' } });
+    const apply = (input: unknown) => harness.behavior.callRpc('applyNoteChange', input, caller);
+    files.notes.set(key, owned);
+    assert.equal(await apply({ ...commit(owned), excludedProjectId: second }), 'rejected');
+    assert.equal(await apply({ ...commit(owned), excludedProjectIds: [first, second] }), 'rejected');
+    assert.equal(files.notes.get(key), owned);
+    assert.equal(files.saved.length, 0);
+
+    files.notes.set(key, unowned);
+    const legacy = commit(unowned);
+    assert.equal(await apply({ ...legacy, excludedProjectIds: [first, second] }), 'accepted');
+    const published = files.saved[0];
+    files.notes.set(key, owned);
+    const db = bb.storage.database();
+    // An older ticket can have a receipt and still lack a recorded result or path.
+    db.prepare('UPDATE note_change_requests SET outcome = NULL, vault_id = NULL, path = NULL WHERE request_id = ?').run(legacy.requestId);
+    assert.equal(pendingNoteChangeAt(db, 'two', () => false), true);
+    assert.equal(await apply({ ...legacy, excludedProjectId: second }), 'accepted');
+    assert.equal(pendingNoteChangeAt(db, 'one', () => true), false);
+    assert.equal(pendingNoteChangeAt(db, 'two', () => true), false);
+    assert.deepEqual(db.prepare('SELECT operation_id, outcome FROM note_change_requests WHERE request_id = ?').get(legacy.requestId),
+      { operation_id: published.operationId, outcome: 'accepted' });
+
+    const unavailableReceipt = { ...legacy, requestId: requestId(), excludedProjectIds: [first, second] };
+    db.prepare(`INSERT INTO note_change_requests (request_id, digest, operation_id)
+      SELECT ?, digest, ? FROM note_change_requests WHERE request_id = ?`)
+      .run(unavailableReceipt.requestId, '00000000-0000-7000-8000-000000000001', legacy.requestId);
+    assert.equal(await apply(unavailableReceipt), 'unresolved');
+    assert.equal(pendingNoteChangeAt(db, 'one', value => value === path), true);
+    assert.equal(pendingNoteChangeAt(db, 'two', () => true), false);
+    assert.equal(files.notes.get(key), owned);
+    assert.deepEqual(files.saved, [published]);
+    assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /Synthetic\.md|Original/);
+  } finally { await harness.lifecycle.dispose(); }
 });
 
 test('handled tool failures and partial scans diagnose safely without private error details', async () => {

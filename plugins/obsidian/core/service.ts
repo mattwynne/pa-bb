@@ -248,10 +248,13 @@ export class Obsidian {
   async ownershipVaultDirectory(vaultId: string, root: string, signal: AbortSignal) {
     try { return await this.vaultDirectory(vaultId, root, signal, false); }
     catch (error) {
-      // An unrelated connection change or a runtime stopping can interrupt a
-      // grant without revoking this vault's selection.
-      if (error instanceof VaultError && error.category === 'not_connected' && error.access !== 'binding_changed' &&
-          (this.stopped || this.state.vaultIds.includes(vaultId))) throw new VaultError('source_unavailable');
+      if (error instanceof VaultError && error.category === 'not_connected') {
+        // A stale admission or a stopping runtime can refuse the grant while
+        // this vault is still selected. Only a confirmed removal revokes it.
+        if (this.stopped || this.state.vaultIds.includes(vaultId))
+          throw new VaultError('source_unavailable', undefined, error.diagnosticReported, 'temporary');
+        throw new VaultError('not_connected', undefined, error.diagnosticReported, 'binding_changed');
+      }
       throw error;
     }
   }

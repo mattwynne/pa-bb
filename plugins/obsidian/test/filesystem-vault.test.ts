@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -112,6 +112,43 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
   return { ...host, tool, calls, controls, state, owner, directory, legacyReceipts };
 }
 const target = { vaultId: 'one', path: 'Notes/Agenda: July.md' };
+
+test('GTD scope distinguishes verified directory changes and revocation from transient faults', async t => {
+  const f = await fixture(t, 'ready', root => mkdir(join(root, 'Life', '.obsidian'), { recursive: true }).then(() => {}));
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const input = { vaultId: 'one', root: 'Life' };
+  const scope = () => f.harness.behavior.callRpc('gtdOwnershipScope', input, caller);
+  await assert.rejects(f.harness.behavior.callRpc('gtdOwnershipScope', input), { code: 'forbidden' });
+  const vault = join(f.directory, 'Life');
+  const info = await stat(vault, { bigint: true });
+  const grant = { state: 'granted', fingerprint: hash(JSON.stringify(['one', 'Life', String(info.dev), String(info.ino)])) };
+  assert.deepEqual(await scope(), grant);
+
+  const refusal = (reason: string) => new experimental_PluginRpcCallError({ code: 'conflict', message: 'sentinel-private-scope',
+    issues: [{ path: ['mirrorAccess'], message: reason }] });
+  for (const reason of ['maintenance', 'unavailable', 'invalid_selection']) {
+    f.controls.directoryFailure = refusal(reason);
+    await assert.rejects(scope, error => error instanceof Error && !error.message.includes('sentinel-private'));
+  }
+  f.controls.directoryFailure = undefined;
+  if (process.getuid?.() !== 0) {
+    await chmod(vault, 0);
+    try { await assert.rejects(scope, /Check source status/); }
+    finally { await chmod(vault, 0o700); }
+  }
+  assert.deepEqual(await scope(), grant);
+
+  await rename(join(vault, '.obsidian'), join(vault, '.saved-settings'));
+  assert.deepEqual(await scope(), { state: 'denied' });
+  await rename(join(vault, '.saved-settings'), join(vault, '.obsidian'));
+  assert.deepEqual(await scope(), grant);
+  f.controls.directoryFailure = refusal('source_changed');
+  assert.deepEqual(await scope(), { state: 'denied' });
+  f.controls.directoryFailure = undefined;
+  await f.harness.behavior.callRpc('remove', { vaultId: 'one' });
+  assert.deepEqual(await scope(), { state: 'denied' });
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private|Life/);
+});
 
 test('a verified read-only vault keeps its ID, supports guarded search and refuses save proof', async t => {
   const f = await fixture(t, 'read_only');

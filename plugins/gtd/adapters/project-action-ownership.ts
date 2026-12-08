@@ -42,6 +42,7 @@ type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: Re
   legacyRevision: string; identityRevision: string };
 export const ownershipBatchLimit = 16;
 const inventoryLimit = 2000;
+const inventoryMaxAge = 5 * 60_000;
 const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
 const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask',
   'readSectionLinks', 'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'previewCorrespondencePatch', 'moveReceipt',
@@ -92,6 +93,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const settle = (id: string, outcome: Request['state']) => db.prepare(
     "UPDATE gtd_production_requests SET state = ? WHERE id = ? AND state = 'pending'").run(outcome, id);
   const tails = new Map<string, Promise<unknown>>();
+  const identityHeldAt = new Map<string, number>();
+  let lastInventory: { key: string; checkedAt: number; evidence: Inventory } | undefined;
   function serial<T>(generation: string, run: () => Promise<T>) {
     const task = (tails.get(generation) ?? Promise.resolve()).then(run);
     const tail = task.catch(() => {});
@@ -123,46 +126,48 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function scope(binding: Binding) {
     if (digest(await selection()) !== digest(scopeOf(binding))) throw new Hold('scope');
   }
-  type ScopeAccess = 'confirmed' | 'temporary';
+  type ScopeAccess = string | null | undefined;
   const accessChecks = new Map<string, Promise<ScopeAccess>>();
   let lastAccess: { key: string; checkedAt: number; state: ScopeAccess } | undefined;
   function refreshAccess({ source, root }: Pick<Binding, 'source' | 'root'>, fresh: boolean) {
     const key = JSON.stringify([source, root]);
     const running = accessChecks.get(key);
     if (running) return running;
-    if (!fresh && lastAccess?.key === key && Date.now() - lastAccess.checkedAt < 5000)
+    if (!fresh && lastAccess?.key === key && performance.now() - lastAccess.checkedAt < 5000)
       return Promise.resolve(lastAccess.state);
     const check = rpc('gtdOwnershipScope', { vaultId: source, root }, AbortSignal.timeout(5000)).then(raw => {
-      const grant = scopeEvidence.parse(raw);
+      const parsed = scopeEvidence.safeParse(raw);
+      if (!parsed.success) return undefined;
+      const grant = parsed.data;
       const fingerprint = grant.state === 'denied' ? null : grant.fingerprint;
       const previous = registry.scopeAccess(source, root);
       registry.recordScopeAccess(source, root, fingerprint);
       if (previous?.fingerprint !== fingerprint && (fingerprint === null || previous?.fingerprint))
         bb.log.warn('GTD ownership stage=access outcome=changed reason=scope');
-      return 'confirmed' as const;
-    }, error => {
-      if (error instanceof experimental_PluginRpcCallError && error.code === 'forbidden') {
-        registry.recordScopeAccess(source, root, null);
-        return 'confirmed' as const;
-      }
-      return 'temporary' as const;
-    }).then(state => {
-      lastAccess = { key, state, checkedAt: Date.now() };
+      return fingerprint;
+    }, () => undefined).then(state => {
+      lastAccess = { key, state, checkedAt: performance.now() };
       return state;
     }).finally(() => accessChecks.delete(key));
     accessChecks.set(key, check);
     return check;
   }
-  function assertAccess(row: Registry) {
-    const known = registry.scopeAccess(row.source, row.root);
-    if (known ? known.fingerprint !== row.fingerprint : row.hold === 'scope') throw new Hold('scope');
+  function assertAccess(binding: Binding) {
+    if (registry.scopeAccess(binding.source, binding.root)?.fingerprint !== binding.fingerprint) throw new Hold('scope');
   }
-  async function directory(row: Registry, signal: AbortSignal) {
+  function requireGrant(binding: Binding, access: ScopeAccess) {
+    if (access === undefined) {
+      if (registry.scopeAccess(binding.source, binding.root)) assertAccess(binding);
+      throw new Hold('unavailable');
+    }
+    if (access !== binding.fingerprint) throw new Hold('scope');
+    assertAccess(binding);
+  }
+  async function directory(binding: Binding, signal: AbortSignal) {
     signal.throwIfAborted();
-    const access = await refreshAccess(row, true);
+    const access = await refreshAccess(binding, true);
     signal.throwIfAborted();
-    assertAccess(row);
-    if (access === 'temporary') throw new Hold('unavailable');
+    requireGrant(binding, access);
   }
   const snapshot = async ({ source, path }: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) => {
     const evidence = await rpc('noteEvidence', { vaultId: source, path, requiredSection: 'TODO', requireUnconflicted: true, reportMissing: true }, signal);
@@ -346,14 +351,17 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     await settleAttempt(row, attempt, signal, false);
   }
   function recordHold(row: Registry, hold: HoldReason) {
-    put({ ...row, hold });
+    if (row.hold === hold && (hold !== 'binding' || row.identityHeld)) return;
+    put({ ...row, hold, identityHeld: hold === 'binding' ? true : row.identityHeld });
+    if (hold === 'binding' && !row.identityHeld) identityHeldAt.set(row.generation, performance.now());
     if (row.hold !== hold) bb.log.warn(`GTD ownership stage=sync outcome=held reason=${hold}`);
   }
-  async function syncOrHold(row: Registry, signal: AbortSignal) {
+  async function syncOrHold(row: Registry, signal: AbortSignal, auditIncomplete = false) {
     try {
       await syncDelivery(row, signal);
       const next = registry.generation(row.generation)!;
-      if (next.hold) put({ ...next, hold: undefined });
+      if (auditIncomplete) recordHold(next, 'inventory');
+      else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });
       return true;
     } catch (error) {
       recordHold(registry.generation(row.generation)!, reason(error));
@@ -495,6 +503,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const { binding, note, values } = result;
     return db.transaction(() => {
       checkActivation(binding);
+      assertAccess(binding);
       const generation = randomUUID();
       const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:1`,
         owner: { kind: 'project', id: generation }, actions: values });
@@ -540,22 +549,30 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const result = candidate.result;
         const { binding, note, identityRevision } = result;
         if (identity(last, path, binding.projectId).revision !== identityRevision) throw new Hold('revision_changed');
+        // Include only evidence for this Project. An unrelated edit or enabling
+        // another reviewed Project does not invalidate this revision.
+        const generation = registry.path(path, selected.source)[0]?.generation ?? null;
+        const reviewRevision = digest([mode, binding, note.hash, result.legacyRevision, identityRevision, generation]);
+        if (revisions) {
+          if (revisions[index] !== reviewRevision) throw new Hold('revision_changed');
+          if (mode === 'activate') await directory(binding, signal);
+        }
         await recheck(result, signal);
         await scope(binding);
         const legacy = legacyEvidence(binding);
         if (legacy.held) throw new Hold('legacy_pending');
         const row = mode === 'release' ? checkRelease(activePath({ source: selected.source, id: path }), path, result) : undefined;
         if (legacy.revision !== result.legacyRevision) throw new Hold('revision_changed');
-        // Include only evidence for this Project. An unrelated edit or enabling
-        // another reviewed Project does not invalidate this revision.
-        const generation = row?.generation ?? registry.path(path, selected.source)[0]?.generation ?? null;
-        const reviewRevision = digest([mode, binding, note.hash, legacy.revision, identityRevision, generation]);
         if (!revisions) return { state: 'reviewed' as const, ...binding, baselineHash: note.hash, reviewRevision };
-        if (revisions[index] !== reviewRevision) throw new Hold('revision_changed');
         signal.throwIfAborted();
-        if (!row) return activate(result);
+        if (!row) {
+          const activated = activate(result);
+          lastInventory = undefined;
+          return activated;
+        }
         const released = { ...row, active: false, hold: undefined, identityHeld: undefined };
         put(released);
+        identityHeldAt.delete(row.generation);
         return statusRow(released);
       }));
     } catch (error) {
@@ -596,6 +613,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           const todo = todoWriter.safeParse(change);
           if (todo.success && todo.data.heading.toLowerCase() === 'todo') {
             // Settle prior command receipts before checking the current note ID.
+            // The pilot Obsidian contract accepts the singular field only.
             if (options.method === 'applyNoteChange' && options.input && typeof options.input === 'object' && !Array.isArray(options.input)) {
               const exclusion: Record<string, string | string[]> = bindings.length === 1 ? { excludedProjectId: bindings[0].project_key }
                 : { excludedProjectIds: bindings.map(row => row.project_key) };
@@ -630,15 +648,30 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     plugins: { value: Object.create(bb.sdk.plugins, { callRpc: { value: guardedCall } }) },
   });
 
-  async function syncRows(rows: Registry[], signal: AbortSignal) {
+  async function audit(selected: Selected, fingerprint: string, signal: AbortSignal, fresh: boolean) {
+    const key = digest([selected, fingerprint]);
+    const startedAt = performance.now();
+    if (!fresh && lastInventory?.key === key && startedAt - lastInventory.checkedAt < inventoryMaxAge)
+      return lastInventory;
+    lastInventory = undefined;
+    try {
+      // Leave time for checked delivery even when the catalog stalls.
+      const auditSignal = AbortSignal.any([signal, AbortSignal.timeout(fresh ? 60_000 : 12_000)]);
+      const evidence = await inventory(selected, auditSignal);
+      auditSignal.throwIfAborted();
+      return lastInventory = { key, checkedAt: startedAt, evidence };
+    } catch {
+      return undefined;
+    }
+  }
+  async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean) {
     const selected = await selection().catch(() => undefined);
     const selectedScope = selected && digest(selected);
     const inScope = (row: Registry) => selectedScope === digest(scopeOf(row));
-    const checkScope = selected && rows.some(row => row.active && inScope(row));
-    const access = checkScope ? await refreshAccess(selected, true) : undefined;
-    const inventoryForScope = checkScope && access === 'confirmed' &&
-      registry.scopeAccess(selected.source, selected.root)?.fingerprint
-      ? await inventory(selected, signal).catch(() => undefined) : undefined;
+    const selectedRows = rows.filter(row => row.active && inScope(row));
+    const access = selected && selectedRows.length ? await refreshAccess(selected, true) : undefined;
+    const inventoryForScope = selected && access && selectedRows.some(row => row.fingerprint === access)
+      ? await audit(selected, access, signal, fresh) : undefined;
     const results: ReturnType<typeof statusRow>[] = [];
     for (let i = 0; i < rows.length; i += 4) {
       if (signal.aborted) break;
@@ -648,19 +681,22 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const ownerSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
         if (inScope(current)) {
           try {
-            assertAccess(current);
-            if (access === 'temporary') throw new Hold('unavailable');
-            if (!inventoryForScope) throw new Hold(current.identityHeld ? 'binding' : 'inventory');
-            identity(inventoryForScope, current.path, current.projectId);
-            if (current.identityHeld) put({ ...current, identityHeld: undefined });
+            requireGrant(current, access);
+            if (inventoryForScope) identity(inventoryForScope.evidence, current.path, current.projectId);
+            // A complete audit can clear a hold on a later page only if its
+            // scan started after this process learned of the identity problem.
+            if (current.identityHeld && (!inventoryForScope ||
+                inventoryForScope.checkedAt <= (identityHeldAt.get(current.generation) ?? -Infinity))) throw new Hold('binding');
+            if (inventoryForScope && (current.identityHeld || current.hold === 'inventory')) {
+              put({ ...current, identityHeld: undefined, hold: current.hold === 'inventory' ? undefined : current.hold });
+              identityHeldAt.delete(current.generation);
+            }
           } catch (error) {
-            const category = reason(error);
-            const next = category === 'binding' ? { ...current, identityHeld: true } : current;
-            recordHold(next, category);
+            recordHold(current, reason(error));
             return statusRow(registry.generation(row.generation)!);
           }
         }
-        await syncOrHold(registry.generation(row.generation)!, ownerSignal);
+        await syncOrHold(registry.generation(row.generation)!, ownerSignal, inScope(current) && !inventoryForScope);
         return statusRow(registry.generation(row.generation)!);
       }))));
     }
@@ -669,7 +705,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function sync(path: string | undefined, source: string | undefined, offset: number, signal: AbortSignal) {
     const rows = path ? registry.path(path, source) : registry.page(ownershipBatchLimit + 1, offset, true);
     if (path && rows.length !== 1) return { state: 'held' as const, path, reason: 'binding' as const };
-    const results = await serial('inventory', () => syncRows(rows.slice(0, ownershipBatchLimit), signal));
+    const results = await serial('audit', () => syncRows(rows.slice(0, ownershipBatchLimit), signal, true));
     if (signal.aborted) return { state: 'held' as const, reason: 'unavailable' as const, owners: results };
     if (!rows.length && offset === 0) return status();
     if (rows.length === 1 && offset === 0) return results[0];
@@ -682,9 +718,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       return registry.hasId(source, id) || registry.activeBindings(source).some(row => touches(row.path, id));
     },
     sync,
-    observeScheduled: (signal: AbortSignal) => serial('inventory', async () => {
+    syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);
-      const inspected = page.length ? await syncRows(page.slice(0, ownershipBatchLimit), signal) : [];
+      const inspected = page.length ? await syncRows(page.slice(0, ownershipBatchLimit), signal, false) : [];
       const more = page.length > inspected.length && inspected.length > 0;
       observationOffset = more ? observationOffset + inspected.length : 0;
     }),

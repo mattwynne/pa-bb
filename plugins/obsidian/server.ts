@@ -22,6 +22,9 @@ import { ConflictSweeper, SweepTrigger, resolveNoteConflict, type Merge } from '
 import { agentMerge } from './adapters/conflict-merge.ts';
 import { fileMerge } from './adapters/file-conflict-merge.ts';
 import { validateNotePath } from './adapters/local-notes.ts';
+const vaultFingerprint = (vaultId: string, root: string, grant: { rootDev: string; rootIno: string }) =>
+  createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex');
+
 export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorCatalog; files?: VaultFiles; parser?: NoteParser; repository?: StateRepository; merge?: Merge }) {
   const diagnose = diagnosticLogger(message => bb.log.warn(message)); const parser = dependencies?.parser ?? new MarkdownNotes();
   const settings = bb.settings.define({
@@ -88,7 +91,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return evidence(async () => {
         const grant = await service.backupVaultDirectory(vaultId, root, context.experimental_signal);
         return {
-          fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'),
+          fingerprint: vaultFingerprint(vaultId, root, grant),
           legacyPending: pendingNoteChanges(bb.storage.database(), vaultId),
         };
       }, context);
@@ -220,11 +223,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return evidence(async () => {
         try {
           const grant = await service.ownershipVaultDirectory(vaultId, root, context.experimental_signal);
-          return { state: 'granted' as const,
-            fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex') };
+          return { state: 'granted' as const, fingerprint: vaultFingerprint(vaultId, root, grant) };
         } catch (error) {
-          if (error instanceof VaultError && (error.access === 'binding_changed' ||
-              ['not_connected', 'invalid_path'].includes(error.category))) return { state: 'denied' as const };
+          if (error instanceof VaultError && error.access === 'binding_changed') return { state: 'denied' as const };
           throw error;
         }
       }, context);
@@ -249,7 +250,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           catch (error) { if (error instanceof VaultError && error.category === 'busy') return true; throw error; }
           return false;
         }, signal);
-        return { fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'), pending };
+        return { fingerprint: vaultFingerprint(vaultId, root, grant), pending };
       }, context);
     },
     inboxZeroReadNote(input, context) {

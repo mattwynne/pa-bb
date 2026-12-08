@@ -20,6 +20,7 @@ export const digest = (value: string | Buffer) => createHash('sha256').update(va
 const physicalIdentity = ({ dev, ino, birthtimeNs }: BigIntStats) => [dev, ino, birthtimeNs].join(':');
 const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+const directoryBindingLost = (error: unknown) => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException)?.code ?? '');
 export const identity = (a: Pick<Stats, 'dev' | 'ino'>, b: Pick<Stats, 'dev' | 'ino'>) => a.dev === b.dev && a.ino === b.ino;
 const same = (a: Stats, b: Stats) => identity(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 const isConflictCopy = (name: string) => /\.(?:icloud|bb)-conflict[1-9][0-9]*$/.test(name);
@@ -97,7 +98,7 @@ export class LocalNotes {
     } finally { await directory.close(); }
   }
 
-  private async parent(root: string | FileHandle, path: string, validatedFolder = false, allowMissing = false) {
+  private async parent(root: string | FileHandle, path: string, validatedFolder = false, failure?: 'missing' | 'filesystem') {
     if (!validatedFolder) validateRelativePath(path);
     const handles: FileHandle[] = [];
     try {
@@ -111,7 +112,7 @@ export class LocalNotes {
       return { handles, folder, path: join(fdPath(folder.fd), path.split('/').at(-1)!), close: async () => { await Promise.all(handles.map(h => h.close())); } };
     } catch (error) {
       await Promise.all(handles.map(h => h.close().catch(() => {})));
-      if (allowMissing && missing(error)) throw error;
+      if (failure === 'filesystem' || failure === 'missing' && missing(error)) throw error;
       if (error instanceof VaultError) throw error;
       throw new VaultError('invalid_path');
     }
@@ -144,7 +145,7 @@ export class LocalNotes {
   private async observeFile<T extends Version>(root: string, path: string, read: (entry: string) => Promise<T>, allowMissing = false) {
     let parent: Awaited<ReturnType<LocalNotes['parent']>> | undefined;
     try {
-      try { parent = await this.parent(root, path, false, allowMissing); }
+      try { parent = await this.parent(root, path, false, allowMissing ? 'missing' : undefined); }
       catch (error) { if (allowMissing && missing(error)) return null; throw error; }
       let result: T | null;
       try { result = await read(parent.path); }
@@ -205,11 +206,12 @@ export class LocalNotes {
     finally { await parent.close(); }
   }
   async desktopRoot(grant: DirectoryGrant, prefix: string) {
-    const root = await open(grant.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    let root: FileHandle | undefined;
     try {
+      root = await open(grant.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       const mirror = await root.stat({ bigint: true });
       if (mirror.dev.toString() !== grant.rootDev || mirror.ino.toString() !== grant.rootIno) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
-      const parent = await this.parent(root, prefix ? prefix + '/.obsidian' : '.obsidian', false, true);
+      const parent = await this.parent(root, prefix ? prefix + '/.obsidian' : '.obsidian', false, 'filesystem');
       try {
         const settings = await lstat(parent.path, { bigint: true });
         if (!settings.isDirectory()) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
@@ -217,9 +219,10 @@ export class LocalNotes {
         return { prefix, directory: join(grant.directory, prefix), dev: info.dev, ino: info.ino, settingsDev: settings.dev, settingsIno: settings.ino };
       } finally { await parent.close(); }
     } catch (error) {
-      if (missing(error)) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
-      throw error;
-    } finally { await root.close(); }
+      if (directoryBindingLost(error)) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+      if (error instanceof VaultError) throw error;
+      throw new VaultError('source_unavailable', undefined, false, 'temporary');
+    } finally { await root?.close(); }
   }
   async rootIdentity(root: string) {
     const handle = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);

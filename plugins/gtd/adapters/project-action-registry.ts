@@ -12,7 +12,7 @@ export type Registry = Binding & { generation: string; active: boolean;
   hold?: HoldReason; identityHeld?: boolean };
 
 const exists = (db: Db, table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
-const original = (db: Db) => exists(db, 'gtd_production_owner')
+const pilot = (db: Db) => exists(db, 'gtd_production_owner')
   ? db.prepare<[], { checkpoint: string }>('SELECT checkpoint FROM gtd_production_owner WHERE slot = 1').get() : undefined;
 const decode = ({ checkpoint }: { checkpoint: string }) => JSON.parse(checkpoint) as Registry;
 export const projectIdKey = (id: string) => id.toLowerCase();
@@ -20,7 +20,7 @@ export const projectIdKey = (id: string) => id.toLowerCase();
 export function hasProductionActionOwners(db: Db) {
   if (exists(db, 'gtd_production_owners'))
     return !!db.prepare('SELECT 1 FROM gtd_production_owners WHERE active = 1 LIMIT 1').get();
-  const prior = original(db);
+  const prior = pilot(db);
   return !!prior && decode(prior).active;
 }
 
@@ -30,23 +30,46 @@ export function productionActionRegistry(db: Db) {
     ON CONFLICT(generation) DO UPDATE SET active = excluded.active, checkpoint = excluded.checkpoint`)
     .run(row.generation, row.source, row.path, pathKey(row.path), projectIdKey(row.projectId), Number(row.active), JSON.stringify(row));
   db.transaction(() => {
-    if (exists(db, 'gtd_production_owners')) return;
-    db.exec(`CREATE TABLE gtd_production_owners (
-      generation TEXT PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, path_key TEXT NOT NULL,
-      project_key TEXT NOT NULL, active INTEGER NOT NULL CHECK(active IN (0, 1)), checkpoint TEXT NOT NULL
-    ) STRICT;
-    CREATE UNIQUE INDEX gtd_production_active_path ON gtd_production_owners(source, path_key) WHERE active = 1;
-    CREATE UNIQUE INDEX gtd_production_active_id ON gtd_production_owners(source, project_key) WHERE active = 1;
-    CREATE INDEX gtd_production_owner_path ON gtd_production_owners(path, source);`);
-    // Copy only the checkpoint. The generation already owns the action rows,
-    // command journal, pending request and exact save operation.
-    const prior = original(db);
-    if (prior) write(decode(prior));
+    const prior = pilot(db);
+    if (!exists(db, 'gtd_production_owners')) {
+      db.exec(`CREATE TABLE gtd_production_owners (
+        generation TEXT PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, path_key TEXT NOT NULL,
+        project_key TEXT NOT NULL, active INTEGER NOT NULL CHECK(active IN (0, 1)), checkpoint TEXT NOT NULL
+      ) STRICT;
+      CREATE UNIQUE INDEX gtd_production_active_path ON gtd_production_owners(source, path_key) WHERE active = 1;
+      CREATE UNIQUE INDEX gtd_production_active_id ON gtd_production_owners(source, project_key) WHERE active = 1;
+      CREATE INDEX gtd_production_owner_path ON gtd_production_owners(path, source);`);
+      // The generation already owns the action rows, requests and save operation.
+      if (prior) {
+        const row = decode(prior);
+        write({ ...row, ...(row.hold === 'binding' && { identityHeld: true }) });
+      }
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS gtd_production_scope_access (
+      source TEXT NOT NULL, root TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY (source, root)
+    ) STRICT`);
+    if (prior) {
+      const row = decode(prior);
+      const entry = db.prepare<[string], { checkpoint: string }>(
+        'SELECT checkpoint FROM gtd_production_owners WHERE generation = ? AND active = 1').get(row.generation);
+      const active = entry && decode(entry);
+      // The pilot checked this exact fingerprint at cutover. A scope hold
+      // or any later persisted access decision takes precedence over it.
+      if (row.active && row.hold !== 'scope' && active && active.hold !== 'scope' &&
+          active.source === row.source && active.root === row.root && active.fingerprint === row.fingerprint)
+        db.prepare('INSERT OR IGNORE INTO gtd_production_scope_access VALUES (?, ?, ?)').run(row.source, row.root, row.fingerprint);
+    }
+    if (!exists(db, 'gtd_production_v1_checkpoint')) {
+      if (exists(db, 'gtd_production_owner'))
+        db.exec('ALTER TABLE gtd_production_owner RENAME TO gtd_production_v1_checkpoint');
+      else db.exec(`CREATE TABLE gtd_production_v1_checkpoint (
+        slot INTEGER PRIMARY KEY CHECK(slot = 1), checkpoint TEXT NOT NULL
+      ) STRICT`);
+      // SQLite rejects the pilot's CREATE TABLE IF NOT EXISTS when its name
+      // belongs to an index. Stop v1 at startup before it can route any writes.
+      db.exec('CREATE UNIQUE INDEX gtd_production_owner ON gtd_production_v1_checkpoint(slot)');
+    }
   }).immediate();
-
-  db.exec(`CREATE TABLE IF NOT EXISTS gtd_production_scope_access (
-    source TEXT NOT NULL, root TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY (source, root)
-  ) STRICT`);
   const get = (sql: string, ...args: string[]) => {
     const result = db.prepare<string[], { checkpoint: string }>(sql).get(...args);
     return result && decode(result);

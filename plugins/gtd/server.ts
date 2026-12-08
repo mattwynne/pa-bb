@@ -2191,7 +2191,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     offset: { type: 'integer', min: 0, max: 1_000_000, description: 'Continue at the returned nextOffset' },
   } as const;
   if (production) bb.background.schedule('production-action-delivery', '* * * * *', async () => {
-    await withWrite(() => production.observeScheduled(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)])));
+    await withWrite(() => production.syncScheduledPage(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)])));
   });
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     ...(production && {

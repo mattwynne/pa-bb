@@ -284,14 +284,51 @@ try {
   await rpc('obsidian', 'connect', { vaultId: source });
   await waitFor(() => ownership('sync', second.id), result => result.state === 'owned');
   assert.equal((await list(third.id)).actions[0].text, 'Project delivery 3');
+  const logs = pilotLogs + await cli('plugin', 'logs', 'gtd', '--lines', '40') + await cli('plugin', 'logs', 'obsidian', '--lines', '40');
+
+  // Open the same upgraded database using the exact historical GTD server.
+  // An active owner and original receipts must survive returning to this build.
+  const beforeDowngrade = await ownership('status');
+  const ownerTargets = [target, second, third];
+  const readNotes = () => Promise.all(ownerTargets.map(owner => readFile(join(vault, owner.id), 'utf8')));
+  const beforeDowngradeNotes = await readNotes();
+  const beforeDowngradeActions = await Promise.all(ownerTargets.map(owner => list(owner.id)));
+  await stopServer();
+  await run('tar', ['-xf', archivePath, '-C', code, 'plugins/gtd']);
+  await cli('plugin', 'build', installPath('gtd'));
+  startServer();
+  await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
+  const gtdStatus = async () => (await command('plugin', 'list', '--json')).plugins.find((plugin: { id: string }) => plugin.id === 'gtd');
+  const refused = await waitFor(gtdStatus, plugin => plugin?.status === 'error') as { statusDetail: string };
+  assert.match(refused.statusDetail, /there is already an index named gtd_production_owner/);
+  await assert.rejects(cli('plugin', 'run', 'gtd', 'actions', 'list', '--kind', 'project', '--source', source, '--id', second.id, '--json'));
+  assert.deepEqual(await readNotes(), beforeDowngradeNotes);
+  await stopServer();
+
+  await cp(join(checkout, 'plugins/gtd'), installPath('gtd'), { recursive: true,
+    filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
+  await cli('plugin', 'build', installPath('gtd'));
+  startServer();
+  await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
+  await waitFor(gtdStatus, plugin => plugin?.status === 'running');
+  await waitFor(() => rpc('obsidian', 'status'), data => data.desktop?.state === 'ready');
+  assert.deepEqual(await ownership('status'), beforeDowngrade);
+  assert.deepEqual(await Promise.all(ownerTargets.map(owner => list(owner.id))), beforeDowngradeActions);
+  assert.equal(await inbox('mutationOutcome', { requestId: action.requestId }), 'applied');
+  assert.equal(await inbox('mutationOutcome', { requestId: follow.requestId }), 'applied');
+  const restoredRelease = await ownership('release-preview', second.id);
+  assert.equal(restoredRelease.state, 'reviewed');
+  assert.equal((await command('gtd', 'ownership', 'release', '--project', second.id, '--revision', restoredRelease.reviewRevision)).state, 'released');
+  assert.deepEqual(await readNotes(), beforeDowngradeNotes);
+
   const evidence = { stockBb: '0.50.1', desktop: desktop.desktop, generatedFiles: synthetic.length, project: target.id,
     generation: active.generation, activationRevision: preview.reviewRevision, releaseRevision: pair.reviewRevision,
     upgradedFrom: pilotCommit, additionalOwners: batch.results.map((row: any) => ({ path: row.path, generation: row.generation })),
     heldDuringReview: batchPreview.results[1], interleaved: interleaved.map(({ target, requestId }, index) =>
       ({ path: target.id, requestId, dependentRequestId: dependent[index].requestId })), savedHash: sha(beforeRelease), status: 'released',
     alternatePath: { duplicateDirect: 'not_saved', movedDirect: 'not_saved', movedInboxZero: 'needs_attention', canonical: 'binding' },
-    adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' }, scope: 'disconnected then restored' };
-  const logs = pilotLogs + await cli('plugin', 'logs', 'gtd', '--lines', '40') + await cli('plugin', 'logs', 'obsidian', '--lines', '40');
+    adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' }, scope: 'disconnected then restored',
+    downgrade: { build: pilotCommit, startup: 'refused', restored: 'owners, actions, receipts and release verified' } };
   await writeFile(join(artifacts, 'plugin.log'), logs, { mode: 0o600 });
   assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
   assert.match(logs, /stage=sync outcome=held reason=binding/);

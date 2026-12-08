@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import Database from 'better-sqlite3';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
+import { productionActionRegistry } from '../adapters/project-action-registry.ts';
 import { plugin } from '../server.ts';
 
 const source = 'fixture';
@@ -44,11 +46,14 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   let fingerprint = sha('fixture directory'), providerPending = false;
   let fault: 'changed' | 'lose_before' | 'lose_after' | undefined;
   let replayFault: 'unproved' | 'uncertain' | 'wrong_id' | 'wrong_receipt' | undefined;
+  let withheldPath: string | undefined;
   let alternateObservation: string | undefined;
   let heldLegacy: Promise<void> | undefined;
   let legacyStarted: (() => void) | undefined;
   let fingerprintsRead = 0, inventoryReads = 0, noteReads = 0, scopeReads = 0;
-  let access: 'online' | 'temporary' | 'denied' = 'online';
+  let access: 'online' | 'temporary' | 'denied' | 'older' = 'online';
+  let scopeFingerprint: string | undefined, inventoryIncomplete = false;
+  let onScopeGrant: (() => void) | undefined;
   const makeHost = async () => {
     const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source + '/Life' },
       sdk: { plugins: { async callRpc({ method, input }: any) {
@@ -57,7 +62,9 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
         if (method === 'gtdOwnershipScope') {
           scopeReads++;
           if (access === 'temporary') throw new Error('synthetic private outage');
-          return access === 'denied' ? { state: 'denied' } : { state: 'granted', fingerprint };
+          if (access === 'older') throw new experimental_PluginRpcCallError({ code: 'unknown_method', message: 'Synthetic older Obsidian' });
+          onScopeGrant?.();
+          return access === 'denied' ? { state: 'denied' } : { state: 'granted', fingerprint: scopeFingerprint ?? fingerprint };
         }
         if (method === 'gtdOwnershipEvidence') return { fingerprint, pending: providerPending };
         if (method === 'inventoryRevision') return null;
@@ -66,7 +73,7 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           const keep = (path: string) => !input.folders || input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
           return { source: { vaultId: source, name: 'Generated', cloudConnected: false, enabled: true, phase: 'idle', lastSuccess: null, failure: null },
             folders: folders.filter(keep), notes: [...notes].filter(([path]) => keep(path))
-              .map(([path, text]) => ({ path, malformed: false, properties: props(text) })), incomplete: false };
+              .map(([path, text]) => ({ path, malformed: false, properties: props(text) })), incomplete: inventoryIncomplete };
         }
         if (method === 'applyNoteChange') {
           const change = input.change;
@@ -97,6 +104,7 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
         if (method === 'readNoteSection') return { hash: sha(before!), text: windows(before!).section };
         if (method === 'writeNoteSection' || method === 'replayLocalMutation') {
           dispatched.push({ path: input.path, id: input.operationId, method, expectedHash: input.expectedHash });
+          if (input.path === withheldPath) throw new Error('synthetic private withheld dispatch');
           if (input.path === selected.id) {
             if (method === 'replayLocalMutation' && replayFault === 'unproved') throw new Error('synthetic private replay refusal');
             const failure = fault;
@@ -181,7 +189,23 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   assert.equal((await transition).reason, 'revision_changed');
   assert.equal(await outcome(oldAdd.requestId), 'applied');
   const confirmed = await control('preview');
+  access = 'older';
+  assert.equal((await control('activate', confirmed.reviewRevision)).reason, 'unavailable');
+  access = 'denied';
+  assert.equal((await control('activate', confirmed.reviewRevision)).reason, 'scope');
+  access = 'online';
+  scopeFingerprint = sha('replacement grant');
+  assert.equal((await control('activate', confirmed.reviewRevision)).reason, 'scope');
+  assert.equal((await status()).state, 'legacy');
+  scopeFingerprint = undefined;
+  const beforeGrant = notes.get(selected.id)!;
+  onScopeGrant = () => notes.set(selected.id, beforeGrant + '\nEdited during access check.\n');
+  assert.equal((await control('activate', confirmed.reviewRevision)).reason, 'revision_changed');
+  onScopeGrant = undefined;
+  notes.set(selected.id, beforeGrant);
   assert.equal((await control('activate', confirmed.reviewRevision)).state, 'owned');
+  const savedAccess = () => db.prepare('SELECT fingerprint FROM gtd_production_scope_access WHERE source = ? AND root = ?').get(source, 'Life');
+  assert.deepEqual(savedAccess(), { fingerprint });
   assert.equal((await control('activate', confirmed.reviewRevision)).reason, 'active_owner_exists');
   assert.equal((await rpc('readNextAction', { source, id: selected.id }) as { text: string }).text, 'Legacy handoff');
 
@@ -214,18 +238,24 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   await host.harness.lifecycle.dispose();
   // Recreate the exact pilot schema for the pending fixture. The stock smoke
   // also upgrades a database initialized by the historical installed build.
-  db.exec(`CREATE TABLE gtd_production_owner (slot INTEGER PRIMARY KEY CHECK(slot = 1), checkpoint TEXT NOT NULL) STRICT;
+  db.exec(`DROP INDEX gtd_production_owner;
+    ALTER TABLE gtd_production_v1_checkpoint RENAME TO gtd_production_owner;
     INSERT INTO gtd_production_owner SELECT 1, checkpoint FROM gtd_production_owners;
     DROP TABLE gtd_production_owners;
     DROP TABLE gtd_production_scope_access;`);
   const oldCheckpoint = db.prepare('SELECT checkpoint FROM gtd_production_owner').get();
   db.close();
   db = new Database(file, { fileMustExist: true });
+  access = 'temporary';
   host = await makeHost();
   upgraded = true;
   assert.deepEqual(await status(), pilot);
   assert.deepEqual(actionRows(), originalActions);
-  assert.deepEqual(db.prepare('SELECT checkpoint FROM gtd_production_owner').get(), oldCheckpoint);
+  const archivedPilot = () => db.prepare('SELECT checkpoint FROM gtd_production_v1_checkpoint').get();
+  assert.deepEqual(archivedPilot(), oldCheckpoint);
+  assert.deepEqual(savedAccess(), { fingerprint });
+  assert.equal((await list()).actions[0].text, 'Owned handoff [[Contexts/Errands]]');
+  access = 'online';
   assert.equal(await outcome(newAdd.requestId), 'pending');
   assert.equal(await inbox('mutationCommitState', { requestId: newAdd.requestId }), 'committed');
 
@@ -270,7 +300,7 @@ id: ${projectId.toUpperCase()}
   const scopeBefore = scopeReads;
   const local = await Promise.all([selected, second, third].map(target => rpc('readNoteActions', target)));
   assert.deepEqual([inventoryReads, noteReads, fingerprintsRead], readsBefore);
-  assert.equal(scopeReads - scopeBefore, 1, 'One exact scope check serves the three owned reads');
+  assert.equal(scopeReads - scopeBefore, 0, 'The recent activation grant serves ordinary owned reads');
   assert.deepEqual(local.map((result: any) => result.actions[0].text), ['Owned handoff [[Contexts/Errands]]', 'Measure shelves', 'Prime shelves']);
 
   assert.equal((await sync()).reason, 'binding');
@@ -284,9 +314,17 @@ id: ${projectId.toUpperCase()}
   assert.equal(await outcome(newAdd.requestId), 'pending');
   assert.match(notes.get(third.id)!, /Prime a second coat/);
   assert.deepEqual((await status()).pending, heldRequest);
-  notes.delete(collision.id);
   fault = undefined;
-  assert.equal((await sync()).state, 'owned');
+  notes.delete(collision.id);
+  inventoryIncomplete = true;
+  const beforeHeldAudit = dispatched.length;
+  assert.equal((await sync()).reason, 'binding');
+  assert.equal(dispatched.length, beforeHeldAudit);
+  assert.deepEqual((await status()).pending, heldRequest);
+  inventoryIncomplete = false;
+  assert.equal((await sync(second.id)).state, 'owned');
+  await host.harness.behavior.runSchedule('production-action-delivery');
+  assert.equal((await status()).state, 'owned', 'A later page can use a complete audit newer than the confirmed hold');
   await drain();
   assert.equal(await outcome(newAdd.requestId), 'applied');
   assert.equal(await outcome(editId), 'applied');
@@ -307,7 +345,9 @@ id: ${projectId.toUpperCase()}
   notes.set(selected.id, notes.get(selected.id)! + 'After the exact save.\n');
   const exactReceipt = receipts.get(directSave)!;
   receipts.set(directSave, { ...exactReceipt, previousHash: sha('different attempt') });
+  inventoryIncomplete = true;
   assert.equal((await sync()).reason, 'receipt');
+  inventoryIncomplete = false;
   assert.equal((await inspect(directId)).status, 'unresolved');
   assert.equal((await control('release-preview')).reason, 'pending');
   receipts.set(directSave, exactReceipt);
@@ -399,10 +439,14 @@ id: ${projectId.toUpperCase()}
   assert.equal((await sync()).state, 'owned');
   const saved = fingerprint;
   fingerprint = sha('other directory');
+  inventoryIncomplete = true;
+  const beforeReplacement = [inventoryReads, noteReads, dispatched.length];
   assert.equal((await sync()).reason, 'scope');
+  assert.deepEqual([inventoryReads, noteReads, dispatched.length], beforeReplacement);
   await assert.rejects(rpc('readNoteActions', selected), /Could not load actions/);
   assert.equal((await rpc('listActions', legacy) as unknown[]).length, 2);
   fingerprint = saved;
+  inventoryIncomplete = false;
   assert.equal((await sync()).state, 'owned');
 
   const release = await control('release-preview');
@@ -423,14 +467,45 @@ id: ${projectId.toUpperCase()}
   assert.match(notes.get(selected.id)!, /- \[\/\] Owned handoff/);
   assert.equal((await cli('ownership', 'status', '--project', second.id)).generation, batch.results[0].generation);
   assert.equal((await cli('ownership', 'status', '--project', third.id)).state, 'owned');
+  const schedule = () => host.harness.behavior.runSchedule('production-action-delivery');
+  const scheduledInventory = inventoryReads;
   notes.set(third.id, notes.get(third.id)!.replace('Prime shelves', 'Prime cabinet'));
   assert.equal((await rpc('readNextAction', { source, id: third.id }) as { text: string }).text, 'Prime a second coat');
   assert.ok(JSON.stringify(await rpc('readNoteActions', third)).includes('Prime shelves'));
-  await host.harness.behavior.runSchedule('production-action-delivery');
+  await schedule();
   assert.ok(JSON.stringify(await rpc('readNoteActions', third)).includes('Prime cabinet'));
+  await schedule();
+  assert.equal(inventoryReads, scheduledInventory, 'Scheduled pages reuse a recent complete audit');
+  const now = performance.now.bind(performance);
+  const later = t.mock.method(performance, 'now', () => now() + 5 * 60_000 + 1);
+  try { await schedule(); }
+  finally { later.mock.restore(); }
+  assert.equal(inventoryReads, scheduledInventory + 1, 'Scheduled audits refresh after the freshness window');
+  inventoryIncomplete = true;
+  const beforeIncompleteAudit = inventoryReads;
+  assert.equal((await sync(second.id)).reason, 'inventory');
+  const queued = { requestId: randomUUID(), target: third, text: 'Resume while catalog is incomplete' };
+  withheldPath = third.id;
+  assert.equal(await inbox('addAction', queued), 'accepted');
+  await drain();
+  const queuedStatus = () => cli('ownership', 'status', '--project', third.id);
+  const queuedAttempt = (await queuedStatus()).pending.saveOperationId;
+  withheldPath = undefined;
+  notes.set(second.id, notes.get(second.id)!.replace('Measure shelves', 'Measure cabinet'));
+  await schedule();
+  assert.equal(inventoryReads - beforeIncompleteAudit, 2, 'Explicit sync and the next scheduled page both try an incomplete audit');
+  assert.equal(await outcome(queued.requestId), 'pending', 'Delivery completion is still reflected through the Inbox Zero queue');
+  assert.equal((await queuedStatus()).pending, null);
+  assert.equal((await queuedStatus()).reason, 'inventory');
+  assert.ok(receipts.has(queuedAttempt));
+  assert.ok(JSON.stringify(await rpc('readNoteActions', second)).includes('Measure cabinet'));
+  await drain();
+  assert.equal(await outcome(queued.requestId), 'applied');
+  inventoryIncomplete = false;
+  assert.equal((await sync(second.id)).state, 'owned');
   access = 'temporary';
   assert.equal((await sync(second.id)).reason, 'unavailable');
-  assert.ok(JSON.stringify(await rpc('readNoteActions', second)).includes('Measure shelves'));
+  assert.ok(JSON.stringify(await rpc('readNoteActions', second)).includes('Measure cabinet'));
   access = 'denied';
   assert.equal((await sync(second.id)).reason, 'scope');
   await assert.rejects(rpc('readNoteActions', third), /Could not load actions/);
@@ -444,9 +519,29 @@ id: ${projectId.toUpperCase()}
   access = 'online';
   assert.equal((await sync(second.id)).state, 'owned');
   assert.ok(JSON.stringify(await rpc('readNoteActions', third)).includes('Prime cabinet'));
-  assert.deepEqual(db.prepare('SELECT checkpoint FROM gtd_production_owner').get(), oldCheckpoint);
+  assert.deepEqual(archivedPilot(), oldCheckpoint);
   const logs = JSON.stringify([...beforeRestartLogs, ...host.harness.inspection.logEntries]);
   assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
   assert.match(logs, /stage=sync outcome=held reason=binding/);
   assert.doesNotMatch(logs, /synthetic private|Paint\.md|Fence alternate|Independently edited diary/);
+});
+
+test('pilot migration preserves denials and archives the original checkpoint', () => {
+  for (const priorDenial of ['pilot hold', 'scope record'] as const) {
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE gtd_production_owner (slot INTEGER PRIMARY KEY CHECK(slot = 1), checkpoint TEXT NOT NULL) STRICT;
+        CREATE TABLE gtd_production_scope_access (
+          source TEXT NOT NULL, root TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY (source, root)
+        ) STRICT`);
+      const checkpoint = JSON.stringify({ active: true, generation: randomUUID(), source, root: 'Life', path: selected.id,
+        projectId, fingerprint: sha('pilot directory'), ...(priorDenial === 'pilot hold' && { hold: 'scope' }) });
+      db.prepare('INSERT INTO gtd_production_owner VALUES (1, ?)').run(checkpoint);
+      if (priorDenial === 'scope record') db.prepare('INSERT INTO gtd_production_scope_access VALUES (?, ?, NULL)').run(source, 'Life');
+      const registry = productionActionRegistry(db);
+      assert.equal(registry.hasActive(), true);
+      assert.deepEqual(registry.scopeAccess(source, 'Life'), priorDenial === 'scope record' ? { fingerprint: null } : undefined);
+      assert.deepEqual(db.prepare('SELECT checkpoint FROM gtd_production_v1_checkpoint').get(), { checkpoint });
+    } finally { db.close(); }
+  }
 });
