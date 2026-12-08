@@ -97,7 +97,8 @@ export interface VaultFiles {
   inspectOrphan?(vaultId: string, revision: number, path: string): Promise<OrphanInspection | null>;
   orphanAction?(input: OrphanAction, signal?: AbortSignal): Promise<unknown>;
   inspect(vaultId: string, revision: number, path: string): Promise<ConflictInspection | null>;
-  commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean; expectedHash: string | null; text: string }, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
+  commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean;
+    expectedHash: string | null; expectedNoteIdentity?: string; text: string }, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   resolve(input: Resolution, signal?: AbortSignal): Promise<Pick<ResolutionReceipt, 'outcome' | 'hash'>>;
   receipts(input: { mirrorId: string; revision: number; operationId?: string; path?: string; since?: string; limit: number }): Promise<Receipt[]>;
 }

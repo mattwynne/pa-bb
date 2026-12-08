@@ -352,10 +352,11 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     async fieldPreview(path: string, expectedHash: string, operationId: string, patch: FieldWrite, signal: AbortSignal) {
       return z.object({ hash }).parse(await rpc('previewOwnedFields', fieldInput(path, expectedHash, operationId, patch), signal)).hash;
     },
-    async fieldSave(path: string, expectedHash: string, operationId: string, patch: FieldWrite, signal: AbortSignal, replay = false) {
+    async fieldSave(path: string, expectedHash: string, operationId: string, patch: FieldWrite, signal: AbortSignal,
+      replay = false, expectedNoteIdentity?: string) {
       const { type, ...input } = fieldInput(path, expectedHash, operationId, patch);
       return sectionSaveResult.parse(await rpc(replay ? 'replayLocalMutation' : type === 'bio' ? 'savePersonBio' : 'writeOwnedProjectFields',
-        replay ? { ...input, type } : input, signal));
+        { ...input, ...(replay && { type }), ...(expectedNoteIdentity && { expectedNoteIdentity }) }, signal));
     },
     save: async (path: string, { operationId, expectedHash, text, heading = 'TODO' }:
       { operationId: string; expectedHash: string; text: string; heading?: string },

@@ -1313,9 +1313,6 @@ test('paired Project retains the original note receipt and replays only a prepar
   assert.equal(f.attempts.length, 2);
   const folder = f.attempts[1].input;
   assert.equal(folder.kind, 'folder');
-  // This request had already checkpointed both steps in the earlier format.
-  f.db.prepare("UPDATE gtd_cohort_requests SET effect = json_remove(effect, '$.pair') WHERE id = ?")
-    .run('catalog:' + plan.planId);
   await f.open();
   assert.equal((await check()).state, 'pending');
   assert.equal(f.attempts.length, 2);
@@ -1349,6 +1346,34 @@ test('paired Project retains the original note receipt and replays only a prepar
   assert.equal(reused.thr_active.project?.id, destination);
   assert.equal((await f.rpc('readNextAction', { source: target.source, id: projectId }) as { text: string }).text, next);
   assert.doesNotMatch(JSON.stringify(f.host.harness.inspection.logEntries), /sentinel-private/);
+});
+
+test('an old paired checkpoint holds a lost mirror-prefixed backlink after the note has moved', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const folder = project.slice(0, -3);
+  f.supportFolders.add(folder);
+  f.notes.set(folder + '/Notes.md', '# Support');
+  const backlink = '[[Life/Projects/Paint]]';
+  f.notes.set('Life/Reference.md', backlink);
+  f.controls.loseMoveReply = true;
+  const result = await f.tool('gtd_change_project', { source: target.source, id: project, status: 'done' });
+  assert.equal(result.state, 'pending');
+  assert.equal(f.notes.has(project), false);
+  assert.equal(f.notes.has('Life/Projects/Done/Paint.md'), true);
+  assert.equal(f.notes.get('Life/Reference.md'), backlink);
+  // The old provider projected this spelling as missing both before and
+  // after the rename. Its saved hashes therefore match the broken backlink.
+  f.db.prepare("UPDATE gtd_cohort_requests SET effect = json_remove(effect, '$.pair') WHERE id = ?")
+    .run('catalog:' + result.planId);
+  const checkpoint = () => f.db.prepare('SELECT state FROM gtd_cohort_scope').get();
+  const before = checkpoint();
+  await f.open();
+  const finish = () => f.tool('gtd_check_project_change', { planId: result.planId, finishLinks: true });
+  assert.equal((await finish()).state, 'pending');
+  assert.deepEqual(checkpoint(), before);
+  assert.equal(f.attempts.length, 1);
+  assert.equal(f.supportFolders.has(folder), true);
 });
 
 test('a reviewed pair rejects a replacement support folder with identical contents', async t => {
@@ -1388,6 +1413,7 @@ test('paired deferral verifies the exact saved date and refuses an intervening f
   f.controls.loseSaveReply = true;
   assert.equal((await finish()).state, 'pending');
   assert.equal(properties(f.notes.get(project)!)['defer-until'], '2099-04-05');
+  assert.equal(f.attempts[0].input.expectedNoteIdentity, hash(projectId));
   assert.deepEqual(f.attempts[1].input, { ...f.attempts[0].input, type: 'project_fields' });
   await f.open();
   assert.equal((await finish()).state, 'pending');

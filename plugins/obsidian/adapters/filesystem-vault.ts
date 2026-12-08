@@ -479,16 +479,16 @@ export class FilesystemVault {
     return this.commitContent({ ...input, expectedHash: null, kind: 'create' }, bytes, signal);
   }
 
-  private async commitContent(input: Target & { operationId: string; expectedHash: string | null; kind: 'create' | 'replace' }, content: string | Buffer,
+  private async commitContent(input: Target & { operationId: string; expectedHash: string | null; expectedNoteIdentity?: string; kind: 'create' | 'replace' }, content: string | Buffer,
     signal?: AbortSignal, desktop?: (before: () => Promise<void>) => Promise<unknown>) {
-    const { mirrorId, path, operationId, expectedHash } = input;
+    const { mirrorId, path, operationId, expectedHash, expectedNoteIdentity } = input;
     const binary = typeof content !== 'string';
     const target = binary ? { ...input, attachment: true as const } : input;
     const row = await this.mutate<Save>(target, async (root, mutation) => {
       const { check, begin, dispatch, committed, rootIdentity } = mutation;
       const replacing = input.kind === 'replace';
       const physical = replacing ? await this.files.resolveNotePath(root, path) : path;
-      const current = await (binary ? this.files.observeBytes(root, physical) : this.files.observe(root, physical));
+      const current = await (binary ? this.files.observeBytes(root, physical) : this.files.observe(root, physical, expectedNoteIdentity));
       if (input.kind === 'create' ? current || expectedHash !== null : !current || current.hash !== expectedHash) throw new VaultError('conflict');
       const verify = async () => {
         await check();
@@ -499,9 +499,9 @@ export class FilesystemVault {
       const base = { kind: 'save' as const, mirrorId, path, ...(physical !== path ? { physicalPath: physical } : {}),
         operationId, previousHash: expectedHash, hash: digest(content),
         root: rootIdentity, at: new Date().toISOString(), ...(current ? { previousIdentity: versionIdentity(current.info) } : {}) };
-      // Desktop addresses notes by their indexed spelling. Publish through the
-      // pinned filesystem path when that spelling cannot name the on-disk file.
-      if (desktop && current && physical === path && physical === physical.normalize('NFC')) {
+      // Identity-bound saves also use the pinned filesystem path and recheck
+      // the predecessor immediately before publication.
+      if (desktop && !expectedNoteIdentity && current && physical === path && physical === physical.normalize('NFC')) {
         return this.publishDesktop(root, base, current, mutation, verify, desktop);
       }
       const atomic = { ...base, publication: 'atomic' as const };
@@ -511,7 +511,7 @@ export class FilesystemVault {
         inode = fileIdentity(stage);
         birthtime = stage.birthtimeMs;
         await begin({ ...atomic, inode, birthtime, outcome: 'uncertain' });
-      }, verify, dispatch, committed);
+      }, verify, dispatch, committed, expectedNoteIdentity);
       return { ...atomic, inode, birthtime, outcome: 'saved_locally_pending_sync' };
     }, signal);
     return this.saveReceipt(row);

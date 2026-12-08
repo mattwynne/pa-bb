@@ -1,6 +1,6 @@
 // Linux file primitives carried forward from the iCloud note store. All paths
 // below a host-authorized mirror are traversed with no-follow directory handles.
-import { constants, type Stats } from 'node:fs';
+import { constants, type BigIntStats, type Stats } from 'node:fs';
 import { open, opendir, lstat, rename, link, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +17,7 @@ export function validateNotePath(path: string) {
   return validateRelativePath(path);
 }
 export const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+const physicalIdentity = ({ dev, ino, birthtimeNs }: BigIntStats) => [dev, ino, birthtimeNs].join(':');
 const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 export const identity = (a: Pick<Stats, 'dev' | 'ino'>, b: Pick<Stats, 'dev' | 'ino'>) => a.dev === b.dev && a.ino === b.ino;
@@ -115,12 +116,16 @@ export class LocalNotes {
       throw new VaultError('invalid_path');
     }
   }
-  private async readAt(path: string) {
+  private async readAt(path: string, expectedNoteIdentity?: string) {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const reader = await pinSearchFile(file, async info => {
       if (!same(info, await lstat(path))) throw new VaultError('conflict');
     });
-    try { return { text: reader.text, hash: reader.hash, info: reader.info }; }
+    try {
+      if (expectedNoteIdentity && digest(physicalIdentity(await file.stat({ bigint: true }))) !== expectedNoteIdentity)
+        throw new VaultError('conflict');
+      return { text: reader.text, hash: reader.hash, info: reader.info };
+    }
     finally { await reader.close(); }
   }
   private async readBytesAt(path: string) {
@@ -132,7 +137,9 @@ export class LocalNotes {
     finally { await reader.close(); }
   }
   // Exact identity is internal collision evidence, never a consumer CAS hash.
-  observe(root: string, path: string) { return this.observeFile(root, path, entry => this.readAt(entry)); }
+  observe(root: string, path: string, expectedNoteIdentity?: string) {
+    return this.observeFile(root, path, entry => this.readAt(entry, expectedNoteIdentity));
+  }
   observeBytes(root: string, path: string) { return this.observeFile(root, path, entry => this.readBytesAt(entry), true); }
   private async observeFile<T extends Version>(root: string, path: string, read: (entry: string) => Promise<T>, allowMissing = false) {
     let parent: Awaited<ReturnType<LocalNotes['parent']>> | undefined;
@@ -257,7 +264,7 @@ export class LocalNotes {
         names.add(key);
         const entry = join(dir, child.name);
         const stat = await lstat(entry, { bigint: true });
-        const physical = [stat.dev, stat.ino, stat.birthtimeNs].join(':');
+        const physical = physicalIdentity(stat);
         if (stat.isDirectory()) {
           const handle = await open(entry, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
           try {
@@ -336,11 +343,12 @@ export class LocalNotes {
   // Staging names are reserved in paired iCloud sync. Stage and destination
   // share a parent so publication is atomic (and creation never clobbers).
   async publish(root: string, path: string, content: string | Buffer, expected: Version | null,
-    before: (stage: Stats) => Promise<void>, check: () => Promise<void>, dispatch: () => void, committed: () => void) {
+    before: (stage: Stats) => Promise<void>, check: () => Promise<void>, dispatch: () => void, committed: () => void,
+    expectedNoteIdentity?: string) {
     const binary = typeof content !== 'string';
     const bytes = binary ? content : Buffer.from(content);
     if (bytes.length > NOTE_LIMITS.bytes || (!binary && (bytes.toString() !== content || content.includes('\0')))) throw new VaultError('unsupported');
-    const observe = () => binary ? this.observeBytes(root, path) : this.observe(root, path);
+    const observe = (identity?: string) => binary ? this.observeBytes(root, path) : this.observe(root, path, identity);
     const parent = await this.parent(root, path);
     const stage = join(fdPath(parent.folder.fd), `.bb-mirror-${randomUUID()}.tmp`);
     let staged = false;
@@ -358,7 +366,8 @@ export class LocalNotes {
       await check();
       const fresh = await this.parent(root, path);
       try {
-        if (!identity(await parent.folder.stat(), await fresh.folder.stat()) || !equivalent(await observe(), expected)) throw new VaultError('conflict');
+        if (!identity(await parent.folder.stat(), await fresh.folder.stat()) ||
+            !equivalent(await observe(expectedNoteIdentity), expected)) throw new VaultError('conflict');
         dispatch();
         if (expected) await rename(stage, fresh.path);
         else await link(stage, fresh.path);

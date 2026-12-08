@@ -638,8 +638,14 @@ process.exitCode = result.status ?? 1;
       assert.ok(embedded);
       assert.equal((await tool('resolve_link', { path: done, link: `[[${embedded}]]` })).target, details);
 
+      dropped.delete('writeOwnedProjectFields');
+      holdCatalogFields = true;
       const pairedDeferral = await agent('gtd_defer_project', { id: done, deferUntil: '2099-07-10' });
-      assert.equal(pairedDeferral.state, 'deferred', JSON.stringify({
+      assert.equal(pairedDeferral.state, 'pending');
+      assert.match((dropped.get('writeOwnedProjectFields') as { expectedNoteIdentity: string }).expectedNoteIdentity, /^[0-9a-f]{64}$/u);
+      holdCatalogFields = false;
+      const deferredPair = await agent('gtd_check_project_change', { planId: pairedDeferral.planId, finishLinks: true });
+      assert.equal(deferredPair.state, 'applied', JSON.stringify({
         pairedDeferral, checkedMoves, moveProofs: moveProofs.slice(-3), calls: calls.slice(-30), logs: cohortHost.harness.inspection.logEntries.slice(-8),
         provider: harness.inspection.logEntries.slice(-8),
       }));

@@ -52,7 +52,9 @@ const bioWrite = personTarget.extend({ expectedHash: hash, operationId,
 const projectFields = noteInput.extend({ expectedHash: hash, operationId,
   area: z.string().regex(/^area-[a-f0-9-]{36}$/).nullable().optional(),
   deferUntil: z.iso.date().nullable().optional(),
-}).refine(input => input.area !== undefined || input.deferUntil !== undefined);
+  expectedNoteIdentity: hash.optional(),
+}).refine(input => input.expectedNoteIdentity ? input.area === undefined && input.deferUntil !== undefined :
+  input.area !== undefined || input.deferUntil !== undefined);
 export const ownedFieldPatch = z.discriminatedUnion('type', [
   bioWrite.extend({ type: z.literal('bio') }),
   projectFields.safeExtend({ type: z.literal('project_fields') }),

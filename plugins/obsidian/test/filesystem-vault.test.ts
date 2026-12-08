@@ -667,6 +667,37 @@ test('checked replay refuses in-flight and recorded operations even with the ori
   assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
 });
 
+test('a paired date save and replay reject a byte-identical replacement at the write fence', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const path = 'Paint.md', file = join(f.directory, path), original = join(f.owner, 'reviewed.md');
+  const before = '---\nstatus: active\n---\n\n# Paint\n';
+  await writeFile(file, before);
+  const { dev, ino, birthtimeNs } = await stat(file, { bigint: true });
+  const input = { vaultId: 'one', path, expectedHash: hash(before), deferUntil: '2099-07-10',
+    operationId: noteOperationId(), expectedNoteIdentity: hash([dev, ino, birthtimeNs].join(':')) };
+  const replay = () => f.harness.behavior.callRpc('replayLocalMutation', { ...input, type: 'project_fields' }, gtd);
+  const receipt = () => f.harness.behavior.callRpc('noteSaveReceipt', { vaultId: 'one', path, operationId: input.operationId }, gtd);
+  const swapAtWriteFence = async () => {
+    await rename(file, original);
+    await writeFile(file, before);
+  };
+  for (const save of [() => f.harness.behavior.callRpc('writeOwnedProjectFields', input, gtd), replay]) {
+    f.controls.beforeWriteCheck = swapAtWriteFence;
+    assert.deepEqual(await save(), { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' });
+    assert.equal(await readFile(file, 'utf8'), before);
+    assert.equal(await receipt(), null);
+    await rename(original, file);
+  }
+  f.controls.beforeWriteCheck = undefined;
+  assert.deepEqual(await replay(), { operationId: input.operationId, outcome: 'saved_locally_pending_sync' });
+  const saved = await readFile(file, 'utf8');
+  assert.match(saved, /^defer-until: "2099-07-10"$/m);
+  assert.deepEqual(await receipt(), { outcome: 'saved_locally_pending_sync', hash: hash(saved), previousHash: hash(before) });
+  await assert.rejects(replay());
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
+});
+
 test('GTD avatar publication preserves existing notes and binaries, supports exact retries and detects partial writes', async t => {
   const f = await fixture(t);
   const person = { vaultId: 'one', root: 'Synthetic', path: 'Synthetic/People/Avery Chen.md' };

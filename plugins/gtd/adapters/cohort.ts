@@ -486,8 +486,11 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
     async function confirmPairedMove(state: State, move: PairedMove, signal: AbortSignal, recover: boolean) {
       const request = ledger.pending();
-      if (!request?.id.startsWith('catalog:') || (JSON.parse(request.effect) as ProjectDelivery).destination !== move.destination)
-        throw new CohortHold('move');
+      if (!request?.id.startsWith('catalog:')) throw new CohortHold('move');
+      const { destination, pair } = JSON.parse(request.effect) as ProjectDelivery;
+      // Earlier checkpoints cannot prove the original BB link targets.
+      // Once a link breaks, agreement that it is missing proves nothing about them.
+      if (!pair || destination !== move.destination) throw new CohortHold('move');
       const [note, folder] = projectMoveSteps(state.path, move.destination);
       let { paired } = move;
       const saveMove = () => put({ ...state, move: { ...move, paired } });
@@ -572,10 +575,18 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
     async function dispatchSave(state: State, signal: AbortSignal, replay = false) {
       const attempt = state.attempt!;
+      let expectedNoteIdentity: string | undefined;
+      if (attempt.delivery === 'project_fields') {
+        const request = ledger.pending();
+        if (request?.id.startsWith('catalog:')) {
+          const effect = JSON.parse(request.effect) as ProjectDelivery;
+          if (effect.companion) expectedNoteIdentity = checkedDeferral(attempt, effect).noteIdentity;
+        }
+      }
       const saving = attempt.delivery === 'links'
         ? vault.saveCorrespondence(attempt.input, signal, replay)
         : attempt.delivery === 'project_fields'
-          ? vault.fieldSave(state.path, attempt.expectedHash, attempt.operationId, attempt.patch, signal, replay)
+          ? vault.fieldSave(state.path, attempt.expectedHash, attempt.operationId, attempt.patch, signal, replay, expectedNoteIdentity)
           : vault.save(state.path, { ...attempt, heading: attempt.delivery === 'roles' ? relationshipsHeading :
           attempt.delivery === 'standard' ? 'Standard' : 'TODO' }, signal, replay);
       const result = await saving.catch(error => {

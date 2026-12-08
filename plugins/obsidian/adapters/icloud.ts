@@ -867,8 +867,9 @@ export class ICloud implements MirrorCatalog, VaultFiles {
 
   async commit(input: Parameters<VaultFiles['commit']>[0], signal?: AbortSignal) {
     validateNotePath(input.path);
-    const { local, ...request } = input;
-    return this.route(input.mirrorId, files => files.commit(request, signal), () => this.legacyWrite(request, () => this.request('fileCommit', this.encodeFile(request), true)), local);
+    const { local, expectedNoteIdentity, ...request } = input;
+    return this.route(input.mirrorId, files => files.commit({ ...request, expectedNoteIdentity }, signal),
+      () => this.legacyWrite(request, () => this.request('fileCommit', this.encodeFile(request), true)), expectedNoteIdentity ? true : local);
   }
   async resolve(input: Parameters<VaultFiles['resolve']>[0], signal?: AbortSignal) {
     validateNotePath(input.path);
