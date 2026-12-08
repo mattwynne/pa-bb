@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,12 +9,13 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { productionActionRegistry } from '../adapters/project-action-registry.ts';
 import { plugin } from '../server.ts';
 
-// Run with the intended Obsidian provider at plugins/obsidian in a disposable checkout.
+// Run with the intended Obsidian provider and Inbox Zero dependencies in a disposable checkout.
 // Each plugin retains its own TypeScript dependency graph.
 test('production TODO recovery uses checked saves from native Obsidian Desktop', {
   skip: process.env.PA_GTD_TEST_NATIVE !== '1', timeout: 220_000,
 }, async t => {
   const { plugin: obsidian } = await import('../../obsidian/server.ts');
+  const { reviewExecution } = await import('../../inbox-zero/review-execution.ts');
   const directory = await mkdtemp(join(tmpdir(), 'gtd-production-native-'));
   const source = 'generated';
   const target = name => ({ source, kind: 'project', id: 'Projects/' + name + '.md' });
@@ -48,11 +49,19 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
     },
   } } });
   const peer = { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } };
+  const writes = [];
   let drop;
+  let scopeRevoked = false;
+  let receiptFault;
+  let beforeLegacyEvidence;
   const gtd = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source }, sdk: {
     threads: { async list() { return []; } }, plugins: {
     async callRpc({ pluginId, method, input }) {
       assert.equal(pluginId, 'obsidian');
+      if (['writeNoteSection', 'replayLocalMutation', 'applyNoteChange', 'createNote'].includes(method)) writes.push({ method, input });
+      if (method === 'gtdOwnershipScope' && scopeRevoked) return { state: 'denied' };
+      if (method === 'noteSaveReceipt' && receiptFault) return receiptFault(input);
+      if (method === 'noteEvidence' && input.requireUnconflicted && !input.reportMissing) await beforeLegacyEvidence?.(input);
       const fault = method === 'writeNoteSection' || method === 'applyNoteChange' ? drop : undefined;
       if (fault) drop = undefined;
       if (fault === 'before') throw new Error('Generated failure before provider dispatch');
@@ -100,7 +109,14 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const originalArea = `---\nid: ${areaId}\n---\n\n## TODO\n\n- [ ] Arrange shelves\n\n## Standard\n\nCheck the shelves.\n\n## relationships\n\n| Person | Role |\n|---|---|\n`;
   await edit(area.id, originalArea);
   await edit('People/Helper.md', '# Helper\n');
-  const areaControl = (verb, ...args) => cli('ownership', verb, '--area', area.id, ...args);
+  const controlArea = (id, verb, ...args) => cli('ownership', verb, '--area', id, ...args);
+  const ownArea = async id => {
+    const preview = await poll(() => controlArea(id, 'preview'), result => result.state === 'reviewed');
+    const activated = await controlArea(id, 'activate', '--revision', preview.reviewRevision);
+    assert.equal(activated.state, 'owned', JSON.stringify(activated));
+    return activated;
+  };
+  const areaControl = (verb, ...args) => controlArea(area.id, verb, ...args);
   const reviewed = await areaControl('preview');
   assert.equal(reviewed.state, 'reviewed', JSON.stringify(reviewed));
   assert.equal(reviewed.areaId, areaId);
@@ -117,18 +133,34 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const saveStandard = await rpc('saveAreaStandard', { ...areaRef, expectedHash: standard.hash,
     operationId: randomUUID(), text: 'Check the top shelf.' });
   assert.equal(saveStandard.outcome, 'saved_locally_pending_sync');
+  assert.equal(writes.at(-1).input.preserveTodo, true);
   const relationships = await rpc('readRelationships', area);
   const role = await gtd.harness.behavior.callAgentTool('gtd_update_relationships', { ...area, version: relationships.version,
     operationId: randomUUID(), changes: [{ operation: 'set', person: 'People/Helper.md', role: 'Keeper' }] }, { threadId: 'synthetic' });
   assert.equal(JSON.parse(role.content[0].text).outcome, 'saved_locally_pending_sync');
+  assert.equal(writes.at(-1).input.preserveTodo, true);
   assert.equal((await rpc('readAreaStandard', areaRef)).text, 'Check the top shelf.');
   assert.equal((await rpc('readRelationships', area)).relationships[0].role, 'Keeper');
   assert.deepEqual(await areaActions(), imported);
   const beforeAreaChange = await bytes(area.id);
+  const malformedId = randomUUID();
+  assert.deepEqual(await rpc('saveAreaStandard', { ...areaRef, expectedHash: (await rpc('readAreaStandard', areaRef)).hash,
+    operationId: malformedId, text: 'A second TODO\n\n## TODO\n\n- [ ] Do not introduce this' }),
+  { operationId: malformedId, outcome: 'not_saved', reason: 'invalid_section' });
+  assert.equal(await bytes(area.id), beforeAreaChange);
+  const nestedArea = { source, id: 'Areas/Nested TODO.md' };
+  const nestedBytes = `---\nid: area-${randomUUID()}\n---\n\n# Standard\n\nCheck tools.\n\n## TODO\n\n- [ ] Keep this task\n`;
+  await edit(nestedArea.id, nestedBytes);
+  await ownArea(nestedArea.id);
+  const nestedOp = randomUUID();
+  assert.deepEqual(await rpc('saveAreaStandard', { ...nestedArea, expectedHash: (await rpc('readAreaStandard', nestedArea)).hash,
+    operationId: nestedOp, text: 'New standard' }), { operationId: nestedOp, outcome: 'not_saved', reason: 'invalid_section' });
+  assert.equal(await bytes(nestedArea.id), nestedBytes);
   const areaChange = { ...areaRef, operationId: randomUUID(), change: { operation: 'edit', version: imported.version,
     line: imported.actions[0].line, status: 'done' } };
   drop = 'after';
   assert.equal((await rpc('changeAreaAction', areaChange)).outcome, 'uncertain');
+  assert.equal(writes.at(-1).input.preserveTodo, undefined);
   const projected = beforeAreaChange.replace('- [ ] Arrange shelves', '- [x] Arrange shelves');
   assert.equal(await bytes(area.id), projected);
   assert.equal(state(areaChange.operationId), 'pending');
@@ -140,6 +172,11 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
 
   const adjacent = { ...area, id: 'Areas/Adjacent.md' };
   await edit(adjacent.id, '## TODO\n\n- [ ] Adjacent legacy task\n');
+  const adjacentRef = { source, id: adjacent.id };
+  const firstStandard = await rpc('readAreaStandard', adjacentRef);
+  assert.equal((await rpc('saveAreaStandard', { ...adjacentRef, expectedHash: firstStandard.hash, operationId: randomUUID(),
+    text: 'An adjacent standard' })).outcome, 'saved_locally_pending_sync');
+  assert.equal(writes.at(-1).input.preserveTodo, undefined);
   const caller = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
   const addAdjacent = { requestId: randomUUID(), target: adjacent, text: 'Save in the adjacent note' };
   const adjacentOutcome = () => gtd.harness.behavior.callRpc('mutationOutcome', { requestId: addAdjacent.requestId }, caller);
@@ -156,6 +193,16 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
 
   const clone = { ...area, id: 'Areas/Workshop copy.md' };
   await edit(clone.id, projected);
+  const convert = async (target, name) => {
+    const listed = await rpc('readAreaActions', { source, id: target.id });
+    return rpc('createProjectFromAction', { ...target, name, version: listed.version, line: listed.actions[0].line });
+  };
+  const createWritesBefore = writes.filter(row => row.method === 'createNote').length;
+  assert.equal((await convert(clone, 'From copied Area')).state, 'blocked');
+  await rm(join(directory, area.id));
+  assert.equal((await convert(clone, 'From moved Area')).state, 'blocked');
+  assert.equal(writes.filter(row => row.method === 'createNote').length, createWritesBefore);
+  await edit(area.id, projected);
   assert.equal((await areaControl('sync')).reason, 'binding');
   const add = target => rpc('changeNoteAction', { ...target, operationId: randomUUID(), change: { operation: 'add', text: 'Blocked synthetic Area action' } });
   assert.equal((await add(area)).outcome, 'not_saved');
@@ -169,6 +216,14 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   assert.equal(await bytes(clone.id), projected);
   await rm(join(directory, clone.id));
   await poll(() => areaControl('sync'), result => result.state === 'owned');
+  beforeLegacyEvidence = input => {
+    assert.equal(input.path, adjacent.id);
+    beforeLegacyEvidence = undefined;
+    return edit(adjacent.id, adjacentSaved + '\n## Journal\n\nChanged during conversion.\n');
+  };
+  assert.equal((await convert(adjacent, 'From changed Area')).state, 'changed');
+  assert.equal(writes.filter(row => row.method === 'createNote').length, createWritesBefore);
+  assert.equal((await convert(adjacent, 'From unowned Area')).state, 'converted');
   const external = projected.replace('Arrange shelves', 'Independent TODO text');
   await edit(area.id, external);
   assert.equal((await areaControl('sync')).reason, 'observation');
@@ -203,6 +258,115 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const releasedRename = await gtd.harness.behavior.callAgentTool('gtd_rename_area', { ...areaRef, newFilename: 'New Workshop.md' }, { threadId: 'synthetic' });
   assert.equal(JSON.parse(releasedRename.content[0].text).state, 'renamed');
   assert.equal(await bytes('Areas/New Workshop.md'), projected);
+
+  const inbox = (method, input) => rpc(method, input, caller);
+  const review = reviewExecution(() => assert.fail('Archive checking must not contact mail'),
+    async (method, input, schema) => schema.parse(await inbox(method, input)), () => {});
+  const deliver = async () => {
+    db.exec('UPDATE gtd_mutations SET retry_at = 0');
+    await gtd.harness.behavior.runSchedule('deliver-mutations');
+  };
+  for (const displacement of ['gone', 'moved', 'copied']) {
+    await t.test('certified Area save settles with original identity ' + displacement, async scenario => {
+      const target = { ...area, id: `Areas/Historical ${displacement}.md` };
+      const alternate = `Areas/Alternate ${displacement}.md`;
+      scenario.after(() => {
+        receiptFault = undefined;
+        scopeRevoked = false;
+      });
+      await edit(target.id, `---\nid: area-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Original task\n`);
+      await ownArea(target.id);
+      const ref = { source, id: target.id };
+      const firstStandard = await rpc('readAreaStandard', ref);
+      assert.equal((await rpc('saveAreaStandard', { ...ref, expectedHash: firstStandard.hash, operationId: randomUUID(),
+        text: 'First owned Standard' })).outcome, 'saved_locally_pending_sync');
+      assert.equal(writes.at(-1).input.preserveTodo, true);
+
+      const requestId = randomUUID();
+      const request = { requestId, target, text: 'One approved follow-up' };
+      const archiveGate = () => review.checkGtdArchive([{ requestId, rowId: 'synthetic' }]);
+      assert.equal(await inbox('addAction', request), 'accepted');
+      drop = 'after';
+      const writeCount = writes.length;
+      await deliver();
+      assert.equal(writes.length, writeCount + 1);
+      assert.equal(writes.at(-1).method, 'writeNoteSection');
+      const { operationId, expectedHash } = writes.at(-1).input;
+      const bytesAfter = await bytes(target.id);
+      assert.equal(bytesAfter.match(/One approved follow-up/g)?.length, 1);
+      assert.equal(await archiveGate(), 'pending');
+
+      const exact = { vaultId: source, path: target.id, operationId };
+      const providerReceipt = input => vault.harness.behavior.callRpc('noteSaveReceipt', input, peer);
+      const certified = { outcome: 'saved_locally_pending_sync', previousHash: expectedHash,
+        hash: createHash('sha256').update(bytesAfter).digest('hex') };
+      const audit = () => controlArea(target.id, 'sync');
+      if (displacement === 'gone') {
+        const setPendingSave = db.prepare('UPDATE gtd_production_requests SET save_id = ? WHERE id = ?');
+        const wrongOperation = randomUUID();
+        setPendingSave.run(wrongOperation, 'plugin:' + requestId);
+        assert.equal((await poll(audit, result => result.reason === 'receipt')).pending.saveOperationId, wrongOperation);
+        assert.equal(await archiveGate(), 'pending');
+        setPendingSave.run(operationId, 'plugin:' + requestId);
+      }
+      if (displacement === 'gone') await rm(join(directory, target.id));
+      if (displacement === 'moved') await rename(join(directory, target.id), join(directory, alternate));
+      if (displacement === 'copied') await edit(alternate, bytesAfter);
+      assert.deepEqual(await providerReceipt(exact), certified);
+      assert.equal(await providerReceipt({ ...exact, path: alternate }), null);
+
+      receiptFault = input => {
+        assert.deepEqual(input, exact);
+        return displacement === 'gone' ? providerReceipt({ ...input, operationId: randomUUID() })
+          : { ...certified, previousHash: '0'.repeat(64) };
+      };
+      const held = await poll(audit, result => result.reason === 'binding');
+      assert.equal(held.pending.saveOperationId, operationId);
+      assert.equal(await archiveGate(), 'pending');
+      assert.equal(writes.length, writeCount + 1);
+      await assert.rejects(() => rpc('readAreaActions', ref), /Could not load actions/);
+
+      let revokedReads = 0;
+      receiptFault = () => { revokedReads++; return null; };
+      scopeRevoked = true;
+      assert.equal((await audit()).reason, 'scope');
+      assert.equal(await archiveGate(), 'pending');
+      assert.equal(revokedReads, 0);
+      scopeRevoked = false;
+      receiptFault = input => {
+        assert.deepEqual(input, exact);
+        return providerReceipt(input);
+      };
+
+      // Both scheduled observation and an exact queue retry can settle a prior save.
+      if (displacement !== 'moved') {
+        await gtd.harness.behavior.runSchedule('production-action-delivery');
+        assert.equal((await controlArea(target.id, 'status')).pending, null);
+        assert.equal(await archiveGate(), 'pending');
+      }
+      await deliver();
+      receiptFault = undefined;
+      assert.equal(await archiveGate(), 'applied');
+      const settled = await controlArea(target.id, 'status');
+      assert.equal(settled.reason, 'binding');
+      assert.equal(settled.baselineHash, certified.hash);
+      assert.equal(settled.pending, null);
+      await assert.rejects(() => rpc('readAreaActions', ref), /Could not load actions/);
+      assert.equal((await add(target)).outcome, 'not_saved');
+      assert.equal(await inbox('addAction', request), 'accepted');
+      await deliver();
+      assert.equal(writes.length, writeCount + 1);
+      if (displacement === 'copied') assert.equal(await bytes(target.id), bytesAfter);
+      else await assert.rejects(() => bytes(target.id), { code: 'ENOENT' });
+      if (displacement !== 'gone') {
+        assert.equal(await bytes(alternate), bytesAfter);
+        await rm(join(directory, alternate));
+      }
+      await edit(target.id, bytesAfter);
+      await poll(audit, result => result.state === 'owned');
+      assert.equal((await rpc('readAreaActions', ref)).actions.filter(row => row.text === request.text).length, 1);
+    });
+  }
 
   assert.equal(owner(first.id).baseline.missing, true);
   const addId = randomUUID();

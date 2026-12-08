@@ -895,6 +895,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           }, signal, async () => {
             if ((await backend.readActions(input, signal)).hash !== hash) throw new ActionChangedError();
             await ensureCurrent();
+            if (input.kind === 'area')
+              await production?.checkLegacyTodo({ vaultId: input.source, path: input.id, expectedHash: hash }, signal);
           });
           if (result.state === 'uncertain') {
             diagnose('action_project_create', 'uncertain');

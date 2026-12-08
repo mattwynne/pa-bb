@@ -424,8 +424,38 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       receipt: result?.outcome ?? null, receiptHash: result?.hash, receiptPreviousHash: result?.previousHash,
     });
   }
-  async function settleAttempt(row: Registry, attempt: Attempt, signal: AbortSignal, replay: boolean) {
-    let result = await receipt(row, attempt, signal);
+  function attemptRequest(row: Registry, attempt: Attempt) {
+    const request = pending(row.generation);
+    if (!request || request.id !== attempt.requestId || request.save_id !== attempt.operationId) throw new Hold('receipt');
+    return request;
+  }
+  function confirmAttempt(row: Registry, attempt: Attempt, request: Request, savedHash: string,
+    text: string, newline?: Registry['baseline']['newline']) {
+    db.transaction(() => {
+      settle(request.id, actionEffectOutcome(JSON.parse(request.effect), attempt.actions, true));
+      put({ ...row, attempt: undefined, baseline: { hash: savedHash, actions: attempt.actions, text, newline } });
+    }).immediate();
+  }
+  async function recoverAreaReceipt(row: Registry, attempt: Attempt, signal: AbortSignal) {
+    await scope(row);
+    await directory(row, signal);
+    const request = attemptRequest(row, attempt);
+    if (attempt.expectedHash !== row.baseline.hash) throw new Hold('receipt');
+    // An Area generation keeps its original source and path while its save is pending.
+    // The exact receipt certifies those bytes even if the current Area no longer binds.
+    const result = await receipt(row, attempt, signal);
+    if (result.state === 'saved') {
+      await scope(row);
+      assertAccess(row);
+      signal.throwIfAborted();
+      const newline = row.baseline.newline ?? todoNewline(attempt.text);
+      confirmAttempt(row, attempt, request, result.hash, normalizedTodo(attempt.text, newline), newline);
+    }
+    return result;
+  }
+  type ReceiptCheck = Awaited<ReturnType<typeof receipt>>;
+  async function settleAttempt(row: Registry, attempt: Attempt, signal: AbortSignal, replay: boolean, initial?: ReceiptCheck) {
+    let result = initial ?? await receipt(row, attempt, signal);
     if (result.state === 'absent' && replay) {
       await checkedIdentity(row, signal);
       const { operationId, expectedHash, text } = attempt;
@@ -437,8 +467,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       result = await receipt(row, attempt, signal);
       if (result.state === 'absent' && reply.outcome === 'not_saved') result = { state: 'refused' };
     }
-    const request = pending(row.generation);
-    if (!request || request.id !== attempt.requestId || request.save_id !== attempt.operationId) throw new Hold('receipt');
+    const request = attemptRequest(row, attempt);
     if (result.state === 'refused') { put({ ...row, attempt: undefined }); return; }
     if (result.state !== 'saved') throw new Hold('receipt');
     const savedHash = result.hash;
@@ -448,22 +477,19 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         normalizedTodo(attempt.text, readback.sectionNewline ?? todoNewline(readback.section)) !== readback.section))
       throw new Hold('receipt');
     await scope(row);
-    db.transaction(() => {
-      settle(request.id, actionEffectOutcome(JSON.parse(request.effect), attempt.actions, true));
-      put({ ...row, attempt: undefined, baseline: { hash: savedHash, actions: attempt.actions,
-        text: readback?.section ?? attempt.text, newline: readback?.sectionNewline } });
-    }).immediate();
+    confirmAttempt(row, attempt, request, savedHash, readback?.section ?? attempt.text, readback?.sectionNewline);
   }
-  async function syncDelivery(row: Registry, signal: AbortSignal, evidence?: Inventory) {
+  async function syncDelivery(row: Registry, signal: AbortSignal, evidence?: Inventory, areaReceipt?: ReceiptCheck | Hold) {
     if (row.identityHeld) throw new Hold('binding');
     if (row.kind === 'area') {
       await scope(row);
       identity(evidence ?? await inventory(row, signal, 'area'), row.path, row.areaId);
     }
     if (row.attempt) {
+      if (areaReceipt instanceof Hold) throw areaReceipt;
       await scope(row);
       await directory(row, signal);
-      await settleAttempt(row, row.attempt, signal, true);
+      await settleAttempt(row, row.attempt, signal, true, areaReceipt);
     }
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
@@ -507,11 +533,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (hold === 'binding' && !row.identityHeld) identityHeldAt.set(row.generation, performance.now());
     if (row.hold !== hold) bb.log.warn(`GTD ownership stage=sync outcome=held reason=${hold}`);
   }
-  async function syncOrHold(row: Registry, signal: AbortSignal, auditIncomplete = false, evidence?: Inventory) {
+  async function syncOrHold(row: Registry, signal: AbortSignal,
+    checkInventory?: (row: Registry) => { incomplete: boolean; evidence?: Inventory }) {
     try {
-      await syncDelivery(row, signal, evidence);
+      const areaReceipt = row.kind === 'area' && row.attempt
+        ? await recoverAreaReceipt(row, row.attempt, signal).catch(error => new Hold(reason(error))) : undefined;
+      const audit = checkInventory?.(registry.generation(row.generation)!);
+      await syncDelivery(registry.generation(row.generation)!, signal, audit?.evidence, areaReceipt);
       const next = registry.generation(row.generation)!;
-      if (auditIncomplete) recordHold(next, 'inventory');
+      if (audit?.incomplete) recordHold(next, 'inventory');
       else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });
       return true;
     } catch (error) {
@@ -615,6 +645,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (!row || row.generation !== before.generation) throw new Hold('binding');
     if (digest(after) !== digest(scopeOf(row))) throw new Hold('scope');
     assertAccess(row);
+    if (row.kind === 'area' && row.identityHeld) throw new Hold('binding');
     return view(row);
   };
   const held = (stage: 'activate' | 'release' | 'sync', path: string, error: unknown) => {
@@ -1015,8 +1046,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           : options.method === 'addSectionLink' ? linkAdd
             : linkWrites.has(options.method) ? linkMove : undefined;
       const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;
-      if (row?.kind === 'area' && row.path === path && options.method === 'writeNoteSection' && areaSectionWriter.safeParse(raw).success)
-        return serial(row.generation, call);
+      const input = options.input;
+      if (row?.kind === 'area' && row.path === path && options.method === 'writeNoteSection' &&
+          input && typeof input === 'object' && !Array.isArray(input) && areaSectionWriter.safeParse(input).success)
+        return serial(row.generation, () => bb.sdk.plugins.callRpc({ ...options, input: { ...input, preserveTodo: true } }));
       const allowed = format?.safeParse(raw).success ||
         options.method === 'writeProperties' && deferDateWriter.safeParse(raw).success;
       if (!row || row.kind === 'area' || path !== row.path || !allowed) throw new GtdError('invalid_source');
@@ -1072,26 +1105,24 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const current = registry.generation(row.generation)!;
         if (!current.active || current.move || current.path !== row.path) return statusRow(current);
         const ownerSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-        const inventoryForScope = audits.get(ownerKind(current));
-        if (inScope(current)) {
-          try {
-            requireGrant(current, access);
-            if (inventoryForScope) identity(inventoryForScope.evidence, current.path, bindingId(current));
-            else if (current.kind === 'area') throw new Hold('inventory');
+        await syncOrHold(current, ownerSignal, latest => {
+          const inventoryForScope = audits.get(ownerKind(latest));
+          const selected = inScope(latest);
+          if (selected) {
+            requireGrant(latest, access);
+            if (inventoryForScope) identity(inventoryForScope.evidence, latest.path, bindingId(latest));
+            else if (latest.kind === 'area') throw new Hold('inventory');
             // A complete audit can clear a hold on a later page only if its
             // scan started after this process learned of the identity problem.
-            if (current.identityHeld && (!inventoryForScope ||
-                inventoryForScope.checkedAt <= (identityHeldAt.get(current.generation) ?? -Infinity))) throw new Hold('binding');
-            if (inventoryForScope && (current.identityHeld || current.hold === 'inventory')) {
-              put({ ...current, identityHeld: undefined, hold: current.hold === 'inventory' ? undefined : current.hold });
-              identityHeldAt.delete(current.generation);
+            if (latest.identityHeld && (!inventoryForScope ||
+                inventoryForScope.checkedAt <= (identityHeldAt.get(latest.generation) ?? -Infinity))) throw new Hold('binding');
+            if (inventoryForScope && (latest.identityHeld || latest.hold === 'inventory')) {
+              put({ ...latest, identityHeld: undefined, hold: latest.hold === 'inventory' ? undefined : latest.hold });
+              identityHeldAt.delete(latest.generation);
             }
-          } catch (error) {
-            recordHold(current, reason(error));
-            return statusRow(registry.generation(row.generation)!);
           }
-        }
-        await syncOrHold(registry.generation(row.generation)!, ownerSignal, inScope(current) && !inventoryForScope, inventoryForScope?.evidence);
+          return { incomplete: selected && !inventoryForScope, evidence: inventoryForScope?.evidence };
+        });
         return statusRow(registry.generation(row.generation)!);
       }))));
     }
