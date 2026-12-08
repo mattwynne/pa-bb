@@ -1,7 +1,7 @@
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
-import { backupCohort, claimFinalCopy, HandoverHold, recoveryFence, recoveryManifest, resumedOnThisFile, sealCohort, unsealCohort } from './adapters/cohort-backup.ts';
+import { backupCohort, claimFinalCopy, HandoverHold, recoveryFence, recoveryManifest, resumedOnThisFile, sealCohort, unsealCohort } from './adapters/cohort-handover.ts';
 import { cohortManifest, matchesCohortSelection } from './adapters/cohort-vault.ts';
 import { previewObsidianShadow, type ShadowScope } from './adapters/obsidian-shadow.ts';
 import { shadowStore } from './adapters/shadow-sqlite.ts';
@@ -149,7 +149,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         'cohort final-backup': cliCommand({ summary: 'Take a final backup after the sealed original has reloaded', async run() {
           if (!fullScope || !cohort.status().active || !cohort.matchesSelection(await settings.get()))
             return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
-          try { return { exitCode: 0, stdout: JSON.stringify(await backupCohort(db, { seal: fence, scope: cohort.scope })) }; }
+          try {
+            const result = await backupCohort(db, { seal: fence, scope: cohort.scope, cohortEvidenceHeld: cohort.cohortEvidenceHeld });
+            return { exitCode: 0, stdout: JSON.stringify(result) };
+          }
           catch (error) { return handoverFailure('final_backup', error); }
         } }),
         'cohort unseal': cliCommand({ summary: 'Cancel an unclaimed handover and allow reload of the original', async run() {
@@ -171,10 +174,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
               if (fence.role !== 'final') throw new HandoverHold('inspection_only');
               if (!fullScope || !manifestMatches() || !cohort.matchesSelection(await settings.get()))
                 return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
-              const evidence = await cohort.inspectRecovery(signal, true);
-              if (evidence.project !== 'settled' || evidence.area !== 'settled' ||
-                  evidence.vault !== 'checkpoint_revisions_match' || cohort.status().pending)
-                return { exitCode: 2, stdout: JSON.stringify({ ...fenceId, state: 'held', ...evidence }) };
+              const preflight = await cohort.checkResumable(signal);
+              if (!preflight.ready)
+                return { exitCode: 2, stdout: JSON.stringify({ ...fenceId, state: 'held', reason: 'cohort_evidence_held', ...preflight.evidence }) };
               if (!cohort.matchesSelection(await settings.get()))
                 return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
               signal.throwIfAborted();

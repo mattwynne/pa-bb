@@ -101,11 +101,13 @@ interface ActionCohort {
   status(): { generation: string; source: string; projectId: string; areaId: string; path: string;
     observation: number; active: boolean; pending: boolean; hold: HoldReason | null };
   sync(signal: AbortSignal): Promise<'ready' | HoldReason>;
-  inspectRecovery(signal: AbortSignal, forResume?: true): Promise<{
-    project: string; area: string; vault: string;
-  }>;
+  inspectRecovery(signal: AbortSignal): Promise<RecoveryEvidence>;
+  checkResumable(signal: AbortSignal): Promise<{ ready: true } | { ready: false; evidence: RecoveryEvidence }>;
+  cohortEvidenceHeld(): boolean;
   rename(signal: AbortSignal): Promise<boolean>;
 }
+
+type RecoveryEvidence = { project: string; area: string; vault: string };
 
 function matchesLinkIntent(request: LinkRequest, command: ConversationCommand) {
   if (request.kind === 'add')
@@ -438,12 +440,12 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       })();
     }
 
-    async function inspectRecovery(signal: AbortSignal, forResume?: true) {
+    async function inspectRecovery(signal: AbortSignal, mode: 'inspect' | 'resume') {
       const state = get();
       const request = ledger.pending();
       const attempt = state.attempt;
       if (state.move) return 'move_held';
-      if (forResume && state.heldHash) return 'observation_held';
+      if (mode === 'resume' && state.heldHash) return 'observation_held';
       if (!attempt) return request ? 'unprepared_held' : 'settled';
       if (!state.baseline || !request || request.save_id !== attempt.operationId ||
           state.baseline.hash !== attempt.expectedHash ||
@@ -457,7 +459,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (outcome.state === 'refused') return 'receipt_refused_held';
       if (outcome.state !== 'saved' || attempt.delivery === 'links' && attempt.projection?.hash !== outcome.hash)
         return 'receipt_mismatch_held';
-      if (forResume) return 'receipt_confirmed_held';
+      if (mode === 'resume') return 'receipt_confirmed_held';
       // The exact receipt advances the baseline to the original save. Inspect
       // current revisions separately, since the note may have changed again.
       signal.throwIfAborted();
@@ -1243,6 +1245,47 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   if (!recovering) bb.background.schedule('sync-disposable-action-cohort', '* * * * *', () =>
     serialize(() => syncAll(AbortSignal.any([stop.signal, AbortSignal.timeout(30000)]))).then(() => {}));
 
+  const deliveryPending = () => persistence.pending() || pendingBios().length > 0 || hasPendingCreation();
+  function cohortEvidenceHeld() {
+    return deliveryPending() || [projectState(), areaOwner?.get()].some(state =>
+      !!(state?.move || state?.attempt || state?.heldHash));
+  }
+
+  async function inspectRecovery(callerSignal: AbortSignal, mode: 'inspect' | 'resume'): Promise<RecoveryEvidence> {
+    if (!recovering || !areaOwner || !isActive()) throw new CohortHold('scope');
+    const signal = AbortSignal.any([callerSignal, stop.signal]);
+    const check = async (surface: 'project' | 'area' | 'vault', run: () => Promise<string>) => {
+      try { return await run(); }
+      catch (error) {
+        const reason = error instanceof CohortHold ? error.reason : 'unavailable';
+        bb.log.warn(`GTD cohort_recovery ${surface} ${reason}`);
+        return reason;
+      }
+    };
+    const project = await check('project', () => projectOwner.inspectRecovery(signal, mode));
+    const area = await check('area', () => areaOwner.inspectRecovery(signal, mode));
+    const vaultState = await check('vault', async () => {
+      const current = projectState();
+      if (current.move || pendingBios().length || hasPendingCreation()) return 'catalog_evidence_held';
+      if (mode === 'resume') {
+        for (const row of liveCreations()) {
+          const checked = await vault.observeCreatedProject(row.path, row.id, signal);
+          if (checked.hash !== row.hash) return 'newer_or_unconfirmed_revision';
+        }
+      }
+      const projectNote = await inspect(current.path, signal);
+      const areaNote = await inspect(current.path, signal, 'area');
+      if (projectNote.hash !== areaNote.projectHash || projectNote.areaHash !== areaNote.hash ||
+          !isDeepStrictEqual(projectNote.references.revisions, areaNote.references.revisions))
+        return 'observation_changed';
+      if (projectNote.hash !== current.baseline?.hash || areaNote.hash !== areaOwner.get().baseline?.hash ||
+          !isDeepStrictEqual(projectNote.references.revisions, current.references?.revisions))
+        return 'newer_or_unconfirmed_revision';
+      return 'checkpoint_revisions_match';
+    });
+    return { project, area, vault: vaultState };
+  }
+
   return {
     manifest: parsed, guardedSdk: vault.guardedSdk, matchesSelection: vault.matchesSelection,
     route, scope,
@@ -1541,42 +1584,16 @@ ${relationshipTable}
     request: find,
     ownerId: target => ownerFor(target).id,
     status: () => ({ generation, source: parsed.vaultId, projectId: project.id, path: projectState().path, areaId: parsed.area.id,
-      observation: projectState().observation, active: isActive(), pending: persistence.pending() || pendingBios().length > 0 || hasPendingCreation(), hold: currentHold() ?? null }),
+      observation: projectState().observation, active: isActive(), pending: deliveryPending(), hold: currentHold() ?? null }),
     sync: (signal: AbortSignal) => serialize(() => syncAll(signal)),
-    inspectRecovery: (callerSignal, forResume) => serialize(async () => {
-      if (!recovering || !areaOwner || !isActive()) throw new CohortHold('scope');
-      const signal = AbortSignal.any([callerSignal, stop.signal]);
-      const check = async (surface: 'project' | 'area' | 'vault', run: () => Promise<string>) => {
-        try { return await run(); }
-        catch (error) {
-          const reason = error instanceof CohortHold ? error.reason : 'unavailable';
-          bb.log.warn(`GTD cohort_recovery ${surface} ${reason}`);
-          return reason;
-        }
-      };
-      const project = await check('project', () => projectOwner.inspectRecovery(signal, forResume));
-      const area = await check('area', () => areaOwner.inspectRecovery(signal, forResume));
-      const vaultState = await check('vault', async () => {
-        const current = projectState();
-        if (current.move || pendingBios().length || hasPendingCreation()) return 'catalog_evidence_held';
-        if (forResume) {
-          for (const row of liveCreations()) {
-            const checked = await vault.observeCreatedProject(row.path, row.id, signal);
-            if (checked.hash !== row.hash) return 'newer_or_unconfirmed_revision';
-          }
-        }
-        const projectNote = await inspect(current.path, signal);
-        const areaNote = await inspect(current.path, signal, 'area');
-        if (projectNote.hash !== areaNote.projectHash || projectNote.areaHash !== areaNote.hash ||
-            !isDeepStrictEqual(projectNote.references.revisions, areaNote.references.revisions))
-          return 'observation_changed';
-        if (projectNote.hash !== current.baseline?.hash || areaNote.hash !== areaOwner.get().baseline?.hash ||
-            !isDeepStrictEqual(projectNote.references.revisions, current.references?.revisions))
-          return 'newer_or_unconfirmed_revision';
-        return 'checkpoint_revisions_match';
-      });
-      return { project, area, vault: vaultState };
+    inspectRecovery: signal => serialize(() => inspectRecovery(signal, 'inspect')),
+    checkResumable: signal => serialize(async () => {
+      const evidence = await inspectRecovery(signal, 'resume');
+      if (evidence.project === 'settled' && evidence.area === 'settled' &&
+          evidence.vault === 'checkpoint_revisions_match' && !cohortEvidenceHeld()) return { ready: true };
+      return { ready: false, evidence };
     }),
+    cohortEvidenceHeld,
     rename: signal => serialize(async () => {
       if (await activate(signal) !== 'ready') return false;
       if (areaOwner?.get().attempt) return false;

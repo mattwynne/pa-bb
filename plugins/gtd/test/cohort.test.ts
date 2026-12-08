@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, rename, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { copyFile, link, mkdtemp, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test, { type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
@@ -635,6 +635,17 @@ test('completed catalog creations do not hold fenced recovery revision checks', 
 
 const fullCohort = { areaActions: true, roles: true, correspondence: true, ownedInventory: true } as const;
 
+// The recoveryId probe from 6ec077b:plugins/gtd/adapters/cohort-backup.ts.
+// That server used this value alone to choose the fenced routes at startup.
+function phase5RecoveryId(db: Database.Database): string | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gtd_cohort_recovery'").get())
+    return;
+  const row = db.prepare<[], { generation: string }>('SELECT generation FROM gtd_cohort_recovery WHERE singleton = 1').get();
+  const id = z.uuidv4().safeParse(row?.generation);
+  if (!id.success) throw new Error('GTD recovery fence is incomplete.');
+  return id.data;
+}
+
 test('sealed handover proves the intact source and copy, then resumes only the claiming file', async t => {
   const f = await fixture(t, fullCohort);
   const original = f.db.name;
@@ -645,8 +656,11 @@ test('sealed handover proves the intact source and copy, then resumes only the c
   const fresh = { requestId: randomUUID(), target, text: 'Admitted on the successor' };
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
   const ordinary = (await f.cli('cohort', 'backup')).value.path;
+  f.db.pragma('synchronous = NORMAL');
   const seal = (await f.cli('cohort', 'seal')).value;
   assert.deepEqual(seal, { sealId: seal.sealId, state: 'reload_required', admissionMayContinue: true });
+  assert.equal(f.db.pragma('synchronous', { simple: true }), 1);
+  assert.equal(phase5RecoveryId(f.db), seal.sealId);
   assert.notEqual((await f.cli('cohort', 'final-backup')).code, 0);
   assert.equal(await add(request), 'accepted');
   await f.drain();
@@ -662,6 +676,8 @@ test('sealed handover proves the intact source and copy, then resumes only the c
 
   const final = await f.cli('cohort', 'final-backup');
   assert.equal(final.code, 0, JSON.stringify(final.value));
+  assert.equal(final.value.resume, 'candidate');
+  assert.equal(basename(final.value.path), 'final.db');
   const { path: backup, recoveryId } = final.value;
   const pathFor = (name: string) => join(dirname(original), name + '.db');
   const duplicate = pathFor('duplicate'), successor = pathFor('successor'), damaged = pathFor('damaged');
@@ -673,6 +689,7 @@ test('sealed handover proves the intact source and copy, then resumes only the c
   assert.deepEqual(await resume(), { code: 2, value: { state: 'held', reason: 'inspection_only' } });
   await assert.rejects(outcome(request.requestId), { code: 'conflict' });
   await f.restore(damaged);
+  assert.equal(phase5RecoveryId(f.db), recoveryId);
   f.db.prepare('DELETE FROM gtd_cohort_requests WHERE id = ?').run('plugin:' + request.requestId);
   assert.equal((await resume()).value.reason, 'copy_changed');
   await assert.rejects(add(request), { code: 'conflict' });
@@ -694,6 +711,10 @@ test('sealed handover proves the intact source and copy, then resumes only the c
   assert.equal((await resume(duplicate)).value.reason, 'file_identity');
   assert.equal((await resume(successor)).value.reason, 'file_identity');
   assert.equal((await resume(pathFor('absent'))).value.reason, 'file_identity');
+  const alias = pathFor('hard-link');
+  await link(successor, alias);
+  assert.equal((await resume()).value.reason, 'file_identity');
+  await rm(alias);
 
   const replacement = pathFor('replacement');
   await rename(original, replacement);
@@ -705,6 +726,13 @@ test('sealed handover proves the intact source and copy, then resumes only the c
   const source = new Database(original, { fileMustExist: true });
   try {
     source.pragma('wal_autocheckpoint = 0');
+    f.db.pragma('busy_timeout = 0');
+    source.exec('BEGIN IMMEDIATE');
+    try {
+      assert.equal((await resume()).value.reason, 'unavailable');
+      assert.equal(JSON.parse(source.prepare<[], { state: string }>('SELECT state FROM gtd_cohort_handover').get()!.state).claim, null);
+      await assert.rejects(add(fresh), { code: 'conflict' });
+    } finally { source.exec('ROLLBACK'); }
     const row = source.prepare<[], { state: string }>('SELECT state FROM gtd_cohort_scope').get()!;
     const changeSource = source.prepare('UPDATE gtd_cohort_scope SET state = ?');
     changeSource.run(row.state + ' ');
@@ -734,6 +762,8 @@ test('sealed handover proves the intact source and copy, then resumes only the c
     await f.restore(successor);
     assert.deepEqual(await resume(), { code: 0, value: { recoveryId, state: 'reload_required' } });
     assert.equal((await resume()).code, 0);
+    assert.equal(phase5RecoveryId(source), seal.sealId);
+    assert.equal(phase5RecoveryId(f.db), recoveryId);
     await assert.rejects(add(fresh), { code: 'conflict' });
 
     const promotedCopy = pathFor('promoted-copy');
@@ -748,7 +778,10 @@ test('sealed handover proves the intact source and copy, then resumes only the c
     await assert.rejects(add(fresh), { code: 'conflict' });
     assert.equal(f.attempts.length, writes);
     f.controls.projectsFolder = 'Projects';
+    // Simulate a claimed file written by the first handover build.
+    f.db.exec('DROP TABLE gtd_cohort_recovery');
     await f.open();
+    assert.equal(phase5RecoveryId(f.db), recoveryId);
     assert.equal(await add(request), 'accepted');
     assert.equal(await outcome(request.requestId), 'applied');
     assert.equal(f.notes.get(project), note);
@@ -761,6 +794,16 @@ test('sealed handover proves the intact source and copy, then resumes only the c
     assert.equal(f.attempts.length, writes + 1);
     assert.equal(f.notes.get(project)!.split(fresh.text).length, 2);
     assert.equal((await f.cli('cohort', 'seal')).value.reason, 'already_resumed');
+    const restartedCopy = pathFor('copy-after-restart');
+    await f.db.backup(restartedCopy);
+    const promotedBackup = (await f.cli('cohort', 'backup')).value;
+    await f.restore(restartedCopy);
+    assert.equal(phase5RecoveryId(f.db), recoveryId);
+    assert.equal((await resume()).value.reason, 'file_identity');
+    await assert.rejects(add(fresh), { code: 'conflict' });
+    await f.restore(promotedBackup.path);
+    assert.equal(phase5RecoveryId(f.db), promotedBackup.recoveryId);
+    assert.equal((await resume()).value.reason, 'inspection_only');
   } finally { source.close(); }
 });
 
@@ -777,6 +820,7 @@ test('a sealed handover holds unresolved legacy admissions and cancellation inva
   assert.equal((await f.cli('cohort', 'seal')).value.reason, 'legacy_pending');
   removeLegacy();
   assert.equal((await f.cli('cohort', 'seal')).code, 0);
+  const ordinary = (await f.cli('cohort', 'backup')).value;
   insertLegacy();
   await f.open();
   assert.equal((await f.cli('cohort', 'final-backup')).value.reason, 'legacy_pending');
@@ -785,8 +829,40 @@ test('a sealed handover holds unresolved legacy admissions and cancellation inva
   assert.equal(final.code, 0, JSON.stringify(final.value));
   const { path } = final.value;
   assert.equal((await f.cli('cohort', 'unseal')).code, 0);
+  assert.equal(phase5RecoveryId(f.db), undefined);
+  await f.open();
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
   await f.restore(path);
   assert.equal((await f.cli('cohort', 'resume', '--original', original)).value.reason, 'source_changed');
+  await f.restore(ordinary.path);
+  assert.equal(phase5RecoveryId(f.db), ordinary.recoveryId);
+  assert.equal((await f.cli('cohort', 'resume', '--original', original)).value.reason, 'inspection_only');
+});
+
+test('a final backup preserves a never-prepared cohort admission without claiming the seal', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = f.db.name;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const { sealId } = (await f.cli('cohort', 'seal')).value;
+  // Keep the scheduled queue from preparing this genuine cohort admission before reload.
+  f.db.exec(`CREATE TEMP TRIGGER delay_admissions AFTER INSERT ON main.gtd_mutations
+    BEGIN UPDATE gtd_mutations SET retry_at = 9007199254740991 WHERE request_id = NEW.request_id; END`);
+  const request = { requestId: randomUUID(), target, text: 'Admitted before the drain' };
+  assert.equal(await f.rpc('addAction', request, f.inbox), 'accepted');
+  await f.open();
+  const final = await f.cli('cohort', 'final-backup');
+  assert.equal(final.code, 0, JSON.stringify(final.value));
+  assert.equal(final.value.resume, 'held');
+  assert.equal(final.value.reason, 'admission_pending');
+  await f.restore(final.value.path);
+  assert.deepEqual(f.db.prepare('SELECT state, prepared FROM gtd_mutations WHERE request_id = ?').get(request.requestId),
+    { state: 'pending', prepared: null });
+  assert.equal((await f.cli('cohort', 'resume', '--original', original)).value.reason, 'admission_pending');
+  await assert.rejects(f.rpc('mutationOutcome', { requestId: request.requestId }, f.inbox), { code: 'conflict' });
+  assert.equal(f.attempts.length, 0);
+  await f.restore(original);
+  assert.equal(phase5RecoveryId(f.db), sealId);
+  assert.equal((await f.cli('cohort', 'unseal')).code, 0);
 });
 
 test('a final backup with an ambiguous receipt stays fenced and retains Phase 5 inspection', async t => {
@@ -802,6 +878,8 @@ test('a final backup with an ambiguous receipt stays fenced and retains Phase 5 
   await f.open();
   const final = await f.cli('cohort', 'final-backup');
   assert.equal(final.code, 0, JSON.stringify(final.value));
+  assert.equal(final.value.resume, 'held');
+  assert.equal(final.value.reason, 'cohort_evidence_held');
   const { path } = final.value;
   await f.restore(path);
   const resume = () => f.cli('cohort', 'resume', '--original', original);
