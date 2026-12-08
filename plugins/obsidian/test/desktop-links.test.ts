@@ -10,6 +10,35 @@ import { DesktopLinks } from '../adapters/desktop-links.ts';
 import { diagnosticLogger } from '../adapters/diagnostic-log.ts';
 import { InventoryTrace } from '../core/inventory-trace.ts';
 import { plugin } from '../server.ts';
+import { MarkdownNotes } from '../adapters/markdown-notes.ts';
+import { projectMoveEvidence } from '../adapters/project-move-evidence.ts';
+import { VaultError } from '../core/ports.ts';
+
+test('paired evidence correlates Desktop occurrences and checks nested mirror-prefixed targets', async () => {
+  const parser = new MarkdownNotes();
+  const path = 'Projects/Paint.md';
+  const source = 'Reference.md';
+  const original = '[[Projects/Paint|paint project]]';
+  const text = '🌲 ' + original;
+  const tree = { revision: 'tree', revisionAfterSave: () => 'tree',
+    rows: [{ path, kind: 'file' as const, identity: 'note', saveVersion: 'note', hash: 'note hash', text: '# Paint' },
+      { path: source, kind: 'file' as const, identity: 'referrer', text }] };
+  const resolve = async () => [{ status: 'resolved' as const, target: 'Life/' + path }];
+  const position = [text.indexOf(original), text.length];
+  const verify = (startEnd: number[], raw: string) =>
+    projectMoveEvidence(tree, path, [], parser, async () => ({
+      indexed: [[source, 'link', 'Projects/Paint', startEnd, raw]], targets: [path],
+    }), 'Life', resolve);
+  await verify(position, original);
+  const conflict = (error: unknown) => error instanceof VaultError && error.category === 'conflict';
+  await assert.rejects(verify(position.map(offset => offset + 1), original), conflict);
+  await assert.rejects(verify(position, '[[Projects/Paint|other project]]'), conflict);
+  const prefixed = original.replace('Projects/', 'Life/Projects/');
+  tree.rows[1].text = prefixed;
+  await assert.rejects(projectMoveEvidence(tree, path, [], parser, async () => ({
+    indexed: [[source, 'link', 'Life/Projects/Paint', [0, prefixed.length], prefixed]], targets: [null],
+  }), 'Life', resolve), error => error instanceof VaultError && error.category === 'ambiguous_link');
+});
 
 test('Desktop shares one private process, cleans it up, and redacts transport failures', async t => {
   const owner = await mkdtemp('/tmp/pa-desktop-test-');
@@ -402,6 +431,7 @@ process.exitCode = result.status ?? 1;
     const calls: string[] = [];
     const dropped = new Map<string, object>();
     const replays: object[] = [];
+    const moveProofs: unknown[] = [];
     let holdCatalogFields = false;
     let losePairedNoteReply = false;
     const checkedMoves: Array<{ operationId: string; kind: string }> = [];
@@ -412,6 +442,11 @@ process.exitCode = result.status ?? 1;
           return { status: 'ok', unread: 0, latestAt: null, sender: null };
         assert.equal(pluginId, 'obsidian');
         calls.push(method);
+        if (method === 'projectMoveEvidence') {
+          const proof = await harness.behavior.callRpc(method, input, gtd);
+          moveProofs.push(proof);
+          return proof;
+        }
         if (method === 'movePath' && input.expectedTree) {
           checkedMoves.push(input);
           const reply = await harness.behavior.callRpc(method, input, gtd);
@@ -531,7 +566,7 @@ process.exitCode = result.status ?? 1;
       await mkdir(join(root, support, 'Nested'), { recursive: true });
       await mkdir(join(root, 'Projects/Done'), { recursive: true });
       await writeFile(join(root, support, 'Nested/Details.md'), `# Scope\n\n[[${deferredPath.slice(0, -3)}|Landing note]]\n`);
-      const supportLink = `Read [[${support}/Nested/Details#Scope|details]].\n\nKeep this paragraph.\n`;
+      const supportLink = `---\nrelated: "[[${support}/Nested/Details]]"\nadditional:\n  - "[[${support}/Nested/Details|scope]]"\n---\n\n🌲 Read [[${support}/Nested/Details#Scope|details]].\n\nKeep this paragraph.\n`;
       const supportRef = join(root, 'Support reference.md');
       await writeFile(supportRef, supportLink);
       const landingFile = join(root, deferredPath);
@@ -564,6 +599,14 @@ process.exitCode = result.status ?? 1;
       const plan = await agent('gtd_prepare_project_change', { ...lookup, status: 'done', expectedHash: proof.noteHash });
       assert.equal(plan.state, 'prepared');
       const apply = () => agent('gtd_apply_project_change', { planId: plan.planId });
+      const originalSupport = join(owner, 'original-support');
+      await rename(join(root, support), originalSupport);
+      await mkdir(join(root, support, 'Nested'), { recursive: true });
+      await writeFile(join(root, support, 'Nested/Details.md'), await readFile(join(originalSupport, 'Nested/Details.md')));
+      assert.equal((await apply()).state, 'blocked');
+      assert.equal(checkedMoves.length, 0);
+      await rm(join(root, support), { recursive: true });
+      await rename(originalSupport, join(root, support));
       losePairedNoteReply = true;
       assert.equal((await apply()).state, 'pending');
       assert.equal(await lstat(join(root, done)).then(file => file.isFile()), true);
@@ -594,6 +637,15 @@ process.exitCode = result.status ?? 1;
       const embedded = (await readFile(join(root, done), 'utf8')).match(/!\[\[([^\]]+\|project details)\]\]/)?.[1];
       assert.ok(embedded);
       assert.equal((await tool('resolve_link', { path: done, link: `[[${embedded}]]` })).target, details);
+
+      const pairedDeferral = await agent('gtd_defer_project', { id: done, deferUntil: '2099-07-10' });
+      assert.equal(pairedDeferral.state, 'deferred', JSON.stringify({
+        pairedDeferral, checkedMoves, moveProofs: moveProofs.slice(-3), calls: calls.slice(-30), logs: cohortHost.harness.inspection.logEntries.slice(-8),
+        provider: harness.inspection.logEntries.slice(-8),
+      }));
+      assert.deepEqual(checkedMoves.map(move => move.kind), ['note', 'folder', 'note', 'folder']);
+      assert.match(await readFile(join(root, deferredPath), 'utf8'), /^defer-until: .*2099-07-10/m);
+      assert.match(await readFile(join(root, support, 'Nested/Details.md'), 'utf8'), /Landing note/);
 
       const creation = await behavior.callRpc('createProject', { source: id, id: 'Areas/Studio.md',
         name: 'Build shelves', operationId: gtdOperationId.noteOperationId() });

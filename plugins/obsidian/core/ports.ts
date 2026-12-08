@@ -76,8 +76,12 @@ export interface VaultFiles {
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
   projectMoveEvidence?(input: Pick<PathMove, 'vaultId' | 'path'> & {
     steps: Array<Pick<PathMove, 'path' | 'destination' | 'kind'>>;
+    deferUntil?: string | null;
+    saveOperationId?: string;
   }, revision: number, signal?: AbortSignal): Promise<{
     revision: string; noteHash: string; noteIdentity: string; current: string; projected: string[];
+    afterSave?: { revision: string; noteHash: string; current: string; projected: string[] };
+    savedRevision?: string;
   }>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
   moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {
@@ -99,7 +103,7 @@ export interface VaultFiles {
 }
 export interface StateRepository { load(): Promise<Configuration | undefined>; save(configuration: Configuration): Promise<void> }
 export type Location = { line: number; endLine: number; start: number; end: number };
-export type Metadata = { properties: Record<string, unknown>; aliases: string[]; tags: Array<Location & { tag: string }>; headings: Array<Location & { title: string; depth: number }>; blocks: Array<Location & { id: string }>; links: Array<Location & { target: string; embed: boolean; syntax?: 'frontmatter' | 'markdown' | 'wiki' | 'definition'; destination?: { start: number; end: number } }>; tasks: Array<Location & { text: string; marker: string; markerOffset: number; status: TaskStatus; complete: boolean }>; warnings: string[]; unclosedHtmlOffset?: number; htmlLinkOffset?: number; unparsedReferenceOffset?: number };
+export type Metadata = { properties: Record<string, unknown>; aliases: string[]; tags: Array<Location & { tag: string }>; headings: Array<Location & { title: string; depth: number }>; blocks: Array<Location & { id: string }>; links: Array<Location & { target: string; embed: boolean; syntax?: 'frontmatter' | 'markdown' | 'wiki' | 'definition'; destination?: { start: number; end: number }; propertyKey?: string }>; tasks: Array<Location & { text: string; marker: string; markerOffset: number; status: TaskStatus; complete: boolean }>; warnings: string[]; unclosedHtmlOffset?: number; htmlLinkOffset?: number; unparsedReferenceOffset?: number };
 export interface NoteParser {
   frontmatter(text: string): { properties: Record<string, unknown>; warnings: string[] };
   parse(text: string, purpose?: 'move' | 'section'): Metadata;

@@ -526,15 +526,18 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return filesystem.desktopCommit(input, before => run(operation, before), signal);
   }
 
-  async projectMoveEvidence(input: { vaultId: string; path: string; steps: MoveStep[] }, revision: number, signal?: AbortSignal) {
-    const { relative, root, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
+  async projectMoveEvidence(input: Parameters<NonNullable<VaultFiles['projectMoveEvidence']>>[0], revision: number, signal?: AbortSignal) {
+    const { relative, inMirror, root, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
     const path = relative(input.path);
     const steps = input.steps.map(step => ({ ...step, path: relative(step.path), destination: relative(step.destination) }));
     const before = await filesystem.projectMoveTree(root, signal);
     const proof = await projectMoveEvidence(before, path, steps, this.parser,
-      code => run({ kind: 'eval', code }));
+      code => run({ kind: 'eval', code }), root.prefix,
+      (source, links) => this.desktopTargets(input.vaultId, revision, inMirror(source), links, signal), input.deferUntil);
+    const savedRevision = input.saveOperationId && await filesystem.projectMoveSavedRevision(
+      input.vaultId, revision, input.path, input.saveOperationId, before, path);
     if ((await filesystem.projectMoveTree(root, signal)).revision !== before.revision) throw new VaultError('conflict');
-    return proof;
+    return { ...proof, ...(savedRevision && { savedRevision }) };
   }
 
   async movePath(input: PathMove, revision: number, signal?: AbortSignal) {

@@ -108,6 +108,15 @@ async function fixture(t: TestContext, options: {
   };
   const calls: string[] = [];
   const supportFolders = new Set<string>();
+  const supportIdentities = new Map<string, string>();
+  function projectFields(text: string, input: { area?: string | null; deferUntil?: string | null }) {
+    const fields = properties(text);
+    for (const [key, value] of [['area', input.area], ['defer-until', input.deferUntil]] as const) {
+      if (value === null) delete fields[key];
+      else if (value !== undefined) fields[key] = value;
+    }
+    return text.replace(/^---\n[\s\S]*?\n---\n/, `---\n${Object.entries(fields).map(([k, v]) => k + ': ' + v).join('\n')}\n---\n`);
+  }
   const controls = { phase: 'paused', corruptLinkSave: false, partial: false, conflict: false, legacyPending: false, stopAfterCommit: false, loseSaveReply: false,
     dropSavePath: undefined as string | undefined, unavailableReceiptPath: undefined as string | undefined,
     beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
@@ -115,7 +124,7 @@ async function fixture(t: TestContext, options: {
     refuseFields: false, refuseCreation: false, refuseReplay: false, automaticReactivation: false, hasCompanion: false,
     creationReference: undefined as unknown, afterThreadScan: undefined as (() => void) | undefined,
     projectsFolder: 'Projects', destinationThread: false, incompleteMoveEvidence: false,
-    badLinkEvidence: false, dropFolder: false };
+    badLinkEvidence: false, dropFolder: false, refuseMoveKind: undefined as string | undefined };
   const attempts: { method: string; input: any }[] = [];
   const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string | null; path: string; outcome?: 'not_saved' | 'uncertain' }>();
   const moves = new Map();
@@ -188,21 +197,33 @@ async function fixture(t: TestContext, options: {
         if (method === 'moveReceipt') return moves.get(input.operationId) ?? null;
         if (method === 'projectMoveEvidence') {
           if (controls.incompleteMoveEvidence || !notes.has(input.path)) throw new Error('sentinel-private incomplete evidence');
-          const signature = (paths: string[]) => hash(JSON.stringify(paths.sort()));
-          const known = [...notes.keys(), ...supportFolders];
-          const current = signature([...known]);
-          const projected = [];
-          for (const step of input.steps) {
-            assert.ok(known.includes(step.path));
-            assert.ok(!known.some(path => path.toLowerCase() === step.destination.toLowerCase()));
-            for (let i = 0; i < known.length; i++) {
-              if (known[i] === step.path || step.kind === 'folder' && known[i].startsWith(step.path + '/'))
-                known[i] = step.destination + known[i].slice(step.path.length);
+          const note = notes.get(input.path)!;
+          function projectProof(subject: string) {
+            let rows = [...[...notes].map(([path, text]) => ({ path, identity: hash(path === input.path ? subject : text) })),
+              ...[...supportFolders].map(path => ({ path, identity: supportIdentities.get(path) ?? 'support folder' }))];
+            const signature = () => hash(JSON.stringify([...rows].sort((a, b) => a.path.localeCompare(b.path))));
+            const current = signature();
+            const projected = [];
+            for (const step of input.steps) {
+              assert.ok(rows.some(row => row.path === step.path));
+              assert.ok(!rows.some(row => row.path.toLowerCase() === step.destination.toLowerCase()));
+              rows = rows.map(row => row.path === step.path || step.kind === 'folder' && row.path.startsWith(step.path + '/')
+                ? { ...row, path: step.destination + row.path.slice(step.path.length) } : row);
+              projected.push(signature());
             }
-            projected.push(signature([...known]));
+            return { revision: current, noteHash: hash(subject), current, projected };
           }
-          return { revision: current, noteHash: hash(notes.get(input.path)!), noteIdentity: hash(projectId),
-            current: controls.badLinkEvidence && input.path !== project ? hash('wrong targets') : current, projected };
+          const proof = projectProof(note);
+          if (input.saveOperationId) {
+            const receipt = receipts.get(input.saveOperationId);
+            assert.ok(receipt);
+            assert.equal(receipt.path, input.path);
+            assert.equal(receipt.receiptHash, proof.noteHash);
+          }
+          return { ...proof, noteIdentity: hash(projectId),
+            current: controls.badLinkEvidence && input.path !== project ? hash('wrong targets') : proof.current,
+            ...(input.deferUntil !== undefined && { afterSave: projectProof(projectFields(note, input)) }),
+            ...(input.saveOperationId && { savedRevision: proof.revision }) };
         }
         if (method === 'noteSaveReceipt') {
           const receipt = receipts.get(input.operationId);
@@ -223,10 +244,21 @@ async function fixture(t: TestContext, options: {
           if (controls.loseSaveReply) throw new Error('sentinel-private reply');
           return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
+        if (method === 'movePath' && input.expectedTree && controls.refuseMoveKind === input.kind) {
+          const { expectedHash, expectedTree, ...move } = input;
+          const result = { ...move, outcome: 'not_moved' };
+          moves.set(input.operationId, { ...result, localExpectedHash: expectedHash, localExpectedTree: expectedTree });
+          return result;
+        }
         if (method === 'movePath' && input.kind === 'folder') {
           if (controls.dropFolder) throw new Error('sentinel-private before folder dispatch');
           assert.ok(supportFolders.delete(input.path));
           supportFolders.add(input.destination);
+          const identity = supportIdentities.get(input.path);
+          if (identity) {
+            supportIdentities.delete(input.path);
+            supportIdentities.set(input.destination, identity);
+          }
           for (const path of [...notes.keys()].filter(path => path.startsWith(input.path + '/'))) {
             notes.set(input.destination + path.slice(input.path.length), notes.get(path)!);
             notes.delete(path);
@@ -255,20 +287,11 @@ async function fixture(t: TestContext, options: {
         }
         if (method === 'readPerson') return { hash: previousHash, properties: properties(text), avatar: null };
         if (method === 'previewOwnedFields' || method === 'writeOwnedProjectFields' || method === 'savePersonBio') {
-          const projectFields = method === 'writeOwnedProjectFields' || input.type === 'project_fields';
-          if (!projectFields) assert.equal(input.root, 'Life');
+          const fieldsWrite = method === 'writeOwnedProjectFields' || input.type === 'project_fields';
+          if (!fieldsWrite) assert.equal(input.root, 'Life');
           if (input.expectedHash !== previousHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
-          let updated = text;
-          if (projectFields) {
-            const fields = properties(text);
-            for (const [key, value] of [['area', input.area], ['defer-until', input.deferUntil]] as const) {
-              if (value === null) delete fields[key];
-              else if (value !== undefined) fields[key] = value;
-            }
-            updated = text.replace(/^---\n[\s\S]*?\n---\n/, `---\n${Object.entries(fields).map(([k, v]) => k + ': ' + v).join('\n')}\n---\n`);
-          } else {
-            updated = section(text, 'Bio')?.replace(input.bio) ?? text + '\n## Bio\n\n' + input.bio + '\n';
-          }
+          const updated = fieldsWrite ? projectFields(text, input) :
+            section(text, 'Bio')?.replace(input.bio) ?? text + '\n## Bio\n\n' + input.bio + '\n';
           if (method === 'previewOwnedFields') return { hash: hash(updated) };
           if (controls.dropSavePath === input.path) throw new Error('sentinel-private pre-dispatch failure');
           if (controls.refuseFields) {
@@ -368,7 +391,7 @@ async function fixture(t: TestContext, options: {
   };
   const listed = () => cli('actions', 'list', '--kind', 'project', '--source', target.source, '--id', target.id, '--json')
     .then(row => row.value as { version: string; actions: { status: string; text: string; line: number }[] });
-  return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox, attempts, moves, manifest, archivedThreads, supportFolders,
+  return { cli, rpc, tool, listed, notes, calls, controls, count, open, drain, receipts, fingerprints, inbox, attempts, moves, manifest, archivedThreads, supportFolders, supportIdentities,
     async restore(path: string) { openedFile = path; await open(); },
     get host() { return host; }, get db() { return db; } };
 }
@@ -1290,10 +1313,17 @@ test('paired Project retains the original note receipt and replays only a prepar
   assert.equal(f.attempts.length, 2);
   const folder = f.attempts[1].input;
   assert.equal(folder.kind, 'folder');
+  // This request had already checkpointed both steps in the earlier format.
+  f.db.prepare("UPDATE gtd_cohort_requests SET effect = json_remove(effect, '$.pair') WHERE id = ?")
+    .run('catalog:' + plan.planId);
   await f.open();
   assert.equal((await check()).state, 'pending');
   assert.equal(f.attempts.length, 2);
   f.controls.dropFolder = false;
+  f.controls.creationReference = { source: target.source, id: destination };
+  assert.equal((await check(true)).state, 'pending');
+  assert.equal(f.attempts.length, 2, 'the saved attempt must recheck the destination thread references');
+  f.controls.creationReference = undefined;
   f.controls.refuseReplay = true;
   assert.equal((await check(true)).state, 'pending');
   assert.equal(f.supportFolders.has(from), true);
@@ -1318,6 +1348,104 @@ test('paired Project retains the original note receipt and replays only a prepar
   assert.equal(reused.thr_archived.project, undefined);
   assert.equal(reused.thr_active.project?.id, destination);
   assert.equal((await f.rpc('readNextAction', { source: target.source, id: projectId }) as { text: string }).text, next);
+  assert.doesNotMatch(JSON.stringify(f.host.harness.inspection.logEntries), /sentinel-private/);
+});
+
+test('a reviewed pair rejects a replacement support folder with identical contents', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const folder = project.slice(0, -3);
+  f.supportFolders.add(folder);
+  f.notes.set(folder + '/Notes.md', '# Support');
+  const plan = await f.tool('gtd_prepare_project_change', {
+    source: target.source, id: project, status: 'done', expectedHash: hash(f.notes.get(project)!),
+  });
+  assert.equal(plan.state, 'prepared');
+  f.supportIdentities.set(folder, 'replacement directory');
+  assert.equal((await f.tool('gtd_apply_project_change', { planId: plan.planId })).state, 'blocked');
+  assert.equal(f.attempts.length, 0);
+  assert.equal((await f.tool('gtd_list_projects', {})).projects[0].status, 'active');
+});
+
+test('paired deferral verifies the exact saved date and refuses an intervening folder replacement', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const folder = project.slice(0, -3);
+  f.supportFolders.add(folder);
+  f.notes.set(folder + '/Notes.md', '# Support');
+  f.controls.dropSavePath = project;
+  const proposed = await f.tool('gtd_defer_project', { id: project, deferUntil: '2099-04-05' });
+  assert.equal(proposed.state, 'pending');
+  await f.open();
+  const finish = () => f.tool('gtd_check_project_change', { planId: proposed.planId, finishLinks: true });
+  f.controls.dropSavePath = undefined;
+  f.supportIdentities.set(folder, 'replacement directory');
+  assert.equal((await finish()).state, 'pending');
+  assert.deepEqual(f.attempts.map(attempt => attempt.method), ['writeOwnedProjectFields']);
+  assert.equal(properties(f.notes.get(project)!)['defer-until'], undefined);
+  f.supportIdentities.delete(folder);
+  f.controls.afterSave = () => f.supportIdentities.set(folder, 'replacement after date save');
+  f.controls.loseSaveReply = true;
+  assert.equal((await finish()).state, 'pending');
+  assert.equal(properties(f.notes.get(project)!)['defer-until'], '2099-04-05');
+  assert.deepEqual(f.attempts[1].input, { ...f.attempts[0].input, type: 'project_fields' });
+  await f.open();
+  assert.equal((await finish()).state, 'pending');
+  assert.deepEqual(f.attempts.map(attempt => attempt.method), ['writeOwnedProjectFields', 'replayLocalMutation']);
+  f.supportIdentities.delete(folder);
+  assert.equal((await finish()).state, 'applied');
+  assert.deepEqual(f.attempts.map(attempt => attempt.method), ['writeOwnedProjectFields', 'replayLocalMutation', 'movePath', 'movePath']);
+});
+
+test('paired move retries only a correlated refusal and settles the request with the checkpoint after final proof', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const from = project.slice(0, -3), destination = 'Life/Projects/Done/Paint.md', to = destination.slice(0, -3);
+  f.supportFolders.add(from);
+  f.notes.set(from + '/Notes.md', '# Support');
+  f.controls.refuseMoveKind = 'note';
+  const pending = await f.tool('gtd_change_project', { source: target.source, id: project, status: 'done' });
+  assert.equal(pending.state, 'pending');
+  const finish = () => f.tool('gtd_check_project_change', { planId: pending.planId, finishLinks: true });
+  f.controls.refuseMoveKind = 'folder';
+  assert.equal((await finish()).state, 'pending');
+  assert.deepEqual(f.attempts.map(row => row.input.kind), ['note', 'note', 'folder']);
+  const refused = f.moves.get(f.attempts[2].input.operationId);
+  f.moves.set(refused.operationId, { ...refused, localExpectedTree: hash('unrelated tree') });
+  assert.equal((await finish()).state, 'pending');
+  assert.equal(f.attempts.length, 3);
+  f.moves.set(refused.operationId, refused);
+  f.controls.refuseMoveKind = undefined;
+  f.controls.afterThreadScan = () => {
+    if (f.supportFolders.has(to)) f.notes.set(to + '/Notes.md', '# Changed during final thread scan');
+  };
+  assert.equal((await finish()).state, 'pending');
+  assert.deepEqual(f.attempts.map(row => row.input.kind), ['note', 'note', 'folder', 'folder']);
+  assert.equal(new Set(f.attempts.map(row => row.input.operationId)).size, 4);
+  f.controls.afterThreadScan = undefined;
+  f.notes.set(to + '/Notes.md', '# Support');
+
+  f.db.exec(`CREATE TRIGGER interrupt_settlement BEFORE UPDATE OF state ON gtd_cohort_requests
+    WHEN OLD.state = 'pending' AND NEW.state = 'applied'
+    BEGIN SELECT RAISE(ABORT, 'sentinel-private settlement interrupted'); END`);
+  assert.equal((await finish()).state, 'pending');
+  const checkpoint = () => JSON.parse((f.db.prepare('SELECT state FROM gtd_cohort_scope').get() as { state: string }).state);
+  assert.equal(checkpoint().path, project);
+  assert.equal(checkpoint().aliases, undefined);
+  assert.equal(checkpoint().move.paired.folder.operationId, f.attempts[3].input.operationId);
+  await f.open();
+  f.db.exec('DROP TRIGGER interrupt_settlement');
+  f.notes.set(to + '/Notes.md', '# Changed across restart');
+  assert.equal((await finish()).state, 'pending');
+  assert.equal(checkpoint().path, project);
+  f.notes.set(to + '/Notes.md', '# Support');
+  f.calls.length = 0;
+  assert.equal((await finish()).state, 'applied');
+  assert.equal(f.calls.at(-1), 'projectMoveEvidence');
+  assert.equal(f.attempts.length, 4);
+  assert.equal(checkpoint().path, destination);
+  assert.deepEqual(checkpoint().aliases, [project]);
+  assert.equal(checkpoint().move, undefined);
   assert.doesNotMatch(JSON.stringify(f.host.harness.inspection.logEntries), /sentinel-private/);
 });
 

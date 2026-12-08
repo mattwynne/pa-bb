@@ -49,6 +49,7 @@ export type State = {
   observation: number;
   heldHash?: string;
   attempt?: Attempt;
+  pairedFieldSave?: string;
   move?: PairedMove | { operationId: string; expectedHash: string; destination?: string; paired?: undefined };
   aliases?: string[];
   roles?: Role[];

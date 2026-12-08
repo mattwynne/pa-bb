@@ -2,10 +2,12 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { AreaValues, ContextValues, PersonValues, ProjectCommand, ProjectValues } from '../application/catalog.ts';
 import type { FieldAttempt } from './cohort-checkpoint.ts';
+import type { ProjectMoveEvidence } from './cohort-vault.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
 type Values = { project: ProjectValues; area: AreaValues; person: PersonValues; context: ContextValues };
-export type ProjectDelivery = { before: ProjectValues; after: ProjectValues; destination: string; companion?: true };
+export type ProjectDelivery = { before: ProjectValues; after: ProjectValues; destination: string;
+  companion?: true; pair?: ProjectMoveEvidence };
 export type ProjectReview = { id: string; command: ProjectCommand; hash: string; effect: ProjectDelivery; expires: number };
 export type Creation = { operation: string; id: string; path: string; hash: string; text: string;
   state: 'pending' | 'applied' | 'refused' };

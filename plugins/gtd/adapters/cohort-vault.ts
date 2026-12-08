@@ -80,7 +80,9 @@ const checkedMove = z.object({
   localExpectedHash: hash.optional(),
   localExpectedTree: hash.optional(),
 });
-const moveEvidence = z.strictObject({ revision: hash, noteHash: hash, noteIdentity: hash, current: hash, projected: z.array(hash).max(2) });
+const moveProjection = z.strictObject({ revision: hash, noteHash: hash, current: hash, projected: z.array(hash).max(2) });
+const moveEvidence = moveProjection.extend({ noteIdentity: hash, afterSave: moveProjection.optional(), savedRevision: hash.optional() });
+export type ProjectMoveEvidence = z.output<typeof moveEvidence>;
 export type MoveStep = { path: string; destination: string; kind: 'note' | 'folder' };
 export const projectMoveSteps = (path: string, destination: string): [MoveStep, MoveStep] => [
   { path, destination, kind: 'note' },
@@ -392,9 +394,16 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
         vaultId: m.vaultId, path: from, destination,
         kind: 'note', operationId, expectedHash, ...(replay && { type: 'move' }),
       }, signal)),
-    async moveEvidence(path: string, steps: MoveStep[], signal: AbortSignal) {
-      const proof = moveEvidence.parse(await rpc('projectMoveEvidence', { vaultId: m.vaultId, path, steps }, signal));
-      if (proof.projected.length !== steps.length) throw new CohortHold('move');
+    async moveEvidence(path: string, steps: MoveStep[], signal: AbortSignal,
+      field?: { deferUntil: string | null; saveOperationId?: never } | { saveOperationId: string; deferUntil?: never }) {
+      const proof = moveEvidence.parse(await rpc('projectMoveEvidence', {
+        vaultId: m.vaultId, path, steps,
+        ...(field?.deferUntil !== undefined && { deferUntil: field.deferUntil }),
+        ...(field?.saveOperationId && { saveOperationId: field.saveOperationId }),
+      }, signal));
+      if (proof.projected.length !== steps.length || (field?.deferUntil === undefined ? proof.afterSave !== undefined :
+        proof.afterSave?.projected.length !== steps.length) || !!proof.savedRevision !== !!field?.saveOperationId)
+        throw new CohortHold('move');
       return proof;
     },
     async checkedMove(step: MoveStep, operationId: string, expectedTree: string, signal: AbortSignal,

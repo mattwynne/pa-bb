@@ -102,9 +102,11 @@ export class MarkdownNotes implements NoteParser {
       return low + 1;
     };
     const location = (start: number, end: number) => ({ start, end, line: lineNumber(start), endLine: lineNumber(Math.max(start, end - 1)) });
-    const addLink = (start: number, end: number, target: string, embed: boolean, syntax?: Metadata['links'][number]['syntax'], destination?: Metadata['links'][number]['destination']) => {
+    const addLink = (start: number, end: number, target: string, embed: boolean, syntax?: Metadata['links'][number]['syntax'],
+      destination?: Metadata['links'][number]['destination'], propertyKey?: string) => {
       if (linksOnly && meta.links.length >= MAX_NODES) throw new VaultError('parser_limit');
-      meta.links.push({ ...location(start, end), target, embed, ...(linksOnly && syntax ? { syntax, ...(destination ? { destination } : {}) } : {}) });
+      meta.links.push({ ...location(start, end), target, embed,
+        ...(linksOnly && syntax ? { syntax, ...(destination && { destination }), ...(propertyKey !== undefined && { propertyKey }) } : {}) });
     };
     // micromark omits a leading BOM from offsets. Mask it for source edits.
     if ((linksOnly || purpose === 'section') && masked.startsWith('\uFEFF')) masked = ' ' + masked.slice(1);
@@ -214,7 +216,7 @@ export class MarkdownNotes implements NoteParser {
       const value = pair.value; const start = h.start + ((value as any)?.range?.[0] ?? 0); const end = h.start + ((value as any)?.range?.[1] ?? 0);
       if (!linksOnly && (pair.key as any).value === 'tags') for (const tag of meta.properties.tags as string[]) meta.tags.push({ ...location(start, end), tag: tag.replace(/^#/, '').toLocaleLowerCase('und') });
       const scalars = isSeq(value) ? value.items : [value];
-      for (const scalar of scalars) {
+      for (const [index, scalar] of scalars.entries()) {
         const decoded = (scalar as any)?.value;
         if (typeof decoded !== 'string') continue;
         const scalarStart = h.start + ((scalar as any)?.range?.[0] ?? start - h.start);
@@ -226,7 +228,10 @@ export class MarkdownNotes implements NoteParser {
         for (const match of decoded.matchAll(/!?\[\[([^\]]+)\]\]/g)) {
           const at = literal < 0 ? scalarStart : scalarStart + literal + match.index;
           const stop = literal < 0 ? scalarEnd : at + match[0].length;
-          addLink(linksOnly ? at : start, linksOnly ? stop : end, match[1].split('|')[0], match[0].startsWith('!'), 'frontmatter');
+          const key = (pair.key as any)?.value;
+          const propertyKey = typeof key === 'string' && /^[^.]+$/u.test(key) ? (isSeq(value) ? key + '.' + index : key) : undefined;
+          addLink(linksOnly ? at : start, linksOnly ? stop : end, match[1].split('|')[0], match[0].startsWith('!'),
+            'frontmatter', undefined, propertyKey);
         }
       }
     }

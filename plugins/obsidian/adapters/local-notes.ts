@@ -241,7 +241,7 @@ export class LocalNotes {
   // A small, complete tree for the generated GTD move. Unlike Desktop
   // inventory, this sees hidden paths and refuses unsupported entries.
   async projectMoveTree(root: Awaited<ReturnType<LocalNotes['desktopRoot']>>, signal?: AbortSignal) {
-    const rows: Array<{ path: string; kind: 'folder' | 'file'; identity: string; hash?: string; text?: string }> = [];
+    const rows: Array<{ path: string; kind: 'folder' | 'file'; identity: string; saveVersion?: string; hash?: string; text?: string }> = [];
     const names = new Set<string>();
     let bytes = 0;
     const walk = async (directory: FileHandle, prefix: string, depth: number) => {
@@ -275,6 +275,7 @@ export class LocalNotes {
           const note = markdown ? await this.readAt(entry) : await this.readBytesAt(entry);
           if (BigInt(note.info.dev) !== stat.dev || BigInt(note.info.ino) !== stat.ino) throw new VaultError('conflict');
           rows.push({ path, kind: 'file', identity: physical, hash: note.hash,
+            saveVersion: [note.info.dev, note.info.ino, note.info.birthtimeMs].join(':'),
             ...('text' in note && { text: note.text }) });
         }
       }
@@ -289,9 +290,11 @@ export class LocalNotes {
       await walk(handle, '', 0);
     } finally { await handle.close(); }
     rows.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-    const revision = digest(JSON.stringify([[root.dev, root.ino, root.settingsDev, root.settingsIno].join(':'),
-      rows.map(({ path, kind, identity, hash }) => [path, kind, identity, hash])]));
-    return { revision, rows };
+    const rootIdentity = [root.dev, root.ino, root.settingsDev, root.settingsIno].join(':');
+    const revision = (replacement?: { path: string; hash: string; identity: string }) => digest(JSON.stringify([rootIdentity,
+      rows.map(({ path, kind, identity, hash }) => path === replacement?.path
+        ? [path, kind, replacement.identity, replacement.hash] : [path, kind, identity, hash])]));
+    return { revision: revision(), revisionAfterSave: revision, rows };
   }
 
   async vaultRoots(root: string) {
