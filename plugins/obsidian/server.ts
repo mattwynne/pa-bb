@@ -8,7 +8,7 @@ import { Obsidian } from './core/service.ts';
 import { VaultError } from './core/ports.ts';
 import { InventoryTrace } from './core/inventory-trace.ts';
 import { Admission } from './core/admission.ts';
-import { noteChanges, pendingNoteChanges } from './core/note-changes.ts';
+import { noteChanges, pendingNoteChanges, pendingNoteChangeAt } from './core/note-changes.ts';
 import type { MirrorCatalog, VaultFiles, NoteParser, StateRepository } from './core/ports.ts';
 import { LocalReceipts } from './adapters/local-receipts.ts';
 import { recoveryPrompt } from './core/receipt-recovery.ts';
@@ -97,6 +97,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this vault operation.' });
   };
+  type WriteTarget = { vaultId: string; path: string; destination?: string };
+  const activeGtdWrites = new Map<symbol, WriteTarget>();
+  function writeEvidence<T>(target: WriteTarget, run: () => Promise<T>,
+    context: { experimental_caller: { kind: string; pluginId?: string } }) {
+    if (context.experimental_caller.pluginId !== 'gtd') return evidence(run, context);
+    return evidence(async () => {
+      const key = Symbol();
+      activeGtdWrites.set(key, target);
+      try { return await run(); } finally { activeGtdWrites.delete(key); }
+    }, context);
+  }
   const sectionWritesAndMoves = new Set<string>();
   async function oneDelivery<T>(operationId: string, run: () => Promise<T>) {
     if (sectionWritesAndMoves.has(operationId)) throw new VaultError('uncertain');
@@ -107,7 +118,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   bb.rpc.register(rpcContract, {
     applyNoteChange(input, context) {
       gtdOnly(context);
-      return evidence(() => applyNoteChange(input, context.experimental_signal), context);
+      return writeEvidence(input.change, () => applyNoteChange(input, context.experimental_signal), context);
     },
     actionSaveReceipt({ operationId }, context) {
       gtdOnly(context);
@@ -124,11 +135,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     savePersonAvatar(input, context) {
       gtdOnly(context);
-      return evidence(() => service.savePersonAvatar(input, context.experimental_signal), context);
+      return writeEvidence(input, () => service.savePersonAvatar(input, context.experimental_signal), context);
     },
     savePersonBio(input, context) {
       gtdOnly(context);
-      return evidence(() => oneDelivery(input.operationId, () => service.savePersonBio(input, context.experimental_signal)), context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => service.savePersonBio(input, context.experimental_signal)), context);
     },
     mirrorScanFinished({ mirrorId }, { experimental_caller: caller }) {
       if (caller.kind !== 'plugin' || caller.pluginId !== 'icloud')
@@ -191,7 +202,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     writeOwnedProjectFields(input, context) {
       gtdOnly(context);
-      return evidence(() => oneDelivery(input.operationId, () =>
+      return writeEvidence(input, () => oneDelivery(input.operationId, () =>
         service.writeOwnedFields({ ...input, type: 'project_fields' }, context.experimental_signal)), context);
     },
     previewCorrespondencePatch(input, context) {
@@ -200,6 +211,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     gtdCohortIdentity: vaultDirectoryEvidence,
     vaultDirectoryEvidence,
+    gtdOwnershipEvidence({ vaultId, root, path }, context) {
+      gtdOnly(context);
+      return evidence(async () => {
+        if (!ledger || !path.endsWith('.md')) throw new VaultError('unavailable');
+        const signal = context.experimental_signal;
+        const grant = await service.backupVaultDirectory(vaultId, root, signal);
+        const key = (p: string) => p.normalize('NFC').toLocaleLowerCase('und');
+        const paths = [key(path), key(path.slice(0, -3))];
+        const overlaps = (p: string) => paths.some(other => key(p) === other ||
+          key(p).startsWith(other + '/') || other.startsWith(key(p) + '/'));
+        const pending = await ledger.run(async () => {
+          // Also check in-flight vault moves, which can rewrite backlinks in the note.
+          if ([...activeGtdWrites.values()].some(write => write.vaultId === vaultId &&
+              (write.destination !== undefined || overlaps(write.path))) ||
+              service.hasUnsettledOwnershipPaths(vaultId, overlaps) ||
+              pendingNoteChangeAt(bb.storage.database(), vaultId, overlaps)) return true;
+          try { ledger.assertFree(vaultId, [path, path.slice(0, -3)], key); }
+          catch (error) { if (error instanceof VaultError && error.category === 'busy') return true; throw error; }
+          return false;
+        }, signal);
+        return { fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'), pending };
+      }, context);
+    },
     inboxZeroReadNote(input, context) {
       inboxZeroOnly(context);
       return evidence(() => service.inboxZeroReadNote(input, context.experimental_signal), context);
@@ -225,7 +259,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       }, context);
     },
     writeNoteSection(input, context) {
-      return evidence(() => {
+      return writeEvidence(input, () => {
         const caller = context.experimental_caller;
         const diagnoseAction = caller.kind === 'plugin' && caller.pluginId === 'gtd' && input.heading === 'TODO'
           ? (stage: 'prepare' | 'commit', category: string) => bb.log.warn(
@@ -238,22 +272,22 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can add a correspondence link.' });
-      return evidence(() => oneDelivery(input.operationId, () => service.addSectionLink(input, context.experimental_signal)), context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => service.addSectionLink(input, context.experimental_signal)), context);
     },
     moveSectionLink(input, context) {
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can move a correspondence link.' });
-      return evidence(() => oneDelivery(input.operationId, () => service.moveSectionLink(input, context.experimental_signal)), context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => service.moveSectionLink(input, context.experimental_signal)), context);
     },
     editDatedSectionLinks(input, context) {
       const caller = context.experimental_caller;
       if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
         throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can update dated correspondence links.' });
-      return evidence(() => oneDelivery(input.operationId, () => service.editDatedSectionLinks(input, context.experimental_signal)), context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => service.editDatedSectionLinks(input, context.experimental_signal)), context);
     },
     createNote(input, context) {
-      return evidence(() => oneDelivery(input.operationId, async () => {
+      return writeEvidence(input, () => oneDelivery(input.operationId, async () => {
         const { operationId } = input;
         try {
           const { receipt } = await service.create(input, context.experimental_signal);
@@ -268,18 +302,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       }), context);
     },
-    writeProperties(input, context) { return evidence(() => service.writeProperties(input, context.experimental_signal), context); },
+    writeProperties(input, context) { return writeEvidence(input, () => service.writeProperties(input, context.experimental_signal), context); },
     projectMoveEvidence(input, context) {
       gtdOnly(context);
       return evidence(() => service.projectMoveEvidence(input, context.experimental_signal), context);
     },
     movePath(input, context) {
       if (input.expectedTree) gtdOnly(context);
-      return evidence(() => oneDelivery(input.operationId, () => service.movePath(input, context.experimental_signal)), context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, () => service.movePath(input, context.experimental_signal)), context);
     },
     replayLocalMutation(input, context) {
       gtdOnly(context);
-      return evidence(() => oneDelivery(input.operationId, async () => {
+      return writeEvidence(input, () => oneDelivery(input.operationId, async () => {
         const signal = context.experimental_signal;
         const { revision } = service.receiptScope();
         service.checkLocalReplay(input.vaultId, input.operationId, revision);

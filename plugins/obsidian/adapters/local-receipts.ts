@@ -197,11 +197,11 @@ export class LocalReceipts {
     }).immediate();
   }
 
-  assertFree(mirrorId: string, paths: string[]) {
+  assertFree(mirrorId: string, paths: string[], key = (path: string) => path) {
     const rows = this.db.prepare(`SELECT intent.payload AS payload ${pendingEvents}
       WHERE open.mirror = ?`).iterate(mirrorId) as Iterable<Pick<Stored, 'payload'>>;
     for (const previous of rows) {
-      if (receiptPaths(record.parse(JSON.parse(previous.payload))).some(other => paths.some(path => pathsOverlap(path, other))))
+      if (receiptPaths(record.parse(JSON.parse(previous.payload))).some(other => paths.some(path => pathsOverlap(key(path), key(other)))))
         throw new VaultError('busy', 'Inspect the unresolved local operation before changing these paths.');
     }
   }

@@ -137,6 +137,13 @@ export class Obsidian {
     this.checkRevision(revision);
     if (vaultId) this.check(vaultId, revision);
   }
+  hasUnsettledOwnershipPaths(vaultId: string, overlaps: (path: string) => boolean) {
+    this.check(vaultId, this.state.revision);
+    return !!this.state.pending?.some(row => row.vaultId === vaultId && overlaps(row.path)) ||
+      !!this.state.moves?.some(row => row.vaultId === vaultId && !row.refused &&
+        !(row.repairs.every(repair => repair.outcome === 'saved') &&
+          (row.verification?.state === 'verified' || !row.project && !row.verifyLinks)) && (overlaps(row.path) || overlaps(row.destination)));
+  }
   checkLocalReplay(vaultId: string, operationId: string, revision: number) {
     this.check(vaultId, revision);
     if (this.state.pending?.some(row => row.vaultId === vaultId || row.operationId === operationId) ||

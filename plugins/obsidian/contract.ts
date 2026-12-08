@@ -152,6 +152,10 @@ export const rpcContract = defineRpcContract({
   },
   gtdCohortIdentity: vaultDirectoryEvidence,
   vaultDirectoryEvidence,
+  gtdOwnershipEvidence: {
+    input: vaultDirectoryEvidence.input.extend({ path: noteInput.shape.path }),
+    output: z.strictObject({ fingerprint: hash, pending: z.boolean() }),
+  },
   inboxZeroReadNote: {
     input: noteInput,
     output: z.object({ hash, text: z.string().max(64000), properties: z.record(z.string(), z.unknown()),

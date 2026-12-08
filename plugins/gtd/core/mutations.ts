@@ -127,6 +127,23 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
         requestId: row.request_id, command: mutationCommand.parse(JSON.parse(row.command)),
       }));
     },
+    ownershipEvidence(vault: string, touches: (path: unknown) => boolean) {
+      const rows = db.prepare(`SELECT sequence, request_id, target, state, prepared FROM gtd_mutations
+        WHERE NOT json_valid(target) OR json_extract(target, '$[0]') = ? ORDER BY sequence`)
+        .iterate(vault) as Iterable<Pick<Row, 'request_id' | 'target' | 'state' | 'prepared'> & { sequence: number }>;
+      const exact: [number, string, State][] = [];
+      let held = false;
+      for (const row of rows) {
+        let path: unknown;
+        try { path = JSON.parse(row.target)[1]; } catch {}
+        const prepared = row.prepared === null ? undefined : JSON.parse(row.prepared);
+        if (typeof path !== 'string' || touches(path) || prepared?.vaultId === vault && touches(prepared.path)) {
+          exact.push([row.sequence, row.request_id, row.state]);
+          held ||= row.state === 'pending' || row.state !== 'applied' && row.prepared !== null;
+        }
+      }
+      return { held, rows: exact };
+    },
     cutoverEvidence(scope: string, vaultId: string, excludedScope = '') {
       return db.prepare<[string, string, string], { pending: number; unresolved: number }>(`SELECT
         count(*) FILTER (WHERE state = 'pending') AS pending,

@@ -11,8 +11,10 @@ export const sqliteActionStore = (db: ActionDb, publication: 'queue' | 'baseline
   createStore(db, publication);
 export const sqliteShadowActionStore = (db: ActionDb) => createStore(db, 'shadow');
 
-function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shadow'): ActionStore {
-  const table = mode === 'shadow' ? 'gtd_shadow_action' : 'gtd_action';
+export const sqliteProductionActionStore = (db: ActionDb) => createStore(db, 'baseline-projection', 'gtd_production_action');
+
+function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shadow',
+  table = mode === 'shadow' ? 'gtd_shadow_action' : 'gtd_action'): ActionStore {
   db.transaction(() => db.exec(`
     CREATE TABLE IF NOT EXISTS ${table}_owners (
       kind TEXT NOT NULL CHECK (kind IN ('project', 'area')),
@@ -48,7 +50,7 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shad
       sequence INTEGER PRIMARY KEY REFERENCES ${table}_requests(sequence),
       effects TEXT NOT NULL
     ) STRICT;
-    ${mode !== 'shadow' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
+    ${mode !== 'shadow' && table === 'gtd_action' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
       sequence INTEGER PRIMARY KEY REFERENCES gtd_action_journal(sequence)
     ) STRICT;` : ''}
   `)).immediate();
@@ -68,7 +70,7 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shad
   const insertReceipt = db.prepare(`
     INSERT INTO ${table}_requests(request_id, input_digest, owner_kind, owner_id, command, source, decision) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const insertJournal = db.prepare(`INSERT INTO ${table}_journal VALUES (?, ?)`);
-  const insertPublication = mode !== 'shadow' ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
+  const insertPublication = mode === 'queue' ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
 
   function read({ kind, id }: ActionOwner): ActionState | null {
     const owner = readOwner.get(kind, id);

@@ -137,7 +137,7 @@ export function safeChangeError(e: unknown) {
     : 'Evidence unavailable or changed. Inspect the plan, note and receipts before any further write.';
 }
 export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>,
-  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean) {
+  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean, productionFence?: (source: string, id: string) => boolean) {
   const db = bb.storage.database();
   db.exec(
     `CREATE TABLE IF NOT EXISTS project_change_plans (id TEXT PRIMARY KEY, created INTEGER NOT NULL, plan TEXT NOT NULL, move_op TEXT, attempted TEXT NOT NULL DEFAULT '[]')`,
@@ -301,6 +301,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       p.project = e.entries.has(owner.slice(0, -3)) ? 'paired' : 'standalone';
       p.destination = destinationStem + '.md';
       if (p.destination === owner && item.status === p.status) return { state: 'already_complete', owner };
+      if (productionFence?.(p.source, p.owner) || productionFence?.(p.source, p.destination))
+        refuse('Release GTD TODO ownership before moving this project or its supporting folder.');
       if (!relativeFolder.safeParse(p.destination).success) refuse('Use a shorter project name.');
       p.originalArea = item.areaId;
       p.originalAreas = item.areaIds;
@@ -358,6 +360,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     const plan = JSON.parse(row.plan) as Plan;
     if (cohortFence?.(plan.source, plan.owner) || plan.destination && cohortFence?.(plan.source, plan.destination))
       refuse('The disposable cohort fences this plan. Inspect its original Obsidian receipts.');
+    if (plan.destination && (productionFence?.(plan.source, plan.owner) || productionFence?.(plan.source, plan.destination)))
+      refuse('Release GTD TODO ownership before applying or resuming this move.');
     const pending = !plan.settled && (row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || !plan.direct);
     if (!recovering && !pending && row.created < Date.now() - planLifetime)
       return refuse('Plan expired. Inspect the original operation receipt.');
@@ -755,6 +759,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
   async function defer(input: z.infer<typeof deferInput>, signal: AbortSignal) {
     const s = await scope();
     if (cohortFence?.(s.source, input.id)) refuse('The disposable cohort owns this project note.');
+    if (productionFence?.(s.source, input.id)) refuse('Release GTD TODO ownership before deferring this project.');
     const key = JSON.stringify([s.config.vaultId, s.config.projectsFolder]);
     if (deferring.has(key)) refuse('A deferral is in progress in this Projects folder. Wait for its result before retrying.');
     deferring.add(key);

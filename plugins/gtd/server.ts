@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { projectActionOwnership } from './adapters/project-action-ownership.ts';
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
@@ -86,6 +88,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const fence = recoveryFence(db);
   const reviewed = fence && recoveryManifest(db);
   const manifest = dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT;
+  if ((manifest || fence) && db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gtd_production_owner'").get() &&
+      db.prepare("SELECT 1 FROM gtd_production_owner WHERE json_extract(checkpoint, '$.active') = 1").get())
+    throw new Error('GTD production ownership cannot open with disposable cohort or recovery mode.');
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
   if (reviewed) {
     const { vaultId, root } = reviewed;
@@ -201,7 +206,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return evidence.pending > 0 || evidence.unresolved > 0;
     },
   });
-  if (cohort) bb = Object.create(bb, { sdk: { value: cohort.guardedSdk } });
+  const production = cohort ? undefined : projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite);
+  if (cohort || production) bb = Object.create(bb, { sdk: { value: cohort?.guardedSdk ?? production!.guardedSdk } });
 
   const backends = new Map<string, ObsidianBackend>();
   let sourceSettings: string | undefined;
@@ -240,14 +246,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
     createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
-  const readEnumeratedActions = (backend: ObsidianBackend, target: ActionTarget, signal: AbortSignal) =>
-    cohort && cohort.route(target, 'actions') !== 'legacy'
-      ? cohort.readEnumeratedActions(target, signal) : backend.readActions(target, signal);
+  const readEnumeratedActions = async (backend: ObsidianBackend, target: ActionTarget, signal: AbortSignal) => {
+    const route = production?.route(target);
+    if (route === 'fenced') throw new GtdError('invalid_source');
+    if (route === 'owned') return production!.read(target, signal);
+    if (cohort && cohort.route(target, 'actions') !== 'legacy') return cohort.readEnumeratedActions(target, signal);
+    const result = await backend.readActions(target, signal);
+    if (production?.route(target) === 'owned') return production.read(target, signal);
+    if (production?.route(target) === 'fenced') throw new GtdError('invalid_source');
+    return result;
+  };
   const historyAreas = registerFlow(bb, async () => {
     try {
       const selection = await configured('projectsFolder', true);
       const backend = backendFor(selection);
-      if (!cohort) return { scope: flowScope(selection.config), backend };
+      if (!cohort && !production) return { scope: flowScope(selection.config), backend };
       return { scope: flowScope(selection.config), backend: {
         readBoth: signal => backend.readBoth(signal),
         async readActions(target, signal) {
@@ -265,14 +278,70 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const selectAreas = dependencies?.selectAreas ?? (() => selectBackend('areasFolder'));
   const projects = new Projects(select);
   const areas = new Areas(selectAreas);
-  const enteredWrites = new Set<Promise<unknown>>(); let closing = false;
+  const enteredWrites = new Set<Promise<unknown>>();
+  const writeContext = new AsyncLocalStorage<{ active: boolean }>();
+  let closing = false;
+  let transition: Promise<unknown> | undefined;
   const namingLifetime = new AbortController();
-  bb.onDispose(async () => { closing = true; namingLifetime.abort(); invalidate(); await Promise.allSettled([...enteredWrites]); projects.stop(); areas.stop(); });
-  async function withWrite<T>(action: () => Promise<T>) {
+  bb.onDispose(async () => {
+    closing = true;
+    namingLifetime.abort();
+    invalidate();
+    await Promise.allSettled([...enteredWrites, ...(transition ? [transition] : [])]);
+    projects.stop();
+    areas.stop();
+  });
+  async function withWrite<T>(action: () => Promise<T>): Promise<T> {
     if (closing) throw new GtdError('cancelled');
-    const task = action();
+    if (writeContext.getStore()?.active) return action();
+    while (transition) {
+      await transition.catch(() => {});
+      if (closing) throw new GtdError('cancelled');
+    }
+    const admission = { active: true };
+    const task = writeContext.run(admission, () => Promise.resolve().then(action));
     enteredWrites.add(task);
-    try { return await task; } finally { enteredWrites.delete(task); }
+    try { return await task; }
+    finally { admission.active = false; enteredWrites.delete(task); }
+  }
+  async function withOwnershipTransition<T>(action: () => Promise<T>): Promise<T | { state: 'held'; reason: string }> {
+    if (closing || transition) return { state: 'held', reason: 'transition_busy' };
+    const earlier = [...enteredWrites];
+    const task = Promise.allSettled(earlier).then(() => action());
+    transition = task;
+    try { return await task; } finally { transition = undefined; invalidate(); }
+  }
+  function legacyOwnershipEvidence({ source, path }: { source: string; path: string }) {
+    // Called once by preview and again inside the drained transition. The
+    // original admission rows survive activation and release.
+    const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+    const touches = (value: unknown) => typeof value === 'string' && [path, path.slice(0, -3)].some(candidate =>
+      key(value) === key(candidate) || key(value).startsWith(key(candidate) + '/') || key(candidate).startsWith(key(value) + '/'));
+    const commands = mutationQueue.ownershipEvidence(source, touches);
+    const unfinishedMoves = (db.prepare(`SELECT plan, move_op, attempted FROM project_change_plans
+      WHERE json_extract(plan, '$.source') = ? AND coalesce(json_extract(plan, '$.settled'), 0) = 0`).all(source) as
+      { plan: string; move_op: string | null; attempted: string }[]).some(row => {
+        const plan = JSON.parse(row.plan);
+        // An attempted standalone Area assignment never dispatches again.
+        // The provider check accounts for any unsettled effects of its first write.
+        return !!plan.destination && [plan.id, plan.owner, plan.destination].some(touches) &&
+          !!(row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || plan.areaOperation);
+      });
+    const deferrals = (db.prepare('SELECT scope, owner, destination FROM project_deferrals WHERE complete = 0')
+      .all() as { scope: string; owner: string; destination: string }[])
+      .some(row => scopeSource(row.scope) === source && [row.owner, row.destination].some(touches));
+    const reactivations = (db.prepare('SELECT scope, owner, request FROM project_reactivations')
+      .all() as { scope: string; owner: string; request: string }[])
+      .some(row => scopeSource(row.scope) === source && [row.owner, JSON.parse(row.request).destination].some(touches));
+    const renaming = (db.prepare('SELECT plan FROM area_renames WHERE vault = ? AND completed = 0')
+      .all(source) as { plan: string }[]).some(({ plan }) => JSON.parse(plan).assignments.some((row: { path: string }) => touches(row.path)));
+    const undo = [...actionRemovals.values()].some(row => row.expiresAt > Date.now() && row.target.source === source && touches(row.target.id));
+    return { revision: createHash('sha256').update(JSON.stringify(commands.rows)).digest('hex'),
+      held: commands.held || unfinishedMoves || deferrals || reactivations || renaming || undo };
+  }
+  function scopeSource(value: string) {
+    const scope = JSON.parse(value);
+    return (scope.vaultId ?? scope[0] ?? '').split('/')[0];
   }
   const personToolNames = ['gtd_read_person', 'gtd_lookup_person_avatar', 'gtd_save_person_avatar', 'gtd_draft_person_bio',
     'gtd_list_people', 'gtd_list_person_relationships'] as const;
@@ -703,7 +772,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     },
   });
   const saveEvidence = actionSaveEvidence(bb, id => {
-    const row = cohort?.request(id);
+    const row = production?.request('direct:' + id) ?? cohort?.request(id);
     return row && { state: row.state, saveId: row.save_id };
   });
   const writeActionSection = async (backend: ObsidianBackend, target: ActionTarget,
@@ -743,7 +812,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const createProjectFromAction = (input: z.output<ActionProjectConversion['input']>, signal: AbortSignal) =>
     withWrite(async (): Promise<z.output<ActionProjectConversion['output']>> => {
       try {
-        if (cohort?.route(input, 'legacy-write') === 'fenced') return { state: 'blocked' };
+        if (production?.fence(input.source, input.id) || cohort?.route(input, 'legacy-write') === 'fenced') return { state: 'blocked' };
         const selection = await configured('projectsFolder', true);
         const backend = backendFor(selection);
         const { text, hash } = await backend.readActions(input, signal);
@@ -815,7 +884,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     withWrite(async (): Promise<z.output<ActionProjectUndo['output']>> => {
       const undo = actionRemovals.get(undoToken);
       actionRemovals.delete(undoToken);
-      if (!undo || cohort?.route(undo.target, 'legacy-write') === 'fenced' || undo.expiresAt <= Date.now()) return { state: 'unavailable' };
+      if (!undo || production?.fence(undo.target.source, undo.target.id) || cohort?.route(undo.target, 'legacy-write') === 'fenced' || undo.expiresAt <= Date.now()) return { state: 'unavailable' };
       let writing = false;
       try {
         const folder = actionsFolder(undo.target.kind);
@@ -837,12 +906,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     });
   const readActions = async (input: ActionTarget, signal: AbortSignal) => {
     try {
+      const owned = production?.route(input);
+      if (owned === 'fenced') throw new GtdError('invalid_source');
+      if (owned === 'owned') return await production!.read(input, signal);
       const route = cohort?.route(input, 'actions');
       if (route === 'fenced') throw new GtdError('invalid_source');
       if (cohort && route === 'owned') return await cohort.read(input, signal);
       const folder = actionsFolder(input.kind);
       const selection = await configured(folder);
-      const result = await backendFor(selection).readActions(input, signal);
+      const result = await readEnumeratedActions(backendFor(selection), input, signal);
+      if (!result) throw new GtdError('invalid_source');
       if (closing || signal.aborted) throw new GtdError('cancelled');
       if ((await configured(folder)).key !== selection.key) throw new GtdError('source_unavailable');
       return result;
@@ -858,7 +931,22 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { version: hash, actions: listActions(text) };
     },
     change: (input: ActionChange | (ActionTarget & UndoCompletion), signal: AbortSignal,
-      operationId = noteOperationId(), offerUndo = false) => {
+      operationId = noteOperationId(), offerUndo = false) => withWrite(async () => {
+      const owned = production?.route(input);
+      if (owned === 'fenced') return { outcome: 'not_saved', operationId, reason: 'unavailable' } as const;
+      if (production && (owned === 'owned' || production.request('direct:' + operationId))) {
+        if (db.prepare('SELECT 1 FROM action_save_evidence WHERE operation_id = ?').get(operationId))
+          return { outcome: 'uncertain', operationId, reason: undefined } as const;
+        let undo: { previousStatus: 'todo' | 'in_progress'; completionVersion: string } | undefined;
+        const state = await production.change('direct:' + operationId, input, input, signal, (previousStatus, completionVersion) => {
+          if (offerUndo && (previousStatus === 'todo' || previousStatus === 'in_progress') && input.operation === 'edit' &&
+              (input.status === 'done' || input.complete === true)) undo = { previousStatus, completionVersion };
+        });
+        if (state === 'applied') return { outcome: 'saved_locally_pending_sync', operationId, reason: undefined, ...undo } as const;
+        if (state === 'unchanged') return { outcome: 'unchanged', operationId, reason: undefined } as const;
+        if (state === 'pending' || state === 'needs_attention') return { outcome: 'uncertain', operationId, reason: undefined } as const;
+        return { outcome: 'not_saved', operationId, reason: state } as const;
+      }
       const route = cohort?.route(input, 'actions');
       if (route === 'fenced') return Promise.resolve({ outcome: 'not_saved', operationId, reason: 'unavailable' } as const);
       if (cohort && route === 'owned') return withWrite(async () => {
@@ -900,7 +988,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           return { ...result, completionVersion: actionSectionVersion(updated.text), previousStatus: updated.previousStatus };
         return result;
       }).catch(error => reject('unavailable', safeError(error, signal).code));
-    },
+    }),
   };
   registerActionTools(bb, actionPorts, (...args) => suggestions.observeAction(...args));
   const readNoteActions = async (input: ActionTarget, signal: AbortSignal) => {
@@ -925,6 +1013,26 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const target = command.kind === 'add_action' ? command.target : action?.target;
       const folder = target ? actionsFolder(target.kind) : 'projectsFolder';
       const selection = await configured(folder, command.kind === 'project');
+      const productionRoute = target && production?.route(target);
+      const addedBy = command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
+      if (productionRoute === 'fenced') return 'needs_attention';
+      if (production && target && productionRoute === 'owned') {
+        const row = production.active()!;
+        if (prepared || scope !== 'production:' + row.generation) return 'needs_attention';
+        const prerequisite = addedBy ? production.request('plugin:' + addedBy) : undefined;
+        if (addedBy && (!prerequisite || prerequisite.generation !== row.generation)) return 'needs_attention';
+        const state = command.kind === 'add_action'
+          ? await production.change('plugin:' + command.requestId, target,
+              { ...target, operation: 'add', text: command.text, contexts: command.contexts }, signal)
+          : command.kind === 'change_action'
+            ? await production.change('plugin:' + command.requestId, target,
+                prerequisite ? { operation: 'editById', actionId: prerequisite.action_id, status: command.status }
+                  : { operation: 'editByText', text: action!.text, status: command.status }, signal)
+            : 'needs_attention';
+        return state === 'applied' || state === 'unchanged' ? 'applied'
+          : state === 'pending' || state === 'unavailable' ? 'retry' : 'needs_attention';
+      }
+      if (addedBy && production?.request('plugin:' + addedBy)) return 'needs_attention';
       const route = target && cohort?.route(target, 'actions');
       if (route === 'fenced') return 'needs_attention';
       if (target && cohort && route === 'owned') {
@@ -982,7 +1090,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       }
     }));
 
-  const submitMutation = async (caller: string, command: Command, signal: AbortSignal) => {
+  const submitMutation = (caller: string, command: Command, signal: AbortSignal) => withWrite(async () => {
     const prior = mutationQueue.prior(caller, command);
     if (prior) return prior;
     const dependency = command.kind === 'add_action' ? command.afterProject
@@ -997,27 +1105,35 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     try {
       const selection = await configured(actionsFolder(target.kind), command.kind === 'project');
       const [source, ...root] = selection.config.vaultId!.split('/');
+      const productionRoute = production?.route(target);
+      if (productionRoute === 'fenced' || command.kind === 'project' && production?.fence(target.source, target.id))
+        return 'rejected' as const;
+      const productionOwner = productionRoute === 'owned' ? production?.active() : undefined;
       const route = cohort?.route(target, command.kind === 'project' ? 'legacy-write' : 'actions');
       if (route === 'fenced') return 'rejected' as const;
       const owned = route === 'owned' ? cohort : undefined;
       if (!owned && cohort?.manifest.ownedInventory && cohort.matchesSelection(selection.config)) return 'rejected' as const;
-      const queueScope = owned?.scope ?? selection.key;
+      if (productionOwner && (productionOwner.root !== root.join('/') ||
+          productionOwner.projectsFolder !== selection.config.projectsFolder || productionOwner.areasFolder !== selection.config.areasFolder))
+        return 'rejected' as const;
+      const queueScope = productionOwner ? 'production:' + productionOwner.generation : owned?.scope ?? selection.key;
       if (target.source !== source || (owned ? !owned.matchesSelection(selection.config)
-        : !relativeFolder.safeParse(target.id).success || !target.id.endsWith('.md')) ||
-        prerequisite && prerequisite.scope !== queueScope)
+        : !productionOwner && (!relativeFolder.safeParse(target.id).success || !target.id.endsWith('.md'))) ||
+        prerequisite && prerequisite.scope !== queueScope && !productionOwner &&
+          !(command.kind === 'change_action' && dependency && production?.request('plugin:' + dependency)))
         return 'rejected' as const;
       if (command.kind === 'project' && posix.join(...root, selection.config.projectsFolder, command.name + '.md') !== target.id)
         return 'rejected' as const;
       signal.throwIfAborted();
       if (closing) return 'rejected' as const;
       return mutationQueue.accept(caller, command, queueScope,
-        JSON.stringify([target.source, owned ? owned.ownerId(target) : target.id]), dependency);
+        JSON.stringify([target.source, productionOwner?.path ?? (owned ? owned.ownerId(target) : target.id)]), dependency);
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code === 'unconfigured' || code === 'invalid_configuration') return 'rejected' as const;
       throw error;
     }
-  };
+  });
   function mutationCaller(caller: { kind: string; pluginId?: string }) {
     if (caller.kind !== 'plugin' || !caller.pluginId)
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only BB plugins can submit or read these GTD commands.' });
@@ -1043,12 +1159,23 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const readNextAction = async (input: z.infer<typeof reference>, signal: AbortSignal) => {
     try {
       const target = { ...input, kind: 'project' as const };
+      const owned = production?.route(target);
+      if (owned === 'fenced') throw new GtdError('invalid_source');
+      if (owned === 'owned') {
+        const { text } = await production!.read(target, signal);
+        return { text: openActions(text, 'project')[0]?.text ?? null };
+      }
       const route = cohort?.route(target, 'actions');
       if (route === 'fenced') throw new GtdError('invalid_source');
       if (cohort && route === 'owned') return await cohort.next(target, signal);
       const selection = await configured('projectsFolder');
       const result = await backendFor(selection).readNextAction(input, signal);
       if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
+      if (production?.route(target) === 'owned') {
+        const { text } = await production.read(target, signal);
+        return { text: openActions(text, 'project')[0]?.text ?? null };
+      }
+      if (production?.route(target) === 'fenced') throw new GtdError('invalid_source');
       return result;
     } catch (error) {
       const { code } = safeError(error, signal);
@@ -1152,7 +1279,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const mailActions = correspondenceActions(correspondencePorts, reactivationClock, noteOperationId);
   registerCorrespondenceTools(bb, correspondencePorts, mailActions);
-  const saveStandard = async (input: z.infer<typeof areaStandardInput>, signal: AbortSignal) => {
+  const saveStandard = (input: z.infer<typeof areaStandardInput>, signal: AbortSignal) => withWrite(async () => {
     const route = cohort?.route({ ...input, kind: 'area' }, 'standard');
     if (cohort && route === 'owned') return withWrite(() => cohort.saveAreaStandard(input, signal));
     if (route === 'fenced') return { operationId: input.operationId, outcome: 'not_saved' as const };
@@ -1170,16 +1297,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         return { operationId: input.operationId, outcome } as const;
       }
     })();
-    enteredWrites.add(task);
-    try { return await task; } finally { enteredWrites.delete(task); }
-  };
+    return task;
+  });
   const threads = threadActions(bb, select, selectAreas, dependencies?.askActionThreadTitle, cohort?.resolve);
   const changes = projectChanges(bb, async () => {
     const config = await settings.get();
     if (cohort && config.vaultId?.split('/')[0] === cohort.manifest.vaultId)
       return { ...config, automaticReactivation: false };
     return { ...config, automaticReactivation: !closing && config.automaticReactivation };
-  }, reactivationClock, dependencies?.chooseEmoji, (source, id) => cohort?.route({ kind: 'project', source, id }, 'legacy-write') === 'fenced');
+  }, reactivationClock, dependencies?.chooseEmoji, (source, id) => cohort?.route({ kind: 'project', source, id }, 'legacy-write') === 'fenced',
+    production?.fence);
   const ownedProject = async (source: string, id: string) =>
     cohort?.manifest.ownedInventory && cohort.matchesSelection(await settings.get()) &&
       cohort.route({ kind: 'project', source, id }, 'reference') !== 'legacy' ? cohort : undefined;
@@ -1293,12 +1420,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const tickReactivation = (startup = false) => {
     if (closing || reactivation) return reactivation;
     const signal = new AbortController().signal;
-    reactivation = (async () => {
+    reactivation = withWrite(async () => {
       const config = await settings.get();
       if (cohort?.manifest.ownedInventory && cohort.matchesSelection(config))
         await cohort.reactivate(pacificCalendar.format(reactivationClock()), signal);
       else await changes.reactivate(signal, startup);
-    })()
+    })
       .catch(() => { bb.log.warn('GTD reactivation run_unavailable'); })
       .finally(() => { reactivation = undefined; });
     return reactivation;
@@ -1460,7 +1587,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           signal.throwIfAborted();
           if (owner.kind === 'project') {
             try {
-              if (cohort && cohort.route(target, 'actions') !== 'legacy') return { all: false, next: false, rows: [] };
+              if (production && production.route(target) !== 'legacy' || cohort && cohort.route(target, 'actions') !== 'legacy') return { all: false, next: false, rows: [] };
               const { text } = await backend.readNextAction(target, signal);
               return { all: false, next: true, rows: text ? [{ ...owner, text, line: null, next: true, status: null }] : [] };
             } catch { signal.throwIfAborted(); }
@@ -1820,7 +1947,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     mutationOutcome: ({ requestId }, context) => mutationQueue.outcome(mutationCaller(context.experimental_caller), requestId),
     mutationCommitState: ({ requestId }, context) => {
       const request = mutationQueue.request(mutationCaller(context.experimental_caller), requestId);
-      return request && cohort?.scope === request.scope && cohort.request('plugin:' + requestId) ? 'committed' : 'not_found';
+      return request && (production?.request('plugin:' + requestId) ||
+        cohort?.scope === request.scope && cohort.request('plugin:' + requestId)) ? 'committed' : 'not_found';
     },
     async listActions(input, context) {
       const result = await readNoteActions(input, context.experimental_signal);
@@ -2028,7 +2156,38 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         unresolved: Math.max(before.unresolved, after.unresolved),
       } };
     });
+  const ownershipControl = (mode: 'activate' | 'release', apply: boolean) => cliCommand({
+    summary: `${apply ? 'Apply' : 'Review'} checked Project TODO ownership ${mode === 'activate' ? 'activation' : 'release'}`,
+    options: {
+      project: { type: 'string', required: true, description: 'Exact canonical Active Project note path' },
+      revision: { type: 'string', description: apply ? 'Exact reviewRevision from the matching preview' : 'Omit for read-only review' },
+    },
+    async run({ options }, context) {
+      if (apply !== !!options.revision) throw new PluginCliError(apply ? 'Supply the reviewed revision.' : 'Omit the revision for preview.', { code: 'invalid_input' });
+      const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(60_000)]);
+      const review = () => production!.control(mode, options.project!, options.revision, signal);
+      const result = await (apply ? withOwnershipTransition(review) : review());
+      return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
+    },
+  });
+  if (production) bb.background.schedule('production-action-delivery', '* * * * *', async () => {
+    if (production.active()) await withWrite(() => production.sync(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(30_000)])));
+  });
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
+    ...(production && {
+      'ownership preview': ownershipControl('activate', false),
+      'ownership activate': ownershipControl('activate', true),
+      'ownership release-preview': ownershipControl('release', false),
+      'ownership release': ownershipControl('release', true),
+      'ownership status': cliCommand({ summary: 'Read durable Project TODO ownership and delivery status', async run() {
+        return { exitCode: 0, stdout: JSON.stringify(production.status()) };
+      } }),
+      'ownership sync': cliCommand({ summary: 'Reconcile and check the selected Project’s pending TODO delivery', async run(_, context) {
+        const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(30_000)]);
+        const result = await withWrite(() => production.sync(signal));
+        return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
+      } }),
+    }),
     ...actionCommands(actionPorts),
     ...(cohort && {
       ...(cohort.manifest.ownedInventory && cohort.manifest.areaActions && {

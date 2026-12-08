@@ -99,19 +99,19 @@ export const moveDestinationOccupied = (paths: readonly string[], folders: reado
   paths.some(path => pathKey(path) === pathKey(destination)) ||
   folders.some(folder => [destination, destination.slice(0, -3)].some(path => pathKey(path) === pathKey(folder)));
 
-export function sectionValues(text: string, contexts: ReadonlySet<string>): ActionValues[] {
+export function sectionValues(text: string, contexts: ReadonlySet<string> | undefined): ActionValues[] {
   const lines = text.split(/\r?\n/u).filter(line => line.trim());
   const rows = listActions(text);
   if (lines.length !== rows.length || lines.some(line => !/^[-+*] \[[ /xX]\] \S.*$/u.test(line)))
     throw new CohortHold('section');
   return rows.map(row => {
     const { body, names } = splitActionContexts(row.text);
-    if (names.some(name => !contexts.has(name))) throw new CohortHold('binding');
+    if (contexts && names.some(name => !contexts.has(name))) throw new CohortHold('binding');
     return { title: body.trim(), status: row.status, contexts: names };
   });
 }
 
-export function actionSection(actions: readonly ActionValues[], contexts: ReadonlySet<string>, observed?: {
+export function actionSection(actions: readonly ActionValues[], contexts: ReadonlySet<string> | undefined, observed?: {
   text: string; baseline: readonly BoundAction[];
 }) {
   const raw = observed?.text.split(/\r?\n/u).filter(line => line.trim()) ?? [];
