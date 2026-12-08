@@ -2275,7 +2275,7 @@ test('authoritative GTD action and save-before-archive approval through iCloud s
 }, async t => {
   const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
   const f = fixture();
-  const vault = await reviewSyncFixture(t, project, f.messages[0].url, { areaId: area.id, cohort: true });
+  const vault = await reviewSyncFixture(t, project, f.messages[0].url, { mode: 'direct', areaId: area.id, cohort: true });
   const seeded = await vault.syncCohort();
   assert.equal(seeded.exitCode, 0, seeded.stdout);
   const human = vault.note.replace('Buy paint', 'Buy a roller');

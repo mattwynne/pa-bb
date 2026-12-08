@@ -10,7 +10,7 @@ import { emptyState } from '../core/ports.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
 import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 
-export async function reviewSyncFixture(t, project, emailUrl, { mode = 'legacy', rejectBeforeWrite = false, areaId, cohort = false } = {}) {
+export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBeforeWrite = false, areaId, cohort = false }) {
   assert.ok(mode === 'direct' || mode === 'legacy');
   const scanningFilesystem = mode === 'direct' ? 'ready' : 'guarded';
   const native = cohort && process.env.PA_GTD_TEST_NATIVE === '1';

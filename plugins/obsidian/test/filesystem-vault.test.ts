@@ -30,7 +30,7 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
       local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } }],
   };
   const calls: Array<{ method: string; input: unknown }> = [];
-  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; directoryFailure?: unknown; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean; beforeWriteCheck?: () => Promise<void> } = {};
+  const controls: { fallbackDirectory?: string; onGrant?: () => Promise<void>; lockless?: boolean; deny?: boolean; denyGrant?: boolean; directoryFailure?: unknown; malformedGrant?: boolean; capabilityError?: unknown; capabilityReply?: unknown; afterAreaConfigure?: () => void; beforeStatus?: () => Promise<void>; failFinish?: boolean; writeCheckBusy?: boolean } = {};
   const legacyReceipts = [{
     kind: 'save', path: 'Old.md', mirrorId: 'one', operationId: '019b76da-a800-7000-8000-000000000001', at: '2026-01-01T00:00:00Z',
     hash: hash('saved previously'), previousHash: null, outcome: 'saved_locally_pending_sync',
@@ -50,7 +50,6 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
           return outputSchema.parse({ ok: true, value: { revision: input.revision } });
         case 'mirrorWriteCheck':
           assert.deepEqual(input, { version: 1, mirrorId: 'one', revision: 7 });
-          await controls.beforeWriteCheck?.();
           return outputSchema.parse(controls.writeCheckBusy ? { ok: false, category: 'busy', nextAction: 'Synthetic private details' }
             : { ok: true, value: null });
         case 'mirrorFindDirectories':
@@ -638,15 +637,19 @@ test('checked replay refuses in-flight and recorded operations even with the ori
   let entered!: () => void, release!: () => void;
   const entering = new Promise<void>(resolve => { entered = resolve; });
   const blocked = new Promise<void>(resolve => { release = resolve; });
-  f.controls.beforeWriteCheck = async () => { entered(); await blocked; };
+  const publish = LocalNotes.prototype.publish;
+  t.mock.method(LocalNotes.prototype, 'publish', async function (this: LocalNotes, ...args: Parameters<LocalNotes['publish']>) {
+    entered();
+    await blocked;
+    return publish.apply(this, args);
+  });
   const original = f.harness.behavior.callRpc('writeNoteSection', input, gtd);
   try {
-    await entering;
+    await Promise.race([entering, original.then(() => assert.fail('The save returned before entering direct publication'))]);
     await assert.rejects(replay(), /Check source status and reread the note/);
     assert.equal(await readFile(file, 'utf8'), before);
   } finally { release(); }
   assert.deepEqual(await original, { operationId: input.operationId, outcome: 'saved_locally_pending_sync' });
-  f.controls.beforeWriteCheck = undefined;
   await writeFile(file, before);
   await assert.rejects(replay());
 
@@ -667,7 +670,7 @@ test('checked replay refuses in-flight and recorded operations even with the ori
   assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
 });
 
-test('a paired date save and replay reject a byte-identical replacement at the write fence', async t => {
+test('a paired date save and replay reject a byte-identical replacement at direct admission', async t => {
   const f = await fixture(t);
   const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
   const path = 'Paint.md', file = join(f.directory, path), original = join(f.owner, 'reviewed.md');
@@ -678,18 +681,22 @@ test('a paired date save and replay reject a byte-identical replacement at the w
     operationId: noteOperationId(), expectedNoteIdentity: hash([dev, ino, birthtimeNs].join(':')) };
   const replay = () => f.harness.behavior.callRpc('replayLocalMutation', { ...input, type: 'project_fields' }, gtd);
   const receipt = () => f.harness.behavior.callRpc('noteSaveReceipt', { vaultId: 'one', path, operationId: input.operationId }, gtd);
-  const swapAtWriteFence = async () => {
-    await rename(file, original);
-    await writeFile(file, before);
-  };
+  const observe = LocalNotes.prototype.observe;
+  let replaceBeforeIdentityCheck = true;
+  t.mock.method(LocalNotes.prototype, 'observe', async function (this: LocalNotes, ...args: Parameters<LocalNotes['observe']>) {
+    if (replaceBeforeIdentityCheck && args[1] === path && args[2] === input.expectedNoteIdentity) {
+      await rename(file, original);
+      await writeFile(file, before);
+    }
+    return observe.apply(this, args);
+  });
   for (const save of [() => f.harness.behavior.callRpc('writeOwnedProjectFields', input, gtd), replay]) {
-    f.controls.beforeWriteCheck = swapAtWriteFence;
     assert.deepEqual(await save(), { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' });
     assert.equal(await readFile(file, 'utf8'), before);
     assert.equal(await receipt(), null);
     await rename(original, file);
   }
-  f.controls.beforeWriteCheck = undefined;
+  replaceBeforeIdentityCheck = false;
   assert.deepEqual(await replay(), { operationId: input.operationId, outcome: 'saved_locally_pending_sync' });
   const saved = await readFile(file, 'utf8');
   assert.match(saved, /^defer-until: "2099-07-10"$/m);

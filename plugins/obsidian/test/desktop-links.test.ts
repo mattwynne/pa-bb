@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { DesktopLinks } from '../adapters/desktop-links.ts';
@@ -170,7 +171,7 @@ process.exitCode = result.status ?? 1;
   const { bb, harness } = createFakePluginHost({ pluginId: 'obsidian', settings: managed ? {} : {
     desktopBinary: binaries.desktop!, desktopCli: cli, desktopVaultId: id,
   } });
-  let denyGrant = false, denyAfter = Infinity, configureCount = 0, grantCount = 0;
+  let denyGrant = false, bindingChanged = false, denyAfter = Infinity, configureCount = 0, grantCount = 0;
   const sdk = { ...bb.sdk, plugins: {
     async list() { return { plugins: [{ id: 'icloud', enabled: true, status: 'running' }] }; },
     async callRpc({ method, input, outputSchema }: { method: string; input: { revision: number }; outputSchema: { parse(value: unknown): unknown } }) {
@@ -178,6 +179,8 @@ process.exitCode = result.status ?? 1;
       if (method === 'mirrorConfigure') configureCount++;
       if (method === 'mirrorDirectoryGrant') {
         grantCount++;
+        if (bindingChanged) throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'Synthetic changed binding',
+          issues: [{ path: ['mirrorAccess'], message: 'source_changed' }] });
         if (denyGrant || grantCount >= denyAfter) throw new Error('sentinel denied grant');
       }
       const replies: Record<string, unknown> = {
@@ -343,8 +346,14 @@ process.exitCode = result.status ?? 1;
   const page = await tool('search_notes', { pathGlob: '**/*.md', limit: 1 });
   assert.ok(page.nextCursor);
   denyGrant = true;
-  await tool('search_notes', { cursor: page.nextCursor }, 'cursor_expired');
+  await tool('search_notes', { cursor: page.nextCursor }, 'source_unavailable');
   denyGrant = false;
+  const resumedPage = await tool('search_notes', { cursor: page.nextCursor, limit: 1 });
+  assert.ok(resumedPage.nextCursor);
+  bindingChanged = true;
+  await tool('search_notes', { cursor: resumedPage.nextCursor }, 'cursor_expired');
+  bindingChanged = false;
+  await tool('search_notes', { cursor: resumedPage.nextCursor }, 'cursor_expired');
   denyAfter = grantCount + 2;
   await tool('read_note', { path: 'Reference.md' }, 'source_unavailable');
   denyAfter = Infinity;
