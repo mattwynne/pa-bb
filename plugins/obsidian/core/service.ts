@@ -242,14 +242,30 @@ export class Obsidian {
       return { vaultId, name: (catalog.compatible ? source?.name : undefined) ?? this.state.names?.[vaultId] ?? null, source };
     });
   }
-  async backupVaultDirectory(vaultId: string, root: string, signal?: AbortSignal) {
+  backupVaultDirectory(vaultId: string, root: string, signal?: AbortSignal) {
+    return this.vaultDirectory(vaultId, root, signal, true);
+  }
+  async ownershipVaultDirectory(vaultId: string, root: string, signal: AbortSignal) {
+    try { return await this.vaultDirectory(vaultId, root, signal, false); }
+    catch (error) {
+      // An unrelated connection change or a runtime stopping can interrupt a
+      // grant without revoking this vault's selection.
+      if (error instanceof VaultError && error.category === 'not_connected' && error.access !== 'binding_changed' &&
+          (this.stopped || this.state.vaultIds.includes(vaultId))) throw new VaultError('source_unavailable');
+      throw error;
+    }
+  }
+  private async vaultDirectory(vaultId: string, root: string, signal: AbortSignal | undefined, discover: boolean) {
     const { revision, catalog } = await this.source(vaultId, { signal });
     if (catalog.filesystem?.[vaultId] !== 'ready' || !this.files.backupVaultDirectory)
       throw new VaultError('source_unavailable');
-    const { roots } = await this.files.vaultRoots(vaultId, revision);
-    this.check(vaultId, revision);
-    if (signal?.aborted) throw new VaultError('cancelled');
-    if (!roots.includes(root)) throw new VaultError('source_unavailable', 'The selected Obsidian vault folder is unavailable.');
+    if (discover) {
+      const { roots } = await this.files.vaultRoots(vaultId, revision);
+      this.check(vaultId, revision);
+      if (signal?.aborted) throw new VaultError('cancelled');
+      if (!roots.includes(root)) throw new VaultError('source_unavailable', 'The selected Obsidian vault folder is unavailable.');
+    }
+    // The exact grant checks the root and its .obsidian marker directly.
     const grant = await this.files.backupVaultDirectory(vaultId, revision, root, signal);
     this.check(vaultId, revision);
     if (signal?.aborted) throw new VaultError('cancelled');
@@ -819,7 +835,7 @@ export class Obsidian {
   }
 
   async applyNoteChange(input: z.infer<typeof noteChange>, operationId: string, replay: boolean,
-    signal: AbortSignal, excludedProjectId?: string): Promise<z.infer<typeof noteChangeOutcome>> {
+    signal: AbortSignal, excludedProjectIds: ReadonlySet<string>): Promise<z.infer<typeof noteChangeOutcome>> {
     const { vaultId, path } = input;
     try {
       validPath(path);
@@ -842,10 +858,10 @@ export class Obsidian {
       const result = input.kind === 'create'
         ? await this.create({ vaultId, path, text: input.text, operationId }, signal)
         : await this.write(vaultId, path, input.expectedHash, before => {
-          if (excludedProjectId) {
+          if (excludedProjectIds.size) {
             const { properties, warnings } = this.parser.frontmatter(before);
             if (warnings.length) throw new VaultError('properties_unsupported');
-            if (typeof properties.id === 'string' && properties.id.toLowerCase() === excludedProjectId.toLowerCase())
+            if (typeof properties.id === 'string' && excludedProjectIds.has(properties.id.toLowerCase()))
               throw new VaultError('project_identity_bound');
           }
           return replaceNoteSection(this.parser, before, input.heading, input.text);

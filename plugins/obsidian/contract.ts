@@ -99,9 +99,11 @@ const vaultDirectoryEvidence = {
   input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
   output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
 };
+const projectIdentity = z.string().regex(/^project-[a-f0-9-]{36}$/i);
 export const rpcContract = defineRpcContract({
   applyNoteChange: {
-    input: z.strictObject({ requestId: z.uuid(), change: noteChange, excludedProjectId: z.string().regex(/^project-[a-f0-9-]{36}$/i).optional() }),
+    input: z.strictObject({ requestId: z.uuid(), change: noteChange, excludedProjectId: projectIdentity.optional(),
+      excludedProjectIds: z.array(projectIdentity).max(2000).optional() }),
     output: noteChangeOutcome,
   },
   actionSaveReceipt: {
@@ -152,6 +154,11 @@ export const rpcContract = defineRpcContract({
   },
   gtdCohortIdentity: vaultDirectoryEvidence,
   vaultDirectoryEvidence,
+  gtdOwnershipScope: {
+    input: vaultDirectoryEvidence.input,
+    output: z.union([z.strictObject({ state: z.literal('granted'), fingerprint: hash }),
+      z.strictObject({ state: z.literal('denied') })]),
+  },
   gtdOwnershipEvidence: {
     input: vaultDirectoryEvidence.input.extend({ path: noteInput.shape.path }),
     output: z.strictObject({ fingerprint: hash, pending: z.boolean() }),

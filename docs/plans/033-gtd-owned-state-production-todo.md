@@ -1,43 +1,51 @@
-# Plan 033 · Production TODO ownership for one Active Project
+# Plan 033 · Production TODO ownership for Active Projects
 
-This uses the action application and SQLite action store from Plan 033 and keeps the local-delivery contract in [ADR 0009](../adrs/0009-confirm-cohort-action-delivery.md). The operator selects one canonical Active Project. Its existing `id: project-<uuid>` must be unique among the configured Project landing notes. The production registry is separate from the disposable cohort and has one active slot. It opens on restart with the same source, configured folders, physical vault-root fingerprint and action checkpoint.
+The production registry assigns a canonical Active Project's TODO to the existing GTD action store. Each Project needs a unique `id: project-<uuid>` among the configured Project landing notes. The registry binds its exact mirror source, configured vault root and folders, physical vault-root fingerprint, note path and generation.
 
-## Activate the reviewed Project
+The upgrade copies the pilot checkpoint in one SQLite transaction. Its generation, stable action IDs, command identities, pending save and request outcomes carry forward. The pilot table remains available for inspection at its pre-upgrade state. The original action and request tables continue to serve the production registry. Keep the production-aware GTD build running while any Project is owned. The pilot binary cannot interpret ownership added by this version.
 
-Install the reviewed GTD and Obsidian builds through the existing BB installation lifecycle. Check that both are running before previewing. The ownership controls use the configured vault and folders.
+## Review and activate
 
-```sh
-bb gtd ownership status
-bb gtd ownership preview --project 'Projects/Active/Example.md'
-bb gtd ownership activate --project 'Projects/Active/Example.md' --revision REVIEW_REVISION
-bb gtd ownership status
-```
-
-Use the exact path and `reviewRevision` from the matching preview. A hold leaves authority where it was. Activation briefly queues new GTD writes and waits for previously entered workflows, including Inbox Zero admissions and delivery. It rechecks the prepared command revision, exact path and companion, unresolved legacy work, local Obsidian receipts, the Project identity, and the complete flat TODO section. Activation seeds SQLite in one transaction and keeps the current note bytes. Until the transition commits, other callers continue to see legacy authority.
-
-Use normal GTD action reads and edits for the selected Project. Inbox Zero retains the original request IDs and the applied gate. A committed action can be visible while its exact Obsidian save is still pending. Normal GTD disposal stops new admissions and lets admitted workflows finish their remaining vault calls, subject to caller cancellation. Activation can hold on unresolved legacy work, including older Obsidian requests whose note path was never recorded.
-
-GTD checks an interrupted save under its original ID. Obsidian’s replay requires the current vault revision, a ready filesystem, a recent UUIDv7, and a directory grant. It excludes another in-flight section save with the same ID and checks for pending intent, local ledger entries, and legacy save or move receipts. It then uses the original hash. A correlated refusal after an independent edit lets GTD reconcile the current bytes and prepare a new attempt. An uncertain reply without a conclusive exact receipt, a mismatch, or an ambiguous observation holds the selected Project. Use `bb gtd ownership status` to inspect the durable hold and `bb gtd ownership sync` to check outstanding delivery. Status reads SQLite only.
-
-An `addedBy` follow-up needs the stable action binding from its original owned add in the same generation. Follow-ups crossing from legacy into ownership or from ownership into legacy can require attention. An old applied add retains its original outcome. Its approval record alone cannot identify a later same-title action.
-
-## Release to the legacy writer
+Install the reviewed Obsidian build before the matching GTD build through the existing BB installation lifecycle. The ownership controls use the configured vault and folders.
 
 ```sh
-bb gtd ownership sync
-bb gtd ownership release-preview --project 'Projects/Active/Example.md'
-bb gtd ownership release --project 'Projects/Active/Example.md' --revision REVIEW_REVISION
 bb gtd ownership status
+bb gtd ownership preview --project 'Projects/Active/Paint.md' --project 'Projects/Active/Measure.md'
+bb gtd ownership activate --project 'Projects/Active/Paint.md' --revision PAINT_REVISION \
+  --project 'Projects/Active/Measure.md' --revision MEASURE_REVISION
+bb gtd ownership status --project 'Projects/Active/Paint.md'
 ```
 
-Use the revision from the release preview. Release verifies settled work and reads the exact version back through the legacy section reader before returning authority. A pending request, uncertain receipt, changed revision, scope drift, conflict, or missing binding holds release. The registry and request evidence remain available after release. Reloads must keep the production-aware runtime while a Project is owned.
+Review up to 16 exact note paths together. The batch shares a complete Project inventory scan and its recheck. Each returned result gives the exact path and either a review revision or a hold reason. Activate any reviewed subset with one revision per path in the same order. Activation returns a result for each path. A stale revision or hold keeps authority where it was for that Project. An eligible Project can activate in the same batch.
 
-The selected Project’s conversion and conversion undo, rename, status move, deferral, and inbound moves onto its note or companion require release first. Path fencing also covers note creation inside its companion and correspondence replay on its canonical note. Supported Area, relationship and correspondence field writes use existing checked saves serialized with TODO work.
+Activation briefly queues new GTD writes and drains admitted workflows, including Inbox Zero admissions and delivery. It checks each Project's identity, path, companion, whole-note version, flat TODO section, and unsettled GTD and Obsidian work. It seeds the action store and registry in one transaction per Project and preserves the note bytes. Older unresolved Obsidian requests with no recorded path can hold cutover until their scope is established.
 
-The configured Project path remains canonical during ownership. GTD refuses TODO mutations at another path in the same vault carrying the bound Project ID. The ID check is tied to the write’s whole-note hash. An existing exact Inbox Zero save can still settle from its original receipt. Other Projects and Areas keep their legacy writers. Reads at an alternate path can still show the Markdown on disk. Independent Obsidian edits and moves remain possible. If an independent move breaks the binding, restore the canonical path and ID, remove any duplicate identity in the configured Project folders, and sync before attempting release. Native backlink edits from unrelated moves are observed as Obsidian edits.
+## Read and recover
+
+Ordinary TODO lists, next actions, browse and History use the committed SQLite projection for owned Projects. They share a short-lived exact grant check for the selected vault root. An observed revocation or replacement fences local reads, including across GTD restarts. A temporary provider outage retains the last confirmed access decision. These reads use neither Project inventory scans nor per-note provider reads. Legacy browse still uses its existing inventory to discover notes.
+
+The scheduler reconciles up to 16 owners per run in rotating pages. It shares checked Project identity evidence for the page and bounds simultaneous note work. Run `bb gtd ownership sync --project 'Projects/Active/Paint.md'` to audit and reconcile a specific Project now. Unqualified status and sync show bounded pages when several entries exist. Use `--offset` with the returned `nextOffset`. If an exact path exists in more than one source, use `--project` with `--source`. Status reads SQLite only.
+
+Known duplicate identities, changed paths and unavailable Projects retain their records. A confirmed collision holds that Project's delivery until a complete audit verifies the binding again. Between audits, the checked canonical path, ID and whole-note hash continue to guard writes. GTD blocks TODO writes through an alternate path carrying a bound ID, including legacy Inbox Zero delivery through Obsidian. Independent Obsidian changes are discovered by scheduled or explicit audits and checked write observations. Restore the canonical path and ID, resolve duplicate identities in the configured Project folders, and sync to recover.
+
+Commands serialize per owner, including compatible Area, relationship and correspondence writes to its note. An action can be visible while its exact Obsidian save is pending. Inbox Zero keeps the original request ID and waits for the applied outcome before archiving. Previously applied outcomes survive. An `addedBy` follow-up needs the stable binding from its original owned add in the same generation. Follow-ups that cross ownership boundaries can require attention.
+
+Recovery checks the original operation ID and receipt. Obsidian requires the current vault revision, a ready filesystem, a recent UUIDv7, a directory grant and evidence excluding a competing attempt or prior save. A proved refusal after an independent edit allows a fresh checked attempt under the same request. Uncertain or inconsistent evidence retains the original attempt. Normal disposal drains admitted work subject to caller cancellation. See [ADR 0009](../adrs/0009-confirm-cohort-action-delivery.md).
+
+## Release one Project
+
+```sh
+bb gtd ownership sync --project 'Projects/Active/Paint.md'
+bb gtd ownership release-preview --project 'Projects/Active/Paint.md'
+bb gtd ownership release --project 'Projects/Active/Paint.md' --revision RELEASE_REVISION
+```
+
+Use the matching release revision. Release requires settled work and exact section parity through the legacy reader. A pending request, uncertain receipt, changed revision, conflict or missing binding holds release. The registry and request evidence remain available after release.
+
+Conversion and undo, rename, status moves, deferral, and moves onto an owned note or companion require release. Path fencing also covers creation inside an owned companion and correspondence replay on the owned note. Unowned Projects and Areas retain their legacy routes. Backlink changes from unrelated moves enter as independent Obsidian edits. Stable ID creation, folder-only Areas, wider writer coverage and ownership-aware moves remain subsequent slices.
 
 ## Reproduce the verification
 
-Run the file-backed fault and drain checks from `plugins/gtd` with `node --import tsx --test test/project-action-ownership.test.ts test/project-changes.test.ts`. From `plugins/obsidian`, use `PA_OBSIDIAN_TEST_MANAGED=1 PA_GTD_TEST_NATIVE=1 node --import tsx --test test/desktop-links.test.ts` to verify recovery through GTD and the real Obsidian handlers with managed Desktop. The fixture drops the initial write before Obsidian receives it, edits the note independently, and verifies the original replay refusal and the new checked save. Install both plugins’ development dependencies for that run.
-
-Set `BB_REVIEW_APP_ROOT` to the stock BB app package and run `node --import tsx test/project-action-ownership-smoke.ts` from `plugins/gtd` to check the installed path in isolation. The script uses the real GTD and Obsidian plugins, managed Obsidian Desktop, a generated mirror grant, and a synthetic Inbox Zero caller. It records the activation and release revisions, the checked save hash, and results for a moved note, duplicate identity, and adjacent legacy writes.
+- From `plugins/gtd`, run `node --import tsx --test test/project-action-ownership.test.ts test/project-changes.test.ts`. The file-backed fixture retains the pilot's IDs, pending effect, original save operation and mutation outcomes across upgrade.
+- From `plugins/obsidian`, run `PA_OBSIDIAN_TEST_MANAGED=1 PA_GTD_TEST_NATIVE=1 node --import tsx --test test/desktop-links.test.ts`. The managed Desktop fixture drops the initial dispatch, makes an independent edit, and verifies the exact replay refusal and subsequent checked save.
+- Set `BB_REVIEW_APP_ROOT` to the stock BB app package and run `node --import tsx test/project-action-ownership-smoke.ts` from `plugins/gtd`. The smoke installs the exact pilot source, generates a checked owner, restarts the disposable BB with the candidate source at the same install paths and uses managed Obsidian Desktop. It exercises three owned notes, interleaved Inbox Zero requests and dependents, a held batch candidate, duplicate and moved paths, adjacent legacy delivery and targeted release. Both plugins need their development dependencies for these checks.

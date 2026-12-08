@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { projectActionOwnership } from './adapters/project-action-ownership.ts';
+import { ownershipBatchLimit, projectActionOwnership } from './adapters/project-action-ownership.ts';
+import { hasProductionActionOwners } from './adapters/project-action-registry.ts';
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
@@ -88,8 +89,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const fence = recoveryFence(db);
   const reviewed = fence && recoveryManifest(db);
   const manifest = dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT;
-  if ((manifest || fence) && db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gtd_production_owner'").get() &&
-      db.prepare("SELECT 1 FROM gtd_production_owner WHERE json_extract(checkpoint, '$.active') = 1").get())
+  if ((manifest || fence) && hasProductionActionOwners(db))
     throw new Error('GTD production ownership cannot open with disposable cohort or recovery mode.');
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
   if (reviewed) {
@@ -1023,7 +1023,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const addedBy = command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
       if (productionRoute === 'fenced') return 'needs_attention';
       if (production && target && productionRoute === 'owned') {
-        const row = production.active()!;
+        const row = production.activeTarget(target)!;
         if (prepared || scope !== 'production:' + row.generation) return 'needs_attention';
         const prerequisite = addedBy ? production.request('plugin:' + addedBy) : undefined;
         if (addedBy && (!prerequisite || prerequisite.generation !== row.generation)) return 'needs_attention';
@@ -1118,7 +1118,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       const productionRoute = production?.route(target);
       if (productionRoute === 'fenced' || command.kind === 'project' && production?.fence(target.source, target.id))
         return 'rejected' as const;
-      const productionOwner = productionRoute === 'owned' ? production?.active() : undefined;
+      const productionOwner = productionRoute === 'owned' ? production?.activeTarget(target) : undefined;
       const route = cohort?.route(target, command.kind === 'project' ? 'legacy-write' : 'actions');
       if (route === 'fenced') return 'rejected' as const;
       const owned = route === 'owned' ? cohort : undefined;
@@ -2169,19 +2169,29 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const ownershipControl = (mode: 'activate' | 'release', apply: boolean) => cliCommand({
     summary: `${apply ? 'Apply' : 'Review'} checked Project TODO ownership ${mode === 'activate' ? 'activation' : 'release'}`,
     options: {
-      project: { type: 'string', required: true, description: 'Exact canonical Active Project note path' },
-      revision: { type: 'string', description: apply ? 'Exact reviewRevision from the matching preview' : 'Omit for read-only review' },
+      project: { type: 'string', required: true, repeatable: true, description: 'Exact Active Project note path. Repeat to review several.' },
+      revision: { type: 'string', repeatable: true, description: 'Exact reviewRevision for each chosen path, in the same order' },
     },
     async run({ options }, context) {
-      if (apply !== !!options.revision) throw new PluginCliError(apply ? 'Supply the reviewed revision.' : 'Omit the revision for preview.', { code: 'invalid_input' });
-      const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(60_000)]);
-      const review = () => production!.control(mode, options.project!, options.revision, signal);
+      const paths = options.project ?? [], revisions = options.revision ?? [];
+      if (!paths.length || paths.length > ownershipBatchLimit || new Set(paths).size !== paths.length ||
+          (apply ? revisions.length !== paths.length || revisions.some(revision => !/^[a-f0-9]{64}$/.test(revision)) : revisions.length !== 0))
+        throw new PluginCliError(`Supply 1–${ownershipBatchLimit} distinct Project paths${apply ? ' with one reviewed revision per path' : ''}.`,
+          { code: 'invalid_input' });
+      const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(120_000)]);
+      const review = () => production!.control(mode, paths, apply ? revisions : undefined, signal);
       const result = await (apply ? withOwnershipTransition(review) : review());
-      return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
+      return { exitCode: result.state === 'held' || result.state === 'batch' && result.results.some(row => row.state === 'held') ? 2 : 0,
+        stdout: JSON.stringify(result) };
     },
   });
+  const ownershipSelection = {
+    project: { type: 'string', description: 'Exact Project note path' },
+    source: { type: 'string', description: 'Exact mirror source, when a path exists in more than one source' },
+    offset: { type: 'integer', min: 0, max: 1_000_000, description: 'Continue at the returned nextOffset' },
+  } as const;
   if (production) bb.background.schedule('production-action-delivery', '* * * * *', async () => {
-    if (production.active()) await withWrite(() => production.sync(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(30_000)])));
+    await withWrite(() => production.observeScheduled(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)])));
   });
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     ...(production && {
@@ -2189,14 +2199,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       'ownership activate': ownershipControl('activate', true),
       'ownership release-preview': ownershipControl('release', false),
       'ownership release': ownershipControl('release', true),
-      'ownership status': cliCommand({ summary: 'Read durable Project TODO ownership and delivery status', async run() {
-        return { exitCode: 0, stdout: JSON.stringify(production.status()) };
-      } }),
-      'ownership sync': cliCommand({ summary: 'Reconcile and check the selected Project’s pending TODO delivery', async run(_, context) {
-        const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(30_000)]);
-        const result = await withWrite(() => production.sync(signal));
-        return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
-      } }),
+      'ownership status': cliCommand({ summary: 'Read durable Project TODO ownership and delivery status',
+        options: ownershipSelection, async run({ options: { project, source, offset } }) {
+          if (!project && source || project && offset) throw new PluginCliError('Use --source with --project or page with --offset.', { code: 'invalid_input' });
+          const result = production.status(project, source, offset);
+          return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
+        } }),
+      'ownership sync': cliCommand({ summary: 'Check Project identities and reconcile pending TODO delivery',
+        options: ownershipSelection, async run({ options: { project, source, offset } }, context) {
+          if (!project && source || project && offset) throw new PluginCliError('Use --source with --project or page with --offset.', { code: 'invalid_input' });
+          const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(90_000)]);
+          const result = await withWrite(() => production.sync(project, source, offset ?? 0, signal));
+          return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
+            stdout: JSON.stringify(result) };
+        } }),
     }),
     ...actionCommands(actionPorts),
     ...(cohort && {

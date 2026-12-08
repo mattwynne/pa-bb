@@ -209,13 +209,16 @@ export class LocalNotes {
     try {
       const mirror = await root.stat({ bigint: true });
       if (mirror.dev.toString() !== grant.rootDev || mirror.ino.toString() !== grant.rootIno) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
-      const parent = await this.parent(root, prefix ? prefix + '/.obsidian' : '.obsidian');
+      const parent = await this.parent(root, prefix ? prefix + '/.obsidian' : '.obsidian', false, true);
       try {
         const settings = await lstat(parent.path, { bigint: true });
         if (!settings.isDirectory()) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
         const info = await parent.folder.stat({ bigint: true });
         return { prefix, directory: join(grant.directory, prefix), dev: info.dev, ino: info.ino, settingsDev: settings.dev, settingsIno: settings.ino };
       } finally { await parent.close(); }
+    } catch (error) {
+      if (missing(error)) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+      throw error;
     } finally { await root.close(); }
   }
   async rootIdentity(root: string) {

@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -25,6 +25,11 @@ for (const candidate of [port, port + 1]) {
 const root = await mkdtemp(join(tmpdir(), 'gtd-production-stock-'));
 const vault = join(root, 'vault');
 const home = join(root, 'home');
+const checkout = resolve(gtd, '../..');
+const pilotCommit = 'e5d10562af46db3619664610d4e9c347efb254fd';
+const code = join(root, 'code');
+const installPath = (plugin: string) => join(code, 'plugins', plugin);
+const run = promisify(execFile);
 const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? await mkdtemp(join(tmpdir(), 'gtd-production-evidence-'));
 await mkdir(artifacts, { recursive: true, mode: 0o700 });
 const base = `http://127.0.0.1:${port}`;
@@ -34,6 +39,9 @@ const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, 'c
 const source = 'generated';
 const target = { source, kind: 'project', id: 'Projects/Active/Paint.md' };
 const legacy = { source, kind: 'project', id: 'Projects/Active/Legacy.md' };
+const second = { ...target, id: 'Projects/Active/Measure.md' };
+const third = { ...target, id: 'Projects/Active/Prime.md' };
+const heldPath = 'Projects/Active/Unreviewable.md';
 const projectId = 'project-7502585e-65a4-4cf6-93d0-61af616d9336';
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 await Promise.all(['.obsidian', 'Projects/Active/Paint', 'Projects/Deferred', 'Projects/Done', 'Areas/Workshop/Stores', 'Contexts']
@@ -43,6 +51,9 @@ const synthetic = [
   ['.obsidian/app.json', '{"alwaysUpdateLinks":true}'],
   [target.id, `---\nid: ${projectId}\narea: Areas/Workshop.md\n---\n\n## TODO\n\n- [ ] Sand boards\n\n## Journal\n\nKeep this.\n`],
   [legacy.id, '## TODO\n\n- [ ] Wash brushes\n'],
+  [second.id, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Measure shelves\n`],
+  [third.id, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Prime shelves\n`],
+  [heldPath, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Duplicate\n- [ ] Duplicate\n`],
   ['Projects/Deferred/Paint.md', '## TODO\n\n- [ ] Deferred namesake\n'],
   ['Areas/Reading.md', '## TODO\n\n- [ ] Shelve a book\n'],
   ['Areas/Workshop.md', '## TODO\n\n- [ ] Lock up\n'],
@@ -52,11 +63,18 @@ const synthetic = [
   ...Array.from({ length: 320 }, (_, i) => ['Projects/Active/Paint/Support ' + i + '.md', '# Generated support\n']),
 ];
 await Promise.all(synthetic.map(([path, text]) => writeFile(join(vault, path), text)));
-const log = openSync(join(artifacts, 'stock-bb.log'), 'w', 0o600);
-const server = spawn(process.execPath, [join(bb, 'server/dist/index.js')], { env, cwd: root, stdio: ['ignore', log, log] });
-closeSync(log);
-const stopped = once(server, 'close');
-const run = promisify(execFile);
+let server: ReturnType<typeof spawn> | undefined;
+let stopped: Promise<unknown> | undefined;
+function startServer() {
+  const log = openSync(join(artifacts, 'stock-bb.log'), 'a', 0o600);
+  server = spawn(process.execPath, [join(bb!, 'server/dist/index.js')], { env, cwd: root, stdio: ['ignore', log, log] });
+  closeSync(log);
+  stopped = once(server, 'close');
+}
+async function stopServer() {
+  if (server?.exitCode === null) server.kill('SIGTERM');
+  await stopped;
+}
 const cli = async (...args: string[]) => (await run(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args],
   { env, cwd: root, timeout: 120_000, maxBuffer: 1_000_000 })).stdout;
 const command = async (...args: string[]) => {
@@ -105,10 +123,20 @@ async function waitFor(read: () => Promise<unknown>, expected: (result: any) => 
 }
 const control = (verb: string, revision?: string) => command('gtd', 'ownership', verb, '--project', target.id,
   ...(revision ? ['--revision', revision] : []));
-const ownership = (verb: string) => command('gtd', 'ownership', verb);
+const ownership = (verb: string, path?: string) => command('gtd', 'ownership', verb, ...(path ? ['--project', path] : []));
 const list = (id = target.id) => command('gtd', 'actions', 'list', '--kind', 'project', '--source', source, '--id', id, '--json');
 
 try {
+  const archive = (await run('git', ['archive', pilotCommit, 'plugins/gtd', 'plugins/obsidian', 'shared'],
+    { cwd: checkout, encoding: 'buffer', maxBuffer: 32_000_000 })).stdout;
+  const archivePath = join(root, 'pilot.tar');
+  await writeFile(archivePath, archive);
+  await mkdir(code);
+  await run('tar', ['-xf', archivePath, '-C', code]);
+  for (const plugin of ['gtd', 'obsidian']) {
+    await symlink(join(checkout, 'plugins', plugin, 'node_modules'), join(installPath(plugin), 'node_modules'));
+  }
+  startServer();
   await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
   const stat = await lstat(vault, { bigint: true });
   const ready = { mirrorFileAccessVersion: 1, mirrorAccessVersion: 3, available: true, connected: false, challenge: null, mirrors: [{
@@ -124,9 +152,9 @@ try {
   const handlers = { ...Object.fromEntries(Object.keys(replies).map(key => [key, () => replies[key]])),
     mirrorConfigure: input => ({ ok: true, value: { revision: input.revision } }) };
   `);
-  await cli('plugin', 'install', resolve(gtd, '../obsidian'), '--yes', '--json');
+  await cli('plugin', 'install', installPath('obsidian'), '--yes', '--json');
   await rpc('obsidian', 'connect', { vaultId: source });
-  await cli('plugin', 'install', gtd, '--yes', '--json');
+  await cli('plugin', 'install', installPath('gtd'), '--yes', '--json');
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', source);
   await fixture('inbox-zero', `
   const permitted = new Set(['addAction', 'changeAction', 'mutationOutcome', 'mutationCommitState', 'inboxZeroPreviewStatus']);
@@ -173,26 +201,63 @@ try {
   const baseline = await ownership('status');
   assert.equal(baseline.baselineHash, sha(saved));
   assert.deepEqual(await ownership('sync'), baseline);
-  await cli('plugin', 'reload', 'gtd', '--json');
-  assert.deepEqual(await ownership('status'), baseline);
+  const pilotLogs = await cli('plugin', 'logs', 'gtd', '--lines', '40');
+  await stopServer();
+  // Advance the disposable local source at the same path, retaining BB's
+  // installation, settings, and file-backed SQLite database.
+  for (const plugin of ['obsidian', 'gtd']) {
+    await cp(join(checkout, 'plugins', plugin), installPath(plugin), { recursive: true,
+      filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
+    await cli('plugin', 'build', installPath(plugin));
+  }
+  startServer();
+  await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
+  await waitFor(() => rpc('obsidian', 'status'), data => data.desktop?.state === 'ready');
+  assert.deepEqual(await ownership('status', target.id), baseline);
   assert.equal(await inbox('addAction', action), 'accepted');
   assert.equal(await inbox('mutationOutcome', { requestId: action.requestId }), 'applied');
+  assert.equal(await inbox('mutationOutcome', { requestId: follow.requestId }), 'applied');
   assert.equal(await readFile(join(vault, target.id), 'utf8'), saved);
+
+  const batchPreview = await command('gtd', 'ownership', 'preview', '--project', second.id,
+    '--project', heldPath, '--project', third.id);
+  assert.deepEqual(batchPreview.results.map((row: any) => [row.path, row.state, row.reason]),
+    [[second.id, 'reviewed', undefined], [heldPath, 'held', 'section'], [third.id, 'reviewed', undefined]]);
+  const [reviewedSecond, , reviewedThird] = batchPreview.results;
+  const batch = await command('gtd', 'ownership', 'activate', '--project', second.id, '--project', third.id,
+    '--revision', reviewedSecond.reviewRevision, '--revision', reviewedThird.reviewRevision);
+  assert.deepEqual(batch.results.map((row: any) => row.state), ['owned', 'owned']);
+  assert.equal((await ownership('status')).owners.length, 3);
+  const interleaved = [target, second, third].map((owner, index) =>
+    ({ requestId: randomUUID(), target: owner, text: 'Project delivery ' + (index + 1) }));
+  const dependent = interleaved.map(add => ({ requestId: randomUUID(), action: { addedBy: add.requestId }, status: 'in_progress' }));
+  for (const add of interleaved) assert.equal(await inbox('addAction', add), 'accepted');
+  for (const change of [...dependent].reverse()) assert.equal(await inbox('changeAction', change), 'accepted');
+  for (const [index, add] of interleaved.entries()) {
+    await waitFor(() => inbox('mutationOutcome', { requestId: add.requestId }), value => value === 'applied');
+    assert.match(await readFile(join(vault, add.target.id), 'utf8'), new RegExp(add.text), 'Applied gate requires the selected note save');
+    await waitFor(() => inbox('mutationOutcome', { requestId: dependent[index].requestId }), value => value === 'applied');
+    assert.match(await readFile(join(vault, add.target.id), 'utf8'), new RegExp('\\[/\\] ' + add.text));
+    assert.equal(await inbox('addAction', add), 'accepted');
+  }
+  const beforeRelease = await readFile(join(vault, target.id), 'utf8');
 
   const moved = { ...target, id: 'Projects/Done/Externally moved.md' };
   const alternatePath = join(vault, moved.id);
-  await writeFile(alternatePath, saved);
+  await writeFile(alternatePath, beforeRelease);
   const alternateAdd = () => command('gtd', 'actions', 'add', '--kind', 'project', '--source', source,
     '--id', moved.id, '--text', 'Blocked alternate action', '--json');
   assert.equal((await alternateAdd()).outcome, 'not_saved');
+  await waitFor(() => ownership('sync', target.id), result => result.reason === 'binding');
+  assert.equal((await ownership('sync', second.id)).state, 'owned');
   await rm(alternatePath);
   await rename(join(vault, target.id), alternatePath);
-  assert.equal((await ownership('sync')).reason, 'binding');
+  await waitFor(() => ownership('sync', target.id), result => result.reason === 'binding');
   assert.equal((await alternateAdd()).outcome, 'not_saved');
   const alternate = { requestId: randomUUID(), target: moved, text: 'Blocked Inbox Zero action' };
   assert.equal(await inbox('addAction', alternate), 'accepted');
   await waitFor(() => inbox('mutationOutcome', { requestId: alternate.requestId }), value => value === 'needs_attention');
-  assert.equal(await readFile(alternatePath, 'utf8'), saved);
+  assert.equal(await readFile(alternatePath, 'utf8'), beforeRelease);
 
   const beforeLegacy = await list(legacy.id);
   await cli('gtd', 'actions', 'edit', '--kind', 'project', '--source', source, '--id', legacy.id, '--line', '1',
@@ -203,19 +268,30 @@ try {
   await waitFor(() => inbox('mutationOutcome', { requestId: adjacent.requestId }), value => value === 'applied');
   assert.match(await readFile(join(vault, legacy.id), 'utf8'), /Continue adjacent Inbox Zero work/);
   await rename(alternatePath, join(vault, target.id));
-  assert.equal((await ownership('sync')).state, 'owned');
+  await waitFor(() => ownership('sync', target.id), result => result.state === 'owned');
   await waitFor(() => control('release-preview'), value => value.state === 'reviewed');
   const pair = await control('release-preview');
   assert.equal(pair.state, 'reviewed', JSON.stringify(pair));
   assert.equal((await control('release', pair.reviewRevision)).state, 'released');
-  assert.equal(await readFile(join(vault, target.id), 'utf8'), saved);
-  assert.equal((await list()).version, sha(saved));
+  assert.equal(await readFile(join(vault, target.id), 'utf8'), beforeRelease);
+  assert.equal((await list()).version, sha(beforeRelease));
+  assert.equal((await ownership('status', second.id)).generation, batch.results[0].generation);
+  assert.equal((await ownership('status', third.id)).generation, batch.results[1].generation);
+  await rpc('obsidian', 'remove', { vaultId: source });
+  assert.equal((await ownership('sync', second.id)).reason, 'scope');
+  const inaccessible = await rpc('gtd', 'readNoteActions', third);
+  assert.equal(inaccessible.actions, undefined);
+  await rpc('obsidian', 'connect', { vaultId: source });
+  await waitFor(() => ownership('sync', second.id), result => result.state === 'owned');
+  assert.equal((await list(third.id)).actions[0].text, 'Project delivery 3');
   const evidence = { stockBb: '0.50.1', desktop: desktop.desktop, generatedFiles: synthetic.length, project: target.id,
     generation: active.generation, activationRevision: preview.reviewRevision, releaseRevision: pair.reviewRevision,
-    queuedAdd: action.requestId, queuedFollowup: follow.requestId, savedHash: sha(saved), status: 'released',
+    upgradedFrom: pilotCommit, additionalOwners: batch.results.map((row: any) => ({ path: row.path, generation: row.generation })),
+    heldDuringReview: batchPreview.results[1], interleaved: interleaved.map(({ target, requestId }, index) =>
+      ({ path: target.id, requestId, dependentRequestId: dependent[index].requestId })), savedHash: sha(beforeRelease), status: 'released',
     alternatePath: { duplicateDirect: 'not_saved', movedDirect: 'not_saved', movedInboxZero: 'needs_attention', canonical: 'binding' },
-    adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' } };
-  const logs = await cli('plugin', 'logs', 'gtd', '--lines', '40') + await cli('plugin', 'logs', 'obsidian', '--lines', '40');
+    adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' }, scope: 'disconnected then restored' };
+  const logs = pilotLogs + await cli('plugin', 'logs', 'gtd', '--lines', '40') + await cli('plugin', 'logs', 'obsidian', '--lines', '40');
   await writeFile(join(artifacts, 'plugin.log'), logs, { mode: 0o600 });
   assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
   assert.match(logs, /stage=sync outcome=held reason=binding/);
@@ -225,7 +301,6 @@ try {
   console.log(JSON.stringify(evidence));
   console.log('Evidence: ' + artifacts);
 } finally {
-  if (server.exitCode === null) server.kill('SIGTERM');
-  await stopped;
+  await stopServer();
   await rm(root, { force: true, recursive: true });
 }

@@ -215,6 +215,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     gtdCohortIdentity: vaultDirectoryEvidence,
     vaultDirectoryEvidence,
+    gtdOwnershipScope({ vaultId, root }, context) {
+      gtdOnly(context);
+      return evidence(async () => {
+        try {
+          const grant = await service.ownershipVaultDirectory(vaultId, root, context.experimental_signal);
+          return { state: 'granted' as const,
+            fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex') };
+        } catch (error) {
+          if (error instanceof VaultError && (error.access === 'binding_changed' ||
+              ['not_connected', 'invalid_path'].includes(error.category))) return { state: 'denied' as const };
+          throw error;
+        }
+      }, context);
+    },
     gtdOwnershipEvidence({ vaultId, root, path }, context) {
       gtdOnly(context);
       return evidence(async () => {
