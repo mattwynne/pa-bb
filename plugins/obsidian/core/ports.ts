@@ -72,7 +72,7 @@ export interface VaultFiles {
   desktopCommit?(input: Parameters<VaultFiles['commit']>[0], previous: string, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   desktopTargets?(vaultId: string, revision: number, path: string, links: string[], signal?: AbortSignal): Promise<DesktopLinkTarget[]>;
   desktop?(vaultId: string, revision: number, operation: DesktopLinkOperation, signal?: AbortSignal): Promise<unknown>;
-  vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace): Promise<Inventory>;
+  vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace, catalog?: Promise<Catalog>): Promise<Inventory>;
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
   moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<PathMoveReceipt | null>;

@@ -123,6 +123,38 @@ test('a verified read-only vault keeps its ID, supports guarded search and refus
   assert.ok(f.calls.every(call => !['fileCommit', 'mirrorWriteCheck', 'mirrorDirectory', 'mirrorDirectoryGrant'].includes(call.method)));
 });
 
+test('warm inventory checks one fresh catalog per request and grants on both sides of Desktop', async t => {
+  const f = await fixture(t, 'ready', async root => { await mkdir(join(root, '.obsidian')); }, undefined, 1, undefined, true);
+  const events: string[] = [];
+  t.mock.method(DesktopLinks.prototype, 'run', async (...[_target, operation, check, signal, assertSelected]: Parameters<DesktopLinks['run']>) => {
+    if (operation.kind === 'start') return { kind: 'start' };
+    assert.equal(operation.kind, 'eval');
+    await check('before_command', signal!);
+    assertSelected?.();
+    events.push('desktop');
+    await check('after_close', signal!);
+    assertSelected?.();
+    return { kind: 'eval', value: { notes: [], folders: ['Fixture'], incomplete: false } };
+  });
+  const read = (root = '') => f.harness.behavior.callRpc('vaultInventory', { vaultId: 'one', root, fields: [] },
+    { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } });
+  await read();
+  f.calls.length = 0;
+  events.length = 0;
+  f.controls.beforeStatus = async () => { events.push('status'); };
+  f.controls.onGrant = async () => { events.push('grant'); };
+  for (let request = 0; request < 2; request++) await read();
+  assert.deepEqual(events, ['status', 'grant', 'desktop', 'grant', 'status', 'grant', 'desktop', 'grant']);
+
+  f.state.mirrors[0].filesystem = 'read_only';
+  events.length = 0;
+  const guarded = await read('Fixture') as { incomplete: boolean };
+  assert.equal(guarded.incomplete, true);
+  assert.ok(f.calls.some(({ method }) => method === 'mirrorFindDirectories'));
+  assert.ok(events.includes('status'));
+  assert.ok(!events.includes('grant') && !events.includes('desktop'));
+});
+
 for (const form of ['NFC', 'NFD'] as const) {
   test(`versioned tools save an NFC Desktop path backed by a unique ${form} filename`, async t => {
     const path = 'Café/Résumé.md';

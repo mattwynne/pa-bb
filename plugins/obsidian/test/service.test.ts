@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { Obsidian } from '../core/service.ts';
 import { MarkdownNotes } from '../adapters/markdown-notes.ts';
 import { CatalogFake, FilesFake, MemoryState } from './fakes.ts';
-import { VaultError } from '../core/ports.ts';
+import { VaultError, type VaultFiles } from '../core/ports.ts';
 const gate = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
 async function setup(parser = new MarkdownNotes()) { const catalog = new CatalogFake(); const files = new FilesFake(); const state = new MemoryState(); const logs: string[] = []; const service = new Obsidian(catalog, files, parser, state, randomUUID, Date.now, (stage, category) => logs.push(`${stage} ${category}`)); await service.start(); await service.connect('one'); await service.connect('two'); return { service, catalog, files, state, logs }; }
 test('malformed properties cannot be created or introduced through an append', async () => {
@@ -276,20 +276,27 @@ test('resolve uses suffix candidates after exact vault paths', async () => {
   assert.equal((await resolve('[[Missing]]')).status, 'incomplete');
 });
 
-test('warm Desktop inventory overlaps source status and withholds rows on refusal or revision change', { timeout: 3000 }, async () => {
-  for (const action of ['allow', 'revoke', 'remove'] as const) {
+test('warm inventory shares its fresh catalog and withholds rows on refusal, removal or cancellation', { timeout: 3000 }, async () => {
+  for (const action of ['allow', 'revoke', 'remove', 'cancel'] as const) {
     const { service, files, catalog } = await setup();
     const status = gate();
     const inventoryFinished = gate();
-    const source = async () => { await status.promise; return catalog.snapshot(); };
-    Object.assign(catalog, { desktopSnapshot: source });
+    const cancellation = new AbortController();
+    const fresh = status.promise.then(() => catalog.snapshot());
+    let freshCalls = 0;
+    Object.assign(catalog, { desktopSnapshot: (signal?: AbortSignal) => {
+      assert.equal(signal, cancellation.signal);
+      freshCalls++;
+      return fresh;
+    } });
     const inventory = files.vaultInventory.bind(files);
-    files.vaultInventory = async (...args) => {
-      const result = await inventory(...args);
+    files.vaultInventory = async (...[input, revision, , , catalog]: Parameters<NonNullable<VaultFiles['vaultInventory']>>) => {
+      assert.equal(catalog, fresh);
+      const result = await inventory(input, revision);
       inventoryFinished.resolve();
       return result;
     };
-    const request = service.vaultInventory({ vaultId: 'one', root: '', fields: [] });
+    const request = service.vaultInventory({ vaultId: 'one', root: '', fields: [] }, cancellation.signal);
     const settled = Promise.allSettled([request]);
     await inventoryFinished.promise;
     let released = false;
@@ -298,14 +305,16 @@ test('warm Desktop inventory overlaps source status and withholds rows on refusa
     assert.equal(released, false, 'inventory rows wait for source status');
     if (action === 'revoke') catalog.value.sources[0].local.available = false;
     if (action === 'remove') await service.remove('one');
+    if (action === 'cancel') cancellation.abort();
     status.resolve();
     const [result] = await settled;
+    assert.equal(freshCalls, 1);
     if (action === 'allow') {
       assert.equal(result.status, 'fulfilled');
       assert.ok(result.value.notes.some(row => row.path === 'Launch.md'));
     } else {
       assert.equal(result.status, 'rejected');
-      assert.equal(result.reason.category, action === 'remove' ? 'not_connected' : 'source_unavailable');
+      assert.equal(result.reason.category, action === 'remove' ? 'not_connected' : action === 'cancel' ? 'cancelled' : 'source_unavailable');
     }
   }
 });

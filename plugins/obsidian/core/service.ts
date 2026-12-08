@@ -103,10 +103,11 @@ export class Obsidian {
     });
   }
   private fingerprint(catalog: Catalog) { return JSON.stringify({ compatible: catalog.compatible, sources: catalog.sources.map(s => [s.id, s.local.available, s.local.reason, catalog.filesystem?.[s.id]]) }); }
-  private async source(vaultId: string, desktop?: { signal?: AbortSignal }): Promise<SourceContext> {
+  private async source(vaultId: string, desktop?: { signal?: AbortSignal; catalog?: Promise<Catalog> }): Promise<SourceContext> {
     if (this.stopped || !this.state.vaultIds.includes(vaultId)) throw new VaultError('not_connected', 'Connect this vault in Obsidian settings.');
     const revision = this.state.revision;
-    const catalog = desktop && this.catalog.desktopSnapshot ? await this.catalog.desktopSnapshot(desktop.signal) : await this.catalog.snapshot();
+    const catalog = await (desktop?.catalog ?? (desktop && this.catalog.desktopSnapshot
+      ? this.catalog.desktopSnapshot(desktop.signal) : this.catalog.snapshot()));
     if (!catalog.compatible) {
       if (catalog.setup === 'incompatible') throw new VaultError('incompatible', catalog.nextAction ?? 'Update both plugins for note access v2.');
       throw new VaultError('source_unavailable', catalog.nextAction ?? 'Check iCloud status.', false, 'temporary');
@@ -257,18 +258,23 @@ export class Obsidian {
   async vaultInventory(input: InventoryInput, signal?: AbortSignal, trace?: InventoryTrace) {
     const revision = this.state.revision;
     this.check(input.vaultId, revision);
+    if (signal?.aborted) throw new VaultError('cancelled');
     const readInventory = this.files.vaultInventory?.bind(this.files);
     if (!readInventory) throw new VaultError('desktop_setup');
-    const lookup = () => this.source(input.vaultId, { signal });
+    // Source metadata and the inventory route use the same fresh observation.
+    let catalog: Promise<Catalog> | undefined;
+    const requestCatalog = () => catalog ??= (this.catalog.desktopSnapshot?.(signal)
+      ?? this.catalog.snapshot({ fresh: true, signal }));
+    const lookup = () => this.source(input.vaultId, { signal, catalog: requestCatalog() });
     const sourceLookup = trace ? trace.sourceAccess(lookup) : lookup();
     const inventory = async () => {
       trace?.enter('local_access');
-      const result = await readInventory(input, revision, signal, trace);
+      const result = await readInventory(input, revision, signal, trace, requestCatalog());
       trace?.enter();
       return result;
     };
-    // Once the revision is registered, Desktop's before/after grants authorize
-    // the inventory independently. The status result is also required.
+    // A registered revision keeps Desktop's grants independent of source
+    // confirmation. Return rows only after both checks complete.
     const read = this.confirmedRevision === revision && this.catalog.desktopSnapshot
       ? inventory()
       : sourceLookup.then(inventory);

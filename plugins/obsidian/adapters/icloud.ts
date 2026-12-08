@@ -311,9 +311,9 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return z.object({ revision: z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable() }).strict().parse(value).revision;
   }
 
-  async vaultInventory(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace): Promise<Inventory> {
+  async vaultInventory(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace, freshCatalog?: Promise<Catalog>): Promise<Inventory> {
     trace?.enter('local_access');
-    const catalog = await this.snapshot();
+    const catalog = await (freshCatalog ?? this.snapshot());
     if (usesGuardedFiles(catalog, input.vaultId)) {
       if (trace) trace.path = 'guarded_scan';
       return this.guardedInventory(input, revision, signal, trace);
