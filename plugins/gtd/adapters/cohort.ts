@@ -187,10 +187,13 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     vault.inspect(projectPath, signal, kind, !!projectState().references, destination, createdBindings(), created);
   const checkCreatedBinding = (created: CreatedBinding, signal: AbortSignal) =>
     vault.checkCreatedBinding(projectState().path, created, createdBindings(), signal);
+  const observeCreatedProject = (created: CreatedBinding, signal: AbortSignal) =>
+    vault.observeCreatedProject(projectState().path, created, createdBindings(), signal);
 
   let active = Promise.resolve<unknown>(undefined);
   let closing = false;
   const holds = new Map<string, HoldReason>();
+  const initializationHolds = new Map<string, HoldReason>();
   let pairedHold: { operationId: string; reason: NonNullable<MoveProgress['reason']> } | undefined;
   const currentHold = () => holds.get(project.id) ?? holds.get(parsed.area.id) ?? holds.values().next().value;
   const referenceHeld = () => [...holds.values()].some(reason => reason === 'binding' || reason === 'scope');
@@ -202,10 +205,11 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     active = task.catch(() => {});
     return task;
   }
-  const hold = (error: unknown, kind: ActionTarget['kind'] = 'project', id = project.id) => {
+  const hold = (error: unknown, kind: ActionTarget['kind'] = 'project', id = project.id, ownerHolds = holds) => {
     const reason = error instanceof CohortHold ? error.reason : 'unavailable';
-    if (holds.get(id) !== reason) bb.log.warn(`GTD cohort_sync held ${kind} ${reason}`);
-    holds.set(id, reason);
+    if (ownerHolds.get(id) !== reason)
+      bb.log.warn(`GTD ${ownerHolds === initializationHolds ? 'cohort_owner_init' : 'cohort_sync'} held ${kind} ${reason}`);
+    ownerHolds.set(id, reason);
     return reason;
   };
   function importReferences(state: State, evidence: NonNullable<State['references']>) {
@@ -287,7 +291,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   function makeOwner(kind: ActionTarget['kind'], created?: Creation) {
     const binding = created ?? (kind === 'project' ? parsed.project : parsed.area);
     const owner = { kind, id: binding.id };
-    const ledger = persistence.owner(kind, binding.id);
+    const ledger = persistence.owner(kind, binding.id, created && true);
     const { get, put } = ledger;
     const primaryProject = kind === 'project' && !created;
     const readObservation = (signal: AbortSignal) => inspect(projectState().path, signal, kind, undefined, created);
@@ -319,7 +323,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         const request = 'observation:' + evidence.hash;
         if (kind === 'area') catalog.put('area', parsed.area.id, request, 'obsidian', { title: inventory.area.title });
         if (observed) {
-          const current = catalog.get('project', owner.id);
+          const current = primaryProject ? catalog.get('project', owner.id) : undefined;
           const baseline = baselineProject(state);
           catalog.put('project', owner.id, request, 'obsidian', current && baseline ? observeProject(current, baseline, observed) : observed);
         }
@@ -1023,7 +1027,15 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   }
   const projectOwner = makeOwner('project');
   const areaOwner = parsed.areaActions ? makeOwner('area') : undefined;
-  const createdOwner = (row: Creation) => makeOwner('project', row);
+  const createdOwners = new Map<string, ReturnType<typeof makeOwner>>();
+  function createdOwner(row: Creation) {
+    let owner = createdOwners.get(row.id);
+    if (!owner) {
+      owner = makeOwner('project', row);
+      createdOwners.set(row.id, owner);
+    }
+    return owner;
+  }
   const hasCreatedOwner = (row: Creation) => row.state === 'applied' && persistence.hasCreatedOwner(row.id);
   function ownerFor(target: ActionTarget) {
     const created = searchCreatedProject(target);
@@ -1052,47 +1064,73 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     } catch (error) { return hold(error); }
   }
 
-  async function confirmCreation(row: Creation, signal: AbortSignal, recover: boolean) {
+  function verifyCreationTemplate(row: Creation) {
+    if (row.text !== projectTemplate(row.id, parsed.area.id) ||
+        createHash('sha256').update(row.text).digest('hex') !== row.hash) throw new CohortHold('receipt');
+  }
+
+  async function settleCreation(row: Creation, signal: AbortSignal, recover: boolean) {
+    verifyCreationTemplate(row);
     await vault.identity(signal);
     const readReceipt = () => vault.noteSaveReceipt(row.path, row.operation, signal);
     let receipt = recover ? await readReceipt() : null;
-    if (!receipt && row.state === 'pending') {
+    if (!receipt) {
       const checked = await inspect(projectState().path, signal, 'project', row.path);
       if (checked.destinationOccupied || !checked.folders.includes(posix.dirname(row.path)) ||
           checked.paths.length >= cohortNoteLimit) throw new CohortHold('binding');
       if (await creationReferenceConflict(row.path, signal)) throw new CohortHold('binding');
       const result = await vault.create(row.path, row.operation, row.text, signal, recover);
       if (result.operationId !== row.operation) throw new CohortHold('receipt');
-      if (result.outcome === 'not_saved') {
+      if (!recover && result.outcome === 'not_saved') {
         catalog!.refuseCreation.immediate(row);
         return;
       }
       receipt = await readReceipt();
     }
     if (receipt?.previousHash !== null || receipt.hash !== row.hash) throw new CohortHold('receipt');
-    if (row.state === 'pending' && receipt.outcome === 'not_saved') {
+    if (receipt.outcome === 'not_saved') {
       catalog!.refuseCreation.immediate(row);
       return;
     }
-    if (receipt.outcome !== 'saved_locally_pending_sync' || row.text !== projectTemplate(row.id, parsed.area.id) ||
-        createHash('sha256').update(row.text).digest('hex') !== row.hash) throw new CohortHold('receipt');
-    const owner = createdOwner(row);
-    const checked = await owner.readObservation(signal);
+    if (receipt.outcome !== 'saved_locally_pending_sync') throw new CohortHold('receipt');
     if (await creationReferenceConflict(row.path, signal)) throw new CohortHold('binding');
-    await vault.verifyProjectRevision(row.path, row.id, checked.hash, signal);
+    await checkCreatedBinding(row, signal);
+    const checked = await vault.note(row.path, signal);
+    if (checked.properties.id !== row.id) throw new CohortHold('binding');
+    await vault.identity(signal);
     signal.throwIfAborted();
-    transaction(() => {
-      const empty = app.commands.execute({ kind: 'reconcile', owner: { kind: 'project', id: row.id },
-        requestId: observationRequest(row.id + ':', 0), actions: [] });
-      if (empty.status !== 'unchanged' || !empty.baseline || empty.baseline.length) throw new CohortHold('observation');
-      owner.ledger.put({ path: row.path, observation: 0, roles: [], roleTable: relationshipTable, conversations: [],
-        baseline: { hash: row.hash, actions: empty.baseline, correspondence: { rows: [], legacyUrls: [], snoozedOrder: [] },
-          project: { title: posix.basename(row.path, '.md'), status: 'active', areaIds: [parsed.area.id], deferUntil: null } },
-      });
-      // Older applied creations must pass a complete checked observation before their writers open.
-      if (row.state === 'applied' && !owner.observe(owner.get(), checked)) throw new CohortHold('observation');
-      catalog!.saveCreation({ ...row, state: 'applied' });
-    }).immediate();
+    catalog!.saveCreation({ ...row, state: 'applied' });
+  }
+
+  async function initializeCreatedOwner(row: Creation, signal: AbortSignal) {
+    // Both earlier and current applied rows attest to the exact creation save.
+    verifyCreationTemplate(row);
+    if (persistence.hasCreatedWriterEvidence(row.id) || persistence.hasUnassignedRequests())
+      throw new CohortHold('receipt');
+    try {
+      if (await creationReferenceConflict(row.path, signal)) throw new CohortHold('binding');
+      const owner = createdOwner(row);
+      const checked = await owner.readObservation(signal);
+      await vault.verifyProjectRevision(row.path, row.id, checked.hash, signal);
+      signal.throwIfAborted();
+      transaction(() => {
+        const empty = app.commands.execute({ kind: 'reconcile', owner: { kind: 'project', id: row.id },
+          requestId: observationRequest(row.id + ':', 0), actions: [] });
+        if (empty.status !== 'unchanged' || !empty.baseline || empty.baseline.length) throw new CohortHold('observation');
+        const initial: State = { path: row.path, observation: 0, roles: [], roleTable: relationshipTable, conversations: [],
+          baseline: { hash: row.hash, actions: empty.baseline, correspondence: { rows: [], legacyUrls: [], snoozedOrder: [] },
+            project: { title: posix.basename(row.path, '.md'), status: 'active', areaIds: [parsed.area.id], deferUntil: null } },
+        };
+        if (!owner.observe(initial, checked)) throw new CohortHold('observation');
+      }).immediate();
+      initializationHolds.delete(row.id);
+    } catch (error) {
+      hold(error, 'project', row.id, initializationHolds);
+      const checked = await observeCreatedProject(row, signal);
+      signal.throwIfAborted();
+      catalog!.put('project', row.id, 'observation:' + checked.hash, 'obsidian', checked.values);
+    }
+    holds.delete(row.id);
   }
 
   async function creationReferenceConflict(path: string, signal: AbortSignal) {
@@ -1118,12 +1156,15 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     let auxiliaryHold = bioHold;
     for (const creation of liveCreations()) {
       try {
-        if (!hasCreatedOwner(creation)) await confirmCreation(creation, signal, true);
-        const row = catalog!.creation(creation.operation)!;
-        if (hasCreatedOwner(row)) {
-          const synced = await createdOwner(row).trySync(signal);
+        if (hasCreatedOwner(creation)) {
+          const synced = await createdOwner(creation).trySync(signal);
           if (synced !== 'ready') auxiliaryHold ??= synced;
-        } else holds.delete(row.id);
+        } else {
+          if (creation.state === 'pending') await settleCreation(creation, signal, true);
+          const row = catalog!.creation(creation.operation)!;
+          if (row.state === 'applied') await initializeCreatedOwner(row, signal);
+          else holds.delete(row.id);
+        }
       } catch (error) {
         const reason = hold(error, 'project', creation.id);
         auxiliaryHold ??= reason;
@@ -1297,9 +1338,9 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
 
   const deliveryPending = () => persistence.pending() || pendingBios().length > 0 || hasPendingCreation();
   function cohortEvidenceHeld() {
-    return deliveryPending() || [projectState(), areaOwner?.get()].some(state =>
+    return deliveryPending() || persistence.hasUnassignedRequests() || [projectState(), areaOwner?.get()].some(state =>
       !!(state?.move || state?.attempt || state?.heldHash)) || liveCreations().some(row => {
-      if (!hasCreatedOwner(row)) return true;
+      if (!hasCreatedOwner(row)) return persistence.hasCreatedWriterEvidence(row.id);
       const state = createdOwner(row).get();
       return !state.baseline || !!(state.move || state.attempt || state.heldHash);
     });
@@ -1321,23 +1362,35 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     const creations = liveCreations();
     const createdProjects: NonNullable<RecoveryEvidence['createdProjects']> = [];
     for (const row of creations) {
-      const state = await check('created_project', () => hasCreatedOwner(row)
-        ? createdOwner(row).inspectRecovery(signal, mode)
-        : Promise.resolve(row.state === 'pending' ? 'creation_pending' : 'creation_evidence_held'));
+      const state = await check('created_project', async () => {
+        if (row.state === 'pending') return 'creation_pending';
+        if (hasCreatedOwner(row)) return createdOwner(row).inspectRecovery(signal, mode);
+        if (persistence.hasCreatedWriterEvidence(row.id) || persistence.hasUnassignedRequests()) return 'creation_evidence_held';
+        verifyCreationTemplate(row);
+        const checked = await observeCreatedProject(row, signal);
+        return checked.hash === row.hash && isDeepStrictEqual(checked.values, catalog!.get('project', row.id))
+          ? 'creation_revision_match' : 'newer_or_unconfirmed_revision';
+      });
       createdProjects.push({ id: row.id, state });
     }
     const vaultState = await check('vault', async () => {
       const current = projectState();
       if (current.move || pendingBios().length || hasPendingCreation()) return 'catalog_evidence_held';
-      for (const row of creations) {
-        if (!hasCreatedOwner(row)) return 'catalog_evidence_held';
+      for (const [index, row] of creations.entries()) {
+        if (!hasCreatedOwner(row)) {
+          const { state } = createdProjects[index];
+          if (state !== 'creation_revision_match')
+            return state === 'creation_evidence_held' ? 'catalog_evidence_held' : state;
+          continue;
+        }
         const owner = createdOwner(row);
         const checked = await owner.readObservation(signal);
         if (checked.hash !== owner.get().baseline?.hash) return 'newer_or_unconfirmed_revision';
         if (!isDeepStrictEqual(checked.references.revisions, current.references?.revisions)) return 'observation_changed';
       }
-      const projectNote = await inspect(current.path, signal);
-      const areaNote = await inspect(current.path, signal, 'area');
+      const [projectNote, areaNote] = await Promise.all([
+        inspect(current.path, signal), inspect(current.path, signal, 'area'),
+      ]);
       if (projectNote.hash !== areaNote.projectHash || projectNote.areaHash !== areaNote.hash ||
           !isDeepStrictEqual(projectNote.references.revisions, areaNote.references.revisions))
         return 'observation_changed';
@@ -1356,12 +1409,12 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (!catalog || ![parsed.area.id, parsed.area.path].includes(area) || !isActive()) return { state: 'blocked' };
       const path = posix.join(projectFolder, title + '.md');
       let row = catalog.creation(operationId);
+      if (row && row.path !== path) return { state: 'blocked' };
       try {
-        await vault.identity(signal);
         if (row) {
-          if (row.path !== path) return { state: 'blocked' };
-          if (row.state === 'pending') await confirmCreation(row, signal, true);
+          if (row.state === 'pending') await settleCreation(row, signal, true);
         } else {
+          await vault.identity(signal);
           const reserved = [project.path, project.renameTo, projectState().path, ...(projectState().aliases ?? []),
             ...liveCreations().map(row => row.path)];
           if (reserved.some(value => pathKey(value) === pathKey(path))) return { state: 'exists' };
@@ -1379,14 +1432,16 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
             catalog.put('project', id, 'create:' + operationId, 'gtd', { title, status: 'active', areaIds: [parsed.area.id], deferUntil: null });
             catalog.saveCreation(creation);
           }).immediate();
-          await confirmCreation(creation, signal, false);
+          await settleCreation(creation, signal, false);
         }
-        const state = catalog.creation(operationId)?.state;
-        return state === 'applied' ? { state: 'created', id: path } : state === 'refused' ? { state: 'blocked' } : { state: 'uncertain' };
+        const settled = catalog.creation(operationId)!;
+        if (settled.state === 'applied' && !hasCreatedOwner(settled)) await initializeCreatedOwner(settled, signal);
+        else if (settled.state === 'refused') holds.delete(settled.id);
       } catch (error) {
-        hold(error);
-        return { state: catalog.creation(operationId) ? 'uncertain' : 'blocked' };
+        hold(error, 'project', row?.id);
       }
+      const state = catalog.creation(operationId)?.state;
+      return state === 'applied' ? { state: 'created', id: path } : state === 'pending' ? { state: 'uncertain' } : { state: 'blocked' };
     }),
     updateProject: (id, edit, signal, standaloneOnly) => serialize(() => updateProject(id, edit, signal, undefined, standaloneOnly)),
     prepareProject: (id, command, expectedHash, signal) => serialize(async () => {
@@ -1654,6 +1709,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     checkResumable: signal => serialize(async () => {
       const evidence = await inspectRecovery(signal, 'resume');
       if (evidence.project === 'settled' && evidence.area === 'settled' &&
+          evidence.createdProjects?.every(({ state }) => state === 'settled' || state === 'creation_revision_match') !== false &&
           evidence.vault === 'checkpoint_revisions_match' && !cohortEvidenceHeld()) return { ready: true };
       return { ready: false, evidence };
     }),

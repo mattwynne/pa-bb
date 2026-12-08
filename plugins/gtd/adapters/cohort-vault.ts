@@ -242,6 +242,10 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       throw new CohortHold('binding');
     return { inventory, unique, foundPaths };
   }
+  async function checkCreatedBinding(current: string, created: CreatedBinding, extraProjects: ReadonlyMap<string, string>, signal: AbortSignal) {
+    const { unique } = await inventoryEvidence(current, signal, extraProjects);
+    if (!unique(created.id, created.path)) throw new CohortHold('binding');
+  }
   const inspect = async (current: string, signal: AbortSignal, kind: ActionTarget['kind'] = 'project',
     referenceBaseline = false, destination = m.project.renameTo, extraProjects: ReadonlyMap<string, string> = new Map(),
     created?: CreatedBinding) => {
@@ -289,9 +293,11 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     if (owner.properties.id !== binding.id) throw new CohortHold('binding');
     let roleTable: string | undefined;
     if (m.people) {
-      const section = z.object({ hash, text: z.string().max(16000) }).parse(
-        await rpc('readNoteSection', { vaultId: m.vaultId, path, heading: relationshipsHeading }, signal));
-      if (section.hash !== owner.hash) throw new CohortHold('observation');
+      const section = created
+        ? await note(path, signal, { requiredSection: relationshipsHeading }).then(proof => ({ hash: proof.hash, text: proof.section }))
+        : z.object({ hash, text: z.string().max(16000) }).parse(
+          await rpc('readNoteSection', { vaultId: m.vaultId, path, heading: relationshipsHeading }, signal));
+      if (section.hash !== owner.hash || section.text === undefined) throw new CohortHold('observation');
       roleTable = section.text;
       readRoleTable(roleTable);
     }
@@ -354,9 +360,13 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       return z.strictObject({ outcome: sectionSaveResult.shape.outcome, hash, previousHash: hash.nullable() }).nullable()
         .parse(await rpc('noteSaveReceipt', { vaultId: m.vaultId, path, operationId }, signal));
     },
-    async checkCreatedBinding(current: string, created: CreatedBinding, extraProjects: ReadonlyMap<string, string>, signal: AbortSignal) {
-      const { unique } = await inventoryEvidence(current, signal, extraProjects);
-      if (!unique(created.id, created.path)) throw new CohortHold('binding');
+    checkCreatedBinding,
+    async observeCreatedProject(current: string, created: CreatedBinding, extraProjects: ReadonlyMap<string, string>, signal: AbortSignal) {
+      await checkCreatedBinding(current, created, extraProjects, signal);
+      const checked = await note(created.path, signal);
+      if (checked.properties.id !== created.id) throw new CohortHold('binding');
+      await identity(signal);
+      return { hash: checked.hash, values: projectValues(created.path, checked.properties) };
     },
     async create(path: string, operationId: string, text: string, signal: AbortSignal, replay = false) {
       return z.object({ operationId: z.uuid(), outcome: sectionSaveResult.shape.outcome,

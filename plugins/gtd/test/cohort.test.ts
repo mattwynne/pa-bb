@@ -293,7 +293,8 @@ async function fixture(t: TestContext, options: {
           const receipt = receipts.get(input.operationId);
           const required = input.requiredSection && section(text, input.requiredSection);
           if (input.requiredSection && !required) throw new Error('missing section');
-          return { hash: previousHash, properties: properties(text),
+          return { hash: input.requiredSection === 'relationships' && input.path === controls.mixedSectionPath
+              ? hash('mixed section revision') : previousHash, properties: properties(text),
             receipt: receipt && receipt.path === input.path ? receipt.outcome ?? 'saved_locally_pending_sync' : null,
             ...(receipt && receipt.path === input.path && { receiptHash: receipt.receiptHash, receiptPreviousHash: receipt.receiptPreviousHash }),
             ...(required && { section: required.text }),
@@ -866,16 +867,21 @@ test('created-owner writers hold pending, refused and ambiguous bindings without
   assert.equal(f.attempts.length, writes + 1);
 });
 
-function usePreSliceLedger(f: Awaited<ReturnType<typeof fixture>>) {
+function usePreSliceLedger(f: Awaited<ReturnType<typeof fixture>>, createdIds: string[] = []) {
   f.db.exec(`
     DROP TABLE gtd_cohort_owner_state;
     DROP INDEX gtd_cohort_pending_owner;
     ALTER TABLE gtd_cohort_requests DROP COLUMN owner_id;
     CREATE UNIQUE INDEX gtd_cohort_pending_owner ON gtd_cohort_requests(owner_kind) WHERE state = 'pending';
   `);
+  for (const id of createdIds) {
+    f.db.prepare('DELETE FROM gtd_action_owners WHERE id = ?').run(id);
+    f.db.prepare('DELETE FROM gtd_action_requests WHERE owner_id = ?').run(id);
+    f.db.prepare('DELETE FROM gtd_cohort_values WHERE id = ?').run(id);
+  }
 }
 
-test('a pre-slice ledger keeps exact requests and opens historical creations only with checked evidence', async t => {
+test('a pre-slice ledger opens checked historical creations after their receipts expire', async t => {
   const f = await fixture(t, fullCohort);
   const { first, second, firstPath, secondPath } = await createTwoProjects(f);
   const approved = { requestId: randomUUID(), target, text: 'Previously approved' };
@@ -887,22 +893,64 @@ test('a pre-slice ledger keeps exact requests and opens historical creations onl
   })).outcome, 'saved_locally_pending_sync');
   const read = () => f.db.prepare('SELECT id, digest, state, action_id, effect, save_id, owner_kind FROM gtd_cohort_requests ORDER BY rowid').all();
   const oldRows = read();
-  usePreSliceLedger(f);
-  f.db.prepare('DELETE FROM gtd_action_owners WHERE id IN (?, ?)').run(first.id, second.id);
-  f.db.prepare('DELETE FROM gtd_action_requests WHERE owner_id IN (?, ?)').run(first.id, second.id);
-  f.db.prepare('DELETE FROM gtd_cohort_values WHERE id IN (?, ?)').run(first.id, second.id);
-  const oldReceipt = f.attempts.find(row => row.method === 'createNote' && row.input.path === secondPath)!.input.operationId;
-  f.receipts.delete(oldReceipt);
+  usePreSliceLedger(f, [first.id, second.id]);
+  for (const { input } of f.attempts.filter(row => row.method === 'createNote')) f.receipts.delete(input.operationId);
   f.notes.set(firstPath, section(f.notes.get(firstPath)!, 'TODO')!.replace('- [ ] Observed after creation'));
+  const secondTemplate = f.notes.get(secondPath)!;
+  f.notes.set(secondPath, secondTemplate.replace(`area: ${areaId}\n`, '').replace('## relationships', '## Notes'));
   const writes = f.attempts.length;
   await f.open();
   assert.deepEqual(read(), oldRows);
   assert.deepEqual(f.db.prepare('SELECT owner_id FROM gtd_cohort_requests ORDER BY rowid').all(), [{ owner_id: projectId }, { owner_id: areaId }]);
   assert.equal(await f.rpc('mutationOutcome', { requestId: approved.requestId }, f.inbox), 'applied');
-  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  f.calls.length = 0;
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'ready');
+  assert.ok(!f.calls.includes('noteSaveReceipt'));
   assert.equal((await f.tool('gtd_list_actions', first)).actions[0].text, 'Observed after creation');
+  const inventory = await f.tool('gtd_list_projects', {});
+  assert.equal(inventory.coverage, 'complete');
+  assert.equal(inventory.projects.find((row: { id: string }) => row.id === secondPath).areaId, undefined);
   assert.equal(await f.rpc('addAction', { requestId: randomUUID(), target: second, text: 'Held until proof' }, f.inbox), 'rejected');
+  await assert.rejects(f.rpc('readRelationships', second), /Could not load relationships/);
+  await assert.rejects(f.rpc('readCorrespondence', { source: second.source, id: second.id }));
   assert.equal(f.attempts.length, writes);
+  assert.equal((await f.tool('gtd_add_action', { ...first, text: 'First Project stays writable' })).outcome, 'saved_locally_pending_sync');
+  f.notes.set(secondPath, secondTemplate);
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'ready');
+  assert.equal((await f.tool('gtd_list_projects', {})).projects.find((row: { id: string }) => row.id === secondPath).areaId, area);
+  assert.equal((await f.tool('gtd_add_action', { ...second, text: 'Second Project now writable' })).outcome, 'saved_locally_pending_sync');
+});
+
+test('a confirmed creation survives an intervening edit or invalid writer observation', async t => {
+  const f = await fixture(t, fullCohort);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const source = target.source;
+  const input = { source, id: area, name: 'Edited after creation', operationId: noteOperationId() };
+  const path = 'Life/Projects/Edited after creation.md';
+  f.controls.afterSave = () => {
+    f.notes.set(path, section(f.notes.get(path)!, 'TODO')!.replace('- [ ] Added by hand'));
+    f.controls.mixedSectionPath = path;
+  };
+  const created = { state: 'created', id: path };
+  assert.deepEqual(await f.rpc('createProject', input), created);
+  f.controls.afterSave = undefined;
+  const newProject = { kind: 'project', source, id: properties(f.notes.get(path)!).id };
+  assert.equal(f.count('gtd_cohort_owner_state'), 0);
+  assert.equal((await f.cli('cohort', 'sync')).value.pending, false);
+  assert.equal((await f.tool('gtd_add_action', { ...newProject, text: 'Held' })).outcome, 'not_saved');
+  const edited = f.notes.get(path)!;
+  f.controls.mixedSectionPath = undefined;
+  f.notes.set(path, section(edited, 'relationships')!.replace('Invalid table'));
+  f.receipts.delete(input.operationId);
+  await f.open();
+  assert.deepEqual(await f.rpc('createProject', input), created);
+  assert.equal(f.count('gtd_cohort_owner_state'), 0);
+  assert.equal(f.attempts.length, 1);
+  f.notes.set(path, edited);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal((await f.tool('gtd_list_actions', newProject)).actions[0].text, 'Added by hand');
+  assert.equal((await f.tool('gtd_add_action', { ...newProject, text: 'Added by GTD' })).outcome, 'saved_locally_pending_sync');
+  assert.equal(f.attempts.filter(row => row.method === 'createNote').length, 1);
 });
 
 test('a sealed pre-slice ledger retains its digest until normal authority reopens', async t => {
@@ -911,8 +959,14 @@ test('a sealed pre-slice ledger retains its digest until normal authority reopen
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
   const operationId = noteOperationId();
   assert.equal((await f.tool('gtd_add_action', { ...target, operationId, text: 'Existing action' })).outcome, 'saved_locally_pending_sync');
+  const creation = { source: target.source, id: area, name: 'Old catalog Project', operationId: noteOperationId() };
+  const created = await f.rpc('createProject', creation) as { state: string; id: string };
+  assert.equal(created.state, 'created');
+  const template = f.notes.get(created.id)!;
+  const stableId = properties(template).id;
+  f.receipts.delete(creation.operationId);
   assert.equal((await f.cli('cohort', 'seal')).code, 0);
-  usePreSliceLedger(f);
+  usePreSliceLedger(f, [stableId]);
   await f.open();
   const final = (await f.cli('cohort', 'final-backup')).value;
   assert.equal(final.resume, 'candidate');
@@ -920,11 +974,46 @@ test('a sealed pre-slice ledger retains its digest until normal authority reopen
   await copyFile(final.path, successor);
   await f.restore(successor);
   assert.equal(f.db.prepare("SELECT name FROM pragma_table_info('gtd_cohort_requests') WHERE name = 'owner_id'").get(), undefined);
-  assert.equal((await f.cli('cohort', 'resume', '--original', original)).value.state, 'reload_required');
+  const resume = () => f.cli('cohort', 'resume', '--original', original);
+  f.notes.set(created.id, template + '\n## Notes\n\nLater edit.\n');
+  assert.equal((await resume()).value.vault, 'newer_or_unconfirmed_revision');
+  f.notes.set(created.id, template.replace(stableId, 'project-' + randomUUID()));
+  assert.equal((await resume()).value.vault, 'binding');
+  f.notes.set(created.id, template);
+  assert.deepEqual((await f.cli('cohort', 'recover')).value.createdProjects, [{ id: stableId, state: 'creation_revision_match' }]);
+  assert.equal((await resume()).value.state, 'reload_required');
   await f.open();
   assert.equal(f.db.prepare<[string], { owner_id: string }>('SELECT owner_id FROM gtd_cohort_requests WHERE id = ?')
     .get(operationId)?.owner_id, projectId);
   assert.equal((await f.tool('gtd_inspect_action_save', { operationId })).status, 'confirmed_local_save');
+  assert.equal(f.count('gtd_cohort_owner_state'), 0);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal(f.count('gtd_cohort_owner_state'), 1);
+  assert.equal(f.attempts.filter(row => row.method === 'createNote').length, 1);
+});
+
+test('normal reopen repairs unambiguous empty owner keys and refuses ambiguous Project keys', async t => {
+  const f = await fixture(t, fullCohort);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const primaryOp = noteOperationId(), areaOp = noteOperationId(), createdOp = noteOperationId();
+  assert.equal((await f.tool('gtd_add_action', { ...target, operationId: primaryOp, text: 'Primary action' })).outcome, 'saved_locally_pending_sync');
+  assert.equal((await f.tool('gtd_add_action', { ...target, kind: 'area', id: area, operationId: areaOp, text: 'Area action' })).outcome,
+    'saved_locally_pending_sync');
+  const blank = (id: string) => f.db.prepare("UPDATE gtd_cohort_requests SET owner_id = '' WHERE id = ?").run(id);
+  const key = (id: string) => f.db.prepare('SELECT owner_id FROM gtd_cohort_requests WHERE id = ?').pluck().get(id);
+  blank(primaryOp);
+  blank(areaOp);
+  await f.open();
+  assert.deepEqual([key(primaryOp), key(areaOp)], [projectId, areaId]);
+  const { first } = await createTwoProjects(f);
+  assert.equal((await f.tool('gtd_add_action', { ...first, operationId: createdOp, text: 'Created Project action' })).outcome,
+    'saved_locally_pending_sync');
+  blank(areaOp);
+  await f.open();
+  assert.deepEqual([key(primaryOp), key(areaOp), key(createdOp)], [projectId, areaId, first.id]);
+  blank(createdOp);
+  await assert.rejects(f.open(), /ambiguous owner keys/);
+  assert.deepEqual([key(primaryOp), key(areaOp), key(createdOp)], [projectId, areaId, '']);
 });
 
 test('a ledger from before Area authority retains its original Project save', async t => {

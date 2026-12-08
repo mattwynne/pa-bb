@@ -636,7 +636,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const readRelationships = async (input: ActionTarget, signal: AbortSignal) => {
     try {
-      if (cohort?.route(input, 'roles') === 'owned') return await cohort.readRelationships(input, signal);
+      const route = cohort?.route(input, 'roles');
+      if (route === 'fenced') throw new GtdError('invalid_source');
+      if (route === 'owned') return await cohort!.readRelationships(input, signal);
       const { hash, table, backend } = await relationshipData(input, signal);
       if (!table) {
         diagnose('relationships_read', 'invalid_section');
