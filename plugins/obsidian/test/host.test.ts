@@ -78,14 +78,39 @@ test('plugin note commands allocate their own operation ID and reconcile a lost 
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test('an old note-change ticket with unknown vault still holds directory evidence', async () => {
+test('both GTD directory evidence aliases retain authorization, cancellation and old note-change tickets', async () => {
   const host = createFakePluginHost({ pluginId: 'obsidian' });
   const db = host.bb.storage.database();
   db.exec(`CREATE TABLE note_change_requests (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL,
     operation_id TEXT NOT NULL, outcome TEXT);
     INSERT INTO note_change_requests VALUES ('old', 'digest', 'operation', NULL)`);
   try {
-    await plugin(host.bb, { catalog: new CatalogFake(), files: new FilesFake(), repository: new MemoryState() });
+    const catalog = new CatalogFake();
+    catalog.value.filesystem = { one: 'ready' };
+    const signals: AbortSignal[] = [];
+    const files = Object.assign(new FilesFake(), {
+      async backupVaultDirectory(_id: string, _revision: number, _root: string, signal: AbortSignal) {
+        signals.push(signal);
+        return { directory: '/synthetic', rootDev: '10', rootIno: '20' };
+      },
+    });
+    await plugin(host.bb, { catalog, files, repository: new MemoryState() });
+    const call = host.harness.behavior.callRpc;
+    await call('connect', { vaultId: 'one' });
+    const input = { vaultId: 'one', root: '' };
+    const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+    const result = { fingerprint: hash(JSON.stringify(['one', '', '10', '20'])), legacyPending: true };
+    for (const method of ['gtdCohortIdentity', 'vaultDirectoryEvidence']) {
+      await assert.rejects(call(method, input), { code: 'forbidden' });
+      await assert.rejects(call(method, input, { experimental_caller: { kind: 'plugin', pluginId: 'icloud' } }), { code: 'forbidden' });
+      await assert.rejects(call(method, { ...input, extra: 'forged' }, gtd));
+      const controller = new AbortController();
+      assert.deepEqual(await call(method, input, { ...gtd, signal: controller.signal }), result);
+      assert.equal(signals.at(-1)?.aborted, false);
+      controller.abort();
+      assert.equal(signals.at(-1)?.aborted, true);
+    }
+    assert.equal(signals.length, 2);
     assert.equal(pendingNoteChanges(db, 'one'), true);
     assert.equal(pendingNoteChanges(db, 'two'), true);
     assert.deepEqual(db.prepare('SELECT operation_id, outcome FROM note_change_requests').get(),

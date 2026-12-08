@@ -104,15 +104,17 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
   for (const folder of [local, baseline, join(remote, 'Life/Projects'), join(remote, 'Life/.obsidian')])
     await mkdir(folder, { recursive: true });
   await writeFile(join(remote, 'Life/.obsidian/app.json'), '{}');
-  await writeFile(join(remote, project.id), note);
   if (generated) {
     for (const [path, body] of Object.entries(generated)) {
       await mkdir(dirname(join(remote, path)), { recursive: true });
       await writeFile(join(remote, path), body);
     }
-  } else if (areaId) {
-    await mkdir(dirname(join(remote, areaId)), { recursive: true });
-    await writeFile(join(remote, areaId), '# Synthetic Area\n');
+  } else {
+    await writeFile(join(remote, project.id), note);
+    if (areaId) {
+      await mkdir(dirname(join(remote, areaId)), { recursive: true });
+      await writeFile(join(remote, areaId), '# Synthetic Area\n');
+    }
   }
   const initial = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY);
   try {

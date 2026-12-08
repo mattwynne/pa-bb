@@ -1,4 +1,4 @@
-import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
+import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi, type ExperimentalPluginRpcHandlersWithContext } from '@get-bb/plugin-sdk';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { ManagedDesktop } from './adapters/desktop-install.ts';
@@ -40,13 +40,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   const service: Obsidian = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
   const admission = new Admission();
   const applyNoteChange = noteChanges(bb, service);
-  const vaultDirectoryEvidence = async (vaultId: string, root: string, signal?: AbortSignal) => {
-    const grant = await service.backupVaultDirectory(vaultId, root, signal);
-    return {
-      fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'),
-      legacyPending: pendingNoteChanges(bb.storage.database(), vaultId),
-    };
-  };
   // The disposable cohort holds conflicts for explicit resolution.
   let disposableMirror: string | undefined;
   const cohort = process.env.PA_GTD_DISPOSABLE_COHORT;
@@ -89,6 +82,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request this vault operation.' });
   };
+  const vaultDirectoryEvidence: ExperimentalPluginRpcHandlersWithContext<typeof rpcContract>['vaultDirectoryEvidence'] =
+    ({ vaultId, root }, context) => {
+      gtdOnly(context);
+      return evidence(async () => {
+        const grant = await service.backupVaultDirectory(vaultId, root, context.experimental_signal);
+        return {
+          fingerprint: createHash('sha256').update(JSON.stringify([vaultId, root, grant.rootDev, grant.rootIno])).digest('hex'),
+          legacyPending: pendingNoteChanges(bb.storage.database(), vaultId),
+        };
+      }, context);
+    };
   const inboxZeroOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
     if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
       throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request this vault operation.' });
@@ -194,14 +198,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       gtdOnly(context);
       return evidence(() => service.previewCorrespondencePatch(input, context.experimental_signal), context);
     },
-    gtdCohortIdentity({ vaultId, root }, context) {
-      gtdOnly(context);
-      return evidence(() => vaultDirectoryEvidence(vaultId, root, context.experimental_signal), context);
-    },
-    vaultDirectoryEvidence({ vaultId, root }, context) {
-      gtdOnly(context);
-      return evidence(() => vaultDirectoryEvidence(vaultId, root, context.experimental_signal), context);
-    },
+    gtdCohortIdentity: vaultDirectoryEvidence,
+    vaultDirectoryEvidence,
     inboxZeroReadNote(input, context) {
       inboxZeroOnly(context);
       return evidence(() => service.inboxZeroReadNote(input, context.experimental_signal), context);

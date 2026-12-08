@@ -95,6 +95,10 @@ const actionSaveReceipt = z.strictObject({
 });
 const sectionLinks = z.object({ links: z.array(z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048),
       returnDate: linkReturnDate.optional() })).max(40), incomplete: z.boolean() }).strict();
+const vaultDirectoryEvidence = {
+  input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
+  output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
+};
 export const rpcContract = defineRpcContract({
   applyNoteChange: {
     input: z.strictObject({ requestId: z.uuid(), change: noteChange }),
@@ -146,14 +150,8 @@ export const rpcContract = defineRpcContract({
     input: correspondencePatch,
     output: z.object({ hash, sections: z.array(sectionLinks).length(correspondenceHeadings.length) }).strict(),
   },
-  gtdCohortIdentity: {
-    input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
-    output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
-  },
-  vaultDirectoryEvidence: {
-    input: vault.extend({ root: z.union([z.literal(''), consumerFolder]) }),
-    output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
-  },
+  gtdCohortIdentity: vaultDirectoryEvidence,
+  vaultDirectoryEvidence,
   inboxZeroReadNote: {
     input: noteInput,
     output: z.object({ hash, text: z.string().max(64000), properties: z.record(z.string(), z.unknown()),
