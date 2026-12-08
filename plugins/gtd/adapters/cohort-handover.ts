@@ -27,7 +27,7 @@ export class HandoverHold extends Error {
   }
 }
 
-function fileIdentity(path: string) {
+export function fileIdentity(path: string) {
   if (!isAbsolute(path)) throw new HandoverHold('file_identity');
   const info = statSync(path, { bigint: true, throwIfNoEntry: false });
   if (!info?.isFile() || info.nlink !== 1n) throw new HandoverHold('file_identity');
@@ -49,7 +49,7 @@ function writeHandover(db: Database, schema: Schema, state: Handover) {
 // Phase 5 builds before the handover read only this marker. Keep it on
 // both sides, including after promotion. Only the current code may reopen
 // the file that claimed the seal.
-function legacyRecoveryId(db: Database, schema: Schema = 'main') {
+export function legacyRecoveryId(db: Database, schema: Schema = 'main') {
   if (!db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = 'gtd_cohort_recovery'`).get())
     return;
   const row = db.prepare<[], { generation: string }>(`SELECT generation FROM ${schema}.gtd_cohort_recovery WHERE singleton = 1`).get();
@@ -140,13 +140,13 @@ export function unsealCohort(db: Database, seal: Sealed) {
 
 // Hash logical SQLite contents under a snapshot/lock. Page layout, WAL state
 // and checkpointing can differ even when the database contents agree.
-function snapshotDigest(db: Database, schema: Schema) {
+export function snapshotDigest(db: Database, schema: Schema, receiptTable = '') {
   const hash = createHash('sha256');
   const append = (value: unknown) => hash.update(JSON.stringify(value) + '\n');
   append([db.pragma(`${schema}.user_version`, { simple: true }), db.pragma(`${schema}.application_id`, { simple: true })]);
-  const objects = db.prepare<[], { type: string; name: string; sql: string | null }>(`
+  const objects = db.prepare<[string], { type: string; name: string; sql: string | null }>(`
     SELECT type, name, sql FROM ${schema}.sqlite_schema
-    WHERE tbl_name NOT IN ('gtd_cohort_handover', 'gtd_cohort_recovery') ORDER BY type, name`).all();
+    WHERE tbl_name NOT IN ('gtd_cohort_handover', 'gtd_cohort_recovery', ?) ORDER BY type, name`).all(receiptTable);
   for (const object of objects) {
     append(object);
     if (object.type !== 'table') continue;
@@ -204,35 +204,32 @@ async function syncPath(path: string) {
   finally { await handle.close(); }
 }
 
-export async function backupCohort(db: Database, handover?: { seal: Sealed; scope: string; cohortEvidenceHeld: () => boolean }) {
+export async function publishFencedBackup<T>(db: Database, options: {
+  prefix: 'cohort-backup-' | 'ownership-inspection-';
+  filename: 'final.db' | 'recovery.db' | 'inspection.db';
+  markCopy: (recoveryId: string) => T;
+  checkSource?: () => void;
+}) {
   if (!isAbsolute(db.name)) throw new Error('GTD backup requires a file-backed plugin database.');
-  if (handover && fileIdentity(db.name) !== handover.seal.sourceFile) throw new HandoverHold('file_identity');
   const parent = dirname(db.name);
-  const directory = await mkdtemp(join(parent, 'cohort-backup-'));
+  const directory = await mkdtemp(join(parent, options.prefix));
   const staging = join(directory, 'staging.db');
-  const path = join(directory, handover ? 'final.db' : 'recovery.db');
+  const path = join(directory, options.filename);
   const id = randomUUID();
   try {
+    options.checkSource?.();
     await db.backup(staging);
     await chmod(staging, 0o600);
     db.prepare('ATTACH DATABASE ? AS gtd_recovery_copy').run(staging);
     let status;
     try {
+      // Publish one self-contained file, including the copy's committed markers.
+      if (db.pragma('gtd_recovery_copy.journal_mode = DELETE', { simple: true }) !== 'delete')
+        throw new Error('GTD backup could not close the copy journal.');
+      db.pragma('gtd_recovery_copy.synchronous = FULL');
       status = db.transaction(() => {
         writeLegacyRecoveryId(db, 'gtd_recovery_copy', id);
-        if (handover) {
-          const sourceFile = fileIdentity(db.name);
-          const current = sealedSource(db, 'main', sourceFile, handover.seal.sealId);
-          const copied = sealedSource(db, 'gtd_recovery_copy', sourceFile, current.sealId);
-          if (current.claim || copied.claim) throw new HandoverHold('already_claimed');
-          if (unsettledAdmissions(db, 'gtd_recovery_copy', handover.scope)) throw new HandoverHold('legacy_pending');
-          writeHandover(db, 'gtd_recovery_copy', { role: 'final', sealId: current.sealId, sourceFile: current.sourceFile,
-            recoveryId: id, digest: snapshotDigest(db, 'gtd_recovery_copy'), resumedFile: null });
-          if (handover.cohortEvidenceHeld()) return { resume: 'held', reason: 'cohort_evidence_held' } as const;
-          if (unsettledAdmissions(db, 'gtd_recovery_copy')) return { resume: 'held', reason: 'admission_pending' } as const;
-          return { resume: 'candidate' } as const;
-        }
-        db.exec('DROP TABLE IF EXISTS gtd_recovery_copy.gtd_cohort_handover');
+        return options.markCopy(id);
       }).immediate();
       if (db.pragma('gtd_recovery_copy.integrity_check', { simple: true }) !== 'ok')
         throw new Error('GTD recovery copy failed its integrity check.');
@@ -240,6 +237,7 @@ export async function backupCohort(db: Database, handover?: { seal: Sealed; scop
       db.exec('DETACH DATABASE gtd_recovery_copy');
     }
     await syncPath(staging);
+    options.checkSource?.();
     await rename(staging, path);
     await syncPath(directory);
     await syncPath(parent);
@@ -247,6 +245,26 @@ export async function backupCohort(db: Database, handover?: { seal: Sealed; scop
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     if (error instanceof HandoverHold) throw error;
-    throw new Error('GTD cohort backup could not be published.');
+    throw new Error('GTD backup could not be published.');
   }
+}
+
+export async function backupCohort(db: Database, handover?: { seal: Sealed; scope: string; cohortEvidenceHeld: () => boolean }) {
+  if (handover && fileIdentity(db.name) !== handover.seal.sourceFile) throw new HandoverHold('file_identity');
+  return publishFencedBackup(db, { prefix: 'cohort-backup-', filename: handover ? 'final.db' : 'recovery.db', markCopy(id) {
+    if (!handover) {
+      db.exec('DROP TABLE IF EXISTS gtd_recovery_copy.gtd_cohort_handover');
+      return;
+    }
+    const sourceFile = fileIdentity(db.name);
+    const current = sealedSource(db, 'main', sourceFile, handover.seal.sealId);
+    const copied = sealedSource(db, 'gtd_recovery_copy', sourceFile, current.sealId);
+    if (current.claim || copied.claim) throw new HandoverHold('already_claimed');
+    if (unsettledAdmissions(db, 'gtd_recovery_copy', handover.scope)) throw new HandoverHold('legacy_pending');
+    writeHandover(db, 'gtd_recovery_copy', { role: 'final', sealId: current.sealId, sourceFile: current.sourceFile,
+      recoveryId: id, digest: snapshotDigest(db, 'gtd_recovery_copy'), resumedFile: null });
+    if (handover.cohortEvidenceHeld()) return { resume: 'held', reason: 'cohort_evidence_held' } as const;
+    if (unsettledAdmissions(db, 'gtd_recovery_copy')) return { resume: 'held', reason: 'admission_pending' } as const;
+    return { resume: 'candidate' } as const;
+  } });
 }

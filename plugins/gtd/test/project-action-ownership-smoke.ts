@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
-import { cp, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -27,6 +27,8 @@ const vault = join(root, 'vault');
 const home = join(root, 'home');
 const checkout = resolve(gtd, '../..');
 const pilotCommit = 'e5d10562af46db3619664610d4e9c347efb254fd';
+const v2Commit = '24eadd1ba35bb7cb061096f3b85472c0db69d90c';
+const deployedCommit = '3648024c71eface5809de11db6d857ca8d4ddba1';
 const code = join(root, 'code');
 const installPath = (plugin: string) => join(code, 'plugins', plugin);
 const run = promisify(execFile);
@@ -126,13 +128,17 @@ const control = (verb: string, revision?: string) => command('gtd', 'ownership',
 const ownership = (verb: string, path?: string) => command('gtd', 'ownership', verb, ...(path ? ['--project', path] : []));
 const list = (id = target.id) => command('gtd', 'actions', 'list', '--kind', 'project', '--source', source, '--id', id, '--json');
 
-try {
-  const archive = (await run('git', ['archive', pilotCommit, 'plugins/gtd', 'plugins/obsidian', 'shared'],
+async function extract(commit: string, ...paths: string[]) {
+  const archive = (await run('git', ['archive', commit, ...paths],
     { cwd: checkout, encoding: 'buffer', maxBuffer: 32_000_000 })).stdout;
-  const archivePath = join(root, 'pilot.tar');
-  await writeFile(archivePath, archive);
+  const path = join(root, commit + '.tar');
+  await writeFile(path, archive);
+  await run('tar', ['-xf', path, '-C', code]);
+}
+
+try {
   await mkdir(code);
-  await run('tar', ['-xf', archivePath, '-C', code]);
+  await extract(pilotCommit, 'plugins/gtd', 'plugins/obsidian', 'shared');
   for (const plugin of ['gtd', 'obsidian']) {
     await symlink(join(checkout, 'plugins', plugin, 'node_modules'), join(installPath(plugin), 'node_modules'));
   }
@@ -158,9 +164,13 @@ try {
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', source);
   await fixture('inbox-zero', `
   const permitted = new Set(['addAction', 'changeAction', 'mutationOutcome', 'mutationCommitState', 'inboxZeroPreviewStatus']);
-  const handlers = { forward({ method, input }, context) {
+  const handlers = { async forward({ method, input }, context) {
     if (!permitted.has(method)) throw new Error('Unexpected synthetic peer method');
-    return bb.sdk.plugins.callRpc({ pluginId: 'gtd', method, input, outputSchema: z.unknown(), signal: context.experimental_signal });
+    try { return await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method, input, outputSchema: z.unknown(), signal: context.experimental_signal }); }
+    catch (error) {
+      if (error?.code === 'conflict') return { code: error.code };
+      throw error;
+    }
   } };
   `);
   const inbox = (method: string, input: unknown) => rpc('inbox-zero', 'forward', { method, input });
@@ -205,9 +215,8 @@ try {
   await stopServer();
   // Advance the disposable local source at the same path, retaining BB's
   // installation, settings, and file-backed SQLite database.
+  await extract(deployedCommit, 'plugins/gtd', 'plugins/obsidian', 'shared');
   for (const plugin of ['obsidian', 'gtd']) {
-    await cp(join(checkout, 'plugins', plugin), installPath(plugin), { recursive: true,
-      filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
     await cli('plugin', 'build', installPath(plugin));
   }
   startServer();
@@ -294,7 +303,7 @@ try {
   const beforeDowngradeNotes = await readNotes();
   const beforeDowngradeActions = await Promise.all(ownerTargets.map(owner => list(owner.id)));
   await stopServer();
-  await run('tar', ['-xf', archivePath, '-C', code, 'plugins/gtd']);
+  await extract(pilotCommit, 'plugins/gtd');
   await cli('plugin', 'build', installPath('gtd'));
   startServer();
   await waitFor(() => fetch(base).then(result => result.ok), value => value === true);
@@ -321,6 +330,60 @@ try {
   assert.equal((await command('gtd', 'ownership', 'release', '--project', second.id, '--revision', restoredRelease.reviewRevision)).state, 'released');
   assert.deepEqual(await readNotes(), beforeDowngradeNotes);
 
+  const backup = await ownership('backup');
+  assert.equal(backup.verification, 'verified', JSON.stringify(backup));
+  assert.equal(backup.receipt.version, 1);
+  assert.equal(backup.activeOwners, 1);
+  assert.equal(backup.pendingProduction, 0);
+  assert.equal(backup.unsettledAdmissions, true, 'The held alternate-path admission survives the backup');
+  const database = join(env.BB_DATA_DIR, 'plugins', 'gtd', 'data.db');
+  const original = join(root, 'original.db');
+  await stopServer();
+  await rename(database, original);
+  await copyFile(backup.path, database);
+  startServer();
+  await waitFor(gtdStatus, plugin => plugin?.status === 'running');
+  await waitFor(() => rpc('obsidian', 'status'), data => data.desktop?.state === 'ready');
+  const inspected = await ownership('recovery-status');
+  assert.deepEqual(inspected.receipt, backup.receipt);
+  assert.equal(inspected.verification, 'verified');
+  const unknown = { requestId: randomUUID(), target: third, text: 'Fenced generated delivery' };
+  for (const [method, input] of [['addAction', action], ['addAction', unknown], ['changeAction', follow],
+    ['mutationOutcome', { requestId: action.requestId }], ['mutationCommitState', { requestId: unknown.requestId }]] as const) {
+    const result = await inbox(method, input);
+    assert.equal(result.code, 'conflict', JSON.stringify(result));
+  }
+  await assert.rejects(cli('gtd', 'ownership', 'sync', '--project', third.id));
+  assert.deepEqual(await readNotes(), beforeDowngradeNotes);
+  await stopServer();
+
+  // A marked inspection file must also fail closed with the exact older loaders.
+  for (const commit of [pilotCommit, v2Commit, deployedCommit]) {
+    await extract(commit, 'plugins/gtd');
+    await cli('plugin', 'build', installPath('gtd'));
+    startServer();
+    const rejected = await waitFor(gtdStatus, plugin => plugin?.status === 'error') as { statusDetail: string };
+    assert.match(rejected.statusDetail, /no such table: gtd_cohort_scope/);
+    await assert.rejects(cli('gtd', 'ownership', 'sync', '--project', third.id));
+    assert.deepEqual(await readNotes(), beforeDowngradeNotes);
+    await stopServer();
+  }
+
+  await cp(join(checkout, 'plugins/gtd'), installPath('gtd'), { recursive: true,
+    filter: path => !['node_modules', 'dist'].includes(path.split('/').at(-1)!) });
+  await cli('plugin', 'build', installPath('gtd'));
+  await rm(database);
+  await rename(original, database);
+  startServer();
+  await waitFor(gtdStatus, plugin => plugin?.status === 'running');
+  await waitFor(() => rpc('obsidian', 'status'), data => data.desktop?.state === 'ready');
+  assert.equal(await inbox('addAction', action), 'accepted');
+  assert.equal(await inbox('mutationOutcome', { requestId: action.requestId }), 'applied');
+  assert.deepEqual(await readNotes(), beforeDowngradeNotes);
+  assert.equal(await inbox('addAction', unknown), 'accepted');
+  await waitFor(() => inbox('mutationOutcome', { requestId: unknown.requestId }), value => value === 'applied');
+  assert.match(await readFile(join(vault, third.id), 'utf8'), /Fenced generated delivery/);
+
   const evidence = { stockBb: '0.50.1', desktop: desktop.desktop, generatedFiles: synthetic.length, project: target.id,
     generation: active.generation, activationRevision: preview.reviewRevision, releaseRevision: pair.reviewRevision,
     upgradedFrom: pilotCommit, additionalOwners: batch.results.map((row: any) => ({ path: row.path, generation: row.generation })),
@@ -328,7 +391,9 @@ try {
       ({ path: target.id, requestId, dependentRequestId: dependent[index].requestId })), savedHash: sha(beforeRelease), status: 'released',
     alternatePath: { duplicateDirect: 'not_saved', movedDirect: 'not_saved', movedInboxZero: 'needs_attention', canonical: 'binding' },
     adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' }, scope: 'disconnected then restored',
-    downgrade: { build: pilotCommit, startup: 'refused', restored: 'owners, actions, receipts and release verified' } };
+    downgrade: { build: pilotCommit, startup: 'refused', restored: 'owners, actions, receipts and release verified' },
+    inspection: { receipt: inspected.receipt, originalColdOpen: 'known and fresh requests verified',
+      copyColdOpen: 'verified and retryable conflict', copyDowngrades: [pilotCommit, v2Commit, deployedCommit] } };
   await writeFile(join(artifacts, 'plugin.log'), logs, { mode: 0o600 });
   assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
   assert.match(logs, /stage=sync outcome=held reason=binding/);

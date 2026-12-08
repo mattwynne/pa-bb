@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ownershipBatchLimit, projectActionOwnership } from './adapters/project-action-ownership.ts';
 import { hasProductionActionOwners } from './adapters/project-action-registry.ts';
+import { hasProductionInspectionFence, inspectProductionBackup, productionInspectionBackup } from './adapters/production-inspection.ts';
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
@@ -81,11 +82,46 @@ export function formatAreas(page: AreaPage): string {
   out.push(page.consistency);
   return out.join('\n') + '\n';
 }
+function holdInboxZero(bb: BbPluginApi) {
+  // Inbox Zero keeps its approval on this retryable RPC conflict, even for
+  // an ID whose local outcome is already known.
+  const held = () => {
+    throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'GTD is fenced for recovery.' });
+  };
+  bb.rpc.register({
+    requestProjectCreation: rpcContract.requestProjectCreation,
+    addAction: rpcContract.addAction,
+    changeAction: rpcContract.changeAction,
+    mutationOutcome: rpcContract.mutationOutcome,
+    mutationCommitState: rpcContract.mutationCommitState,
+    addCorrespondence: rpcContract.addCorrespondence,
+    readCorrespondence: rpcContract.readCorrespondence,
+    inspectReviewCorrespondence: rpcContract.inspectReviewCorrespondence,
+  }, {
+    requestProjectCreation: held, addAction: held, changeAction: held,
+    mutationOutcome: held, mutationCommitState: held,
+    addCorrespondence: held, readCorrespondence: held, inspectReviewCorrespondence: held,
+  });
+}
+
 export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Promise<BackendSelection>; selectAreas?: () => Promise<AreaBackendSelection>;
   chooseEmoji?: (title: string, signal: AbortSignal) => Promise<string>; avatarFetch?: typeof fetch;
   publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
   askActionThreadTitle?: typeof askGtdHelper; cohortManifest?: string }, reactivationClock = Date.now) {
   const db = bb.storage.database();
+  if (hasProductionInspectionFence(db)) {
+    holdInboxZero(bb);
+    bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect a fenced GTD production backup', commands: {
+      'ownership recovery-status': cliCommand({ summary: 'Verify the inspection receipt without contacting the vault', async run() {
+        try { return { exitCode: 0, stdout: JSON.stringify(inspectProductionBackup(db)) }; }
+        catch {
+          bb.log.warn('GTD ownership stage=inspection_receipt outcome=held reason=unverified');
+          return { exitCode: 2, stdout: JSON.stringify({ state: 'fenced', verification: 'unverified' }) };
+        }
+      } }),
+    } }));
+    return;
+  }
   const fence = recoveryFence(db);
   const reviewed = fence && recoveryManifest(db);
   const manifest = dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT;
@@ -127,24 +163,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   if (fence && !canOpen) {
     const cohort = actionCohort(bb, () => settings.get(), fence.role === 'inspection' ? manifest : JSON.stringify(reviewed), 'recovery')!;
     const fullScope = cohort.manifest.ownedInventory && cohort.manifest.areaActions;
-    // Inbox Zero preserves its approval on a retryable RPC conflict. Keep
-    // every request held, including known IDs with settled local evidence.
-    const held = () => {
-      throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'GTD is fenced for recovery.' });
-    };
-    bb.rpc.register({
-      requestProjectCreation: rpcContract.requestProjectCreation,
-      addAction: rpcContract.addAction,
-      changeAction: rpcContract.changeAction,
-      mutationOutcome: rpcContract.mutationOutcome,
-      mutationCommitState: rpcContract.mutationCommitState,
-      addCorrespondence: rpcContract.addCorrespondence,
-      readCorrespondence: rpcContract.readCorrespondence,
-      inspectReviewCorrespondence: rpcContract.inspectReviewCorrespondence,
-    }, {
-      requestProjectCreation: held, addAction: held, changeAction: held,
-      mutationOutcome: held, mutationCommitState: held, addCorrespondence: held, readCorrespondence: held, inspectReviewCorrespondence: held,
-    });
+    holdInboxZero(bb);
     const fenceId = fence.role === 'sealed' ? { sealId: fence.sealId } : { recoveryId: fence.recoveryId };
     bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect or hand over fenced GTD cohort state', commands: {
       'cohort recovery-status': cliCommand({ summary: 'Read the recovery fence without contacting the vault', async run() {
@@ -207,6 +226,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     },
   });
   const production = cohort ? undefined : projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite);
+  const backupProduction = production ? productionInspectionBackup(db) : undefined;
   if (cohort || production) bb = Object.create(bb, { sdk: { value: cohort?.guardedSdk ?? production!.guardedSdk } });
 
   const backends = new Map<string, ObsidianBackend>();
@@ -2199,6 +2219,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       'ownership activate': ownershipControl('activate', true),
       'ownership release-preview': ownershipControl('release', false),
       'ownership release': ownershipControl('release', true),
+      'ownership backup': cliCommand({ summary: 'Create and verify an inspection-only backup of the local GTD database', async run() {
+        try { return { exitCode: 0, stdout: JSON.stringify(await withWrite(backupProduction!)) }; }
+        catch (error) {
+          const reason = error instanceof HandoverHold ? error.reason : 'unavailable';
+          bb.log.warn(`GTD ownership stage=inspection_backup outcome=held reason=${reason}`);
+          return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason }) };
+        }
+      } }),
       'ownership status': cliCommand({ summary: 'Read durable Project TODO ownership and delivery status',
         options: ownershipSelection, async run({ options: { project, source, offset } }) {
           if (!project && source || project && offset) throw new PluginCliError('Use --source with --project or page with --offset.', { code: 'invalid_input' });
