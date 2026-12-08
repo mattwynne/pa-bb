@@ -29,10 +29,6 @@ export function observeTodo(text: string, newline = todoNewline(text)) {
   return rows;
 }
 
-export function hasNestedTodo(rows: ReturnType<typeof observeTodo>, index: number) {
-  return !!rows[index + 1] && rows[index + 1].span.itemStart < rows[index].span.itemEnd;
-}
-
 export function renderTodo(base: TodoBase, target: readonly BoundAction[]) {
   const newline = base.newline ?? todoNewline(base.text);
   const byId = new Map(target.map(row => [row.id, row]));

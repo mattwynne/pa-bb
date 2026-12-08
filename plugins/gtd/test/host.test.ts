@@ -206,7 +206,10 @@ test('settings validation rejects traversal and survives reload; plugin imports 
   const scan = await experimental_scanPublicSdkOnly(new URL('../', import.meta.url).pathname, {
     allow: [/^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/, /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/],
   });
-  assert.deepEqual(scan.violations, []);
+  // The opt-in native fixture runs the sibling provider from the disposable checkout.
+  assert.deepEqual(scan.violations.filter(({ file, specifier, reason }) =>
+    !(file === 'test/project-action-ownership-native.test.js' && specifier === '../../obsidian/server.ts' &&
+      reason === 'outside-package')), []);
   assert.deepEqual(scan.privateDependencies, []);
 });
 

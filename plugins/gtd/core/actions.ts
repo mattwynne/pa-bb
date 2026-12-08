@@ -76,9 +76,19 @@ export function openActions(section: string, kind: ActionTarget['kind']) {
   });
 }
 
-function removeAction(section: string, span: ActionSpan) {
+function actionItemBounds(section: string, span: ActionSpan) {
   const start = span.itemStart === 0 ? 0 : section.lastIndexOf('\n', span.itemStart - 1) + 1;
   const end = section.indexOf('\n', span.itemEnd);
+  return { start, end };
+}
+
+export function actionItemSource(section: string, span: ActionSpan) {
+  const { start, end } = actionItemBounds(section, span);
+  return section.slice(start, end === -1 ? section.length : end - Number(section[end - 1] === '\r'));
+}
+
+function removeAction(section: string, span: ActionSpan) {
+  const { start, end } = actionItemBounds(section, span);
   return section.slice(0, start) + section.slice(end === -1 ? section.length : end + 1);
 }
 

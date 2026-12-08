@@ -9,7 +9,8 @@ export type Attempt = { requestId: string; operationId: string; expectedHash: st
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
   | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';
 export type Registry = Binding & { generation: string; active: boolean;
-  baseline: { hash: string; text: string; actions: BoundAction[]; newline?: TodoNewline }; observation: number; attempt?: Attempt;
+  baseline: { hash: string; text: string; actions: BoundAction[]; newline?: TodoNewline; missing?: true };
+  observation: number; attempt?: Attempt;
   hold?: HoldReason; identityHeld?: boolean };
 
 const exists = (db: Db, table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);

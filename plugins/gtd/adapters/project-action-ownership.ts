@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
 import { sectionSaveResult } from '../contract.ts';
-import { changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
+import { actionItemSource, changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { correspondenceSections } from '../core/correspondence.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { GtdError } from '../core/model.ts';
@@ -17,7 +17,7 @@ import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
 import { pathKey } from './cohort-vault.ts';
 import { noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
-import { hasNestedTodo, normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
+import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
 const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
@@ -279,14 +279,17 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   const completionVersion = (row: Registry) => digest([row.generation, view(row).text]);
   async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
+    if (note.sectionMissing && !row.baseline.missing) throw new Hold('section');
+    const section = { text: note.section, newline: note.sectionNewline, missing: note.sectionMissing };
     const rows = observeTodo(note.section, note.sectionNewline);
     if (note.hash === row.baseline.hash) {
-      if (note.section === row.baseline.text && note.sectionNewline === row.baseline.newline) return row;
+      if (section.text === row.baseline.text && section.newline === row.baseline.newline &&
+          section.missing === row.baseline.missing) return row;
       // An older saved attempt may have retained the draft before provider
       // newline normalisation. Refill the bytes for the same verified revision.
       if (normalizedTodo(row.baseline.text, note.sectionNewline ?? todoNewline(note.section)) !== note.section)
         throw new Hold('observation');
-      const updated = { ...row, baseline: { ...row.baseline, text: note.section, newline: note.sectionNewline } };
+      const updated = { ...row, baseline: { ...row.baseline, ...section } };
       put(updated);
       return updated;
     }
@@ -301,14 +304,22 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const observation = row.observation + 1;
       const request = pending(row.generation);
       const effect = request && JSON.parse(request.effect) as ActionEffect;
-      if (request && effect?.values === null) {
-        const parent = row.baseline.actions.find(action => action.id === effect.actionId);
-        const index = parent ? rows.findIndex(({ value }) => value.title === parent.title) : -1;
-        if (index >= 0 && hasNestedTodo(rows, index)) {
-          // The note kept this action and now gives it a child. Roll back the
-          // undelivered deletion by ID before accepting the new document order.
+      const baseline = row.baseline;
+      const target = effect?.values === null ? baseline.actions.find(action => action.id === effect.actionId) : undefined;
+      if (request && target) {
+        const observed = rows.find(({ value }) => value.title === target.title);
+        // A missing title with a new title could be a rename. A pending
+        // deletion must never follow an inferred binding to different text.
+        if (!observed) {
+          const titles = new Set(baseline.actions.map(action => action.title));
+          if (rows.some(({ value }) => !titles.has(value.title))) throw new Hold('observation');
+        }
+        const before = observed && observeTodo(baseline.text, baseline.newline).find(({ value }) => value.title === target.title);
+        if (observed && !before) throw new Hold('observation');
+        if (observed && before && actionItemSource(baseline.text, before.span) !== actionItemSource(section.text, observed.span)) {
+          // Restore the original action before reconciling the edited item.
           const restored = actions.commands.execute({ kind: 'edit', restore: true, patch: {},
-            owner: owner(row), actionId: effect.actionId, requestId: `production:${row.generation}:restore:${request.id}` });
+            owner: owner(row), actionId: target.id, requestId: `production:${row.generation}:restore:${request.id}` });
           if (!('actionId' in restored)) throw new Hold('observation');
           settle(request.id, 'needs_attention');
           restoredDelete = true;
@@ -317,12 +328,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const result = actions.commands.execute({ kind: 'reconcile', requestId: `production:${row.generation}:observe:${observation}`,
         owner: owner(row), baseline: row.baseline.actions, actions: rows.map(row => row.value) });
       if (!('baseline' in result) || !result.baseline) throw new Hold('observation');
-      const updated = { ...row, observation, baseline: { hash: note.hash, text: note.section, actions: [...result.baseline],
-        newline: note.sectionNewline } };
+      const updated = { ...row, observation, baseline: { hash: note.hash, actions: [...result.baseline], ...section } };
       put(updated);
       return updated;
     }).immediate();
-    if (restoredDelete) bb.log.warn('GTD ownership stage=sync outcome=needs_attention reason=nested_actions');
+    if (restoredDelete) bb.log.warn('GTD ownership stage=sync outcome=needs_attention reason=changed_item');
     return updated;
   }
   const readReceipt = async (row: Binding, operationId: string, signal: AbortSignal) =>
@@ -548,6 +558,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   function checkRelease(row: Registry | undefined, path: string, result?: Review) {
     if (row?.path !== path) throw new Hold('binding');
     if (row.attempt || pending(row.generation)) throw new Hold('pending');
+    if (result?.note.sectionMissing && !row.baseline.missing) throw new Hold('section');
     if (result && (digest(bindingOf(row)) !== digest(result.binding) || result.note.hash !== row.baseline.hash ||
         hasActionProjection(current(row), row.baseline.actions) ||
         digest(result.values) !== digest(row.baseline.actions.map(({ title, status, contexts }) => ({ title, status, contexts })))))
@@ -570,7 +581,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         owner: { kind: 'project', id: generation }, actions: values });
       if (!('baseline' in seeded) || !seeded.baseline) throw new Hold('section');
       const row = { ...binding, generation, active: true, observation: 1,
-        baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section, newline: note.sectionNewline } };
+        baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section, newline: note.sectionNewline,
+          missing: note.sectionMissing } };
       put(row);
       return statusRow(row);
     }).immediate();

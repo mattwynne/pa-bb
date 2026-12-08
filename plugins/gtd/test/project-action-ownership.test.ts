@@ -542,7 +542,7 @@ id: ${projectId.toUpperCase()}
   assert.match(logs, /stage=sync outcome=held reason=binding/);
   assert.doesNotMatch(logs, /synthetic private|Paint\.md|Fence alternate|Independently edited diary/);
 
-  await t.test('sectioned and absent TODOs deliver changes under checked ownership', async () => {
+  await t.test('sectioned and absent TODOs deliver changes under checked ownership', async t => {
     const sectioned = { ...selected, id: projectRoot + '/Active/Sectioned.md' };
     const absent = { ...selected, id: projectRoot + '/Absent.md' };
     const wrongLevel = { ...selected, id: projectRoot + '/Wrong level.md' };
@@ -575,6 +575,11 @@ id: ${projectId.toUpperCase()}
     }>;
     const send = (target = sectioned, ...args: string[]) =>
       cli('actions', args[0], '--kind', 'project', '--source', source, '--id', target.id, ...args.slice(1), '--json');
+    const owner = (id: string) => productionActionRegistry(db).activePath(source, id.toLowerCase())!;
+    const liveIds = (id: string) => db.prepare('SELECT id FROM gtd_production_action_rows WHERE owner_id = ? AND present = 1 ORDER BY id')
+      .pluck().all(owner(id).generation);
+    const requestState = (operationId: string) => db.prepare('SELECT state FROM gtd_production_requests WHERE id = ?')
+      .pluck().get('direct:' + operationId);
     const next = () => rpc('readNextAction', { source, id: sectioned.id });
     assert.deepEqual(await next(), { text: 'Top action' });
     const listed = await read();
@@ -629,8 +634,7 @@ id: ${projectId.toUpperCase()}
     assert.equal(dispatched.length, beforeRaceSync + 1, 'Only the refused exact replay reached the provider');
     assert.equal(notes.get(sectioned.id), concurrent);
     assert.equal(rows().find(action => action.title === parent.text)!.id, parentId);
-    assert.equal(db.prepare('SELECT state FROM gtd_production_requests WHERE id = ?')
-      .pluck().get('direct:' + remove.operationId), 'needs_attention');
+    assert.equal(requestState(remove.operationId), 'needs_attention');
 
     const ambiguous = concurrent.replace('Nested child', 'Renamed child').replace('  + [/] Concurrent child',
       '  + [/] Concurrent child\r\n  + [ ] Additional child');
@@ -639,14 +643,115 @@ id: ${projectId.toUpperCase()}
     assert.equal((await sync(sectioned.id)).reason, 'observation');
     assert.deepEqual(rows(), beforeAmbiguity);
     assert.equal(notes.get(sectioned.id), ambiguous);
-    assert.deepEqual((await read(absent)).actions, []);
-    assert.equal((await send(absent, 'add', '--text', 'First action')).outcome, 'saved_locally_pending_sync');
-    assert.equal(notes.get(absent.id), absentBefore + '\r\n## TODO\r\n\r\n- [ ] First action\r\n');
-    assert.equal((await read(absent)).actions[0].text, 'First action');
     assert.equal((await read(sectioned)).actions.find(action => action.text === 'Nested child')?.status, 'todo');
     const nestedLogs = JSON.stringify(host.harness.inspection.logEntries);
-    assert.match(nestedLogs, /stage=sync outcome=needs_attention reason=nested_actions/);
+    assert.match(nestedLogs, /stage=sync outcome=needs_attention reason=changed_item/);
     assert.doesNotMatch(nestedLogs, /Concurrent child|Parent to remove|Renamed child/);
+
+    await t.test('a checked absent heading permits the first save and a receipt survives a later heading rename', async () => {
+      assert.equal(owner(absent.id).baseline.missing, true);
+      const edited = absentBefore.replace('Journal checklist', 'Edited journal checklist');
+      notes.set(absent.id, edited);
+      assert.equal((await sync(absent.id)).state, 'owned');
+      assert.equal(owner(absent.id).baseline.missing, true);
+      assert.deepEqual((await read(absent)).actions, []);
+      faultPath = absent.id;
+      fault = 'lose_after';
+      const add = await send(absent, 'add', '--text', 'First action');
+      assert.equal(add.outcome, 'uncertain');
+      const saved = edited + '\r\n## TODO\r\n\r\n- [ ] First action\r\n';
+      assert.equal(notes.get(absent.id), saved);
+      const ids = liveIds(absent.id);
+      assert.equal(ids.length, 1);
+      const renamed = saved.replace('## TODO', '## Tasks');
+      notes.set(absent.id, renamed);
+      const writes = dispatched.length;
+      assert.equal((await sync(absent.id)).reason, 'section');
+      assert.equal(dispatched.length, writes);
+      assert.equal(notes.get(absent.id), renamed);
+      assert.equal(requestState(add.operationId), 'applied');
+      assert.equal((await inspect(add.operationId)).status, 'confirmed_local_save');
+      assert.equal(owner(absent.id).baseline.missing, undefined);
+      assert.deepEqual(liveIds(absent.id), ids);
+      notes.set(absent.id, saved);
+      assert.equal((await sync(absent.id)).state, 'owned');
+      assert.equal((await read(absent)).actions[0].text, 'First action');
+      assert.deepEqual(liveIds(absent.id), ids);
+    });
+
+    await t.test('a heading first observed from Obsidian is required thereafter', async () => {
+      const path = projectRoot + '/Heading from Obsidian.md';
+      const without = note('## Journal\n\nJournal prose.\n');
+      notes.set(path, without);
+      await activate(path);
+      const withHeading = without + '\r\n## TODO\r\n\r\n- [ ] New action\r\n';
+      notes.set(path, withHeading);
+      assert.equal((await sync(path)).state, 'owned');
+      const { baseline } = owner(path);
+      assert.equal(baseline.missing, undefined);
+      const ids = liveIds(path);
+      assert.equal(ids.length, 1);
+      const removedHeading = withHeading.replace('## TODO\r\n\r\n', '');
+      notes.set(path, removedHeading);
+      assert.equal((await sync(path)).reason, 'section');
+      assert.deepEqual(owner(path).baseline, baseline);
+      assert.deepEqual(liveIds(path), ids);
+      assert.equal(notes.get(path), removedHeading);
+      notes.set(path, withHeading);
+      assert.equal((await sync(path)).state, 'owned');
+      assert.deepEqual(liveIds(path), ids);
+    });
+
+    for (const [fixture, noteEdit] of [
+      ['indented text', (text: string) => text.replace('Parent', 'Parent\r\n  Call Bob first')],
+      ['nested bullet', (text: string) => text.replace('Parent', 'Parent\r\n  + Details')],
+      ['rename', (text: string) => text.replace('Parent', 'Renamed')],
+      ['independent prose', (text: string) => text.replace('Journal prose.', 'Edited journal prose.')],
+    ] as const) {
+      await t.test('pending delete with ' + fixture, async () => {
+        const target = { ...selected, id: projectRoot + '/Delete with ' + fixture + '.md' };
+        const before = note('## TODO\n\n- [ ] Parent\n- [ ] Other\n\n## Journal\n\nJournal prose.\n');
+        notes.set(target.id, before);
+        await activate(target.id);
+        const [parent, other] = owner(target.id).baseline.actions;
+        const listed = await read(target);
+        faultPath = target.id;
+        fault = 'lose_before';
+        const deletion = await send(target, 'delete', '--line', String(listed.actions[0].line), '--version', listed.version);
+        assert.equal(deletion.outcome, 'uncertain');
+        assert.equal(requestState(deletion.operationId), 'pending');
+        assert.deepEqual(liveIds(target.id), [other.id]);
+        const edited = noteEdit(before);
+        notes.set(target.id, edited);
+        fault = undefined;
+        const writes = dispatched.length;
+
+        if (fixture === 'rename') {
+          assert.equal((await sync(target.id)).reason, 'observation');
+          assert.equal(dispatched.length, writes + 1);
+          assert.equal(notes.get(target.id), edited);
+          assert.equal(requestState(deletion.operationId), 'pending');
+          assert.deepEqual(owner(target.id).baseline.actions.map(action => action.id), [parent.id, other.id]);
+          notes.set(target.id, before);
+        }
+        assert.equal((await sync(target.id)).state, 'owned');
+        if (fixture === 'indented text' || fixture === 'nested bullet') {
+          assert.equal(dispatched.length, writes + 1, 'Only the original CAS replay reached the provider');
+          assert.equal(notes.get(target.id), edited);
+          assert.equal(requestState(deletion.operationId), 'needs_attention');
+          assert.deepEqual(liveIds(target.id), [parent.id, other.id].sort());
+          assert.deepEqual(owner(target.id).baseline.actions.map(action => action.id), [parent.id, other.id]);
+          assert.equal((await sync(target.id)).state, 'owned');
+          assert.equal(dispatched.length, writes + 1);
+          assert.equal(requestState(deletion.operationId), 'needs_attention');
+          assert.equal(notes.get(target.id), edited);
+        } else {
+          assert.equal(notes.get(target.id), (fixture === 'rename' ? before : edited).replace('- [ ] Parent\r\n', ''));
+          assert.equal(requestState(deletion.operationId), 'applied');
+          assert.deepEqual(liveIds(target.id), [other.id]);
+        }
+      });
+    }
   });
 });
 
