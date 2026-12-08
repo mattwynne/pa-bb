@@ -70,15 +70,28 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
     vaultId: string; path: string; destination: string; operationId: string; outcome: string; localExpectedHash?: string;
   }>();
   const moveDispatches: { operationId: string; kind: string; path: string; destination: string }[] = [];
+  let beforeMoveReceipt: ((id: string) => void) | undefined;
   let duringMove: ((kind: string) => Promise<'lose_before' | 'lose_after' | 'refuse' | undefined>) | undefined;
   let linkedProject: string | undefined;
+  let linkedArchived = true;
   let reactivationTime = Date.parse('2026-11-24T20:00:00Z');
   const makeHost = async () => {
     const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source + '/Life' },
       sdk: { threads: {
-        async list({ archived, offset } = {}) { return archived && !offset && linkedProject ? [{ id: 'linked' } as never] : []; },
+        async list({ archived, offset } = {}) { return archived === linkedArchived && !offset && linkedProject ? [{ id: 'linked' } as never] : []; },
         async experimental_listPluginMetadata() {
           return { threads: [{ threadId: 'linked', metadata: { project: { source, id: linkedProject } } }] };
+        },
+        async getPluginMetadata() { return { project: { source, id: linkedProject! } }; },
+        async updatePluginMetadata({ set }) {
+          linkedProject = (set?.project as { id: string }).id;
+          return { project: { source, id: linkedProject } };
+        },
+        async archive({ threadId }) {
+          assert.equal(threadId, 'linked');
+          assert.match(linkedProject!, /\/Done\//);
+          linkedArchived = true;
+          return { ok: true, archivedThreadIds: [threadId] };
         },
       }, plugins: { async callRpc({ method, input }: any) {
         if (method === 'vaultLocations') return { vaults: [{ id: source, root: 'Life', name: 'Generated' }], incomplete: false };
@@ -100,7 +113,10 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
             current: sha('current'), projected: input.steps.map((step: unknown) => sha(JSON.stringify(step))),
             ...(input.pair && { affected: true }) };
         }
-        if (method === 'moveReceipt') return moveReceipts.get(input.operationId) ?? null;
+        if (method === 'moveReceipt') {
+          beforeMoveReceipt?.(input.operationId);
+          return moveReceipts.get(input.operationId) ?? null;
+        }
         if (method === 'movePath' || method === 'replayLocalMutation' && input.type === 'move') {
           const { path, destination, operationId, kind, expectedHash } = input;
           moveDispatches.push({ operationId, kind, path, destination });
@@ -669,6 +685,10 @@ id: project-${randomUUID()}
     notes.set(original.id, originalText);
     folders.push(originalStem);
     notes.set(originalStem + '/Support.md', '# Generated companion');
+    const legacyAddition = { requestId: randomUUID(), target: original, text: 'Legacy path-only dependency' };
+    assert.equal(await inbox('addAction', legacyAddition), 'accepted');
+    await drain();
+    assert.equal(await outcome(legacyAddition.requestId), 'applied');
     const ownership = (verb: string, path = original.id, revision?: string) =>
       cli('ownership', verb, '--project', path, ...(revision ? ['--revision', revision] : []));
     const preview = await ownership('preview');
@@ -692,6 +712,14 @@ id: project-${randomUUID()}
       assert.equal(moveDispatches.length, 0);
     } finally { withheldPath = undefined; }
     assert.equal((await sync(original.id)).state, 'owned');
+    const addition = { requestId: randomUUID(), target: original, text: 'Approved generated follow-up' };
+    assert.equal(await inbox('addAction', addition), 'accepted');
+    await drain();
+    assert.equal(await outcome(addition.requestId), 'applied');
+    const follow = { requestId: randomUUID(), action: { addedBy: addition.requestId }, status: 'done' };
+    const commitState = () => inbox('mutationCommitState', { requestId: follow.requestId });
+    const followAdmission = () => db.prepare('SELECT scope, waiting_for_move, prepared FROM gtd_mutations WHERE request_id = ?')
+      .get(follow.requestId);
     const rows = () => db.prepare('SELECT id, title, status FROM gtd_production_action_rows WHERE owner_id = ? ORDER BY id')
       .all(activated.generation);
     const before = rows();
@@ -700,6 +728,10 @@ id: project-${randomUUID()}
       .all(activated.generation);
     const savedRequests = requests();
     const checkpoint = () => productionActionRegistry(db).generation(activated.generation);
+    const retired = { ...checkpoint()!, active: false, path: destination.id, projectId: 'project-' + randomUUID(), generation: randomUUID() };
+    productionActionRegistry(db).put({ ...retired, generation: randomUUID() });
+    productionActionRegistry(db).put(retired);
+    assert.equal((await ownership('status', destination.id)).generation, retired.generation);
     assert.equal((await ready()).state, 'ready');
     const prepared = await tool('gtd_prepare_project_change', { source, id: original.id, status: 'done', expectedHash: sha(note) });
 
@@ -721,10 +753,24 @@ id: project-${randomUUID()}
     };
     const moving = tool('gtd_apply_project_change', { planId: prepared.planId });
     await entered;
+    const todoDispatches = dispatched.length;
     try {
       assert.equal((await write() as { outcome: string }).outcome, 'not_saved');
       assert.equal((await write(destination) as { outcome: string }).outcome, 'not_saved');
       assert.equal(await inbox('addAction', { requestId: randomUUID(), target: destination, text: 'Blocked during move' }), 'rejected');
+      assert.equal(await inbox('changeAction', { ...follow, requestId: randomUUID(),
+        action: { target: original, text: addition.text } }), 'rejected');
+      assert.equal(await inbox('changeAction', { ...follow, requestId: randomUUID(),
+        action: { addedBy: legacyAddition.requestId } }), 'rejected');
+      assert.equal(await host.harness.behavior.callRpc('changeAction', follow,
+        { experimental_caller: { kind: 'plugin', pluginId: 'unrelated' } }), 'rejected');
+      assert.equal(await inbox('changeAction', follow), 'accepted');
+      await drain();
+      assert.equal(await outcome(follow.requestId), 'pending');
+      assert.equal(await commitState(), 'not_found');
+      assert.equal(dispatched.length, todoDispatches);
+      assert.deepEqual(followAdmission(), { scope: 'production:' + activated.generation,
+        waiting_for_move: prepared.planId, prepared: null });
       assert.equal((await ready()).reason, 'pending');
     } finally { releaseDispatch(); }
     const partial = await moving;
@@ -738,6 +784,11 @@ id: project-${randomUUID()}
     db = new Database(file, { fileMustExist: true });
     host = await makeHost();
     assert.equal((await ownership('status')).move.planId, prepared.planId);
+    assert.equal(await inbox('changeAction', follow), 'accepted');
+    await drain();
+    assert.equal(await outcome(follow.requestId), 'pending');
+    assert.equal(await commitState(), 'not_found');
+    assert.equal(dispatched.length, todoDispatches);
     assert.equal((await sync(original.id)).reason, 'pending');
     assert.equal((await write() as { outcome: string }).outcome, 'not_saved');
     assert.equal((await write(destination) as { outcome: string }).outcome, 'not_saved');
@@ -764,7 +815,29 @@ id: project-${randomUUID()}
     assert.deepEqual(rows(), before);
     assert.deepEqual(requests(), savedRequests);
     assert.equal((await write(original, added) as { outcome: string }).outcome, 'saved_locally_pending_sync');
-    assert.equal((await sync(destination.id)).state, 'owned');
+    assert.equal((await sync(destination.id)).generation, activated.generation);
+    assert.equal(dispatched.length, todoDispatches);
+    assert.equal(db.prepare('SELECT target FROM gtd_mutations WHERE request_id = ?').pluck().get(follow.requestId),
+      JSON.stringify([source, destination.id]));
+    assert.equal((await cli('ownership', 'move-readiness', '--project', destination.id, '--status', 'active')).reason, 'legacy_pending');
+
+    faultPath = destination.id;
+    fault = 'lose_after';
+    await drain();
+    assert.equal(await commitState(), 'committed');
+    assert.equal(await outcome(follow.requestId), 'pending');
+    assert.match(notes.get(destination.id)!, /- \[x\] Approved generated follow-up/);
+    await drain();
+    assert.equal(await outcome(follow.requestId), 'applied');
+    assert.equal(await inbox('changeAction', follow), 'accepted');
+    await drain();
+    assert.equal(dispatched.length, todoDispatches + 1);
+    const completed = rows();
+    const followActionId = db.prepare('SELECT action_id FROM gtd_production_requests WHERE id = ?').pluck().get('plugin:' + addition.requestId);
+    assert.deepEqual(completed, (before as { id: string; title: string; status: string }[]).map(row =>
+      row.id === followActionId ? { ...row, status: 'done' } : row));
+    assert.equal((notes.get(destination.id)!.match(/Approved generated follow-up/g) ?? []).length, 1);
+    faultPath = selected.id;
     await t.test('a native refusal restores the same owner after checked nonpublication', async () => {
       const checked = () => tool('gtd_change_project', { source, id: destination.id, status: 'active' });
       const count = moveDispatches.length;
@@ -774,7 +847,7 @@ id: project-${randomUUID()}
       assert.equal(moveDispatches.length - count, 1);
       assert.equal(checkpoint()?.path, destination.id);
       assert.equal(checkpoint()?.move, undefined);
-      assert.deepEqual(rows(), before);
+      assert.deepEqual(rows(), completed);
     });
 
     await t.test('an absent folder receipt after dispatch holds both paths and does not replay the folder', async () => {
@@ -803,7 +876,7 @@ id: project-${randomUUID()}
       assert.equal(deferral.dateVerified, true);
       assert.equal(checkpoint()?.path, deferral.id);
       assert.match(notes.get(deferral.id)!, /defer-until: 2026-11-25/);
-      assert.deepEqual(rows(), before);
+      assert.deepEqual(rows(), completed);
       const rename = await rpc('changeProject', { source, id: deferral.id, change: { kind: 'rename', name: 'Renamed checkpoint' } }) as {
         state: string; id: string;
       };
@@ -818,8 +891,69 @@ id: project-${randomUUID()}
       assert.equal(checkpoint()?.path, active);
       assert.doesNotMatch(notes.get(active)!, /defer-until:/);
       assert.equal(checkpoint()?.baseline.hash, sha(notes.get(active)!));
-      assert.deepEqual(rows(), before);
+      assert.deepEqual(rows(), completed);
       await host.harness.behavior.setSettings({ automaticReactivation: false });
+    });
+
+    await t.test('recovery rechecks the destination stem before the first native dispatch', async () => {
+      const pending = { ...original, id: projectRoot + '/Active/Before first dispatch.md' };
+      const blocked = pending.id.replace('/Active/', '/Done/');
+      const text = originalText.replace(/id: project-.+/, 'id: project-' + randomUUID());
+      notes.set(pending.id, text);
+      const { reviewRevision } = await ownership('preview', pending.id);
+      const imported = await ownership('activate', pending.id, reviewRevision);
+      assert.equal(imported.state, 'owned');
+      const plan = await tool('gtd_prepare_project_change', { source, id: pending.id, status: 'done', expectedHash: sha(text) });
+      const count = moveDispatches.length;
+      beforeMoveReceipt = id => {
+        if (id !== plan.planId) return;
+        beforeMoveReceipt = undefined;
+        throw new Error('synthetic interruption after journaling');
+      };
+      assert.equal((await tool('gtd_apply_project_change', { planId: plan.planId })).state, 'move_not_verified');
+      assert.equal(moveDispatches.length, count);
+      const journal = JSON.parse((db.prepare('SELECT plan FROM project_change_plans WHERE id = ?')
+        .get(plan.planId) as { plan: string }).plan);
+      assert.equal(journal.ownedGeneration, imported.generation);
+      assert.equal(journal.noteAttempted, undefined);
+      await host.harness.lifecycle.dispose();
+      db.close();
+      folders.push(blocked.slice(0, -3));
+      const occupant = blocked.slice(0, -3) + '/Occupant.md';
+      notes.set(occupant, '# Unrelated companion');
+      db = new Database(file, { fileMustExist: true });
+      host = await makeHost();
+      const recover = () => tool('gtd_check_project_change', { planId: plan.planId, finishLinks: true });
+      assert.equal((await recover()).state, 'move_not_verified');
+      assert.equal(moveDispatches.length, count);
+      assert.equal(notes.get(pending.id), text);
+      assert.equal(notes.has(blocked), false);
+      assert.equal(notes.get(occupant), '# Unrelated companion');
+      notes.delete(occupant);
+      folders.splice(folders.indexOf(blocked.slice(0, -3)), 1);
+      assert.equal((await recover()).state, 'links_verified');
+      assert.equal(moveDispatches.length, count + 1);
+    });
+
+    await t.test('owned Panel Done relinks the captured conversation before archiving it', async () => {
+      const path = projectRoot + '/Active/Owned Panel.md';
+      const done = path.replace('/Active/', '/Done/');
+      notes.set(path, originalText.replace(/id: project-.+/, 'id: project-' + randomUUID()));
+      const { reviewRevision } = await ownership('preview', path);
+      const imported = await ownership('activate', path, reviewRevision);
+      assert.equal(imported.state, 'owned');
+      linkedProject = path;
+      linkedArchived = false;
+      try {
+        const result = await rpc('changeProject', { source, id: path, change: { kind: 'done' } });
+        assert.equal((result as { state: string }).state, 'done', JSON.stringify(result));
+        assert.equal(linkedProject, done);
+        assert.equal(linkedArchived, true);
+        assert.equal((await ownership('status', done)).generation, imported.generation);
+      } finally {
+        linkedProject = undefined;
+        linkedArchived = true;
+      }
     });
 
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /synthetic private|Move checkpoint/);
@@ -869,6 +1003,19 @@ ${date ? 'defer-until: ' + date + '\n' : ''}status: active
     const prior = imported[0];
     const actionId = db.prepare('SELECT id FROM gtd_production_action_rows WHERE owner_id = ?').pluck().get(prior.generation);
     assert.ok(actionId);
+    const archived = imported[2];
+    const archivedNote = notes.get(archived.path)!;
+    const archivedRows = () => db.prepare('SELECT id, title, status, present FROM gtd_production_action_rows WHERE owner_id = ?')
+      .all(archived.generation);
+    const importedRows = archivedRows();
+    notes.set(archived.path, archivedNote.replace('- [ ] Keep import task\n', ''));
+    assert.equal((await select('sync', archived.path)).reason, 'observation');
+    assert.deepEqual(archivedRows(), importedRows);
+    notes.set(archived.path, archivedNote);
+    const written = await rpc('changeNoteAction', { ...selected, id: archived.path, operationId: randomUUID(),
+      change: { operation: 'add', text: 'Update through GTD' } });
+    assert.equal((written as { outcome: string }).outcome, 'saved_locally_pending_sync');
+    assert.match(notes.get(archived.path)!, /- \[ \] Update through GTD/);
     await host.harness.behavior.setSettings({ automaticReactivation: true });
     reactivationTime = Date.parse('2026-11-26T20:00:00Z');
     await host.harness.behavior.runSchedule('project-reactivation');

@@ -109,6 +109,8 @@ async function fixture(id: string, code: string) {
   }));
   await writeFile(join(folder, 'server.js'), `
 import { defineRpcContract } from '@get-bb/plugin-sdk';
+import { access, writeFile } from 'node:fs/promises';
+import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
 export default bb => {
   ${code}
@@ -118,9 +120,10 @@ export default bb => {
 `);
   await cli('plugin', 'install', folder, '--yes', '--json');
 }
-async function waitFor(read: () => Promise<unknown>, expected: (result: any) => boolean) {
+async function waitFor(read: () => Promise<unknown>, expected: (result: any) => boolean, timeoutMs?: number) {
   let last: unknown;
-  for (let i = 0; i < 100; i++) {
+  const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+  for (let i = 0; deadline === undefined ? i < 100 : performance.now() < deadline; i++) {
     try { last = await read(); if (expected(last)) return last; }
     catch (error) { last = error; }
     await setTimeout(150);
@@ -168,9 +171,19 @@ try {
   const mirror = { status: ready, mirrorDirectoryGrant: { ...directory, rootDev: String(stat.dev), rootIno: String(stat.ino) },
     mirrorDirectory: directory, mirrorWriteCheck: { ok: true, value: null }, pushChange: null,
     fileReceipts: { ok: true, value: [] }, fileMoveReceipts: { ok: true, value: [] } };
+  const pauseMove = join(root, 'pause-native-move');
+  const moveEntered = join(root, 'native-move-entered');
   await fixture('icloud', `
   const replies = ${JSON.stringify(mirror)};
+  const paused = () => access(${JSON.stringify(pauseMove)}).then(() => true, () => false);
   const handlers = { ...Object.fromEntries(Object.keys(replies).map(key => [key, () => replies[key]])),
+    async fileMoveReceipts(_input, context) {
+      if (await paused()) {
+        await writeFile(${JSON.stringify(moveEntered)}, 'entered');
+        while (await paused()) await setTimeout(25, undefined, { signal: context.experimental_signal });
+      }
+      return replies.fileMoveReceipts;
+    },
     mirrorConfigure: input => ({ ok: true, value: { revision: input.revision } }) };
   `);
   await cli('plugin', 'install', installPath('obsidian'), '--yes', '--json');
@@ -417,27 +430,46 @@ try {
   const actionsBefore = await list(third.id);
   const ownerBefore = await ownership('status', third.id);
   const donePath = 'Projects/Done/Prime.md';
-  const done = await rpc('gtd', 'changeProject', { source, id: third.id, change: { kind: 'done' } });
+  const followMoved = { requestId: randomUUID(), action: { addedBy: unknown.requestId }, status: 'done' };
+  await writeFile(pauseMove, 'pause');
+  const moving = rpc('gtd', 'changeProject', { source, id: third.id, change: { kind: 'done' } });
+  try {
+    await Promise.race([
+      waitFor(() => readFile(moveEntered, 'utf8'), value => value === 'entered'),
+      moving.then(result => { throw new Error('Move finished before the synthetic receipt pause: ' + JSON.stringify(result)); }),
+    ]);
+    assert.equal((await ownership('status', third.id)).state, 'held');
+    assert.equal(await inbox('changeAction', followMoved), 'accepted');
+    assert.equal(await inbox('mutationOutcome', { requestId: followMoved.requestId }), 'pending');
+    assert.equal(await inbox('mutationCommitState', { requestId: followMoved.requestId }), 'not_found');
+    assert.equal(await readFile(join(vault, third.id), 'utf8'), sourceBefore);
+  } finally { await rm(pauseMove, { force: true }); }
+  const done = await moving;
   assert.equal(done.state, 'done', JSON.stringify(done));
   assert.equal(done.movedToDone, true);
   await assert.rejects(lstat(join(vault, third.id)), { code: 'ENOENT' });
   await assert.rejects(lstat(join(vault, third.id.slice(0, -3))), { code: 'ENOENT' });
-  assert.equal(await readFile(join(vault, donePath), 'utf8'), sourceBefore);
   assert.equal(await readFile(join(vault, 'Projects/Done/Prime/Coat.md'), 'utf8'), '# Coat\n');
   assert.equal(await readFile(join(vault, 'Backlinks.md'), 'utf8'),
     '[[Projects/Done/Prime|prime]] and [[Coat|coat]].\n');
   const ownerAfter = await ownership('status', donePath);
   assert.equal(ownerAfter.generation, ownerBefore.generation);
   assert.equal(ownerAfter.projectId, ownerBefore.projectId);
-  assert.deepEqual(await list(donePath), actionsBefore);
   assert.equal((await command('gtd', 'projects', '--status', 'done', '--json')).projects.some((project: { id: string }) => project.id === donePath), true);
   assert.equal(await inbox('addAction', unknown), 'accepted');
   assert.equal(await inbox('mutationOutcome', { requestId: unknown.requestId }), 'applied');
-  assert.equal(await readFile(join(vault, donePath), 'utf8'), sourceBefore);
-  const followMoved = { requestId: randomUUID(), action: { addedBy: unknown.requestId }, status: 'done' };
   assert.equal(await inbox('changeAction', followMoved), 'accepted');
-  await waitFor(() => inbox('mutationOutcome', { requestId: followMoved.requestId }), value => value === 'applied');
-  assert.match(await readFile(join(vault, donePath), 'utf8'), /- \[x\] Fenced generated delivery/);
+  // A worker that observes the fence backs off until its next scheduled pass.
+  await setTimeout(5000);
+  await stopServer();
+  startServer();
+  await waitFor(gtdStatus, plugin => plugin?.status === 'running');
+  assert.equal(await inbox('changeAction', followMoved), 'accepted');
+  await waitFor(() => inbox('mutationOutcome', { requestId: followMoved.requestId }), value => value === 'applied', 85_000);
+  const delivered = await readFile(join(vault, donePath), 'utf8');
+  assert.equal(delivered, sourceBefore.replace('- [ ] Fenced generated delivery', '- [x] Fenced generated delivery'));
+  assert.deepEqual((await list(donePath)).actions, actionsBefore.actions.map((row: { text: string }) =>
+    row.text === unknown.text ? { ...row, status: 'done', complete: true } : row));
   console.log('Verified native Panel Done, companion, backlinks, TODO identity and Inbox Zero follow-up.');
 
   const evidence = { stockBb: '0.50.1', desktop: desktop.desktop, generatedFiles: synthetic.length, project: target.id,

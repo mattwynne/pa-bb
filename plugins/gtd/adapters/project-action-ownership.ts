@@ -105,7 +105,9 @@ export type OwnedProjectMove = {
 };
 
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
-  legacyEvidence: (binding: Binding, planId?: string) => LegacyEvidence, dispatch: <T>(run: () => Promise<T>) => Promise<T>) {
+  legacyEvidence: (binding: Binding, planId?: string, movingGeneration?: string) => LegacyEvidence,
+  dispatch: <T>(run: () => Promise<T>) => Promise<T>,
+  rebindAdmissions: (move: { planId: string; generation: string; source: string; path: string }) => void) {
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);
   const { put } = registry;
@@ -143,13 +145,13 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const row = activePath(target);
     return target.kind === 'project' && row?.path === target.id && !row.move ? row : undefined;
   };
-  function dependentTarget(id: string, scope: string, original: ActionTarget): ActionTarget | undefined {
+  function dependentOwner(id: string, scope: string, original: ActionTarget): Registry | undefined {
     const request = find(id);
     if (!request || scope !== 'production:' + request.generation ||
         request.state !== 'applied' && request.state !== 'unchanged') return;
     const row = registry.generation(request.generation);
-    if (row?.active && row.source === original.source && original.kind === 'project')
-      return { ...original, id: row.path };
+    if (row?.active && row.source === original.source && original.kind === 'project' &&
+        (!row.move || current(row).some(action => action.id === request.action_id))) return row;
   }
   const route = (target: ActionTarget) => {
     if (moveFence(target.source, target.id)) return 'fenced' as const;
@@ -325,6 +327,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
     if (note.sectionMissing && !row.baseline.missing) throw new Hold('section');
     const section = { text: note.section, newline: note.sectionNewline, missing: note.sectionMissing };
+    const project = projectFromNote(posix.join(row.root, row.projectsFolder), row.path);
+    if (project && project !== 'invalid' && project.status !== 'active' &&
+        (section.missing !== row.baseline.missing ||
+          normalizedTodo(row.baseline.text, section.newline ?? todoNewline(section.text)) !== section.text))
+      throw new Hold('observation');
     const rows = observeTodo(note.section, note.sectionNewline);
     if (note.hash === row.baseline.hash) {
       if (section.text === row.baseline.text && section.newline === row.baseline.newline &&
@@ -640,7 +647,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (moveOwner(row.source, row.path, destination, planId)?.generation !== row.generation) throw new Hold('binding');
     assertAccess(row);
     const targets = [row, { ...row, path: destination }];
-    if (targets.some(target => legacyEvidence(target, planId).held ||
+    const movingGeneration = row.move && row.move.planId === planId ? row.generation : undefined;
+    if (targets.some(target => legacyEvidence(target, planId, movingGeneration).held ||
       [...enteredWrites].some(write => write.source === row.source &&
         (touches(target.path, write.path) || write.destination && touches(target.path, write.destination)))))
       throw new Hold('legacy_pending');
@@ -769,6 +777,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           db.transaction(() => {
             put({ ...active, path: location, move: undefined,
               baseline: { ...active.baseline, hash: note.hash, newline: note.sectionNewline } });
+            rebindAdmissions({ planId: move.planId, generation: active.generation, source, path: location });
             recordPlan();
           }).immediate();
           lastInventory = undefined;
@@ -1053,7 +1062,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
   }
   let observationOffset = 0;
-  return { route, read, change, request: find, status, control, guardedSdk, activeTarget, dependentTarget, checkLegacyTodo, moveReadiness,
+  return { route, read, change, request: find, status, control, guardedSdk, activeTarget, dependentOwner, checkLegacyTodo, moveReadiness,
     reviewMove, runMove, moveFence,
     fence: (source: string, id: string) => moveFence(source, id) || ownerFence(source, id),
     sync,

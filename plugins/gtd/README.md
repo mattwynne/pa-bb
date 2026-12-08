@@ -217,6 +217,8 @@ Area project lists check active conversations for the selected Area and status. 
 
 `bb gtd ownership preview` and `bb gtd ownership activate` accept exact Project landing notes in any recognized status. Activation still requires the reviewed revision for each selected note.
 
+After import, edit owned TODOs through GTD. An independent edit in a Deferred, Someday or Done TODO causes GTD to hold delivery for that project.
+
 Use the ordinary Project status or rename controls. GTD checks that the current TODO is saved before it moves the note. The owner generation and action IDs follow the Project once GTD verifies the destination.
 
 If a move is interrupted, inspect its original plan with `gtd_check_project_change`. Set `finishLinks` to continue with the same plan. GTD holds TODO writes at both paths until the move and TODO view are confirmed. An attempted companion-folder move with an inconclusive receipt stays held. A native Obsidian link rewrite inside the moved note's `## TODO` also holds the move if it changes the section text. Link repairs elsewhere can proceed through the normal Obsidian move.

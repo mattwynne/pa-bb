@@ -256,7 +256,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return evidence.pending > 0 || evidence.unresolved > 0;
     },
   });
-  const production = cohort ? undefined : projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite);
+  const production = cohort ? undefined : projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite,
+    ({ planId, generation, source, path }) => mutationQueue.rebindWaitingForMove(planId, 'production:' + generation, JSON.stringify([source, path])));
   const backupProduction = production ? productionInspectionBackup(db) : undefined;
   if (cohort || production) bb = Object.create(bb, { sdk: { value: cohort?.guardedSdk ?? production!.guardedSdk } });
 
@@ -362,13 +363,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     transition = task;
     try { return await task; } finally { transition = undefined; invalidate(); }
   }
-  function legacyOwnershipEvidence({ source, path }: { source: string; path: string }, planId?: string) {
+  function legacyOwnershipEvidence({ source, path }: { source: string; path: string }, planId?: string, movingGeneration?: string) {
     // Called once by preview and again inside the drained transition. The
     // original admission rows survive activation and release.
     const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
     const touches = (value: unknown) => typeof value === 'string' && [path, path.slice(0, -3)].some(candidate =>
       key(value) === key(candidate) || key(value).startsWith(key(candidate) + '/') || key(candidate).startsWith(key(value) + '/'));
-    const commands = mutationQueue.ownershipEvidence(source, touches);
+    const commands = mutationQueue.ownershipEvidence(source, touches,
+      planId && movingGeneration ? { planId, scope: 'production:' + movingGeneration } : undefined);
     const unfinishedMoves = (db.prepare(`SELECT id, plan, move_op, attempted FROM project_change_plans
       WHERE json_extract(plan, '$.source') = ? AND coalesce(json_extract(plan, '$.settled'), 0) = 0`).all(source) as
       { id: string; plan: string; move_op: string | null; attempted: string }[]).some(row => {
@@ -1059,21 +1061,30 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   function commandAction(caller: string, action: Extract<Command, { kind: 'change_action' }>['action']) {
     if ('target' in action) return { target: action.target, text: action.text };
     const addition = mutationQueue.request(caller, action.addedBy);
-    if (addition?.command.kind === 'add_action') return {
-      target: production?.dependentTarget('plugin:' + action.addedBy, addition.scope, addition.command.target) ?? addition.command.target,
+    if (addition?.command.kind !== 'add_action') return;
+    const owner = production?.dependentOwner('plugin:' + action.addedBy, addition.scope, addition.command.target);
+    return {
+      owner,
+      target: owner ? { ...addition.command.target, id: owner.path } : addition.command.target,
       text: withActionContexts(addition.command.text, '', addition.command.contexts),
     };
   }
-  const mutationQueue: ReturnType<typeof mutations> = mutations(bb, (command, scope, caller, prepared, remember, signal) =>
+  const mutationQueue: ReturnType<typeof mutations> = mutations(bb, (command, scope, caller, prepared, remember, signal, waitingForMove) =>
     withWrite(async () => {
+      const actionTarget = command.kind === 'add_action' ? command.target
+        : command.kind === 'change_action' ? commandAction(caller, command.action)?.target : undefined;
+      const folder = actionTarget ? actionsFolder(actionTarget.kind) : 'projectsFolder';
+      const selection = await configured(folder, command.kind === 'project');
       const action = command.kind === 'change_action' ? commandAction(caller, command.action) : undefined;
       if (command.kind === 'change_action' && !action) return 'needs_attention';
       const target = command.kind === 'add_action' ? command.target : action?.target;
-      const folder = target ? actionsFolder(target.kind) : 'projectsFolder';
-      const selection = await configured(folder, command.kind === 'project');
       const productionRoute = target && production?.route(target);
       const addedBy = command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
-      if (productionRoute === 'fenced') return 'needs_attention';
+      if (productionRoute === 'fenced') {
+        const owner = action?.owner;
+        return !prepared && waitingForMove && owner?.move?.planId === waitingForMove && scope === 'production:' + owner.generation
+          ? 'retry' : 'needs_attention';
+      }
       if (production && target && productionRoute === 'owned') {
         const row = production.activeTarget(target)!;
         if (prepared || scope !== 'production:' + row.generation) return 'needs_attention';
@@ -1158,19 +1169,23 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const dependency = command.kind === 'add_action' ? command.afterProject
       : command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
     const prerequisite = dependency ? mutationQueue.request(caller, dependency) : undefined;
-    const target = command.kind === 'project' ? { kind: 'project' as const, source: command.area.source, id: command.projectId }
-      : command.kind === 'add_action' ? command.target : commandAction(caller, command.action)?.target;
-    if (!target || dependency && !prerequisite) return 'rejected' as const;
+    const originalTarget = command.kind === 'project' ? { kind: 'project' as const, source: command.area.source, id: command.projectId }
+      : command.kind === 'add_action' ? command.target : 'target' in command.action ? command.action.target
+        : prerequisite?.command.kind === 'add_action' ? prerequisite.command.target : undefined;
+    if (!originalTarget || dependency && !prerequisite) return 'rejected' as const;
     if (command.kind === 'add_action' && prerequisite && (prerequisite.command.kind !== 'project' ||
-        target.kind !== 'project' || prerequisite.command.projectId !== target.id || prerequisite.command.area.source !== target.source))
+        originalTarget.kind !== 'project' || prerequisite.command.projectId !== originalTarget.id || prerequisite.command.area.source !== originalTarget.source))
       return 'rejected' as const;
     try {
-      const selection = await configured(actionsFolder(target.kind), command.kind === 'project');
+      const selection = await configured(actionsFolder(originalTarget.kind), command.kind === 'project');
       const [source, ...root] = selection.config.vaultId!.split('/');
+      const action = command.kind === 'change_action' ? commandAction(caller, command.action) : undefined;
+      const target = action?.target ?? originalTarget;
+      const waitingForMove = action?.owner?.move?.planId;
       const productionRoute = production?.route(target);
-      if (productionRoute === 'fenced' || command.kind === 'project' && production?.fence(target.source, target.id))
+      if (productionRoute === 'fenced' && !waitingForMove || command.kind === 'project' && production?.fence(target.source, target.id))
         return 'rejected' as const;
-      const productionOwner = productionRoute === 'owned' ? production?.activeTarget(target) : undefined;
+      const productionOwner = waitingForMove ? action.owner : productionRoute === 'owned' ? production?.activeTarget(target) : undefined;
       const route = cohort?.route(target, command.kind === 'project' ? 'legacy-write' : 'actions');
       if (route === 'fenced') return 'rejected' as const;
       const owned = route === 'owned' ? cohort : undefined;
@@ -1189,7 +1204,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       signal.throwIfAborted();
       if (closing) return 'rejected' as const;
       return mutationQueue.accept(caller, command, queueScope,
-        JSON.stringify([target.source, productionOwner?.path ?? (owned ? owned.ownerId(target) : target.id)]), dependency);
+        JSON.stringify([target.source, productionOwner?.path ?? (owned ? owned.ownerId(target) : target.id)]), dependency, waitingForMove);
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code === 'unconfigured' || code === 'invalid_configuration') return 'rejected' as const;

@@ -143,7 +143,7 @@ export function safeChangeError(e: unknown) {
 }
 export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>,
   reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean,
-  production?: Pick<ReturnType<typeof projectActionOwnership>, 'reviewMove' | 'runMove' | 'moveFence'>) {
+  production?: Pick<ReturnType<typeof projectActionOwnership>, 'reviewMove' | 'runMove' | 'moveFence' | 'fence'>) {
   const db = bb.storage.database();
   db.exec(
     `CREATE TABLE IF NOT EXISTS project_change_plans (id TEXT PRIMARY KEY, created INTEGER NOT NULL, plan TEXT NOT NULL, move_op TEXT, attempted TEXT NOT NULL DEFAULT '[]')`,
@@ -582,7 +582,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
           return held();
         }
       }
-      db.prepare('UPDATE project_change_plans SET move_op=? WHERE id=?').run(receipt.operationId, input.planId);
       const attempted = JSON.parse(row.attempted) as string[];
       for (const ref of before) {
         if (attempted.includes(ref.threadId))
@@ -599,9 +598,12 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         const meta = await bb.sdk.threads.getPluginMetadata({ threadId: ref.threadId });
         const current = z.object({ source: z.literal(s.source), id: z.literal(p.id) }).safeParse(meta.project);
         if (!current.success) refuse('Thread reference changed; stop.');
+        if (!owned && [p.id, p.owner, destinationId].some(path => production?.fence(s.source, path)))
+          refuse('An owned project or pending move fences these conversation links. Inspect the original move receipt.');
+        signal.throwIfAborted();
         attempted.push(ref.threadId);
-        db.prepare('UPDATE project_change_plans SET attempted=? WHERE id=?').run(
-          JSON.stringify(attempted),
+        db.prepare('UPDATE project_change_plans SET move_op=?, attempted=? WHERE id=?').run(
+          receipt.operationId, JSON.stringify(attempted),
           input.planId,
         );
         await bb.sdk.threads.updatePluginMetadata({
@@ -615,6 +617,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         )
           refuse('Thread write not verified. Inspect before continuing.');
       }
+      if (!before.length)
+        db.prepare('UPDATE project_change_plans SET move_op=? WHERE id=?').run(receipt.operationId, input.planId);
       if (completedState === 'links_verified') {
         if (owned) {
           if (p.areaOperation && (await observeNote(p.source, destinationId, signal, p.areaOperation)).receipt !== savedLocally ||

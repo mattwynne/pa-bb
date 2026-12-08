@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { projectChanges } from '../core/project-changes.ts';
+import { productionActionRegistry } from '../adapters/project-action-registry.ts';
 import { leadingEmoji, parseProjectEmoji } from '../core/project-emoji.ts';
 
 const source = 'one', owner = 'Projects/Example.md', done = 'Projects/Done/Example.md';
@@ -419,6 +420,27 @@ test('a historical paired plan is inspected only through its original move recei
   await f.tool('gtd_check_project_change', { planId, finishLinks: true }, true);
   assert.equal(f.writes(), 0);
   f.moves.set(planId, receipt);
+  const db = f.handles.host.bb.storage.database();
+  const registry = productionActionRegistry(db);
+  const binding = { source, root: '', projectsFolder: 'Projects', areasFolder: 'Areas', active: true,
+    generation: randomUUID(), projectId: 'project-' + randomUUID(), fingerprint: digest('fixture'),
+    baseline: { hash: digest('fixture note'), text: '', actions: [] }, observation: 0 };
+  for (const checkpoint of [
+    { ...binding, path: owner },
+    { ...binding, path: done },
+    { ...binding, path: 'Projects/Deferred/Example.md', move: {
+      planId: randomUUID(), destination: done, expectedHash: binding.baseline.hash,
+    } },
+  ]) {
+    registry.put(checkpoint);
+    assert.equal((await f.tool('gtd_check_project_change', { planId })).state, 'links_pending');
+    await f.tool('gtd_check_project_change', { planId, finishLinks: true }, true);
+    assert.equal(f.meta.project.id, owner);
+    assert.equal(f.writes(), 0);
+    assert.deepEqual(db.prepare('SELECT move_op, attempted FROM project_change_plans WHERE id = ?').get(planId),
+      { move_op: null, attempted: '[]' });
+  }
+  registry.put({ ...binding, path: done, active: false });
   const result = await f.tool('gtd_check_project_change', { planId, finishLinks: true });
   assert.equal(result.state, 'links_verified');
   assert.equal(f.meta.project.id, done);

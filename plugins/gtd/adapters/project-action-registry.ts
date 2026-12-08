@@ -96,9 +96,10 @@ export function productionActionRegistry(db: Db) {
         json_extract(checkpoint, '$.move.planId') AS move_plan
       FROM gtd_production_owners WHERE active = 1 AND source = ?`).all(source),
     path: (path: string, source?: string) => db.prepare<[string, string | null], { checkpoint: string }>(
-      `SELECT checkpoint FROM gtd_production_owners
-       WHERE rowid IN (SELECT max(rowid) FROM gtd_production_owners
-         WHERE path = ? AND source = coalesce(?, source) GROUP BY source) LIMIT 2`).all(path, source ?? null).map(decode),
+      `SELECT checkpoint FROM (
+         SELECT checkpoint, row_number() OVER (PARTITION BY source ORDER BY active DESC, rowid DESC) AS preference
+         FROM gtd_production_owners WHERE path = ? AND source = coalesce(?, source)
+       ) WHERE preference = 1 LIMIT 2`).all(path, source ?? null).map(decode),
     page: (limit: number, offset: number, active: boolean) => db.prepare<[number, number], { checkpoint: string }>(
       `SELECT checkpoint FROM gtd_production_owners ${active ? 'WHERE active = 1' : ''}
        ORDER BY rowid DESC LIMIT ? OFFSET ?`).all(limit, offset).map(decode),
