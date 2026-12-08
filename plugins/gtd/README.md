@@ -22,6 +22,23 @@ The immediate status folders are `Active`, `Deferred`, `Someday`, `Done`, and `C
 
 Areas use immediate Markdown notes and folders. The filename without `.md`, or the folder name for a folder-only Area, supplies the display name. A note and folder with the same name form one Area whose ID is the note path. Empty and attachment-only folders remain eligible. Nested notes can be Area targets without appearing as separate Areas in the index. Project landing notes with invalid YAML make the project inventory partial.
 
+## Review identities before cutover
+
+Run `bb gtd cutover identity-preview` for a summary on the configured legacy Obsidian source. Save the full report privately.
+
+```sh
+umask 077
+bb gtd cutover identity-preview --json > identity-review.json
+```
+
+The report pins the visible inventory, vault directory and checked note revisions. `reviewed` means the evidence passed the rechecks. Inspect `findings` and each row's `holds` before using a proposal. `held` with exit code 2 means the scan could not establish its evidence. The review is bounded to 1,000 candidates, 2 MB of inventory and report data each, and five minutes, within the provider's own limits. Missing required directory evidence, incomplete inventory, or a changed or conflicted note holds the report. Visible inventory can omit hidden entries, and the checks are successive reads.
+
+`observedStableId` records a unique valid declaration in the checked scope. `reservedId` is a proposal tied to the checked path and revision. Repeating unchanged evidence reuses the proposal. Folder-only Areas need a verified binding. People and Contexts remain provisional. Area assignments show the original parsed value, the paths used by legacy GTD, and member-by-member observations for mixed declarations. Nested targets keep their exact paths. Note aliases are reported separately from BB references and historical keys.
+
+Use `--review-stdin` with single-line JSON of up to 16 KiB to include optional review evidence. An `areaChoice` takes the exact `projectPath`, `expectedDeclaration` and current note-backed `targetAreaPath`. It reports a proposed reassignment alongside the existing one and refuses a stale or unverified choice. Each entry in `moves` takes `kind`, `oldPath`, `operationId` and `baselineHash`. A checked move receipt with the matching source hash and current destination version can prove that exact historical path mapping. Actual bookmarks are unavailable. A current path match or note alias alone leaves historical lineage unknown.
+
+GTD stores only proposal reservations for this review. Obsidian's checked reads may refresh its receipt or conflict records. The strict `cutover preview` and `cutover rehearse` commands retain their existing gates.
+
 ## Move one project or change its Areas
 
 Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of exact Area paths in `areaPaths`. Use an empty list to clear the assignments. `bb gtd area-targets --json` lists one level of Area note and folder paths. Pass `--folder` to descend and `--offset` for the next page.

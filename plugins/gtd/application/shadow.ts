@@ -42,12 +42,14 @@ export interface ShadowStore {
 }
 
 const declaredIdPattern = /^(project|area)[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+export const isDeclaredIdentity = (kind: 'project' | 'area', value: unknown): value is string =>
+  typeof value === 'string' && declaredIdPattern.test(value) && value.startsWith(kind);
 
 export function identifyObservation(kind: RecordKind, path: string, hash: string | null, idValue: unknown,
   digest: (value: unknown) => string): Binding {
   let declaredId: string | null = null;
   if ((kind === 'project' || kind === 'area') && idValue !== undefined) {
-    if (typeof idValue !== 'string' || !declaredIdPattern.test(idValue) || !idValue.startsWith(kind)) {
+    if (!isDeclaredIdentity(kind, idValue)) {
       throw new ShadowHold({ reason: 'invalid_declared_identity', path });
     }
     declaredId = idValue;
