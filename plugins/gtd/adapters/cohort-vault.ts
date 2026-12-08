@@ -66,7 +66,9 @@ export type CohortManifest = z.infer<typeof cohortManifest>;
 export type CohortScope = { vaultId?: string; projectsFolder: string; areasFolder: string; automaticReactivation?: boolean };
 
 export class CohortHold extends Error {
-  constructor(readonly reason: 'scope' | 'partial' | 'binding' | 'section' | 'conflict' | 'observation' | 'receipt' | 'move' | 'legacy_pending') {
+  constructor(readonly reason: 'scope' | 'partial' | 'binding' | 'section' | 'conflict' | 'observation' | 'receipt' | 'move' | 'legacy_pending',
+    readonly detail?: 'missing_reviewed_links' | 'link_evidence_unavailable' | 'affected_evidence_changed' |
+      'move_receipt_unconfirmed' | 'move_refused' | 'destination_thread_references') {
     super(reason);
   }
 }
@@ -81,13 +83,17 @@ const checkedMove = z.object({
   localExpectedTree: hash.optional(),
 });
 const moveProjection = z.strictObject({ revision: hash, noteHash: hash, current: hash, projected: z.array(hash).max(2) });
-const moveEvidence = moveProjection.extend({ noteIdentity: hash, afterSave: moveProjection.optional(), savedRevision: hash.optional() });
+const moveEvidence = moveProjection.extend({ noteIdentity: hash, affected: z.literal(true).optional(),
+  afterSave: moveProjection.optional(), savedRevision: hash.optional() });
 export type ProjectMoveEvidence = z.output<typeof moveEvidence>;
 export type MoveStep = { path: string; destination: string; kind: 'note' | 'folder' };
 export const projectMoveSteps = (path: string, destination: string): [MoveStep, MoveStep] => [
   { path, destination, kind: 'note' },
   { path: path.slice(0, -3), destination: destination.slice(0, -3), kind: 'folder' },
 ];
+export const moveDestinationOccupied = (paths: readonly string[], folders: readonly string[], destination: string) =>
+  paths.some(path => pathKey(path) === pathKey(destination)) ||
+  folders.some(folder => [destination, destination.slice(0, -3)].some(path => pathKey(path) === pathKey(folder)));
 
 export function sectionValues(text: string, contexts: ReadonlySet<string>): ActionValues[] {
   const lines = text.split(/\r?\n/u).filter(line => line.trim());
@@ -306,8 +312,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
       hasCompanion: inventory.folders.some(folder => pathKey(folder) === pathKey(current.slice(0, -3))),
       folders: inventory.folders,
       paths: inventory.notes.map(row => row.path),
-      destinationOccupied: inventory.notes.some(n => pathKey(n.path) === pathKey(destination)) ||
-        inventory.folders.some(folder => [destination, destination.slice(0, -3)].some(p => pathKey(p) === pathKey(folder))) };
+      destinationOccupied: moveDestinationOccupied([...foundPaths], inventory.folders, destination) };
   };
   function checkedCorrespondence({ active, archived, legacy, snoozed }: Awaited<ReturnType<ObsidianBackend['previewCorrespondence']>>): CorrespondenceSections {
     const value = combineCorrespondence(active, archived, legacy, snoozed);
@@ -396,13 +401,15 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
         kind: 'note', operationId, expectedHash, ...(replay && { type: 'move' }),
       }, signal)),
     async moveEvidence(path: string, steps: MoveStep[], signal: AbortSignal,
-      field?: { deferUntil: string | null; saveOperationId?: never } | { saveOperationId: string; deferUntil?: never }) {
+      field?: { deferUntil: string | null; saveOperationId?: never } | { saveOperationId: string; deferUntil?: never },
+      pair?: Pick<MoveStep, 'path' | 'destination'>) {
       const proof = moveEvidence.parse(await rpc('projectMoveEvidence', {
         vaultId: m.vaultId, path, steps,
         ...(field?.deferUntil !== undefined && { deferUntil: field.deferUntil }),
         ...(field?.saveOperationId && { saveOperationId: field.saveOperationId }),
+        ...(pair && { pair: { path: pair.path, destination: pair.destination } }),
       }, signal));
-      if (proof.projected.length !== steps.length || (field?.deferUntil === undefined ? proof.afterSave !== undefined :
+      if (!!pair !== !!proof.affected || proof.projected.length !== steps.length || (field?.deferUntil === undefined ? proof.afterSave !== undefined :
         proof.afterSave?.projected.length !== steps.length) || !!proof.savedRevision !== !!field?.saveOperationId)
         throw new CohortHold('move');
       return proof;

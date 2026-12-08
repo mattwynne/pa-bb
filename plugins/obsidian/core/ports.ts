@@ -76,10 +76,12 @@ export interface VaultFiles {
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
   projectMoveEvidence?(input: Pick<PathMove, 'vaultId' | 'path'> & {
     steps: Array<Pick<PathMove, 'path' | 'destination' | 'kind'>>;
+    pair?: Pick<PathMove, 'path' | 'destination'>;
     deferUntil?: string | null;
     saveOperationId?: string;
   }, revision: number, signal?: AbortSignal): Promise<{
     revision: string; noteHash: string; noteIdentity: string; current: string; projected: string[];
+    affected?: true;
     afterSave?: { revision: string; noteHash: string; current: string; projected: string[] };
     savedRevision?: string;
   }>;

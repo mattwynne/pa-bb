@@ -24,7 +24,7 @@ import { editRelationships, relationshipTable, relationshipsHeading } from '../c
 import type { areaStandardInput, createProjectResult, relationshipUpdate, standardSaveResult } from '../contract.ts';
 import type { z } from 'zod';
 import { cohortStore, hasCohort } from './cohort-sqlite.ts';
-import { actionSection, cohortManifest, cohortVault, CohortHold, digest, cohortNoteLimit, pathKey, projectMoveSteps,
+import { actionSection, cohortManifest, cohortVault, CohortHold, digest, cohortNoteLimit, moveDestinationOccupied, pathKey, projectMoveSteps,
   type CohortScope, type CohortManifest, type ProjectMoveEvidence } from './cohort-vault.ts';
 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
@@ -35,11 +35,24 @@ type ActionView = { text: string; hash: string };
 type HoldReason = CohortHold['reason'] | 'unavailable';
 type ChangeOutcome = Request['state'] | 'changed' | 'missing_action' | 'invalid_section' | 'unavailable';
 type Surface = 'actions' | 'correspondence' | 'roles' | 'standard' | 'reference' | 'legacy-write';
-type CatalogOutcome = { state: 'applied' | 'pending' | 'blocked'; id: string; planId?: string };
+type MoveProgress = {
+  state: 'pending' | 'needs_attention';
+  reason?: CohortHold['detail'] | HoldReason;
+  nextAction?: string;
+  note: StepProgress;
+  folder: StepProgress;
+};
+type StepProgress = { path: string; destination: string; operationId?: string;
+  originalOperationId?: string; state: 'confirmed' | 'refused' | 'unconfirmed' | 'not_started' };
+type CatalogOutcome = { state: 'applied' | 'pending' | 'blocked'; id: string; planId?: string; moveProgress?: MoveProgress };
+
+function sameReviewedPair(review: ProjectMoveEvidence, proof: ProjectMoveEvidence) {
+  return isDeepStrictEqual(review, review.affected ? { ...proof, revision: review.revision } : proof);
+}
 interface ActionCohort {
   createProject(area: string, title: string, operationId: string, signal: AbortSignal): Promise<z.output<typeof createProjectResult>>;
 
-  updateProject(id: string, edit: ProjectCommand, signal: AbortSignal): Promise<CatalogOutcome>;
+  updateProject(id: string, edit: ProjectCommand, signal: AbortSignal, standaloneOnly?: true): Promise<CatalogOutcome>;
   prepareProject(id: string, command: ProjectCommand, expectedHash: string, signal: AbortSignal):
     Promise<{ state: 'prepared' | 'already_complete' | 'blocked'; id: string; destination?: string; planId?: string;
       next?: { tool: 'gtd_apply_project_change'; input: { planId: string } } }>;
@@ -161,6 +174,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   let active = Promise.resolve<unknown>(undefined);
   let closing = false;
   const holds = new Map<ActionTarget['kind'], HoldReason>();
+  let pairedHold: { operationId: string; reason: NonNullable<MoveProgress['reason']> } | undefined;
   const currentHold = () => holds.get('project') ?? holds.get('area');
   const referenceHeld = () => [...holds.values()].some(reason => reason === 'binding' || reason === 'scope');
   function serialize<T>(run: () => Promise<T>) {
@@ -359,8 +373,8 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
             if (effect.companion) {
               const pair = checkedDeferral(attempt, effect);
               const proof = await vault.moveEvidence(state.path, projectMoveSteps(state.path, effect.destination), signal,
-                { deferUntil: effect.after.deferUntil });
-              if (!isDeepStrictEqual(proof, pair)) throw new CohortHold('move');
+                { deferUntil: effect.after.deferUntil }, pair.affected ? { path: state.path, destination: effect.destination } : undefined);
+              if (!sameReviewedPair(pair, proof)) throw new CohortHold('move');
             }
           }
         }
@@ -488,79 +502,83 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       const request = ledger.pending();
       if (!request?.id.startsWith('catalog:')) throw new CohortHold('move');
       const { destination, pair } = JSON.parse(request.effect) as ProjectDelivery;
-      // Earlier checkpoints cannot prove the original BB link targets.
-      // Once a link breaks, agreement that it is missing proves nothing about them.
-      if (!pair || destination !== move.destination) throw new CohortHold('move');
+      if (destination !== move.destination) throw new CohortHold('move');
+      if (!pair) throw new CohortHold('move', 'missing_reviewed_links');
       const [note, folder] = projectMoveSteps(state.path, move.destination);
+      const scope = pair.affected ? note : undefined;
       let { paired } = move;
+      if (paired.folderConfirmed && (!paired.folder || !paired.noteConfirmed)) throw new CohortHold('move');
       const saveMove = () => put({ ...state, move: { ...move, paired } });
-      async function receiptOutcome(step: typeof note, attempt: CheckedMoveAttempt, expectedHash?: string) {
-        const receipt = await vault.moveReceipt(attempt.operationId, signal);
-        if (!receipt) return;
-        if (receipt.operationId !== attempt.operationId || receipt.vaultId !== parsed.vaultId ||
-            receipt.path !== step.path || receipt.destination !== step.destination ||
-            receipt.localExpectedTree !== attempt.revision || (expectedHash && receipt.localExpectedHash !== expectedHash) ||
-            receipt.outcome === 'uncertain') throw new CohortHold('move');
-        return receipt.outcome;
+      async function evidence(path: string, steps: typeof note[]) {
+        try { return await vault.moveEvidence(path, steps, signal, undefined, scope); }
+        catch (error) {
+          signal.throwIfAborted();
+          throw new CohortHold('move', 'link_evidence_unavailable');
+        }
       }
-      async function dispatch(step: typeof note, attempt: CheckedMoveAttempt, replay: boolean, expectedHash?: string) {
-        // BB thread references can change independently of the provider's
-        // tree revision, including while a prepared operation is offline.
+
+      async function deliver(step: typeof note, attempt: CheckedMoveAttempt | undefined,
+        checkedRevision: () => Promise<string>, checkpoint: (attempt: CheckedMoveAttempt) => void, expectedHash?: string) {
+        const outcome = attempt && await pairedReceipt(step, attempt, signal, expectedHash);
+        if (outcome === 'moved_locally_pending_sync') return;
+        const revision = await checkedRevision();
+        const replay = !!attempt && outcome === undefined && recover;
+        if (!attempt || outcome === 'not_moved') {
+          signal.throwIfAborted();
+          attempt = { operationId: noteOperationId(), revision,
+            ...(attempt && { originalOperationId: attempt.originalOperationId ?? attempt.operationId }) };
+          checkpoint(attempt);
+        } else if (!replay && revision !== attempt.revision) {
+          throw new CohortHold('move', 'affected_evidence_changed');
+        }
+        // Replay the exact prepared input. If the complete tree has changed,
+        // its checked dispatch can record a refusal only after establishing
+        // nonpublication. That receipt permits a fresh checked attempt.
         await verifyMoveReferences(state, move.destination, signal);
         await vault.checkedMove(step, attempt.operationId, attempt.revision, signal, replay, expectedHash);
-        if (await receiptOutcome(step, attempt, expectedHash) !== 'moved_locally_pending_sync')
-          throw new CohortHold('move');
+        const delivered = await pairedReceipt(step, attempt, signal, expectedHash);
+        if (delivered !== 'moved_locally_pending_sync')
+          throw new CohortHold('move', delivered === 'not_moved' ? 'move_refused' : 'move_receipt_unconfirmed');
       }
-      async function intermediateProof() {
-        const proof = await vault.moveEvidence(note.destination, [folder], signal);
-        if (proof.noteIdentity !== paired.noteIdentity || proof.current !== paired.afterNote ||
-            proof.projected[0] !== paired.afterFolder) throw new CohortHold('move');
-        return proof;
-      }
+
       if (!paired.noteConfirmed) {
-        let attempt = { operationId: move.operationId, revision: paired.noteRevision };
-        const outcome = await receiptOutcome(note, attempt, move.expectedHash);
-        if (outcome !== 'moved_locally_pending_sync') {
-          if (recover || outcome === 'not_moved') {
-            const proof = await vault.moveEvidence(note.path, [note, folder], signal);
-            if (proof.revision !== paired.noteRevision || proof.noteHash !== move.expectedHash ||
-                proof.noteIdentity !== paired.noteIdentity || proof.current !== paired.original ||
-                proof.projected[0] !== paired.afterNote || proof.projected[1] !== paired.afterFolder) throw new CohortHold('move');
-          }
-          if (outcome === 'not_moved') {
-            // Only an exact terminal refusal retires the previous attempt.
-            attempt = { ...attempt, operationId: noteOperationId() };
-            move = { ...move, operationId: attempt.operationId };
-            saveMove();
-          }
-          await dispatch(note, attempt, recover && outcome === undefined, move.expectedHash);
-        }
-        const intermediate = await intermediateProof();
-        const checked = await inspect(note.destination, signal);
-        if (checked.hash !== intermediate.noteHash) throw new CohortHold('move');
+        await deliver(note, { operationId: move.operationId, revision: paired.noteRevision,
+          originalOperationId: paired.originalNoteOperationId }, async () => {
+          // Fresh admission just checked this snapshot and the adapter still
+          // compares it at dispatch. Recovery must also reprove the effects.
+          if (!recover) return paired.noteRevision;
+          const proof = await evidence(note.path, [note, folder]);
+          if ((!scope && proof.revision !== paired.noteRevision) || proof.noteHash !== move.expectedHash ||
+              proof.noteIdentity !== paired.noteIdentity || proof.current !== paired.original ||
+              proof.projected[0] !== paired.afterNote || proof.projected[1] !== paired.afterFolder)
+            throw new CohortHold('move', 'affected_evidence_changed');
+          return proof.revision;
+        }, attempt => {
+          move = { ...move, operationId: attempt.operationId };
+          paired = { ...paired, noteRevision: attempt.revision, originalNoteOperationId: attempt.originalOperationId };
+          saveMove();
+        }, move.expectedHash);
         paired = { ...paired, noteConfirmed: true };
         saveMove();
       }
-      let attempt = paired.folder;
-      const outcome = attempt && await receiptOutcome(folder, attempt);
-      if (outcome !== 'moved_locally_pending_sync') {
-        const replay = !!attempt && outcome === undefined;
-        if (!attempt || outcome === 'not_moved') {
-          const proof = await intermediateProof();
-          signal.throwIfAborted();
-          attempt = { operationId: noteOperationId(), revision: proof.revision };
-          paired = { ...paired, folder: attempt };
+      if (!paired.folderConfirmed) {
+        await deliver(folder, paired.folder, async () => {
+          const proof = await evidence(note.destination, [folder]);
+          if (proof.noteIdentity !== paired.noteIdentity || proof.current !== paired.afterNote ||
+              proof.projected[0] !== paired.afterFolder) throw new CohortHold('move', 'affected_evidence_changed');
+          return proof.revision;
+        }, folder => {
+          paired = { ...paired, folder };
           saveMove();
-        } else if ((await intermediateProof()).revision !== attempt.revision) {
-          throw new CohortHold('move');
-        }
-        await dispatch(folder, attempt, replay);
+        });
+        paired = { ...paired, folderConfirmed: true };
+        saveMove();
       }
       const checked = await inspect(note.destination, signal);
       await verifyMoveReferences(state, move.destination, signal);
-      const final = await vault.moveEvidence(note.destination, [], signal);
+      const final = await evidence(note.destination, []);
       if (final.noteIdentity !== paired.noteIdentity || final.current !== paired.afterFolder || final.noteHash !== checked.hash)
-        throw new CohortHold('move');
+        throw new CohortHold('move', 'affected_evidence_changed');
       signal.throwIfAborted();
       transaction(() => {
         if (ledger.pending()?.id !== request.id || !isDeepStrictEqual(get().move, { ...move, paired }))
@@ -635,8 +653,8 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           if (pair) {
             if (!pair.afterSave || assignmentChanged || patch.deferUntil !== desired.deferUntil) throw new CohortHold('move');
             const proof = await vault.moveEvidence(state.path, projectMoveSteps(state.path, destination), signal,
-              { deferUntil: desired.deferUntil });
-            if (baseline.hash !== proof.noteHash || !isDeepStrictEqual(proof, pair)) throw new CohortHold('move');
+              { deferUntil: desired.deferUntil }, pair.affected ? { path: state.path, destination } : undefined);
+            if (baseline.hash !== proof.noteHash || !sameReviewedPair(pair, proof)) throw new CohortHold('move');
           }
           const savedHash = await vault.fieldPreview(state.path, baseline.hash, operationId, patch, signal);
           if (pair && savedHash !== pair.afterSave?.noteHash) throw new CohortHold('move');
@@ -648,19 +666,19 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           const observed = await inspect(ready.path, signal, kind, destination);
           if (!!companion !== observed.hasCompanion || observed.destinationOccupied || observed.hash !== ready.baseline?.hash ||
               !observed.folders.includes(posix.dirname(destination))) throw new CohortHold('move');
-          await verifyMoveReferences(ready, destination, signal);
+          if (!companion) await verifyMoveReferences(ready, destination, signal);
           const saveOperationId = pair?.afterSave ? ready.pairedFieldSave : undefined;
           if (pair?.afterSave && (!saveOperationId || saveOperationId !== ledger.pending()?.save_id))
             throw new CohortHold('receipt');
           const proof = companion ? await vault.moveEvidence(ready.path, projectMoveSteps(ready.path, destination), signal,
-            saveOperationId ? { saveOperationId } : undefined) : undefined;
+            saveOperationId ? { saveOperationId } : undefined, pair?.affected ? { path: ready.path, destination } : undefined) : undefined;
           if (proof) {
             if (!pair || observed.hash !== proof.noteHash) throw new CohortHold('move');
             const { afterSave, ...reviewed } = pair;
             if (afterSave) {
               const { savedRevision, noteHash, current, projected } = proof;
               if (!isDeepStrictEqual({ revision: savedRevision, noteHash, current, projected }, afterSave)) throw new CohortHold('move');
-            } else if (!isDeepStrictEqual(proof, reviewed)) throw new CohortHold('move');
+            } else if (!sameReviewedPair(reviewed, proof)) throw new CohortHold('move');
           }
           signal.throwIfAborted();
           const move = { operationId: noteOperationId(), expectedHash: observed.hash, destination,
@@ -726,8 +744,14 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       await confirmAttempt(get(), signal);
     }
     async function trySync(signal: AbortSignal) {
-      try { await sync(signal); holds.delete(kind); return 'ready' as const; }
-      catch (error) { return hold(error, kind); }
+      try { await sync(signal); holds.delete(kind); if (kind === 'project') pairedHold = undefined; return 'ready' as const; }
+      catch (error) {
+        const reason = hold(error, kind);
+        const move = get().move;
+        if (kind === 'project' && move?.paired)
+          pairedHold = { operationId: move.operationId, reason: (error instanceof CohortHold ? error.detail : undefined) ?? reason };
+        return reason;
+      }
     }
 
     const commit = transaction((id: string, fingerprint: string, command: Direct) => {
@@ -1080,7 +1104,54 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       case 'legacy-write': return 'fenced';
     }
   }
-  async function proposeProject(id: string, command: ProjectCommand, signal: AbortSignal): Promise<ProjectReview | undefined> {
+  async function pairedReceipt(step: ReturnType<typeof projectMoveSteps>[number], attempt: CheckedMoveAttempt,
+    signal: AbortSignal, expectedHash?: string) {
+    const receipt = await vault.moveReceipt(attempt.operationId, signal);
+    if (!receipt) return;
+    if (receipt.operationId !== attempt.operationId || receipt.vaultId !== parsed.vaultId ||
+        receipt.path !== step.path || receipt.destination !== step.destination ||
+        receipt.localExpectedTree !== attempt.revision || (expectedHash && receipt.localExpectedHash !== expectedHash) ||
+        receipt.outcome === 'uncertain') throw new CohortHold('move', 'move_receipt_unconfirmed');
+    return receipt.outcome;
+  }
+
+  async function pairedProgress(state: State, move: PairedMove, effect: ProjectDelivery, signal: AbortSignal,
+    unavailable?: HoldReason): Promise<MoveProgress> {
+    const [note, folder] = projectMoveSteps(state.path, move.destination);
+    async function stepProgress(step: typeof note, attempt: CheckedMoveAttempt | undefined,
+      confirmed?: true, hash?: string): Promise<StepProgress & { reason?: MoveProgress['reason'] }> {
+      const { path, destination } = step;
+      if (!attempt) return { path, destination, state: 'not_started' };
+      const summary = { path, destination, operationId: attempt.operationId, originalOperationId: attempt.originalOperationId };
+      try {
+        const receipt = confirmed ? 'moved_locally_pending_sync' : unavailable ? undefined :
+          await pairedReceipt(step, attempt, signal, hash);
+        return { ...summary, state: receipt === 'moved_locally_pending_sync' ? 'confirmed' :
+          receipt === 'not_moved' ? 'refused' : 'unconfirmed', ...(receipt === 'not_moved' && { reason: 'move_refused' as const }) };
+      } catch {
+        return { ...summary, state: 'unconfirmed', reason: 'move_receipt_unconfirmed' };
+      }
+    }
+    const progress = await Promise.all([
+      stepProgress(note, { operationId: move.operationId, revision: move.paired.noteRevision,
+        originalOperationId: move.paired.originalNoteOperationId }, move.paired.noteConfirmed, move.expectedHash),
+      stepProgress(folder, move.paired.folder, move.paired.folderConfirmed),
+    ]);
+    signal.throwIfAborted();
+    const reason = !effect.pair ? 'missing_reviewed_links' : unavailable ??
+      (pairedHold?.operationId === move.operationId ? pairedHold.reason : undefined) ?? progress[0].reason ?? progress[1].reason;
+    const nextAction = reason === 'missing_reviewed_links'
+      ? 'Inspect the recorded move receipts and the original references before repairing the pair.'
+      : reason === 'move_receipt_unconfirmed' || reason === 'move_refused'
+        ? 'Inspect the exact Obsidian operation receipt and check this plan again.'
+        : reason === 'destination_thread_references'
+          ? 'Inspect the BB thread references for the destination project.'
+          : reason ? 'Inspect the source and destination files, support folder, and their references before checking this plan again.' : undefined;
+    const [{ reason: _noteReason, ...noteProgress }, { reason: _folderReason, ...folderProgress }] = progress;
+    return { state: reason ? 'needs_attention' : 'pending', reason, nextAction, note: noteProgress, folder: folderProgress };
+  }
+
+  async function proposeProject(id: string, command: ProjectCommand, signal: AbortSignal, standaloneOnly?: true): Promise<ProjectReview | undefined> {
     const state = projectState();
     const before = currentProject();
     if (!before || !state.baseline?.project || (id !== state.path && id !== project.id)) return;
@@ -1105,15 +1176,14 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     }
     let pair: ProjectMoveEvidence | undefined;
     if (destination !== state.path) {
-      const checked = await inspect(state.path, signal, 'project', destination);
-      if (checked.destinationOccupied || !checked.folders.includes(posix.dirname(destination)) ||
-          checked.hash !== state.baseline.hash) return;
+      if (moveDestinationOccupied(observed.paths, observed.folders, destination) ||
+          !observed.folders.includes(posix.dirname(destination)) || (observed.hasCompanion && standaloneOnly)) return;
       await verifyMoveReferences(state, destination, signal);
-      if (checked.hasCompanion) {
+      if (observed.hasCompanion) {
         const deferUntil = before.deferUntil === after.deferUntil ? undefined : after.deferUntil;
         pair = await vault.moveEvidence(state.path, projectMoveSteps(state.path, destination), signal,
-          deferUntil === undefined ? undefined : { deferUntil });
-        if (pair.noteHash !== checked.hash) return;
+          deferUntil === undefined ? undefined : { deferUntil }, { path: state.path, destination });
+        if (pair.noteHash !== observed.hash) return;
       }
     }
     return { id, command, hash: observed.hash, effect: { before, after, destination, ...(pair && { companion: true, pair }) }, expires: Date.now() + 7 * 86400000 };
@@ -1122,11 +1192,12 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   async function verifyMoveReferences(state: State, destination: string, signal: AbortSignal) {
     const { refs, warnings } = await readThreadReferences(bb.sdk, parsed.vaultId, signal, false);
     const reviewed = destination === project.path || state.aliases?.includes(destination);
-    if (warnings.length || !reviewed && refs.some(ref => pathKey(ref.id) === pathKey(destination))) throw new CohortHold('move');
+    if (warnings.length || !reviewed && refs.some(ref => pathKey(ref.id) === pathKey(destination)))
+      throw new CohortHold('move', 'destination_thread_references');
     await vault.identity(signal);
   }
 
-  async function updateProject(id: string, command: ProjectCommand, signal: AbortSignal, planId?: string): Promise<CatalogOutcome> {
+  async function updateProject(id: string, command: ProjectCommand, signal: AbortSignal, planId?: string, standaloneOnly?: true): Promise<CatalogOutcome> {
     const blocked = { state: 'blocked' as const, id };
     if (!catalog || !isActive()) return blocked;
     try {
@@ -1137,12 +1208,14 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (previous || pending?.id.startsWith('catalog:')) {
         const row = previous || pending!;
         if (row.digest !== digest([id, command]) || planId && row.id !== request) return blocked;
+        const effect = JSON.parse(row.effect) as ProjectDelivery;
+        if (standaloneOnly && effect.companion) return blocked;
         if (row.state === 'pending') await projectOwner.trySync(signal);
-        return projectResult(row.id, (JSON.parse(row.effect) as ProjectDelivery).destination);
+        return projectResult(row.id, effect.destination);
       }
       if (pending || areaOwner?.get().attempt || await projectOwner.trySync(signal) !== 'ready') return blocked;
       const state = projectState();
-      const proposal = await proposeProject(id, command, signal);
+      const proposal = await proposeProject(id, command, signal, standaloneOnly);
       if (!proposal || plan && (plan.expires <= Date.now() || plan.hash !== proposal.hash || !isDeepStrictEqual(plan.effect, proposal.effect)))
         return blocked;
       const { before, after, destination } = proposal.effect;
@@ -1217,7 +1290,7 @@ ${relationshipTable}
         return { state: catalog.creation(operationId) ? 'uncertain' : 'blocked' };
       }
     }),
-    updateProject: (id, edit, signal) => serialize(() => updateProject(id, edit, signal)),
+    updateProject: (id, edit, signal, standaloneOnly) => serialize(() => updateProject(id, edit, signal, undefined, standaloneOnly)),
     prepareProject: (id, command, expectedHash, signal) => serialize(async () => {
       const blocked = { state: 'blocked' as const, id };
       if (projectOwner.ledger.pending() || !catalog || !isActive()) return blocked;
@@ -1250,9 +1323,21 @@ ${relationshipTable}
         }
         return;
       }
-      await vault.identity(signal);
+      const effect = JSON.parse(row.effect) as ProjectDelivery;
+      try { await vault.identity(signal); }
+      catch (error) {
+        const state = projectState();
+        if (row.state !== 'pending' || !state.move?.paired || projectOwner.ledger.pending()?.id !== request) throw error;
+        signal.throwIfAborted();
+        return { ...projectResult(request, effect.destination),
+          moveProgress: await pairedProgress(state, state.move, effect, signal, error instanceof CohortHold ? error.reason : 'unavailable') };
+      }
       if (resume && row.state === 'pending') await projectOwner.trySync(signal);
-      return projectResult(request, (JSON.parse(row.effect) as ProjectDelivery).destination);
+      const result = projectResult(request, effect.destination);
+      const state = projectState();
+      if (result.state === 'pending' && state.move?.paired && projectOwner.ledger.pending()?.id === request)
+        result.moveProgress = await pairedProgress(state, state.move, effect, signal);
+      return result;
     }),
     async projectThreadReferences(signal) {
       const state = projectState();
@@ -1265,7 +1350,7 @@ ${relationshipTable}
       if (!(await selected()).automaticReactivation) return;
       const current = currentProject();
       if (current?.status === 'deferred' && current.deferUntil && current.deferUntil <= day)
-        await updateProject(projectState().path, { kind: 'reactivate' }, signal);
+        await updateProject(projectState().path, { kind: 'reactivate' }, signal, undefined, true);
     }),
     async personData(path, signal) {
       await vault.identity(signal);

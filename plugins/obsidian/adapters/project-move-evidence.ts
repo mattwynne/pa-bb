@@ -5,6 +5,7 @@ import { externalLink, linkReference } from '../core/vault-links.ts';
 import { digest, type LocalNotes } from './local-notes.ts';
 
 export type MoveStep = { path: string; destination: string; kind: 'note' | 'folder' };
+export type MovePair = Pick<MoveStep, 'path' | 'destination'>;
 type Tree = Awaited<ReturnType<LocalNotes['projectMoveTree']>>;
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const key = (p: string) => p.normalize('NFC').toLocaleLowerCase('und');
@@ -70,7 +71,7 @@ function scanNote(source: string, text: string, parser: NoteParser) {
 export async function projectMoveEvidence(tree: Tree, path: string, steps: MoveStep[], parser: NoteParser,
   run: (code: string) => Promise<unknown>, prefix: string,
   resolvePrefixed: (source: string, names: string[]) => Promise<DesktopLinkTarget[]>,
-  deferUntil?: string | null) {
+  deferUntil?: string | null, pair?: MovePair) {
   const subject = tree.rows.find(row => row.path === path);
   if (subject?.text === undefined || !subject.hash || !subject.saveVersion) throw new VaultError('conflict');
   const links: Link[] = [];
@@ -152,25 +153,59 @@ export async function projectMoveEvidence(tree: Tree, path: string, steps: MoveS
         throw new VaultError('ambiguous_link');
     }
   }
+  function spellingMatcher(link: Link, source: string) {
+    const names = [...new Set([link.name, withoutPrefix(link.name)])].filter(Boolean).map(spelling => {
+      const relative = spelling.startsWith('./') || spelling.startsWith('../');
+      const name = key(posix.normalize(relative ? posix.join(posix.dirname(source), spelling) : spelling).replace(/^\//, ''));
+      return { name, exactOnly: relative || spelling.startsWith('/') };
+    });
+    return (candidate: string) => {
+      const file = key(candidate);
+      return names.some(({ name, exactOnly }) => file === name || file === name + '.md' ||
+        (!exactOnly && (file.endsWith('/' + name) || file.endsWith('/' + name + '.md'))));
+    };
+  }
   function checkMissingLinks(paths: Map<string, string>) {
     for (const [index, link] of links.entries()) {
       if (targets[index] !== null) continue;
-      for (const spelling of new Set([link.name, withoutPrefix(link.name)])) {
-        const relative = spelling.startsWith('./') || spelling.startsWith('../');
-        const name = key(posix.normalize(relative ? posix.join(posix.dirname(paths.get(link.source)!), spelling) : spelling).replace(/^\//, ''));
-        const candidate = (file: string) => file === name || file === name + '.md' ||
-          (!relative && !spelling.startsWith('/') && (file.endsWith('/' + name) || file.endsWith('/' + name + '.md')));
-        if (files.some(file => candidate(key(paths.get(file)!)))) throw new VaultError('ambiguous_link');
-      }
+      const matches = spellingMatcher(link, paths.get(link.source)!);
+      if (files.some(file => matches(paths.get(file)!)))
+        throw new VaultError('ambiguous_link');
     }
   }
-  const fingerprint = (paths: Map<string, string>) => digest(JSON.stringify(tree.rows.map(row => {
+  const affected = new Set<string>();
+  const movedFiles = new Set<string>();
+  if (pair) {
+    const from = pair.path.slice(0, -3), to = pair.destination.slice(0, -3);
+    const candidates = new Set([pair.path, pair.destination]);
+    for (const row of tree.rows) {
+      const support = [from, to].find(folder => key(row.path) === key(folder) || key(row.path).startsWith(key(folder) + '/'));
+      if (!support && !candidates.has(row.path) && ![pair.path, pair.destination].some(note => key(note) === key(row.path))) continue;
+      affected.add(row.path);
+      if (support && row.kind === 'file') {
+        movedFiles.add(row.path);
+        candidates.add(from + row.path.slice(support.length));
+        candidates.add(to + row.path.slice(support.length));
+      }
+    }
+    const moved = new Set(affected);
+    const candidatePaths = [...candidates];
+    // Keep refs that target a moved file or could name one at either path,
+    // including a newly dangling ref to a vacated path.
+    for (const [index, link] of links.entries()) {
+      const target = targets[index];
+      if (typeof target === 'string' && moved.has(target) ||
+          candidatePaths.some(spellingMatcher(link, link.source))) affected.add(link.source);
+    }
+  }
+  const rows = pair ? tree.rows.filter(row => affected.has(row.path)) : tree.rows;
+  const fingerprint = (paths: Map<string, string>) => digest(JSON.stringify(rows.map(row => {
     const note = notes.get(row.path);
     const content = note ? [note.chunks, note.slots.map(({ fragment, spelling }, index) => {
       const target = targets[note.first + index];
       return typeof target === 'string' ? [paths.get(target), fragment] : [null, spelling];
     })] : [row.identity, row.hash];
-    return [paths.get(row.path)!, row.kind, content] as const;
+    return [paths.get(row.path)!, row.kind, content, ...(note && movedFiles.has(row.path) ? [row.identity] : [])] as const;
   }).sort(([a], [b]) => order(a, b))));
   function project() {
     let paths = initial;
@@ -180,7 +215,8 @@ export async function projectMoveEvidence(tree: Tree, path: string, steps: MoveS
       return fingerprint(paths);
     }) };
   }
-  const evidence = { revision: tree.revision, noteHash: subject.hash, noteIdentity: digest(subject.identity), ...project() };
+  const evidence = { revision: tree.revision, noteHash: subject.hash, noteIdentity: digest(subject.identity),
+    ...(pair && { affected: true as const }), ...project() };
   if (deferUntil === undefined) return evidence;
 
   const updated = parser.properties(subject.text, deferUntil === null
@@ -199,6 +235,7 @@ export async function projectMoveEvidence(tree: Tree, path: string, steps: MoveS
   // A checked save can replace the landing note's inode. Compare the rest of
   // the tree using the save receipt's predecessor identity for this one row.
   return { ...evidence, afterSave: {
-    noteHash, revision: tree.revisionAfterSave({ path, hash: noteHash, identity: subject.saveVersion }), ...project(),
+    noteHash, revision: pair ? digest(subject.saveVersion) : tree.revisionAfterSave({ path, hash: noteHash, identity: subject.saveVersion }),
+    ...project(),
   } };
 }

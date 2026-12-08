@@ -103,7 +103,7 @@ export class FilesystemVault {
   }
 
   async projectMoveSavedRevision(vaultId: string, revision: number, path: string, operationId: string,
-    tree: Awaited<ReturnType<LocalNotes['projectMoveTree']>>, subjectPath: string) {
+    tree: Awaited<ReturnType<LocalNotes['projectMoveTree']>>, subjectPath: string, affected = false) {
     return this.ledger.run(async () => {
       const row = this.ledger.get(operationId)?.row;
       const subject = tree.rows.find(entry => entry.path === subjectPath);
@@ -114,7 +114,8 @@ export class FilesystemVault {
       const root = await this.directory(vaultId, revision);
       if (!identity(row.root, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
       const { dev, ino, birthtime } = row.previousIdentity;
-      return tree.revisionAfterSave({ path: subjectPath, hash: row.hash, identity: [dev, ino, birthtime].join(':') });
+      const predecessor = [dev, ino, birthtime].join(':');
+      return affected ? digest(predecessor) : tree.revisionAfterSave({ path: subjectPath, hash: row.hash, identity: predecessor });
     });
   }
 

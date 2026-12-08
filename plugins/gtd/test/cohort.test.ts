@@ -109,6 +109,10 @@ async function fixture(t: TestContext, options: {
   const calls: string[] = [];
   const supportFolders = new Set<string>();
   const supportIdentities = new Map<string, string>();
+  const treeRows = () => [...[...notes].map(([path, text]) => ({ path, identity: hash(text) })),
+    ...[...supportFolders].map(path => ({ path, identity: supportIdentities.get(path) ?? 'support folder' }))];
+  const treeSignature = (rows: ReturnType<typeof treeRows>) => hash(JSON.stringify([...rows].sort((a, b) => a.path.localeCompare(b.path))));
+  const checkedTree = () => treeSignature(treeRows());
   function projectFields(text: string, input: { area?: string | null; deferUntil?: string | null }) {
     const fields = properties(text);
     for (const [key, value] of [['area', input.area], ['defer-until', input.deferUntil]] as const) {
@@ -121,7 +125,7 @@ async function fixture(t: TestContext, options: {
     dropSavePath: undefined as string | undefined, unavailableReceiptPath: undefined as string | undefined,
     beforeSave: undefined as (() => void) | undefined, afterSave: undefined as (() => void) | undefined,
     beforeReplay: undefined as (() => void) | undefined, dropMove: false, loseMoveReply: false,
-    refuseFields: false, refuseCreation: false, refuseReplay: false, automaticReactivation: false, hasCompanion: false,
+    refuseFields: false, refuseCreation: false, refuseReplay: false, automaticReactivation: false,
     creationReference: undefined as unknown, afterThreadScan: undefined as (() => void) | undefined,
     projectsFolder: 'Projects', destinationThread: false, incompleteMoveEvidence: false,
     badLinkEvidence: false, dropFolder: false, refuseMoveKind: undefined as string | undefined };
@@ -191,27 +195,34 @@ async function fixture(t: TestContext, options: {
           notes: [...notes].filter(([path]) => !input.folders || input.folders.some((root: string) => path.startsWith(root + '/')))
             .map(([path, text]) => ({ path, properties: properties(text), malformed: false })),
           folders: ['Life', 'Life/Projects', 'Life/Areas', 'Life/Contexts',
-            'Life/Projects/Deferred', 'Life/Projects/Done', ...supportFolders,
-            ...(controls.hasCompanion ? [project.slice(0, -3)] : [])], incomplete: controls.partial,
+            'Life/Projects/Deferred', 'Life/Projects/Done', ...supportFolders], incomplete: controls.partial,
         };
         if (method === 'moveReceipt') return moves.get(input.operationId) ?? null;
         if (method === 'projectMoveEvidence') {
           if (controls.incompleteMoveEvidence || !notes.has(input.path)) throw new Error('sentinel-private incomplete evidence');
           const note = notes.get(input.path)!;
           function projectProof(subject: string) {
-            let rows = [...[...notes].map(([path, text]) => ({ path, identity: hash(path === input.path ? subject : text) })),
-              ...[...supportFolders].map(path => ({ path, identity: supportIdentities.get(path) ?? 'support folder' }))];
-            const signature = () => hash(JSON.stringify([...rows].sort((a, b) => a.path.localeCompare(b.path))));
-            const current = signature();
-            const projected = [];
-            for (const step of input.steps) {
-              assert.ok(rows.some(row => row.path === step.path));
-              assert.ok(!rows.some(row => row.path.toLowerCase() === step.destination.toLowerCase()));
-              rows = rows.map(row => row.path === step.path || step.kind === 'folder' && row.path.startsWith(step.path + '/')
-                ? { ...row, path: step.destination + row.path.slice(step.path.length) } : row);
-              projected.push(signature());
+            const pair = input.pair as { path: string; destination: string } | undefined;
+            let rows = treeRows().map(row => row.path === input.path ? { ...row, identity: hash(subject) } : row);
+            const revision = treeSignature(rows);
+            if (pair) {
+              const names = [pair.path, pair.destination].map(path => path.slice(0, -3));
+              rows = rows.filter(row => names.some(name => row.path === name + '.md' || row.path === name ||
+                row.path.startsWith(name + '/') || notes.get(row.path)?.includes('[[' + name)));
             }
-            return { revision: current, noteHash: hash(subject), current, projected };
+            const current = treeSignature(rows);
+            const projected = [];
+            const paths = new Set(treeRows().map(row => row.path));
+            for (const step of input.steps) {
+              if (!paths.has(step.path) || [...paths].some(path => path.toLowerCase() === step.destination.toLowerCase()))
+                throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'Synthetic move conflict' });
+              const relocate = (path: string) => path === step.path || step.kind === 'folder' && path.startsWith(step.path + '/')
+                ? step.destination + path.slice(step.path.length) : path;
+              for (const path of [...paths]) { paths.delete(path); paths.add(relocate(path)); }
+              rows = rows.map(row => ({ ...row, path: relocate(row.path) }));
+              projected.push(treeSignature(rows));
+            }
+            return { revision, noteHash: hash(subject), current, projected };
           }
           const proof = projectProof(note);
           if (input.saveOperationId) {
@@ -222,8 +233,10 @@ async function fixture(t: TestContext, options: {
           }
           return { ...proof, noteIdentity: hash(projectId),
             current: controls.badLinkEvidence && input.path !== project ? hash('wrong targets') : proof.current,
-            ...(input.deferUntil !== undefined && { afterSave: projectProof(projectFields(note, input)) }),
-            ...(input.saveOperationId && { savedRevision: proof.revision }) };
+            ...(input.pair && { affected: true }),
+            ...(input.deferUntil !== undefined && { afterSave: { ...projectProof(projectFields(note, input)),
+              ...(input.pair && { revision: hash(projectId) }) } }),
+            ...(input.saveOperationId && { savedRevision: input.pair ? hash(projectId) : proof.revision }) };
         }
         if (method === 'noteSaveReceipt') {
           const receipt = receipts.get(input.operationId);
@@ -244,7 +257,7 @@ async function fixture(t: TestContext, options: {
           if (controls.loseSaveReply) throw new Error('sentinel-private reply');
           return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
-        if (method === 'movePath' && input.expectedTree && controls.refuseMoveKind === input.kind) {
+        if (method === 'movePath' && input.expectedTree && (controls.refuseMoveKind === input.kind || input.expectedTree !== checkedTree())) {
           const { expectedHash, expectedTree, ...move } = input;
           const result = { ...move, outcome: 'not_moved' };
           moves.set(input.operationId, { ...result, localExpectedHash: expectedHash, localExpectedTree: expectedTree });
@@ -1276,6 +1289,8 @@ test('paired Project retains the original note receipt and replays only a prepar
   const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
   const from = project.slice(0, -3), destination = 'Life/Projects/Done/Paint.md', to = destination.slice(0, -3);
+  const memo = 'Life/Memo.md';
+  f.notes.set(memo, '# Before');
   f.supportFolders.add(from);
   f.notes.set(from + '/Notes.md', '# Support');
   f.supportFolders.add(to.toUpperCase());
@@ -1307,7 +1322,15 @@ test('paired Project retains the original note receipt and replays only a prepar
   f.controls.badLinkEvidence = true;
   assert.equal((await check(true)).state, 'pending');
   assert.equal(f.attempts.length, 1, 'physical note receipt cannot advance incomplete links');
+  const progress = (await check()).moveProgress;
+  assert.equal(progress.state, 'needs_attention');
+  assert.equal(progress.reason, 'affected_evidence_changed');
+  assert.equal(progress.note.state, 'confirmed');
+  assert.equal(progress.note.operationId, originalMove.operationId);
+  assert.equal(progress.folder.state, 'not_started');
   f.controls.badLinkEvidence = false;
+  f.notes.set(memo, '# An independent edit while the note was pending');
+  f.notes.set(person, f.notes.get(person)!.replace('Fixture Studio', 'Another studio'));
   f.controls.dropFolder = true;
   assert.equal((await check(true)).state, 'pending');
   assert.equal(f.attempts.length, 2);
@@ -1325,17 +1348,28 @@ test('paired Project retains the original note receipt and replays only a prepar
   assert.equal((await check(true)).state, 'pending');
   assert.equal(f.supportFolders.has(from), true);
   f.controls.refuseReplay = false;
-  assert.equal((await check(true)).state, 'applied', JSON.stringify({
+  f.notes.set(memo, '# A further edit after the folder attempt was prepared');
+  const staleReplay = await check(true);
+  assert.equal(staleReplay.state, 'pending');
+  assert.equal(staleReplay.moveProgress.folder.state, 'refused');
+  assert.equal(staleReplay.moveProgress.folder.operationId, folder.operationId);
+  await f.host.harness.behavior.runSchedule('sync-disposable-action-cohort');
+  assert.equal((await check()).state, 'applied', JSON.stringify({
     attempts: f.attempts, calls: f.calls.slice(-20), logs: f.host.harness.inspection.logEntries,
   }));
-  assert.deepEqual(f.attempts.slice(2), [
+  assert.deepEqual(f.attempts.slice(2, 4), [
     { method: 'replayLocalMutation', input: { ...folder, type: 'checked_move' } },
     { method: 'replayLocalMutation', input: { ...folder, type: 'checked_move' } },
   ]);
+  assert.equal(f.attempts[4].method, 'movePath');
+  assert.notEqual(f.attempts[4].input.operationId, folder.operationId);
+  assert.notEqual(f.attempts[4].input.expectedTree, folder.expectedTree);
+  assert.equal(f.notes.get(memo), '# A further edit after the folder attempt was prepared');
+  assert.match(f.notes.get(person)!, /Another studio/);
   assert.equal(f.notes.get(to + '/Notes.md'), '# Support');
   assert.equal(f.supportFolders.has(from), false);
   assert.equal((await apply()).state, 'applied');
-  assert.equal(f.attempts.length, 4);
+  assert.equal(f.attempts.length, 5);
   assert.equal((await f.tool('gtd_list_projects', {})).projects[0].id, destination);
   const threadLinks = () => f.rpc('readThreadLinks', { threadIds: ['thr_archived', 'thr_active'] }) as
     Promise<Record<string, { project?: { id: string } }>>;
@@ -1370,10 +1404,25 @@ test('an old paired checkpoint holds a lost mirror-prefixed backlink after the n
   const before = checkpoint();
   await f.open();
   const finish = () => f.tool('gtd_check_project_change', { planId: result.planId, finishLinks: true });
-  assert.equal((await finish()).state, 'pending');
+  const held = await finish();
+  assert.equal(held.state, 'pending');
+  assert.equal(held.moveProgress.reason, 'missing_reviewed_links');
+  assert.equal(held.moveProgress.note.state, 'confirmed');
+  assert.equal(held.moveProgress.note.operationId, f.attempts[0].input.operationId);
   assert.deepEqual(checkpoint(), before);
   assert.equal(f.attempts.length, 1);
   assert.equal(f.supportFolders.has(folder), true);
+});
+
+test('the generated cohort rename command moves its support folder', async t => {
+  const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const folder = project.slice(0, -3);
+  f.supportFolders.add(folder);
+  f.notes.set(folder + '/Notes.md', '# Support');
+  assert.equal((await f.cli('cohort', 'rename')).code, 0);
+  assert.deepEqual(f.attempts.map(row => row.input.kind), ['note', 'folder']);
+  assert.equal(f.notes.get(renamed.slice(0, -3) + '/Notes.md'), '# Support');
 });
 
 test('a reviewed pair rejects a replacement support folder with identical contents', async t => {
@@ -1419,6 +1468,7 @@ test('paired deferral verifies the exact saved date and refuses an intervening f
   assert.equal((await finish()).state, 'pending');
   assert.deepEqual(f.attempts.map(attempt => attempt.method), ['writeOwnedProjectFields', 'replayLocalMutation']);
   f.supportIdentities.delete(folder);
+  f.notes.set('Life/Memo.md', '# Independent edit after the date save');
   assert.equal((await finish()).state, 'applied');
   assert.deepEqual(f.attempts.map(attempt => attempt.method), ['writeOwnedProjectFields', 'replayLocalMutation', 'movePath', 'movePath']);
 });
@@ -1445,7 +1495,12 @@ test('paired move retries only a correlated refusal and settles the request with
   f.controls.afterThreadScan = () => {
     if (f.supportFolders.has(to)) f.notes.set(to + '/Notes.md', '# Changed during final thread scan');
   };
-  assert.equal((await finish()).state, 'pending');
+  const held = await finish();
+  assert.equal(held.state, 'pending');
+  assert.equal(held.moveProgress.note.state, 'confirmed');
+  assert.equal(held.moveProgress.note.originalOperationId, f.attempts[0].input.operationId);
+  assert.equal(held.moveProgress.folder.state, 'confirmed');
+  assert.equal(held.moveProgress.folder.originalOperationId, refused.operationId);
   assert.deepEqual(f.attempts.map(row => row.input.kind), ['note', 'note', 'folder', 'folder']);
   assert.equal(new Set(f.attempts.map(row => row.input.operationId)).size, 4);
   f.controls.afterThreadScan = undefined;
@@ -1479,11 +1534,7 @@ test('deferral recovers after the date saves and the move reply is lost, then th
   const f = await fixture(t, { areaActions: true, roles: true, correspondence: true, ownedInventory: true });
   await f.cli('cohort', 'sync');
   const deferred = 'Life/Projects/Deferred/Paint.md';
-  f.controls.hasCompanion = true;
   const defer = () => f.tool('gtd_defer_project', { id: project, deferUntil: '2020-01-02' });
-  assert.equal((await defer()).state, 'blocked');
-  assert.equal(f.attempts.length, 0);
-  f.controls.hasCompanion = false;
   f.controls.loseMoveReply = true;
   assert.equal((await defer()).state, 'pending');
   assert.equal((await f.tool('gtd_list_projects', {})).projects[0].status, 'deferred');
@@ -1497,10 +1548,26 @@ test('deferral recovers after the date saves and the move reply is lost, then th
   assert.equal((await f.tool('gtd_list_projects', {})).projects[0].id, deferred);
   f.controls.automaticReactivation = true;
   await f.open();
+  const support = deferred.slice(0, -3);
+  f.supportFolders.add(support);
+  f.notes.set(support + '/Notes.md', '# Support');
+  const before = f.attempts.length;
+  await f.host.harness.behavior.runSchedule('project-reactivation');
+  assert.equal((await f.tool('gtd_list_projects', {})).projects[0].status, 'deferred');
+  assert.equal(f.attempts.length, before);
+  f.notes.delete(support + '/Notes.md');
+  f.supportFolders.delete(support);
   await f.host.harness.behavior.runSchedule('project-reactivation');
   assert.equal((await f.tool('gtd_list_projects', {})).projects[0].status, 'active');
   assert.equal(properties(f.notes.get(project)!)['defer-until'], undefined);
   assert.equal(f.notes.has(deferred), false);
+  const activeSupport = project.slice(0, -3);
+  f.supportFolders.add(activeSupport);
+  f.notes.set(activeSupport + '/Notes.md', '# Support');
+  assert.equal((await f.rpc('changeProject', { source: target.source, id: projectId, change: { kind: 'done' } }) as { state: string }).state, 'blocked');
+  assert.deepEqual([...f.archivedThreads], ['thr_archived']);
+  f.notes.delete(activeSupport + '/Notes.md');
+  f.supportFolders.delete(activeSupport);
   assert.equal((await f.tool('gtd_change_project', { source: target.source, id: project, status: 'done' })).state, 'applied');
   assert.equal((await f.tool('gtd_list_projects', {})).projects[0].status, 'done');
   assert.equal(f.count('gtd_mutations'), 0);

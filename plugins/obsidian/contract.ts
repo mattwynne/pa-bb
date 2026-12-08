@@ -188,9 +188,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ operationId, outcome }).strict(),
   },
   projectMoveEvidence: {
-    input: noteInput.extend({ steps: z.array(moveStep).max(2), deferUntil: z.iso.date().nullable().optional(),
+    input: noteInput.extend({ steps: z.array(moveStep).max(2), pair: moveStep.pick({ path: true, destination: true }).optional(),
+      deferUntil: z.iso.date().nullable().optional(),
       saveOperationId: operationId.optional() }),
     output: z.object({ revision: hash, noteHash: hash, noteIdentity: hash, current: hash, projected: z.array(hash).max(2),
+      affected: z.literal(true).optional(),
       afterSave: z.object({ revision: hash, noteHash: hash, current: hash, projected: z.array(hash).max(2) }).strict().optional(),
       savedRevision: hash.optional() }).strict(),
   },

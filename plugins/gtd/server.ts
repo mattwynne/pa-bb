@@ -1263,7 +1263,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const owned = await ownedProject(input.source, input.id);
     return owned ? owned.prepareProject(input.id, projectCommand(input), input.expectedHash, signal) : changes.prepare(input, signal);
   });
-  changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reads Obsidian’s durable move receipts. With finishLinks:true, resume a companion folder step that never started after the note move was confirmed, and reconcile captured conversations after both moves are confirmed. Inspect an uncertain receipt before starting another change.', async (input, signal) => {
+  changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reports available move progress and exact operation IDs. With finishLinks:true, recheck and continue checked local delivery from its saved steps. This can replay an exact original attempt when Obsidian proves nonpublication. The disposable GTD cohort also checks pending delivery automatically. Inspect an uncertain receipt before starting another change.', async (input, signal) => {
     const result = await cohort?.checkProject(input.planId, signal, input.finishLinks);
     return result ?? changes.check(input, signal);
   });
@@ -1717,7 +1717,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const { change } = input;
         const command: ProjectCommand = change.kind === 'rename' ? { kind: 'rename', title: change.name }
           : change.kind === 'done' ? { kind: 'move', status: 'done' } : assignAreas(change.areaPaths);
-        const result = await withWrite(() => owned.updateProject(input.id, command, context.experimental_signal));
+        const result = await withWrite(() => owned.updateProject(input.id, command, context.experimental_signal,
+          change.kind === 'done' ? true : undefined));
         invalidate();
         if (result.state === 'pending') return { state: 'unconfirmed' as const, message: 'The project change is committed. Check local delivery.',
           ...(result.planId && { moveRecovery: { planId: result.planId, destination: result.id } }) };
