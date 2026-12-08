@@ -230,6 +230,7 @@ export class DesktopLinks {
             const file = app.vault.getAbstractFileByPath(source);
             if (!file || app.vault.getAbstractFileByPath(destination) || await app.vault.adapter.exists(destination) ||
                 !app.vault.getConfig("alwaysUpdateLinks")) return false;
+            ${operation.checked ? 'if (!app.metadataCache.isCacheClean()) return false;' : ''}
             await app.fileManager.renameFile(file, destination);
             if (file.path !== destination) throw new Error();
             return true;

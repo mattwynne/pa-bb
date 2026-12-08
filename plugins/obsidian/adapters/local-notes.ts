@@ -251,7 +251,7 @@ export class LocalNotes {
     return { entries: entries.sort((a, b) => a.name.localeCompare(b.name, 'en')), incomplete };
   }
 
-  // A small, complete tree for the generated GTD move. Unlike Desktop
+  // A bounded, complete tree for a checked project move. Unlike Desktop
   // inventory, this sees hidden paths and refuses unsupported entries.
   async projectMoveTree(root: Awaited<ReturnType<LocalNotes['desktopRoot']>>, signal?: AbortSignal) {
     const rows: Array<{ path: string; kind: 'folder' | 'file'; identity: string; saveVersion?: string; hash?: string; text?: string }> = [];
@@ -265,7 +265,7 @@ export class LocalNotes {
         const raw = validateRelativePath(prefix + child.name);
         const path = raw.normalize('NFC');
         const key = path.toLocaleLowerCase('und');
-        if (depth > 16 || rows.length >= 128) throw new VaultError('capacity');
+        if (depth > 16 || rows.length >= 512) throw new VaultError('capacity');
         if (names.has(key) || child.name.startsWith('.') || isConflictCopy(child.name)) throw new VaultError('conflict');
         names.add(key);
         const entry = join(dir, child.name);

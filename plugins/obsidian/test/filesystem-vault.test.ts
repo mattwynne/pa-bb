@@ -753,7 +753,7 @@ test('paired move evidence refreshes Desktop setup only after a proven binding c
     assert.equal(operation.kind, 'eval');
     if (refusal) throw new VaultError(refusal);
     await check('after_close', signal!);
-    return { kind: 'eval', value: { indexed: [], targets: [] } };
+    return { kind: 'eval', value: [] };
   });
   const path = 'Paint.md', original = '# Paint\n';
   const f = await fixture(t, 'ready', async root => {

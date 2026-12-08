@@ -557,7 +557,8 @@ export class ICloud implements MirrorCatalog, VaultFiles {
 
   async movePath(input: PathMove, revision: number, signal?: AbortSignal) {
     const { relative, root, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
-    const operation = { kind: 'move' as const, path: relative(input.path), destination: relative(input.destination) };
+    const operation = { kind: 'move' as const, path: relative(input.path), destination: relative(input.destination),
+      ...(input.expectedTree && { checked: true as const }) };
     return filesystem.movePath(input, revision, before => run(operation, before), signal,
       input.expectedTree ? async () => (await filesystem.projectMoveTree(root, signal)).revision : undefined);
   }

@@ -10,6 +10,13 @@ type Tree = Awaited<ReturnType<LocalNotes['projectMoveTree']>>;
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const key = (p: string) => p.normalize('NFC').toLocaleLowerCase('und');
 const referenceKind = z.enum(['link', 'embed', 'frontmatter']);
+const MOVE_REFERENCES = 4096;
+// Leave room under DesktopLinks' CLI output ceiling for its envelope.
+const MOVE_INDEX_BYTES = 7 * 1024 * 1024;
+const indexedTarget = z.union([z.string(), z.null(), z.literal(false)]);
+const moveIndex = z.array(z.tuple([z.string(), referenceKind, z.string().max(2048),
+  z.union([z.string(), z.tuple([z.number().int().nonnegative().nullable(), z.number().int().nonnegative().nullable()]), z.null()]),
+  z.string().max(8192).nullable(), z.string().max(2048).nullable(), indexedTarget])).max(MOVE_REFERENCES);
 
 function relocation(paths: ReadonlyMap<string, string>, step: MoveStep, rows: Tree['rows']) {
   const items = new Map(rows.map(row => [paths.get(row.path)!, row.kind]));
@@ -79,74 +86,116 @@ export async function projectMoveEvidence(tree: Tree, path: string, steps: MoveS
   for (const row of tree.rows) {
     if (row.text === undefined) continue;
     const note = scanNote(row.path, row.text, parser);
-    if (links.length + note.links.length > 1024) throw new VaultError('capacity');
+    if (links.length + note.links.length > MOVE_REFERENCES) throw new VaultError('capacity');
     notes.set(row.path, { ...note, first: links.length });
     links.push(...note.links);
   }
   const files = tree.rows.filter(row => row.kind === 'file').map(row => row.path);
-  const query = JSON.stringify({ files, links: links.map(({ source, name }) => ({ source, name })) });
-  if (Buffer.byteLength(query) > 60_000) throw new VaultError('capacity');
+  const fileDigest = digest(JSON.stringify(files));
+  // Collect every occurrence and resolve it in the same synchronous Desktop
+  // snapshot. Only the file-list checksum crosses argv, regardless of size.
   const response = await run(`(async () => {
-    const { files, links } = ${query};
+    const { createHash } = require("node:crypto");
     const key = path => path.normalize("NFC");
     for (let attempt = 0; attempt < 25; attempt++) {
       const live = app.vault.getFiles().map(file => key(file.path)).sort();
-      if (app.metadataCache.isCacheClean() && JSON.stringify(live) === JSON.stringify(files) &&
+      if (app.metadataCache.isCacheClean() && live.length === ${files.length} &&
+          createHash("sha256").update(JSON.stringify(live)).digest("hex") === "${fileDigest}" &&
           app.vault.getMarkdownFiles().every(file => app.metadataCache.getFileCache(file))) {
         const indexed = [];
+        let bytes = 2;
         for (const file of app.vault.getMarkdownFiles()) {
+          const source = key(file.path);
           const cache = app.metadataCache.getFileCache(file);
+          const resolved = new Map();
+          const pathFor = spelling => {
+            const path = spelling.split("#", 1)[0];
+            if (/^[a-z][\\w+.-]*:/i.test(path) || path.startsWith("//")) return null;
+            let name;
+            try { name = decodeURIComponent(path); } catch { return null; }
+            if (/^[a-z][\\w+.-]*:/i.test(name) || name.startsWith("//")) return null;
+            return name;
+          };
+          const targetFor = name => {
+            if (!name) return source;
+            if (resolved.has(name)) return resolved.get(name);
+            const candidates = app.metadataCache.getLinkpathDest(name, source);
+            const target = !Array.isArray(candidates) || candidates.length > 1 ? false :
+              app.metadataCache.getFirstLinkpathDest(name, source);
+            const value = target === false ? false : target ? key(target.path) : null;
+            resolved.set(name, value);
+            return value;
+          };
           for (const [kind, refs] of [["link", cache.links], ["embed", cache.embeds],
             ["frontmatter", cache.frontmatterLinks], ["link", cache.referenceLinks]]) {
             for (const ref of refs ?? []) {
-              if (indexed.length >= 2048 || typeof ref.link !== "string" || ref.link.length > 2048 ||
+              if (indexed.length >= ${MOVE_REFERENCES} || typeof ref.link !== "string" || ref.link.length > 2048 ||
                   ref.original?.length > 8192) return null;
               const location = kind === "frontmatter" ? ref.key :
                 [ref.position?.start?.offset, ref.position?.end?.offset];
-              indexed.push([key(file.path), kind, ref.link, location ?? null, ref.original ?? null]);
+              const name = pathFor(ref.link);
+              const row = [source, kind, ref.link, location ?? null, ref.original ?? null,
+                name, name === null ? null : targetFor(name)];
+              bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
+              if (bytes > ${MOVE_INDEX_BYTES}) return null;
+              indexed.push(row);
             }
           }
         }
-        const targets = links.map(({ source, name }) => {
-          if (!name) return source;
-          const candidates = app.metadataCache.getLinkpathDest(name, source);
-          if (!Array.isArray(candidates) || candidates.length > 1) return false;
-          const target = app.metadataCache.getFirstLinkpathDest(name, source);
-          return target ? key(target.path) : null;
-        });
-        return { indexed, targets };
+        return indexed;
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     return null;
   })()`);
   if (response === null) throw new VaultError('conflict');
-  const { indexed, targets } = z.object({
-    indexed: z.array(z.tuple([z.string(), referenceKind, z.string(),
-      z.union([z.string(), z.tuple([z.number().int().nonnegative().nullable(), z.number().int().nonnegative().nullable()]), z.null()]),
-      z.string().nullable()])).max(2048),
-    targets: z.array(z.union([z.string(), z.null(), z.literal(false)])).length(links.length),
-  }).parse(response);
-  const observed: string[] = [];
-  for (const [source, kind, spelling, location, original] of indexed) {
+  const observed = new Map<string, { target: z.infer<typeof indexedTarget>; count: number }>();
+  for (const [source, kind, spelling, location, original, name, target] of moveIndex.parse(response)) {
     const ref = linkReference(spelling);
     if (ref.status === 'external') continue;
     if (ref.status !== 'internal') throw new VaultError('unsupported');
-    observed.push(JSON.stringify([source, kind, ref.name, ref.subpath, location, original]));
+    if (name !== ref.name) throw new VaultError('conflict');
+    const occurrence = JSON.stringify([source, kind, ref.name, ref.subpath, location, original]);
+    const prior = observed.get(occurrence);
+    if (prior) {
+      if (prior.target !== target) throw new VaultError('conflict');
+      prior.count++;
+    } else observed.set(occurrence, { target, count: 1 });
   }
   const occurrence = ({ source, kind, name, fragment, location, original }: Link) =>
     JSON.stringify([source, kind, name, fragment, location, original]);
-  const parsed = links.map(occurrence);
-  if (JSON.stringify(parsed.sort()) !== JSON.stringify(observed.sort())) throw new VaultError('conflict');
+  const targets = links.map(link => {
+    const id = occurrence(link);
+    const match = observed.get(id);
+    if (!match) throw new VaultError('conflict');
+    if (--match.count === 0) observed.delete(id);
+    return match.target;
+  });
+  if (observed.size) throw new VaultError('conflict');
   const initial = new Map(tree.rows.map(row => [row.path, row.path]));
   if (targets.some(target => target === false || target !== null && !initial.has(target))) throw new VaultError('ambiguous_link');
   const withoutPrefix = (name: string) => prefix && name.startsWith(prefix + '/') ? name.slice(prefix.length + 1) : name;
   for (const [source, { links: noteLinks, first }] of notes) {
     const prefixed = noteLinks.flatMap(({ name }, index) => withoutPrefix(name) === name ? [] : [{ name, index }]);
     if (!prefixed.length) continue;
-    const bb = await resolvePrefixed(source, prefixed.map(({ name }) => name));
-    for (const [i, { index }] of prefixed.entries()) {
-      const target = bb[i];
+    const names = [...new Set(prefixed.map(({ name }) => name))];
+    const bb = new Map<string, DesktopLinkTarget>();
+    for (let start = 0; start < names.length;) {
+      let end = start, bytes = 2;
+      while (end < names.length) {
+        bytes += Buffer.byteLength(JSON.stringify(names[end])) + 1;
+        if (bytes > 40_000) break;
+        end++;
+      }
+      if (end === start) throw new VaultError('capacity');
+      const batch = names.slice(start, end);
+      const results = await resolvePrefixed(source, batch);
+      if (results.length !== batch.length) throw new VaultError('ambiguous_link');
+      batch.forEach((name, index) => bb.set(name, results[index]));
+      start = end;
+    }
+    for (const { name, index } of prefixed) {
+      const target = bb.get(name);
       const native = targets[first + index];
       if (target?.status === 'missing' && native === null) continue;
       if (target?.status !== 'resolved' || typeof native !== 'string' || target.target !== prefix + '/' + native)

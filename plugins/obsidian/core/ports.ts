@@ -40,7 +40,7 @@ export type DesktopLinkOperation =
   | { kind: 'backlinks'; path: string }
   | { kind: 'search'; query: string }
   | { kind: 'tasks'; path?: string }
-  | { kind: 'move'; path: string; destination: string };
+  | { kind: 'move'; path: string; destination: string; checked?: true };
 export type DesktopLinkResult = { kind: 'start' } | { kind: Exclude<DesktopLinkOperation['kind'], 'start'>; value: unknown };
 export type InventoryInput = { vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; tags?: boolean; text?: string };
 export type Inventory = { notes: { path: string; properties: Record<string, unknown>; malformed: boolean; tags?: string[]; match?: { line: number; text: string } }[]; folders: string[]; incomplete: boolean };
