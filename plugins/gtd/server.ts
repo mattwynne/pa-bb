@@ -2227,18 +2227,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       } };
     });
   const ownershipControl = (mode: 'activate' | 'release', apply: boolean) => cliCommand({
-    summary: `${apply ? 'Apply' : 'Review'} checked ${mode === 'activate' ? 'Project or Area TODO import' : 'Project TODO ownership release'}`,
+    summary: `${apply ? 'Apply' : 'Review'} checked Project or Area TODO ${mode === 'activate' ? 'import' : 'ownership release'}`,
     options: {
       project: { type: 'string', repeatable: true, description: 'Exact Project landing note path in any status. Repeat to review several.' },
-      area: { type: 'string', repeatable: true, description: 'Exact top-level Area landing note path for preview or activation. Repeat to review several.' },
+      area: { type: 'string', repeatable: true, description: 'Exact top-level Area landing note path. Repeat to review several.' },
       revision: { type: 'string', repeatable: true, description: 'Exact reviewRevision for each chosen path, in the same order' },
     },
     async run({ options }, context) {
       const areas = options.area ?? [], projects = options.project ?? [], revisions = options.revision ?? [];
       const paths = areas.length ? areas : projects;
-      if (areas.length && (projects.length || mode === 'release') || !paths.length || paths.length > ownershipBatchLimit || new Set(paths).size !== paths.length ||
+      if (areas.length && projects.length || !paths.length || paths.length > ownershipBatchLimit || new Set(paths).size !== paths.length ||
           (apply ? revisions.length !== paths.length || revisions.some(revision => !/^[a-f0-9]{64}$/.test(revision)) : revisions.length !== 0))
-        throw new PluginCliError(`Supply 1–${ownershipBatchLimit} distinct ${mode === 'activate' ? 'Project or Area' : 'Project'} paths of one kind${apply ? ' with one reviewed revision per path' : ''}.`,
+        throw new PluginCliError(`Supply 1–${ownershipBatchLimit} distinct Project or Area paths of one kind${apply ? ' with one reviewed revision per path' : ''}.`,
           { code: 'invalid_input' });
       const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(120_000)]);
       const review = () => production!.control(mode, paths, apply ? revisions : undefined, signal, areas.length ? 'area' : 'project');

@@ -53,7 +53,9 @@ bb gtd ownership status --area 'Areas/Workshop.md'
 
 Repeat `--area` for up to 16 exact paths and pass one matching `--revision` per selected path, in the same order. Check each result in a batch. Import leaves the notes intact and records their TODOs in GTD. From then on, edit those TODOs in GTD. Obsidian shows the projected section after a checked local save. An independent change to the Obsidian TODO section holds projection. Use `bb gtd ownership sync --area <path>` to check identity and delivery.
 
-An imported Area must keep its landing-note path. GTD refuses an owned Area rename before dispatch, including its companion folder. Area Standard, relationships, project assignments, and folder-only and nested Area targets continue through their ordinary paths. Area import supports action add, edit, delete, and undo completion. The existing action-to-project conversion workflow requires an unowned TODO. Keep an Area-capable GTD build on a database with imported Areas.
+An imported Area must keep its landing-note path while GTD owns its TODOs. GTD refuses an owned Area rename before dispatch, including its companion folder. Area Standard, relationships, project assignments, and folder-only and nested Area targets continue through their ordinary paths. Area import supports action add, edit, delete, and undo completion. The existing action-to-project conversion workflow requires an unowned TODO. Keep an Area-capable GTD build on a database with imported Areas.
+
+Use `bb gtd ownership release-preview --area 'Areas/Workshop.md'` and `bb gtd ownership release --area 'Areas/Workshop.md' --revision '<reviewRevision>'` for a deliberate return to ordinary note-backed TODO editing. Release requires settled writes and exact agreement between the GTD checkpoint and the note. It retains the archived action generation and request history. The ordinary Area rename can run after release. A later import creates a new action generation.
 
 ## Move one project or change its Areas
 

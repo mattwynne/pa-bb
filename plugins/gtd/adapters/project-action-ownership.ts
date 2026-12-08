@@ -852,13 +852,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     } catch (error) { return blocked(reason(error)); }
   }
 
-  function checkRelease(row: Registry | undefined, path: string, result?: Review) {
-    if (row?.path !== path || row.kind === 'area') throw new Hold('binding');
+  function checkRelease(row: Registry | undefined, path: string, kind: OwnerKind, result?: Review) {
+    if (row?.path !== path || ownerKind(row) !== kind) throw new Hold('binding');
     if (row.move || row.attempt || pending(row.generation)) throw new Hold('pending');
     if (result?.note.sectionMissing && !row.baseline.missing) throw new Hold('section');
     if (result && (digest(bindingOf(row)) !== digest(result.binding) || result.note.hash !== row.baseline.hash ||
         hasActionProjection(current(row), row.baseline.actions) ||
         digest(result.values) !== digest(row.baseline.actions.map(({ title, status, contexts }) => ({ title, status, contexts })))))
+      throw new Hold('observation');
+    if (result && row.kind === 'area' && (result.note.section !== row.baseline.text || result.note.sectionMissing !== row.baseline.missing))
       throw new Hold('observation');
     return row;
   }
@@ -905,7 +907,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const first = await readInventory();
       const inspected = await perPath(async path => {
         const row = activePath({ source: selected.source, id: path });
-        if (mode === 'release') checkRelease(row, path);
+        if (mode === 'release') checkRelease(row, path, kind);
         else if (row) throw new Hold('active_owner_exists');
         const result = await inspect(selected, first, path, signal);
         if (mode === 'activate') checkActivation(result.binding);
@@ -932,7 +934,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         await scope(binding);
         const legacy = legacyEvidence(binding);
         if (legacy.held) throw new Hold('legacy_pending');
-        const row = mode === 'release' ? checkRelease(activePath({ source: selected.source, id: path }), path, result) : undefined;
+        const row = mode === 'release' ? checkRelease(activePath({ source: selected.source, id: path }), path, kind, result) : undefined;
         if (legacy.revision !== result.legacyRevision) throw new Hold('revision_changed');
         if (!revisions) return { state: 'reviewed' as const, ...binding, baselineHash: note.hash, reviewRevision };
         signal.throwIfAborted();

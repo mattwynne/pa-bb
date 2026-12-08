@@ -104,7 +104,8 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const reviewed = await areaControl('preview');
   assert.equal(reviewed.state, 'reviewed', JSON.stringify(reviewed));
   assert.equal(reviewed.areaId, areaId);
-  assert.equal((await areaControl('activate', '--revision', reviewed.reviewRevision)).state, 'owned');
+  const importedArea = await areaControl('activate', '--revision', reviewed.reviewRevision);
+  assert.equal(importedArea.state, 'owned');
   assert.equal(await bytes(area.id), originalArea);
   const areaActions = () => rpc('readAreaActions', areaRef);
   const imported = await areaActions();
@@ -131,6 +132,7 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const projected = beforeAreaChange.replace('- [ ] Arrange shelves', '- [x] Arrange shelves');
   assert.equal(await bytes(area.id), projected);
   assert.equal(state(areaChange.operationId), 'pending');
+  assert.equal((await areaControl('release-preview')).reason, 'pending');
   assert.equal((await rpc('changeAreaAction', areaChange)).outcome, 'saved_locally_pending_sync');
   assert.equal(state(areaChange.operationId), 'applied');
   assert.deepEqual(ids(area.id), importedIds);
@@ -170,6 +172,7 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
   const external = projected.replace('Arrange shelves', 'Independent TODO text');
   await edit(area.id, external);
   assert.equal((await areaControl('sync')).reason, 'observation');
+  assert.equal((await areaControl('release-preview')).reason, 'observation');
   assert.equal((await add(area)).outcome, 'not_saved');
   assert.equal((await areaActions()).actions[0].text, 'Arrange shelves');
   assert.equal(await bytes(area.id), external);
@@ -186,6 +189,20 @@ test('production TODO recovery uses checked saves from native Obsidian Desktop',
     '--line', String(newAction.line), '--version', withAgentAction.version, '--json');
   assert.equal(deleted.outcome, 'saved_locally_pending_sync');
   assert.equal(await bytes(area.id), projected);
+  const releaseReview = await areaControl('release-preview');
+  assert.equal(releaseReview.state, 'reviewed', JSON.stringify(releaseReview));
+  await edit(area.id, projected + '\n## Journal\n\nAdded during review.\n');
+  assert.equal((await areaControl('release', '--revision', releaseReview.reviewRevision)).reason, 'revision_changed');
+  await edit(area.id, projected);
+  const released = await areaControl('release', '--revision', releaseReview.reviewRevision);
+  assert.equal(released.state, 'released', JSON.stringify(released));
+  assert.equal(released.generation, importedArea.generation);
+  assert.equal(await bytes(area.id), projected);
+  assert.equal((await areaActions()).version, released.baselineHash);
+  assert.equal((await rpc('changeAreaAction', areaChange)).outcome, 'saved_locally_pending_sync');
+  const releasedRename = await gtd.harness.behavior.callAgentTool('gtd_rename_area', { ...areaRef, newFilename: 'New Workshop.md' }, { threadId: 'synthetic' });
+  assert.equal(JSON.parse(releasedRename.content[0].text).state, 'renamed');
+  assert.equal(await bytes('Areas/New Workshop.md'), projected);
 
   assert.equal(owner(first.id).baseline.missing, true);
   const addId = randomUUID();
