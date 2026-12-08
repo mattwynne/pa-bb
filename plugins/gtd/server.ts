@@ -82,12 +82,28 @@ export function formatAreas(page: AreaPage): string {
   out.push(page.consistency);
   return out.join('\n') + '\n';
 }
+type InboxZeroContext = { experimental_caller: { kind: string; pluginId?: string } };
+function inboxZeroCaller(context: InboxZeroContext) {
+  if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'inbox-zero')
+    throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can use these review operations.' });
+}
+function requireInboxZeroStatus(input: z.infer<typeof prepareInput>, context: InboxZeroContext) {
+  inboxZeroCaller(context);
+  if (!input.status) throw new Error('Choose a project status.');
+}
+const projectStatusResult = z.object({ state: z.string(), planId: z.uuid().optional(), destination: z.string().optional(),
+  linkedThreads: z.number().optional(), reviewProof: z.string().optional() });
+const inboxZeroProjectReview = {
+  inboxZeroPreviewStatus: { input: prepareInput, output: projectStatusResult },
+  inboxZeroPrepareStatus: { input: prepareInput, output: projectStatusResult },
+  inboxZeroApplyStatus: { input: applyInput, output: projectStatusResult },
+  inboxZeroCheckStatus: { input: applyInput, output: projectStatusResult },
+  inboxZeroReadCorrespondence: { input: reference, output: z.object({ hash: z.string(), correspondence: rpcContract.readCorrespondence.output }) },
+};
+function recoveryConflict(): never {
+  throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'GTD is fenced for recovery.' });
+}
 function holdInboxZero(bb: BbPluginApi) {
-  // Inbox Zero keeps its approval on this retryable RPC conflict, even for
-  // an ID whose local outcome is already known.
-  const held = () => {
-    throw new experimental_PluginRpcRefusal({ code: 'conflict', message: 'GTD is fenced for recovery.' });
-  };
   bb.rpc.register({
     requestProjectCreation: rpcContract.requestProjectCreation,
     addAction: rpcContract.addAction,
@@ -98,10 +114,24 @@ function holdInboxZero(bb: BbPluginApi) {
     readCorrespondence: rpcContract.readCorrespondence,
     inspectReviewCorrespondence: rpcContract.inspectReviewCorrespondence,
   }, {
-    requestProjectCreation: held, addAction: held, changeAction: held,
-    mutationOutcome: held, mutationCommitState: held,
-    addCorrespondence: held, readCorrespondence: held, inspectReviewCorrespondence: held,
+    requestProjectCreation: recoveryConflict, addAction: recoveryConflict, changeAction: recoveryConflict,
+    mutationOutcome: recoveryConflict, mutationCommitState: recoveryConflict,
+    addCorrespondence: recoveryConflict, readCorrespondence: recoveryConflict, inspectReviewCorrespondence: recoveryConflict,
   });
+}
+function holdInboxZeroProjectReview(bb: BbPluginApi) {
+  const requireCaller = (_: unknown, context: InboxZeroContext) => {
+    inboxZeroCaller(context);
+    return recoveryConflict();
+  };
+  const requireStatus = (input: z.infer<typeof prepareInput>, context: InboxZeroContext) => {
+    requireInboxZeroStatus(input, context);
+    return recoveryConflict();
+  };
+  bb.rpc.register(inboxZeroProjectReview, {
+    inboxZeroPreviewStatus: requireStatus, inboxZeroPrepareStatus: requireStatus,
+    inboxZeroApplyStatus: requireCaller, inboxZeroCheckStatus: requireCaller, inboxZeroReadCorrespondence: requireCaller,
+  }, { experimental_discoverable: false });
 }
 
 export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Promise<BackendSelection>; selectAreas?: () => Promise<AreaBackendSelection>;
@@ -111,6 +141,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const db = bb.storage.database();
   if (hasProductionInspectionFence(db)) {
     holdInboxZero(bb);
+    holdInboxZeroProjectReview(bb);
     bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect a fenced GTD production backup', commands: {
       'ownership recovery-status': cliCommand({ summary: 'Verify the inspection receipt without contacting the vault', async run() {
         try { return { exitCode: 0, stdout: JSON.stringify(inspectProductionBackup(db)) }; }
@@ -1345,27 +1376,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   });
   const projectCommand = (input: z.infer<typeof changeInput>): ProjectCommand =>
     input.status ? { kind: 'move', status: input.status } : assignAreas(input.areaPaths ?? (input.areaPath ? [input.areaPath] : []));
-  const inboxZeroCaller = (context: { experimental_caller: { kind: string; pluginId?: string } }) => {
-    if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'inbox-zero')
-      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can use these review operations.' });
-  };
-  const projectStatusResult = z.object({ state: z.string(), planId: z.uuid().optional(), destination: z.string().optional(),
-    linkedThreads: z.number().optional(), reviewProof: z.string().optional() });
-  bb.rpc.register({
-    inboxZeroPreviewStatus: { input: prepareInput, output: projectStatusResult },
-    inboxZeroPrepareStatus: { input: prepareInput, output: projectStatusResult },
-    inboxZeroApplyStatus: { input: applyInput, output: projectStatusResult },
-    inboxZeroCheckStatus: { input: applyInput, output: projectStatusResult },
-    inboxZeroReadCorrespondence: { input: reference, output: z.object({ hash: z.string(), correspondence: rpcContract.readCorrespondence.output }) },
-  }, {
+  bb.rpc.register(inboxZeroProjectReview, {
     async inboxZeroPreviewStatus(input, context) {
-      inboxZeroCaller(context);
-      if (!input.status) throw new Error('Choose a project status.');
+      requireInboxZeroStatus(input, context);
       return projectStatusResult.parse(await changes.prepare(input, context.experimental_signal, undefined, undefined, false, true));
     },
     async inboxZeroPrepareStatus(input, context) {
-      inboxZeroCaller(context);
-      if (!input.status) throw new Error('Choose a project status.');
+      requireInboxZeroStatus(input, context);
       return projectStatusResult.parse(await withWrite(() => changes.prepare(input, context.experimental_signal)));
     },
     async inboxZeroApplyStatus(input, context) {

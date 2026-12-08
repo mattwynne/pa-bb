@@ -81,6 +81,23 @@ test('an online inspection backup preserves authority rows and holds every Inbox
     ['addCorrespondence', { ...link, title: 'Generated', operationId }],
     ['readCorrespondence', { source, id: target.id }], ['inspectReviewCorrespondence', { ...link, operationId }],
   ] as const) await assert.rejects(host.harness.behavior.callRpc(method, input, inbox), { code: 'conflict' });
+  const change = { source, id: target.id, status: 'done', expectedHash: hash };
+  for (const [method, input] of [
+    ['inboxZeroPreviewStatus', change],
+    ['inboxZeroPrepareStatus', change],
+    ['inboxZeroApplyStatus', { planId: requestId }],
+    ['inboxZeroCheckStatus', { planId: requestId }],
+    ['inboxZeroReadCorrespondence', { source, id: target.id }],
+  ] as const) {
+    const call = host.harness.behavior.callRpc;
+    await assert.rejects(call(method, input, inbox), { code: 'conflict' });
+    await assert.rejects(call(method, input, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }), { code: 'forbidden' });
+    await assert.rejects(call(method, input, { experimental_caller: { kind: 'client' } }), { code: 'forbidden' });
+    await assert.rejects(call(method, {}, inbox), { code: 'invalid_input' });
+  }
+  const { status: _status, ...assignment } = change;
+  await assert.rejects(host.harness.behavior.callRpc('inboxZeroPreviewStatus', { ...assignment, areaPath: null }, inbox),
+    { code: 'handler_error', message: 'Choose a project status.' });
   for (const verb of ['backup', 'sync', 'resume', 'adopt-home', 'recover']) {
     const reply = await host.harness.behavior.runCli(['ownership', verb]);
     assert.notEqual(reply.exitCode, 0);
@@ -88,6 +105,12 @@ test('an online inspection backup preserves authority rows and holds every Inbox
   assert.equal(sdk.mock.callCount(), 0);
   assert.equal(snapshotDigest(inspection, 'main', 'gtd_production_inspection'), previous);
 
+  inspection.exec('CREATE TABLE gtd_cohort_handover (state TEXT)');
+  assert.equal(snapshotDigest(inspection, 'main', 'gtd_production_inspection'), previous);
+  assert.deepEqual(await status(), { state: 'fenced', verification: 'unverified' });
+  await assert.rejects(host.harness.behavior.callRpc('inboxZeroCheckStatus', { planId: requestId }, inbox), { code: 'conflict' });
+  inspection.exec('DROP TABLE gtd_cohort_handover');
+  assert.deepEqual(await status(), checked);
   inspection.prepare("DELETE FROM gtd_production_requests WHERE state = 'applied'").run();
   assert.deepEqual(await status(), { state: 'fenced', verification: 'unverified' });
   inspection.exec('DROP TABLE gtd_production_inspection');
@@ -115,6 +138,9 @@ test('holds a changed or replaced source before publishing an inspection file', 
   await assert.rejects(backup(), { reason: 'source_changed' });
   change.mock.restore();
   assert.deepEqual(await readdir(directory), ['data.db']);
+  db.exec('CREATE TABLE gtd_cohort_handover (state TEXT)');
+  await assert.rejects(backup(), { reason: 'source_changed' });
+  db.exec('DROP TABLE gtd_cohort_handover');
   await rename(path, join(directory, 'original.db'));
   await copyFile(join(directory, 'original.db'), path);
   await assert.rejects(backup(), { reason: 'source_changed' });

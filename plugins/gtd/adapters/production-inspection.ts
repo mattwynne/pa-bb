@@ -5,6 +5,7 @@ import { unsettledAdmissions } from '../core/mutations.ts';
 import { fileIdentity, HandoverHold, legacyRecoveryId, publishFencedBackup, snapshotDigest } from './cohort-handover.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
+type InspectionSchema = 'main' | 'gtd_recovery_copy';
 const receiptTable = 'gtd_production_inspection';
 const receiptSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('production_inspection'), recoveryId: z.uuidv4(),
@@ -18,7 +19,14 @@ export function hasProductionInspectionFence(db: Database) {
   return names.includes(receiptTable) || names.includes('gtd_cohort_recovery') && !names.includes('gtd_cohort_scope');
 }
 
-function describe(db: Database, schema: 'main' | 'gtd_recovery_copy') {
+function hasCohortHandover(db: Database, schema: InspectionSchema) {
+  // The cohort digest omits its own handover state. Production inspection
+  // requires that schema to be absent, including on older version 1 copies.
+  return !!db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema
+    WHERE name = 'gtd_cohort_handover' COLLATE NOCASE OR tbl_name = 'gtd_cohort_handover' COLLATE NOCASE`).get();
+}
+
+function describe(db: Database, schema: InspectionSchema) {
   const row = db.prepare<[], { owners: number; activeOwners: number; retainedAttempts: number }>(`
     SELECT count(*) AS owners, count(*) FILTER (WHERE active = 1) AS activeOwners,
       count(*) FILTER (WHERE json_type(checkpoint, '$.attempt') = 'object') AS retainedAttempts
@@ -32,7 +40,7 @@ export function inspectProductionBackup(db: Database) {
   return db.transaction(() => {
     const row = db.prepare<[], { receipt: string }>(`SELECT receipt FROM ${receiptTable} WHERE singleton = 1`).get();
     const receipt = receiptSchema.parse(JSON.parse(row!.receipt));
-    if (legacyRecoveryId(db) !== receipt.recoveryId ||
+    if (hasCohortHandover(db, 'main') || legacyRecoveryId(db) !== receipt.recoveryId ||
         db.pragma('integrity_check', { simple: true }) !== 'ok' ||
         snapshotDigest(db, 'main', receiptTable) !== receipt.digest)
       throw new HandoverHold('copy_changed');
@@ -56,11 +64,13 @@ export function productionInspectionBackup(db: Database) {
     if (source.identity !== current.identity || source.path !== current.path)
       throw new HandoverHold('source_changed');
     if (legacyRecoveryId(db)) throw new HandoverHold('inspection_only');
+    if (hasCohortHandover(db, 'main')) throw new HandoverHold('source_changed');
   };
   return () => publishFencedBackup(db, { prefix: 'ownership-inspection-', filename: 'inspection.db', checkSource,
     markCopy(recoveryId) {
       checkSource();
       const schema = 'gtd_recovery_copy';
+      if (hasCohortHandover(db, schema)) throw new HandoverHold('copy_changed');
       const digest = snapshotDigest(db, schema, receiptTable);
       // A source commit during the online backup can invalidate the comparison.
       // Hold publication if the attached snapshot and live rows disagree.
