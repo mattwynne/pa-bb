@@ -244,7 +244,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       }, context);
     },
-    gtdOwnershipEvidence({ vaultId, root, path }, context) {
+    gtdOwnershipEvidence({ vaultId, root, path, requireAreaIdentityExclusions }, context) {
       gtdOnly(context);
       return evidence(async () => {
         if (!ledger || !path.endsWith('.md')) throw new VaultError('unavailable');
@@ -264,7 +264,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           catch (error) { if (error instanceof VaultError && error.category === 'busy') return true; throw error; }
           return false;
         }, signal);
-        return { fingerprint: vaultScopeFingerprint(vaultId, root, grant), pending };
+        return { fingerprint: vaultScopeFingerprint(vaultId, root, grant), pending,
+          ...(requireAreaIdentityExclusions && { areaIdentityExclusions: true as const }) };
       }, context);
     },
     inboxZeroReadNote(input, context) {

@@ -24,8 +24,8 @@ export function noteChanges(bb: BbPluginApi, vault: Obsidian) {
   const finish = db.prepare('UPDATE note_change_requests SET outcome = ? WHERE request_id = ?');
   const active = new Map<string, { digest: string; task: Promise<Outcome> }>();
 
-  return ({ requestId, change, excludedProjectId, excludedProjectIds = [] }: {
-    requestId: string; change: Change; excludedProjectId?: string; excludedProjectIds?: string[];
+  return ({ requestId, change, excludedProjectId, excludedProjectIds = [], excludedAreaIds = [] }: {
+    requestId: string; change: Change; excludedProjectId?: string; excludedProjectIds?: string[]; excludedAreaIds?: string[];
   }, signal: AbortSignal): Promise<Outcome> => {
     const digest = createHash('sha256').update(JSON.stringify(change)).digest('hex');
     const current = active.get(requestId);
@@ -38,7 +38,7 @@ export function noteChanges(bb: BbPluginApi, vault: Obsidian) {
     const operationId = prior?.operation_id ?? noteOperationId();
     if (!prior) claim.run(requestId, digest, operationId, change.vaultId, change.path);
     else bindLegacy.run(change.vaultId, change.path, requestId);
-    const fenced = new Set(excludedProjectIds.map(id => id.toLowerCase()));
+    const fenced = new Set([...excludedProjectIds, ...excludedAreaIds].map(id => id.toLowerCase()));
     if (excludedProjectId) fenced.add(excludedProjectId.toLowerCase());
     const task = vault.applyNoteChange(change, operationId, Boolean(prior), signal, fenced).then(outcome => {
       if (outcome === 'accepted' || outcome === 'rejected') finish.run(outcome, requestId);

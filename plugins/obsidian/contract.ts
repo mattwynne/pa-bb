@@ -110,10 +110,14 @@ const vaultDirectoryEvidence = {
   output: z.object({ fingerprint: hash, legacyPending: z.boolean() }).strict(),
 };
 const projectIdentity = z.string().regex(/^project-[a-f0-9-]{36}$/i);
+const areaIdentity = z.string().regex(/^area[-_][a-f0-9-]{36}$/i);
 export const rpcContract = defineRpcContract({
   applyNoteChange: {
     input: z.strictObject({ requestId: z.uuid(), change: noteChange, excludedProjectId: projectIdentity.optional(),
-      excludedProjectIds: z.array(projectIdentity).max(2000).optional() }),
+      excludedProjectIds: z.array(projectIdentity).max(2000).optional(),
+      excludedAreaIds: z.array(areaIdentity).max(2000).optional(),
+    }).refine(({ change, excludedAreaIds }) => excludedAreaIds === undefined ||
+      (change.kind === 'section' && change.heading === 'TODO')),
     output: noteChangeOutcome,
   },
   actionSaveReceipt: {
@@ -196,8 +200,9 @@ export const rpcContract = defineRpcContract({
       z.strictObject({ state: z.literal('denied') })]),
   },
   gtdOwnershipEvidence: {
-    input: vaultDirectoryEvidence.input.extend({ path: noteInput.shape.path }),
-    output: z.strictObject({ fingerprint: hash, pending: z.boolean() }),
+    input: vaultDirectoryEvidence.input.extend({ path: noteInput.shape.path,
+      requireAreaIdentityExclusions: z.literal(true).optional() }),
+    output: z.strictObject({ fingerprint: hash, pending: z.boolean(), areaIdentityExclusions: z.literal(true).optional() }),
   },
   inboxZeroReadNote: {
     input: noteInput,

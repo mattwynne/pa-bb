@@ -920,7 +920,7 @@ export class Obsidian {
   }
 
   async applyNoteChange(input: z.infer<typeof noteChange>, operationId: string, replay: boolean,
-    signal: AbortSignal, excludedProjectIds: ReadonlySet<string>): Promise<z.infer<typeof noteChangeOutcome>> {
+    signal: AbortSignal, excludedIds: ReadonlySet<string>): Promise<z.infer<typeof noteChangeOutcome>> {
     const { vaultId, path } = input;
     try {
       validPath(path);
@@ -943,11 +943,12 @@ export class Obsidian {
       const result = input.kind === 'create'
         ? await this.create({ vaultId, path, text: input.text, operationId }, signal)
         : await this.write(vaultId, path, input.expectedHash, before => {
-          if (excludedProjectIds.size) {
+          if (excludedIds.size) {
             const { properties, warnings } = this.parser.frontmatter(before);
             if (warnings.length) throw new VaultError('properties_unsupported');
-            if (typeof properties.id === 'string' && excludedProjectIds.has(properties.id.toLowerCase()))
-              throw new VaultError('project_identity_bound');
+            const id = typeof properties.id === 'string' ? properties.id.toLowerCase() : '';
+            if (excludedIds.has(id))
+              throw new VaultError(id.startsWith('project-') ? 'project_identity_bound' : 'area_identity_bound');
           }
           return replaceNoteSection(this.parser, before, input.heading, input.text);
         }, false, signal, '', operationId, false, revision);
@@ -958,7 +959,8 @@ export class Obsidian {
       if (!signal.aborted && !(error instanceof VaultError && error.diagnosticReported) && category !== 'busy')
         this.diagnose('rpc', category);
       // The mirror can briefly refuse a routed write while leaving scan mode.
-      if (['conflict', 'invalid_path', 'invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit', 'project_identity_bound'].includes(category))
+      if (['conflict', 'invalid_path', 'invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit',
+        'project_identity_bound', 'area_identity_bound'].includes(category))
         return 'rejected';
       if (['uncertain', 'operation_reused', 'operation_expired'].includes(category)) return 'unresolved';
       return 'retry';

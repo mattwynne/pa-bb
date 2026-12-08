@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { plugin } from '../server.ts';
+import { rpcContract } from '../contract.ts';
 import { LocalNotes } from '../adapters/local-notes.ts';
 import { DesktopLinks } from '../adapters/desktop-links.ts';
 import { VaultError } from '../core/ports.ts';
@@ -153,6 +154,74 @@ test('GTD scope distinguishes verified directory changes and revocation from tra
   await f.harness.behavior.callRpc('remove', { vaultId: 'one' });
   assert.deepEqual(await scope(), { state: 'denied' });
   assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private|Life/);
+});
+
+test('GTD Area exclusion capability is opt-in and requires checked vault evidence', async t => {
+  const f = await fixture(t, 'ready', root => mkdir(join(root, '.obsidian')));
+  const rpc = f.harness.behavior.callRpc;
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const input = { vaultId: 'one', root: '', path: 'Areas/Synthetic.md' };
+  const optedIn = { ...input, requireAreaIdentityExclusions: true };
+  const info = await stat(f.directory, { bigint: true });
+  const evidence = { fingerprint: hash(JSON.stringify(['one', '', String(info.dev), String(info.ino)])), pending: false };
+
+  assert.deepEqual(await rpc('gtdOwnershipEvidence', input, gtd), evidence);
+  assert.deepEqual(await rpc('gtdOwnershipEvidence', optedIn, gtd), { ...evidence, areaIdentityExclusions: true });
+  await assert.rejects(rpc('gtdOwnershipEvidence', optedIn), { code: 'forbidden' });
+  await rename(join(f.directory, '.obsidian'), join(f.directory, '.settings-backup'));
+  await assert.rejects(rpc('gtdOwnershipEvidence', optedIn, gtd));
+});
+
+test('the checked TODO write fences Area identities at their current paths and settles historical requests first', async t => {
+  const f = await fixture(t, 'ready', root => mkdir(join(root, 'Areas')));
+  const rpc = f.harness.behavior.callRpc;
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const path = 'Areas/Synthetic.md';
+  const file = join(f.directory, path);
+  const area = `area-${randomUUID()}`;
+  const oldArea = `area_${randomUUID()}`;
+  const project = `project-${randomUUID()}`;
+  const body = '## TODO\n\n- [ ] Check plan\n';
+  const note = (id: string) => `---\nid: ${id}\n---\n\n${body}`;
+  const request = (before: string) => ({
+    requestId: randomUUID(), excludedAreaIds: [area.toUpperCase(), oldArea], excludedProjectIds: [project],
+    change: { kind: 'section', vaultId: 'one', path, heading: 'TODO', expectedHash: hash(before), text: '- [x] Check plan' },
+  });
+  const apply = (input: ReturnType<typeof request>) => rpc('applyNoteChange', input, gtd);
+
+  await writeFile(file, body);
+  const original = request(body);
+  assert.equal(await apply(original), 'accepted');
+  assert.match(await readFile(file, 'utf8'), /\[x\] Check plan/);
+  const movedArea = join(f.directory, 'Areas/Previous.md');
+  await writeFile(movedArea, note(area));
+  await rename(movedArea, file);
+
+  assert.equal(await apply(original), 'accepted');
+  // Recover the interruption between a durable save receipt and the request outcome.
+  f.bb.storage.database().prepare('UPDATE note_change_requests SET outcome = NULL WHERE request_id = ?').run(original.requestId);
+  assert.equal(await apply(original), 'accepted');
+  assert.equal(await readFile(file, 'utf8'), note(area));
+
+  for (const id of [area, oldArea, project]) {
+    const before = note(id);
+    await writeFile(file, before);
+    assert.equal(await apply(request(before)), 'rejected');
+    assert.equal(await readFile(file, 'utf8'), before);
+  }
+  const oldCaller = request(note(project));
+  assert.equal(await rpc('applyNoteChange', { requestId: oldCaller.requestId, change: oldCaller.change }, gtd), 'accepted');
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /area_identity_bound/);
+  assert.match(logs, /project_identity_bound/);
+  assert.doesNotMatch(logs, /Synthetic\.md|Check plan|sentinel-private/);
+
+  const schema = rpcContract.applyNoteChange.input;
+  assert.equal(schema.safeParse({ ...original, excludedAreaIds: Array(2000).fill(area) }).success, true);
+  assert.equal(schema.safeParse({ ...original, excludedAreaIds: Array(2001).fill(area) }).success, false);
+  assert.equal(schema.safeParse({ ...original, excludedAreaIds: [project] }).success, false);
+  assert.equal(schema.safeParse({ ...original, change: { ...original.change, heading: 'Notes' } }).success, false);
+  assert.equal(schema.safeParse({ ...original, change: { ...original.change, kind: 'create' } }).success, false);
 });
 
 test('a verified read-only vault keeps its ID, supports guarded search and refuses save proof', async t => {
