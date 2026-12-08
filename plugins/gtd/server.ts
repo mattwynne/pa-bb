@@ -582,6 +582,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const createProjectNote = (input: z.infer<typeof createProjectNoteInput>, signal: AbortSignal) => withWrite(async () => {
     try {
       const selection = await configured('projectsFolder', true);
+      if (cohort?.route({ ...input, kind: 'project' }, 'legacy-write') === 'fenced') return { state: 'blocked' } as const;
       const result = await backendFor(selection).createProjectNote(input, signal, () => currentCreationScope(selection.key, signal));
       if (result.state === 'uncertain' || result.state === 'blocked') bb.log.warn(`GTD project_create ${result.state}`);
       if (result.state === 'uncertain') invalidate();
@@ -1038,9 +1039,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const readNextAction = async (input: z.infer<typeof reference>, signal: AbortSignal) => {
     try {
-      const route = cohort?.route({ ...input, kind: 'project' }, 'actions');
+      const target = { ...input, kind: 'project' as const };
+      const route = cohort?.route(target, 'actions');
       if (route === 'fenced') throw new GtdError('invalid_source');
-      if (cohort && route === 'owned') return await cohort.next(signal);
+      if (cohort && route === 'owned') return await cohort.next(target, signal);
       const selection = await configured('projectsFolder');
       const result = await backendFor(selection).readNextAction(input, signal);
       if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
@@ -1053,7 +1055,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   };
   const readCorrespondenceVersion = async (input: z.infer<typeof reference>, signal: AbortSignal) => {
     try {
-      if (cohort?.route({ ...input, kind: 'project' }, 'correspondence') === 'owned') return await cohort.readCorrespondence(signal);
+      const target = { ...input, kind: 'project' as const };
+      const route = cohort?.route(target, 'correspondence');
+      if (route === 'fenced') throw new GtdError('invalid_source');
+      if (cohort && route === 'owned') return await cohort.readCorrespondence(target, signal);
       const selection = await configured('projectsFolder');
       const result = await backendFor(selection).readCorrespondenceVersion(input, signal);
       if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
@@ -1103,9 +1108,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const correspondencePorts = {
     read: readCorrespondenceVersion,
     readForWrite: (input: z.infer<typeof reference>, signal: AbortSignal) => {
-      const route = cohort?.route({ ...input, kind: 'project' }, 'correspondence');
+      const target = { ...input, kind: 'project' as const };
+      const route = cohort?.route(target, 'correspondence');
       if (route === 'fenced') throw new GtdError('invalid_source');
-      return cohort && route === 'owned' ? cohort.readCorrespondence(signal, true) : readCorrespondenceVersion(input, signal);
+      return cohort && route === 'owned' ? cohort.readCorrespondence(target, signal, true) : readCorrespondenceVersion(input, signal);
     },
     verify: lookupMail,
     async prior(request: LinkRequest) {
@@ -1577,7 +1583,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     });
     const backend = backendFor(selection);
     const result = await lookupAreaCorrespondence(matches.map(project => project.id), async id => {
-      try { return (await backend.readCorrespondence({ source: input.source, id }, signal)).active; }
+      try {
+        const target = { kind: 'project' as const, source: input.source, id };
+        const route = cohort?.route(target, 'correspondence');
+        if (route === 'fenced') return undefined;
+        if (cohort && route === 'owned') return (await cohort.readCorrespondence(target, signal)).correspondence.active;
+        return (await backend.readCorrespondence(target, signal)).active;
+      }
       catch (error) {
         const safe = safeError(error, signal);
         if (safe.code === 'cancelled') throw safe;
@@ -1856,6 +1868,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           if (!accepted || accepted.kind !== 'add' || accepted.url !== url || accepted.source !== input.source ||
               accepted.id !== input.id || accepted.caller !== correspondenceCaller(caller) || accepted.operationId !== operationId)
             return 'unavailable';
+          const target = { ...input, kind: 'project' as const };
+          if (known.owner_kind !== 'project' || cohort?.route(target, 'correspondence') !== 'owned' ||
+              known.owner_id !== cohort.ownerId(target)) return 'unavailable';
         }
         const present = Object.values(correspondence).some(section => section.links.some(link => link.url === url));
         if (known?.state === 'pending' && present) return 'receipt_uncertain';

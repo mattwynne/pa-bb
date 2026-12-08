@@ -128,6 +128,7 @@ async function fixture(t: TestContext, options: {
     refuseFields: false, refuseCreation: false, refuseReplay: false, automaticReactivation: false,
     creationReference: undefined as unknown, afterThreadScan: undefined as (() => void) | undefined,
     projectsFolder: 'Projects', destinationThread: false, incompleteMoveEvidence: false,
+    mixedSectionPath: undefined as string | undefined,
     badLinkEvidence: false, dropFolder: false, refuseMoveKind: undefined as string | undefined };
   const attempts: { method: string; input: any }[] = [];
   const receipts = new Map<string, { receiptHash: string; receiptPreviousHash: string | null; path: string; outcome?: 'not_saved' | 'uncertain' }>();
@@ -320,7 +321,8 @@ async function fixture(t: TestContext, options: {
           if (controls.loseSaveReply) throw new Error('sentinel-private reply');
           return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
         }
-        if (method === 'readNoteSection') return { hash: previousHash, text: section(text, input.heading)?.text ?? '' };
+        if (method === 'readNoteSection') return { hash: input.path === controls.mixedSectionPath ? hash('mixed section revision') : previousHash,
+          text: section(text, input.heading)?.text ?? '' };
         const readLinks = (text: string, heading: string) => ({ incomplete: false,
           links: fixtureLinks(section(text, heading)?.text ?? '').map(({ line: _, ...link }) => link) });
         if (method === 'readSectionLinks') return { hash: previousHash, ...readLinks(text, input.heading) };
@@ -624,16 +626,366 @@ test('completed catalog creations do not hold fenced recovery revision checks', 
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
   const created = await f.tool('gtd_create_project_in_area', { source: target.source, id: area, name: 'Mix colors' });
   assert.equal(created.state, 'created');
+  const id = properties(f.notes.get(created.id)!).id;
   assert.equal((await f.cli('cohort', 'sync')).code, 0);
   const { path, recoveryId } = (await f.cli('cohort', 'backup')).value;
   await f.restore(path);
   assert.deepEqual((await f.cli('cohort', 'recovery-status')).value, { recoveryId, state: 'fenced', pending: false });
   assert.deepEqual((await f.cli('cohort', 'recover')).value, {
     recoveryId, state: 'fenced', project: 'settled', area: 'settled', vault: 'checkpoint_revisions_match',
+    createdProjects: [{ id, state: 'settled' }],
   });
 });
 
 const fullCohort = { areaActions: true, roles: true, correspondence: true, ownedInventory: true } as const;
+
+async function createTwoProjects(f: Awaited<ReturnType<typeof fixture>>) {
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const source = target.source;
+  const panel = await f.rpc('createProject', { source, id: area, name: 'Mix colors', operationId: noteOperationId() });
+  const agent = await f.tool('gtd_create_project_in_area', { source, id: area, name: 'Clean brushes' });
+  const firstPath = 'Life/Projects/Mix colors.md';
+  const secondPath = 'Life/Projects/Clean brushes.md';
+  assert.deepEqual(panel, { state: 'created', id: firstPath });
+  assert.equal(agent.state, 'created');
+  assert.equal(agent.id, secondPath);
+  const ref = (path: string) => ({ kind: 'project' as const, source, id: properties(f.notes.get(path)!).id });
+  return { first: ref(firstPath), second: ref(secondPath), firstPath, secondPath };
+}
+
+test('created Projects isolate action, role and link writers through their ordinary entry points', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = [f.notes.get(project), f.notes.get(area)];
+  const { first, second, firstPath, secondPath } = await createTwoProjects(f);
+  const list = (owner: typeof first) => f.tool('gtd_list_actions', owner);
+  const roles = (owner: typeof first) => f.tool('gtd_list_relationships', owner);
+  const links = (owner: typeof first) => f.tool('gtd_list_correspondence', { source: owner.source, id: owner.id });
+  const emptyVersion = (await list(first)).version;
+  assert.notEqual(emptyVersion, (await list(second)).version);
+  assert.equal(f.count("gtd_action_owners WHERE kind = 'project'"), 3);
+  const url = 'https://app.fastmail.com/mail/created-owners';
+  const changeRole = { operation: 'set', person, role: 'Painter' };
+  const linkInput = { source: target.source, title: 'Generated mail', url };
+  const firstRole = { ...first, version: (await roles(first)).version, operationId: noteOperationId(), changes: [changeRole] };
+  const secondRole = { ...second, version: (await roles(second)).version, operationId: noteOperationId(), changes: [changeRole] };
+  const firstLink = { ...linkInput, id: first.id, operationId: noteOperationId() };
+  const secondLink = { ...linkInput, id: secondPath, operationId: noteOperationId() };
+
+  assert.equal((await f.tool('gtd_add_action', { ...first, text: 'Errands', contexts: ['Errands'] })).outcome, 'saved_locally_pending_sync');
+  const addSecond = { ...second, id: secondPath, operationId: noteOperationId(), change: { operation: 'add', text: 'Errands', contexts: ['Errands'] } };
+  assert.equal((await f.rpc('changeNoteAction', { ...addSecond, change: { ...addSecond.change, version: emptyVersion } }) as any).reason, 'changed');
+  assert.equal((await f.rpc('changeNoteAction', addSecond) as any).outcome, 'saved_locally_pending_sync');
+  const savedActions = f.db.prepare("SELECT id, title, owner_id FROM gtd_action_rows WHERE title = 'Errands'").all() as
+    { id: string; title: string; owner_id: string }[];
+  assert.deepEqual(new Set(savedActions.map(row => row.owner_id)), new Set([first.id, second.id]));
+  assert.equal(new Set(savedActions.map(row => row.id)).size, 2);
+
+  assert.equal((await f.tool('gtd_update_relationships', firstRole)).outcome, 'saved_locally_pending_sync');
+  assert.deepEqual((await roles(second)).relationships, []);
+  assert.equal((await f.tool('gtd_update_relationships', { ...secondRole, operationId: firstRole.operationId })).reason, 'changed');
+  assert.equal((await f.tool('gtd_update_relationships', secondRole)).outcome, 'saved_locally_pending_sync');
+  assert.equal((await f.rpc('addCorrespondence', firstLink, f.inbox) as any).state, 'added');
+  assert.deepEqual((await links(second)).conversations, []);
+  assert.equal((await f.rpc('addCorrespondence', { ...secondLink, operationId: firstLink.operationId }, f.inbox) as any).reason, 'changed');
+  assert.equal((await f.rpc('addCorrespondence', secondLink, f.inbox) as any).state, 'added');
+
+  f.calls.length = 0;
+  const reads = await f.rpc('browseActions', null) as { actions: { id: string; next: boolean; text: string }[] };
+  for (const [owner, path] of [[first, firstPath], [second, secondPath]] as const) {
+    assert.equal((await list(owner)).actions[0].text, 'Errands [[Contexts/Errands]]');
+    assert.deepEqual(await f.rpc('readNextAction', { source: owner.source, id: owner.id }), { text: 'Errands [[Contexts/Errands]]' });
+    assert.deepEqual(reads.actions.filter(row => row.id === path).map(row => [row.text, row.next]), [['Errands [[Contexts/Errands]]', true]]);
+    assert.equal((await roles(owner)).relationships[0].role, changeRole.role);
+    assert.equal((await links(owner)).conversations[0].title, linkInput.title);
+    assert.equal((await f.rpc('readCorrespondence', { source: owner.source, id: owner.id }) as any).active.links[0].url, url);
+  }
+  await f.rpc('readAreaMailStatus', { source: target.source, areaId: area, status: 'active' });
+  const related = await f.tool('gtd_list_person_relationships', { source: target.source, id: person });
+  assert.deepEqual(new Set(related.relationships.filter((row: { role: string }) => row.role === changeRole.role)
+    .map((row: { id: string }) => row.id)), new Set([firstPath, secondPath]));
+  assert.ok(!f.calls.some(method => ['vaultInventory', 'readNoteSection', 'readSectionLinks', 'readSectionTask'].includes(method)));
+  const complete = async (owner: typeof first) => f.rpc('changeNoteAction', { ...owner, operationId: noteOperationId(),
+    change: { operation: 'edit', line: 1, version: (await list(owner)).version, status: 'done' } }) as
+    Promise<{ outcome: string; completionVersion: string }>;
+  const completedFirst = await complete(first);
+  const completedSecond = await complete(second);
+  assert.equal(completedFirst.outcome, 'saved_locally_pending_sync');
+  assert.equal(completedSecond.outcome, 'saved_locally_pending_sync');
+  const undo = (owner: typeof first, sectionVersion: string) => f.rpc('changeNoteAction', { ...owner, operationId: noteOperationId(),
+    change: { operation: 'undoCompletion', line: 1, sectionVersion } });
+  assert.deepEqual(await undo(second, completedFirst.completionVersion), { outcome: 'not_saved', reason: 'changed' });
+  assert.deepEqual(await undo(first, completedFirst.completionVersion), { outcome: 'saved_locally_pending_sync' });
+  assert.equal((await list(first)).actions[0].status, 'todo');
+  assert.equal((await list(second)).actions[0].status, 'done');
+  const [conversation] = (await links(first)).conversations;
+  await f.tool('gtd_archive_correspondence', { source: first.source, id: first.id, conversationId: conversation.conversationId,
+    operationId: noteOperationId() });
+  assert.equal((await links(first)).conversations[0].status, 'archived');
+  assert.equal((await links(second)).conversations[0].status, 'active');
+  assert.deepEqual([f.notes.get(project), f.notes.get(area)], original);
+  assert.ok(f.attempts.every(({ input }) => [firstPath, secondPath].includes(input.path)));
+});
+
+test('two created owners keep independent pending attempts through restart and exact approval checks', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = [f.notes.get(project), f.notes.get(area)];
+  const { first, second, firstPath, secondPath } = await createTwoProjects(f);
+  const action = { requestId: randomUUID(), target: first, text: 'Errands' };
+  const link = { source: second.source, id: second.id, url: 'https://app.fastmail.com/mail/created-pending',
+    title: 'Generated pending mail', operationId: noteOperationId() };
+  const outcome = () => f.rpc('mutationOutcome', { requestId: action.requestId }, f.inbox);
+  const inspect = (id = link.id) => f.rpc('inspectReviewCorrespondence',
+    { source: link.source, id, url: link.url, operationId: link.operationId }, f.inbox);
+
+  f.controls.loseSaveReply = true;
+  assert.equal(await f.rpc('addAction', action, f.inbox), 'accepted');
+  await f.drain();
+  const saved = f.attempts.at(-1)!.input;
+  assert.equal(saved.path, firstPath);
+  assert.ok(f.receipts.has(saved.operationId));
+  assert.equal(await outcome(), 'pending');
+  assert.equal(await f.rpc('mutationCommitState', { requestId: action.requestId }, f.inbox), 'committed');
+  f.controls.loseSaveReply = false;
+  f.controls.dropSavePath = secondPath;
+  assert.equal((await f.rpc('addCorrespondence', link, f.inbox) as any).state, 'uncertain');
+  const dropped = f.attempts.at(-1)!.input;
+  assert.equal(dropped.path, secondPath);
+  assert.equal(dropped.operationId, link.operationId);
+  assert.equal(await inspect(), 'receipt_missing');
+  assert.equal(await inspect(first.id), 'unavailable');
+  assert.deepEqual(f.db.prepare("SELECT owner_id, save_id FROM gtd_cohort_requests WHERE state = 'pending' ORDER BY rowid").all(),
+    [{ owner_id: first.id, save_id: saved.operationId }, { owner_id: second.id, save_id: dropped.operationId }]);
+  assert.equal(await f.rpc('addAction', { ...action, target: second }, f.inbox), 'rejected');
+  assert.equal((await f.rpc('addCorrespondence', { ...link, id: first.id }, f.inbox) as any).reason, 'changed');
+
+  const { path: backup } = (await f.cli('cohort', 'backup')).value;
+  const authority = f.db.name;
+  const writes = f.attempts.length;
+  await f.restore(backup);
+  assert.equal((await f.cli('cohort', 'recovery-status')).value.pending, true);
+  await assert.rejects(outcome(), { code: 'conflict' });
+  await assert.rejects(inspect(), { code: 'conflict' });
+  const evidence = (await f.cli('cohort', 'recover')).value;
+  assert.deepEqual(evidence.createdProjects, [{ id: first.id, state: 'receipt_checked' }, { id: second.id, state: 'receipt_not_found' }]);
+  assert.equal(evidence.vault, 'checkpoint_revisions_match');
+  assert.equal(f.attempts.length, writes);
+
+  await f.restore(authority);
+  f.controls.dropSavePath = undefined;
+  f.controls.refuseReplay = true;
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  await f.drain();
+  assert.equal(await outcome(), 'applied');
+  assert.equal(await inspect(), 'receipt_missing');
+  assert.equal(f.attempts.filter(row => row.input.operationId === saved.operationId).length, 1);
+  f.controls.refuseReplay = false;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.deepEqual(f.attempts.at(-1), { method: 'replayLocalMutation', input: { ...dropped, type: 'add_link' } });
+  assert.equal(await inspect(), 'linked');
+  assert.equal(await inspect(first.id), 'unavailable');
+  assert.equal(f.count("gtd_cohort_requests WHERE state = 'pending'"), 0);
+  assert.equal(f.db.prepare<[string], { n: number }>('SELECT count(*) AS n FROM gtd_action_journal JOIN gtd_action_requests USING (sequence) WHERE request_id = ?')
+    .get('direct:' + generation + ':plugin:' + action.requestId)?.n, 1);
+  assert.equal(f.db.prepare<[string], { n: number }>('SELECT count(*) AS n FROM gtd_cohort_owned_changes WHERE request_id = ?')
+    .get('correspondence:' + link.operationId)?.n, 1);
+  assert.equal(f.notes.get(firstPath)!.match(/\[ \] Errands/g)?.length, 1);
+  assert.equal(f.notes.get(secondPath)!.split(link.url).length, 2);
+  const lostReply = { ...link, url: 'https://app.fastmail.com/mail/created-lost-link-reply', operationId: noteOperationId() };
+  const inspectLost = () => f.rpc('inspectReviewCorrespondence', {
+    source: lostReply.source, id: lostReply.id, url: lostReply.url, operationId: lostReply.operationId,
+  }, f.inbox);
+  f.controls.loseSaveReply = true;
+  assert.equal((await f.rpc('addCorrespondence', lostReply, f.inbox) as any).state, 'uncertain');
+  assert.equal(await inspectLost(), 'receipt_uncertain');
+  await f.open();
+  f.controls.loseSaveReply = false;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  assert.equal(await inspectLost(), 'linked');
+  assert.equal(f.attempts.filter(row => row.input.operationId === lostReply.operationId).length, 1);
+  assert.deepEqual([f.notes.get(project), f.notes.get(area)], original);
+});
+
+test('created-owner writers hold pending, refused and ambiguous bindings without a legacy save', async t => {
+  const f = await fixture(t, fullCohort);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const source = target.source;
+  const input = { source, id: area, name: 'Mix colors', operationId: noteOperationId() };
+  const path = 'Life/Projects/Mix colors.md';
+  f.controls.loseSaveReply = true;
+  assert.deepEqual(await f.rpc('createProject', input), { state: 'uncertain' });
+  f.controls.loseSaveReply = false;
+  const text = f.notes.get(path)!;
+  const id = properties(text).id;
+  const owner = { kind: 'project', source, id };
+  const add = (id: string) => f.rpc('addAction', { requestId: randomUUID(), target: { ...owner, id }, text: 'Errands' }, f.inbox);
+  assert.equal(await add(id), 'rejected');
+  assert.equal(await add(path), 'rejected');
+  assert.equal(f.count('gtd_cohort_owner_state'), 0);
+  const receipt = f.receipts.get(input.operationId)!;
+  f.receipts.set(input.operationId, { ...receipt, receiptPreviousHash: hash('unexpected predecessor') });
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  assert.equal(await add(id), 'rejected');
+  f.receipts.set(input.operationId, receipt);
+  assert.deepEqual(await f.rpc('createProject', input), { state: 'created', id: path });
+
+  f.controls.refuseCreation = true;
+  assert.deepEqual(await f.rpc('createProject', { ...input, name: 'Refused', operationId: noteOperationId() }), { state: 'blocked' });
+  f.controls.refuseCreation = false;
+  const refused = f.attempts.at(-1)!.input;
+  assert.equal(await add(properties(refused.text).id), 'rejected');
+  assert.equal(await add(refused.path), 'rejected');
+  const writes = f.attempts.length;
+  const state = await f.tool('gtd_list_relationships', owner);
+  const link = { source, id, url: 'https://app.fastmail.com/mail/held-owner', title: 'Generated', operationId: noteOperationId() };
+  const role = { ...owner, version: state.version, operationId: noteOperationId(), changes: [{ operation: 'set', person, role: 'Painter' }] };
+  f.notes.set(path, text.replace(id, 'project-' + randomUUID()));
+  assert.equal((await f.tool('gtd_add_action', { ...owner, text: 'Errands' })).outcome, 'not_saved');
+  assert.equal((await f.tool('gtd_update_relationships', role)).outcome, 'not_saved');
+  assert.equal(await f.rpc('inspectReviewCorrespondence', { source, id, url: link.url, operationId: link.operationId }, f.inbox), 'unavailable');
+  f.notes.set(path, text);
+
+  const duplicatePath = 'Life/Projects/Support/Duplicate.md';
+  f.supportFolders.add('Life/Projects/Support');
+  f.notes.set(duplicatePath, text);
+  assert.equal((await f.tool('gtd_add_action', { ...owner, text: 'Errands' })).outcome, 'not_saved');
+  f.notes.delete(duplicatePath);
+  f.controls.mixedSectionPath = path;
+  assert.equal((await f.tool('gtd_update_relationships', role)).outcome, 'not_saved');
+  assert.notEqual((await f.rpc('addCorrespondence', link, f.inbox) as any).state, 'added');
+  f.controls.mixedSectionPath = undefined;
+  assert.equal(f.attempts.length, writes);
+  assert.equal(f.notes.get(path), text);
+  assert.equal((await f.tool('gtd_add_action', { ...owner, text: 'Errands' })).outcome, 'saved_locally_pending_sync');
+  assert.equal((await f.tool('gtd_change_project', { source, id, status: 'done' })).state, 'blocked');
+  assert.equal(await f.rpc('requestProjectCreation', { area: { source, id: area }, name: 'Inbox project',
+    projectId: 'Life/Projects/Inbox project.md', requestId: randomUUID() }, f.inbox), 'rejected');
+  const arbitrary = 'Life/Projects/Arbitrary.md';
+  assert.equal((await f.tool('gtd_create_project_note', { source, id: arbitrary,
+    text: '## TODO\n\n- [ ] Arbitrary action\n', operationId: noteOperationId() })).state, 'blocked');
+  assert.equal(f.notes.has(arbitrary), false);
+  assert.equal(f.attempts.length, writes + 1);
+});
+
+function usePreSliceLedger(f: Awaited<ReturnType<typeof fixture>>) {
+  f.db.exec(`
+    DROP TABLE gtd_cohort_owner_state;
+    DROP INDEX gtd_cohort_pending_owner;
+    ALTER TABLE gtd_cohort_requests DROP COLUMN owner_id;
+    CREATE UNIQUE INDEX gtd_cohort_pending_owner ON gtd_cohort_requests(owner_kind) WHERE state = 'pending';
+  `);
+}
+
+test('a pre-slice ledger keeps exact requests and opens historical creations only with checked evidence', async t => {
+  const f = await fixture(t, fullCohort);
+  const { first, second, firstPath, secondPath } = await createTwoProjects(f);
+  const approved = { requestId: randomUUID(), target, text: 'Previously approved' };
+  assert.equal(await f.rpc('addAction', approved, f.inbox), 'accepted');
+  await f.drain();
+  const priorRole = await f.tool('gtd_list_relationships', { kind: 'area', source: target.source, id: area });
+  assert.equal((await f.tool('gtd_update_relationships', { kind: 'area', source: target.source, id: area,
+    operationId: noteOperationId(), version: priorRole.version, changes: [{ operation: 'set', person, role: 'Historical role' }],
+  })).outcome, 'saved_locally_pending_sync');
+  const read = () => f.db.prepare('SELECT id, digest, state, action_id, effect, save_id, owner_kind FROM gtd_cohort_requests ORDER BY rowid').all();
+  const oldRows = read();
+  usePreSliceLedger(f);
+  f.db.prepare('DELETE FROM gtd_action_owners WHERE id IN (?, ?)').run(first.id, second.id);
+  f.db.prepare('DELETE FROM gtd_action_requests WHERE owner_id IN (?, ?)').run(first.id, second.id);
+  f.db.prepare('DELETE FROM gtd_cohort_values WHERE id IN (?, ?)').run(first.id, second.id);
+  const oldReceipt = f.attempts.find(row => row.method === 'createNote' && row.input.path === secondPath)!.input.operationId;
+  f.receipts.delete(oldReceipt);
+  f.notes.set(firstPath, section(f.notes.get(firstPath)!, 'TODO')!.replace('- [ ] Observed after creation'));
+  const writes = f.attempts.length;
+  await f.open();
+  assert.deepEqual(read(), oldRows);
+  assert.deepEqual(f.db.prepare('SELECT owner_id FROM gtd_cohort_requests ORDER BY rowid').all(), [{ owner_id: projectId }, { owner_id: areaId }]);
+  assert.equal(await f.rpc('mutationOutcome', { requestId: approved.requestId }, f.inbox), 'applied');
+  assert.equal((await f.cli('cohort', 'sync')).value.state, 'receipt');
+  assert.equal((await f.tool('gtd_list_actions', first)).actions[0].text, 'Observed after creation');
+  assert.equal(await f.rpc('addAction', { requestId: randomUUID(), target: second, text: 'Held until proof' }, f.inbox), 'rejected');
+  assert.equal(f.attempts.length, writes);
+});
+
+test('a sealed pre-slice ledger retains its digest until normal authority reopens', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = f.db.name;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const operationId = noteOperationId();
+  assert.equal((await f.tool('gtd_add_action', { ...target, operationId, text: 'Existing action' })).outcome, 'saved_locally_pending_sync');
+  assert.equal((await f.cli('cohort', 'seal')).code, 0);
+  usePreSliceLedger(f);
+  await f.open();
+  const final = (await f.cli('cohort', 'final-backup')).value;
+  assert.equal(final.resume, 'candidate');
+  const successor = join(dirname(original), 'pre-slice-successor.db');
+  await copyFile(final.path, successor);
+  await f.restore(successor);
+  assert.equal(f.db.prepare("SELECT name FROM pragma_table_info('gtd_cohort_requests') WHERE name = 'owner_id'").get(), undefined);
+  assert.equal((await f.cli('cohort', 'resume', '--original', original)).value.state, 'reload_required');
+  await f.open();
+  assert.equal(f.db.prepare<[string], { owner_id: string }>('SELECT owner_id FROM gtd_cohort_requests WHERE id = ?')
+    .get(operationId)?.owner_id, projectId);
+  assert.equal((await f.tool('gtd_inspect_action_save', { operationId })).status, 'confirmed_local_save');
+});
+
+test('a ledger from before Area authority retains its original Project save', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const operationId = noteOperationId();
+  assert.equal((await f.tool('gtd_add_action', { ...target, operationId, text: 'Older action' })).outcome, 'saved_locally_pending_sync');
+  const query = 'SELECT digest, state, action_id, effect, save_id FROM gtd_cohort_requests WHERE id = ?';
+  const before = f.db.prepare(query).get(operationId);
+  usePreSliceLedger(f);
+  f.db.exec(`DROP INDEX gtd_cohort_pending_owner;
+    ALTER TABLE gtd_cohort_requests DROP COLUMN owner_kind;
+    CREATE UNIQUE INDEX gtd_cohort_one_pending ON gtd_cohort_requests(state) WHERE state = 'pending'`);
+  await f.open();
+  assert.deepEqual(f.db.prepare(query).get(operationId), before);
+  assert.deepEqual(f.db.prepare('SELECT owner_kind, owner_id FROM gtd_cohort_requests WHERE id = ?').get(operationId),
+    { owner_kind: 'project', owner_id: projectId });
+  assert.equal((await f.tool('gtd_inspect_action_save', { operationId })).status, 'confirmed_local_save');
+});
+
+test('sealed successor validates both created Projects at their latest settled revisions', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = f.db.name;
+  const { first, second, firstPath, secondPath } = await createTwoProjects(f);
+  assert.equal((await f.tool('gtd_add_action', { ...first, text: 'First saved action' })).outcome, 'saved_locally_pending_sync');
+  const input = { source: second.source, id: second.id, title: 'Second saved link',
+    url: 'https://app.fastmail.com/mail/created-handover', operationId: noteOperationId() };
+  f.controls.dropSavePath = secondPath;
+  assert.equal((await f.rpc('addCorrespondence', input, f.inbox) as any).state, 'uncertain');
+  await f.cli('cohort', 'seal');
+  await f.open();
+  const held = (await f.cli('cohort', 'final-backup')).value;
+  assert.equal(held.reason, 'cohort_evidence_held');
+  await f.restore(held.path);
+  const resume = () => f.cli('cohort', 'resume', '--original', original);
+  assert.deepEqual((await resume()).value.createdProjects, [
+    { id: first.id, state: 'settled' }, { id: second.id, state: 'receipt_not_found' },
+  ]);
+  await f.restore(original);
+  assert.equal((await f.cli('cohort', 'unseal')).code, 0);
+  await f.open();
+  f.controls.dropSavePath = undefined;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  await f.cli('cohort', 'seal');
+  await f.open();
+  const final = (await f.cli('cohort', 'final-backup')).value;
+  assert.equal(final.resume, 'candidate');
+  const successor = join(dirname(original), 'created-successor.db');
+  await copyFile(final.path, successor);
+  const confirmed = f.notes.get(firstPath)!;
+  f.notes.set(firstPath, confirmed + '\n## Notes\n\nLater edit.\n');
+  const writes = f.attempts.length;
+  await f.restore(successor);
+  assert.equal((await resume()).value.vault, 'newer_or_unconfirmed_revision');
+  f.notes.set(firstPath, confirmed);
+  assert.equal((await resume()).value.state, 'reload_required');
+  await f.open();
+  assert.equal((await f.tool('gtd_list_actions', first)).actions[0].text, 'First saved action');
+  assert.equal((await f.rpc('readCorrespondence', { source: second.source, id: second.id }) as any).active.links[0].url, input.url);
+  assert.equal(f.attempts.length, writes);
+});
 
 // The recoveryId probe from 6ec077b:plugins/gtd/adapters/cohort-backup.ts.
 // That server used this value alone to choose the fenced routes at startup.

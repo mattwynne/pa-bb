@@ -25,7 +25,7 @@ import type { areaStandardInput, createProjectResult, relationshipUpdate, standa
 import type { z } from 'zod';
 import { cohortStore, hasCohort } from './cohort-sqlite.ts';
 import { actionSection, cohortManifest, cohortVault, CohortHold, digest, cohortNoteLimit, moveDestinationOccupied, pathKey, projectMoveSteps,
-  type CohortScope, type CohortManifest, type ProjectMoveEvidence } from './cohort-vault.ts';
+  type CohortScope, type CohortManifest, type CreatedBinding, type ProjectMoveEvidence } from './cohort-vault.ts';
 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type DirectInput = (ActionChange | (ActionTarget & { operation: 'undoCompletion'; line: number; sectionVersion: string;
@@ -73,7 +73,7 @@ interface ActionCohort {
   route(target: ActionTarget, surface: Surface): 'owned' | 'fenced' | 'legacy';
   readInventory(signal: AbortSignal): Promise<{ projects: ProjectSnapshot; areas: AreaSnapshot }>;
   verifyCorrespondenceNote(target: string, path: string, hash: string, signal: AbortSignal): Promise<void>;
-  readCorrespondence(signal: AbortSignal, settled?: true): Promise<{
+  readCorrespondence(target: ActionTarget, signal: AbortSignal, settled?: true): Promise<{
     hash: string; version: string; correspondence: NonNullable<ReturnType<typeof correspondenceView>>;
   }>;
   inspectCorrespondence(input: LinkRequest): LinkResult | undefined;
@@ -91,7 +91,7 @@ interface ActionCohort {
   >;
   read(target: ActionTarget, signal: AbortSignal): Promise<ActionView>;
   readEnumeratedActions(target: ActionTarget, signal: AbortSignal): Promise<ActionView | null>;
-  next(signal: AbortSignal): Promise<{ text: string | null }>;
+  next(target: ActionTarget, signal: AbortSignal): Promise<{ text: string | null }>;
   change(id: string, target: ActionTarget, input: DirectInput, signal: AbortSignal, inspectResult?: (priorStatus: string | undefined) => void): Promise<ChangeOutcome>;
   completionVersion(target: ActionTarget): string;
   boundArea(path: string, properties: Record<string, unknown>, notes: ReadonlySet<string>): string | undefined;
@@ -107,7 +107,19 @@ interface ActionCohort {
   rename(signal: AbortSignal): Promise<boolean>;
 }
 
-type RecoveryEvidence = { project: string; area: string; vault: string };
+type RecoveryEvidence = { project: string; area: string; vault: string; createdProjects?: { id: string; state: string }[] };
+
+const projectTemplate = (id: string, area: string) => `---
+id: ${id}
+area: ${area}
+---
+
+## TODO
+
+## ${relationshipsHeading}
+
+${relationshipTable}
+`;
 
 function matchesLinkIntent(request: LinkRequest, command: ConversationCommand) {
   if (request.kind === 'add')
@@ -136,7 +148,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   const recovering = mode === 'recovery';
   const vault = cohortVault(bb.sdk, parsed, selected, recovering);
   const { project, generation } = parsed;
-  const persistence = cohortStore(db, parsed);
+  const persistence = cohortStore(db, parsed, recovering);
   const { request: find, projectState, transaction } = persistence;
   const catalog = parsed.ownedInventory ? catalogStore(db) : undefined;
   const scope = digest(parsed);
@@ -150,6 +162,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   const baselineProject = (state: State) => state.baseline?.project;
 
   const app = actionApplication(persistence.actions, randomUUID);
+  const observationRequest = (ownerPrefix: string, sequence: number) => `observation:${generation}:${ownerPrefix}${sequence}`;
   if (catalog && !currentProject() && !recovering) {
     const previous = projectState().inventory;
     if (previous) transaction(() => {
@@ -169,15 +182,17 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       }
     }).immediate();
   }
-  const inspect = (projectPath: string, signal: AbortSignal, kind?: ActionTarget['kind'], destination?: string) =>
-    vault.inspect(projectPath, signal, kind, !!projectState().references, destination,
-      new Map(liveCreations().map(row => [row.path, row.id])));
+  const createdBindings = () => new Map(liveCreations().map(row => [row.path, row.id]));
+  const inspect = (projectPath: string, signal: AbortSignal, kind?: ActionTarget['kind'], destination?: string, created?: CreatedBinding) =>
+    vault.inspect(projectPath, signal, kind, !!projectState().references, destination, createdBindings(), created);
+  const checkCreatedBinding = (created: CreatedBinding, signal: AbortSignal) =>
+    vault.checkCreatedBinding(projectState().path, created, createdBindings(), signal);
 
   let active = Promise.resolve<unknown>(undefined);
   let closing = false;
-  const holds = new Map<ActionTarget['kind'], HoldReason>();
+  const holds = new Map<string, HoldReason>();
   let pairedHold: { operationId: string; reason: NonNullable<MoveProgress['reason']> } | undefined;
-  const currentHold = () => holds.get('project') ?? holds.get('area');
+  const currentHold = () => holds.get(project.id) ?? holds.get(parsed.area.id) ?? holds.values().next().value;
   const referenceHeld = () => [...holds.values()].some(reason => reason === 'binding' || reason === 'scope');
   function serialize<T>(run: () => Promise<T>) {
     const task = active.then(() => {
@@ -187,10 +202,10 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     active = task.catch(() => {});
     return task;
   }
-  const hold = (error: unknown, kind: ActionTarget['kind'] = 'project') => {
+  const hold = (error: unknown, kind: ActionTarget['kind'] = 'project', id = project.id) => {
     const reason = error instanceof CohortHold ? error.reason : 'unavailable';
-    if (holds.get(kind) !== reason) bb.log.warn(`GTD cohort_sync held ${kind} ${reason}`);
-    holds.set(kind, reason);
+    if (holds.get(id) !== reason) bb.log.warn(`GTD cohort_sync held ${kind} ${reason}`);
+    holds.set(id, reason);
     return reason;
   };
   function importReferences(state: State, evidence: NonNullable<State['references']>) {
@@ -269,14 +284,17 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       catalog!.setBioState(row.operation, 'applied');
     }).immediate();
   }
-  function makeOwner(kind: ActionTarget['kind']) {
-    const binding = kind === 'project' ? parsed.project : parsed.area;
+  function makeOwner(kind: ActionTarget['kind'], created?: Creation) {
+    const binding = created ?? (kind === 'project' ? parsed.project : parsed.area);
     const owner = { kind, id: binding.id };
     const ledger = persistence.owner(kind, binding.id);
     const { get, put } = ledger;
+    const primaryProject = kind === 'project' && !created;
+    const readObservation = (signal: AbortSignal) => inspect(projectState().path, signal, kind, undefined, created);
+    const ownsRequest = (request: Request) => request.owner_kind === kind && request.owner_id === owner.id;
     const current = () => app.queries.list(owner);
     const bound = (): BoundAction[] => current().map(({ id, title, status, contexts }) => ({ id, title, status, contexts }));
-    const version = () => digest(kind === 'area' ? [generation, owner.id, current()] : [generation, current()]);
+    const version = () => digest(primaryProject ? [generation, current()] : [generation, owner.id, current()]);
     const view = () => ({ text: actionSection(current(), vault.contextNames), hash: version() });
     const directId = (id: string) => `direct:${generation}:${id}`;
     const rolesAt = (table: string | undefined) => table === undefined ? [] : vault.readRoleTable(table).roles;
@@ -288,22 +306,22 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     }
     const observe = transaction((state: State, evidence: Awaited<ReturnType<typeof inspect>>) => {
       if (evidence.hash === state.heldHash) throw new CohortHold('observation');
-      const incomingReferences = kind === 'project' && parsed.people && (digest(state.references?.revisions ?? null) !== digest(evidence.references.revisions) ||
+      const incomingReferences = primaryProject && parsed.people && (digest(state.references?.revisions ?? null) !== digest(evidence.references.revisions) ||
         catalog && !state.references?.people)
         ? evidence.references : undefined;
       const inventory = evidence.ownedInventory;
-      const observed = kind === 'project' && inventory ? {
+      const observed = evidence.createdProject ?? (primaryProject && inventory ? {
         title: inventory.project.title, status: inventory.project.status, areaIds: inventory.project.areaIds,
         deferUntil: inventory.project.deferUntil ?? null,
-      } : undefined;
+      } : undefined);
       function importCatalog() {
         if (!catalog || !inventory) return;
         const request = 'observation:' + evidence.hash;
         if (kind === 'area') catalog.put('area', parsed.area.id, request, 'obsidian', { title: inventory.area.title });
         if (observed) {
-          const current = currentProject();
+          const current = catalog.get('project', owner.id);
           const baseline = baselineProject(state);
-          catalog.put('project', project.id, request, 'obsidian', current && baseline ? observeProject(current, baseline, observed) : observed);
+          catalog.put('project', owner.id, request, 'obsidian', current && baseline ? observeProject(current, baseline, observed) : observed);
         }
       }
       if (!state.heldHash && evidence.hash === state.baseline?.hash) {
@@ -320,7 +338,8 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       if (state.baseline && evidence.correspondence && !state.baseline.correspondence) throw new CohortHold('receipt');
       if (!state.baseline && binding.hash !== evidence.hash) throw new CohortHold('binding');
       const observation = state.observation + 1;
-      const result = app.commands.execute({ kind: 'reconcile', owner, requestId: `observation:${generation}:${kind === 'area' ? 'area:' : ''}${observation}`,
+      const observationOwner = created ? owner.id + ':' : kind === 'area' ? 'area:' : '';
+      const result = app.commands.execute({ kind: 'reconcile', owner, requestId: observationRequest(observationOwner, observation),
         actions: evidence.actions, baseline: state.baseline?.actions });
       const accepted = result.status === 'committed' || result.status === 'unchanged';
       if (accepted && !result.baseline) throw new Error('Missing observation binding.');
@@ -364,9 +383,10 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     async function confirmAttempt(state: State, signal: AbortSignal, recover = false,
       verifiedReceipt?: Awaited<ReturnType<typeof vault.receipt>>) {
       const attempt = state.attempt!;
-      let receipt = verifiedReceipt ?? await vault.receipt(state.path, attempt.operationId, signal, kind);
+      if (recover && created) await checkCreatedBinding(created, signal);
+      let receipt = verifiedReceipt ?? await vault.receipt(state.path, attempt.operationId, signal, owner.id);
       if (recover && receipt.receipt === null) {
-        const observed = await inspect(projectState().path, signal, kind);
+        const observed = await readObservation(signal);
         if (observed.hash !== attempt.expectedHash) throw new CohortHold('receipt');
         if (attempt.delivery === 'project_fields') {
           const request = ledger.pending();
@@ -390,7 +410,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           put(state);
         }
         await dispatchSave(state, signal, true);
-        receipt = await vault.receipt(state.path, attempt.operationId, signal, kind);
+        receipt = await vault.receipt(state.path, attempt.operationId, signal, owner.id);
       }
       const outcome = checkedSaveOutcome(attempt.expectedHash, receipt);
       if (outcome.state === 'refused') {
@@ -452,7 +472,8 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           !(attempt.delivery === 'actions' && isAction(request) ||
             attempt.delivery === 'links' && request.id.startsWith('correspondence:') && attempt.projection))
         return 'unsupported_attempt';
-      const receipt = await vault.receipt(state.path, attempt.operationId, signal, kind);
+      if (created) await checkCreatedBinding(created, signal);
+      const receipt = await vault.receipt(state.path, attempt.operationId, signal, owner.id);
       if (receipt.receipt === null) return 'receipt_not_found';
       if (receipt.receipt === 'uncertain') return 'receipt_uncertain_held';
       const outcome = checkedSaveOutcome(attempt.expectedHash, receipt);
@@ -632,7 +653,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         if (before.move.paired) return;
       }
       if (get().attempt) await confirmAttempt(get(), signal, true);
-      const observed = await inspect(projectState().path, signal, kind);
+      const observed = await readObservation(signal);
       if (!observe(get(), observed)) throw new CohortHold('observation');
       const state = get();
       const baseline = state.baseline!;
@@ -748,11 +769,11 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       await confirmAttempt(get(), signal);
     }
     async function trySync(signal: AbortSignal) {
-      try { await sync(signal); holds.delete(kind); if (kind === 'project') pairedHold = undefined; return 'ready' as const; }
+      try { await sync(signal); holds.delete(owner.id); if (primaryProject) pairedHold = undefined; return 'ready' as const; }
       catch (error) {
-        const reason = hold(error, kind);
+        const reason = hold(error, kind, owner.id);
         const move = get().move;
-        if (kind === 'project' && move?.paired)
+        if (primaryProject && move?.paired)
           pairedHold = { operationId: move.operationId, reason: (error instanceof CohortHold ? error.detail : undefined) ?? reason };
         return reason;
       }
@@ -779,7 +800,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       const base = { owner, requestId: directId(id) };
       const actions = current();
       if ('version' in input && input.version !== undefined && input.version !== version()) return 'changed';
-      if (input.operation === 'undoCompletion' && input.sectionVersion !== digestSection(view().text)) return 'changed';
+      if (input.operation === 'undoCompletion' && input.sectionVersion !== completionVersion()) return 'changed';
       if (input.operation === 'add') {
         const values = splitActionContexts(withActionContexts(input.text, '', input.contexts));
         return { ...base, kind: 'add', title: values.body, contexts: values.names };
@@ -801,12 +822,13 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       return { ...target, kind: 'edit', patch: { ...(change && { title: change.body, contexts: change.names }), ...(status && { status }) } };
     }
     const digestSection = (text: string) => createHash('sha256').update(text.replace(/\r\n?/g, '\n')).digest('hex');
+    const completionVersion = () => created ? digest([generation, owner.id, view().text]) : digestSection(view().text);
 
     const change = async (id: string, input: DirectInput, signal: AbortSignal, inspectResult?: (priorStatus: string | undefined) => void) => {
       const fingerprint = digest(input);
       const prior = find(id);
       if (prior) {
-        if (prior.owner_kind !== kind || prior.digest !== fingerprint) return 'changed' as const;
+        if (!ownsRequest(prior) || prior.digest !== fingerprint) return 'changed' as const;
         if (prior.state === 'pending') await trySync(signal);
         return find(id)!.state;
       }
@@ -843,7 +865,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         put({ ...get(), move });
         await vault.move(move.operationId, move.expectedHash, signal);
         return await confirmMove(get(), signal);
-      } catch (error) { hold(error, kind); return false; }
+      } catch (error) { hold(error, kind, owner.id); return false; }
     };
     const next = async (signal: AbortSignal) => {
       await vault.identity(signal);
@@ -870,7 +892,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     const inspectCorrespondence = (input: LinkRequest) => {
       const prior = find('correspondence:' + input.operationId);
       if (!prior) return;
-      if (prior.owner_kind !== kind || prior.digest !== digest(input))
+      if (!ownsRequest(prior) || prior.digest !== digest(input))
         return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' } as const;
       return linkResult(input.operationId, prior);
     };
@@ -927,7 +949,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       const fingerprint = digest(input);
       const prior = find(id);
       if (prior) {
-        if (prior.digest !== fingerprint || prior.owner_kind !== kind) return { outcome: 'not_saved', reason: 'changed' };
+        if (prior.digest !== fingerprint || !ownsRequest(prior)) return { outcome: 'not_saved', reason: 'changed' };
         if (prior.state === 'pending') await trySync(signal);
         return roleSaveResult(find(id)!);
       }
@@ -963,7 +985,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       const fingerprint = digest(input);
       let result = find(id);
       if (result) {
-        if (result.digest !== fingerprint || result.owner_kind !== kind)
+        if (result.digest !== fingerprint || !ownsRequest(result))
           return { operationId, outcome: 'not_saved', reason: 'changed' };
         if (result.state === 'pending') {
           await trySync(signal);
@@ -976,7 +998,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         signal.throwIfAborted();
         ledger.submit(id, fingerprint, 'pending', null, { text, expectedHash, operationId });
         try { await publish(state, { operationId, expectedHash, text, delivery: 'standard' }, signal); }
-        catch (error) { hold(error, kind); }
+        catch (error) { hold(error, kind, owner.id); }
         result = find(id)!;
       }
       return { operationId, outcome: result.state === 'applied' ? 'saved_locally_pending_sync' :
@@ -989,9 +1011,9 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         const people = references.people!;
         put({ ...state, references: { ...references, people: { ...people, [person]: { ...people[person], bio } },
           revisions: references.revisions.map(row => row.id === person ? { ...row, hash } : row) } });
-      }, trySync, change, rename, next, rolesView, changeRelationships, inspectRecovery,
+      }, trySync, change, rename, next, rolesView, changeRelationships, inspectRecovery, readObservation,
       correspondenceSnapshot, inspectCorrespondence, changeCorrespondence, saveAreaStandard,
-      completionVersion: () => digestSection(view().text),
+      completionVersion,
       async read(signal: AbortSignal) {
         await vault.identity(signal);
         if (!isActive()) throw new CohortHold('binding');
@@ -1001,7 +1023,14 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   }
   const projectOwner = makeOwner('project');
   const areaOwner = parsed.areaActions ? makeOwner('area') : undefined;
-  const ownerFor = (target: ActionTarget) => target.kind === 'area' ? areaOwner! : projectOwner;
+  const createdOwner = (row: Creation) => makeOwner('project', row);
+  const hasCreatedOwner = (row: Creation) => row.state === 'applied' && persistence.hasCreatedOwner(row.id);
+  function ownerFor(target: ActionTarget) {
+    const created = searchCreatedProject(target);
+    if (!created) return target.kind === 'area' ? areaOwner! : projectOwner;
+    if (!hasCreatedOwner(created)) throw new CohortHold('binding');
+    return createdOwner(created);
+  }
   const isActive = () => !!projectState().baseline && (!areaOwner || !!areaOwner.get().baseline);
 
   async function activate(signal: AbortSignal) {
@@ -1027,7 +1056,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     await vault.identity(signal);
     const readReceipt = () => vault.noteSaveReceipt(row.path, row.operation, signal);
     let receipt = recover ? await readReceipt() : null;
-    if (!receipt) {
+    if (!receipt && row.state === 'pending') {
       const checked = await inspect(projectState().path, signal, 'project', row.path);
       if (checked.destinationOccupied || !checked.folders.includes(posix.dirname(row.path)) ||
           checked.paths.length >= cohortNoteLimit) throw new CohortHold('binding');
@@ -1041,16 +1070,29 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
       receipt = await readReceipt();
     }
     if (receipt?.previousHash !== null || receipt.hash !== row.hash) throw new CohortHold('receipt');
-    if (receipt.outcome === 'not_saved') {
+    if (row.state === 'pending' && receipt.outcome === 'not_saved') {
       catalog!.refuseCreation.immediate(row);
       return;
     }
-    if (receipt.outcome !== 'saved_locally_pending_sync') throw new CohortHold('receipt');
-    const checked = await inspect(projectState().path, signal);
-    if (!checked.paths.includes(row.path) || (await vault.note(row.path, signal)).properties.id !== row.id)
-      throw new CohortHold('binding');
+    if (receipt.outcome !== 'saved_locally_pending_sync' || row.text !== projectTemplate(row.id, parsed.area.id) ||
+        createHash('sha256').update(row.text).digest('hex') !== row.hash) throw new CohortHold('receipt');
+    const owner = createdOwner(row);
+    const checked = await owner.readObservation(signal);
     if (await creationReferenceConflict(row.path, signal)) throw new CohortHold('binding');
-    catalog!.saveCreation({ ...row, state: 'applied' });
+    await vault.verifyProjectRevision(row.path, row.id, checked.hash, signal);
+    signal.throwIfAborted();
+    transaction(() => {
+      const empty = app.commands.execute({ kind: 'reconcile', owner: { kind: 'project', id: row.id },
+        requestId: observationRequest(row.id + ':', 0), actions: [] });
+      if (empty.status !== 'unchanged' || !empty.baseline || empty.baseline.length) throw new CohortHold('observation');
+      owner.ledger.put({ path: row.path, observation: 0, roles: [], roleTable: relationshipTable, conversations: [],
+        baseline: { hash: row.hash, actions: empty.baseline, correspondence: { rows: [], legacyUrls: [], snoozedOrder: [] },
+          project: { title: posix.basename(row.path, '.md'), status: 'active', areaIds: [parsed.area.id], deferUntil: null } },
+      });
+      // Older applied creations must pass a complete checked observation before their writers open.
+      if (row.state === 'applied' && !owner.observe(owner.get(), checked)) throw new CohortHold('observation');
+      catalog!.saveCreation({ ...row, state: 'applied' });
+    }).immediate();
   }
 
   async function creationReferenceConflict(path: string, signal: AbortSignal) {
@@ -1066,36 +1108,44 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     const activation = await activate(signal);
     if (activation !== 'ready') return activation;
     if (areaOwner && !activeBefore) { holds.clear(); return 'ready'; }
-    let auxiliaryHold: HoldReason | undefined;
-    for (const row of liveCreations().filter(row => row.state === 'pending')) {
-      try { await confirmCreation(row, signal, true); }
-      catch (error) { auxiliaryHold = hold(error); }
-    }
+    let bioHold: HoldReason | undefined;
     for (const row of pendingBios()) {
       try { await settleBio(row, signal, true); }
-      catch (error) { auxiliaryHold = hold(error); }
+      catch (error) { bioHold = hold(error); }
     }
     const project = await projectOwner.trySync(signal);
-    if (project === 'ready') {
-      for (const row of liveCreations().filter(row => row.state === 'applied')) {
-        try {
-          const { hash, values } = await vault.observeCreatedProject(row.path, row.id, signal);
-          signal.throwIfAborted();
-          catalog!.put('project', row.id, 'observation:' + hash, 'obsidian', values);
-        } catch (error) { auxiliaryHold = hold(error); }
+    if (bioHold && project === 'ready') holds.set(parsed.project.id, bioHold);
+    let auxiliaryHold = bioHold;
+    for (const creation of liveCreations()) {
+      try {
+        if (!hasCreatedOwner(creation)) await confirmCreation(creation, signal, true);
+        const row = catalog!.creation(creation.operation)!;
+        if (hasCreatedOwner(row)) {
+          const synced = await createdOwner(row).trySync(signal);
+          if (synced !== 'ready') auxiliaryHold ??= synced;
+        } else holds.delete(row.id);
+      } catch (error) {
+        const reason = hold(error, 'project', creation.id);
+        auxiliaryHold ??= reason;
       }
     }
-    if (auxiliaryHold && project === 'ready') holds.set('project', auxiliaryHold);
     const area = await areaOwner?.trySync(signal);
     return project !== 'ready' ? project : auxiliaryHold ?? area ?? 'ready';
   }
 
   function route(target: ActionTarget, surface: Surface) {
-    if (searchCreatedProject(target))
-      return surface === 'reference' ? 'owned' : 'fenced';
+    const created = searchCreatedProject(target);
+    if (created) {
+      return surface === 'reference' ||
+        hasCreatedOwner(created) && (surface === 'actions' || surface === 'roles' || surface === 'correspondence')
+        ? 'owned' : 'fenced';
+    }
     const knownAlias = target.kind === 'project' && target.source === parsed.vaultId &&
       (projectState().path === target.id || projectState().aliases?.includes(target.id));
-    if (!knownAlias && !vault.protectsReference(target)) return vault.ownsPath(target) ? 'fenced' : 'legacy';
+    if (!knownAlias && !vault.protectsReference(target)) {
+      const cohortId = parsed.ownedInventory && target.source === parsed.vaultId && /^(project|area)-[a-f0-9-]{36}$/i.test(target.id);
+      return cohortId || vault.ownsPath(target) ? 'fenced' : 'legacy';
+    }
     if (target.kind === 'project' && target.id === project.renameTo && !knownAlias)
       return 'fenced';
     const hasOwner = target.kind === 'project' || !!areaOwner;
@@ -1248,13 +1298,17 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
   const deliveryPending = () => persistence.pending() || pendingBios().length > 0 || hasPendingCreation();
   function cohortEvidenceHeld() {
     return deliveryPending() || [projectState(), areaOwner?.get()].some(state =>
-      !!(state?.move || state?.attempt || state?.heldHash));
+      !!(state?.move || state?.attempt || state?.heldHash)) || liveCreations().some(row => {
+      if (!hasCreatedOwner(row)) return true;
+      const state = createdOwner(row).get();
+      return !state.baseline || !!(state.move || state.attempt || state.heldHash);
+    });
   }
 
   async function inspectRecovery(callerSignal: AbortSignal, mode: 'inspect' | 'resume'): Promise<RecoveryEvidence> {
     if (!recovering || !areaOwner || !isActive()) throw new CohortHold('scope');
     const signal = AbortSignal.any([callerSignal, stop.signal]);
-    const check = async (surface: 'project' | 'area' | 'vault', run: () => Promise<string>) => {
+    const check = async (surface: 'project' | 'area' | 'created_project' | 'vault', run: () => Promise<string>) => {
       try { return await run(); }
       catch (error) {
         const reason = error instanceof CohortHold ? error.reason : 'unavailable';
@@ -1264,14 +1318,23 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
     };
     const project = await check('project', () => projectOwner.inspectRecovery(signal, mode));
     const area = await check('area', () => areaOwner.inspectRecovery(signal, mode));
+    const creations = liveCreations();
+    const createdProjects: NonNullable<RecoveryEvidence['createdProjects']> = [];
+    for (const row of creations) {
+      const state = await check('created_project', () => hasCreatedOwner(row)
+        ? createdOwner(row).inspectRecovery(signal, mode)
+        : Promise.resolve(row.state === 'pending' ? 'creation_pending' : 'creation_evidence_held'));
+      createdProjects.push({ id: row.id, state });
+    }
     const vaultState = await check('vault', async () => {
       const current = projectState();
       if (current.move || pendingBios().length || hasPendingCreation()) return 'catalog_evidence_held';
-      if (mode === 'resume') {
-        for (const row of liveCreations()) {
-          const checked = await vault.observeCreatedProject(row.path, row.id, signal);
-          if (checked.hash !== row.hash) return 'newer_or_unconfirmed_revision';
-        }
+      for (const row of creations) {
+        if (!hasCreatedOwner(row)) return 'catalog_evidence_held';
+        const owner = createdOwner(row);
+        const checked = await owner.readObservation(signal);
+        if (checked.hash !== owner.get().baseline?.hash) return 'newer_or_unconfirmed_revision';
+        if (!isDeepStrictEqual(checked.references.revisions, current.references?.revisions)) return 'observation_changed';
       }
       const projectNote = await inspect(current.path, signal);
       const areaNote = await inspect(current.path, signal, 'area');
@@ -1283,7 +1346,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
         return 'newer_or_unconfirmed_revision';
       return 'checkpoint_revisions_match';
     });
-    return { project, area, vault: vaultState };
+    return { project, area, vault: vaultState, ...(createdProjects.length && { createdProjects }) };
   }
 
   return {
@@ -1308,17 +1371,7 @@ export function actionCohort(bb: BbPluginApi, selected: () => Promise<CohortScop
           if (observed.paths.length >= cohortNoteLimit || !observed.folders.includes(projectFolder)) return { state: 'blocked' };
           if (await creationReferenceConflict(path, signal)) return { state: 'exists' };
           const id = 'project-' + randomUUID();
-          const text = `---
-id: ${id}
-area: ${parsed.area.id}
----
-
-## TODO
-
-## ${relationshipsHeading}
-
-${relationshipTable}
-`;
+          const text = projectTemplate(id, parsed.area.id);
           row = { operation: operationId, id, path, hash: createHash('sha256').update(text).digest('hex'), text, state: 'pending' };
           const creation = row;
           signal.throwIfAborted();
@@ -1478,27 +1531,38 @@ ${relationshipTable}
       };
     },
     async verifyCorrespondenceNote(target, path, hash, signal) {
-      const before = projectState();
+      const ref = { source: parsed.vaultId, kind: 'project' as const, id: target };
+      const created = searchCreatedProject(ref);
+      const owner = ownerFor(ref);
+      const before = owner.get();
       if (before.path !== path || before.move) throw new CohortHold('binding');
-      if (target === project.path && path !== target && (await inspect(path, signal)).sourceOccupied)
+      if (created) await checkCreatedBinding(created, signal);
+      else if (target === project.path && path !== target && (await inspect(path, signal)).sourceOccupied)
         throw new CohortHold('binding');
-      await vault.verifyProjectRevision(path, hash, signal);
-      const after = projectState();
+      await vault.verifyProjectRevision(path, owner.id, hash, signal);
+      const after = owner.get();
       if (after.path !== path || after.move) throw new CohortHold('binding');
     },
-    async readCorrespondence(signal, settled) {
+    async readCorrespondence(target, signal, settled) {
       if (settled) return serialize(async () => {
-        if (await activate(signal) !== 'ready' || await projectOwner.trySync(signal) !== 'ready')
+        const owner = ownerFor(target);
+        if (await activate(signal) !== 'ready' || await owner.trySync(signal) !== 'ready')
           throw new CohortHold('receipt');
-        return projectOwner.correspondenceSnapshot();
+        return owner.correspondenceSnapshot();
       });
       await vault.identity(signal);
-      return projectOwner.correspondenceSnapshot();
+      return ownerFor(target).correspondenceSnapshot();
     },
-    inspectCorrespondence: projectOwner.inspectCorrespondence,
+    inspectCorrespondence(input) {
+      if (!find('correspondence:' + input.operationId)) return undefined;
+      const target = { kind: 'project' as const, source: input.source, id: input.id };
+      if (route(target, 'correspondence') !== 'owned')
+        return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+      return ownerFor(target).inspectCorrespondence(input);
+    },
     changeCorrespondence: (input, request, signal) => serialize(async () => {
       if (await activate(signal) !== 'ready') return { operationId: input.operationId, outcome: 'not_saved' };
-      return projectOwner.changeCorrespondence(input, request, signal);
+      return ownerFor({ ...input, kind: 'project' }).changeCorrespondence(input, request, signal);
     }),
     saveAreaStandard: (input, signal) => serialize(async () => {
       if (!areaOwner || await activate(signal) !== 'ready') return { operationId: input.operationId, outcome: 'not_saved' };
@@ -1601,6 +1665,6 @@ ${relationshipTable}
         { kind: 'rename', title: posix.basename(project.renameTo, '.md') }, signal)).state === 'applied';
       return projectOwner.rename(signal);
     }),
-    next: signal => projectOwner.next(signal),
+    next: (target, signal) => ownerFor(target).next(signal),
   };
 }

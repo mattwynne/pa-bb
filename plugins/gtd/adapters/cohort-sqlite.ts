@@ -10,7 +10,7 @@ export function hasCohort(db: Database) {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gtd_cohort_scope'").get();
 }
 
-export function cohortStore(db: Database, parsed: { project: { id: string; path: string }; generation: string; areaActions?: true; area: { id: string; path: string }; people?: unknown }) {
+export function cohortStore(db: Database, parsed: { project: { id: string; path: string }; generation: string; areaActions?: true; area: { id: string; path: string }; people?: unknown }, recovering: boolean) {
   const { project, generation } = parsed;
   const manifestRecord = JSON.stringify(parsed);
   db.exec(`
@@ -56,11 +56,29 @@ export function cohortStore(db: Database, parsed: { project: { id: string; path:
     return row ? JSON.parse(row.records) : {};
   };
   const projectState = () => decode(load.get()!.state, values('project', project.id));
+  const hasOwnerIds = () => !!db.prepare("SELECT 1 FROM pragma_table_info('gtd_cohort_requests') WHERE name = 'owner_id'").get();
+  // Keep a pre-slice sealed snapshot byte-for-byte equivalent at the SQL level.
+  // Upgrade its owner ledger only when normal authority reopens.
+  const legacyLedger = recovering && !hasOwnerIds();
   db.transaction(() => {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('gtd_cohort_requests') WHERE name = 'owner_kind'").get())
       db.exec("ALTER TABLE gtd_cohort_requests ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'project'");
-    db.exec(`DROP INDEX IF EXISTS gtd_cohort_one_pending;
-      CREATE UNIQUE INDEX IF NOT EXISTS gtd_cohort_pending_owner ON gtd_cohort_requests(owner_kind) WHERE state = 'pending';`);
+    db.exec('DROP INDEX IF EXISTS gtd_cohort_one_pending');
+    if (legacyLedger) db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS gtd_cohort_pending_owner
+      ON gtd_cohort_requests(owner_kind) WHERE state = 'pending'`);
+    else {
+      if (!hasOwnerIds()) {
+        db.exec("ALTER TABLE gtd_cohort_requests ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''");
+        db.prepare("UPDATE gtd_cohort_requests SET owner_id = CASE owner_kind WHEN 'area' THEN ? ELSE ? END")
+          .run(parsed.area.id, project.id);
+        db.exec('DROP INDEX IF EXISTS gtd_cohort_pending_owner');
+      }
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS gtd_cohort_pending_owner
+        ON gtd_cohort_requests(owner_kind, owner_id) WHERE state = 'pending';
+        CREATE TABLE IF NOT EXISTS gtd_cohort_owner_state (
+          kind TEXT NOT NULL, id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(kind, id)
+        ) STRICT`);
+    }
     if (parsed.areaActions) {
       db.exec('CREATE TABLE IF NOT EXISTS gtd_cohort_area_state (id TEXT PRIMARY KEY, state TEXT NOT NULL) STRICT');
       db.prepare('INSERT OR IGNORE INTO gtd_cohort_area_state VALUES (?, ?)').run(parsed.area.id,
@@ -78,7 +96,11 @@ export function cohortStore(db: Database, parsed: { project: { id: string; path:
   // Request effects and the checked checkpoint are the delivery ledger.
   // The action store retains its exact command receipt and journal.
   const actions = sqliteActionStore(db, 'baseline-projection');
-  const find = db.prepare<[string], Request>('SELECT * FROM gtd_cohort_requests WHERE id = ?');
+  const readRequest = db.prepare<[string], Omit<Request, 'owner_id'> & { owner_id?: string }>('SELECT * FROM gtd_cohort_requests WHERE id = ?');
+  const withOwner = (row: ReturnType<typeof readRequest.get>): Request | undefined => row && {
+    ...row, owner_id: row.owner_id ?? (row.owner_kind === 'area' ? parsed.area.id : project.id),
+  };
+  const find = (id: string) => withOwner(readRequest.get(id));
   db.transaction(() => {
     const publications = db.prepare<[string], { request_id: string; source: string }>(`
       SELECT command.request_id, command.source FROM gtd_action_publications work
@@ -87,7 +109,7 @@ export function cohortStore(db: Database, parsed: { project: { id: string; path:
     const prefix = `direct:${generation}:`;
     for (const entry of publications) {
       const covered = entry.source === 'direct'
-        ? entry.request_id.startsWith(prefix) && find.get(entry.request_id.slice(prefix.length))?.state === 'pending'
+        ? entry.request_id.startsWith(prefix) && find(entry.request_id.slice(prefix.length))?.state === 'pending'
         : entry.source === 'observation' && !!projectState().baseline;
       if (!covered) throw new Error('GTD cohort publication has no matching checkpoint or request.');
     }
@@ -95,44 +117,63 @@ export function cohortStore(db: Database, parsed: { project: { id: string; path:
       (SELECT sequence FROM gtd_action_requests WHERE owner_kind = 'project' AND owner_id = ?)`).run(project.id);
   }).immediate();
 
-  const pending = db.prepare<[ActionOwner['kind']], Request>("SELECT * FROM gtd_cohort_requests WHERE state = 'pending' AND owner_kind = ?");
-  const insert = db.prepare('INSERT INTO gtd_cohort_requests(id, digest, state, action_id, effect, owner_kind) VALUES (?, ?, ?, ?, ?, ?)');
-  const setSaveId = db.prepare("UPDATE gtd_cohort_requests SET save_id = ? WHERE state = 'pending' AND owner_kind = ?");
-  const setOutcome = db.prepare("UPDATE gtd_cohort_requests SET state = ? WHERE state = 'pending' AND owner_kind = ?");
+  const pendingOwner = "state = 'pending' AND owner_kind = ?" + (legacyLedger ? '' : ' AND owner_id = ?');
+  const pending = db.prepare<unknown[], NonNullable<ReturnType<typeof readRequest.get>>>(`SELECT * FROM gtd_cohort_requests WHERE ${pendingOwner}`);
+  const insert = legacyLedger ? undefined : db.prepare(`INSERT INTO gtd_cohort_requests
+    (id, digest, state, action_id, effect, owner_kind, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const setSaveId = db.prepare(`UPDATE gtd_cohort_requests SET save_id = ? WHERE ${pendingOwner}`);
+  const setOutcome = db.prepare(`UPDATE gtd_cohort_requests SET state = ? WHERE ${pendingOwner}`);
+  const anyPending = db.prepare("SELECT 1 FROM gtd_cohort_requests WHERE state = 'pending' LIMIT 1");
+  const extraState = legacyLedger ? undefined : db.prepare<[ActionOwner['kind'], string], { state: string }>(
+    'SELECT state FROM gtd_cohort_owner_state WHERE kind = ? AND id = ?');
+  const saveExtra = legacyLedger ? undefined : db.prepare(`INSERT INTO gtd_cohort_owner_state VALUES (?, ?, ?)
+    ON CONFLICT(kind, id) DO UPDATE SET state = excluded.state`);
   return {
     actions,
     transaction: db.transaction.bind(db),
     projectState,
+    hasCreatedOwner: (id: string) => !!extraState?.get('project', id),
     recordReferenceChange(before: State['references'], after: NonNullable<State['references']>) {
       db.prepare('INSERT INTO gtd_cohort_reference_changes (before_state, after_state) VALUES (?, ?)')
         .run(JSON.stringify(before ?? null), JSON.stringify(after));
     },
-    owner(kind: ActionOwner['kind'], id: string) {
+    owner(kind: ActionOwner['kind'], ownerId: string) {
       const areaState = kind === 'area' ? db.prepare<[string], { state: string }>('SELECT state FROM gtd_cohort_area_state WHERE id = ?') : null;
-      const get = () => areaState ? decode(areaState.get(id)!.state, values(kind, id)) : projectState();
-      const save = kind === 'project' ? db.prepare('UPDATE gtd_cohort_scope SET state = ? WHERE singleton = 1') :
-        db.prepare('UPDATE gtd_cohort_area_state SET state = ? WHERE id = ?');
+      const created = kind === 'project' && ownerId !== project.id;
+      if (created && legacyLedger) throw new Error('GTD created owner requires the upgraded ledger.');
+      const get = () => {
+        if (kind === 'project' && !created) return projectState();
+        const row = created ? extraState!.get(kind, ownerId) : areaState!.get(ownerId);
+        if (!row) throw new Error('GTD owner checkpoint is missing.');
+        return decode(row.state, values(kind, ownerId));
+      };
+      const save = created ? undefined : kind === 'project'
+        ? db.prepare('UPDATE gtd_cohort_scope SET state = ? WHERE singleton = 1')
+        : db.prepare('UPDATE gtd_cohort_area_state SET state = ? WHERE id = ?');
+      const key = legacyLedger ? [kind] : [kind, ownerId];
       const put = db.transaction(({ roles, conversations, references, inventory, ...checkpoint }: State) => {
-        if (kind === 'project') save.run(JSON.stringify(checkpoint));
-        else save.run(JSON.stringify(checkpoint), id);
+        const state = JSON.stringify(checkpoint);
+        if (created) saveExtra!.run(kind, ownerId, state);
+        else if (kind === 'project') save!.run(state);
+        else save!.run(state, ownerId);
         if (roles || conversations || references || inventory)
-          saveValues.run(kind, id, JSON.stringify({ roles, conversations, references, inventory }));
+          saveValues.run(kind, ownerId, JSON.stringify({ roles, conversations, references, inventory }));
       });
       return {
         get, put,
-        pending: () => pending.get(kind),
+        pending: () => withOwner(pending.get(...key)),
         journal(requestId: string, surface: 'roles' | 'links', before: unknown, after: unknown) {
           db.prepare('INSERT INTO gtd_cohort_owned_changes (owner_kind, owner_id, request_id, surface, before_state, after_state) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(kind, id, requestId, surface, JSON.stringify(before ?? null), JSON.stringify(after));
+            .run(kind, ownerId, requestId, surface, JSON.stringify(before ?? null), JSON.stringify(after));
         },
         submit(id: string, fingerprint: string, state: Request['state'], actionId: string | null, effect: unknown) {
-          insert.run(id, fingerprint, state, actionId, JSON.stringify(effect), kind);
+          insert!.run(id, fingerprint, state, actionId, JSON.stringify(effect), kind, ownerId);
         },
-        recordAttempt: (operationId: string) => setSaveId.run(operationId, kind),
-        settle: (state: Request['state']) => setOutcome.run(state, kind),
+        recordAttempt: (operationId: string) => setSaveId.run(operationId, ...key),
+        settle: (state: Request['state']) => setOutcome.run(state, ...key),
       };
     },
-    pending: () => !!pending.get('project') || !!pending.get('area'),
-    request: (id: string) => find.get(id),
+    pending: () => !!anyPending.get(),
+    request: find,
   };
 }

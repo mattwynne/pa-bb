@@ -64,6 +64,7 @@ export type State = {
 export type Request = {
   id: string;
   owner_kind: ActionOwner['kind'];
+  owner_id: string;
   digest: string;
   action_id: string | null;
   state: 'pending' | 'applied' | 'unchanged' | 'needs_attention';
