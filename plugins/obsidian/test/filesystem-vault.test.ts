@@ -1062,3 +1062,33 @@ test('GTD checked note evidence refuses a conflict without changing either copy'
   assert.match(logs, /Obsidian rpc conflict/);
   assert.doesNotMatch(logs, /Synthetic\.md|Sentinel incoming edit/);
 });
+
+test('GTD can opt into evidence of a genuinely absent section and the writer newline', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const path = 'Synthetic.md';
+  const file = join(f.directory, path);
+  const input = { vaultId: 'one', path, requiredSection: 'TODO', requireUnconflicted: true };
+  const read = (extra: object = { allowMissingSection: true }) =>
+    f.harness.behavior.callRpc('noteEvidence', { ...input, ...extra }, gtd);
+  const absent = '# Synthetic\r\n\r\n```md\r\n## TODO\r\n```\r\n';
+  await writeFile(file, absent);
+  await assert.rejects(() => read({}));
+  await assert.rejects(() => read({ allowMissingSection: true, requireUnconflicted: undefined }));
+  await assert.rejects(() => read({ allowMissingSection: true, requiredSection: undefined }));
+  await assert.rejects(() => f.harness.behavior.callRpc('noteEvidence', { ...input, allowMissingSection: true }), /Only GTD/);
+  assert.deepEqual(await read(), { hash: hash(absent), properties: {}, receipt: null, section: '', sectionMissing: true, sectionNewline: '\r\n' });
+  for (const text of ['### **todo**\n', '> ## TODO\n', '## TODO\n\n### todo\n', '## TODO\n\n## TODO\n',
+    '```md\n## TODO\n', '---\ninvalid: [yaml\n---\n']) {
+    await writeFile(file, text);
+    await assert.rejects(() => read(), JSON.stringify(text));
+  }
+  const present = '# Synthetic\n\n## TODO\r\n\r\nFirst\r\nsecond\r\n';
+  await writeFile(file, present);
+  const former = { hash: hash(present), properties: {}, receipt: null, section: 'First\r\nsecond' };
+  assert.deepEqual(await read({}), former);
+  assert.deepEqual(await read(), { ...former, sectionNewline: '\n' });
+  await writeFile(file, absent);
+  await writeFile(file + '.icloud-conflict1', 'Incoming');
+  await assert.rejects(() => read(), { code: 'conflict' });
+});

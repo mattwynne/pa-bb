@@ -137,9 +137,13 @@ export const rpcContract = defineRpcContract({
   },
   noteEvidence: {
     input: noteInput.extend({ operationId: operationId.optional(), includeReceiptHash: z.literal(true).optional(), requireUnconflicted: z.literal(true).optional(),
-      requiredSection: sectionHeading.optional(), personBio: z.literal(true).optional(), reportMissing: z.literal(true).optional() }),
+      requiredSection: sectionHeading.optional(), allowMissingSection: z.literal(true).optional(),
+      personBio: z.literal(true).optional(), reportMissing: z.literal(true).optional() })
+      .refine(input => !input.allowMissingSection || !!(input.requiredSection && input.requireUnconflicted)),
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
-      receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional(), bio: z.string().max(4096).optional() }).strict().nullable(),
+      receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional(),
+      sectionMissing: z.literal(true).optional(), sectionNewline: z.enum(['\n', '\r\n']).optional(),
+      bio: z.string().max(4096).optional() }).strict().nullable(),
   },
   noteSaveReceipt: {
     input: noteInput.extend({ operationId }),

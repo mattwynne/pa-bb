@@ -178,7 +178,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       });
     },
     noteEvidence(input, context) {
-      if (input.requireUnconflicted || input.requiredSection !== undefined || input.personBio || input.reportMissing) gtdOnly(context);
+      if (input.requireUnconflicted || input.requiredSection !== undefined || input.allowMissingSection || input.personBio || input.reportMissing) gtdOnly(context);
       return evidence(async () => {
         try {
           return await service.noteEvidence(input, context.experimental_signal);

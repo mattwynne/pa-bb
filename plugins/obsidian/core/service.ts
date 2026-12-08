@@ -1,7 +1,7 @@
 import { sectionLinks } from './section-links.ts';
 import { correspondenceHeadings, type correspondencePatch } from '../contract.ts';
 import { noteOperationId } from './operation-id.ts';
-import { addNoteSectionLink, editDatedNoteSectionLinks, firstSectionTask, moveNoteSectionLink, noteSection, replaceNoteSection, type DatedLinkEdit } from './note-section.ts';
+import { addNoteSectionLink, checkedNoteSection, editDatedNoteSectionLinks, firstSectionTask, moveNoteSectionLink, noteSection, replaceNoteSection, type DatedLinkEdit } from './note-section.ts';
 import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { provenance } from './provenance.js';
@@ -674,8 +674,9 @@ export class Obsidian {
   }
 
   async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true;
-    requiredSection?: string; personBio?: true; reportMissing?: true }, signal?: AbortSignal) {
+    requiredSection?: string; allowMissingSection?: true; personBio?: true; reportMissing?: true }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
+    if (input.allowMissingSection && (!input.requireUnconflicted || !input.requiredSection)) throw new VaultError('invalid_section');
     const { note, revision } = await this.note(input.vaultId, input.path, input.reportMissing);
     if (input.requireUnconflicted) {
       if (!note.complete) throw new VaultError('output_limit');
@@ -687,7 +688,10 @@ export class Obsidian {
     const parsed = this.parser.frontmatter(note.text);
     if (parsed.warnings.length) throw new VaultError('properties_unsupported');
     const receipt = input.operationId ? await this.exactSaveReceipt(input.vaultId, input.path, input.operationId, revision) : undefined;
-    const section = input.requiredSection === undefined ? undefined : noteSection(this.parser, note.text, input.requiredSection);
+    const checkedSection = input.allowMissingSection && input.requiredSection !== undefined
+      ? checkedNoteSection(this.parser, note.text, input.requiredSection) : undefined;
+    const section = checkedSection || input.requiredSection === undefined ? undefined
+      : noteSection(this.parser, note.text, input.requiredSection);
     if (section && (!note.complete || !section.range || section.text.length > 16000 ||
         !noteSection(this.parser, note.text, input.requiredSection!, 2).range)) throw new VaultError('invalid_section');
     this.check(input.vaultId, revision);
@@ -695,6 +699,7 @@ export class Obsidian {
     return { hash: note.hash, properties: parsed.properties, receipt: receipt?.outcome ?? null,
       ...(bio && bio.length <= 4096 && { bio }),
       ...(section && { section: section.text }),
+      ...checkedSection,
       ...(receipt && input.includeReceiptHash ? { receiptHash: receipt.hash, receiptPreviousHash: receipt.previousHash } : {}) };
   }
 
