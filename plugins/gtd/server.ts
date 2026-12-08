@@ -1,7 +1,8 @@
 import type { ProjectCommand } from './application/catalog.ts';
 import type { LinkRequest } from './application/cohort-values.ts';
 import { actionCohort } from './adapters/cohort.ts';
-import { backupCohort, recoveryId, recoveryManifest } from './adapters/cohort-backup.ts';
+import { backupCohort, claimFinalCopy, HandoverHold, recoveryFence, recoveryManifest, resumedOnThisFile, sealCohort, unsealCohort } from './adapters/cohort-backup.ts';
+import { cohortManifest, matchesCohortSelection } from './adapters/cohort-vault.ts';
 import { previewObsidianShadow, type ShadowScope } from './adapters/obsidian-shadow.ts';
 import { shadowStore } from './adapters/shadow-sqlite.ts';
 import { rehearseCutover } from './adapters/cutover-manifest.ts';
@@ -81,11 +82,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
   askActionThreadTitle?: typeof askGtdHelper; cohortManifest?: string }, reactivationClock = Date.now) {
   const db = bb.storage.database();
-  const restored = recoveryId(db);
+  const fence = recoveryFence(db);
+  const reviewed = fence && recoveryManifest(db);
   const manifest = dependencies?.cohortManifest ?? process.env.PA_GTD_DISPOSABLE_COHORT;
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
-  if (restored) {
-    const { vaultId, root } = recoveryManifest(db);
+  if (reviewed) {
+    const { vaultId, root } = reviewed;
     choices.vaults = [{ id: vaultId, root, selection: vaultSelection(vaultId, root), name: 'Reviewed recovery vault' }];
   } else {
     try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
@@ -102,8 +104,23 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
     braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
   });
-  if (restored) {
-    const cohort = actionCohort(bb, () => settings.get(), manifest, 'recovery')!;
+  const handoverFailure = (stage: 'seal' | 'final_backup' | 'resume' | 'unseal', error: unknown) => {
+    const reason = error instanceof HandoverHold ? error.reason : 'unavailable';
+    bb.log.warn(`GTD cohort_${stage} held ${reason}`);
+    return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason }) };
+  };
+  const manifestMatches = () => {
+    try {
+      return manifest !== undefined && manifest.length <= 16000 &&
+        JSON.stringify(cohortManifest.parse(JSON.parse(manifest))) === JSON.stringify(reviewed);
+    } catch { return false; }
+  };
+  const promoted = fence?.role === 'final' && resumedOnThisFile(db, fence);
+  const canOpen = promoted && manifestMatches() &&
+    await settings.get().then(config => matchesCohortSelection(reviewed!, config), () => false);
+  if (fence && !canOpen) {
+    const cohort = actionCohort(bb, () => settings.get(), fence.role === 'inspection' ? manifest : JSON.stringify(reviewed), 'recovery')!;
+    const fullScope = cohort.manifest.ownedInventory && cohort.manifest.areaActions;
     // Inbox Zero preserves its approval on a retryable RPC conflict. Keep
     // every request held, including known IDs with settled local evidence.
     const held = () => {
@@ -116,20 +133,56 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       mutationOutcome: rpcContract.mutationOutcome,
       mutationCommitState: rpcContract.mutationCommitState,
       addCorrespondence: rpcContract.addCorrespondence,
+      readCorrespondence: rpcContract.readCorrespondence,
       inspectReviewCorrespondence: rpcContract.inspectReviewCorrespondence,
     }, {
       requestProjectCreation: held, addAction: held, changeAction: held,
-      mutationOutcome: held, mutationCommitState: held, addCorrespondence: held, inspectReviewCorrespondence: held,
+      mutationOutcome: held, mutationCommitState: held, addCorrespondence: held, readCorrespondence: held, inspectReviewCorrespondence: held,
     });
-    bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect a fenced GTD recovery copy', commands: {
+    const fenceId = fence.role === 'sealed' ? { sealId: fence.sealId } : { recoveryId: fence.recoveryId };
+    bb.cli.register(defineCli({ name: 'gtd', summary: 'Inspect or hand over fenced GTD cohort state', commands: {
       'cohort recovery-status': cliCommand({ summary: 'Read the recovery fence without contacting the vault', async run() {
         const { pending } = cohort.status();
-        return { exitCode: 0, stdout: JSON.stringify({ recoveryId: restored, state: 'fenced', pending }) };
+        return { exitCode: 0, stdout: JSON.stringify({ ...fenceId, state: 'fenced', pending, ...(promoted && { reason: 'scope' }) }) };
       } }),
-      'cohort recover': cliCommand({ summary: 'Check the vault and settle exact retained receipts in the recovery copy', async run(_, context) {
-        const evidence = await cohort.inspectRecovery(context.signal ?? AbortSignal.timeout(30000));
-        return { exitCode: 0, stdout: JSON.stringify({ recoveryId: restored, state: 'fenced', ...evidence }) };
-      } }),
+      ...(fence.role === 'sealed' ? {
+        'cohort final-backup': cliCommand({ summary: 'Take a final backup after the sealed original has reloaded', async run() {
+          if (!fullScope || !cohort.status().active || !cohort.matchesSelection(await settings.get()))
+            return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
+          try { return { exitCode: 0, stdout: JSON.stringify(await backupCohort(db, { seal: fence, scope: cohort.scope })) }; }
+          catch (error) { return handoverFailure('final_backup', error); }
+        } }),
+        'cohort unseal': cliCommand({ summary: 'Cancel an unclaimed handover and allow reload of the original', async run() {
+          try {
+            unsealCohort(db, fence);
+            return { exitCode: 0, stdout: JSON.stringify({ ...fenceId, state: 'reload_required' }) };
+          } catch (error) { return handoverFailure('unseal', error); }
+        } }),
+      } : {
+        'cohort recover': cliCommand({ summary: 'Check the vault and settle exact retained receipts in the recovery copy', async run(_, context) {
+          const evidence = await cohort.inspectRecovery(context.signal ?? AbortSignal.timeout(30000));
+          return { exitCode: 0, stdout: JSON.stringify({ ...fenceId, state: 'fenced', ...evidence }) };
+        } }),
+        'cohort resume': cliCommand({ summary: 'Claim a final backup against its intact sealed original',
+          options: { original: { type: 'string', required: true, description: 'Absolute path to the sealed original GTD database' } },
+          async run({ options }, context) {
+            const signal = context.signal ?? AbortSignal.timeout(30000);
+            try {
+              if (fence.role !== 'final') throw new HandoverHold('inspection_only');
+              if (!fullScope || !manifestMatches() || !cohort.matchesSelection(await settings.get()))
+                return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
+              const evidence = await cohort.inspectRecovery(signal, true);
+              if (evidence.project !== 'settled' || evidence.area !== 'settled' ||
+                  evidence.vault !== 'checkpoint_revisions_match' || cohort.status().pending)
+                return { exitCode: 2, stdout: JSON.stringify({ ...fenceId, state: 'held', ...evidence }) };
+              if (!cohort.matchesSelection(await settings.get()))
+                return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
+              signal.throwIfAborted();
+              claimFinalCopy(db, options.original);
+              return { exitCode: 0, stdout: JSON.stringify({ ...fenceId, state: 'reload_required' }) };
+            } catch (error) { return handoverFailure('resume', error); }
+          } }),
+      }),
     } }));
     return;
   }
@@ -151,7 +204,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   let sourceSettings: string | undefined;
   const invalidate = () => { for (const backend of backends.values()) backend.invalidate(); };
   const checkCohortSelection = (config: Config) => {
-    if (cohort?.manifest.ownedInventory && config.vaultId?.split('/')[0] === cohort.manifest.vaultId &&
+    if (cohort?.manifest.ownedInventory && (promoted || config.vaultId?.split('/')[0] === cohort.manifest.vaultId) &&
         !cohort.matchesSelection(config)) throw new GtdError('invalid_source');
   };
   const configured = async (folder: 'projectsFolder' | 'areasFolder', includeAreas = false) => {
@@ -1950,6 +2003,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     ...actionCommands(actionPorts),
     ...(cohort && {
       ...(cohort.manifest.ownedInventory && cohort.manifest.areaActions && {
+        'cohort seal': cliCommand({ summary: 'Seal the generated cohort for fencing on the next reload', async run() {
+          if (!cohort.matchesSelection(await settings.get()) || !cohort.status().active)
+            return { exitCode: 2, stdout: JSON.stringify({ state: 'held', reason: 'scope' }) };
+          try {
+            const sealId = sealCohort(db, cohort.scope);
+            return { exitCode: 0, stdout: JSON.stringify({ sealId, state: 'reload_required', admissionMayContinue: true }) };
+          } catch (error) { return handoverFailure('seal', error); }
+        } }),
         'cohort backup': cliCommand({ summary: 'Create a fenced SQLite backup for the generated cohort', async run() {
           if (!cohort.matchesSelection(await settings.get()) || !cohort.status().active)
             throw new PluginCliError('Select and activate the reviewed cohort before taking a backup.', { code: 'invalid_input' });

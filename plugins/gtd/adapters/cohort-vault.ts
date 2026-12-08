@@ -64,6 +64,9 @@ export const cohortManifest = z.strictObject({
 });
 export type CohortManifest = z.infer<typeof cohortManifest>;
 export type CohortScope = { vaultId?: string; projectsFolder: string; areasFolder: string; automaticReactivation?: boolean };
+export const matchesCohortSelection = (m: CohortManifest, selection: CohortScope) =>
+  selection.vaultId === vaultSelection(m.vaultId, m.root) &&
+  selection.projectsFolder === m.projectsFolder && selection.areasFolder === m.areasFolder;
 
 export class CohortHold extends Error {
   constructor(readonly reason: 'scope' | 'partial' | 'binding' | 'section' | 'conflict' | 'observation' | 'receipt' | 'move' | 'legacy_pending',
@@ -136,7 +139,6 @@ const writeTarget = z.object({ vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/)
 
 export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, selected: () => Promise<CohortScope>, readOnly = false) {
   const m = manifest;
-  const rootSelection = vaultSelection(m.vaultId, m.root);
   const contexts = [m.context, ...(m.additionalContexts ?? [])];
   const peopleFolder = posix.join(m.root, 'People');
   const people = m.people ?? [];
@@ -172,8 +174,7 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
     vaultId: m.vaultId, root: m.root, folder: m.projectsFolder, areasFolder: m.areasFolder,
   }) : undefined;
   const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(providerSdk, method, input, signal);
-  const matchesSelection = ({ vaultId, projectsFolder, areasFolder }: CohortScope) =>
-    vaultId === rootSelection && projectsFolder === m.projectsFolder && areasFolder === m.areasFolder;
+  const matchesSelection = (selection: CohortScope) => matchesCohortSelection(m, selection);
 
   const ownsPath = (target: ActionTarget) => m.ownedInventory && target.source === m.vaultId &&
     under(pathKey(target.id), pathKey(target.kind === 'project' ? projectFolder : areaFolder));

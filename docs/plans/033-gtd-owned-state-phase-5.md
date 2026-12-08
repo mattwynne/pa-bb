@@ -12,6 +12,21 @@ Recovery matches the backed-up delivery and its saved operation ID, vault and no
 
 `receipt_not_found` means the exact read returned no receipt. This can reflect absent or expired evidence, including legacy Obsidian receipts outside their roughly 30-day retention window. Recovery cannot infer which from a null result. Provider unavailability, a retained uncertain or refused receipt, or contradictory save evidence also holds the attempt. Repeated inspection does not replay a save. Unprepared deliveries, moves, pending creations and other catalog deliveries remain held where receipt coverage is incomplete.
 
+## Rehearse a sealed handover
+
+Use two disposable BB data directories on one host, the same reviewed generated cohort manifest, and the same quiet synthetic vault. Keep the original GTD database intact on local storage. Use the GTD code from this rehearsal on both sides throughout the handover.
+
+1. On the active original, run `bb gtd cohort seal`. A successful seal records its ID durably and reports `admissionMayContinue: true`. The current runtime can still accept work. Run `bb plugin reload gtd --json` and wait for it to finish draining and reloading GTD. Confirm `bb gtd cohort recovery-status` reports the same seal ID and `state: fenced`. Approval RPCs now return retryable conflicts.
+2. On the fenced original, run `bb gtd cohort final-backup`. The published SQLite copy includes admissions through the drain. The command holds on unresolved legacy admissions. Save the returned path and recovery ID. Keep the published backup private and intact, and copy it into the fresh disposable data directory as in the inspection rehearsal.
+3. On the restored instance, select the exact reviewed vault and folders, then run `bb gtd cohort resume --original /absolute/path/to/original/plugins/gtd/data.db`. This command checks the selected scope, vault identity, note revisions and delivery evidence again. Promotion requires settled admissions, matching vault checkpoints and an unchanged candidate. The full logical SQLite snapshot must match on both the sealed original and the candidate, including request records and intent. Keep the vault quiet through the reload.
+4. On `state: reload_required`, run `bb plugin reload gtd --json` on the restored instance. GTD opens normal routes for the claimed file only when the reviewed manifest and selection match at startup. If settings drift, restore the reviewed selection and reload again. Historic approvals can retry with their original request IDs. The original remains permanently fenced for that seal after the claim.
+
+The original records the claim before the target records permission to reopen. After an interruption between those commits, run the same resume command against the same target file and original. GTD binds the claim to both files' local identities. A second copy, an altered snapshot, a replaced original or a cancelled seal cannot open normal routes. Keep both database files at their original identities during the handover.
+
+`cohort recover` still reports the Phase 5 evidence and can settle an exact retained receipt in a fenced copy. A copy changed by settlement stays available for inspection. If pending work or revision holds prevent promotion, preserve that evidence. Before anyone claims the seal, `bb gtd cohort unseal` followed by the supported GTD reload returns to the original so its normal workflow can settle outstanding work. A new seal and final backup then capture the settled checkpoint. A promoted database supports normal GTD operation and ordinary inspection backups. A second planned handover from that promoted database remains outside this slice.
+
+This rehearsal uses the intact same-host original to establish the admission boundary. Host loss and replication remain outside its scope. Return to legacy stays gated on freezing admissions, accounting for commands and effects, proving field and identity parity through the legacy reader, and preserving SQLite-only records.
+
 ## Verified recovery and rollback hold
 
 - The file-backed fixture compared every backed-up table row with the source checkpoint. The copy preserved the reviewed rename alias, both pending owners, SQLite-only request and journal records, and checked baselines. It settled the retained correspondence receipt after the Project note changed. It held an unavailable Area receipt and settled it after reopening when the provider returned it. A separate copy held missing correspondence receipt evidence against both pre-save and projected bytes.
@@ -49,7 +64,7 @@ No legacy or prototype route or checkpoint format was removed during this rehear
 | `gtd_change_project`, `gtd_prepare_project_change`, `gtd_apply_project_change`, `gtd_check_project_change`, `gtd_prefix_project_emoji`, `gtd_rename_area`, `gtd_defer_project`, scheduled reactivation, `createProject`, `gtd_create_project_note`, `createProjectFromAction`, `undoActionProjectRemoval`, `requestProjectCreation` and Inbox Zero's status review | Outside the generated scope these remain live. Complete paired-move, backlink and caller approval evidence is still open. Generated standalone catalog edits and reviewed rename do not substitute for those proofs. |
 | `lookupPersonAvatar`, `savePersonAvatar`, historical aliases, Phase 3 checkpoint decoding and compatibility for older action publication records | Attachment and note receipts must correlate across restart. Previously committed checkpoints and existing references still require their translators and evidence. |
 
-The new commands are `cohort backup` for a full active generated cohort and `cohort recovery-status` and `cohort recover` inside a fenced copy. Production activation, live data work, installed reload, main integration and publishing remain outside this review.
+The original inspection rehearsal uses `cohort backup` for a full active generated cohort and `cohort recovery-status` and `cohort recover` inside a fenced copy. The sealed handover commands are described above. Production activation, live data work, installed reload, main integration and publishing remain outside this review.
 
 ## Verification by environment
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdtemp, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test, { type TestContext } from 'node:test';
@@ -631,6 +631,188 @@ test('completed catalog creations do not hold fenced recovery revision checks', 
   assert.deepEqual((await f.cli('cohort', 'recover')).value, {
     recoveryId, state: 'fenced', project: 'settled', area: 'settled', vault: 'checkpoint_revisions_match',
   });
+});
+
+const fullCohort = { areaActions: true, roles: true, correspondence: true, ownedInventory: true } as const;
+
+test('sealed handover proves the intact source and copy, then resumes only the claiming file', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = f.db.name;
+  const outcome = (requestId: string) => f.rpc('mutationOutcome', { requestId }, f.inbox);
+  const add = (input: { requestId: string; target: typeof target; text: string }) => f.rpc('addAction', input, f.inbox);
+  const resume = (source = original) => f.cli('cohort', 'resume', '--original', source);
+  const request = { requestId: randomUUID(), target, text: 'Admitted before reload' };
+  const fresh = { requestId: randomUUID(), target, text: 'Admitted on the successor' };
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const ordinary = (await f.cli('cohort', 'backup')).value.path;
+  const seal = (await f.cli('cohort', 'seal')).value;
+  assert.deepEqual(seal, { sealId: seal.sealId, state: 'reload_required', admissionMayContinue: true });
+  assert.notEqual((await f.cli('cohort', 'final-backup')).code, 0);
+  assert.equal(await add(request), 'accepted');
+  await f.drain();
+  assert.equal(await outcome(request.requestId), 'applied');
+  await f.open();
+  assert.deepEqual((await f.cli('cohort', 'recovery-status')).value, { sealId: seal.sealId, state: 'fenced', pending: false });
+  assert.deepEqual(f.host.harness.inspection.registrations.schedules, []);
+  await assert.rejects(add(fresh), { code: 'conflict' });
+  await assert.rejects(outcome(request.requestId), { code: 'conflict' });
+  await assert.rejects(f.rpc('readCorrespondence', { source: target.source, id: target.id }, f.inbox), { code: 'conflict' });
+  await assert.rejects(f.tool('gtd_add_action', request));
+  assert.notEqual((await f.cli('cohort', 'sync')).code, 0);
+
+  const final = await f.cli('cohort', 'final-backup');
+  assert.equal(final.code, 0, JSON.stringify(final.value));
+  const { path: backup, recoveryId } = final.value;
+  const pathFor = (name: string) => join(dirname(original), name + '.db');
+  const duplicate = pathFor('duplicate'), successor = pathFor('successor'), damaged = pathFor('damaged');
+  for (const path of [duplicate, successor, damaged]) await copyFile(backup, path);
+  const note = f.notes.get(project);
+  const writes = f.attempts.length;
+
+  await f.restore(ordinary);
+  assert.deepEqual(await resume(), { code: 2, value: { state: 'held', reason: 'inspection_only' } });
+  await assert.rejects(outcome(request.requestId), { code: 'conflict' });
+  await f.restore(damaged);
+  f.db.prepare('DELETE FROM gtd_cohort_requests WHERE id = ?').run('plugin:' + request.requestId);
+  assert.equal((await resume()).value.reason, 'copy_changed');
+  await assert.rejects(add(request), { code: 'conflict' });
+
+  await f.restore(successor);
+  f.controls.projectsFolder = 'Different Projects';
+  await f.open();
+  assert.equal((await resume()).value.reason, 'scope');
+  f.controls.projectsFolder = 'Projects';
+  await f.open(JSON.stringify({ ...f.manifest, generation: randomUUID() }));
+  assert.equal((await resume()).value.reason, 'scope');
+  await f.open();
+  f.fingerprints.actual = hash('different vault');
+  assert.equal((await resume()).value.vault, 'scope');
+  f.fingerprints.actual = f.fingerprints.expected;
+  f.notes.set(project, note!.replace('Preserve this paragraph.', 'Human edit during handover.'));
+  assert.equal((await resume()).value.vault, 'newer_or_unconfirmed_revision');
+  f.notes.set(project, note!);
+  assert.equal((await resume(duplicate)).value.reason, 'file_identity');
+  assert.equal((await resume(successor)).value.reason, 'file_identity');
+  assert.equal((await resume(pathFor('absent'))).value.reason, 'file_identity');
+
+  const replacement = pathFor('replacement');
+  await rename(original, replacement);
+  await copyFile(replacement, original);
+  assert.equal((await resume()).value.reason, 'file_identity');
+  await rm(original);
+  await rename(replacement, original);
+
+  const source = new Database(original, { fileMustExist: true });
+  try {
+    source.pragma('wal_autocheckpoint = 0');
+    const row = source.prepare<[], { state: string }>('SELECT state FROM gtd_cohort_scope').get()!;
+    const changeSource = source.prepare('UPDATE gtd_cohort_scope SET state = ?');
+    changeSource.run(row.state + ' ');
+    assert.ok((await stat(original + '-wal')).size > 0);
+    assert.equal((await resume()).value.reason, 'source_changed');
+    changeSource.run(row.state);
+
+    // The original claim commits first. Fail the target's subsequent write
+    // without changing the stored snapshot, as an interruption would.
+    f.db.exec(`CREATE TEMP TRIGGER stop_reopening BEFORE UPDATE ON main.gtd_cohort_handover
+      BEGIN SELECT RAISE(ABORT, 'sentinel-private interrupted reopen'); END`);
+    assert.equal((await resume()).value.reason, 'unavailable');
+    assert.match(JSON.stringify(f.host.harness.inspection.logEntries), /GTD cohort_resume held unavailable/);
+    assert.doesNotMatch(JSON.stringify(f.host.harness.inspection.logEntries), /sentinel-private/);
+    assert.equal((await f.cli('cohort', 'recovery-status')).value.state, 'fenced');
+    await assert.rejects(add(fresh), { code: 'conflict' });
+    const preparedCopy = pathFor('prepared-copy');
+    await f.db.backup(preparedCopy);
+    await f.restore(original);
+    assert.equal((await f.cli('cohort', 'unseal')).value.reason, 'already_claimed');
+    assert.equal((await f.cli('cohort', 'final-backup')).value.reason, 'already_claimed');
+    await assert.rejects(add(fresh), { code: 'conflict' });
+    await f.restore(duplicate);
+    assert.equal((await resume()).value.reason, 'already_claimed');
+    await f.restore(preparedCopy);
+    assert.equal((await resume()).value.reason, 'already_claimed');
+    await f.restore(successor);
+    assert.deepEqual(await resume(), { code: 0, value: { recoveryId, state: 'reload_required' } });
+    assert.equal((await resume()).code, 0);
+    await assert.rejects(add(fresh), { code: 'conflict' });
+
+    const promotedCopy = pathFor('promoted-copy');
+    await f.db.backup(promotedCopy);
+    await f.restore(promotedCopy);
+    await assert.rejects(add(fresh), { code: 'conflict' });
+    assert.equal((await resume()).value.reason, 'file_identity');
+    f.controls.projectsFolder = 'Different Projects';
+    await f.restore(successor);
+    assert.equal((await f.cli('cohort', 'recovery-status')).value.reason, 'scope');
+    assert.deepEqual(f.host.harness.inspection.registrations.schedules, []);
+    await assert.rejects(add(fresh), { code: 'conflict' });
+    assert.equal(f.attempts.length, writes);
+    f.controls.projectsFolder = 'Projects';
+    await f.open();
+    assert.equal(await add(request), 'accepted');
+    assert.equal(await outcome(request.requestId), 'applied');
+    assert.equal(f.notes.get(project), note);
+    assert.equal(f.attempts.length, writes);
+    assert.equal(await outcome(fresh.requestId), 'not_found');
+    assert.equal(await add(fresh), 'accepted');
+    await f.drain();
+    assert.equal(await outcome(fresh.requestId), 'applied');
+    assert.equal(await add(fresh), 'accepted');
+    assert.equal(f.attempts.length, writes + 1);
+    assert.equal(f.notes.get(project)!.split(fresh.text).length, 2);
+    assert.equal((await f.cli('cohort', 'seal')).value.reason, 'already_resumed');
+  } finally { source.close(); }
+});
+
+test('a sealed handover holds unresolved legacy admissions and cancellation invalidates final copies', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = f.db.name;
+  const legacy = randomUUID();
+  const insertLegacy = () => f.db.prepare(`INSERT INTO gtd_mutations
+    (request_id, caller, command, scope, target, state, prepared)
+    VALUES (?, 'fixture', '{}', 'scope', 'target', 'needs_attention', 'unresolved')`).run(legacy);
+  const removeLegacy = () => f.db.prepare('DELETE FROM gtd_mutations WHERE request_id = ?').run(legacy);
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  insertLegacy();
+  assert.equal((await f.cli('cohort', 'seal')).value.reason, 'legacy_pending');
+  removeLegacy();
+  assert.equal((await f.cli('cohort', 'seal')).code, 0);
+  insertLegacy();
+  await f.open();
+  assert.equal((await f.cli('cohort', 'final-backup')).value.reason, 'legacy_pending');
+  removeLegacy();
+  const final = await f.cli('cohort', 'final-backup');
+  assert.equal(final.code, 0, JSON.stringify(final.value));
+  const { path } = final.value;
+  assert.equal((await f.cli('cohort', 'unseal')).code, 0);
+  await f.restore(path);
+  assert.equal((await f.cli('cohort', 'resume', '--original', original)).value.reason, 'source_changed');
+});
+
+test('a final backup with an ambiguous receipt stays fenced and retains Phase 5 inspection', async t => {
+  const f = await fixture(t, fullCohort);
+  const original = f.db.name;
+  assert.equal((await f.cli('cohort', 'sync')).code, 0);
+  const request = { requestId: randomUUID(), target, text: 'Save with lost reply' };
+  f.controls.loseSaveReply = true;
+  assert.equal(await f.rpc('addAction', request, f.inbox), 'accepted');
+  await f.drain();
+  assert.equal(await f.rpc('mutationOutcome', { requestId: request.requestId }, f.inbox), 'pending');
+  assert.equal((await f.cli('cohort', 'seal')).code, 0);
+  await f.open();
+  const final = await f.cli('cohort', 'final-backup');
+  assert.equal(final.code, 0, JSON.stringify(final.value));
+  const { path } = final.value;
+  await f.restore(path);
+  const resume = () => f.cli('cohort', 'resume', '--original', original);
+  f.controls.unavailableReceiptPath = project;
+  assert.equal((await resume()).value.project, 'unavailable');
+  f.controls.unavailableReceiptPath = undefined;
+  assert.equal((await resume()).value.project, 'receipt_confirmed_held');
+  assert.equal((await f.cli('cohort', 'recover')).value.project, 'receipt_checked');
+  assert.equal((await resume()).value.reason, 'copy_changed');
+  await assert.rejects(f.rpc('mutationOutcome', { requestId: request.requestId }, f.inbox), { code: 'conflict' });
+  assert.equal(f.attempts.length, 1);
 });
 
 test('reopens a save that never reached Obsidian and submits the exact persisted attempt for checked replay', async t => {
