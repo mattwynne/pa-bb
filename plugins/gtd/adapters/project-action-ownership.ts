@@ -11,6 +11,7 @@ import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { GtdError } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipsHeading } from '../core/relationships.ts';
+import { ActionChangedError } from '../core/threads.ts';
 import type { BoundAction } from '../domain/action.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { actionSection, CohortHold, pathKey, sectionValues } from './cohort-vault.ts';
@@ -45,6 +46,7 @@ const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevis
 const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSectionLinks']);
 const linkHeading = z.enum(Object.values(correspondenceSections));
 const sectionWriter = z.object({ expectedHash: hash, operationId: z.uuid(), heading: z.literal(relationshipsHeading) });
+const todoWriter = z.object({ heading: z.string(), expectedHash: hash });
 const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
   set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
 const linkAdd = z.object({ expectedHash: hash, operationId: z.uuid(), heading: linkHeading });
@@ -128,8 +130,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function directory(binding: Pick<Binding, 'source' | 'root'>, signal: AbortSignal) {
     return directoryEvidence.parse(await rpc('vaultDirectoryEvidence', { vaultId: binding.source, root: binding.root }, signal));
   }
-  const snapshot = async ({ source, path }: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) =>
-    noteSnapshot.parse(await rpc('noteEvidence', { vaultId: source, path, requiredSection: 'TODO', requireUnconflicted: true }, signal));
+  const snapshot = async ({ source, path }: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) => {
+    const evidence = await rpc('noteEvidence', { vaultId: source, path, requiredSection: 'TODO', requireUnconflicted: true, reportMissing: true }, signal);
+    if (evidence === null) throw new Hold('binding');
+    return noteSnapshot.parse(evidence);
+  };
   async function checkedSnapshot(binding: Binding, signal: AbortSignal) {
     await scope(binding);
     if ((await directory(binding, signal)).fingerprint !== binding.fingerprint) throw new Hold('scope');
@@ -219,12 +224,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function settleAttempt(row: Registry, attempt: Attempt, signal: AbortSignal, replay: boolean) {
     let result = await receipt(row, attempt, signal);
     if (result.state === 'absent' && replay) {
-      const note = await checkedSnapshot(row, signal);
-      if (note.hash !== attempt.expectedHash) throw new Hold('receipt');
+      await checkedSnapshot(row, signal);
       const { operationId, expectedHash, text } = attempt;
-      await rpc('replayLocalMutation', { type: 'section', vaultId: row.source, path: row.path,
-        operationId, expectedHash, text, heading: 'TODO' }, signal);
+      // The provider checks nonpublication before replaying the original CAS.
+      // A later note edit can cause a conclusive refusal without a receipt.
+      const reply = sectionSaveResult.parse(await rpc('replayLocalMutation', { type: 'section', vaultId: row.source, path: row.path,
+        operationId, expectedHash, text, heading: 'TODO' }, signal));
+      if (reply.operationId !== operationId) throw new Hold('receipt');
       result = await receipt(row, attempt, signal);
+      if (result.state === 'absent' && reply.outcome === 'not_saved') result = { state: 'refused' };
     }
     const request = pending(row.generation);
     if (!request || request.id !== attempt.requestId || request.save_id !== attempt.operationId) throw new Hold('receipt');
@@ -422,17 +430,43 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       generation: row.generation, baselineHash: row.baseline.hash, observation: row.observation, reason: row.hold,
       pending: request ? { requestId: request.id, saveOperationId: request.save_id } : null };
   }
+  async function checkLegacyTodo({ vaultId, path, expectedHash }: { vaultId: string; path: string; expectedHash: string }, signal: AbortSignal) {
+    const row = active();
+    if (!row || row.source !== vaultId) return;
+    const evidence = await rpc('noteEvidence', { vaultId, path, requireUnconflicted: true }, signal)
+      .then(value => noteEvidence.parse(value)).catch(() => { throw new GtdError('source_unavailable'); });
+    const id = evidence.properties.id;
+    if (typeof id === 'string' && id.toLowerCase() === row.projectId.toLowerCase()) {
+      bb.log.warn('GTD ownership stage=legacy_todo outcome=blocked reason=binding');
+      throw new GtdError('invalid_source');
+    }
+    // The receiving writer's CAS protects the exact bytes whose ID we inspected.
+    if (evidence.hash !== expectedHash) throw new ActionChangedError();
+  }
   const guardedCall: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
     const call = () => bb.sdk.plugins.callRpc(options);
     if (options.pluginId !== 'obsidian' || readMethods.has(options.method)) return call();
     return dispatch(async () => {
       const row = active();
       if (!row) return call();
-      const raw = options.input as { change?: unknown } | null;
-      const target = pathInput.safeParse(options.method === 'applyNoteChange' ? raw?.change : raw);
+      const raw = options.input as { change?: unknown; type?: unknown } | null;
+      const change = options.method === 'applyNoteChange' ? raw?.change : raw;
+      const target = pathInput.safeParse(change);
       if (!writes.has(options.method) || !target.success) throw new GtdError('invalid_source');
       const { vaultId, path, destination } = target.data;
-      if (!touches(row, vaultId, path) && (!destination || !touches(row, vaultId, destination))) return call();
+      if (!touches(row, vaultId, path) && (!destination || !touches(row, vaultId, destination))) {
+        if (vaultId === row.source && (options.method === 'applyNoteChange' || options.method === 'writeNoteSection' ||
+            options.method === 'replayLocalMutation' && raw?.type === 'section')) {
+          const todo = todoWriter.safeParse(change);
+          if (todo.success && todo.data.heading.toLowerCase() === 'todo') {
+            // Obsidian settles any prior command receipt before checking fresh bytes.
+            if (options.method === 'applyNoteChange' && options.input && typeof options.input === 'object' && !Array.isArray(options.input))
+              return bb.sdk.plugins.callRpc({ ...options, input: { ...options.input, excludedProjectId: row.projectId } });
+            await checkLegacyTodo({ vaultId, path, expectedHash: todo.data.expectedHash }, options.signal ?? AbortSignal.timeout(30_000));
+          }
+        }
+        return call();
+      }
       const format = options.method === 'writeNoteSection' ? sectionWriter
         : options.method === 'writeProperties' ? propertyWriter
           : options.method === 'addSectionLink' ? linkAdd
@@ -452,7 +486,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     plugins: { value: Object.create(bb.sdk.plugins, { callRpc: { value: guardedCall } }) },
   });
 
-  return { route, read, change, request: find, status, control, guardedSdk, active,
+  return { route, read, change, request: find, status, control, guardedSdk, active, checkLegacyTodo,
     fence(source: string, id: string) { const row = active(); return !!row && (touches(row, source, id) || source === row.source && id === row.projectId); },
     sync: (signal: AbortSignal) => serial(async () => { const row = active(); if (row) await syncOrHold(row, signal); return status(); }),
   };

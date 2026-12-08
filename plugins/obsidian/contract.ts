@@ -101,7 +101,7 @@ const vaultDirectoryEvidence = {
 };
 export const rpcContract = defineRpcContract({
   applyNoteChange: {
-    input: z.strictObject({ requestId: z.uuid(), change: noteChange }),
+    input: z.strictObject({ requestId: z.uuid(), change: noteChange, excludedProjectId: z.string().regex(/^project-[a-f0-9-]{36}$/i).optional() }),
     output: noteChangeOutcome,
   },
   actionSaveReceipt: {
@@ -135,9 +135,9 @@ export const rpcContract = defineRpcContract({
   },
   noteEvidence: {
     input: noteInput.extend({ operationId: operationId.optional(), includeReceiptHash: z.literal(true).optional(), requireUnconflicted: z.literal(true).optional(),
-      requiredSection: sectionHeading.optional(), personBio: z.literal(true).optional() }),
+      requiredSection: sectionHeading.optional(), personBio: z.literal(true).optional(), reportMissing: z.literal(true).optional() }),
     output: z.object({ hash, properties: z.record(z.string(), z.unknown()), receipt: outcome.nullable(),
-      receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional(), bio: z.string().max(4096).optional() }).strict(),
+      receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: sectionText.optional(), bio: z.string().max(4096).optional() }).strict().nullable(),
   },
   noteSaveReceipt: {
     input: noteInput.extend({ operationId }),

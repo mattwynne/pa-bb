@@ -807,13 +807,13 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return { ...version, text };
   }
 
-  async read(mirrorId: string, revision: number, path: string) {
+  async read(mirrorId: string, revision: number, path: string, reportMissing = false) {
     validateNotePath(path);
-    return this.route(mirrorId, files => files.read(mirrorId, revision, path), async () => {
+    return this.route(mirrorId, files => files.read(mirrorId, revision, path, { reportMissing }), async () => {
       this.filesystem?.assertSettledPath(mirrorId, path);
       const note = await this.readFile(mirrorId, revision, path);
       this.filesystem?.assertSettledPath(mirrorId, path);
-      if ('absent' in note && note.absent) throw new VaultError('unavailable');
+      if ('absent' in note && note.absent) throw new VaultError(reportMissing ? 'missing' : 'unavailable');
       return note;
     });
   }

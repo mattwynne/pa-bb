@@ -292,8 +292,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     areas.stop();
   });
   async function withWrite<T>(action: () => Promise<T>): Promise<T> {
-    if (closing) throw new GtdError('cancelled');
     if (writeContext.getStore()?.active) return action();
+    if (closing) throw new GtdError('cancelled');
     while (transition) {
       await transition.catch(() => {});
       if (closing) throw new GtdError('cancelled');
@@ -789,7 +789,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       saveEvidence.record(operationId, 'obsidian_reply', result.outcome,
         result.outcome === 'saved_locally_pending_sync' ? undefined : result.reason ?? result.outcome);
       return result;
-    } catch {
+    } catch (error) {
+      if (error instanceof GtdError || error instanceof ActionChangedError) {
+        const reason: 'changed' | 'unavailable' = error instanceof ActionChangedError ? 'changed' : 'unavailable';
+        saveEvidence.record(operationId, 'preparing', 'not_saved', error instanceof GtdError ? error.code : reason);
+        return { operationId, outcome: 'not_saved' as const, reason };
+      }
       saveEvidence.record(operationId, 'obsidian_request', 'uncertain', signal.aborted ? 'cancelled' : 'reply_unavailable');
       return { operationId, outcome: 'uncertain' as const, reason: undefined };
     }
@@ -977,17 +982,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const updated = changeActions(text, undo ? { ...input, operation: 'edit', version: hash, status: input.previousStatus ?? 'todo' } : input);
         if (updated.reason) return reject(updated.reason);
         if (updated.text === text) {
+          await production?.checkLegacyTodo({ vaultId: input.source, path: input.id, expectedHash: hash }, signal);
           saveEvidence.record(operationId, 'preparing', 'unchanged');
           return { outcome: 'unchanged', operationId, reason: undefined } as const;
         }
         if (updated.text.length > standardTextLimit) return reject('invalid_section');
         if ((await configured(folder)).key !== selection.key) throw new GtdError('source_unavailable');
-        if (closing || signal.aborted) throw new GtdError('cancelled');
+        if (signal.aborted) throw new GtdError('cancelled');
         const result = await writeActionSection(backend, input, { text: updated.text, expectedHash: hash, operationId }, signal, true);
         if (result.outcome === 'saved_locally_pending_sync' && offerUndo && updated.previousStatus)
           return { ...result, completionVersion: actionSectionVersion(updated.text), previousStatus: updated.previousStatus };
         return result;
-      }).catch(error => reject('unavailable', safeError(error, signal).code));
+      }).catch(error => error instanceof ActionChangedError ? reject('changed') : reject('unavailable', safeError(error, signal).code));
     }),
   };
   registerActionTools(bb, actionPorts, (...args) => suggestions.observeAction(...args));
@@ -1071,11 +1077,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           const updated = changeActions(text, add ? { ...target!, operation: 'add', text: command.text, contexts: command.contexts }
             : { ...target!, operation: 'edit', line: matches[0].line, version: hash, status: command.status });
           if (updated.reason || updated.text.length > standardTextLimit) return 'needs_attention';
-          if (updated.text === text) return 'applied';
+          if (updated.text === text) {
+            await production?.checkLegacyTodo({ vaultId: target!.source, path: target!.id, expectedHash: hash }, signal);
+            return 'applied';
+          }
           change = backend.prepareActionChange(target!, updated.text, hash);
         }
         signal.throwIfAborted();
-        if (closing || (await configured(folder, command.kind === 'project')).key !== scope) return 'retry';
+        if ((await configured(folder, command.kind === 'project')).key !== scope) return 'retry';
         if (!prepared) remember(JSON.stringify(change));
         const result = await backend.applyNoteChange(command.requestId, change, signal);
         if (result === 'accepted') { invalidate(); return 'applied'; }
@@ -1084,6 +1093,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       try {
         return await (command.kind === 'project' ? renames.withArea(command.area, deliver) : deliver());
       } catch (error) {
+        if (error instanceof ActionChangedError) return 'needs_attention';
         const { code } = safeError(error, signal);
         return ['invalid_source', 'invalid_configuration', 'project_not_found', 'area_not_found'].includes(code)
           ? 'needs_attention' : 'retry';

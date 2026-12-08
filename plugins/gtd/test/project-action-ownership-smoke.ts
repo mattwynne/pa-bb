@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -179,10 +179,32 @@ try {
   assert.equal(await inbox('mutationOutcome', { requestId: action.requestId }), 'applied');
   assert.equal(await readFile(join(vault, target.id), 'utf8'), saved);
 
+  const moved = { ...target, id: 'Projects/Done/Externally moved.md' };
+  const alternatePath = join(vault, moved.id);
+  await writeFile(alternatePath, saved);
+  const alternateAdd = () => command('gtd', 'actions', 'add', '--kind', 'project', '--source', source,
+    '--id', moved.id, '--text', 'Blocked alternate action', '--json');
+  assert.equal((await alternateAdd()).outcome, 'not_saved');
+  await rm(alternatePath);
+  await rename(join(vault, target.id), alternatePath);
+  assert.equal((await ownership('sync')).reason, 'binding');
+  assert.equal((await alternateAdd()).outcome, 'not_saved');
+  const alternate = { requestId: randomUUID(), target: moved, text: 'Blocked Inbox Zero action' };
+  assert.equal(await inbox('addAction', alternate), 'accepted');
+  await waitFor(() => inbox('mutationOutcome', { requestId: alternate.requestId }), value => value === 'needs_attention');
+  assert.equal(await readFile(alternatePath, 'utf8'), saved);
+
   const beforeLegacy = await list(legacy.id);
   await cli('gtd', 'actions', 'edit', '--kind', 'project', '--source', source, '--id', legacy.id, '--line', '1',
     '--version', beforeLegacy.version, '--status', 'done', '--json');
   assert.match(await readFile(join(vault, legacy.id), 'utf8'), /- \[x\] Wash brushes/);
+  const adjacent = { requestId: randomUUID(), target: legacy, text: 'Continue adjacent Inbox Zero work' };
+  assert.equal(await inbox('addAction', adjacent), 'accepted');
+  await waitFor(() => inbox('mutationOutcome', { requestId: adjacent.requestId }), value => value === 'applied');
+  assert.match(await readFile(join(vault, legacy.id), 'utf8'), /Continue adjacent Inbox Zero work/);
+  await rename(alternatePath, join(vault, target.id));
+  assert.equal((await ownership('sync')).state, 'owned');
+  await waitFor(() => control('release-preview'), value => value.state === 'reviewed');
   const pair = await control('release-preview');
   assert.equal(pair.state, 'reviewed', JSON.stringify(pair));
   assert.equal((await control('release', pair.reviewRevision)).state, 'released');
@@ -190,7 +212,15 @@ try {
   assert.equal((await list()).version, sha(saved));
   const evidence = { stockBb: '0.50.1', desktop: desktop.desktop, generatedFiles: synthetic.length, project: target.id,
     generation: active.generation, activationRevision: preview.reviewRevision, releaseRevision: pair.reviewRevision,
-    queuedAdd: action.requestId, queuedFollowup: follow.requestId, savedHash: sha(saved), status: 'released' };
+    queuedAdd: action.requestId, queuedFollowup: follow.requestId, savedHash: sha(saved), status: 'released',
+    alternatePath: { duplicateDirect: 'not_saved', movedDirect: 'not_saved', movedInboxZero: 'needs_attention', canonical: 'binding' },
+    adjacent: { direct: 'saved_locally_pending_sync', inboxZero: 'applied' } };
+  const logs = await cli('plugin', 'logs', 'gtd', '--lines', '40') + await cli('plugin', 'logs', 'obsidian', '--lines', '40');
+  await writeFile(join(artifacts, 'plugin.log'), logs, { mode: 0o600 });
+  assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
+  assert.match(logs, /stage=sync outcome=held reason=binding/);
+  assert.match(logs, /Obsidian rpc project_identity_bound/);
+  assert.doesNotMatch(logs, /Blocked alternate action|Blocked Inbox Zero action|Continue adjacent Inbox Zero work/);
   await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n');
   console.log(JSON.stringify(evidence));
   console.log('Evidence: ' + artifacts);

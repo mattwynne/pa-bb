@@ -151,8 +151,8 @@ export class Obsidian {
   }
   finalizeReceiptMarker(operationId: string) { return this.clearPending(operationId); }
   private provenance = provenance;
-  private async note(vaultId: string, path: string) {
-    validPath(path); const context = await this.source(vaultId); const note = await this.files.read(vaultId, context.revision, path); this.check(vaultId, context.revision);
+  private async note(vaultId: string, path: string, reportMissing = false) {
+    validPath(path); const context = await this.source(vaultId); const note = await this.files.read(vaultId, context.revision, path, reportMissing); this.check(vaultId, context.revision);
     return { ...context, note };
   }
   async status(input: { vaultId?: string; operationId?: string; path?: string; since?: string; limit?: number } = {}, agent = false) {
@@ -655,9 +655,9 @@ export class Obsidian {
   }
 
   async noteEvidence(input: { vaultId: string; path: string; operationId?: string; includeReceiptHash?: true; requireUnconflicted?: true;
-    requiredSection?: string; personBio?: true }, signal?: AbortSignal) {
+    requiredSection?: string; personBio?: true; reportMissing?: true }, signal?: AbortSignal) {
     if (signal?.aborted) throw new VaultError('cancelled');
-    const { note, revision } = await this.note(input.vaultId, input.path);
+    const { note, revision } = await this.note(input.vaultId, input.path, input.reportMissing);
     if (input.requireUnconflicted) {
       if (!note.complete) throw new VaultError('output_limit');
       if (await this.files.inspect(input.vaultId, revision, input.path)) {
@@ -819,7 +819,7 @@ export class Obsidian {
   }
 
   async applyNoteChange(input: z.infer<typeof noteChange>, operationId: string, replay: boolean,
-    signal: AbortSignal): Promise<z.infer<typeof noteChangeOutcome>> {
+    signal: AbortSignal, excludedProjectId?: string): Promise<z.infer<typeof noteChangeOutcome>> {
     const { vaultId, path } = input;
     try {
       validPath(path);
@@ -841,9 +841,15 @@ export class Obsidian {
       }
       const result = input.kind === 'create'
         ? await this.create({ vaultId, path, text: input.text, operationId }, signal)
-        : await this.write(vaultId, path, input.expectedHash,
-          before => replaceNoteSection(this.parser, before, input.heading, input.text),
-          false, signal, '', operationId, false, revision);
+        : await this.write(vaultId, path, input.expectedHash, before => {
+          if (excludedProjectId) {
+            const { properties, warnings } = this.parser.frontmatter(before);
+            if (warnings.length) throw new VaultError('properties_unsupported');
+            if (typeof properties.id === 'string' && properties.id.toLowerCase() === excludedProjectId.toLowerCase())
+              throw new VaultError('project_identity_bound');
+          }
+          return replaceNoteSection(this.parser, before, input.heading, input.text);
+        }, false, signal, '', operationId, false, revision);
       return result.receipt.outcome === 'saved_locally_pending_sync' ? 'accepted'
         : result.receipt.outcome === 'not_saved' ? 'rejected' : 'unresolved';
     } catch (error) {
@@ -851,7 +857,7 @@ export class Obsidian {
       if (!signal.aborted && !(error instanceof VaultError && error.diagnosticReported) && category !== 'busy')
         this.diagnose('rpc', category);
       // The mirror can briefly refuse a routed write while leaving scan mode.
-      if (['conflict', 'invalid_path', 'invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit'].includes(category))
+      if (['conflict', 'invalid_path', 'invalid_section', 'ambiguous_link', 'properties_unsupported', 'parser_limit', 'project_identity_bound'].includes(category))
         return 'rejected';
       if (['uncertain', 'operation_reused', 'operation_expired'].includes(category)) return 'unresolved';
       return 'retry';

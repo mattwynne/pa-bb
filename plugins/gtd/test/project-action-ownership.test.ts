@@ -43,6 +43,8 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   const dispatched: { path: string; id: string; method: string; expectedHash: string }[] = [];
   let fingerprint = sha('fixture directory'), providerPending = false;
   let fault: 'changed' | 'lose_before' | 'lose_after' | undefined;
+  let replayFault: 'unproved' | 'uncertain' | 'wrong_id' | 'wrong_receipt' | undefined;
+  let alternateObservation: string | undefined;
   let heldLegacy: Promise<void> | undefined;
   let legacyStarted: (() => void) | undefined;
   let fingerprintsRead = 0;
@@ -65,6 +67,7 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           await heldLegacy;
           const before = notes.get(change.path)!;
           assert.equal(sha(before), change.expectedHash);
+          if (input.excludedProjectId && props(before).id?.toLowerCase() === input.excludedProjectId.toLowerCase()) return 'rejected';
           notes.set(change.path, windows(before).put(change.text));
           return 'accepted';
         }
@@ -75,19 +78,30 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
           const { path: _, ...value } = receipt;
           return value;
         }
+        if (before === undefined && method === 'noteEvidence' && input.reportMissing) return null;
         assert.notEqual(before, undefined, method + ' ' + input.path);
+        if (method === 'noteEvidence' && alternateObservation && input.path === legacy.id) {
+          return { hash: sha(alternateObservation), properties: props(alternateObservation), receipt: null };
+        }
         if (method === 'noteEvidence') return { hash: sha(before!), properties: props(before!), receipt: null,
           ...(input.requiredSection && { section: windows(before!).section }) };
         if (method === 'readNoteSection') return { hash: sha(before!), text: windows(before!).section };
         if (method === 'writeNoteSection' || method === 'replayLocalMutation') {
           dispatched.push({ path: input.path, id: input.operationId, method, expectedHash: input.expectedHash });
           if (input.path === selected.id) {
+            if (method === 'replayLocalMutation' && replayFault === 'unproved') throw new Error('synthetic private replay refusal');
             const failure = fault;
             if (failure === 'lose_before') throw new Error('synthetic private failed transport');
             fault = undefined;
             if (failure === 'changed') {
               notes.set(input.path, before + 'Independent Obsidian edit.\n');
               return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+            }
+            if (method === 'replayLocalMutation' && sha(before!) !== input.expectedHash) {
+              if (replayFault === 'uncertain') return { operationId: input.operationId, outcome: 'uncertain' };
+              if (replayFault === 'wrong_receipt') receipts.set(input.operationId, { path: selected.id,
+                outcome: 'not_saved', previousHash: sha('unrelated attempt'), hash: sha(before!) });
+              return { operationId: replayFault === 'wrong_id' ? randomUUID() : input.operationId, outcome: 'not_saved', reason: 'changed' };
             }
             assert.equal(sha(before!), input.expectedHash);
             const saved = windows(before!).put(input.text);
@@ -237,11 +251,64 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   assert.match(notes.get(selected.id)!, /Independent Obsidian edit/);
   assert.match(notes.get(selected.id)!, /- \[\/\] Buy paint/);
 
+  const edited = { ...selected, operationId: randomUUID(), change: { operation: 'add', text: 'Recover interrupted add' } };
+  fault = 'lose_before';
+  assert.deepEqual(await rpc('changeNoteAction', edited), { outcome: 'uncertain' });
+  const interrupted = (await status()).pending.saveOperationId;
+  const beforeIndependentEdit = notes.get(selected.id)!;
+  const afterIndependentEdit = beforeIndependentEdit.replace('Synthetic diary.', 'Independently edited diary.');
+  notes.set(selected.id, afterIndependentEdit);
+  fault = undefined;
+  for (const failure of ['unproved', 'uncertain', 'wrong_id', 'wrong_receipt'] as const) {
+    replayFault = failure;
+    assert.equal((await cli('ownership', 'sync')).state, 'held');
+    assert.equal((await status()).pending.saveOperationId, interrupted);
+    assert.equal(notes.get(selected.id), afterIndependentEdit);
+  }
+  assert.equal((await cli('ownership', 'sync')).reason, 'receipt');
+  receipts.delete(interrupted);
+  replayFault = undefined;
+  assert.equal((await cli('ownership', 'sync')).state, 'owned');
+  assert.equal((await inspect(edited.operationId)).status, 'confirmed_local_save');
+  assert.notEqual((await inspect(edited.operationId)).localSaveOperationId, interrupted);
+  assert.ok(dispatched.filter(row => row.id === interrupted).every(row => row.expectedHash === sha(beforeIndependentEdit)));
+  assert.match(notes.get(selected.id)!, /Independently edited diary/);
+  assert.equal(notes.get(selected.id)!.match(/Recover interrupted add/g)?.length, 1);
+
+  const moved = { ...selected, id: projectRoot + '/Done/Moved paint.md' };
+  const original = notes.get(selected.id)!;
+  notes.set(moved.id, original.replace(projectId, projectId.toUpperCase()));
+  const directAlternate = () => rpc('changeNoteAction', { ...moved, operationId: randomUUID(),
+    change: { operation: 'add', text: 'Fence alternate direct add' } });
+  const alternate = notes.get(moved.id);
+  assert.deepEqual(await directAlternate(), { outcome: 'not_saved', reason: 'unavailable' });
+  const queuedAlternate = { requestId: randomUUID(), target: moved, text: 'Fence alternate queued add' };
+  assert.equal(await inbox('addAction', queuedAlternate), 'accepted');
+  notes.delete(selected.id);
+  await drain();
+  assert.equal(await outcome(queuedAlternate.requestId), 'needs_attention');
+  const noOpAlternate = { requestId: randomUUID(), action: { target: moved, text: 'Buy paint' }, status: 'in_progress' };
+  assert.equal(await inbox('changeAction', noOpAlternate), 'accepted');
+  await drain();
+  assert.equal(await outcome(noOpAlternate.requestId), 'needs_attention');
+  assert.equal((await cli('ownership', 'sync')).reason, 'binding');
+  assert.equal(notes.get(moved.id), alternate);
+
+  const adjacent = notes.get(legacy.id);
+  alternateObservation = '## TODO\n\n- [ ] Different note during identity check\n';
+  assert.deepEqual(await rpc('changeNoteAction', { ...legacy, operationId: randomUUID(),
+    change: { operation: 'add', text: 'Protect against path replacement' } }), { outcome: 'not_saved', reason: 'changed' });
+  assert.equal(notes.get(legacy.id), adjacent);
+  alternateObservation = undefined;
+
   const unrelated = { requestId: randomUUID(), target: legacy, text: 'Legacy work continues' };
   assert.equal(await inbox('addAction', unrelated), 'accepted');
   await drain();
   assert.equal(await outcome(unrelated.requestId), 'applied');
   assert.match(notes.get(legacy.id)!, /Legacy work continues/);
+  notes.delete(moved.id);
+  notes.set(selected.id, original);
+  assert.equal((await cli('ownership', 'sync')).state, 'owned');
   const saved = fingerprint;
   fingerprint = sha('other directory');
   await assert.rejects(rpc('readNoteActions', selected), /Could not load actions/);
@@ -265,5 +332,8 @@ test('production ownership drains legacy work, keeps exact receipts across reloa
   await drain();
   assert.equal(await outcome(crossedBack), 'needs_attention');
   assert.match(notes.get(selected.id)!, /- \[\/\] Owned handoff/);
-  assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /synthetic private|Paint\.md/);
+  const logs = JSON.stringify(host.harness.inspection.logEntries);
+  assert.match(logs, /stage=legacy_todo outcome=blocked reason=binding/);
+  assert.match(logs, /stage=sync outcome=held reason=binding/);
+  assert.doesNotMatch(logs, /synthetic private|Paint\.md|Fence alternate|Independently edited diary/);
 });

@@ -26,6 +26,7 @@ async function setup(paired = false, chooseEmoji?: (title: string) => Promise<st
   const saves = new Map<string, { outcome: string; path: string; before: object; after: object }>();
   let lostProperty: string | undefined;
   let lostMove: string | undefined, loseThreads = false, archiveFails = false, hideReceipt = false;
+  let afterNoteMove: (() => Promise<void>) | undefined;
   let writes = 0, archived = false, incomplete = false;
   const fixture = createFakePluginHost({
     pluginId: 'gtd', agentSkillIds: ['gtd-projects'], settings: { vaultId: source },
@@ -94,6 +95,7 @@ async function setup(paired = false, chooseEmoji?: (title: string) => Promise<st
             }
           }
           moves.set(operationId, receipt);
+          if (kind === 'note') await afterNoteMove?.();
           if (lostMove === kind) throw new Error('PRIVATE_LOST_REPLY');
           return receipt;
         }
@@ -135,6 +137,7 @@ async function setup(paired = false, chooseEmoji?: (title: string) => Promise<st
     handles, docs, folders, meta, history, moves, writes: () => writes, archived: () => archived,
     action: { id: actionArea, original: originalAction, read: () => actionSection, failRemoval: () => { removalOutcome = 'uncertain'; } },
     loseMove: (kind: string) => { lostMove = kind; },
+    pauseAfterNoteMove: (pause: () => Promise<void>) => { afterNoteMove = pause; },
     losePropertySave: (key: string) => { lostProperty = key; },
     hideReceipt: (value: boolean) => { hideReceipt = value; },
     setIncomplete: (value: boolean) => { incomplete = value; },
@@ -150,6 +153,25 @@ async function setup(paired = false, chooseEmoji?: (title: string) => Promise<st
     },
   };
 }
+
+test('GTD disposal drains an admitted project move through its support folder and thread link steps', async () => {
+  const f = await setup(true);
+  let entered!: () => void, resume!: () => void;
+  const paused = new Promise<void>(resolve => { entered = resolve; });
+  const resumed = new Promise<void>(resolve => { resume = resolve; });
+  f.pauseAfterNoteMove(async () => { entered(); await resumed; });
+  const moving = f.tool('gtd_change_project', { source, id: owner, status: 'done' });
+  await Promise.race([paused, moving.then(() => assert.fail('Move returned before the pause'))]);
+  const disposed = f.handles.host.harness.lifecycle.dispose();
+  try {
+    await f.tool('gtd_change_project', { source, id: owner, status: 'active' }, true);
+  } finally { resume(); }
+  assert.equal((await moving).state, 'links_verified');
+  await disposed;
+  assert.deepEqual([...f.moves.values()].map(move => move.destination), [done, done.slice(0, -3)]);
+  assert.equal(f.folders.has(done.slice(0, -3)), true);
+  assert.equal(f.meta.project.id, done);
+});
 
 test('accepts one Unicode emoji, including variation selectors and composite emoji', () => {
   for (const value of ['🅿️', '👩🏽‍🚀', '🇨🇦', '1️⃣']) {

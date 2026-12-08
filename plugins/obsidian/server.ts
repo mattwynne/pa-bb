@@ -175,7 +175,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       });
     },
     noteEvidence(input, context) {
-      if (input.requireUnconflicted || input.requiredSection !== undefined || input.personBio) gtdOnly(context);
+      if (input.requireUnconflicted || input.requiredSection !== undefined || input.personBio || input.reportMissing) gtdOnly(context);
       return evidence(async () => {
         try {
           return await service.noteEvidence(input, context.experimental_signal);
@@ -183,6 +183,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           if (input.requireUnconflicted && error instanceof VaultError && error.category === 'conflict') {
             diagnose('rpc', 'conflict');
             throw new experimental_PluginRpcRefusal({ code: 'conflict', message: error.nextAction });
+          }
+          if (input.reportMissing && error instanceof VaultError && error.category === 'missing') {
+            if (!error.diagnosticReported) diagnose('rpc', 'missing');
+            return null;
           }
           throw error;
         }

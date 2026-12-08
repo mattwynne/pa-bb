@@ -93,7 +93,7 @@ export interface VaultFiles {
   children?(vaultId: string, revision: number, folder: string): Promise<{ entries: Array<{ name: string; kind: 'directory' | 'markdown' }>; incomplete: boolean }>;
   vaultRoots(vaultId: string, revision: number): Promise<{ roots: string[]; incomplete: boolean; warnings?: string[] }>;
   backupVaultDirectory?(vaultId: string, revision: number, root: string, signal?: AbortSignal): Promise<{ directory: string; rootDev: string; rootIno: string }>;
-  read(vaultId: string, revision: number, path: string): Promise<CompleteNote>;
+  read(vaultId: string, revision: number, path: string, reportMissing?: boolean): Promise<CompleteNote>;
   readConflictLogical?(vaultId: string, revision: number, path: string, token: string): Promise<CompleteNote>;
   readIncoming(vaultId: string, revision: number, path: string, token: string): Promise<IncomingRead>;
   inspectOrphan?(vaultId: string, revision: number, path: string): Promise<OrphanInspection | null>;

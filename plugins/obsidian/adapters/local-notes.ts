@@ -64,7 +64,7 @@ export async function pinSearchFile(file: FileHandle, named: (info: Stats) => Pr
   }
 }
 export class LocalNotes {
-  async resolveNotePath(root: string, path: string): Promise<string> {
+  async resolveNotePath(root: string, path: string, reportMissing = false): Promise<string> {
     validateNotePath(path);
     const parts = path.split('/');
     const resolved: string[] = [];
@@ -83,7 +83,7 @@ export class LocalNotes {
           if (match !== undefined) throw new VaultError('conflict', 'Resolve the canonically equivalent names in the vault, then reread the note.');
           match = entry.name;
         }
-        if (match === undefined) throw new VaultError('unavailable');
+        if (match === undefined) throw new VaultError(reportMissing ? 'missing' : 'unavailable');
         resolved.push(match);
         validateRelativePath(resolved.join('/'));
         if (index < parts.length - 1) {
@@ -162,10 +162,10 @@ export class LocalNotes {
     } catch (e) { throw e instanceof VaultError ? e : new VaultError('unavailable'); }
     finally { await parent?.close(); }
   }
-  async read(root: string, path: string) {
+  async read(root: string, path: string, reportMissing = false) {
     validateNotePath(path);
     const result = await this.observe(root, path);
-    if (!result) throw new VaultError('unavailable');
+    if (!result) throw new VaultError(reportMissing ? 'missing' : 'unavailable');
     return { text: result.text, hash: result.hash, readAt: new Date(Date.now()).toISOString(), complete: true as const };
   }
   conflictCopies(root: string, path: string, inspect = false) { return this.scanConflictCopies(root, path, entry => this.readAt(entry), inspect); }

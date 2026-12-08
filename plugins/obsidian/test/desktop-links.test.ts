@@ -14,6 +14,7 @@ import { plugin } from '../server.ts';
 import { MarkdownNotes } from '../adapters/markdown-notes.ts';
 import { projectMoveEvidence } from '../adapters/project-move-evidence.ts';
 import { VaultError } from '../core/ports.ts';
+import { noteOperationId } from '../core/operation-id.ts';
 
 test('paired evidence correlates Desktop occurrences and checks nested mirror-prefixed targets', async () => {
   const parser = new MarkdownNotes();
@@ -295,12 +296,33 @@ process.exitCode = result.status ?? 1;
   const staleId = randomUUID();
   assert.deepEqual(await harness.behavior.callRpc('writeNoteSection', { ...write, operationId: staleId }, gtd),
     { operationId: staleId, outcome: 'not_saved', reason: 'changed' });
+  const replayId = noteOperationId();
+  const replayInput = { ...write, operationId: replayId, type: 'section' };
+  const exactReceipt = (operationId: string) => harness.behavior.callRpc('noteSaveReceipt', { ...target, operationId }, gtd);
+  assert.equal(await exactReceipt(replayId), null);
+  assert.deepEqual(await harness.behavior.callRpc('replayLocalMutation', replayInput, gtd),
+    { operationId: replayId, outcome: 'not_saved', reason: 'changed' });
+  assert.equal(await exactReceipt(replayId), null, 'Pre-write refusal records no save receipt');
   assert.equal(await readFile(added, 'utf8'), laterBody);
+  const guardedId = 'project-' + randomUUID();
+  const change = { ...taskSection, kind: 'section', expectedHash: digest(laterBody), text: '- [/] Check inventory' };
+  const guarded = { requestId: randomUUID(), excludedProjectId: guardedId, change };
+  assert.equal(await harness.behavior.callRpc('applyNoteChange', guarded, gtd), 'accepted');
+  const unrelatedSave = await readFile(added, 'utf8');
+  const becameOwned = unrelatedSave.replace('status: active\n', `status: active\nid: ${guardedId}\n`);
+  await writeFile(added, becameOwned);
+  const fresh = { ...guarded, requestId: randomUUID(), change: { ...change, expectedHash: digest(becameOwned) } };
+  assert.equal(await harness.behavior.callRpc('applyNoteChange', fresh, gtd), 'rejected');
+  // Emulate interruption after the receipt is durable, before the ticket recorded its outcome.
+  bb.storage.database().prepare('UPDATE note_change_requests SET outcome = NULL WHERE request_id = ?').run(guarded.requestId);
+  assert.equal(await harness.behavior.callRpc('applyNoteChange', guarded, gtd), 'accepted');
+  assert.equal(await readFile(added, 'utf8'), becameOwned);
   await observed();
   assert.equal((await vaultInventory()).notes.find((note: any) => note.path === 'Active/Watched.md')?.properties.title, 'After');
   await rename(added, join(root, 'Elsewhere/Watched.md'));
   await observed();
   assert.equal((await vaultInventory()).notes.some((note: any) => note.path === 'Active/Watched.md'), false);
+  assert.equal(await harness.behavior.callRpc('noteEvidence', { ...target, requiredSection: 'TODO', reportMissing: true }, gtd), null);
   const returned = join(root, 'Done/Renamed.md');
   await rename(join(root, 'Elsewhere/Watched.md'), returned);
   await observed();
@@ -693,6 +715,58 @@ process.exitCode = result.status ?? 1;
       assert.match(await readFile(physical, 'utf8'), /Replacement task/);
     } finally {
       await cohortHost.harness.lifecycle.dispose();
+    }
+
+    const productionPath = 'Projects/Active/Recover.md';
+    const productionFile = join(root, productionPath);
+    const originalTodo = `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Original action\n\n## Notes\n\nOriginal note.\n`;
+    await mkdir(join(root, 'Projects/Active'), { recursive: true });
+    await writeFile(productionFile, originalTodo);
+    const writes: Array<{ operationId: string; expectedHash: string; text: string }> = [];
+    const productionHost = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: id }, sdk: {
+      plugins: { async callRpc({ method, input }: any) {
+        if (method === 'writeNoteSection') {
+          writes.push(input);
+          if (writes.length === 1) throw new Error('sentinel lost before provider dispatch');
+        }
+        const result = await harness.behavior.callRpc(method, input, gtd);
+        if (method === 'replayLocalMutation') {
+          assert.deepEqual(input, { ...writes[0], type: 'section' });
+          assert.deepEqual(result, { operationId: writes[0].operationId, outcome: 'not_saved', reason: 'changed' });
+        }
+        return result;
+      } },
+    } });
+    try {
+      await gtdPlugin(productionHost.bb);
+      const run = async (...args: string[]) => JSON.parse((await productionHost.harness.behavior.runCli(args)).stdout!);
+      const preview = () => run('ownership', 'preview', '--project', productionPath);
+      let reviewed = await preview();
+      for (let attempt = 0; reviewed.state !== 'reviewed' && attempt < 20; attempt++) {
+        await delay(100);
+        reviewed = await preview();
+      }
+      assert.equal(reviewed.state, 'reviewed', JSON.stringify(reviewed));
+      assert.equal((await run('ownership', 'activate', '--project', productionPath, '--revision', reviewed.reviewRevision)).state, 'owned');
+      assert.equal((await run('actions', 'add', '--kind', 'project', '--source', id, '--id', productionPath,
+        '--text', 'Recover on current bytes', '--json')).outcome, 'uncertain');
+      const originalSave = writes[0].operationId;
+      const readReceipt = (operationId: string) => harness.behavior.callRpc('noteSaveReceipt', { vaultId: id, path: productionPath, operationId }, gtd);
+      assert.equal(await readReceipt(originalSave), null);
+      const independent = originalTodo.replace('Original note.', 'Independent note edit.');
+      await writeFile(productionFile, independent);
+      assert.equal((await run('ownership', 'sync')).state, 'owned');
+      assert.equal((await run('ownership', 'status')).pending, null);
+      assert.equal(writes.length, 2);
+      assert.notEqual(writes[1].operationId, originalSave);
+      assert.equal(writes[1].expectedHash, digest(independent));
+      assert.equal(await readReceipt(originalSave), null);
+      assert.deepEqual(await readReceipt(writes[1].operationId), { outcome: 'saved_locally_pending_sync',
+        previousHash: digest(independent), hash: digest(await readFile(productionFile, 'utf8')) });
+      assert.match(await readFile(productionFile, 'utf8'), /Recover on current bytes[\s\S]+Independent note edit\./);
+      assert.doesNotMatch(JSON.stringify(productionHost.harness.inspection.logEntries), /sentinel|Independent note edit/);
+    } finally {
+      await productionHost.harness.lifecycle.dispose();
     }
   }
   assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /sentinel/);

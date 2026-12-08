@@ -236,8 +236,9 @@ export class FilesystemVault {
     });
   }
 
-  read(id: string, revision: number, path: string, signal?: AbortSignal) {
-    return this.access(id, revision, async root => this.files.read(root, await this.files.resolveNotePath(root, path)), signal);
+  read(id: string, revision: number, path: string, { reportMissing = false }: { reportMissing?: boolean } = {}) {
+    return this.access(id, revision, async root =>
+      this.files.read(root, await this.files.resolveNotePath(root, path, reportMissing), reportMissing));
   }
 
   readAttachment(id: string, revision: number, path: string, signal?: AbortSignal) {
