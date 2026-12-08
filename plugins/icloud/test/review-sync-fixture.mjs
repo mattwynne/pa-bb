@@ -9,7 +9,9 @@ import { emptyState } from '../core/ports.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
 import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 
-export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrite = false, areaId } = {}) {
+export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBeforeWrite = false, areaId }) {
+  assert.ok(mode === 'direct' || mode === 'legacy');
+  const scanningFilesystem = mode === 'direct' ? 'ready' : 'guarded';
   const directory = await mkdtemp('/tmp/pa-review-sync-');
   const remote = join(directory, 'replica/Vault');
   const note = '# Synthetic project\n';
@@ -33,6 +35,17 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
           assert.deepEqual(input, { url: emailUrl });
           return outputSchema.parse({ status: 'ok', unread: 0, sender: null, latestAt: null });
         }
+        if (id === 'obsidian' && pluginId === 'icloud' && mode === 'legacy') {
+          // Keep the old file RPC path before the scan so a preparatory read
+          // cannot promote the mirror to direct access. During the scan use
+          // iCloud's actual guarded status, not a fabricated busy response.
+          assert.ok(method !== 'mirrorDirectory' && method !== 'mirrorDirectoryGrant', 'legacy fixture requested a direct handoff');
+          if (method === 'status') {
+            const catalog = await status();
+            return outputSchema.parse(catalog.mirrors[0].filesystem === 'ready'
+              ? { ...catalog, mirrorAccessVersion: undefined } : catalog);
+          }
+        }
         if (method === 'addSectionLink') {
           saves.push(input);
           if (rejectBeforeWrite) await writeFile(join(local, project.id), note + 'Concurrent edit.\n');
@@ -42,6 +55,8 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
           changes.push(input);
           await hooks.beforeNoteChange?.(input);
         }
+        // Provide ready-state inventory metadata without Desktop. Guarded
+        // inventory and all note mutations/receipts use the actual adapters.
         if (method === 'vaultInventory' && areaId && (await status()).mirrors[0].filesystem === 'ready') {
           return outputSchema.parse({ source: { vaultId: project.source, name: 'Synthetic', cloudConnected: true,
             enabled: true, phase: 'ready', lastSuccess: null, failure: null },
@@ -95,22 +110,26 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
   let config = { revision: 1, vaultIds: [project.source], names: { [project.source]: 'Vault' } };
   await obsidianPlugin(obsidian.bb, { repository: { load: async () => config, save: async value => { config = value; } } });
   await gtdPlugin(gtd.bb);
-  const status = () => cloud.harness.behavior.callRpc('status', null);
+  function status() { return cloud.harness.behavior.callRpc('status', null); }
   assert.equal((await status()).mirrors[0].filesystem, 'ready');
+  if (mode === 'direct') {
+    const grant = await rpc('obsidian', 'icloud', 'mirrorDirectoryGrant', { mirrorId: project.source, revision: 1 });
+    assert.equal(grant.directory, local);
+  }
   return {
-    note, saves, commits, changes, hooks, status,
+    note, saves, commits, changes, hooks, status, scanningFilesystem,
     gtd: (method, input, signal) => rpc('inbox-zero', 'gtd', method, input, signal),
     drain: () => gtd.harness.behavior.runSchedule('deliver-mutations'),
     retry: () => gtd.bb.storage.database().prepare('UPDATE gtd_mutations SET retry_at = 0').run(),
     operationId: requestId => obsidian.bb.storage.database().prepare('SELECT operation_id FROM note_change_requests WHERE request_id = ?').get(requestId)?.operation_id,
     releaseScan: async () => { releaseScan?.(); await scan; },
     scanAgain: () => cloud.harness.behavior.runSchedule('selected-folder-sync'),
-    evidence: operationId => rpc('gtd', 'obsidian', 'noteEvidence',
-      { vaultId: project.source, path: project.id, operationId, includeReceiptHash: true }),
+    evidence: (operationId, path = project.id) => rpc('gtd', 'obsidian', 'noteEvidence',
+      { vaultId: project.source, path, operationId, includeReceiptHash: true }),
     logs: () => JSON.stringify(obsidian.harness.inspection.logEntries),
     canonical: (path = project.id) => readFile(join(local, path), 'utf8'),
     async logical(path = project.id) {
-      if (!scan) return this.canonical(path);
+      if (mode === 'direct') return this.canonical(path);
       const read = await rpc('obsidian', 'icloud', 'fileRead',
         { version: 1, revision: 1, mirrorId: project.source, path });
       assert.ok(read.ok, JSON.stringify(read));
@@ -131,7 +150,9 @@ export async function reviewSyncFixture(t, project, emailUrl, { rejectBeforeWrit
       };
       scan = cloud.harness.behavior.runSchedule('selected-folder-sync');
       await Promise.race([started.promise, scan.then(() => assert.fail('Ordinary scan exited before the barrier'))]);
-      assert.equal((await status()).mirrors[0].filesystem, 'guarded');
+      const mirror = (await status()).mirrors[0];
+      assert.equal(mirror.phase, 'running');
+      assert.equal(mirror.filesystem, scanningFilesystem);
     },
   };
 }

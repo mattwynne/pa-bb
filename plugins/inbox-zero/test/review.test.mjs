@@ -1720,16 +1720,23 @@ for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', '
   });
 }
 
-test('approved project correspondence through iCloud sync', {
+const reviewSyncOptions = {
   skip: process.env.PA_TEST_REVIEW_SYNC !== '1', timeout: 60_000,
-}, async t => {
+};
+for (const mode of ['direct', 'legacy']) {
+  test('approved project correspondence through iCloud sync (' + mode + ')', reviewSyncOptions, t => syncCorrespondence(t, mode));
+  test('durable GTD commands through iCloud sync (' + mode + ')', reviewSyncOptions, t => syncGtdCommands(t, mode));
+  test('archive waits for the approved GTD chain through iCloud sync (' + mode + ')', reviewSyncOptions, t => syncApprovedGtdCommands(t, mode));
+}
+
+async function syncCorrespondence(t, mode) {
   const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
   for (const scenario of ['ordinary scan', 'idle', 'changed before write']) await t.test(scenario, async subtest => {
     const scanning = scenario === 'ordinary scan';
     const rejected = scenario === 'changed before write';
     const f = fixture();
     const emailUrl = f.messages[0].url;
-    const vault = await reviewSyncFixture(subtest, project, emailUrl, { rejectBeforeWrite: rejected });
+    const vault = await reviewSyncFixture(subtest, project, emailUrl, { mode, rejectBeforeWrite: rejected });
     const { publish, submit, until, view } = await customReview(subtest, undefined, f);
     const saveFinished = Promise.withResolvers();
     const checkingLink = Promise.withResolvers();
@@ -1784,81 +1791,187 @@ test('approved project correspondence through iCloud sync', {
       assert.deepEqual(operationNames(f), []);
       const text = await vault.logical();
       const noteHash = text => createHash('sha256').update(text).digest('hex');
-      assert.ok(text.includes('[Loading entrance](<' + emailUrl + '>)'));
+      assert.equal(text, vault.note + '\n## Active conversations\n\n- [Loading entrance](<' + emailUrl + '>)\n');
       assert.equal(evidence.receipt, 'saved_locally_pending_sync');
       assert.equal(evidence.hash, noteHash(text));
       assert.equal(evidence.receiptHash, evidence.hash);
       assert.equal(evidence.receiptPreviousHash, noteHash(vault.note));
-      assert.deepEqual(vault.commits.map(commit => commit.operationId), scanning ? [request.operationId] : []);
+      assert.deepEqual(vault.commits.map(commit => commit.operationId), mode === 'legacy' ? [request.operationId] : []);
+      assert.equal(await vault.canonical(), scanning && mode === 'legacy' ? vault.note : text);
       if (scanning) {
-        assert.equal(await vault.canonical(), vault.note);
         const { source, id } = project;
-        const legacy = { source, id, url: f.original('M2', 'T2').url, operationId: randomUUID() };
-        assert.equal(await vault.gtd('inspectReviewCorrespondence', legacy), 'receipt_missing');
+        const unrelated = { source, id, url: f.original('M2', 'T2').url, operationId: randomUUID() };
+        assert.equal(await vault.gtd('inspectReviewCorrespondence', unrelated), 'receipt_missing');
       }
       releaseReadBack.resolve();
       await until(finished, 50);
       assert.equal(view().conversations[0].status, 'done', JSON.stringify(view().conversations[0].result));
       assert.deepEqual(operationNames(f), ['archive']);
       assert.deepEqual(inspections, []);
-      if (scanning) assert.equal((await vault.status()).mirrors[0].filesystem, 'guarded');
+      if (scanning) assert.equal((await vault.status()).mirrors[0].filesystem, vault.scanningFilesystem);
       assert.doesNotMatch(vault.logs(), /invalid_path|Loading entrance|T1.M1/);
     } finally { releaseReadBack.resolve(); }
   });
-});
+}
 
-test('durable GTD commands through iCloud sync', {
-  skip: process.env.PA_TEST_REVIEW_SYNC !== '1', timeout: 60_000,
-}, async t => {
+function newProjectText(areaId) {
+  return '---\narea: ' + JSON.stringify(areaId) + '\n---\n\n## relationships\n\n| Person | Role |\n| --- | --- |\n';
+}
+
+function actionVersions(base, title) {
+  const added = base + '\n## TODO\n\n- [ ] ' + title + '\n';
+  const edited = added.replace('[ ]', '[/]') + '\n';
+  return [added, edited];
+}
+
+async function assertGtdSaves(vault, mode, path, requests, previous, versions) {
+  const noteHash = text => createHash('sha256').update(text).digest('hex');
+  assert.deepEqual(vault.changes.map(change => change.requestId), requests.map(request => request.requestId));
+  const operationIds = requests.map(({ requestId }) => {
+    const id = vault.operationId(requestId);
+    assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    assert.notEqual(id, requestId);
+    return id;
+  });
+  assert.equal(new Set(operationIds).size, operationIds.length);
+  assert.deepEqual(vault.commits.map(commit => commit.operationId), mode === 'legacy' ? operationIds : []);
+  assert.equal(await vault.logical(path), versions.at(-1));
+  for (const [index, operationId] of operationIds.entries()) {
+    const evidence = await vault.evidence(operationId, path);
+    assert.equal(evidence.hash, noteHash(versions.at(-1)));
+    assert.equal(evidence.receipt, 'saved_locally_pending_sync');
+    assert.equal(evidence.receiptHash, noteHash(versions[index]));
+    assert.equal(evidence.receiptPreviousHash, previous === null ? null : noteHash(previous));
+    previous = versions[index];
+  }
+}
+
+async function syncGtdCommands(t, mode) {
   const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
   for (const scenario of ['idle', 'held', 'scan starts after inventory']) await t.test(scenario, async subtest => {
     const areaId = 'Life/Areas/School.md';
-    const vault = await reviewSyncFixture(subtest, project, fixture().messages[0].url, { areaId });
+    const vault = await reviewSyncFixture(subtest, project, fixture().messages[0].url, { mode, areaId });
     const projectId = 'Life/Projects/Open the reading club.md';
     const create = { requestId: randomUUID(), area: { source: project.source, id: areaId },
       projectId, name: 'Open the reading club' };
     const held = scenario === 'held';
-    const pending = held ? project.id : projectId;
+    // Already-guarded inventory defers project creation, while actions can
+    // still reach the overlay on an existing project.
+    const createDeferred = mode === 'legacy' && held;
+    const pending = createDeferred ? project.id : projectId;
     if (held) await vault.holdScan();
     if (scenario === 'scan starts after inventory') {
       vault.hooks.beforeNoteChange = input => input.change.kind === 'create' ? vault.holdScan() : undefined;
     }
     assert.equal(await vault.gtd('requestProjectCreation', create), 'accepted');
     const add = { requestId: randomUUID(), target: { kind: 'project', source: project.source, id: pending },
-      text: 'Check the schedule', ...(held ? {} : { afterProject: create.requestId }) };
+      text: 'Check the schedule', ...(createDeferred ? {} : { afterProject: create.requestId }) };
     const edit = { requestId: randomUUID(), action: { addedBy: add.requestId }, status: 'in_progress' };
     assert.equal(await vault.gtd('addAction', add), 'accepted');
     assert.equal(await vault.gtd('changeAction', edit), 'accepted');
     await vault.drain();
-    assert.equal(await vault.gtd('mutationOutcome', { requestId: create.requestId }), held ? 'pending' : 'applied', vault.logs());
-    assert.equal(await vault.gtd('mutationOutcome', { requestId: edit.requestId }), 'applied', vault.logs());
-    assert.match(await vault.logical(pending), /- \[\/\] Check the schedule/);
-    const requests = held ? [add, edit] : [create, add, edit];
-    assert.deepEqual(vault.changes.map(change => change.requestId), requests.map(request => request.requestId));
-    const operationIds = requests.map(request => {
-      const id = vault.operationId(request.requestId);
-      assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
-      assert.notEqual(id, request.requestId);
-      return id;
-    });
-    assert.equal(new Set(operationIds).size, operationIds.length);
-    assert.deepEqual(vault.commits.map(commit => commit.operationId), scenario === 'idle' ? [] : operationIds);
-    if (held) {
+    assert.equal(await vault.gtd('mutationOutcome', { requestId: create.requestId }), createDeferred ? 'pending' : 'applied', vault.logs());
+    for (const { requestId } of [add, edit]) assert.equal(await vault.gtd('mutationOutcome', { requestId }), 'applied', vault.logs());
+    const created = newProjectText(areaId);
+    const base = createDeferred ? vault.note : created;
+    const [added, edited] = actionVersions(base, add.text);
+    if (createDeferred) {
+      await assertGtdSaves(vault, mode, pending, [add, edit], base, [added, edited]);
       assert.equal(await vault.canonical(), vault.note);
       await vault.releaseScan();
       await vault.scanAgain();
       vault.retry();
       await vault.drain();
       assert.equal(await vault.gtd('mutationOutcome', { requestId: create.requestId }), 'applied', vault.logs());
+      await vault.scanAgain();
+      assert.equal(await vault.canonical(pending), edited);
+      assert.equal(await vault.canonical(projectId), created);
     } else {
-      if (scenario !== 'idle') await assert.rejects(vault.canonical(pending), { code: 'ENOENT' });
-      assert.match(await vault.logical(pending), /^---\narea: "Life\/Areas\/School.md"/);
+      await assertGtdSaves(vault, mode, pending, [create, add, edit], null, [created, added, edited]);
+      if (mode === 'legacy' && scenario !== 'idle') {
+        await assert.rejects(vault.canonical(pending), { code: 'ENOENT' });
+        await vault.releaseScan();
+      }
+      if (mode === 'legacy') await vault.scanAgain();
+      assert.equal(await vault.canonical(pending), edited);
       assert.equal(await vault.gtd('addAction', add), 'accepted');
       await vault.drain();
       assert.equal(vault.changes.length, 3);
     }
   });
-});
+}
+
+async function syncApprovedGtdCommands(t, mode) {
+  const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
+  const f = fixture();
+  const vault = await reviewSyncFixture(t, project, f.messages[0].url, { mode, areaId: area.id });
+  const cc = ['coordinator@example.org'];
+  const envelope = { mode: 'explicit_cc', from: 'organizer@example.org', to: [f.outcomes.sender], cc };
+  const receipt = f.original('Mdraft');
+  f.extra.prepareReplyDraft = () => ({ state: 'ready', envelope, proof: digest(envelope) });
+  f.extra.saveReplyDraft = input => {
+    f.operations.push(['saveReplyDraft', input]);
+    f.messages.push({ ...receipt, text: draft.body });
+    return 'accepted';
+  };
+  f.extra.inspectReplyDraft = () => ({ state: 'confirmed', draft: { emailId: 'Mdraft', threadId: 'T1', url: receipt.url } });
+  const methods = ['requestProjectCreation', 'addAction', 'changeAction'];
+  const requests = [];
+  for (const method of methods) f.extra[method] = async (input, signal) => {
+    assert.equal(await vault.gtd(method, input, signal), 'accepted');
+    requests.push(input);
+    return 'accepted';
+  };
+  f.extra.mutationOutcome = (input, signal) => vault.gtd('mutationOutcome', input, signal);
+  const title = 'Check the schedule';
+  const source = await f.review.readMail(target);
+  const rows = await f.review.prepare(target, source, card([create, {
+    type: 'action', title, target: project, archiveAfterGtd: 'applied',
+  }, { ...draft, cc, archiveAfterGtd: 'applied' }]));
+  assert.ok(rows.every(row => row.available));
+  const approval = randomUUID();
+  let progress;
+  const run = () => f.review.execute(target, source, rows, new AbortController().signal, undefined, undefined, undefined,
+    { approval, resume: progress, checkpoint: next => { progress = structuredClone(next); } });
+  if (mode === 'direct') await vault.holdScan();
+  assert.deepEqual(await run(), { retry: true });
+  assert.deepEqual(operationNames(f), ['saveReplyDraft']);
+  assert.equal(requests.length, 3);
+  const [projectRequest, add, edit] = requests;
+  assert.equal(projectRequest.projectId, create.expectedId);
+  assert.equal(add.afterProject, projectRequest.requestId);
+  assert.equal(edit.action.addedBy, add.requestId);
+
+  const created = newProjectText(area.id);
+  const [added, edited] = actionVersions(created, title);
+  const beforeEdit = Promise.withResolvers(), releaseEdit = Promise.withResolvers();
+  vault.hooks.beforeNoteChange = async input => {
+    if (mode === 'legacy' && input.requestId === projectRequest.requestId) await vault.holdScan();
+    if (input.requestId === edit.requestId) {
+      beforeEdit.resolve();
+      await releaseEdit.promise;
+    }
+  };
+  const draining = vault.drain();
+  try {
+    await Promise.race([beforeEdit.promise, draining.then(() => assert.fail('The edit never reached Obsidian'))]);
+    for (const { requestId } of [projectRequest, add]) assert.equal(await vault.gtd('mutationOutcome', { requestId }), 'applied');
+    assert.equal(await vault.gtd('mutationOutcome', { requestId: edit.requestId }), 'pending');
+    assert.equal(await vault.logical(create.expectedId), added);
+    assert.deepEqual(await run(), { retry: true });
+    assert.deepEqual(operationNames(f), ['saveReplyDraft']);
+  } finally {
+    releaseEdit.resolve();
+    await draining;
+  }
+  assert.equal(await vault.gtd('mutationOutcome', { requestId: edit.requestId }), 'applied');
+  await assertGtdSaves(vault, mode, create.expectedId, requests, null, [created, added, edited]);
+  if (mode === 'legacy') await assert.rejects(vault.canonical(create.expectedId), { code: 'ENOENT' });
+  else assert.equal(await vault.canonical(create.expectedId), edited);
+  assert.equal((await run()).result.archiveState, 'confirmed');
+  assert.deepEqual(operationNames(f), ['saveReplyDraft', 'archive']);
+  assert.equal(requests.length, 3);
+}
 
 test('an uncertain project save can finish by exact link read-back', async t => {
   const { f, view, publish, submit, until } = await customReview(t);
