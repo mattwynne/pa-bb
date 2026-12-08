@@ -5,7 +5,7 @@ import type { FieldAttempt } from './cohort-checkpoint.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
 type Values = { project: ProjectValues; area: AreaValues; person: PersonValues; context: ContextValues };
-export type ProjectDelivery = { before: ProjectValues; after: ProjectValues; destination: string };
+export type ProjectDelivery = { before: ProjectValues; after: ProjectValues; destination: string; companion?: true };
 export type ProjectReview = { id: string; command: ProjectCommand; hash: string; effect: ProjectDelivery; expires: number };
 export type Creation = { operation: string; id: string; path: string; hash: string; text: string;
   state: 'pending' | 'applied' | 'refused' };

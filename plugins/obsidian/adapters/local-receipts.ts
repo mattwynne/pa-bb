@@ -22,6 +22,7 @@ const record = z.discriminatedUnion('kind', [
     outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']) }).strict(),
   z.object({ ...base, kind: z.literal('move'), destination: base.path,
     directory: z.literal(true).optional(),
+    expectedTree: hash.optional(),
     // Written by the retired managed-worker folder delivery; kept readable, never written.
     folderDelivery: z.unknown().optional(),
     tree: z.object({ from: base.path, to: base.path, inode: identity, fingerprint: hash }).strict().optional(), outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']) }).strict(),

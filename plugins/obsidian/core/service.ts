@@ -970,6 +970,14 @@ export class Obsidian {
     }
   }
 
+  async projectMoveEvidence(input: Parameters<NonNullable<VaultFiles['projectMoveEvidence']>>[0], signal?: AbortSignal) {
+    const { revision } = await this.source(input.vaultId, { signal });
+    if (!this.files.projectMoveEvidence) throw new VaultError('desktop_setup');
+    const value = await this.files.projectMoveEvidence(input, revision, signal);
+    this.check(input.vaultId, revision);
+    return value;
+  }
+
   async movePath(input: Omit<PathMove, 'operationId'> & { operationId?: string }, signal?: AbortSignal, localReplay?: { revision: number }) {
     const { revision } = await this.source(input.vaultId);
     if (localReplay && localReplay.revision !== revision) throw new VaultError('uncertain');
@@ -990,7 +998,7 @@ export class Obsidian {
     this.check(input.vaultId, revision);
     if (!old) {
       if (input.includeLocalExpectedHash || !receipt) return receipt;
-      const { localExpectedHash, ...result } = receipt;
+      const { localExpectedHash, localExpectedTree, ...result } = receipt;
       return result;
     }
     const outcome = old.refused ? 'not_moved' : receipt?.outcome ?? 'uncertain';

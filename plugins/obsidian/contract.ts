@@ -35,10 +35,12 @@ export const noteChange = z.discriminatedUnion('kind', [
 ]);
 export const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']);
 const outcome = z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']);
-const moveInput = noteInput.extend({
-  destination: consumerFolder, operationId, expectedHash: hash.optional(),
+const moveStep = noteInput.pick({ path: true }).extend({
+  destination: consumerFolder,
   kind: z.enum(['note', 'folder']),
 });
+const moveInput = vault.extend({ ...moveStep.shape, operationId, expectedHash: hash.optional() });
+const checkedMoveInput = moveInput.extend({ expectedTree: hash.optional() });
 const moveOutput = moveInput.pick({ vaultId: true, path: true, destination: true, operationId: true }).extend({
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
 });
@@ -183,7 +185,11 @@ export const rpcContract = defineRpcContract({
     input: noteInput.extend({ expectedHash: hash.optional(), operationId: operationId.optional(), set: z.record(z.string().min(1).max(128), property).optional(), remove: fields.optional() }),
     output: z.object({ operationId, outcome }).strict(),
   },
-  movePath: { input: moveInput, output: moveOutput },
+  projectMoveEvidence: {
+    input: noteInput.extend({ steps: z.array(moveStep).max(2) }),
+    output: z.object({ revision: hash, noteHash: hash, noteIdentity: hash, current: hash, projected: z.array(hash).max(2) }).strict(),
+  },
+  movePath: { input: checkedMoveInput, output: moveOutput },
   replayLocalMutation: {
     input: z.discriminatedUnion('type', [
       ...ownedFieldPatch.options,
@@ -193,11 +199,13 @@ export const rpcContract = defineRpcContract({
       moveLinkInput.safeExtend({ type: z.literal('move_link') }),
       editDatedLinksInput.safeExtend({ type: z.literal('edit_dated_links') }),
       moveInput.extend({ type: z.literal('move'), kind: z.literal('note'), expectedHash: hash }),
+      checkedMoveInput.extend({ type: z.literal('checked_move'), expectedTree: hash }),
     ]),
     output: z.union([sectionResult, moveOutput]),
   },
   moveReceipt: { input: vault.extend({ operationId, includeLocalExpectedHash: z.literal(true).optional() }), output: moveOutput.extend({
     localExpectedHash: hash.optional(),
+    localExpectedTree: hash.optional(),
     legacy: z.object({ paired: z.boolean(), expectedHash: hash.optional(), root: consumerFolder.optional(), outcome: z.enum(['moved_supported_links_updated','moved_links_partial','project_move_partial','not_moved','uncertain']) }).strict().optional(),
   }).nullable() },
   listChildren: {

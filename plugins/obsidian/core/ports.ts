@@ -44,7 +44,7 @@ export type DesktopLinkOperation =
 export type DesktopLinkResult = { kind: 'start' } | { kind: Exclude<DesktopLinkOperation['kind'], 'start'>; value: unknown };
 export type InventoryInput = { vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; tags?: boolean; text?: string };
 export type Inventory = { notes: { path: string; properties: Record<string, unknown>; malformed: boolean; tags?: string[]; match?: { line: number; text: string } }[]; folders: string[]; incomplete: boolean };
-export type PathMove = { vaultId: string; path: string; destination: string; operationId: string; expectedHash?: string; kind: 'note' | 'folder' };
+export type PathMove = { vaultId: string; path: string; destination: string; operationId: string; expectedHash?: string; expectedTree?: string; kind: 'note' | 'folder' };
 export type PathMoveReceipt = Pick<PathMove, 'vaultId' | 'path' | 'destination' | 'operationId'> & {
   outcome: 'moved_locally_pending_sync' | 'not_moved' | 'uncertain';
 };
@@ -74,8 +74,15 @@ export interface VaultFiles {
   desktop?(vaultId: string, revision: number, operation: DesktopLinkOperation, signal?: AbortSignal): Promise<unknown>;
   vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace, catalog?: Promise<Catalog>): Promise<Inventory>;
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
+  projectMoveEvidence?(input: Pick<PathMove, 'vaultId' | 'path'> & {
+    steps: Array<Pick<PathMove, 'path' | 'destination' | 'kind'>>;
+  }, revision: number, signal?: AbortSignal): Promise<{
+    revision: string; noteHash: string; noteIdentity: string; current: string; projected: string[];
+  }>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
-  moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & { localExpectedHash?: string }) | null>;
+  moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {
+    localExpectedHash?: string; localExpectedTree?: string;
+  }) | null>;
   configure(configuration: Configuration): Promise<void>;
   children?(vaultId: string, revision: number, folder: string): Promise<{ entries: Array<{ name: string; kind: 'directory' | 'markdown' }>; incomplete: boolean }>;
   vaultRoots(vaultId: string, revision: number): Promise<{ roots: string[]; incomplete: boolean; warnings?: string[] }>;

@@ -98,8 +98,13 @@ export class FilesystemVault {
     return !await this.files.entry(root, row.tree.from) && !!folder?.isDirectory() && identity(folder, row.tree.inode);
   }
 
-  async movePath(input: PathMove, revision: number, run: (before: () => Promise<void>) => Promise<unknown>, signal?: AbortSignal): Promise<PathMoveReceipt> {
-    const { vaultId, path, destination, operationId, expectedHash, kind } = input;
+  projectMoveTree(root: Awaited<ReturnType<FilesystemVault['desktopRoot']>>, signal?: AbortSignal) {
+    return this.files.projectMoveTree(root, signal);
+  }
+
+  async movePath(input: PathMove, revision: number, run: (before: () => Promise<void>) => Promise<unknown>, signal?: AbortSignal,
+    checkedTree?: () => Promise<string>): Promise<PathMoveReceipt> {
+    const { vaultId, path, destination, operationId, expectedHash, expectedTree, kind } = input;
     const folder = kind === 'folder';
     (folder ? validateRelativePath : validateNotePath)(destination);
     if (path === destination || (folder && (destination.startsWith(path + '/') || path.startsWith(destination + '/')))) throw new VaultError('invalid_path');
@@ -113,6 +118,7 @@ export class FilesystemVault {
             kind: 'move' as const, mirrorId: vaultId, path, destination, operationId,
             hash: expectedHash ?? digest(''), root: rootIdentity, inode: fileIdentity(source ?? rootIdentity),
             at: new Date().toISOString(), birthtime: source?.birthtimeMs, publication: 'desktop' as const, ...(folder ? { directory: true as const } : {}),
+            ...(expectedTree && { expectedTree }),
           };
           const verify = async () => {
             await check();
@@ -127,7 +133,12 @@ export class FilesystemVault {
           };
           await verify();
           await begin({ ...base, outcome: 'uncertain' });
-          const applied = await run(async () => { await verify(); dispatch(); committed(); });
+          const applied = await run(async () => {
+            if (expectedTree && await checkedTree?.() !== expectedTree) throw new VaultError('conflict');
+            await verify();
+            dispatch();
+            committed();
+          });
           if (applied === false) return { ...base, outcome: 'not_moved' };
           if (!await this.moved(root, { ...base, outcome: 'uncertain' })) throw new VaultError('uncertain');
           await this.files.syncParent(root, path);
@@ -145,7 +156,9 @@ export class FilesystemVault {
     }
   }
 
-  async moveReceipt(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & { localExpectedHash: string }) | null> {
+  async moveReceipt(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {
+    localExpectedHash: string; localExpectedTree?: string;
+  }) | null> {
     return this.ledger.run(async () => {
       const entry = this.ledger.get(operationId);
       if (!entry || entry.row.kind !== 'move' || entry.row.mirrorId !== vaultId) return null;
@@ -158,7 +171,8 @@ export class FilesystemVault {
             current = { ...current, outcome: 'uncertain' };
         } catch { current = { ...current, outcome: 'uncertain' }; }
       }
-      return { vaultId, path: current.path, destination: current.destination, operationId, outcome: current.outcome, localExpectedHash: current.hash };
+      return { vaultId, path: current.path, destination: current.destination, operationId, outcome: current.outcome, localExpectedHash: current.hash,
+        ...(current.expectedTree && { localExpectedTree: current.expectedTree }) };
     });
   }
 

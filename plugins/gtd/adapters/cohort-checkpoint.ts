@@ -28,13 +28,28 @@ export type Attempt = { operationId: string; expectedHash: string } & (
   { delivery: 'project_fields'; savedHash: string; patch: Extract<FieldWrite, { type: 'project_fields' }>; projected: ProjectValues } |
   { delivery: 'links'; input: LinkWrite; projection?: { hash: string; sections: CorrespondenceSections } }
 );
+export type CheckedMoveAttempt = { operationId: string; revision: string };
+export type PairedMove = {
+  destination: string;
+  operationId: string;
+  expectedHash: string;
+  paired: {
+    original: string;
+    afterNote: string;
+    afterFolder: string;
+    noteRevision: string;
+    noteIdentity: string;
+    noteConfirmed?: true;
+    folder?: CheckedMoveAttempt;
+  };
+};
 export type State = {
   path: string;
   baseline?: Baseline;
   observation: number;
   heldHash?: string;
   attempt?: Attempt;
-  move?: { operationId: string; expectedHash: string; destination?: string };
+  move?: PairedMove | { operationId: string; expectedHash: string; destination?: string; paired?: undefined };
   aliases?: string[];
   roles?: Role[];
   roleTable?: string;

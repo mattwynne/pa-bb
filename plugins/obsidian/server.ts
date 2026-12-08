@@ -271,7 +271,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       }), context);
     },
     writeProperties(input, context) { return evidence(() => service.writeProperties(input, context.experimental_signal), context); },
+    projectMoveEvidence(input, context) {
+      gtdOnly(context);
+      return evidence(() => service.projectMoveEvidence(input, context.experimental_signal), context);
+    },
     movePath(input, context) {
+      if (input.expectedTree) gtdOnly(context);
       return evidence(() => oneDelivery(input.operationId, () => service.movePath(input, context.experimental_signal)), context);
     },
     replayLocalMutation(input, context) {
@@ -293,7 +298,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           case 'add_link': return service.addSectionLink(input, signal, { revision });
           case 'move_link': return service.moveSectionLink(input, signal, { revision });
           case 'edit_dated_links': return service.editDatedSectionLinks(input, signal, { revision });
-          case 'move': {
+          case 'move':
+          case 'checked_move': {
             const { type: _, ...move } = input;
             return service.movePath(move, signal, { revision });
           }

@@ -15,6 +15,7 @@ import { MAX_NOTE_BYTES, VaultError, usesGuardedFiles } from '../core/ports.ts';
 import type { DesktopStatus, MirrorCatalog, VaultFiles, Diagnose, Catalog, Configuration, DesktopLinkOperation, InventoryInput, Inventory, NoteParser, PathMove, OrphanAction } from '../core/ports.ts';
 import { validateRelativePath, validateNotePath } from './local-notes.ts';
 import { MarkdownNotes } from './markdown-notes.ts';
+import { projectMoveEvidence, type MoveStep } from './project-move-evidence.ts';
 
 const local = z.object({ available: z.boolean(), writeAccess: z.enum(['ready', 'guarded', 'read_only', 'unavailable']).optional(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict();
 const filesystemMode = z.enum(['ready', 'legacy_pending', 'legacy_conflict', 'read_only', 'guarded', 'unavailable']);
@@ -525,10 +526,22 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return filesystem.desktopCommit(input, before => run(operation, before), signal);
   }
 
+  async projectMoveEvidence(input: { vaultId: string; path: string; steps: MoveStep[] }, revision: number, signal?: AbortSignal) {
+    const { relative, root, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
+    const path = relative(input.path);
+    const steps = input.steps.map(step => ({ ...step, path: relative(step.path), destination: relative(step.destination) }));
+    const before = await filesystem.projectMoveTree(root, signal);
+    const proof = await projectMoveEvidence(before, path, steps, this.parser,
+      code => run({ kind: 'eval', code }));
+    if ((await filesystem.projectMoveTree(root, signal)).revision !== before.revision) throw new VaultError('conflict');
+    return proof;
+  }
+
   async movePath(input: PathMove, revision: number, signal?: AbortSignal) {
-    const { relative, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
+    const { relative, root, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
     const operation = { kind: 'move' as const, path: relative(input.path), destination: relative(input.destination) };
-    return filesystem.movePath(input, revision, before => run(operation, before), signal);
+    return filesystem.movePath(input, revision, before => run(operation, before), signal,
+      input.expectedTree ? async () => (await filesystem.projectMoveTree(root, signal)).revision : undefined);
   }
 
   async moveReceipt(vaultId: string, revision: number, operationId: string) {

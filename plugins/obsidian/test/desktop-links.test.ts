@@ -403,6 +403,8 @@ process.exitCode = result.status ?? 1;
     const dropped = new Map<string, object>();
     const replays: object[] = [];
     let holdCatalogFields = false;
+    let losePairedNoteReply = false;
+    const checkedMoves: Array<{ operationId: string; kind: string }> = [];
     const cohortHost = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: id }, sdk: {
       threads: { async list() { return []; } },
       plugins: { async callRpc({ pluginId, method, input }: any) {
@@ -410,6 +412,15 @@ process.exitCode = result.status ?? 1;
           return { status: 'ok', unread: 0, latestAt: null, sender: null };
         assert.equal(pluginId, 'obsidian');
         calls.push(method);
+        if (method === 'movePath' && input.expectedTree) {
+          checkedMoves.push(input);
+          const reply = await harness.behavior.callRpc(method, input, gtd);
+          if (input.kind === 'note' && losePairedNoteReply) {
+            losePairedNoteReply = false;
+            throw new Error('sentinel-private paired note reply');
+          }
+          return reply;
+        }
         if (method === 'writeNoteSection' || method === 'movePath' && !dropped.has(method) || method === 'addSectionLink' ||
             method === 'writeOwnedProjectFields' && holdCatalogFields) {
           const key = method === 'writeNoteSection' ? input.path + ':' + input.heading : method;
@@ -512,6 +523,78 @@ process.exitCode = result.status ?? 1;
       assert.match(await readFile(join(root, deferredPath), 'utf8'), /^defer-until: .*2099-04-05/m);
       const backlink = (await readFile(join(root, 'Referring note.md'), 'utf8')).trim();
       assert.equal((await tool('resolve_link', { path: 'Referring note.md', link: backlink })).target, deferredPath);
+
+      await Promise.all(['Malformed.md', 'Active/Support/Nested/Deep.md'].map(path => unlink(join(root, path))));
+      const support = deferredPath.slice(0, -3);
+      const done = 'Projects/Done/Paint the studio.md';
+      const doneSupport = done.slice(0, -3);
+      await mkdir(join(root, support, 'Nested'), { recursive: true });
+      await mkdir(join(root, 'Projects/Done'), { recursive: true });
+      await writeFile(join(root, support, 'Nested/Details.md'), `# Scope\n\n[[${deferredPath.slice(0, -3)}|Landing note]]\n`);
+      const supportLink = `Read [[${support}/Nested/Details#Scope|details]].\n\nKeep this paragraph.\n`;
+      const supportRef = join(root, 'Support reference.md');
+      await writeFile(supportRef, supportLink);
+      const landingFile = join(root, deferredPath);
+      await writeFile(landingFile, (await readFile(landingFile, 'utf8')).replace('Keep this paragraph.',
+        `Keep this paragraph.\n\n![[${support}/Nested/Details#Scope|project details]]`));
+      const lookup = { source: id, id: deferredPath };
+      const steps = [{ path: deferredPath, destination: done, kind: 'note' },
+        { path: support, destination: doneSupport, kind: 'folder' }];
+      await assert.rejects(harness.behavior.callRpc('projectMoveEvidence', { vaultId: id, path: deferredPath, steps }, caller), /Only GTD/);
+      const preview = () => harness.behavior.callRpc('projectMoveEvidence', { vaultId: id, path: deferredPath, steps }, gtd) as Promise<{ noteHash: string }>;
+      const collision = join(root, doneSupport.toUpperCase().replace('PROJECTS/DONE', 'Projects/Done'));
+      await mkdir(collision);
+      await assert.rejects(preview());
+      await rm(collision, { recursive: true });
+      const hidden = join(root, '.Hidden.md');
+      await writeFile(hidden, `[[${support}/Nested/Details]]\n`);
+      await assert.rejects(preview());
+      await unlink(hidden);
+      const dangling = join(root, 'Dangling.md');
+      await writeFile(dangling, `[[${doneSupport}/Nested/Details]]\n`);
+      await assert.rejects(preview());
+      await unlink(dangling);
+      const proof = await preview();
+      assert.equal((await cli('cohort', 'sync')).exitCode, 0);
+      const agent = async (name: string, input: object) => {
+        const reply = await behavior.callAgentTool(name, input);
+        assert.ok(typeof reply !== 'string');
+        return JSON.parse((reply.content[0] as { text: string }).text);
+      };
+      const plan = await agent('gtd_prepare_project_change', { ...lookup, status: 'done', expectedHash: proof.noteHash });
+      assert.equal(plan.state, 'prepared');
+      const apply = () => agent('gtd_apply_project_change', { planId: plan.planId });
+      losePairedNoteReply = true;
+      assert.equal((await apply()).state, 'pending');
+      assert.equal(await lstat(join(root, done)).then(file => file.isFile()), true);
+      assert.equal(await lstat(join(root, support)).then(file => file.isDirectory()), true);
+      assert.equal(checkedMoves.length, 1);
+      const resume = () => agent('gtd_check_project_change', { planId: plan.planId, finishLinks: true });
+      await writeFile(supportRef, supportLink.replace(support, 'Unrelated'));
+      assert.equal((await resume()).state, 'pending');
+      assert.equal(checkedMoves.length, 1);
+      await writeFile(supportRef, supportLink);
+      const checked = await resume();
+      assert.equal(checked.state, 'applied', JSON.stringify({
+        checkedMoves, calls: calls.slice(-20), logs: cohortHost.harness.inspection.logEntries.slice(-8),
+        provider: harness.inspection.logEntries.slice(-8),
+      }));
+      assert.deepEqual(checkedMoves.map(move => move.kind), ['note', 'folder']);
+      assert.notEqual(checkedMoves[0].operationId, checkedMoves[1].operationId);
+      assert.equal((await apply()).state, 'applied');
+      assert.equal(checkedMoves.length, 2);
+      await assert.rejects(lstat(join(root, support)), /ENOENT/);
+      const details = `${doneSupport}/Nested/Details.md`;
+      const referrer = await readFile(supportRef, 'utf8');
+      assert.match(referrer, /#Scope\|details\]\]/);
+      assert.match(referrer, /Keep this paragraph\./);
+      assert.equal((await tool('resolve_link', { path: 'Support reference.md', link: referrer.match(/\[\[.*?\]\]/)![0] })).target, details);
+      const landing = (await readFile(join(root, details), 'utf8')).match(/\[\[.*?\]\]/)![0];
+      assert.equal((await tool('resolve_link', { path: details, link: landing })).target, done);
+      const embedded = (await readFile(join(root, done), 'utf8')).match(/!\[\[([^\]]+\|project details)\]\]/)?.[1];
+      assert.ok(embedded);
+      assert.equal((await tool('resolve_link', { path: done, link: `[[${embedded}]]` })).target, details);
+
       const creation = await behavior.callRpc('createProject', { source: id, id: 'Areas/Studio.md',
         name: 'Build shelves', operationId: gtdOperationId.noteOperationId() });
       assert.deepEqual(creation, { state: 'created', id: 'Projects/Build shelves.md' });

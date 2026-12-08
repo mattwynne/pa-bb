@@ -238,6 +238,62 @@ export class LocalNotes {
     return { entries: entries.sort((a, b) => a.name.localeCompare(b.name, 'en')), incomplete };
   }
 
+  // A small, complete tree for the generated GTD move. Unlike Desktop
+  // inventory, this sees hidden paths and refuses unsupported entries.
+  async projectMoveTree(root: Awaited<ReturnType<LocalNotes['desktopRoot']>>, signal?: AbortSignal) {
+    const rows: Array<{ path: string; kind: 'folder' | 'file'; identity: string; hash?: string; text?: string }> = [];
+    const names = new Set<string>();
+    let bytes = 0;
+    const walk = async (directory: FileHandle, prefix: string, depth: number) => {
+      const dir = fdPath(directory.fd);
+      for await (const child of await opendir(dir)) {
+        signal?.throwIfAborted();
+        if (!prefix && child.name === '.obsidian' && child.isDirectory()) continue;
+        const raw = validateRelativePath(prefix + child.name);
+        const path = raw.normalize('NFC');
+        const key = path.toLocaleLowerCase('und');
+        if (depth > 16 || rows.length >= 128) throw new VaultError('capacity');
+        if (names.has(key) || child.name.startsWith('.') || isConflictCopy(child.name)) throw new VaultError('conflict');
+        names.add(key);
+        const entry = join(dir, child.name);
+        const stat = await lstat(entry, { bigint: true });
+        const physical = [stat.dev, stat.ino, stat.birthtimeNs].join(':');
+        if (stat.isDirectory()) {
+          const handle = await open(entry, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+          try {
+            const pinned = await handle.stat({ bigint: true });
+            if (pinned.dev !== stat.dev || pinned.ino !== stat.ino) throw new VaultError('conflict');
+            rows.push({ path, kind: 'folder', identity: physical });
+            await walk(handle, raw + '/', depth + 1);
+          } finally { await handle.close(); }
+        } else {
+          const markdown = path.endsWith('.md');
+          if (!stat.isFile() || stat.nlink !== 1n ||
+              (!markdown && !/\.(png|jpe?g|gif|webp|pdf|mp3|wav|mp4)$/i.test(path))) throw new VaultError('unsupported');
+          bytes += Number(stat.size);
+          if (bytes > 4 * MAX_NOTE_BYTES) throw new VaultError('capacity');
+          const note = markdown ? await this.readAt(entry) : await this.readBytesAt(entry);
+          if (BigInt(note.info.dev) !== stat.dev || BigInt(note.info.ino) !== stat.ino) throw new VaultError('conflict');
+          rows.push({ path, kind: 'file', identity: physical, hash: note.hash,
+            ...('text' in note && { text: note.text }) });
+        }
+      }
+    };
+    const handle = await open(root.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const stat = await handle.stat({ bigint: true });
+      if (stat.dev !== root.dev || stat.ino !== root.ino) throw new VaultError('source_unavailable');
+      const settings = await lstat(join(fdPath(handle.fd), '.obsidian'), { bigint: true });
+      if (!settings.isDirectory() || settings.dev !== root.settingsDev || settings.ino !== root.settingsIno)
+        throw new VaultError('source_unavailable');
+      await walk(handle, '', 0);
+    } finally { await handle.close(); }
+    rows.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    const revision = digest(JSON.stringify([[root.dev, root.ino, root.settingsDev, root.settingsIno].join(':'),
+      rows.map(({ path, kind, identity, hash }) => [path, kind, identity, hash])]));
+    return { revision, rows };
+  }
+
   async vaultRoots(root: string) {
     const roots: string[] = [];
     const started = Date.now();

@@ -75,10 +75,17 @@ const evidence = noteEvidence.extend({
   receiptHash: hash.optional(), receiptPreviousHash: hash.nullable().optional(), section: z.string().max(16000).optional(), bio: z.string().max(4096).optional(),
 });
 const checkedMove = z.object({
-  vaultId: z.string(), path, destination: path, operationId: z.uuid(),
+  vaultId: z.string(), path: relativeFolder, destination: relativeFolder, operationId: z.uuid(),
   outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']),
   localExpectedHash: hash.optional(),
+  localExpectedTree: hash.optional(),
 });
+const moveEvidence = z.strictObject({ revision: hash, noteHash: hash, noteIdentity: hash, current: hash, projected: z.array(hash).max(2) });
+export type MoveStep = { path: string; destination: string; kind: 'note' | 'folder' };
+export const projectMoveSteps = (path: string, destination: string): [MoveStep, MoveStep] => [
+  { path, destination, kind: 'note' },
+  { path: path.slice(0, -3), destination: destination.slice(0, -3), kind: 'folder' },
+];
 
 export function sectionValues(text: string, contexts: ReadonlySet<string>): ActionValues[] {
   const lines = text.split(/\r?\n/u).filter(line => line.trim());
@@ -111,6 +118,7 @@ export function actionSection(actions: readonly ActionValues[], contexts: Readon
 const readMethods = new Set([
   'vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask', 'readSectionLinks',
   'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'previewOwnedFields', 'previewCorrespondencePatch', 'moveReceipt', 'actionSaveReceipt', 'readPerson', 'listChildren', 'gtdCohortIdentity', 'vaultDirectoryEvidence',
+  'projectMoveEvidence',
 ]);
 const noteWriteMethods = new Set([
   'applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
@@ -384,6 +392,18 @@ export function cohortVault(sdk: BbPluginApi['sdk'], manifest: CohortManifest, s
         vaultId: m.vaultId, path: from, destination,
         kind: 'note', operationId, expectedHash, ...(replay && { type: 'move' }),
       }, signal)),
+    async moveEvidence(path: string, steps: MoveStep[], signal: AbortSignal) {
+      const proof = moveEvidence.parse(await rpc('projectMoveEvidence', { vaultId: m.vaultId, path, steps }, signal));
+      if (proof.projected.length !== steps.length) throw new CohortHold('move');
+      return proof;
+    },
+    async checkedMove(step: MoveStep, operationId: string, expectedTree: string, signal: AbortSignal,
+      replay: boolean, expectedHash?: string) {
+      return checkedMove.parse(await rpc(replay ? 'replayLocalMutation' : 'movePath', {
+        vaultId: m.vaultId, ...step, operationId, expectedTree,
+        ...(expectedHash && { expectedHash }), ...(replay && { type: 'checked_move' }),
+      }, signal));
+    },
     async moveReceipt(operationId: string, signal: AbortSignal) {
       return checkedMove.nullable().parse(await rpc('moveReceipt',
         { vaultId: m.vaultId, operationId, includeLocalExpectedHash: true }, signal));
