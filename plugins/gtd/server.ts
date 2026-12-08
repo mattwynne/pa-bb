@@ -2213,7 +2213,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const ownershipControl = (mode: 'activate' | 'release', apply: boolean) => cliCommand({
     summary: `${apply ? 'Apply' : 'Review'} checked Project TODO ownership ${mode === 'activate' ? 'activation' : 'release'}`,
     options: {
-      project: { type: 'string', required: true, repeatable: true, description: 'Exact Active Project note path. Repeat to review several.' },
+      project: { type: 'string', required: true, repeatable: true, description: 'Exact Project landing note path in any status. Repeat to review several.' },
       revision: { type: 'string', repeatable: true, description: 'Exact reviewRevision for each chosen path, in the same order' },
     },
     async run({ options }, context) {

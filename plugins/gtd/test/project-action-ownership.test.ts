@@ -825,6 +825,70 @@ id: project-${randomUUID()}
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /synthetic private|Move checkpoint/);
   });
 
+  await t.test('checked import accepts exact Project landing notes in every status', async () => {
+    folders.push(projectRoot + '/Someday', projectRoot + '/Completed');
+    const entries = [
+      ['Deferred/Due import.md', 'deferred'],
+      ['Someday/Someday import.md', 'someday'],
+      ['Done/Done import.md', 'done'],
+      ['Completed/Completed import.md', 'done'],
+    ] as const;
+    const keptLegacy = projectRoot + '/Deferred/Unowned import.md';
+    const support = projectRoot + '/Deferred/Due import/Support.md';
+    const area = 'Life/Areas/Fake Project.md';
+    const note = (date?: string) => `---
+id: project-${randomUUID()}
+${date ? 'defer-until: ' + date + '\n' : ''}status: active
+---
+
+## TODO
+
+- [ ] Keep import task
+`;
+    for (const [path, status] of entries)
+      notes.set(projectRoot + '/' + path, note(status === 'deferred' ? '2026-11-26' : undefined));
+    folders.push(projectRoot + '/Deferred/Due import');
+    for (const path of [keptLegacy, support, area]) notes.set(path, note(path === keptLegacy ? '2026-11-27' : undefined));
+
+    const select = (verb: string, path: string, revision?: string) => cli('ownership', verb, '--project', path,
+      ...(revision ? ['--revision', revision] : []));
+    assert.equal((await select('preview', support)).state, 'held');
+    assert.equal((await select('preview', area)).state, 'held');
+    const imported = [];
+    for (const [relative, status] of entries) {
+      const path = projectRoot + '/' + relative;
+      const reviewed = await select('preview', path);
+      assert.equal(reviewed.state, 'reviewed', JSON.stringify(reviewed));
+      const owned = await select('activate', path, reviewed.reviewRevision);
+      assert.equal(owned.state, 'owned');
+      const listed = await cli('projects', '--status', status, '--json');
+      assert.equal(listed.projects.find((project: { id: string }) => project.id === path)?.status, status);
+      imported.push(owned);
+    }
+
+    const prior = imported[0];
+    const actionId = db.prepare('SELECT id FROM gtd_production_action_rows WHERE owner_id = ?').pluck().get(prior.generation);
+    assert.ok(actionId);
+    await host.harness.behavior.setSettings({ automaticReactivation: true });
+    reactivationTime = Date.parse('2026-11-26T20:00:00Z');
+    await host.harness.behavior.runSchedule('project-reactivation');
+    const active = projectRoot + '/Active/Due import.md';
+    const moved = await select('status', active);
+    assert.equal(moved.generation, prior.generation);
+    assert.equal(moved.projectId, prior.projectId);
+    assert.equal(db.prepare('SELECT id FROM gtd_production_action_rows WHERE owner_id = ?').pluck().get(prior.generation), actionId);
+    assert.equal(notes.has(prior.path), false);
+    assert.equal(notes.has(active.slice(0, -3) + '/Support.md'), true);
+    assert.doesNotMatch(notes.get(active)!, /defer-until:/);
+    const listed = await cli('projects', '--status', 'active', '--json');
+    assert.equal(listed.projects.find((project: { id: string }) => project.id === active)?.status, 'active');
+    assert.match(notes.get(keptLegacy)!, /defer-until: 2026-11-27/);
+    assert.equal((await select('status', keptLegacy)).reason, 'binding');
+    assert.equal((await cli('actions', 'list', '--kind', 'project', '--source', source, '--id', keptLegacy, '--json')).version,
+      sha(notes.get(keptLegacy)!));
+    await host.harness.behavior.setSettings({ automaticReactivation: false });
+  });
+
   await t.test('sectioned and absent TODOs deliver changes under checked ownership', async t => {
     const sectioned = { ...selected, id: projectRoot + '/Active/Sectioned.md' };
     const absent = { ...selected, id: projectRoot + '/Absent.md' };

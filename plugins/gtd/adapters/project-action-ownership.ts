@@ -293,7 +293,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       await rpc('gtdOwnershipEvidence', { vaultId: source, root, path }, signal));
   async function inspect(selected: Selected, evidence: Inventory, path: string, signal: AbortSignal): Promise<Review> {
     const project = projectFromNote(evidence.projectRoot, path);
-    if (path !== path.normalize('NFC') || !project || project === 'invalid' || project.status !== 'active')
+    if (path !== path.normalize('NFC') || !project || project === 'invalid')
       throw new Hold('binding');
     const { projectId, revision: identityRevision } = identity(evidence, path);
     const target = { ...selected, path };
