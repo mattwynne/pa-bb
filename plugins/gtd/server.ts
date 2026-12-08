@@ -2182,11 +2182,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           const result = await withPreviewScope(context.signal, true, 300_000,
             ({ selected, scope, backend, checkScope, directoryEvidence, signal }) =>
               previewIdentities(bb.sdk, scope, backend, db, review, checkScope, directoryEvidence,
+                () => mutationQueue.cutoverEvidence(selected.key, scope.vaultId),
                 offset => historyAreas(flowScope(selected.config), offset), signal));
           if (result.state === 'held') bb.log.warn(`GTD identity_preview ${result.stage} held ${result.category}`);
           const summary = result.state === 'held'
             ? `Identity review held at ${result.stage} (${result.category}). Use --json for private findings.`
-            : `Reviewed ${result.rows.length} identity candidates with ${result.rows.filter(row => row.holds.length).length} held rows and ${result.findings.length} findings. Use --json for the private report.`;
+            : `Reviewed ${result.rows.length} rows with ${result.identityCandidates} identity candidates, ${result.rows.filter(row => row.holds.length).length} held rows and ${result.findings.length} findings. Use --json for the private report.`;
           return { exitCode: result.state === 'held' ? 2 : 0, stdout: options.json ? JSON.stringify(result) : summary };
         } catch (error) {
           const safe = safeError(error, context.signal);

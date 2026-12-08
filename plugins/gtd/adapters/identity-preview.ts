@@ -50,7 +50,11 @@ type Row = {
   properties: Record<string, unknown>;
   holds: string[];
 };
-type Finding = { reason: string; path?: string };
+type Finding = { reason: string; path?: string; threadId?: string; kind?: 'project' | 'area'; id?: string };
+type LegacyQueue = { pending: number; unresolved: number };
+const canonicalIdentity = (row: Row | undefined): row is Row & { kind: 'project' | 'area' } =>
+  !!row && row.target === 'landing_note' && (row.kind === 'project' || row.kind === 'area') &&
+  row.noteRevision !== null && !row.holds.length;
 class ScanHold extends Error {
   constructor(readonly finding: Finding) { super(finding.reason); }
 }
@@ -62,6 +66,7 @@ export async function previewIdentities(
   sdk: BbPluginApi['sdk'], scope: ShadowScope, backend: ObsidianBackend,
   db: Parameters<typeof reserveReviewIds>[0], review: Review, checkScope: () => Promise<void>,
   checkDirectory: () => Promise<{ fingerprint: string; legacyPending: boolean } | null>,
+  readLegacyQueue: () => LegacyQueue,
   readHistory: (offset: number) => { scope: string; areas: Area[]; nextOffset: number | null },
   signal: AbortSignal,
 ) {
@@ -74,7 +79,19 @@ export async function previewIdentities(
   let directoryFingerprint: string | undefined;
   const checkedNotes = new Set<string>();
   const diagnostics = new Set<string>();
+  const noteFailures: Finding[] = [];
   const findings: Finding[] = [];
+  const providerPendingObservations: { before: boolean | null; after: boolean | null } = { before: null, after: null };
+  const legacyBefore = readLegacyQueue();
+  const pendingEvidence = () => {
+    const after = readLegacyQueue();
+    const providerPending = providerPendingObservations.before === true || providerPendingObservations.after === true;
+    const pendingFindings: Finding[] = [];
+    if (providerPending) pendingFindings.push({ reason: 'provider_legacy_pending' });
+    if (legacyBefore.pending || after.pending) pendingFindings.push({ reason: 'gtd_legacy_pending' });
+    if (legacyBefore.unresolved || after.unresolved) pendingFindings.push({ reason: 'gtd_legacy_unresolved' });
+    return { pendingFindings, legacy: { before: legacyBefore, after }, providerPending, providerPendingObservations };
+  };
   // Conflict-checked hashes pin current note evidence. They do not identify
   // the file that previously occupied the path, even when its bytes match.
   const evidence = async (path: string) => {
@@ -95,6 +112,7 @@ export async function previewIdentities(
     const directory = await checkDirectory();
     requireEvidence(directory, 'physical_scope_unverified');
     directoryFingerprint = directory.fingerprint;
+    providerPendingObservations.before = directory.legacyPending;
     const watch = () => backend.inventoryRevision(signal).catch(() => { signal.throwIfAborted(); return null; });
     const watchRevision = await watch();
     stage = 'inventory';
@@ -136,26 +154,51 @@ export async function previewIdentities(
       if (posix.dirname(path) === areasRoot && !areaNotes.has(path + '.md')) add(path + '/', 'area', 'folder_only');
     }
 
-    const choice = review.areaChoice;
-    const choiceProject = choice && rows.get(choice.projectPath);
-    const choiceMatches = !!choice && choiceProject?.kind === 'project' &&
-      isDeepStrictEqual(choiceProject.properties.area, choice.expectedDeclaration) && areaNotes.has(choice.targetAreaPath);
-    const assignments = [...rows.values()].filter(row => row.kind === 'project').map(row => {
+    const addAreaTarget = (path: string) => {
+      if (path.endsWith('/')) add(path, 'area', 'folder_only',
+        posix.dirname(path.slice(0, -1)) === areasRoot ? [] : ['nested_target_review']);
+      else add(path, 'area', 'nested_target', ['nested_target_review']);
+    };
+    const declarations = [...rows.values()].filter(row => row.kind === 'project').map(row => {
       const raw = row.properties.area;
       const paths = [...new Set(resolveAreaDeclaration(resolve, raw, row.path))];
       const unassigned = raw === undefined || raw === null || (Array.isArray(raw) && !raw.length);
       const members = unassigned ? [] : (Array.isArray(raw) ? raw : [raw]).slice(0, 8).map(value => {
         const currentPath = resolve(value, row.path) ?? null;
-        if (currentPath) add(currentPath, 'area', currentPath.endsWith('/') ? 'folder_only' : 'nested_target');
+        if (currentPath) addAreaTarget(currentPath);
         return { value, currentPath };
       });
-      const state = paths.length ? 'resolved' : unassigned ? 'unassigned'
-        : members.some(member => member.currentPath) ? 'partial' : 'unresolved';
-      if (state === 'partial' || state === 'unresolved') findings.push({ reason: 'unresolved_area_assignment', path: row.path });
-      return { projectPath: row.path, raw, paths, state, members,
+      return { projectPath: row.path, raw, paths, unassigned, members,
         ...(Array.isArray(raw) && raw.length > members.length && { memberLimitExceeded: true }) };
     });
-    if (choiceMatches) add(choice.targetAreaPath, 'area', 'nested_target');
+
+    const readReferences = async () => {
+      const { refs, warnings } = await readThreadReferences(sdk, vaultId, signal);
+      warnings.forEach(warning => diagnostics.add(warning));
+      requireEvidence(!warnings.length, 'partial_thread_references');
+      requireEvidence(Buffer.byteLength(JSON.stringify(refs)) <= evidenceLimit, 'reference_limit');
+      const threads = refs.sort((a, b) => order(a.threadId, b.threadId) || order(a.kind, b.kind));
+      let offset = 0;
+      const history = readHistory(offset);
+      const areas = [...history.areas];
+      let cursor = history.nextOffset;
+      while (cursor !== null) {
+        requireEvidence(cursor > offset && cursor < 1000, 'partial_history');
+        offset = cursor;
+        const page = readHistory(offset);
+        requireEvidence(page.scope === history.scope, 'history_scope_changed');
+        areas.push(...page.areas);
+        cursor = page.nextOffset;
+      }
+      requireEvidence(new Set(areas.map(row => row.id)).size === areas.length, 'history_changed');
+      return { threads, history: { scope: history.scope, areas: areas.sort((a, b) => order(a.id, b.id)) } };
+    };
+    stage = 'references';
+    const references = await readReferences();
+    for (const { id } of [...references.threads.filter(ref => ref.kind === 'area'), ...references.history.areas]) {
+      if (areaNotes.has(id) || (id.endsWith('/') && areaFolders.has(id.slice(0, -1)))) addAreaTarget(id);
+    }
+    stage = 'inventory';
     candidates = rows.size;
     requireEvidence(candidates <= noteLimit, 'candidate_limit');
 
@@ -196,7 +239,7 @@ export async function previewIdentities(
         }));
         failures.push(...errors.flatMap(error => error ? [error] : []));
       }
-      findings.push(...failures);
+      noteFailures.push(...failures);
       return failures.length === 0;
     };
     stage = 'notes';
@@ -214,59 +257,40 @@ export async function previewIdentities(
       if (typeof id === 'string' && (owners.get(id) ?? 0) > 1) row.holds.push('duplicate_declared_identity');
       if (row.target === 'folder_only') row.holds.push('folder_binding_unverified');
     }
-    const target = choiceMatches ? rows.get(choice.targetAreaPath) : undefined;
-    const areaChoice = choice && { ...choice, outcome: target && !target.holds.length && !choiceProject!.holds.length
-      ? 'preview_only' as const : 'refused_stale_or_unverified' as const };
-    if (areaChoice?.outcome === 'refused_stale_or_unverified') findings.push({ reason: 'area_choice_refused', path: choice?.projectPath });
-
-    const readReferences = async () => {
-      const { refs, warnings } = await readThreadReferences(sdk, vaultId, signal);
-      warnings.forEach(warning => diagnostics.add(warning));
-      requireEvidence(!warnings.length, 'partial_thread_references');
-      requireEvidence(Buffer.byteLength(JSON.stringify(refs)) <= evidenceLimit, 'reference_limit');
-      const threads = refs.sort((a, b) => order(a.threadId, b.threadId) || order(a.kind, b.kind));
-      let offset = 0;
-      const history = readHistory(offset);
-      const areas = [...history.areas];
-      let cursor = history.nextOffset;
-      while (cursor !== null) {
-        requireEvidence(cursor > offset && cursor < 1000, 'partial_history');
-        offset = cursor;
-        const page = readHistory(offset);
-        requireEvidence(page.scope === history.scope, 'history_scope_changed');
-        areas.push(...page.areas);
-        cursor = page.nextOffset;
-      }
-      requireEvidence(new Set(areas.map(row => row.id)).size === areas.length, 'history_changed');
-      return { threads, history: { scope: history.scope, areas: areas.sort((a, b) => order(a.id, b.id)) } };
-    };
-    stage = 'references';
-    const references = await readReferences();
     const moves = async () => {
       const results = [];
+      const destinations = new Map<string, number>();
       for (const hint of [...review.moves].sort((a, b) => order(a.oldPath, b.oldPath) || order(a.kind, b.kind))) {
+        const source = hint.kind === 'project' ? projectFromNote(projectsRoot, hint.oldPath) : areaFromNote(areasRoot, hint.oldPath);
         let observed: z.output<typeof receipt> | undefined;
-        const oldProject = hint.kind === 'project' && within(hint.oldPath, projectsRoot) && projectFromNote(projectsRoot, hint.oldPath);
-        const inScope = hint.kind === 'project' ? oldProject && oldProject !== 'invalid' : within(hint.oldPath, areasRoot);
-        if (inScope) {
+        if (source && source !== 'invalid' && !physicallyAmbiguous(hint.oldPath)) {
           try {
             observed = receipt.safeParse(await vaultRpc(sdk, 'moveReceipt',
               { vaultId, operationId: hint.operationId, includeLocalExpectedHash: true }, signal)).data;
           } catch { signal.throwIfAborted(); }
         }
         const destination = observed && rows.get(observed.destination);
-        const proven = observed && destination && observed.vaultId === vaultId && observed.operationId === hint.operationId &&
+        const receiptHashes = [observed?.legacy?.expectedHash, observed?.localExpectedHash].filter(value => value !== undefined);
+        const proven = observed && canonicalIdentity(destination) && observed.vaultId === vaultId && observed.operationId === hint.operationId &&
           observed.path === hint.oldPath && observed.destination !== hint.oldPath && destination.kind === hint.kind &&
-          !destination.holds.length && !physicallyAmbiguous(hint.oldPath) &&
-          (observed.legacy?.expectedHash ?? observed.localExpectedHash) === hint.baselineHash &&
+          receiptHashes.length > 0 && receiptHashes.every(value => value === hint.baselineHash) &&
           destination.noteRevision === hint.baselineHash;
-        results.push({ ...hint, destinationPath: proven ? destination.path : null, lineage: proven ? 'verified_move' : 'unknown' });
+        const destinationPath = proven ? destination.path : null;
+        if (destinationPath) destinations.set(destinationPath, (destinations.get(destinationPath) ?? 0) + 1);
+        results.push({ ...hint, destinationPath });
       }
-      return results;
+      return results.map(move => {
+        if (!move.destinationPath) return { ...move, lineage: 'unknown' as const, hold: 'move_evidence_unverified' };
+        if (destinations.get(move.destinationPath)! > 1) {
+          return { ...move, conflictingDestinationPath: move.destinationPath, destinationPath: null,
+            lineage: 'unknown' as const, hold: 'move_destination_ambiguous' };
+        }
+        return { ...move, lineage: 'verified_move' as const };
+      });
     };
     const historyMoves = await moves();
     for (const move of historyMoves) {
-      if (!move.destinationPath) findings.push({ reason: 'move_evidence_unverified', path: move.oldPath });
+      if (move.lineage === 'unknown') findings.push({ reason: move.hold, path: move.oldPath });
     }
 
     stage = 'recheck';
@@ -279,47 +303,101 @@ export async function previewIdentities(
     requireEvidence(recheckedDirectory?.fingerprint === directory.fingerprint, 'physical_scope_changed');
     await checkScope();
     signal.throwIfAborted();
+    providerPendingObservations.after = recheckedDirectory.legacyPending;
 
     stage = 'report';
     const byOldPath = new Map(historyMoves.filter(move => move.destinationPath).map(move => [aliasKey(move.kind, move.oldPath), move]));
-    const currentIds = new Set(ordered.filter(row => !row.holds.length && (row.kind === 'project' || row.kind === 'area'))
-      .flatMap(row => typeof row.properties.id === 'string' ? [row.properties.id] : []));
+    const eligible = ordered.filter(canonicalIdentity);
+    const currentIds = new Map(eligible.flatMap(row => typeof row.properties.id === 'string' ? [[row.properties.id, row] as const] : []));
+    const assignments = declarations.map(({ unassigned, members, ...assignment }) => {
+      const observations = members.map(member => {
+        const current = member.currentPath && rows.get(member.currentPath);
+        if (current) return { ...member, ...(current.holds.length > 0 && { holds: current.holds }) };
+        if (isDeclaredIdentity('area', member.value)) {
+          const declared = currentIds.get(member.value);
+          if (declared) return { ...member, currentPath: declared.path, observedStableId: member.value };
+          if (owners.has(member.value)) return { ...member, holds: ['declared_identity_unverified'] };
+        }
+        return member;
+      });
+      const state = unassigned ? 'unassigned' :
+        observations.length > 0 && !assignment.memberLimitExceeded && observations.every(member => member.currentPath) ? 'resolved' :
+          observations.some(member => member.currentPath) ? 'partial' : 'unresolved';
+      if (state === 'partial' || state === 'unresolved') findings.push({ reason: 'unresolved_area_assignment', path: assignment.projectPath });
+      if (observations.some(member => 'holds' in member)) findings.push({ reason: 'held_area_assignment', path: assignment.projectPath });
+      return { ...assignment, state, members: observations };
+    });
+
+    const reviewAreaChoice = (choice: NonNullable<Review['areaChoice']>) => {
+      const project = rows.get(choice.projectPath);
+      const target = rows.get(choice.targetAreaPath);
+      if (canonicalIdentity(project) && project.kind === 'project' &&
+          isDeepStrictEqual(project.properties.area, choice.expectedDeclaration)) {
+        if (canonicalIdentity(target) && target.kind === 'area') return { ...choice, outcome: 'preview_only' as const };
+        if (areaNotes.has(choice.targetAreaPath) && areaFromNote(areasRoot, choice.targetAreaPath) === null) {
+          findings.push({ reason: 'area_choice_nested_target', path: choice.projectPath });
+          return { ...choice, outcome: 'held_nested_target' as const };
+        }
+      }
+      findings.push({ reason: 'area_choice_refused', path: choice.projectPath });
+      return { ...choice, outcome: 'refused_stale_or_unverified' as const };
+    };
+    const areaChoice = review.areaChoice && reviewAreaChoice(review.areaChoice);
+
     const reference = (kind: 'project' | 'area', id: string) => {
-      const current = rows.get(id);
+      const atPath = rows.get(id);
+      const declared = currentIds.get(id);
+      const current = atPath?.kind === kind ? atPath : declared?.kind === kind ? declared : null;
+      const supportPath = kind === 'project' && within(id, projectsRoot) && notes.has(id) ? id : null;
+      const holds = current?.holds ?? (supportPath ? ['unsupported_project_target'] :
+        isDeclaredIdentity(kind, id) && owners.has(id) ? ['declared_identity_unverified'] : []);
       const historical = byOldPath.get(aliasKey(kind, id));
-      return { currentPath: current?.kind === kind ? current.path : null,
-        observedStableId: currentIds.has(id) && id.startsWith(kind) ? id : null,
+      return { currentPath: current?.path ?? supportPath, ...(holds.length > 0 && { holds }),
+        observedStableId: declared?.kind === kind ? id : null,
         historicalMapping: historical ?? null, lineage: historical ? 'verified_move' : 'unknown' };
     };
+    const referenceFinding = (source: 'thread' | 'history', ref: ReturnType<typeof reference>) => {
+      if (ref.holds?.length) return `held_${source}_reference`;
+      if (!ref.currentPath && !ref.historicalMapping) return `unresolved_${source}_reference`;
+    };
+    const threads = references.threads.map(ref => {
+      const evidence = reference(ref.kind, ref.id);
+      const reason = referenceFinding('thread', evidence);
+      if (reason) findings.push({ reason, threadId: ref.threadId, kind: ref.kind, id: ref.id });
+      return { ...ref, ...evidence };
+    });
+    const areas = references.history.areas.map(area => {
+      const evidence = reference('area', area.id);
+      const reason = referenceFinding('history', evidence);
+      if (reason) findings.push({ reason, kind: 'area', id: area.id });
+      return { ...area, ...evidence };
+    });
     const inventory = { coverage: 'complete_visible' as const, revision: digest(first), watchRevision, noteCount: first.notes.length,
       folderCount: first.folders.length, unmappedNotePaths: first.notes.filter(note => !rows.has(note.path)).map(note => note.path) };
+    const { pendingFindings, ...pending } = pendingEvidence();
     const report = {
-      ...base, state: 'reviewed' as const, scope, inventory, directoryFingerprint: directory.fingerprint,
-      providerPending: directory.legacyPending || recheckedDirectory.legacyPending, checked: checkedNotes.size,
-      findings, assignments, areaChoice, historicalMoves: historyMoves,
+      ...base, state: 'reviewed' as const, scope, inventory, directoryFingerprint: directory.fingerprint, ...pending,
+      checked: checkedNotes.size, findings: [...findings, ...pendingFindings], assignments, areaChoice, historicalMoves: historyMoves,
       references: {
         bookmarks: 'actual_bookmarks_unavailable',
-        threads: references.threads.map(ref => ({ ...ref, ...reference(ref.kind, ref.id) })),
-        history: { scope: references.history.scope,
-          areas: references.history.areas.map(area => ({ ...area, ...reference('area', area.id) })) },
+        threads, history: { scope: references.history.scope, areas },
       },
     };
-    const reservations = ordered.flatMap(row => !row.holds.length && row.properties.id === undefined &&
-      (row.kind === 'project' || row.kind === 'area') ? [{ kind: row.kind, key: digest([row.path, row.noteRevision]) }] : []);
+    const reservations = eligible.filter(row => row.properties.id === undefined)
+      .map(row => ({ kind: row.kind, key: digest([row.path, row.noteRevision]) }));
     requireEvidence(Buffer.byteLength(JSON.stringify([report, ordered])) + reservations.length * 128 <= evidenceLimit, 'report_limit');
     const reserved = reserveReviewIds(db, digest(['identity-preview', scope, roots, directory.fingerprint]), reservations);
     let reservation = 0;
-    const manifest = { ...report, rows: ordered.map(({ properties, ...row }) => {
-      const declaredId = properties.id;
-      const observedStableId = !row.holds.length && typeof declaredId === 'string' && currentIds.has(declaredId) &&
-        (row.kind === 'project' || row.kind === 'area') ? declaredId : null;
-      const candidate = !row.holds.length && (row.kind === 'project' || row.kind === 'area') &&
-        declaredId === undefined ? reserved[reservation++] : null;
-      if (candidate && currentIds.has(candidate)) row.holds.push('reserved_id_already_declared');
-      return { ...row, aliases: properties.aliases, declaredId, observedStableId,
-        reservedId: row.holds.length ? null : candidate,
-        identity: row.holds.length ? 'held' : observedStableId ? 'observed' : candidate ? 'reserved' : 'provisional' };
-    }) };
+    const reviewedRows = ordered.map(row => {
+      const { properties: { id: declaredId, aliases }, ...evidence } = row;
+      const observedStableId = typeof declaredId === 'string' && currentIds.get(declaredId) === row ? declaredId : null;
+      const candidate = canonicalIdentity(row) && declaredId === undefined ? reserved[reservation++] : null;
+      const holds = candidate && owners.has(candidate) ? [...row.holds, 'reserved_id_already_declared'] : row.holds;
+      return { ...evidence, holds, aliases, declaredId, observedStableId, reservedId: holds.length ? null : candidate,
+        identity: holds.length ? 'held' : observedStableId ? 'observed' : candidate ? 'reserved' : 'provisional' };
+    });
+    const manifest = { ...report, rows: reviewedRows,
+      identityCandidates: reviewedRows.filter(row => row.identity === 'observed' || row.identity === 'reserved').length };
     return { ...manifest, revision: digest(manifest) };
   } catch (error) {
     const finding = error instanceof ScanHold ? error.finding : {
@@ -331,12 +409,13 @@ export async function previewIdentities(
       try {
         if ((await checkDirectory())?.fingerprint === directoryFingerprint) {
           await checkScope();
-          noteFindings = findings.filter(row => row.reason !== 'unresolved_area_assignment' && row.reason !== 'area_choice_refused');
+          noteFindings = noteFailures;
         }
       } catch { /* Keep only the aggregate failure when scope cannot be proven. */ }
     }
-    return { ...base, state: 'held' as const, stage, category: finding.reason, checked: checkedNotes.size, candidates,
-      findings: [{ reason: finding.reason }, ...noteFindings, ...[...diagnostics].sort(order).map(reason => ({ reason }))],
+    const { pendingFindings, ...pending } = pendingEvidence();
+    return { ...base, state: 'held' as const, stage, category: finding.reason, checked: checkedNotes.size, candidates, ...pending,
+      findings: [{ reason: finding.reason }, ...noteFindings, ...[...diagnostics].sort(order).map(reason => ({ reason })), ...pendingFindings],
       ...(finding.reason === 'candidate_limit' && { limit: noteLimit }) };
   }
 }

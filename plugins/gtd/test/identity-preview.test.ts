@@ -9,8 +9,11 @@ import { areaPath, digest, identityFixture, nestedPath, projectPath, syntheticDi
 
 const oldPath = projectPath(0);
 const operationId = '12345678-1234-4123-8123-123456789abc';
+const otherOperationId = '12345678-1234-4123-8123-123456789abd';
 const stableProject = 'project_00000000-0000-4000-8000-000000000001';
-const stableArea = 'area-00000000-0000-4000-8000-000000000002';
+const stableArea = 'area_00000000-0000-4000-8000-000000000002';
+const nestedId = 'area-00000000-0000-4000-8000-000000000003';
+const missingHistory = 'Sample/Domains/Previous/Area 8.md';
 
 async function fixture(t: TestContext) {
   const data = identityFixture();
@@ -19,12 +22,13 @@ async function fixture(t: TestContext) {
     incomplete: false, flipInventory: false, inventoryCalls: 0, conflict: false,
     beforeInventory: undefined as undefined | (() => Promise<void>),
     noteRead: undefined as undefined | ((path: string, read: number) => void),
-    receipt: null as Record<string, unknown> | null, directoryMissing: false, threadChange: false,
+    receipts: new Map<string, Record<string, unknown>>(), directoryMissing: false, threadChange: false,
+    providerPending: () => false,
   };
   const noteReads = new Map<string, number>();
-  const threads = [
-    { threadId: 'thr_identity_hidden', metadata: { project: { source: 'fixture', id: oldPath } } },
-    { threadId: 'thr_identity_archived', metadata: { area: { source: 'fixture', id: areaPath(8) } } },
+  const threads: { threadId: string; archived: boolean; metadata: Record<string, unknown> }[] = [
+    { threadId: 'thr_identity_hidden', archived: false, metadata: { project: { source: 'fixture', id: oldPath } } },
+    { threadId: 'thr_identity_archived', archived: true, metadata: { area: { source: 'fixture', id: areaPath(8) } } },
   ];
   let referenceReads = 0;
   const host = createFakePluginHost({ pluginId: 'gtd', settings: syntheticSettings, sdk: {
@@ -33,7 +37,8 @@ async function fixture(t: TestContext) {
       calls.push(method);
       if (method === 'vaultLocations') return syntheticLocations;
       assert.equal(input.vaultId, 'fixture');
-      if (method === 'vaultDirectoryEvidence') return controls.directoryMissing ? null : syntheticDirectory;
+      if (method === 'vaultDirectoryEvidence') return controls.directoryMissing ? null :
+        { ...syntheticDirectory, legacyPending: controls.providerPending() };
       if (method === 'inventoryRevision') return null;
       if (method === 'vaultInventory') {
         await controls.beforeInventory?.();
@@ -49,8 +54,7 @@ async function fixture(t: TestContext) {
       }
       if (method === 'moveReceipt') {
         assert.equal(input.includeLocalExpectedHash, true);
-        assert.equal(input.operationId, operationId);
-        return controls.receipt;
+        return controls.receipts.get(input.operationId) ?? null;
       }
       assert.equal(method, 'noteEvidence');
       assert.equal(input.requireUnconflicted, true);
@@ -66,7 +70,7 @@ async function fixture(t: TestContext) {
       async list({ offset, archived, includeHidden } = {}) {
         assert.equal(includeHidden, true);
         if (offset) return [];
-        return [makeThreadResponse({ id: threads[Number(archived)].threadId })];
+        return threads.filter(thread => thread.archived === archived).map(thread => makeThreadResponse({ id: thread.threadId }));
       },
       async experimental_listPluginMetadata({ threadIds }) {
         referenceReads++;
@@ -79,16 +83,17 @@ async function fixture(t: TestContext) {
   t.after(() => host.harness.lifecycle.dispose());
   const db = host.bb.storage.database();
   const historyScope = digest(JSON.stringify(['obsidian', syntheticSettings.vaultId, 'Plans', 'Domains']));
-  for (const path of [areaPath(8), 'Sample/Domains/Previous/Area 8.md']) {
+  const addHistory = (path: string) => {
     db.prepare('INSERT INTO gtd_flow_area_counts VALUES (?, ?, ?, ?, ?, ?)')
       .run(historyScope, 'actions', flowDay(Date.now()), path, 'Generated history item', '{}');
-  }
+  };
+  for (const path of [areaPath(8), missingHistory]) addHistory(path);
   const run = async (review?: object) => {
     const args = ['cutover', 'identity-preview', '--json', ...(review ? ['--review', JSON.stringify(review)] : [])];
     const result = await host.harness.behavior.runCli(args);
     return { exitCode: result.exitCode, ...JSON.parse(result.stdout!) };
   };
-  return { ...data, ...host, calls, controls, db, run };
+  return { ...data, ...host, calls, controls, db, run, threads, addHistory };
 }
 
 test('reviews all 330 generated notes with stable proposals and exact legacy Area declarations', async t => {
@@ -98,6 +103,7 @@ test('reviews all 330 generated notes with stable proposals and exact legacy Are
   assert.equal(result.exitCode, 0);
   assert.equal(result.checked, 330);
   assert.equal(result.rows.length, 330);
+  assert.equal(result.identityCandidates, 167);
   assert.equal(result.replacementEligible, false);
   assert.equal(result.rows.filter((row: any) => row.identity === 'provisional').length, 158);
   assert.equal(result.rows.filter((row: any) => row.target === 'nested_target').length, 5);
@@ -106,14 +112,24 @@ test('reviews all 330 generated notes with stable proposals and exact legacy Are
   assert.deepEqual(result.assignments[0].raw, ['[[Domains/Area 0/Level/Target 0|A target]]', areaPath(1)]);
   assert.deepEqual(result.assignments[7], { projectPath: projectPath(7), state: 'partial', raw: unresolved, paths: [],
     members: [{ value: unresolved[0], currentPath: areaPath(1) }, { value: unresolved[1], currentPath: null }] });
-  assert.deepEqual(result.findings, [{ reason: 'unresolved_area_assignment', path: projectPath(7) }]);
+  assert.deepEqual(result.findings, [
+    ...Array.from({ length: 7 }, (_, i) => ({ reason: 'held_area_assignment', path: projectPath(i) })),
+    { reason: 'unresolved_area_assignment', path: projectPath(7) },
+    { reason: 'unresolved_history_reference', kind: 'area', id: missingHistory },
+  ]);
   assert.deepEqual(result.assignments.slice(8, 11).map((row: any) => [row.state, Object.hasOwn(row, 'raw'), row.raw]), [
     ['unassigned', true, []], ['unassigned', true, null], ['unassigned', false, undefined],
   ]);
   const owner = result.rows.find((row: any) => row.path === oldPath);
   assert.deepEqual(owner.aliases, ['Alternate 0']);
   assert.match(owner.reservedId, /^project-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u);
-  assert.match(result.rows.find((row: any) => row.path === nestedPath(0)).reservedId, /^area-/u);
+  for (const row of result.rows.filter((item: any) => item.target === 'nested_target')) {
+    assert.equal(row.identity, 'held');
+    assert.deepEqual(row.holds, ['nested_target_review']);
+    assert.equal(row.reservedId, null);
+    assert.equal(row.observedStableId, null);
+  }
+  assert.deepEqual(f.db.prepare('SELECT count(*) AS count FROM gtd_shadow_identities').get(), { count: 167 });
   assert.equal(owner.observedStableId, null);
   assert.deepEqual(result.references.threads.find((row: any) => row.threadId === 'thr_identity_hidden'), {
     threadId: 'thr_identity_hidden', archived: false, id: oldPath, kind: 'project', currentPath: oldPath,
@@ -136,6 +152,8 @@ test('reviews all 330 generated notes with stable proposals and exact legacy Are
 
 test('reports exact preview-only reassignment and refuses a stale expected declaration', async t => {
   const f = await fixture(t);
+  const support = 'Sample/Domains/Folder only/Supporting.md';
+  f.put(support, {});
   const areaChoice = { projectPath: projectPath(7), expectedDeclaration: unresolved, targetAreaPath: areaPath(8) };
   const proposed = await f.run({ areaChoice });
   assert.deepEqual(proposed.areaChoice, { ...areaChoice, outcome: 'preview_only' });
@@ -144,6 +162,15 @@ test('reports exact preview-only reassignment and refuses a stale expected decla
   const reversed = await f.run({ areaChoice: { ...areaChoice, expectedDeclaration: [...unresolved].reverse() } });
   assert.equal(reversed.areaChoice.outcome, 'refused_stale_or_unverified');
   assert.ok(reversed.findings.some((row: any) => row.reason === 'area_choice_refused'));
+  for (const path of [nestedPath(0), support]) {
+    const exact = { ...areaChoice, targetAreaPath: path };
+    const held = await f.run({ areaChoice: exact });
+    assert.deepEqual(held.areaChoice, { ...exact, outcome: 'held_nested_target' });
+    assert.ok(held.findings.some((row: any) => row.reason === 'area_choice_nested_target'));
+    assert.deepEqual(held.rows, proposed.rows);
+  }
+  assert.ok(proposed.inventory.unmappedNotePaths.includes(support));
+  assert.deepEqual(f.db.prepare('SELECT count(*) AS count FROM gtd_shadow_identities').get(), { count: 167 });
 });
 
 test('holds ambiguous rows, preserves declared IDs, and leaves folder-only and dependency bindings explicit', async t => {
@@ -181,8 +208,9 @@ test('separates a reused path from exact retained move lineage', async t => {
   const outcome = (await f.run({ moves })).references.threads.find((item: any) => item.id === oldPath);
   assert.equal(outcome.lineage, 'unknown');
   assert.equal(outcome.currentPath, oldPath);
-  f.controls.receipt = { vaultId: 'fixture', operationId, path: oldPath, destination: moved,
+  const receipt: Record<string, unknown> = { vaultId: 'fixture', operationId, path: oldPath, destination: moved,
     outcome: 'moved_locally_pending_sync', legacy: { expectedHash: prior.hash } };
+  f.controls.receipts.set(operationId, receipt);
   const verified = await f.run({ moves });
   const current = verified.rows.find((item: any) => item.path === oldPath);
   assert.notEqual(current.reservedId, original.rows.find((item: any) => item.path === oldPath).reservedId);
@@ -190,14 +218,124 @@ test('separates a reused path from exact retained move lineage', async t => {
   assert.equal(ref.currentPath, oldPath);
   assert.equal(ref.historicalMapping.destinationPath, moved);
   assert.equal(ref.lineage, 'verified_move');
-  f.controls.receipt.outcome = 'uncertain';
+  receipt.outcome = 'uncertain';
   assert.equal((await f.run({ moves })).historicalMoves[0].lineage, 'unknown');
-  f.controls.receipt.localExpectedHash = prior.hash;
-  f.controls.receipt.outcome = 'moved_locally_pending_sync';
-  delete f.controls.receipt.legacy;
+  receipt.outcome = 'moved_locally_pending_sync';
+  receipt.localExpectedHash = digest('Different source hash');
+  assert.equal((await f.run({ moves })).historicalMoves[0].lineage, 'unknown');
+  receipt.localExpectedHash = prior.hash;
+  delete receipt.legacy;
   assert.equal((await f.run({ moves })).historicalMoves[0].lineage, 'verified_move');
   f.put(moved, prior.properties, 'Changed destination');
   assert.equal((await f.run({ moves })).historicalMoves[0].lineage, 'unknown');
+});
+
+test('requires canonical Area move endpoints and rejects shared destinations', async t => {
+  const f = await fixture(t);
+  const destination = areaPath(8);
+  const baselineHash = f.notes.get(destination)!.hash;
+  assert.equal(f.notes.get(nestedPath(0))!.hash, baselineHash);
+  const prior = { kind: 'area', oldPath: areaPath(20), operationId, baselineHash };
+  const another = { ...prior, oldPath: areaPath(21), operationId: otherOperationId };
+  const receipt = (hint: typeof prior, to: string) => f.controls.receipts.set(hint.operationId, {
+    vaultId: 'fixture', operationId: hint.operationId, path: hint.oldPath, destination: to,
+    outcome: 'moved_locally_pending_sync', localExpectedHash: baselineHash,
+  });
+  receipt(prior, nestedPath(0));
+  assert.equal((await f.run({ moves: [prior] })).historicalMoves[0].lineage, 'unknown');
+  const nestedSource = { ...prior, oldPath: nestedPath(0) };
+  receipt(nestedSource, destination);
+  const callsBefore = f.calls.filter(name => name === 'moveReceipt').length;
+  assert.equal((await f.run({ moves: [nestedSource] })).historicalMoves[0].lineage, 'unknown');
+  assert.equal(f.calls.filter(name => name === 'moveReceipt').length, callsBefore);
+
+  receipt(prior, destination);
+  f.addHistory(prior.oldPath);
+  const proven = await f.run({ moves: [prior] });
+  assert.equal(proven.references.history.areas.find((row: any) => row.id === prior.oldPath).lineage, 'verified_move');
+  assert.ok(!proven.findings.some((row: any) => row.id === prior.oldPath));
+  receipt(another, destination);
+  const ambiguous = await f.run({ moves: [prior, another] });
+  for (const move of ambiguous.historicalMoves) {
+    assert.equal(move.destinationPath, null);
+    assert.equal(move.conflictingDestinationPath, destination);
+    assert.equal(move.lineage, 'unknown');
+    assert.ok(ambiguous.findings.some((row: any) => row.path === move.oldPath && row.reason === 'move_destination_ambiguous'));
+  }
+  assert.ok(ambiguous.findings.some((row: any) => row.id === prior.oldPath && row.reason === 'unresolved_history_reference'));
+  f.put(destination.replace('Area', 'AREA'), {});
+  assert.equal((await f.run({ moves: [prior] })).historicalMoves[0].lineage, 'unknown');
+});
+
+test('reports held and missing references and observes only canonical stable declarations', async t => {
+  const f = await fixture(t);
+  const support = 'Sample/Domains/Area 0/Level/Other support.md';
+  const missing = 'Sample/Plans/Active/Missing.md';
+  f.put(support, {});
+  f.put(nestedPath(0), { id: nestedId });
+  f.put(areaPath(8), { id: stableArea });
+  f.put(projectPath(8), { area: [stableArea, areaPath(1)] });
+  f.put(projectPath(9), { area: nestedId });
+  f.addHistory(nestedPath(0));
+  for (const [index, [kind, id]] of ([
+    ['project', missing], ['area', nestedPath(0)], ['area', nestedId], ['area', stableArea], ['area', support],
+  ] as const).entries()) {
+    f.threads.push({ threadId: `thr_ref_${index}`, archived: true, metadata: { [kind]: { source: 'fixture', id } } });
+  }
+  const report = await f.run();
+  const nested = report.rows.find((row: any) => row.path === nestedPath(0));
+  assert.equal(nested.declaredId, nestedId);
+  assert.equal(nested.observedStableId, null);
+  assert.equal(nested.reservedId, null);
+  const ref = (index: number) => report.references.threads.find((row: any) => row.threadId === `thr_ref_${index}`);
+  assert.equal(ref(0).currentPath, null);
+  assert.equal(ref(1).currentPath, nestedPath(0));
+  assert.deepEqual(ref(1).holds, ['nested_target_review']);
+  assert.equal(ref(2).currentPath, null);
+  assert.equal(ref(2).observedStableId, null);
+  assert.deepEqual(ref(2).holds, ['declared_identity_unverified']);
+  assert.equal(ref(3).currentPath, areaPath(8));
+  assert.equal(ref(3).observedStableId, stableArea);
+  assert.equal(ref(4).currentPath, support);
+  assert.deepEqual(ref(4).holds, ['nested_target_review']);
+  for (const [index, reason] of [[0, 'unresolved_thread_reference'], [1, 'held_thread_reference'], [2, 'held_thread_reference'], [4, 'held_thread_reference']] as const) {
+    const { threadId, kind, id } = ref(index);
+    assert.ok(report.findings.some((row: any) => row.reason === reason && row.threadId === threadId && row.kind === kind && row.id === id));
+  }
+  assert.ok(report.findings.some((row: any) => row.reason === 'held_history_reference' && row.id === nestedPath(0)));
+  assert.ok(!report.findings.some((row: any) => row.threadId === ref(3).threadId));
+  assert.deepEqual(report.assignments[8], { projectPath: projectPath(8), raw: [stableArea, areaPath(1)], paths: [],
+    state: 'resolved', members: [{ value: stableArea, currentPath: areaPath(8), observedStableId: stableArea },
+      { value: areaPath(1), currentPath: areaPath(1) }] });
+  assert.equal(report.assignments[9].members[0].observedStableId, undefined);
+  const legacy = JSON.parse((await f.harness.behavior.runCli(['projects', '--json', '--limit', '20'])).stdout!);
+  assert.equal(legacy.projects.find((row: any) => row.id === projectPath(8)).areaId, undefined);
+});
+
+test('reports provider and scoped GTD legacy work before and after the checked scan', async t => {
+  const f = await fixture(t);
+  const privateRequest = 'fixture-legacy-private-request';
+  const insert = f.db.prepare(`INSERT INTO gtd_mutations
+    (request_id, caller, command, scope, target, state, prepared, retry_at) VALUES (?, 'fixture', '{}', 'legacy', ?, 'pending', NULL, ?)`);
+  insert.run(privateRequest, '["fixture"]', Date.now() + 60_000);
+  insert.run('unrelated-request', '["different-vault"]', Date.now() + 60_000);
+  let directoryReads = 0;
+  f.controls.providerPending = () => ++directoryReads === 1;
+  f.controls.beforeInventory = async () => {
+    f.db.prepare("UPDATE gtd_mutations SET state = 'needs_attention', prepared = '{}' WHERE request_id = ?").run(privateRequest);
+  };
+  const report = await f.run();
+  assert.equal(report.replacementEligible, false);
+  assert.deepEqual(report.legacy, { before: { pending: 1, unresolved: 0 }, after: { pending: 0, unresolved: 1 } });
+  assert.deepEqual(report.providerPendingObservations, { before: true, after: false });
+  assert.equal(report.providerPending, true);
+  assert.deepEqual(report.findings.filter((row: any) => row.reason.includes('legacy')), [
+    { reason: 'provider_legacy_pending' }, { reason: 'gtd_legacy_pending' }, { reason: 'gtd_legacy_unresolved' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(report), /fixture-legacy-private-request|unrelated-request/u);
+  const summary = await f.harness.behavior.runCli(['cutover', 'identity-preview']);
+  assert.match(summary.stdout!, /167 identity candidates.*10 findings/u);
+  assert.doesNotMatch(summary.stdout!, /Sample\/|fixture-legacy-private-request/u);
 });
 
 test('holds stale, conflicted or incomplete evidence and keeps private content out of diagnostics', async t => {

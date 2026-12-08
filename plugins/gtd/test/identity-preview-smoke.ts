@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { areaPath, identityFixture, projectPath, syntheticDirectory, syntheticLocations,
+import { areaPath, identityFixture, nestedPath, projectPath, syntheticDirectory, syntheticLocations,
   syntheticSettings, syntheticSource, unresolved } from './identity-fixture.ts';
 
 const bb = process.env.BB_REVIEW_APP_ROOT;
@@ -100,6 +100,11 @@ export default bb => bb.rpc.register(defineRpcContract(Object.fromEntries(Object
   assert.equal(report.state, 'reviewed', JSON.stringify(report.findings));
   assert.equal(report.checked, 330);
   assert.equal(report.rows.length, 330);
+  assert.equal(report.identityCandidates, 167);
+  const nestedRows = report.rows.filter((row: { target: string }) => row.target === 'nested_target');
+  assert.equal(nestedRows.length, 5);
+  assert.ok(nestedRows.every((row: { identity: string; reservedId: string | null }) =>
+    row.identity === 'held' && row.reservedId === null));
   assert.equal(report.assignments.filter((row: { state: string }) => row.state === 'partial').length, 1);
   assert.equal(JSON.parse(await cli(...args)).revision, report.revision);
   await writeFile(join(artifacts, 'stock-bb-identity-review.json'), json, { mode: 0o600 });
@@ -107,13 +112,18 @@ export default bb => bb.rpc.register(defineRpcContract(Object.fromEntries(Object
   const review = { areaChoice: { projectPath: projectPath(7), expectedDeclaration: unresolved, targetAreaPath: areaPath(8) } };
   const chosen = JSON.parse(await runCli([...args, '--review-stdin'], JSON.stringify(review) + '\n'));
   assert.equal(chosen.areaChoice.outcome, 'preview_only');
+  const nestedChoice = { ...review.areaChoice, targetAreaPath: nestedPath(0) };
+  const held = JSON.parse(await runCli([...args, '--review-stdin'], JSON.stringify({ areaChoice: nestedChoice }) + '\n'));
+  assert.deepEqual(held.areaChoice, { ...nestedChoice, outcome: 'held_nested_target' });
+  assert.equal(held.identityCandidates, 167);
+  assert.deepEqual(held.rows, report.rows);
 
   await assert.rejects(cli('gtd', 'cutover', 'preview'),
     (error: { code?: number; stdout?: string }) => error.code === 2 && JSON.parse(error.stdout!).category === 'note_limit');
   const legacy = JSON.parse(await cli('gtd', 'projects', '--json', '--limit', '20'));
   assert.equal(legacy.totalProjects, 155);
   assert.ok(legacy.projects.every((row: { id: string }) => row.id.startsWith('Sample/Plans/')));
-  console.log('Stock BB CLI with synthetic Obsidian RPC verified 330 reviewed notes, repeat revision, Area choice, and legacy routes.');
+  console.log('Stock BB CLI verified 330 generated notes, 167 identity candidates, five held nested targets, repeat revision, Area choices and legacy routes.');
 } catch (error) {
   for (const name of ['obsidian', 'gtd']) {
     const logs = await cli('plugin', 'logs', name, '-n', '20').catch(() => 'Plugin logs unavailable.');
