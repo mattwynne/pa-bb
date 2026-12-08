@@ -735,6 +735,80 @@ test('a section save preserves the rest of the Area note and checks the displaye
   assert.doesNotMatch(logs, /sentinel|Learning\.md|Ask better/);
 });
 
+test('a protected Standard save preserves the exact TODO and all other Area text', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const other = { experimental_caller: { kind: 'plugin' as const, pluginId: 'verifier' } };
+  const target = { vaultId: 'one', path: 'Learning.md', heading: 'Standard' };
+  const file = join(f.directory, target.path);
+  const before = '# Learning\r\n\r\n## Standard\r\n\r\nPractice.\r\n\r\n' +
+    '## **TODO** ##\r\n\r\n- [ ] Pick a topic.  \r\n\r\n### Later\r\n- [ ] Read.\r\n\r\n\r\n## Projects\r\nKeep this.\r\n';
+  await writeFile(file, before);
+  const input = { ...target, expectedHash: hash(before), operationId: noteOperationId(),
+    text: 'Practice every week.', preserveTodo: true };
+
+  assert.equal(rpcContract.replayLocalMutation.input.safeParse({ ...input, type: 'section' }).success, false);
+  assert.equal(rpcContract.writeNoteSection.input.safeParse({ ...input, heading: 'todo' }).success, false);
+  await assert.rejects(() => f.harness.behavior.callRpc('writeNoteSection', input, other), /Only GTD/);
+  assert.deepEqual(await f.harness.behavior.callRpc('writeNoteSection', input, gtd),
+    { operationId: input.operationId, outcome: 'saved_locally_pending_sync' });
+  assert.equal(await readFile(file, 'utf8'), before.replace('Practice.', input.text));
+
+  const withoutTodo = '## Standard\n\nPractice.\n';
+  await writeFile(file, withoutTodo);
+  const operationId = noteOperationId();
+  assert.deepEqual(await f.harness.behavior.callRpc('writeNoteSection', {
+    ...input, expectedHash: hash(withoutTodo), operationId,
+  }, gtd), { operationId, outcome: 'saved_locally_pending_sync' });
+  assert.equal(await readFile(file, 'utf8'), withoutTodo.replace('Practice.', input.text) + '\n');
+
+  const todoAtEnd = '## TODO\r\n\r\n- [ ] Pick a topic.  ';
+  for (const ending of ['', '\r\n']) {
+    const withoutStandard = todoAtEnd + ending;
+    await writeFile(file, withoutStandard);
+    const operationId = noteOperationId();
+    assert.deepEqual(await f.harness.behavior.callRpc('writeNoteSection', {
+      ...input, expectedHash: hash(withoutStandard), operationId,
+    }, gtd), { operationId, outcome: 'saved_locally_pending_sync' });
+    assert.equal(await readFile(file, 'utf8'), todoAtEnd + '\r\n## Standard\r\n\r\n' + input.text + '\r\n');
+  }
+});
+
+test('a protected Standard save refuses a changed or ambiguous TODO before recording any save', async t => {
+  const f = await fixture(t);
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const target = { vaultId: 'one', path: 'Learning.md', heading: 'Standard' };
+  const file = join(f.directory, target.path);
+  const standard = '## Standard\n\nPractice.\n\n';
+  const todo = '## TODO\n\n- [ ] sentinel-private-task\n';
+  const nested = '# Standard\n\nPractice.\n\n' + todo + '\n# Projects\n';
+  for (const [scenario, before, text] of [
+    ['TODO absorbed by an H1 Standard', nested, 'Practice weekly.'],
+    ['TODO copied into a replacement H1 Standard', nested, 'Practice weekly.\n\n' + todo],
+    ['TODO content changed by an H1 Standard draft', nested, 'Practice weekly.\n\n' + todo.replace('[ ]', '[x]')],
+    ['TODO made ambiguous by the draft', standard + todo, 'Practice weekly.\n\n### tOdO\nNew task.'],
+    ['TODO introduced inside a quote', standard, 'Practice weekly.\n\n> ## TODO\n> New task.'],
+    ['existing TODO inside a quote', standard + '> ## TODO\n> Existing task.\n', 'Practice weekly.'],
+    ['existing ambiguous TODO', standard + todo + '\n> ## TODO\n> Duplicate.\n', 'Practice weekly.'],
+    ['adjacent heading hidden by the draft', standard + todo, 'Practice weekly.\n\n```'],
+    ['unclosed Obsidian comment', standard + todo, 'Practice weekly.\n\n%%'],
+  ]) {
+    await writeFile(file, before);
+    f.calls.length = 0;
+    const operationId = noteOperationId();
+    assert.deepEqual(await f.harness.behavior.callRpc('writeNoteSection', {
+      ...target, expectedHash: hash(before), operationId, text, preserveTodo: true,
+    }, gtd), { operationId, outcome: 'not_saved', reason: 'invalid_section' }, scenario);
+    assert.equal(await readFile(file, 'utf8'), before, scenario);
+    assert.equal(await f.harness.behavior.callRpc('noteSaveReceipt', { vaultId: target.vaultId, path: target.path, operationId }, gtd), null, scenario);
+    assert.ok(!f.calls.some(call => call.method === 'mirrorWriteCheck'), scenario);
+  }
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /Obsidian rpc invalid_section/);
+  assert.match(logs, /Obsidian rpc ambiguous_link/);
+  assert.doesNotMatch(logs, /sentinel-private|Learning\.md|Practice weekly/);
+});
+
 test('checked replay refuses in-flight and recorded operations even with the original hash back on disk', async t => {
   const f = await fixture(t);
   const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };

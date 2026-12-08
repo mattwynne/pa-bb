@@ -223,7 +223,8 @@ export const rpcContract = defineRpcContract({
     output: sectionLinks.extend({ hash }),
   },
   writeNoteSection: {
-    input: sectionWrite,
+    input: sectionWrite.extend({ preserveTodo: z.literal(true).optional() })
+      .refine(input => !input.preserveTodo || input.heading.toLocaleLowerCase('und') !== 'todo'),
     output: sectionResult,
   },
   addSectionLink: { input: addLinkInput, output: sectionResult },

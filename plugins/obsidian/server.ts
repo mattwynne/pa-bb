@@ -293,6 +293,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       }, context);
     },
     writeNoteSection(input, context) {
+      if (input.preserveTodo) gtdOnly(context);
       return writeEvidence(input, () => {
         const caller = context.experimental_caller;
         const diagnoseAction = caller.kind === 'plugin' && caller.pluginId === 'gtd' && input.heading === 'TODO'

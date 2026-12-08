@@ -16,7 +16,7 @@ function sectionRange(note: string, heading: string, { headings, warnings }: Met
   const start = newline < 0 ? note.length : newline + 1;
   const next = headings.find(item => item.start > match.start && item.depth <= match.depth);
   const end = next ? lineStart(note, next.start) : note.length;
-  return { start, end };
+  return { headingStart: lineStart(note, match.start), start, end };
 }
 
 export function noteSection(parser: NoteParser, note: string, heading: string, depth?: number) {
@@ -47,24 +47,46 @@ export function firstSectionTask(parser: NoteParser, note: string, heading: stri
   return task?.text.trim() ?? null;
 }
 
-export function replaceNoteSection(parser: NoteParser, note: string, heading: string, draft: string, depth?: 2) {
+function todoSection(parser: NoteParser, note: string) {
+  // Count headings at every depth, including those inside lists and quotes.
+  if (!sectionRange(note, 'TODO', parser.parse(note))) return null;
+  const range = sectionRange(note, 'TODO', parser.parse(note, 'section'), 2);
+  if (!range) throw new VaultError('invalid_section', 'Keep TODO as a top-level level-two heading.');
+  return range;
+}
+
+export function replaceNoteSection(parser: NoteParser, note: string, heading: string, draft: string, depth?: 2, preserveTodo?: true) {
   const section = noteSection(parser, note, heading, depth);
+  const todo = preserveTodo ? todoSection(parser, note) : null;
   const newline = noteNewline(note);
   const text = withoutBlankEdges(draft.replace(/\r\n?/g, '\n')).replace(/\n/g, newline);
   if (section.text === text) return note;
   const leadingBreak = note && !note.endsWith('\n') ? newline : '';
+  const appendAfterTodo = !section.range && todo?.end === note.length;
   let next: string;
   if (section.range) {
     const { start, end } = section.range;
     const separator = start === note.length ? leadingBreak : '';
     next = note.slice(0, start) + separator + newline + (text ? text + newline + newline : '') + note.slice(end);
   } else {
-    next = note + leadingBreak + (note ? newline : '') + '## ' + heading + newline + newline + text + newline;
+    next = note + leadingBreak + (note && !appendAfterTodo ? newline : '') + '## ' + heading + newline + newline + text + newline;
   }
   // Reject drafts that escape the section or absorb the following section.
   if (noteSection(parser, next, heading, depth).text !== text)
     throw new VaultError('invalid_section', 'Use lower-level headings for content inside the section and close any code blocks.');
-  return next;
+  if (!preserveTodo) return next;
+  const projected = todoSection(parser, next);
+  if (!todo && !projected) return next;
+  if (todo && projected) {
+    const { start, end } = section.range ?? { start: note.length, end: note.length };
+    // The original TODO must survive outside the replaced body, at its shifted
+    // source location. Appending after it may terminate the last line at EOF.
+    const expectedHeading = todo.headingStart >= end ? todo.headingStart + next.length - note.length : todo.headingStart;
+    const expectedTodo = note.slice(todo.headingStart, todo.end) + (appendAfterTodo ? leadingBreak : '');
+    if ((todo.end <= start || todo.headingStart >= end) && projected.headingStart === expectedHeading &&
+      next.slice(projected.headingStart, projected.end) === expectedTodo) return next;
+  }
+  throw new VaultError('invalid_section', 'Keep the existing TODO section intact.');
 }
 
 function appendLinkBullet(parser: NoteParser, note: string, heading: string, text: string, bullet: string, url: string) {

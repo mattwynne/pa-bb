@@ -1008,9 +1008,10 @@ export class Obsidian {
     return { text };
   }
 
-  writeNoteSection(input: { vaultId: string; path: string; heading: string; expectedHash: string; operationId: string; text: string }, signal?: AbortSignal,
+  writeNoteSection(input: { vaultId: string; path: string; heading: string; expectedHash: string; operationId: string; text: string; preserveTodo?: true }, signal?: AbortSignal,
     diagnoseAction?: (stage: 'prepare' | 'commit', category: string) => void, localReplay?: { revision: number }) {
-    return this.writeCheckedNote(input, before => replaceNoteSection(this.parser, before, input.heading, input.text), signal, diagnoseAction, localReplay);
+    return this.writeCheckedNote(input, before => replaceNoteSection(this.parser, before, input.heading, input.text,
+      undefined, input.preserveTodo), signal, diagnoseAction, localReplay);
   }
 
   addSectionLink(input: { vaultId: string; path: string; expectedHash: string; operationId: string; heading: string; title: string; url: string }, signal?: AbortSignal,
