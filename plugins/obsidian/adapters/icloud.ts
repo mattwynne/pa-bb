@@ -527,7 +527,8 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   }
 
   async projectMoveEvidence(input: Parameters<NonNullable<VaultFiles['projectMoveEvidence']>>[0], revision: number, signal?: AbortSignal) {
-    const { relative, inMirror, root, run, filesystem } = await this.desktopAccess(input.vaultId, revision, signal);
+    const { vaultId } = input;
+    const { relative, inMirror, root, run, filesystem } = await this.desktopAccess(vaultId, revision, signal);
     const path = relative(input.path);
     const steps = input.steps.map(step => ({ ...step, path: relative(step.path), destination: relative(step.destination) }));
     const pair = input.pair && { path: relative(input.pair.path), destination: relative(input.pair.destination) };
@@ -537,14 +538,21 @@ export class ICloud implements MirrorCatalog, VaultFiles {
         (path !== pair.path && path !== pair.destination) || steps.some(step => step.kind === 'note'
           ? step.path !== pair.path || step.destination !== pair.destination
           : step.path !== pair.path.slice(0, -3) || step.destination !== pair.destination.slice(0, -3)))) throw new VaultError('invalid_path');
-    const before = await filesystem.projectMoveTree(root, signal);
-    const proof = await projectMoveEvidence(before, path, steps, this.parser,
-      code => run({ kind: 'eval', code }), root.prefix,
-      (source, links) => this.desktopTargets(input.vaultId, revision, inMirror(source), links, signal), input.deferUntil, pair);
-    const savedRevision = input.saveOperationId && await filesystem.projectMoveSavedRevision(
-      input.vaultId, revision, input.path, input.saveOperationId, before, path, !!pair);
-    if ((await filesystem.projectMoveTree(root, signal)).revision !== before.revision) throw new VaultError('conflict');
-    return { ...proof, ...(savedRevision && { savedRevision }) };
+    try {
+      const before = await filesystem.projectMoveTree(root, signal);
+      const proof = await projectMoveEvidence(before, path, steps, this.parser,
+        code => run({ kind: 'eval', code }), root.prefix,
+        (source, links) => this.desktopTargets(vaultId, revision, inMirror(source), links, signal), input.deferUntil, pair);
+      const savedRevision = input.saveOperationId && await filesystem.projectMoveSavedRevision(
+        vaultId, revision, input.path, input.saveOperationId, before, path, !!pair);
+      if ((await filesystem.projectMoveTree(root, signal)).revision !== before.revision) throw new VaultError('conflict');
+      return { ...proof, ...(savedRevision && { savedRevision }) };
+    } catch (error) {
+      // The filesystem checks run outside Desktop's binding check.
+      if (error instanceof VaultError && error.access === 'binding_changed' && this.roots.get(vaultId) === root)
+        this.forgetRoot(vaultId);
+      throw error;
+    }
   }
 
   async movePath(input: PathMove, revision: number, signal?: AbortSignal) {

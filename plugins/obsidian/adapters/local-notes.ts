@@ -290,10 +290,10 @@ export class LocalNotes {
     const handle = await open(root.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
       const stat = await handle.stat({ bigint: true });
-      if (stat.dev !== root.dev || stat.ino !== root.ino) throw new VaultError('source_unavailable');
+      if (stat.dev !== root.dev || stat.ino !== root.ino) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
       const settings = await lstat(join(fdPath(handle.fd), '.obsidian'), { bigint: true });
       if (!settings.isDirectory() || settings.dev !== root.settingsDev || settings.ino !== root.settingsIno)
-        throw new VaultError('source_unavailable');
+        throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
       await walk(handle, '', 0);
     } finally { await handle.close(); }
     rows.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);

@@ -112,7 +112,7 @@ export class FilesystemVault {
           row.hash !== subject?.hash || subject.saveVersion !== [row.inode.dev, row.inode.ino, row.birthtime].join(':'))
         throw new VaultError('conflict');
       const root = await this.directory(vaultId, revision);
-      if (!identity(row.root, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable');
+      if (!identity(row.root, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
       const { dev, ino, birthtime } = row.previousIdentity;
       const predecessor = [dev, ino, birthtime].join(':');
       return affected ? digest(predecessor) : tree.revisionAfterSave({ path: subjectPath, hash: row.hash, identity: predecessor });

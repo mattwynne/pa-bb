@@ -11,6 +11,7 @@ import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugi
 import { plugin } from '../server.ts';
 import { LocalNotes } from '../adapters/local-notes.ts';
 import { DesktopLinks } from '../adapters/desktop-links.ts';
+import { VaultError } from '../core/ports.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { hash } from './fakes.ts';
 
@@ -702,6 +703,84 @@ test('a paired date save and replay reject a byte-identical replacement at direc
   assert.match(saved, /^defer-until: "2099-07-10"$/m);
   assert.deepEqual(await receipt(), { outcome: 'saved_locally_pending_sync', hash: hash(saved), previousHash: hash(before) });
   await assert.rejects(replay());
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
+});
+
+test('paired move evidence refreshes Desktop setup only after a proven binding change', { timeout: 10_000 }, async t => {
+  let markStarted!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  let refusal: 'busy' | 'uncertain' | undefined;
+  const run = t.mock.method(DesktopLinks.prototype, 'run', async (...[_target, operation, check, signal]: Parameters<DesktopLinks['run']>) => {
+    await check('before_command', signal!);
+    if (operation.kind === 'start') { markStarted(); return { kind: 'start' }; }
+    assert.equal(operation.kind, 'eval');
+    if (refusal) throw new VaultError(refusal);
+    await check('after_close', signal!);
+    return { kind: 'eval', value: { indexed: [], targets: [] } };
+  });
+  const path = 'Paint.md', original = '# Paint\n';
+  const f = await fixture(t, 'ready', async root => {
+    await mkdir(join(root, '.obsidian'));
+    await writeFile(join(root, path), original);
+  }, undefined, 1, undefined, true);
+  await started;
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const request = { vaultId: 'one', path, steps: [], pair: { path, destination: 'Done.md' } };
+  const read = (saveOperationId?: string) => f.harness.behavior.callRpc('projectMoveEvidence',
+    { ...request, ...(saveOperationId && { saveOperationId }) }, gtd) as Promise<{ revision: string; noteIdentity: string; savedRevision?: string }>;
+  const grants = () => f.calls.filter(call => call.method === 'mirrorDirectoryGrant').length;
+
+  let proof = await read();
+  const heldNote = join(f.owner, path);
+  await rename(join(f.directory, path), heldNote);
+  const beforeMissing = grants();
+  await assert.rejects(read());
+  assert.equal(grants(), beforeMissing);
+  await rename(heldNote, join(f.directory, path));
+  for (const category of ['busy', 'uncertain'] as const) {
+    refusal = category;
+    await assert.rejects(read());
+  }
+  refusal = undefined;
+  assert.equal(grants() - beforeMissing, 2);
+  const beforeRead = grants();
+  assert.deepEqual(await read(), proof);
+  assert.equal(grants() - beforeRead, 2);
+
+  for (const changed of [join(f.directory, '.obsidian'), f.directory]) {
+    const old = join(f.owner, 'old-' + (changed === f.directory ? 'vault' : 'settings'));
+    await rename(changed, old);
+    await mkdir(changed);
+    if (changed === f.directory) {
+      await rename(join(old, '.obsidian'), join(changed, '.obsidian'));
+      await rename(join(old, path), join(changed, path));
+    }
+    const before = grants(), desktopCalls = run.mock.callCount();
+    await assert.rejects(read(), /Check source status/);
+    assert.equal(grants(), before);
+    assert.equal(run.mock.callCount(), desktopCalls);
+    const refreshed = await read();
+    assert.equal(grants() - before, 3);
+    assert.notEqual(refreshed.revision, proof.revision);
+    assert.equal(refreshed.noteIdentity, proof.noteIdentity);
+    proof = refreshed;
+  }
+
+  const operationId = noteOperationId();
+  assert.deepEqual(await f.harness.behavior.callRpc('writeOwnedProjectFields', { vaultId: 'one', path,
+    expectedHash: hash(original), operationId, deferUntil: '2099-07-10' }, gtd),
+  { operationId, outcome: 'saved_locally_pending_sync' });
+  const saved = await read(operationId);
+  assert.match(saved.savedRevision ?? '', /^[a-f0-9]{64}$/);
+  f.controls.fallbackDirectory = join(f.owner, 'old-vault');
+  const beforeMismatch = grants();
+  await assert.rejects(read(operationId), /Check source status/);
+  assert.equal(grants() - beforeMismatch, 2);
+  f.controls.fallbackDirectory = undefined;
+  const beforeRetry = grants();
+  assert.deepEqual(await read(operationId), saved);
+  assert.equal(grants() - beforeRetry, 3);
+  assert.match(JSON.stringify(f.harness.inspection.logEntries), /Obsidian rpc source_unavailable/);
   assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /sentinel-private/);
 });
 
