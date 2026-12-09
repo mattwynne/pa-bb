@@ -102,6 +102,24 @@ export default function (bb) {
   await cli('plugin', 'rpc', 'call', 'obsidian', 'connect', '--input-file', input, '--json');
   await cli('plugin', 'reload', 'gtd', '--json');
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
+  // Start again with the vault selected, so the first start imports the catalog.
+  await cli('plugin', 'reload', 'gtd', '--json');
+  if (peoplePreview || actionTextPreview) {
+    // GTD's People pages and pills show its copy, which the first start fills after importing the catalog through
+    // Obsidian Desktop's vault listing.
+    let status;
+    for (let attempt = 0; attempt < 90; attempt++) {
+      status = JSON.parse(await cli('gtd', 'catalog', 'status'));
+      if (status.people?.profiles?.state === 'filled') break;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    if (status.people?.profiles?.state !== 'filled') {
+      const output = failure => failure.stdout ?? String(failure);
+      await writeFile(join(artifacts, 'catalog-check.txt'), await cli('gtd', 'catalog', 'check').catch(output));
+      await writeFile(join(artifacts, 'obsidian.log'), await cli('plugin', 'logs', 'obsidian', '-n', '100').catch(output));
+    }
+    assert.equal(status.people?.profiles?.state, 'filled', JSON.stringify(status));
+  }
   if (!native) return;
   const inventory = JSON.parse(await cli('gtd', 'projects', '--status', 'active', '--json'));
   assert.equal(inventory.coverage, 'complete');
@@ -2420,11 +2438,16 @@ try {
 } catch (error) {
   await copyFile(join(root, 'server.log'), join(artifacts, 'server.log'));
   if (daemon) await copyFile(join(root, 'daemon.log'), join(artifacts, 'daemon.log'));
+  for (const [index, open] of (browser?.contexts().flatMap(context => context.pages()) ?? []).entries())
+    await open.screenshot({ path: join(artifacts, `failure-${index}.png`) }).catch(() => {});
+  await writeFile(join(artifacts, 'gtd.log'), await cli('plugin', 'logs', 'gtd', '-n', '300').catch(failure => String(failure)));
   console.error(`Disposable BB diagnostics: ${artifacts}`);
+  console.error(error);
   throw error;
 } finally {
   await browser?.close();
   daemon?.kill('SIGTERM');
   server.kill('SIGTERM'); await Promise.race([new Promise(r => server.once('exit', r)), new Promise(r => setTimeout(r, 10000))]);
-  if (server.exitCode === 0) await rm(root, { recursive: true, force: true }); else console.error('Retained disposable root:', root);
+  if (server.exitCode !== 0) console.error('Retained disposable root:', root);
+  else await rm(root, { recursive: true, force: true }).catch(error => console.error('Could not remove the disposable root:', error.code));
 }
