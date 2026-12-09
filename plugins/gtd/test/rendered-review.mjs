@@ -242,7 +242,7 @@ try {
     const attached = [];
     let archiveOutcome = 'unresolved';
     let workshopReturnDate, failCorrespondenceRead = false;
-    let archivedFixture = 'ready';
+    let archivedFixture = 'ready', conversationHold, conversationsWaiting = false;
     const snoozeDate = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
     let workshopArchived = false;
     let unread = 2, areaUnread = true;
@@ -598,8 +598,7 @@ try {
           { source: 'one', id: projectId, url: archiveUrl, title: archiveTitle });
         assert.match(input.operationId, /^[0-9a-f-]{36}$/);
         attached.push({ url: input.url, title: input.title });
-        result = { state: 'added', status: 'active', outcome: 'saved_locally_pending_sync',
-          conversationId: 'a'.repeat(64), operationId: input.operationId };
+        result = { state: 'added', status: 'active', conversationId: 'a'.repeat(64), operationId: input.operationId };
       }
       if (method === 'readCorrespondence' || method === 'refreshCorrespondence') {
         if (method === 'readCorrespondence') {
@@ -608,13 +607,15 @@ try {
           if (failCorrespondenceRead) return route.fulfill({ json: {
             ok: false, error: { code: 'handler_error', message: 'Synthetic correspondence read failure' },
           } });
+          if (conversationsWaiting) return route.fulfill({ json: { ok: true,
+            result: { waiting: { stage: 'correspondence', reason: 'unavailable', categories: [] } } } });
         } else await heldStatus;
         const workshop = { title: 'Workshop logistics', url: gmail };
         const returned = method === 'refreshCorrespondence' && workshopReturnDate && unread > 0
           ? [{ ...workshop, reason: 'unread' }] : [];
         if (returned.length) workshopReturnDate = undefined;
         const correspondence = {
-          active: { incomplete: false, links: mode === 'correspondence' ? [
+          active: { links: mode === 'correspondence' ? [
             ...attached,
             ...(workshopArchived || workshopReturnDate ? [] : [workshop]),
             { title: 'Venue booking', url: fastmail },
@@ -623,10 +624,11 @@ try {
             { title: 'Unresolved venue message', url: fastmailUnresolved },
             { title: 'Lookalike', url: 'https://mail.google.com.example/mail/example' },
           ] : [] },
-          archived: { incomplete: archivedFixture === 'incomplete', links: mode === 'correspondence' && archivedFixture === 'ready' ? [
+          archived: { links: mode === 'correspondence' && archivedFixture === 'ready' ? [
             { title: 'Previous booking', url: archivedMail }, ...(workshopArchived ? [workshop] : []),
           ] : [] },
-          snoozed: { incomplete: false, links: workshopReturnDate ? [{ ...workshop, returnDate: workshopReturnDate }] : [] },
+          snoozed: { links: workshopReturnDate ? [{ ...workshop, returnDate: workshopReturnDate }] : [] },
+          ...(conversationHold && { notUpdated: { id: 'project-learning', reason: conversationHold } }),
         };
         const known = { status: 'ok', sender: 'Test Sender', latestAt: '2026-11-25T12:00:00.000Z' };
         const mail = [
@@ -643,8 +645,7 @@ try {
         if (input.change.kind === 'snooze' && unread > 0) result = { state: 'blocked', reason: 'unread' };
         else {
           workshopReturnDate = input.change.returnDate;
-          result = { state: workshopReturnDate ? 'snoozed' : 'unsnoozed',
-            receipt: { operationId: input.operationId, outcome: 'saved_locally_pending_sync' } };
+          result = { state: workshopReturnDate ? 'snoozed' : 'unsnoozed' };
         }
       }
       if (method === 'readAreaStandard') {
@@ -2196,13 +2197,20 @@ try {
       await refresh.click();
       const emptyArchive = correspondence.getByText('No archived conversations.', { exact: true });
       await emptyArchive.waitFor();
-      archivedFixture = 'incomplete';
+      archivedFixture = 'ready';
+      conversationHold = 'conversations_edited';
       await refresh.click();
-      await correspondence.getByText('Some archived conversations could not be read. Check the links in Obsidian.').waitFor();
-      assert.equal(await emptyArchive.count(), 0);
+      const holdLine = correspondence.getByText('The project note in Obsidian has different conversations. GTD shows these and leaves the note alone until one of them is changed to match the other.', { exact: true });
+      await holdLine.waitFor();
+      await assertSingle([archivedMail, gmail]);
+      assert.ok(await correspondence.evaluate(node => node.scrollWidth === node.clientWidth));
+      await page.screenshot({ path: join(artifacts, `project-correspondence-held-${width}.png`) });
+      conversationHold = undefined;
+      await refresh.click();
+      await holdLine.waitFor({ state: 'detached' });
       failCorrespondenceRead = true;
       await refresh.click();
-      const readError = correspondence.getByText('Correspondence could not refresh. Check the project note in Obsidian.');
+      const readError = correspondence.getByText('Email could not refresh.', { exact: true });
       await readError.waitFor();
       failCorrespondenceRead = false;
       archivedFixture = 'ready';
@@ -2247,6 +2255,18 @@ try {
       await savedArchive.waitFor();
       assert.equal(await savedArchive.getAttribute('href'), archiveUrl);
       assert.equal(attached.length, 1);
+      // Before GTD has imported the conversations (here because Obsidian is unreachable), the page says so and shows none.
+      await page.goBack();
+      await page.waitForURL(areaUrl);
+      conversationsWaiting = true;
+      await link(title).click();
+      await correspondence.getByText(/^GTD is waiting to import your saved email conversations from Obsidian\. Obsidian is not available\./).waitFor();
+      await assertSingle([]);
+      assert.ok(await correspondence.evaluate(node => node.scrollWidth === node.clientWidth));
+      await page.screenshot({ path: join(artifacts, `project-correspondence-waiting-${width}.png`) });
+      conversationsWaiting = false;
+      publish(3);
+      await savedArchive.waitFor();
     } else if (mode === 'create-project') {
       await openLearning();
       await switchArea('Folder');

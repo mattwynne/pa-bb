@@ -40,7 +40,7 @@ Project pages, the Correspondence panel, the Area mail markers and the correspon
   - a section cannot be read exactly (`conversations_invalid` or `section_unreadable`);
   - a note still has an older `## Correspondence` section (`legacy_section`).
 
-  While it waits, the panel shows the earlier slices' waiting message (stage `correspondence`) with Retry.
+  While it waits, the panel shows the earlier slices' waiting message (stage `correspondence`). The panel reloads by itself when the import finishes, because the inventory revision includes it.
 - **Saves never wait on the vault.** A change is a synchronous SQLite transaction and does not use `withWrite`. Measured on copies, an archive took 0.8 ms on its own and 1.0 ms started during a 665 ms scheduled round of 31 vault reads.
 
 ## Not in this slice
@@ -114,3 +114,14 @@ A trial on fresh copies of the owner's data ran with the final build and the rea
   - nothing was held, and every other file was unchanged;
   - 11 notes were byte-identical outside the three sections; the twelfth is the blank-line gap above;
   - 8 of the 9 changes that today's Obsidian link writers can also make gave byte-identical notes.
+
+## Rendered review
+
+The `correspondence` and `area-mail` modes of [`test/rendered-review.mjs`](../../plugins/gtd/test/rendered-review.mjs) were run in a disposable BB with synthetic data, before and after, at 1280 and 390 px. Each was driven with the keyboard. The after run adds:
+
+- the hold line for a held list (`conversations_edited`);
+- the waiting message while the import waits because Obsidian is unreachable;
+- the new "Email could not refresh." text.
+
+Its stubs follow the new contracts: no receipts, and no `incomplete`. Every screen both runs share looks the same. The modes that need Obsidian Desktop (`native-refresh`) cannot start in the disposable environment and were not run.
+
