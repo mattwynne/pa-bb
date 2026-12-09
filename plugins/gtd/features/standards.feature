@@ -87,10 +87,26 @@ Feature: An Area's Standard is GTD's
       Then the Standard of "Home" is "Sweep daily."
       And the note for the Area "Home" still has the Standard "Sweep on Sundays."
       And GTD shows that Obsidian is not yet updated for the Standard of "Home" because standard_edited
+      And the projection does not try it again
       When someone changes the Standard of "Home" to "Sweep daily." in Obsidian
       And GTD checks the Area notes
       Then GTD shows nothing waiting for Standards
       And the Standard of "Home" is "Sweep daily."
+
+    Scenario Outline: An edit in Obsidian that GTD could not deliver itself is not taken in
+      When someone changes the Standard of "Home" to "<edit>" in Obsidian
+      And GTD checks the Area notes
+      Then the Standard of "Home" is "Sweep weekly."
+      And GTD shows that the Standard of "Home" waits because standard_invalid
+      And the journal records no Standard taken in
+      And nothing was written to the vault
+
+      Examples:
+        | edit                     |
+        | ```\nunclosed            |
+        | ### Relationships        |
+        | Sweep.\n\n#### TODO      |
+        | <!-- unclosed comment    |
 
     Scenario: A Standard the section writer refuses waits until the note changes
       Given Obsidian's section writer refuses every save
@@ -151,6 +167,24 @@ Feature: An Area's Standard is GTD's
       And nothing in the vault changed
       When GTD starts again
       Then no Standard import runs and the Standards are the same
+
+    Scenario: An Area note a complete listing shows has gone is imported with an empty Standard
+      Given an installation whose Area notes have Standards and whose nested note a Project is filed in has none
+      And the note "Areas/Work.md" is deleted just before GTD reads its Standard
+      When GTD starts on the new version
+      Then the Standard import has finished and "Work" has an empty Standard
+
+    Scenario Outline: An Area note GTD cannot read at the import makes the Standard import wait
+      Given an installation whose Area notes have Standards and whose nested note a Project is filed in has none
+      And the note "Areas/Work.md" <problem> just before GTD reads its Standard
+      When GTD starts on the new version
+      Then the Standard import waits with the category <category>, and the panel and the agent say so
+      And GTD wrote nothing to the vault
+
+      Examples:
+        | problem                                                    | category    |
+        | is deleted and the vault cannot be listed completely       | note_missing |
+        | cannot be reached                                          | unavailable |
 
     Scenario: A Standard section GTD cannot read exactly makes the Standard import wait
       Given an installation whose Area notes have Standards and whose nested note a Project is filed in has none

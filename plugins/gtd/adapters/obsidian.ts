@@ -10,6 +10,7 @@ import { correspondenceReceipt, noteSection, noteSaveReceipt, sectionSaveResult 
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 import type { PeopleSource, Profile } from '../application/people.ts';
+import type { ListingSource } from '../application/listings.ts';
 import { personSummary } from '../core/person-summary.ts';
 import { pageUrl, personAvatar } from '../person-contract.ts';
 
@@ -238,7 +239,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
    * One listing of the Contexts folder and everything under the Areas folder, for GTD's copies. A part that was not
    * listed completely is left out. Contexts are the notes directly in their folder, each with its `color` when valid.
    */
-  async readListings(signal: AbortSignal) {
+  async readListings(signal: AbortSignal): ReturnType<ListingSource['readListings']> {
     const root = this.config.root ?? '';
     const contexts = this.scope(contextsFolder), areas = this.scope(this.config.areasFolder ?? this.config.folder);
     const generation = this.generation;

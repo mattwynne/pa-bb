@@ -173,10 +173,10 @@ export function sqliteAreaStore(db: Db) {
       db.prepare('INSERT INTO gtd_area_standards_catalog VALUES (1, ?)').run(Date.now());
       return true;
     }).immediate(),
-    /** Standards the note does not show yet, with where the Area's note is. A refusal by the writer waits for a change. */
+    /** Standards the note does not show yet, with where the Area's note is. A hold that waits for the note to change is left out. */
     pendingStandards: (limit: number) => db.prepare<[number], StandardRow & { generation: string; path: string }>(`
       SELECT s.*, a.generation, a.path FROM gtd_area_standards s JOIN gtd_areas a ON a.id = s.area_id
-      WHERE s.pending = 1 AND a.folder = 0 AND s.failure IS NOT 'section_refused' ORDER BY s.failure IS NOT NULL, s.revision LIMIT ?`).all(limit)
+      WHERE s.pending = 1 AND a.folder = 0 AND (s.failure IS NULL OR s.failure NOT IN ('section_refused', 'standard_edited', 'standard_invalid')) ORDER BY s.failure IS NOT NULL, s.revision LIMIT ?`).all(limit)
       .map(row => ({ areaId: row.area_id, generation: row.generation, path: row.path, text: row.text, baseline: row.baseline,
         revision: row.revision })),
     standardCounts: () => db.prepare<[], { standards: number; awaitingObsidian: number }>(

@@ -1807,7 +1807,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     });
     return projecting;
   }
-  let profilesCheckedAt = 0, standardsCheckedAt = 0;
+  let profilesCheckedAt = 0, standardsCheckedAt = 0, standardsLogged = false;
   /** Every Area with a note, where its Standard section is read and written. */
   const standardNotes = () => areaCatalog.listed().filter(area => area.notePath?.endsWith('.md'))
     .map(area => ({ id: area.id, title: area.title, path: area.notePath! }));
@@ -1824,6 +1824,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
           throw error instanceof ProjectionHold && error.reason === 'section_unreadable' ? new StandardUnreadable() : error;
         }
       },
+      async listNotes(signal) {
+        const { config } = await configured('areasFolder');
+        const { targets } = await new ObsidianBackend(projectionSdk, scopeFor(config)).readListings(signal);
+        return targets ? new Set(targets.items.flatMap(item => item.kind === 'note' ? [item.path] : [])) : null;
+      },
     };
   };
   /** Every PROFILE_CHECK_MS, take in each Standard section whose note changed. Obsidian being unavailable changes nothing. */
@@ -1831,10 +1836,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (Date.now() - standardsCheckedAt < PROFILE_CHECK_MS) return;
     try {
       const started = performance.now();
-      const { takenIn, unread, held } = await standards.refresh(standardNotes(), standardSource(scope), signal);
+      const { takenIn, unread, held, cleared } = await standards.refresh(standardNotes(), standardSource(scope), signal);
       if (!unread) standardsCheckedAt = Date.now();
-      bb.log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${standardNotes().length} taken_in=${takenIn} held=${held} unread=${unread} ` +
-        `ms=${Math.round(performance.now() - started)}`);
+      // A Standard that starts or stops waiting is logged once; a check that finds nothing new is logged only after a start.
+      if (!standardsLogged || takenIn || unread || held || cleared) {
+        standardsLogged = true;
+        bb.log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${standardNotes().length} taken_in=${takenIn} held=${held} ` +
+          `cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
+      }
     } catch {
       if (!signal.aborted) bb.log.warn('GTD standard_refresh unavailable');
     }

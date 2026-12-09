@@ -51,6 +51,8 @@ export class FakeVault implements ProjectVault {
   refuseMoves = false;
   /** The section writer refuses every section save, as Obsidian does a section it cannot store exactly. */
   refuseSections = false;
+  /** `false` when the vault cannot be listed completely. */
+  listed = true;
   writes = 0;
 
   async note(path: string) {
@@ -250,6 +252,8 @@ export class GtdWorld extends World {
         const found = await vault.checkedSection(path, 'Standard');
         return found && { text: found.text, version: found.hash };
       },
+      listNotes: async () => vault.listed === false ? null
+        : new Set((await vault.inventory(['Areas'])).notes.map(note => note.path)),
     };
   }
   /** Whether the first start has imported the Standards. */

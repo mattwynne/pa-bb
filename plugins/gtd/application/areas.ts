@@ -115,6 +115,8 @@ export interface StandardSource {
   noteVersion(path: string, signal: AbortSignal): Promise<string | null>;
   /** The note's Standard section, read exactly, and the version it was read from; `null` when there is no note. */
   readStandard(path: string, signal: AbortSignal): Promise<{ text: string; version: string } | null>;
+  /** Every note under the Areas folder, from a complete listing, or `null` when the listing was not complete. */
+  listNotes(signal: AbortSignal): Promise<ReadonlySet<string> | null>;
 }
 const empty: AreaStandard = { text: '', revision: 0, baseline: '', version: null, pending: false, failure: null };
 const READS = 8;
@@ -136,30 +138,34 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
    * The note's Standard section as read at `version`, by a read that started from `seen`. Taken in when GTD's Standard
    * has not changed since GTD last wrote or read the section; when both changed, GTD's stays and the note waits.
    */
-function observe(id: string, read: { text: string; version: string }, seen: AreaStandard) {
+  function observe(id: string, read: { text: string; version: string }, seen: AreaStandard) {
     const section = rules.normalize(read.text);
     return store.transaction(() => {
       const before = current(id);
       // A read that started before a save or a delivery describes a Standard GTD no longer has.
       if (!area(id) || JSON.stringify(before) !== JSON.stringify(seen)) return 'stale' as const;
-      // A note that reads clears its hold, except a refusal by the writer, which is retried once the note has changed.
-      const failure = before.failure === 'section_refused' && before.version === read.version ? before.failure : null;
-      if (section === before.baseline) {
+      const hold = (failure: string) => {
         store.putStandard(id, { ...before, version: read.version, failure });
-        return 'unchanged' as const;
-      }
-      if (!before.pending) {
-        store.putStandard(id, { ...before, text: section, baseline: section, version: read.version, revision: before.revision + 1, failure: null });
-        store.journal({ requestId: `observe:${id}:${read.version}`, areaId: id, command: 'standard_observed',
-          before: { standard: before.text }, after: { standard: section } });
-        return 'taken_in' as const;
+        return before.failure === failure ? 'still_held' as const : 'held' as const;
+      };
+      // What GTD last wrote or read is in the note: GTD's Standard is delivered by the next pass. A hold waits for the
+      // note to change; the refusal of a section GTD's own rules accept is not tried again until then.
+      if (section === before.baseline) {
+        const failure = before.failure === 'section_refused' && before.version === read.version ? before.failure : null;
+        store.putStandard(id, { ...before, version: read.version, failure });
+        return before.failure && !failure ? 'cleared' as const : 'unchanged' as const;
       }
       if (section === before.text) {
         store.putStandard(id, { ...before, baseline: section, version: read.version, pending: false, failure: null });
-        return 'unchanged' as const;
+        return before.failure ? 'cleared' as const : 'unchanged' as const;
       }
-      store.putStandard(id, { ...before, version: read.version, failure: 'standard_edited' });
-      return 'held' as const;
+      // A section GTD could not deliver itself is never taken in: GTD's Standard stays and the note waits.
+      if (rules.standard(section)) return hold('standard_invalid');
+      if (before.pending) return hold('standard_edited');
+      store.putStandard(id, { ...before, text: section, baseline: section, version: read.version, revision: before.revision + 1, failure: null });
+      store.journal({ requestId: `observe:${id}:${read.version}`, areaId: id, command: 'standard_observed',
+        before: { standard: before.text }, after: { standard: section } });
+      return 'taken_in' as const;
     });
   }
   return {
@@ -198,10 +204,11 @@ function observe(id: string, read: { text: string; version: string }, seen: Area
     },
     /**
      * Check each Area note's version and take in each Standard section whose note changed. A note that cannot be read
-     * keeps GTD's Standard. Returns how many were taken in and how many could not be read.
+     * keeps GTD's Standard. Counts what was taken in, could not be read, started to wait, or stopped waiting.
      */
     async refresh(notes: { id: string; path: string }[], source: StandardSource, signal: AbortSignal) {
-      let takenIn = 0, unread = 0, held = 0, next = 0;
+      const counts = { takenIn: 0, unread: 0, held: 0, cleared: 0 };
+      let next = 0;
       const check = async ({ id, path }: { id: string; path: string }) => {
         const seen = store.transaction(() => current(id));
         try {
@@ -209,14 +216,15 @@ function observe(id: string, read: { text: string; version: string }, seen: Area
           const read = await source.readStandard(path, signal);
           if (!read) return;
           const result = observe(id, read, seen);
-          if (result === 'taken_in') takenIn++;
-          if (result === 'held') held++;
-        } catch { signal.throwIfAborted(); unread++; }
+          if (result === 'taken_in') counts.takenIn++;
+          if (result === 'held') counts.held++;
+          if (result === 'cleared') counts.cleared++;
+        } catch { signal.throwIfAborted(); counts.unread++; }
       };
       await Promise.all(Array.from({ length: Math.min(READS, notes.length) }, async () => {
         while (next < notes.length) await check(notes[next++]!);
       }));
-      return { takenIn, unread, held };
+      return counts;
     },
     /**
      * The first import: read every Area note's Standard section exactly, or name what it waits for. Writes nothing to
@@ -226,15 +234,23 @@ function observe(id: string, read: { text: string; version: string }, seen: Area
       write: (store: () => void) => void): Promise<{ state: 'imported'; standards: number } | { state: 'waiting'; reason: string;
         problems?: { title: string; reason: string }[] }> {
       const read: { id: string; text: string; version: string | null }[] = [], problems: { title: string; reason: string }[] = [];
-      let next = 0;
+      let next = 0, listing: Promise<ReadonlySet<string> | null> | undefined;
       await Promise.all(Array.from({ length: Math.min(READS, notes.length) }, async () => {
         while (next < notes.length) {
           const { id, title, path } = notes[next++]!;
           try {
-            // An Area whose note has gone has no Standard to import. Its Standard starts empty, and the take-in reads the
-            // note if it returns.
             const found = await source.readStandard(path, signal);
-            read.push(found ? { id, text: rules.normalize(found.text), version: found.version } : { id, text: '', version: null });
+            if (found) {
+              const text = rules.normalize(found.text);
+              if (rules.standard(text)) problems.push({ title, reason: 'standard_invalid' });
+              else read.push({ id, text, version: found.version });
+              continue;
+            }
+            // An Area whose note a complete listing shows has gone has no Standard to import: it starts empty, and the
+            // take-in reads the note if it returns. Without that listing, the import waits.
+            const listed = await (listing ??= source.listNotes(signal));
+            if (listed && !listed.has(path)) read.push({ id, text: '', version: null });
+            else problems.push({ title, reason: 'note_missing' });
           } catch (error) {
             signal.throwIfAborted();
             problems.push({ title, reason: error instanceof StandardUnreadable ? 'standard_unreadable' : 'unavailable' });

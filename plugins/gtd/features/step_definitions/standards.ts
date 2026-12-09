@@ -9,6 +9,7 @@ type StandardWorld = GtdWorld & {
   standardOutcome?: StandardOutcome; areaOutcome?: { state: string }; request?: string; seen?: string;
   installation?: Installation; before?: unknown; status?: any;
   toolOutcome?: { operationId: string; outcome: string; reason?: string }; lastSave?: Record<string, unknown>; standards0?: unknown;
+  dropped?: { path: string; problem: string };
 };
 /** Steps write a newline in a Standard as `\n`. */
 const text = (value: string) => value.replaceAll('\\n', '\n');
@@ -126,7 +127,7 @@ Given('the child Area {string} of {string} with its note and no Standard section
 });
 When('someone changes the Standard of {string} to {string} in Obsidian', function (this: StandardWorld, title: string, standard: string) {
   const entry = noteBody(this, title);
-  this.vault!.entries.set(areaId(title), { ...entry, body: bodySection(entry.body, 'Standard').put(standard) });
+  this.vault!.entries.set(areaId(title), { ...entry, body: bodySection(entry.body, 'Standard').put(text(standard)) });
 });
 When('someone adds the Action {string} to the Area note {string} in Obsidian', function (this: StandardWorld, action: string, title: string) {
   const entry = noteBody(this, title);
@@ -142,11 +143,17 @@ Then('the journal records that GTD took in the Standard of {string} once', funct
 Given('Obsidian\'s section writer refuses every save', function (this: StandardWorld) { this.vault!.refuseSections = true; });
 When('Obsidian\'s section writer accepts saves again', function (this: StandardWorld) { this.vault!.refuseSections = false; });
 Then('the projection does not try it again', async function (this: StandardWorld) {
+  const [refuse, writes, body] = [this.vault!.refuseSections, this.vault!.writes, noteBody(this, 'Home').body];
   this.vault!.refuseSections = false;
   const pass = await this.project();
-  this.vault!.refuseSections = true;
-  assert.equal(pass.standards, 0);
-  assert.equal(bodySection(noteBody(this, 'Home').body, 'Standard').text, 'Sweep weekly.');
+  this.vault!.refuseSections = refuse;
+  assert.deepEqual([pass.standards, this.vault!.writes, noteBody(this, 'Home').body], [0, writes, body]);
+});
+Then('GTD shows that the Standard of {string} waits because {word}', function (this: StandardWorld, _title: string, reason: string) {
+  assert.deepEqual([this.areaCatalog!.standardFailures(), this.areaCatalog!.standardCounts().awaitingObsidian], [[{ reason, count: 1 }], 0]);
+});
+Then('the journal records no Standard taken in', function (this: StandardWorld) {
+  assert.equal(standardJournal(this).filter(entry => entry.command === 'standard_observed').length, 0);
 });
 
 // The installed plugin over a synthetic vault.
@@ -239,7 +246,16 @@ Then('no log entry contains the text of a Standard', function (this: StandardWor
 // The first import.
 const snapshot = (installation: Installation) => ({ notes: JSON.stringify([...installation.notes].sort()), writes: installation.writes.length });
 Given('an installation whose Area notes have Standards and whose nested note a Project is filed in has none', function (this: StandardWorld) {
-  const installation = this.installation = new Installation();
+  const installation = this.installation = new Installation({ rpc: ({ method, input }) => {
+    const dropped = this.dropped;
+    if (method !== 'noteEvidence' || input.requiredSection !== 'Standard' || !dropped || input.path !== dropped.path) return undefined;
+    const { problem } = dropped;
+    this.dropped = undefined;
+    if (problem === 'cannot be reached') { installation.offline = true; throw new Error('Obsidian is not connected'); }
+    installation.notes.delete(input.path);
+    if (problem.includes('cannot be listed completely')) installation.incomplete = true;
+    return undefined;
+  } });
   installation.notes.set('Areas/Home.md', homeNote().replace('| [[People/Alex Example]] | Owner |\n', ''));
   installation.notes.set('Areas/Work.md', '## Standard\n\n### Weekly\n\nClear the desk.\n\n## TODO\n\n- [ ] Review the Area\n');
   installation.folders.push('Areas/Home');
@@ -273,9 +289,22 @@ Then('no Standard import runs and the Standards are the same', async function (t
 });
 Then('the Standard import waits with the category {word}, and the panel and the agent say so', async function (this: StandardWorld, category: string) {
   const { standards } = this.status.areas;
-  assert.deepEqual([standards.state, standards.reason, standards.problems.map((row: { reason: string }) => row.reason)],
+  assert.deepEqual([standards.state, standards.reason, [...new Set(standards.problems.map((row: { reason: string }) => row.reason))]],
     ['waiting', 'standards', [category]]);
   const waiting = { waiting: { stage: 'standards', reason: 'standards', categories: [category] } };
   assert.deepEqual(await readTool(this, 'Home'), waiting);
   assert.deepEqual(await this.installation!.host.harness.behavior.callRpc('readAreaStandard', { source: 'vault', id: 'Areas/Home.md' }), waiting);
+});
+Given('the note {string} {}just before GTD reads its Standard', function (this: StandardWorld, path: string, problem: string) {
+  this.dropped = { path, problem: problem.trim() };
+  this.before = { notes: JSON.stringify([...this.installation!.notes].sort()), writes: this.installation!.writes.length };
+});
+Then('the Standard import has finished and {string} has an empty Standard', async function (this: StandardWorld, title: string) {
+  assert.equal(this.status.areas.standards.state, 'imported', JSON.stringify(this.status.areas.standards));
+  assert.equal(this.status.areas.standards.standards, 1);
+  assert.equal((await readTool(this, title)).text, '');
+  assert.equal((await readTool(this, 'Home')).text, 'Sweep weekly.');
+});
+Then('GTD wrote nothing to the vault', function (this: StandardWorld) {
+  assert.equal(this.installation!.writes.length, (this.before as { writes: number }).writes);
 });
