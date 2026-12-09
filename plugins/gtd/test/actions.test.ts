@@ -211,11 +211,8 @@ test('Area Action tools, CLI and RPC share one list in GTD and check its version
   assert.equal(installation.writes.length, writes);
 });
 
-test('an agent can inspect an Action save by its retained ID, including one Obsidian recorded before the upgrade', async t => {
-  const legacy = '019b76da-a800-7000-8000-000000000009';
-  const installation = new Installation({ rpc: ({ method, input }) => method === 'actionSaveReceipt' ? {
-    receipt: input.operationId === legacy ? { source: 'obsidian_ledger', stage: 'terminal_receipt', outcome: 'saved_locally_pending_sync',
-      at: '2026-01-01T00:00:00.000Z' } : null, coverage: 'available' } : undefined });
+test('an agent repeating an Action save with the same operation ID gets its first outcome', async t => {
+  const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
   installation.notes.set('Areas/Home.md', '## TODO\n\n- [ ] sentinel-private-text\n');
   await installation.imported();
@@ -227,19 +224,13 @@ test('an agent can inspect an Action save by its retained ID, including one Obsi
     assert.ok(typeof result !== 'string' && !result.isError);
     return JSON.parse((result.content[0] as { text: string }).text);
   };
-  const inspect = (operationId: string) => send('gtd_inspect_action_save', { operationId });
-  const operationId = (index: number) => `019b76da-a800-7000-8000-00000000000${index}`;
   const { version } = await send('gtd_list_actions', area);
-  assert.equal((await send('gtd_edit_action', { ...area, operationId: operationId(1), line: 1, version, status: 'in_progress' })).outcome, 'saved_in_gtd');
-  const saved = await inspect(operationId(1));
-  assert.deepEqual([saved.domainCommit, saved.status], ['committed', 'saved_in_gtd']);
-  assert.equal((await send('gtd_edit_action', { ...area, operationId: operationId(2), line: 1, version: 'b'.repeat(64), status: 'done' })).outcome, 'not_saved');
-  assert.equal((await inspect(operationId(3))).missingEvidence, 'operation_record');
-  const before = await inspect(legacy);
-  assert.equal(before.status, 'confirmed_local_save');
-  const cli = await harness.behavior.runCli(['actions', 'inspect-save', '--operation-id', legacy]);
-  assert.deepEqual(JSON.parse(cli.stdout!), before);
-  assert.doesNotMatch(JSON.stringify([saved, before, harness.inspection.logEntries]), /sentinel-private/);
+  const edit = { ...area, operationId: '019b76da-a800-7000-8000-000000000001', line: 1, version, status: 'in_progress' };
+  assert.equal((await send('gtd_edit_action', edit)).outcome, 'saved_in_gtd');
+  const after = await send('gtd_list_actions', area);
+  assert.equal((await send('gtd_edit_action', edit)).outcome, 'saved_in_gtd');
+  assert.deepEqual(await send('gtd_list_actions', area), after);
+  assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /sentinel-private/);
 });
 
 test('a Project Action saved in GTD is confirmed thread-link evidence, as an Obsidian save is', async t => {

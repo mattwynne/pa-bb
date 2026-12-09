@@ -154,9 +154,9 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (con
   };
   const correlation = { operationId: z.uuidv7().optional().describe('Fresh UUIDv7 for this attempt. Retain it before calling so a lost tool reply can be investigated.') };
   const target = 'Use the kind and exact source and ID returned by GTD inventory.';
-  const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Use gtd_inspect_action_save with the operation ID after uncertainty.';
+  const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. After uncertainty, repeat the same request with the same operation ID: GTD returns its first outcome.';
   register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) for a Project or Area. ${target}`, (input, context) => ports.list(input, context.signal), readError);
-  register(actionToolNames[1], actionInputs.add.safeExtend(correlation), `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Use gtd_inspect_action_save with the operation ID after uncertainty.`,
+  register(actionToolNames[1], actionInputs.add.safeExtend(correlation), `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. After uncertainty, repeat the same request with the same operation ID: GTD returns its first outcome.`,
     ({ operationId, ...input }, context) => write({ ...input, operation: 'add' }, context, operationId), writeError);
   register(actionToolNames[2], actionInputs.edit.safeExtend(correlation), `On request, edit an action’s text, contexts or state (todo, in_progress, done). Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
     ({ operationId, ...input }, context) => write({ ...input, operation: 'edit' }, context, operationId), writeError);

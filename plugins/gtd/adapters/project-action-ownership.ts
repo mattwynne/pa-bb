@@ -65,7 +65,7 @@ const inventoryMaxAge = 5 * 60_000;
 const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
 const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask',
   'readSectionLinks', 'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'previewCorrespondencePatch', 'moveReceipt',
-  'actionSaveReceipt', 'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
+  'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
 const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSectionLinks']);
 const linkHeading = z.enum(Object.values(correspondenceSections));
 // GTD writes an Area's Standard through this SDK. Relationships tables are written by the projection.
