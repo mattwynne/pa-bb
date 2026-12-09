@@ -1,6 +1,6 @@
 # 037 — Save Areas and their Actions in GTD
 
-**Status** · In progress. Continues [036](036-gtd-projects-normal-update.md) and closes two of its known gaps. Supersedes the Area parts of [033's production TODO ownership](033-gtd-owned-state-production-todo.md).
+**Status** · Delivered and running on local-path BB. Continues [036](036-gtd-projects-normal-update.md) and closes two of its known gaps. Supersedes the Area parts of [033's production TODO ownership](033-gtd-owned-state-production-todo.md).
 
 ## Owner decisions
 
@@ -54,3 +54,5 @@ The Area rename planner and its `area_renames` path, checked Area TODO activatio
 ## Done
 
 The update is running in the owner's existing BB installation. A read-only check confirms the Project, Area and Action counts match the counts before the update (the held Area is expected to change), the first projection changed nothing in the vault, linked threads resolve, old Area links resolve, nothing is awaiting Obsidian, and no work is held. Record the running revision and the check in the iteration ledger.
+
+Live GTD runs `436114b2`. Before the reload, a trial of the final build over fresh copies of the database and the vault's Areas and Projects folders imported 12 Areas and 5 child Areas, mapped all 78 Project filings to Area IDs, adopted all 9 Area owner rows including the held one, and wrote nothing to the copied vault through the first projection and one scheduled pass. The live import matched it: 17 Areas, one `.md` alias, nothing awaiting Obsidian or held. Project and Action counts and Action contents matched the backup. The held Area now shows its 3 open Actions. The 367 files in the Areas and Projects folders matched their pre-update checksums after both reloads. Every Area page opened by its old link and by its ID with the same Actions and Projects, the three threads linked to the folder Area's `.md` path resolve, and the post-import check found 0 problems. Rendered review at desktop and phone widths, and by keyboard, found one regression, a folder Area's standard showing a read error; it was fixed before delivery.
