@@ -39,13 +39,17 @@ test('vault selector offers discovered roots, scopes folders relative to the vau
   try {
     await assert.rejects(host.harness.behavior.setSettings({ vaultId: 'unoffered' }));
     await host.harness.behavior.setSettings({ vaultId: 'one/Life', areasFolder: 'Areas' });
-    // Area targets are read from the chosen vault root, relative to its Areas folder.
+    // Before the first listing GTD has no copy of the Areas folder to offer.
+    assert.notEqual((await host.harness.behavior.runCli(['area-targets', '--json'])).exitCode, 0);
+    // The scheduled pass lists the chosen vault root, relative to its Areas folder, into GTD's copy.
+    await host.harness.behavior.runSchedule('production-action-delivery');
     const result = JSON.parse((await host.harness.behavior.runCli(['area-targets', '--json'])).stdout!);
-    assert.deepEqual(folders, ['Life']);
+    assert.ok(folders.length && folders.every(root => root === 'Life'), JSON.stringify(folders));
     assert.ok(result.entries.some((entry: { path: string }) => entry.path === 'Life/Areas/Launch.md'), JSON.stringify(result));
+    // The copy is offered unchanged when the vault cannot be read.
     present = false;
-    const missing = await host.harness.behavior.runCli(['area-targets', '--json']);
-    assert.notEqual(missing.exitCode, 0);
+    const offline = await host.harness.behavior.runCli(['area-targets', '--json']);
+    assert.deepEqual(JSON.parse(offline.stdout!), result);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 

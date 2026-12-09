@@ -1,7 +1,7 @@
-import { posix } from 'node:path';
 import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { readVaultInventory, relativeFolder, vaultOptions } from '../adapters/obsidian.ts';
+import { relativeFolder } from '../adapters/obsidian.ts';
+import type { ListingCopies } from '../application/listings.ts';
 import { readThreadReferences } from './thread-references.ts';
 import { areaIdsSchema, deferDate, statuses } from './model.ts';
 import { projectTitle, reference } from '../contract.ts';
@@ -39,43 +39,36 @@ export function safeChangeError(e: unknown) {
     : 'Evidence unavailable or changed. Inspect the Project and its notes before any further write.';
 }
 
-/** Browse the configured Areas folder one level at a time. Reads only. */
-export function areaTargets(bb: BbPluginApi, settings: () => Promise<Config>) {
+/** Browse the configured Areas folder one level at a time, from GTD's copy of it. Reads only. */
+export function areaTargets(settings: () => Promise<Config>, copies: Pick<ListingCopies, 'targets'>) {
   async function scope() {
     const { vaultId, projectsFolder, areasFolder } = await settings();
     if (vaultId === '__none__') return refuse('Choose a vault first.');
     const [source, ...rest] = vaultId.split('/');
-    const root = rest.join('/');
-    return { config: { vaultId, projectsFolder, areasFolder }, source, root, areas: [root, areasFolder].filter(Boolean).join('/') };
+    return { source, areas: [rest.join('/'), areasFolder].filter(Boolean).join('/'), config: { vaultId, projectsFolder, areasFolder } };
   }
-  return async function browse(input: z.infer<typeof browseInput>, signal: AbortSignal) {
+  return async function browse(input: z.infer<typeof browseInput>, _signal: AbortSignal) {
     const s = await scope();
     const folder = input.folder ?? s.areas;
     if (folder !== s.areas && !folder.startsWith(s.areas + '/'))
       refuse('Choose a folder inside the configured Areas folder.');
-    if (s.root && !(await vaultOptions(bb.sdk, signal)).vaults.some((v) => v.selection === s.config.vaultId))
-      refuse('Selected vault is unavailable.');
-    const data = await readVaultInventory(bb.sdk, { vaultId: s.source, root: s.root, folders: [folder], fields: [] }, signal);
-    const children = [
-      ...data.notes.filter(note => posix.dirname(note.path) === folder).map(note => ({ path: note.path, kind: 'note' })),
-      ...data.folders.filter(path => posix.dirname(path) === folder).map(path => ({ path, kind: 'folder' })),
-    ].sort((a, b) => a.path.localeCompare(b.path, 'en'));
+    const copy = copies.targets(folder);
+    // Until the first listing, or after the settings name another folder, GTD has no copy to offer.
+    if (!copy || copy.source !== s.source || copy.root !== s.areas) refuse('GTD has not listed this Areas folder yet. Try again in a minute.');
     const start = input.offset ?? 0;
     let bytes = 0;
     const entries = [];
-    for (const entry of children.slice(start, start + 100)) {
+    for (const entry of copy!.entries.slice(start, start + 100)) {
       bytes += Buffer.byteLength(entry.path) + 80;
       if (bytes > 40000) break;
       entries.push(entry);
     }
-    if (JSON.stringify((await scope()).config) !== JSON.stringify(s.config))
-      refuse('GTD settings changed. Stop and inspect the selected source.');
     return {
       source: s.source,
       folder,
       entries,
-      incomplete: data.incomplete || !data.folders.includes(folder),
-      nextOffset: start + entries.length < children.length ? start + entries.length : null,
+      incomplete: false,
+      nextOffset: start + entries.length < copy!.entries.length ? start + entries.length : null,
     };
   };
 }

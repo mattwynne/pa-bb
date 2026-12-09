@@ -1,0 +1,57 @@
+/** A Context as its source defines it: a name and, when it has one, its colour. */
+export type ContextDefinition = { name: string; color: string | null };
+/** A place under the Areas folder a Project can be filed in, or a folder to look in. */
+export type AreaTarget = { path: string; kind: 'note' | 'folder' };
+/** A copy of one listing: the source and folder it was taken from, and what it listed. */
+export type ListingCopy<T> = { source: string; folder: string; items: T[] };
+
+/** GTD's copies of the Contexts and Areas folder listings. */
+export interface ListingStore {
+  transaction<T>(run: () => T): T;
+  contexts(): ListingCopy<ContextDefinition> | undefined;
+  putContexts(copy: ListingCopy<ContextDefinition>): void;
+  targets(): ListingCopy<AreaTarget> | undefined;
+  putTargets(copy: ListingCopy<AreaTarget>): void;
+}
+/** One listing of the Contexts and Areas folders. A part the source could not list completely is absent. */
+export interface ListingSource {
+  readListings(signal: AbortSignal): Promise<{ contexts?: ListingCopy<ContextDefinition>; targets?: ListingCopy<AreaTarget> }>;
+}
+
+const sameCopy = (a: ListingCopy<unknown> | undefined, b: ListingCopy<unknown>) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * The Contexts folder and the notes under the Areas folder are their source's. GTD keeps a copy of each, refreshed by
+ * the scheduled pass, and shows only the copy. An incomplete listing leaves the copy as it was.
+ */
+export function listingCopies(store: ListingStore) {
+  return {
+    /** Replace each copy the listing gave completely. Returns which copies changed. */
+    async refresh(source: ListingSource, signal: AbortSignal) {
+      const { contexts, targets } = await source.readListings(signal);
+      signal.throwIfAborted();
+      return store.transaction(() => {
+        const changed = { contexts: !!contexts && !sameCopy(store.contexts(), contexts), targets: !!targets && !sameCopy(store.targets(), targets) };
+        if (changed.contexts) store.putContexts(contexts!);
+        if (changed.targets) store.putTargets(targets!);
+        return changed;
+      });
+    },
+    contexts: () => store.transaction(() => store.contexts()),
+    /** The notes and folders directly in `folder`, from the copy, in path order. */
+    targets(folder?: string) {
+      return store.transaction(() => {
+        const copy = store.targets();
+        return copy && { source: copy.source, root: copy.folder,
+          entries: copy.items.filter(item => item.path.slice(0, item.path.lastIndexOf('/')) === (folder ?? copy.folder)) };
+      });
+    },
+    /** How many Contexts and Areas folder entries the copies hold, `null` before the first listing. */
+    counts: () => store.transaction(() => ({ contexts: store.contexts()?.items.length ?? null, areaTargets: store.targets()?.items.length ?? null })),
+    /** Whether the copy has this note under the Areas folder. */
+    hasNote(path: string) {
+      return store.transaction(() => !!store.targets()?.items.some(item => item.kind === 'note' && item.path === path));
+    },
+  };
+}
+export type ListingCopies = ReturnType<typeof listingCopies>;

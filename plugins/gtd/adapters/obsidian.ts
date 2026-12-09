@@ -234,25 +234,37 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
 
   async readProfile(path: string, signal: AbortSignal) { return (await this.readPerson(path, signal)).profile; }
 
-  async listContexts(signal: AbortSignal) {
+  /**
+   * One listing of the Contexts folder and everything under the Areas folder, for GTD's copies. A part that was not
+   * listed completely is left out. Contexts are the notes directly in their folder, each with its `color` when valid.
+   */
+  async readListings(signal: AbortSignal) {
     const root = this.config.root ?? '';
-    const folder = this.scope(contextsFolder);
+    const contexts = this.scope(contextsFolder), areas = this.scope(this.config.areasFolder ?? this.config.folder);
     const generation = this.generation;
     const inventory = await readVaultInventory(this.sdk, {
-      vaultId: this.config.vaultId, root, folders: [folder], metadataFolders: [folder], metadataDepth: 1, fields: ['color'],
+      vaultId: this.config.vaultId, root, folders: [contexts, areas], metadataFolders: [contexts], metadataDepth: 1, fields: ['color'],
     }, signal);
     this.checkGeneration(generation, signal);
-    const names = new Set<string>();
-    const colors = new Map<string, string>();
+    if (inventory.incomplete) return {};
+    const colors = new Map<string, string | null>();
     for (const { path, properties, malformed } of inventory.notes) {
-      if (!immediate(path, folder)) continue;
+      if (!immediate(path, contexts)) continue;
       const name = contextName.safeParse(posix.basename(path, '.md'));
       if (!name.success) continue;
-      names.add(name.data);
       const color = contextColor.safeParse(properties.color);
-      if (!malformed && color.success) colors.set(name.data, color.data);
+      colors.set(name.data, !malformed && color.success ? color.data : colors.get(name.data) ?? null);
     }
-    return { source: this.config.vaultId, names: [...names].sort((a, b) => a.localeCompare(b)), colors: Object.fromEntries(colors), complete: !inventory.incomplete };
+    const source = this.config.vaultId;
+    const under = (path: string) => path.startsWith(areas + '/');
+    return {
+      contexts: { source, folder: contexts, items: [...colors].map(([name, color]) => ({ name, color }))
+        .sort((a, b) => a.name.localeCompare(b.name)) },
+      ...(inventory.folders.includes(areas) && { targets: { source, folder: areas, items: [
+        ...inventory.notes.filter(note => under(note.path)).map(note => ({ path: note.path, kind: 'note' as const })),
+        ...inventory.folders.filter(under).map(path => ({ path, kind: 'folder' as const })),
+      ].sort((a, b) => a.path.localeCompare(b.path, 'en')) } }),
+    };
   }
 
   async readCorrespondenceSections({ source, id }: { source: string; id: string }, signal: AbortSignal) {

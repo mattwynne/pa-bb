@@ -6,6 +6,8 @@ import { sqlitePeopleStore } from './adapters/people-sqlite.ts';
 import { PROFILE_CHECK_MS, peopleCommands, peopleProfiles, preparePeopleImport, type ImportOwner, photoMime } from './application/people.ts';
 import { pathKey } from './core/path-key.ts';
 import { areaCommands, type ChildArea } from './application/areas.ts';
+import { listingCopies } from './application/listings.ts';
+import { sqliteListingStore } from './adapters/listing-sqlite.ts';
 import { inNextActions, projectCommands, type ProjectOutcome } from './application/projects.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { projectActionOwnership } from './adapters/project-action-ownership.ts';
@@ -169,6 +171,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const areaCmds = areaCommands(areaCatalog.store, catalog.store, projects,
     { create: (id, path) => production.initializeLocalActions(catalog.scope()!, id, id, 'area', path) },
     projectRules, () => 'area-' + randomUUID(), () => wakeProjection());
+  // GTD's copies of the Contexts folder and of the notes under the Areas folder. Showing them never reads Obsidian.
+  const listings = listingCopies(sqliteListingStore(db));
   // The projection writes owned Project notes under the owner's lock, outside the guarded SDK.
   const projectionSdk = bb.sdk;
   bb = Object.create(bb, { sdk: { value: production.guardedSdk } });
@@ -1005,7 +1009,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const area = target.kind === 'area' && areasReady() ? localArea(target) : undefined;
     if (area) return { id: area.area.id, title: area.area.title, stableId: area.area.id };
   });
-  const browseAreaTargets = areaTargets(bb, () => settings.get());
+  const browseAreaTargets = areaTargets(() => settings.get(), listings);
   const requestId = (id?: string) => id ?? randomUUID();
   /** Run one status command on a catalog Project. Deferral has its own command. */
   const setCatalogStatus = (input: z.infer<typeof reference> & { status: string; requestId?: string }): ProjectOutcome => {
@@ -1026,19 +1030,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     for (const ref of input.areaPaths ?? (input.areaPath ? [input.areaPath] : [])) {
       const known = localArea({ source: input.source, id: ref });
       if (known) { areaIds.push(known.area.id); continue; }
-      const child = await childArea(ref, signal);
+      const child = childArea(ref);
       if (!child) return { state: 'invalid' };
       children.push(child);
     }
     return areaCmds.fileProject({ requestId: request, projectId: id, areaIds, children });
   };
-  /** A nested note in a known top-level Area, confirmed to exist as gtd_browse_area_targets offers it. */
-  const childArea = async (path: string, signal: AbortSignal): Promise<ChildArea | undefined> => {
+  /** A nested note in a known top-level Area, one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */
+  const childArea = (path: string): ChildArea | undefined => {
     if (!path.endsWith('.md') || path !== posix.normalize(path)) return;
     const parent = areaCatalog.listed().find(area => !area.parentId && path.startsWith(area.notePath!.replace(/\/$|\.md$/u, '') + '/'));
-    if (!parent) return;
-    const listing = await browseAreaTargets({ folder: posix.dirname(path) }, signal);
-    if (!listing.entries.some(entry => entry.kind === 'note' && entry.path === path)) return;
+    if (!parent || !listings.hasNote(path)) return;
     return { parentId: parent.id, title: posix.basename(path, '.md'), path };
   };
   const linkChanges = new Map<string, Promise<unknown>>();
@@ -1199,13 +1201,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       throw safe;
     }
   };
+  /** The Contexts, from GTD's copy of the Contexts folder. */
   const listContexts = async (signal: AbortSignal) => {
     try {
-      const selection = await configured('projectsFolder');
-      const result = await backendFor(selection).listContexts(signal);
-      if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
-      if (!result.complete) diagnose('contexts_read', 'partial');
-      return result;
+      const { config } = await configured('projectsFolder');
+      const copy = listings.contexts();
+      if (!copy || copy.source !== scopeFor(config).vaultId) throw new GtdError('source_unavailable');
+      return { source: copy.source, complete: true, names: copy.items.map(item => item.name),
+        colors: Object.fromEntries(copy.items.flatMap(({ name, color }) => color ? [[name, color]] : [])) };
     } catch (error) {
       const safe = safeError(error, signal);
       if (safe.code !== 'cancelled') diagnose('contexts_read', safe.code);
@@ -1785,6 +1788,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     return projecting;
   }
   let profilesCheckedAt = 0;
+  /** One listing of the Contexts and Areas folders into GTD's copies. An incomplete listing changes nothing. */
+  async function refreshListings(signal: AbortSignal) {
+    try {
+      const { config } = await configured('areasFolder');
+      const changed = await listings.refresh(new ObsidianBackend(projectionSdk, scopeFor(config)), signal);
+      if (changed.contexts || changed.targets) bb.log.info(`GTD listing_refresh contexts=${changed.contexts} area_targets=${changed.targets}`);
+    } catch {
+      if (!signal.aborted) bb.log.warn('GTD listing_refresh unavailable');
+    }
+  }
   /**
    * Bring GTD's People up to date with a complete People folder listing, copy anyone who has no copy yet, and every
    * PROFILE_CHECK_MS re-read each note whose version changed. Obsidian being unavailable changes nothing.
@@ -1945,6 +1958,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const importBoth = async (signal: AbortSignal) => {
     await importCatalog(signal);
     await importAreaCatalog(signal);
+    await refreshListings(signal);
     await importPeopleCatalog(signal);
     await fillProfiles(signal);
   };
@@ -1976,6 +1990,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (peopleReady() && !peopleCatalog.filled() && profileFill.state !== 'running')
       await fillProfiles(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
     const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)]);
+    await refreshListings(signal);
     await withWrite(async () => {
       await runProjection(signal);
       await production.syncScheduledPage(signal);
@@ -1991,6 +2006,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
             notUpdated: catalog.failures() }),
           areas: areas ? { ...areaImport, state: 'imported', areas: areaCatalog.listed().length,
             awaitingObsidian: areaCatalog.pendingCount(), notUpdated: areaCatalog.failures() } : areaImport,
+          listings: listings.counts(),
           people: peopleReady() ? { ...peopleImport, state: 'imported', ...peopleCatalog.counts(),
             awaitingObsidian: peopleCatalog.pendingCount(), notUpdated: peopleCatalog.failures(),
             profiles: profilesReady() ? { state: 'filled', ...peopleCatalog.profileCounts() } : profileFill } : peopleImport }) };
