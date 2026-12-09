@@ -184,9 +184,25 @@ try {
       };
     });
     let avatarSearches = 0, bioSearches = 0;
-    let directoryState = 'error', relationshipFailure = true;
+    let directoryState = 'error', relationshipFailure = true, personWaiting = true;
+    const profilesWaiting = { stage: 'profiles', reason: 'profiles', categories: ['note_unreadable'] };
     const jo = { source: 'one', id: 'People/Jo Example.md' };
-    if (mode === 'person-avatar') await writeFile(join(vault, avery.id), exampleNote);
+    if (mode === 'person-avatar' && await readFile(join(vault, avery.id), 'utf8') !== exampleNote) {
+      // Put the note back as an edit made in Obsidian. GTD shows it once its next version check copies it.
+      await writeFile(join(vault, avery.id), exampleNote);
+      const input = join(root, 'read-person.json');
+      await writeFile(input, JSON.stringify(avery));
+      const expected = createHash('sha256').update(exampleNote).digest('hex');
+      const started = Date.now();
+      for (;;) {
+        const shown = JSON.parse(await cli('plugin', 'rpc', 'call', 'gtd', 'readPerson', '--input-file', input, '--json'));
+        const person = shown.result ?? shown;
+        if (person.version === expected && !person.avatar && !person.bio) break;
+        assert.ok(Date.now() - started < 7 * 60_000, 'GTD did not copy the edited People note within its version check');
+        await new Promise(resolve => setTimeout(resolve, 10_000));
+      }
+      console.log(`person-avatar ${width}: an edit made in the vault was copied after ${Math.round((Date.now() - started) / 1000)}s`);
+    }
     const errors = []; const consoleErrors = []; page.on('pageerror', error => errors.push(error.message)); page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
     const projectEmoji = mode === 'project-actions' && width === 390 ? '👩🏽‍🚀' : '';
     let title = projectEmoji ? `${projectEmoji} Learn woodworking` : 'Learn woodworking', creations = 0;
@@ -336,6 +352,7 @@ try {
       }
       if (method === 'listPeople') {
         if (directoryState === 'error') return readError();
+        if (directoryState === 'waiting') return route.fulfill({ json: { ok: true, result: { waiting: profilesWaiting } } });
         if (input.area) assert.equal(input.area.source, 'one');
         const people = directoryState === 'empty' || input.area?.id === 'Areas/Home.md' ? [] : [
           { id: avery.id, name: 'Avery Chen', organization: 'Example Robotics' },
@@ -345,6 +362,7 @@ try {
       }
       if (method === 'readPersonPortrait') return route.fulfill({ json: { ok: true, result: input.id === avery.id ? portrait : null } });
       if (method === 'readPerson' && mode === 'people-directory') {
+        if (personWaiting) return route.fulfill({ json: { ok: true, result: { waiting: profilesWaiting } } });
         const isAvery = input.id === avery.id;
         return route.fulfill({ json: { ok: true, result: {
           name: isAvery ? 'Avery Chen' : 'Jo Example', initials: isAvery ? 'AC' : 'JE',
@@ -968,6 +986,13 @@ try {
       assert.doesNotMatch(withBio, /^bio:/m);
       assert.ok(withBio.endsWith('Verified synthetic edit.\n\n## Bio\n\n' + editedBio + '\n'));
       await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
+      // With Obsidian unreachable, the directory, pills and person page show GTD's copy unchanged.
+      await cli('plugin', 'disable', 'obsidian', '--json');
+      await page.reload();
+      await profile.getByRole('heading', { name: 'Avery Chen' }).waitFor();
+      await profile.getByText(editedBio, { exact: true }).waitFor();
+      await image.waitFor();
+      await page.screenshot({ path: join(artifacts, `person-unreachable-${width}.png`) });
       directoryState = 'ready';
       await profile.getByRole('link', { name: 'People', exact: true }).press('Enter');
       await link(/^Avery Chen/).locator('img').waitFor();
@@ -982,6 +1007,8 @@ try {
       await projectPerson.press('Enter');
       await image.waitFor();
       assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await profile.getByText(editedBio, { exact: true }).waitFor();
+      await cli('plugin', 'enable', 'obsidian', '--json');
       const nestedRoute = Buffer.from(JSON.stringify([avery.source, averyReference])).toString('base64url');
       await page.goto(`${base}/plugins/gtd/people/${nestedRoute}`);
       await profile.getByText('Could not open this People note.').waitFor();
@@ -998,6 +1025,10 @@ try {
       await heading('People').waitFor();
       assert.equal(await link('People').getAttribute('aria-current'), 'page');
       await nav.getByText('Could not load People.', { exact: false }).waitFor();
+      directoryState = 'waiting';
+      await nav.getByRole('button', { name: 'Retry', exact: true }).press('Enter');
+      await nav.getByText('GTD is waiting to copy your People profiles from Obsidian. Some notes need attention: a People note GTD cannot read.', { exact: false }).waitFor();
+      await page.screenshot({ path: join(artifacts, `people-waiting-${width}.png`) });
       directoryState = 'empty';
       await nav.getByRole('button', { name: 'Retry', exact: true }).press('Enter');
       await nav.getByText('No People notes found.').waitFor();
@@ -1030,6 +1061,9 @@ try {
       await allAreas.press('Escape');
       assert.equal(await areaFilter.getAttribute('data-filter-active'), null);
       await averyLink.press('Enter');
+      await nav.getByText('GTD is waiting to copy your People profiles', { exact: false }).waitFor();
+      personWaiting = false;
+      await nav.getByRole('button', { name: 'Retry', exact: true }).press('Enter');
       await heading('Avery Chen').waitFor();
       await nav.getByText('Could not load relationships.', { exact: false }).waitFor();
       relationshipFailure = false;
