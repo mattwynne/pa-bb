@@ -63,12 +63,7 @@ export const createProjectNoteInput = reference.extend({
   text: z.string().max(64000).describe('Initial Markdown for the project landing note.'),
   operationId: z.uuid().describe('Fresh UUID for this save. Inspect the receipt by this ID after uncertainty.'),
 });
-const projectMoveRecovery = z.object({
-  planId: z.uuid(),
-  destination: reference.shape.id,
-  confirmedId: reference.shape.id.optional(),
-}).strict();
-const createdProject = { id: reference.shape.id, emojiRecovery: projectMoveRecovery.optional() };
+const createdProject = { id: reference.shape.id };
 export const createProjectResult = z.discriminatedUnion('state', [
   z.object({ state: z.literal('created'), ...createdProject }).strict(),
   z.object({ state: z.enum(['exists', 'blocked', 'uncertain']) }).strict(),
@@ -144,7 +139,6 @@ export const relationshipUpdate = actionTarget.extend({
   operationId: z.uuid().describe('Fresh UUID for this save. Inspect its receipt after uncertainty.'),
   changes: relationshipChanges,
 });
-export const nextAction = z.object({ text: standardText.nullable() }).strict();
 export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 export const correspondenceAdd = reference.extend({
@@ -219,7 +213,6 @@ export const rpcContract = defineRpcContract({
     input: reference.extend({ url: correspondenceLink.shape.url, operationId: z.uuid(), change: correspondenceChange }),
     output: correspondenceChangeResult,
   },
-  readNextAction: { input: reference, output: nextAction },
   listContexts: { input: z.null(), output: z.object({
     source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor), complete: z.boolean(),
   }).strict() },
@@ -284,7 +277,6 @@ export const rpcContract = defineRpcContract({
     state: z.enum(['done', 'reopened', 'assigned', 'partial', 'blocked', 'unconfirmed']),
     message: z.string(),
     movedToDone: z.boolean().optional(),
-    moveRecovery: projectMoveRecovery.optional(),
   }).strict().or(z.object({
     state: z.literal('renamed'), id: reference.shape.id, message: z.string(),
   }).strict()) },

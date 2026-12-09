@@ -235,11 +235,7 @@ function CreateProjectDialog({ area, source, standalone, onClose }: {
     saving.current = false;
     setPending(false);
     if (result.state === 'created') {
-      if (result.emojiRecovery) {
-        setCreated(true);
-        setUnconfirmed(true);
-        setError(`Project saved. The emoji rename needs verification. Check GTD move plan ${result.emojiRecovery.planId} before retrying.`);
-      } else close(true);
+      close(true);
     } else if (result.state === 'uncertain') {
       if (standalone) {
         retryId.current = operationId;

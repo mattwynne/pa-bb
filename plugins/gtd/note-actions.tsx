@@ -272,8 +272,6 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
       .catch(() => ({ state: 'uncertain' } as const));
     saving.current = false;
     setPending(false);
-    const recovery = 'emojiRecovery' in result ? result.emojiRecovery : undefined;
-    const renameNotice = recovery ? ` Check GTD emoji rename plan ${recovery.planId} before retrying the rename.` : '';
     switch (result.state) {
       case 'converted':
         closeProject();
@@ -282,7 +280,7 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
         refresh();
         refreshProjects();
         if (mounted.current) undoToast.current = toast.success(`Created “${result.id.split('/').at(-1)!.slice(0, -3)}”`, {
-          description: `Action removed. Undo restores the action.${renameNotice}`,
+          description: `Action removed. Undo restores the action.`,
           id: undoToast.current,
           duration: undoToastDuration,
           action: { label: 'Undo', onClick: event => runRestore.current?.(result.undoToken, event) },
@@ -290,13 +288,13 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
         break;
       case 'action_kept':
         closeProject(trigger);
-        setError(`Project created. The action could not be removed. Review the refreshed actions.${renameNotice}`);
+        setError(`Project created. The action could not be removed. Review the refreshed actions.`);
         refresh();
         refreshProjects();
         break;
       case 'removal_unconfirmed':
         closeProject(trigger);
-        setError(`Project created. Check whether the action was removed.${renameNotice}`);
+        setError(`Project created. Check whether the action was removed.`);
         setUncertainId(result.operationId);
         refreshProjects();
         break;

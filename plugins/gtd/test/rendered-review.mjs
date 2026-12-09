@@ -445,12 +445,6 @@ try {
         projectCreations.push(input);
         if (input.name === 'Uncertain') result = { state: 'uncertain' };
         else if (input.name === 'Existing') result = { state: 'exists' };
-        else if (input.name === 'Check the meter') {
-          extraProject = { id: 'Projects/Check the meter.md', title: input.name, status: 'active', areaId: input.id };
-          result = { state: 'created', id: extraProject.id, emojiRecovery: {
-            planId: '12345678-1234-4123-8123-123456789abc', destination: 'Projects/📏 Check the meter.md',
-          } };
-        }
         else {
           const title = `🪚 ${input.name}`;
           extraProject = { id: `Projects/${title}.md`, title, status: 'active', areaId: input.id };
@@ -2182,17 +2176,6 @@ try {
       assert.equal(await create.count(), 0);
       await page.screenshot({ path: join(artifacts, `create-project-unconfirmed-${width}.png`) });
       await dialog.getByRole('button', { name: 'Close' }).click();
-      await add.click();
-      await name.fill('Check the meter');
-      await create.click();
-      await alert.getByText(/emoji rename needs verification/).waitFor();
-      assert.match(await alert.innerText(), /12345678-1234-4123-8123-123456789abc/);
-      const close = dialog.getByRole('button', { name: 'Close' });
-      assert.ok(await close.evaluate(element => element.getRootNode().activeElement === element));
-      await page.screenshot({ path: join(artifacts, `create-project-emoji-recovery-${width}.png`) });
-      await page.keyboard.press('Enter');
-      await dialog.waitFor({ state: 'hidden' });
-      await link('Check the meter').waitFor();
     } else if (mode === 'project-done-return') {
       await openLearning();
       await link(title).click();

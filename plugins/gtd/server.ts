@@ -95,7 +95,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
     braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
   });
-  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'standard_read' | 'standard_save' | 'watch' | 'next_action_read' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_recovery' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
+  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'standard_read' | 'standard_save' | 'watch' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_recovery' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
     const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
       'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
     bb.log.warn(`GTD ${stage} ${safe}`);
@@ -1115,19 +1115,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { outcome: 'not_saved', reason: 'unavailable' };
     }
   };
-  const readNextAction = async (input: z.infer<typeof reference>, signal: AbortSignal) => {
-    try {
-      if (!catalog.scope()) throw importWaiting();
-      const row = production.localActions({ ...input, kind: 'project' }, signal);
-      if (!row) throw new GtdError('invalid_source');
-      return { text: localProject(input)?.project.status === 'active'
-        ? openActions(row.text, 'project').find(action => action.next)?.text ?? null : null };
-    } catch (error) {
-      const { code } = safeError(error, signal);
-      if (code !== 'cancelled') diagnose('next_action_read', code);
-      throw new Error('Could not read the next action. Check the project note in Obsidian.');
-    }
-  };
   const readCorrespondenceVersion = async (input: z.infer<typeof reference>, signal: AbortSignal) => {
     try {
       const target = { ...input, kind: 'project' as const };
@@ -1779,7 +1766,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       });
     },
     readAreaMailStatus: (input, context) => readAreaMailStatus(input, context.experimental_signal),
-    readNextAction: (input, context) => readNextAction(input, context.experimental_signal),
     listContexts: (_, context) => listContexts(context.experimental_signal),
     browseActions: (_, context) => browseActions(context.experimental_signal),
     requestProjectCreation: (input, context) => submitMutation(mutationCaller(context.experimental_caller),
