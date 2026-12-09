@@ -14,7 +14,8 @@ export function NoteRelationships({ kind, source, id, revision }: z.output<typeo
   const client = useRef(rpc);
   client.current = rpc;
   const [result, setResult] = useState<Snapshot | 'error'>();
-  const hasNote = id.endsWith('.md');
+  // A Project always has a note. A folder-only Area has none.
+  const hasNote = kind === 'project' || id.endsWith('.md');
 
   useEffect(() => {
     if (!hasNote) return;

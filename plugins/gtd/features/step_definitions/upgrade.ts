@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { After, Given, Then, When } from '@cucumber/cucumber';
+import { obsidianNoteHref } from '../../app-routes.ts';
 import { Installation } from '../support/installation.ts';
 import type { GtdWorld } from '../support/world.ts';
 
 type Expected = { path: string; id: string; title: string; status: string; deferUntil?: string; areaIds?: string[] };
-type UpgradeWorld = GtdWorld & { installation: Installation; expected: Expected[]; status: any };
+type UpgradeWorld = GtdWorld & { installation: Installation; expected: Expected[]; status: any; opened: Expected };
 type Listed = { id: string; title: string; status: string; deferUntil?: string; areaIds?: string[]; obsidian?: string };
 
 const projects: Omit<Expected, 'id'>[] = [
@@ -23,8 +24,12 @@ function installation(world: UpgradeWorld) {
   for (const { path, id, areaIds, deferUntil } of world.expected) {
     const area = areaIds ? `area: ${JSON.stringify(areaIds.length === 1 ? areaIds[0] : areaIds)}\n` : '';
     const defer = deferUntil ? `defer-until: ${deferUntil}\n` : '';
-    vault.notes.set(path, `---\nid: ${id}\n${area}${defer}---\n\n## TODO\n\n- [ ] Buy paint\n\n## Notes\n\nSynthetic notes.\n`);
+    vault.notes.set(path, `---\nid: ${id}\n${area}${defer}---\n\n## TODO\n\n- [ ] Buy paint\n\n## Relationships\n\n` +
+      `| Person | Role |\n| --- | --- |\n| [[People/Alex Example]] | Painter |\n\n## Active conversations\n\n` +
+      `- [Paint quote](https://mail.example.invalid/thread/1)\n\n## Notes\n\nSynthetic notes.\n`);
   }
+  vault.folders.push('People');
+  vault.notes.set('People/Alex Example.md', '# Alex Example\n');
   vault.folders.push('Projects/Active/Paint the fence');
   vault.notes.set('Projects/Active/Paint the fence/Sketch.md', '# Sketch\n');
   vault.links.set('thread-1', 'Projects/Active/Paint the fence.md');
@@ -127,4 +132,71 @@ Then('the import runs to completion with no partial catalog', async function (th
   assert.equal(this.status.state, 'imported', JSON.stringify(this.status));
   assert.equal(this.status.projects, this.expected.length);
   assert.deepEqual((await listed(this)).map(project => project.id).sort(), this.expected.map(project => project.id).sort());
+});
+
+When('I open the imported Project {string}', function (this: UpgradeWorld, title: string) {
+  this.opened = this.expected.find(project => project.title === title)!;
+});
+Then('it shows its relationships and correspondence', async function (this: UpgradeWorld) {
+  const reference = { source: 'vault', id: this.opened.id };
+  // The panel and the agent tools both accept the stable ID.
+  const panel = await this.installation.rpcCall('readRelationships', { ...reference, kind: 'project' }) as any;
+  const agent = await this.installation.tool('gtd_list_relationships', { ...reference, kind: 'project' });
+  for (const result of [panel, agent]) {
+    assert.equal(result.state, 'ready', JSON.stringify(result));
+    assert.deepEqual(result.relationships.map((row: { role: string }) => row.role), ['Painter']);
+  }
+  const mail = await this.installation.rpcCall('readCorrespondence', reference) as any;
+  assert.deepEqual(mail.active.links.map((link: { title: string }) => link.title), ['Paint quote']);
+  const listed = await this.installation.tool('gtd_list_correspondence', reference);
+  assert.equal(JSON.stringify(listed).includes('Paint quote'), true, JSON.stringify(listed));
+});
+Then('it can be opened in Obsidian', async function (this: UpgradeWorld) {
+  const result = await this.installation.rpcCall('listProjects', { status: 'all' }) as { source: any; projects: Listed[] };
+  const project = result.projects.find(item => item.id === this.opened.id) as Listed & { notePath?: string };
+  const current = [...this.installation.notes.keys()].find(path => this.installation.notes.get(path)!.includes(this.opened.id));
+  assert.ok(current && project.notePath === current, `${project.notePath} ${current}`);
+  assert.equal(obsidianNoteHref(project.notePath!, result.source.obsidian),
+    `obsidian://open?vault=Synthetic&file=${encodeURIComponent(current)}`);
+});
+
+// Each of these notes would change if GTD projected what it could read from it.
+const unimportable: Record<string, string[]> = {
+  'Plan the garden': ['defer_date_invalid'],
+  'Learn the cello': ['defer_date_outside_deferred'],
+  'Fix the gate': ['area_unresolved'],
+  'Sort the shed': ['defer_date_missing'],
+  'Paint the fence': ['duplicate_title'],
+};
+const reasons = (problems: { title: string; reason: string }[]) => {
+  const byTitle: Record<string, string[]> = {};
+  for (const { title, reason } of problems) (byTitle[title] ??= []).push(reason);
+  return byTitle;
+};
+Given('an installation with notes GTD cannot import without changing them', function (this: UpgradeWorld) {
+  installation(this);
+  const notes = this.installation.notes;
+  const edit = (path: string, change: (text: string) => string) => notes.set(path, change(notes.get(path)!));
+  edit('Projects/Deferred/Plan the garden.md', text => text.replace('defer-until: 2027-03-01', 'defer-until: next spring'));
+  edit('Projects/Someday/Learn the cello.md', text => text.replace('---\n\n', 'defer-until: 2027-01-01\n---\n\n'));
+  edit('Projects/Fix the gate.md', text => text.replace('"Areas/Work.md"', '"Areas/Gone.md"'));
+  notes.set('Projects/Deferred/Sort the shed.md', `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n`);
+  notes.set('Projects/Done/paint the fence.md', `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n`);
+  this.ids.set('vault', JSON.stringify([...notes].sort()));
+});
+When('I check the catalog before the upgrade', async function (this: UpgradeWorld) {
+  await this.installation.ready;
+  this.status = await this.installation.cli('catalog', 'check');
+});
+Then('it lists each such Project with its reason and changes nothing', function (this: UpgradeWorld) {
+  assert.equal(this.status.state, 'checked', JSON.stringify(this.status));
+  assert.deepEqual(reasons(this.status.problems), { ...unimportable, 'paint the fence': ['duplicate_title'] });
+  assert.deepEqual(this.installation.writes, []);
+});
+Then('the import waits listing the same Projects and nothing in the vault changes', async function (this: UpgradeWorld) {
+  assert.equal(this.status.state, 'waiting', JSON.stringify(this.status));
+  assert.equal(this.status.reason, 'projects');
+  assert.deepEqual(reasons(this.status.problems), { ...unimportable, 'paint the fence': ['duplicate_title'] });
+  assert.deepEqual(this.installation.writes, []);
+  assert.equal(JSON.stringify([...this.installation.notes].sort()), this.ids.get('vault'));
 });

@@ -48,3 +48,19 @@ Feature: Obsidian shows what GTD decided
   Scenario: A change made in Obsidian is not read back
     When someone moves the note into the Done folder in Obsidian
     Then "Paint the fence" is still Active in GTD
+
+  Scenario: A note that has gone missing is not recreated
+    Given someone deletes the note for "Paint the fence" in Obsidian
+    When I rename "Paint the fence" to "Paint the back fence"
+    Then no note is created for it
+    And GTD shows that Obsidian is not yet updated for "Paint the back fence" because its note is missing
+
+  Scenario: A name that links to another Project is not reused for a note
+    Given the Project "Fix the gate" was once called "Mend the gate"
+    When I rename "Paint the fence" to "Mend the gate"
+    Then the note for "Mend the gate" keeps its old name
+    And GTD shows that Obsidian is not yet updated for "Mend the gate" because the name is taken
+
+  Scenario: Changing only letter case renames the note
+    When I rename "Paint the fence" to "Paint The Fence"
+    Then its note and companion folder are called "Paint The Fence"

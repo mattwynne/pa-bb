@@ -2,7 +2,7 @@ import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
-import { rpcContract, reference, projectName, projectTitle, type projectActionInput } from './contract.ts';
+import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
@@ -215,7 +215,7 @@ function CreateProjectDialog({ area, source, standalone, onClose }: {
   const [error, setError] = useState('');
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [created, setCreated] = useState(false);
-  const name = (standalone ? projectTitle : projectName).safeParse(draft);
+  const name = projectName.safeParse(draft);
   useLayoutEffect(() => { dialog.current?.showModal(); input.current?.focus(); }, []);
   useLayoutEffect(() => { if (unconfirmed) closeButton.current?.focus(); }, [unconfirmed]);
   const close = (refresh = created) => {
@@ -271,7 +271,7 @@ function CreateProjectDialog({ area, source, standalone, onClose }: {
         <input ref={input} value={draft} maxLength={240} readOnly={pending || unconfirmed || !!retryId.current}
           onChange={event => { setDraft(event.target.value); setError(''); }} enterKeyHint="done" />
       </label>
-      {draft.trim() && !name.success && <p className="gtd-create-description">{standalone ? 'Enter a project name without control characters.' : 'Use a valid Obsidian filename.'}</p>}
+      {draft.trim() && !name.success && <p className="gtd-create-description">Use a valid Obsidian filename.</p>}
       {error && <p className="gtd-create-description" role="alert">{error}</p>}
       {pending && <p className="gtd-create-description" role="status">{standalone ? 'Saving in GTD…' : 'Saving in Obsidian…'}</p>}
       <div className="gtd-edit-actions">
@@ -281,15 +281,15 @@ function CreateProjectDialog({ area, source, standalone, onClose }: {
     </form>
   </dialog>;
 }
-function ProjectActionDialog({ action, project, areas, standalone, onClose }: {
-  action: ProjectChange['kind']; project: Project; areas: Area[]; standalone?: boolean; onClose: (change?: ProjectChange) => void;
+function ProjectActionDialog({ action, project, areas, onClose }: {
+  action: ProjectChange['kind']; project: Project; areas: Area[]; onClose: (change?: ProjectChange) => void;
 }) {
   const headingId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const originalAreas = projectAreaIds(project);
   const [selected, selectAreas] = useState(originalAreas);
   const [name, setName] = useState(project.title);
-  const validName = (standalone ? projectTitle : projectName).safeParse(name);
+  const validName = projectName.safeParse(name);
   useLayoutEffect(() => { dialog.current?.showModal(); }, []);
   const close = (change?: ProjectChange) => { dialog.current?.close(); onClose(change); };
   const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Edit Areas' : action === 'reopen' ? 'Reopen project'
@@ -319,11 +319,10 @@ function ProjectActionDialog({ action, project, areas, standalone, onClose }: {
         <input value={name} onChange={event => setName(event.target.value)} maxLength={240} autoFocus />
       </label> : <p>{action === 'reopen'
         ? `Move “${project.title}” to Active in GTD.`
-        : standalone ? `Mark “${project.title}” Done in GTD.`
         : project.status === 'done'
         ? `Archive all BB threads linked to “${project.title}”.`
         : `Move “${project.title}” to Done and archive all its linked BB threads.`}</p>}
-      {action === 'rename' && name.trim() && !validName.success && <p>{standalone ? 'Enter a project name without control characters.' : 'Use a valid Obsidian filename.'}</p>}
+      {action === 'rename' && name.trim() && !validName.success && <p>Use a valid Obsidian filename.</p>}
       <div className="gtd-edit-actions">
         <button type="button" onClick={() => close()} autoFocus={action !== 'rename'}>Cancel</button>
         <button type="submit" disabled={!change}>{action === 'area' ? 'Save Areas' : action === 'rename' ? 'Rename' : title}</button>
@@ -783,20 +782,14 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   ] : [];
   const projectMenu = (project: Project) => {
     const disabled = !!busy || !inventory.standalone && !project.id.endsWith('.md');
-    if (inventory.standalone) {
-      return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
-        { label: 'Rename…', icon: 'Edit', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
-        project.status === 'done'
-          ? { label: 'Reopen project', icon: 'RotateCcw', disabled, run: trigger => setProjectAction({ kind: 'reopen', project, trigger }) }
-          : { label: 'Mark as done', icon: 'Check', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
-      ]} />;
-    }
     return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
-      ...obsidianActions(project.id),
+      ...obsidianActions(project.notePath ?? project.id),
       { label: 'Rename…', icon: 'Edit', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
       ...(eligibleAreas.length || projectAreaIds(project).length ? [{ label: 'Edit Areas…', icon: 'FolderEdit', disabled: disabled || partial, run: (trigger: HTMLElement) => setProjectAction({ kind: 'area', project, trigger }) }] : []),
       { label: project.status === 'done' ? 'Archive linked threads' : 'Mark as done',
         icon: project.status === 'done' ? 'Archive' : 'Check', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
+      ...(inventory.standalone && project.status === 'done'
+        ? [{ label: 'Reopen project', icon: 'RotateCcw', disabled, run: (trigger: HTMLElement) => setProjectAction({ kind: 'reopen', project, trigger }) }] : []),
     ]} />;
   };
   return <section className="gtd-nav" aria-label="Personal GTD projects" ref={nav}
@@ -908,8 +901,8 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       {project && <div className="gtd-detail-sections" key={key(inventory.source, project.id)}>
         <NoteActions standalone={inventory.standalone} kind="project" source={inventory.source} id={project.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(project, 'project', action)} refreshProjects={() => refreshInventory(true)} />
-        {!inventory.standalone && <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} />}
-        {!inventory.standalone && <ProjectCorrespondence key={JSON.stringify([inventory.source, project.id])} source={inventory.source} id={project.id} revision={inventory.revision} />}
+        <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} />
+        <ProjectCorrespondence key={JSON.stringify([inventory.source, project.id])} source={inventory.source} id={project.id} revision={inventory.revision} />
         <LinkedThreads kind="project" id={project.id} source={inventory.source} action={newThreadAction(project, 'project')} />
       </div>}
       {notice && <p role="status">{notice}</p>}
@@ -923,7 +916,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         refreshInventory(true);
       }
     }} />}
-    {projectAction && <ProjectActionDialog action={projectAction.kind} standalone={inventory.standalone} project={projectAction.project} areas={eligibleAreas} onClose={change => {
+    {projectAction && <ProjectActionDialog action={projectAction.kind} project={projectAction.project} areas={eligibleAreas} onClose={change => {
       const { project, trigger } = projectAction;
       setProjectAction(undefined);
       (trigger.isConnected ? trigger : heading.current)?.focus({ preventScroll: true });

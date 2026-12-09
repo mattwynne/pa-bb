@@ -413,10 +413,10 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
                   <RowActions label={`Options for action ${body}`} actions={[{
                     label: 'Start a thread', icon: 'MessageSquarePlus', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
                     run: () => startThread({ line: action.line, version: snapshot.version, refresh }),
-                  }, ...(!standalone ? [{
+                  }, {
                     label: 'Create project', icon: 'FolderPlus', disabled: !canWrite || editing,
                     run: (trigger: HTMLElement) => void suggestProject(action, snapshot.version, trigger),
-                  }] : []), { label: 'Edit…', icon: 'Edit', disabled: !canWrite || editing, run: trigger => {
+                  }, { label: 'Edit…', icon: 'Edit', disabled: !canWrite || editing, run: trigger => {
                     setEditTarget({ line: action.line, version: snapshot.version, trigger });
                     setDraft(body);
                     setContexts(names);

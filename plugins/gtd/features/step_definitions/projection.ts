@@ -130,3 +130,33 @@ Then('{string} is still Active in GTD', function (this: GtdWorld, title: string)
   assert.equal(this.byTitle(title).status, 'active');
   assert.equal(this.journal().length, 0);
 });
+
+Given('someone deletes the note for {string} in Obsidian', function (this: GtdWorld, title: string) {
+  this.vault!.entries.delete(this.pathOf(title)!);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('no note is created for it', function (this: GtdWorld) {
+  assert.equal(this.vault!.snapshot(), this.vaultBefore);
+});
+Given('the Project {string} was once called {string}', async function (this: GtdWorld, title: string, earlier: string) {
+  const { id } = this.create(earlier, ['Home']);
+  await this.settle();
+  assert.equal(this.projects.rename({ requestId: randomUUID(), id, title }).state, 'applied');
+  await this.settle();
+  assert.equal(this.pathOf(title), `Projects/Active/${title}.md`);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('the note for {string} keeps its old name', function (this: GtdWorld, title: string) {
+  assert.equal(this.outcome?.state, 'applied');
+  assert.equal(this.pathOf(title), active + '.md');
+  assert.equal(this.vault!.snapshot(), this.vaultBefore);
+});
+Then('GTD shows that Obsidian is not yet updated for {string} because {}', function (this: GtdWorld, title: string, why: string) {
+  const reason = { 'its note is missing': 'note_missing', 'the name is taken': 'destination_occupied' }[why];
+  assert.equal(this.catalog!.failure(this.byTitle(title).id), reason);
+});
+Then('its note and companion folder are called {string}', function (this: GtdWorld, title: string) {
+  assert.equal(this.pathOf(title), `Projects/Active/${title}.md`);
+  assert.ok(this.vault!.entries.has(`Projects/Active/${title}/sketch.png`));
+  assert.ok(!this.vault!.folders.has(active));
+});

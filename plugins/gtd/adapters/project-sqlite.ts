@@ -6,7 +6,8 @@ import type { Area, AreaBackend, Project, ProjectBackend } from '../core/model.t
 import { pathKey } from '../core/path-key.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
-export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[] };
+export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[];
+  obsidian?: { vault: string; root: string } };
 export type ImportedProject = { project: ProjectState; generation: string; path: string };
 type Row = { id: string; generation: string; title: string; status: ProjectState['status']; area_ids: string;
   defer_until: string | null; path: string | null; revision: number; pending: number; failure: string | null; body: string | null };
@@ -14,8 +15,8 @@ type Row = { id: string; generation: string; title: string; status: ProjectState
 const state = (row: Row): ProjectState => ({ id: row.id, title: row.title, status: row.status,
   areaIds: JSON.parse(row.area_ids), deferUntil: row.defer_until });
 /** The listing shape shared with Obsidian-backed catalogs. */
-export function listedProject(project: ProjectState, failure?: string | null): Project {
-  return { id: project.id, title: project.title, status: project.status,
+export function listedProject(project: ProjectState, failure?: string | null, notePath?: string | null): Project {
+  return { id: project.id, title: project.title, status: project.status, ...(notePath && { notePath }),
     ...(project.deferUntil !== null && { deferUntil: project.deferUntil }),
     ...(project.areaIds.length && { areaIds: project.areaIds }),
     ...(failure && { obsidian: 'not_updated' as const }) };
@@ -46,6 +47,8 @@ export function sqliteProjectStore(db: Db) {
   const allRows = db.prepare<[], Row>('SELECT * FROM gtd_projects ORDER BY id');
   const insert = db.prepare(`INSERT INTO gtd_projects (id, generation, title, status, area_ids, defer_until, path, revision, pending)
     VALUES (@id, @generation, @title, @status, @areaIds, @deferUntil, @path, 1, 1)`);
+  const importRow = db.prepare(`INSERT INTO gtd_projects (id, generation, title, status, area_ids, defer_until, path, revision, pending)
+    VALUES (@id, @generation, @title, @status, @areaIds, @deferUntil, @path, 1, 0)`);
   const update = db.prepare(`UPDATE gtd_projects SET title = @title, status = @status, area_ids = @areaIds,
     defer_until = @deferUntil, revision = revision + 1, pending = 1 WHERE id = @id`);
   const rowByPath = db.prepare<[string], Row>('SELECT * FROM gtd_projects WHERE path = ?');
@@ -62,8 +65,8 @@ export function sqliteProjectStore(db: Db) {
   const record = (id: string) => rowById.get(id);
   const resolve = ({ source, id }: { source: string; id: string }) => {
     if (source !== scope()?.source) return;
-    // A stable ID, then a Project's current note path, then any earlier path.
-    const row = record(id) ?? rowByPath.get(id) ?? record(aliasOf.get(id)?.project_id ?? '');
+    // A stable ID, then a path a Project held, then a current path no earlier reference claims.
+    const row = record(id) ?? record(aliasOf.get(id)?.project_id ?? '') ?? rowByPath.get(id);
     return row && { project: state(row), generation: row.generation, path: row.path };
   };
 
@@ -99,7 +102,7 @@ export function sqliteProjectStore(db: Db) {
     return [...areas.values()];
   }
   function source(selected: CatalogScope, name: string) {
-    return { backend: 'gtd', id: selected.source, name: 'GTD', scope: name,
+    return { backend: 'gtd', id: selected.source, name: 'GTD', scope: name, ...(selected.obsidian && { obsidian: selected.obsidian }),
       observedAt: new Date().toISOString(), lastSuccessfulSync: null, sync: null };
   }
   function selectedScope() {
@@ -112,7 +115,7 @@ export function sqliteProjectStore(db: Db) {
     async readProjects(signal) {
       signal.throwIfAborted();
       return { source: source(selectedScope(), 'Projects'), complete: true, warnings: [],
-        projects: allRows.all().map(row => listedProject(state(row), row.failure)) };
+        projects: allRows.all().map(row => listedProject(state(row), row.failure, row.path)) };
     },
   };
   const areaBackend: AreaBackend = {
@@ -134,11 +137,12 @@ export function sqliteProjectStore(db: Db) {
       addAlias.run(path, pathKey(path), id);
       return aliasOf.get(path)?.project_id === id;
     },
-    /** One transaction. Imported Projects stay marked so the first projection verifies the vault. */
+    /** One transaction, all or nothing. */
     importCatalog: (selected: CatalogScope, prepare: () => ImportedProject[]) => db.transaction(() => {
       if (scope()) return false;
+      // Import has just read each note, so an imported Project needs no projection until GTD changes it.
       for (const { project, generation, path } of prepare()) {
-        insert.run({ ...values(project), generation, path });
+        importRow.run({ ...values(project), generation, path });
         addAlias.run(path, pathKey(path), project.id);
         if (aliasOf.get(path)?.project_id !== project.id) throw new Error('Duplicate Project path');
       }
@@ -155,6 +159,9 @@ export function sqliteProjectStore(db: Db) {
     pending: (limit: number) => db.prepare<[number], Row>(
       'SELECT * FROM gtd_projects WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
       .map(row => ({ project: state(row), generation: row.generation, path: row.path, revision: row.revision, body: row.body })),
+    /** The other Project an earlier reference to this path belongs to. */
+    aliasOwner: (path: string) => db.prepare<[string], { project_id: string }>(
+      'SELECT project_id FROM gtd_project_aliases WHERE path_key = ?').get(pathKey(path))?.project_id,
     pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_projects WHERE pending = 1').get()!.count,
     projected(id: string, revision: number, path: string) {
       db.transaction(() => {

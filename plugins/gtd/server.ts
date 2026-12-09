@@ -833,9 +833,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     }
   };
   const actionsFolder = (kind: ActionTarget['kind']) => kind === 'area' ? 'areasFolder' : 'projectsFolder';
+  /** The note that stores a Project's Obsidian-backed content. A catalog Project's stable ID resolves to its current note. */
+  const notePath = (target: ActionTarget, signal: AbortSignal) =>
+    production ? production.projectionPath(target, signal) : Promise.resolve(target.id);
   const relationshipToolNames = ['gtd_list_relationships', 'gtd_update_relationships'] as const;
   const relationshipReadError = 'Could not load relationships. Check the note and its Person and Role table in Obsidian.';
-  const relationshipData = async (input: ActionTarget, signal: AbortSignal) => {
+  const relationshipData = async (target: ActionTarget, signal: AbortSignal) => {
+    const input = { ...target, id: await notePath(target, signal) };
     const folder = actionsFolder(input.kind);
     const selection = await configured(folder);
     const backend = backendFor(selection);
@@ -846,7 +850,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const { hash, text } = await backend.readRelationships(input, signal);
     await checkRelationshipScope();
     const table = parseRelationships(text, backend.peopleFolder);
-    return { hash, table, backend, checkRelationshipScope };
+    return { hash, table, backend, checkRelationshipScope, id: input.id };
   };
   const readRelationships = async (input: ActionTarget, signal: AbortSignal) => {
     try {
@@ -873,7 +877,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     if (cohort && route === 'owned') return cohort.changeRelationships(input, signal);
     if (route === 'fenced') return { outcome: 'not_saved', reason: 'unavailable' };
     try {
-      const { hash, table, backend, checkRelationshipScope } = await relationshipData(input, signal);
+      const { hash, table, backend, checkRelationshipScope, id } = await relationshipData(input, signal);
       if (hash !== input.version) return { outcome: 'not_saved', reason: 'changed' };
       if (!table) return { outcome: 'not_saved', reason: 'invalid_section' };
       // A legacy row pointing to a reference note can still be removed by its exact path.
@@ -890,7 +894,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       if (people === 'person_missing') return { outcome: 'not_saved', reason: people };
       await checkRelationshipScope();
       operationId = input.operationId;
-      const result = await backend.writeRelationships(input, { text, expectedHash: hash, operationId }, signal);
+      const result = await backend.writeRelationships({ ...input, id }, { text, expectedHash: hash, operationId }, signal);
       if (result.operationId !== operationId) throw new GtdError('source_unavailable');
       if (result.outcome !== 'saved_locally_pending_sync') diagnose('relationships_write', result.reason ?? result.outcome);
       return result;
@@ -1452,8 +1456,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       if (route === 'fenced') throw new GtdError('invalid_source');
       if (cohort && route === 'owned') return await cohort.readCorrespondence(target, signal);
       const selection = await configured('projectsFolder');
-      const id = production ? await production.projectionPath(target, signal) : input.id;
-      const result = await backendFor(selection).readCorrespondenceVersion({ ...input, id }, signal);
+      const result = await backendFor(selection).readCorrespondenceVersion({ ...input, id: await notePath(target, signal) }, signal);
       if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
       return result;
     } catch (error) {
@@ -1473,7 +1476,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const route = cohort?.route(target, 'correspondence');
     if (route === 'fenced') throw new GtdError('invalid_source');
     const bound = route === 'owned' ? await cohort?.resolve(target, signal) : undefined;
-    const id = bound?.id ?? (production ? await production.projectionPath(target, signal) : input.id);
+    const id = bound?.id ?? await notePath(target, signal);
     const current = { ...input, id };
     const result = await backend.readCorrespondenceVersion(current, signal);
     if (bound) await cohort!.verifyCorrespondenceNote(input.id, current.id, result.hash, signal);
@@ -1523,8 +1526,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       if (closing || signal.aborted) throw new GtdError('cancelled');
       const backend = backendFor(selection);
       const stage = input.kind === 'archive' ? 'correspondence_archive' : input.kind === 'add' ? 'correspondence_add' : 'correspondence_snooze';
+      // A Project without a note yet cannot store a link: nothing was sent.
+      const id = await notePath({ ...input, kind: 'project' }, signal).catch(() => undefined);
+      if (!id) return { operationId: input.operationId, outcome: 'not_saved' as const };
       try {
-        const id = production ? await production.projectionPath({ ...input, kind: 'project' }, signal) : input.id;
         const result = await backend.writeCorrespondence({ ...input, id }, signal);
         if (result.operationId !== input.operationId) {
           diagnose(stage, 'receipt_mismatch');
@@ -2011,7 +2016,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const findDetail = async (panel: PanelPath, ref: z.infer<typeof reference>, signal: AbortSignal) => {
     if (panel === 'projects' && catalog?.scope()) {
       const record = localProject(ref);
-      return record && listedProject(record.project, catalog.failure(record.project.id));
+      return record && listedProject(record.project, catalog.failure(record.project.id), record.path);
     }
     const bound = await cohort?.resolve({ ...ref, kind: panel === 'projects' ? 'project' : 'area' }, signal);
     if (bound) return bound;
@@ -2095,7 +2100,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
         const route = cohort?.route(target, 'correspondence');
         if (route === 'fenced') return undefined;
         if (cohort && route === 'owned') return (await cohort.readCorrespondence(target, signal)).correspondence.active;
-        return (await backend.readCorrespondence(target, signal)).active;
+        return (await backend.readCorrespondence({ ...target, id: await notePath(target, signal) }, signal)).active;
       }
       catch (error) {
         const safe = safeError(error, signal);
@@ -2626,7 +2631,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     let more = false;
     projecting = withWrite(async () => {
       const project = obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-        { hold: production.holdOwner, rebind: production.rebind });
+        { hold: production.holdOwner, rebind: production.rebind }, catalog!.aliasOwner);
       const pass = await projectionPass(catalog!, project, signal);
       more = pass.more;
       if (!pass.projects) return;
@@ -2641,15 +2646,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   // The first start of this version imports the Project catalog once. Until it completes, Projects are served as before.
   let catalogImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[] } =
     { state: 'not_started' };
+  const checkCatalog = (signal: AbortSignal, dryRun = false) => production!.importCatalog(async readSignal => {
+    const { config } = await configured('projectsFolder', true);
+    return new ObsidianBackend(projectionSdk, scopeFor(config)).readBoth(readSignal);
+  }, (scope, records, readSignal) => obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
+    { hold: production!.holdOwner, rebind: production!.rebind }, catalog!.aliasOwner).check(records, readSignal), signal, dryRun);
   async function importCatalog(signal: AbortSignal) {
     if (!catalog || !production || catalog.scope()) return;
     const config = await settings.get();
     if (!config.vaultId || config.vaultId === '__none__') return void (catalogImport = { state: 'waiting', reason: 'unconfigured' });
     catalogImport = { state: 'running' };
-    const result = await withOwnershipTransition(() => production.importCatalog(async readSignal => {
-      const { config } = await configured('projectsFolder', true);
-      return new ObsidianBackend(projectionSdk, scopeFor(config)).readBoth(readSignal);
-    }, signal));
+    const result = await withOwnershipTransition(() => checkCatalog(signal));
     if (result.state === 'imported') {
       catalogImport = { state: 'imported' };
       bb.log.info(`GTD catalog stage=import outcome=imported projects=${catalog.store.list().length}`);
@@ -2686,6 +2693,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           return { exitCode: 0, stdout: JSON.stringify({ ...catalogImport, state: imported ? 'imported' : catalogImport.state,
             ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
               notUpdated: catalog.failures() }) }) };
+        },
+      }),
+      'catalog check': cliCommand({ summary: 'List the Projects GTD could not import without changing their notes. Reads only.',
+        async run() {
+          const result = await checkCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]), true);
+          return { exitCode: 0, stdout: JSON.stringify(result) };
         },
       }),
     }),

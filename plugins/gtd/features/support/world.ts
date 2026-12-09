@@ -171,7 +171,7 @@ export class GtdWorld extends World {
   // The vault side. Projection features always use the SQLite catalog, which keeps the projection marks.
   async project() {
     const vault = this.vault!;
-    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {} });
+    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {} }, this.catalog!.aliasOwner);
     return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000));
   }
   /** Run passes until nothing is marked or a pass fails. */

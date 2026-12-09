@@ -37,10 +37,11 @@ const areaValue = (paths: string[]) => paths.length === 1 ? paths[0] : paths;
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every(id => b.includes(id));
 
 /** Make the vault match GTD's Projects. Writes only what differs, so a second pass changes nothing. */
-export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: ProjectOwners) {
+export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: ProjectOwners,
+  aliasOwner: (path: string) => string | undefined) {
   const projectRoot = posix.join(layout.root, layout.projectsFolder);
   const areaRoot = posix.join(layout.root, layout.areasFolder);
-  return async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
+  return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
     const results: ProjectionResult[] = [];
     // One scan serves every Project that needs no change. Any write refreshes it.
     let scan: Scan | undefined;
@@ -57,13 +58,13 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  };
+  }, { check });
 
   async function projectOne({ project, generation, path: lastPath, body }: ProjectionItem, scan: Scan, signal: AbortSignal) {
     let changed = 0;
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const entries = new Set([...scan.folders, ...scan.notes.map(note => note.path)]);
-    const occupied = (path: string) => [...entries].some(entry => pathKey(entry) === pathKey(path));
+    const keys = new Set([...entries].map(pathKey));
     const projectNotes = scan.notes.filter(note => {
       const parsed = projectFromNote(projectRoot, note.path);
       return parsed && parsed !== 'invalid';
@@ -71,8 +72,16 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const matches = projectNotes.filter(note => note.properties.id === project.id);
     if (matches.length > 1) throw new ProjectionHold('duplicate_id');
     let current = lastPath && notes.get(lastPath)?.properties.id === project.id ? lastPath : matches[0]?.path;
+    // A projected note that cannot be found is held, never recreated beside a moved original.
+    if (!current && lastPath) throw new ProjectionHold('note_missing');
     const destination = target(project, current, scan.folders);
-    if (current !== destination && occupied(destination)) throw new ProjectionHold('destination_occupied');
+    // A path is taken by another note, its companion folder, or an earlier link to another Project.
+    // Changing only letter case keeps the note's own path.
+    const own = new Set([current, lastPath].filter(path => !!path).flatMap(path => [pathKey(path!), pathKey(stem(path!))]));
+    const occupied = (path: string) => keys.has(pathKey(path)) && !own.has(pathKey(path)) ||
+      (aliasOwner(path) ?? project.id) !== project.id;
+    if (current !== destination && (occupied(destination) || occupied(stem(destination))))
+      throw new ProjectionHold('destination_occupied');
     if (!current) {
       await vault.create(destination, noteText(project, body), signal);
       await owners.rebind(generation, destination, signal);
@@ -88,7 +97,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const companion = [current, lastPath].find(path => path && entries.has(stem(path)) &&
       (path === current || !notes.has(path)));
     if (companion && stem(companion) !== stem(destination)) {
-      if (occupied(stem(destination))) throw new ProjectionHold('destination_occupied');
+      if (occupied(stem(destination)) && pathKey(stem(companion)) !== pathKey(stem(destination))) throw new ProjectionHold('destination_occupied');
       await vault.move(stem(companion), stem(destination), 'folder', undefined, signal);
       changed++;
     }
@@ -118,29 +127,57 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const content = body?.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
     return `---\nid: ${project.id}\n${area}${defer}---\n\n${content || `## ${relationshipsHeading}\n\n${relationshipTable}`}\n`;
   }
+  function differences(project: ProjectState, path: string, properties: Record<string, unknown>, resolve: (ref: unknown, from: string) => string | undefined) {
+    const areas = [properties.area ?? []].flat().map(ref => resolve(ref, path));
+    const set: Record<string, unknown> = {};
+    const remove: string[] = [];
+    if (areas.some(id => id === undefined) || !sameSet(areas as string[], project.areaIds)) {
+      if (project.areaIds.length) set.area = areaValue(project.areaIds);
+      else remove.push('area');
+    }
+    const deferred = properties['defer-until'];
+    if (project.deferUntil !== null && String(deferred) !== project.deferUntil) set['defer-until'] = project.deferUntil;
+    if (project.deferUntil === null && deferred !== undefined) remove.push('defer-until');
+    return Object.keys(set).length || remove.length ? { set, remove } : undefined;
+  }
+  function areaResolver(scan: Scan) {
+    return areaLookup(layout.root, areaRoot, new Set(scan.notes.map(row => row.path)), new Set(scan.folders));
+  }
   async function fields(project: ProjectState, path: string, scanned: Record<string, unknown>, scan: Scan, signal: AbortSignal) {
-    const resolve = areaLookup(layout.root, areaRoot, new Set(scan.notes.map(row => row.path)), new Set(scan.folders));
-    const differences = (properties: Record<string, unknown>) => {
-      const listed = properties.area === undefined ? [] : [properties.area].flat();
-      const areas = listed.map(ref => resolve(ref, path));
-      const set: Record<string, unknown> = {};
-      const remove: string[] = [];
-      if (areas.some(id => id === undefined) || !sameSet(areas as string[], project.areaIds)) {
-        if (project.areaIds.length) set.area = areaValue(project.areaIds);
-        else remove.push('area');
-      }
-      const deferred = properties['defer-until'];
-      if (project.deferUntil !== null && String(deferred) !== project.deferUntil) set['defer-until'] = project.deferUntil;
-      if (project.deferUntil === null && deferred !== undefined) remove.push('defer-until');
-      return Object.keys(set).length || remove.length ? { set, remove } : undefined;
-    };
-    if (!differences(scanned)) return 0;
+    const resolve = areaResolver(scan);
+    if (!differences(project, path, scanned, resolve)) return 0;
     const note = await vault.note(path, signal);
     if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
-    const change = differences(note.properties);
+    const change = differences(project, path, note.properties, resolve);
     if (!change) return 0;
     await vault.setProperties(path, note.hash, change.set, change.remove, signal);
     return 1;
+  }
+  /** Why projecting each just-read Project would change its note. Import refuses rather than coercing a GTD-owned field. */
+  async function check(projects: { project: ProjectState; path: string }[], signal: AbortSignal) {
+    const scan = await vault.inventory([projectRoot, areaRoot], signal);
+    const notes = new Map(scan.notes.map(note => [note.path, note]));
+    const resolve = areaResolver(scan);
+    const titles = new Map<string, number>();
+    for (const note of scan.notes) {
+      const parsed = projectFromNote(projectRoot, note.path);
+      if (parsed && parsed !== 'invalid') titles.set(pathKey(parsed.title), (titles.get(pathKey(parsed.title)) ?? 0) + 1);
+    }
+    const problems: { id: string; reason: string }[] = [];
+    for (const { project, path } of projects) {
+      const note = notes.get(path);
+      const add = (reason: string) => problems.push({ id: project.id, reason });
+      if (!note) { add('note_missing'); continue; }
+      if ((titles.get(pathKey(project.title)) ?? 0) > 1) add('duplicate_title');
+      if (target(project, path, scan.folders) !== path) add('note_layout');
+      const raw = note.properties['defer-until'];
+      if (project.status === 'deferred' && !project.deferUntil) add(raw === undefined ? 'defer_date_missing' : 'defer_date_invalid');
+      const change = differences(project, path, note.properties, resolve);
+      if (change?.remove.includes('defer-until') && project.status !== 'deferred') add('defer_date_outside_deferred');
+      if (change && ('area' in change.set || change.remove.includes('area')))
+        add([note.properties.area ?? []].flat().some(ref => resolve(ref, path) === undefined) ? 'area_unresolved' : 'area_mismatch');
+    }
+    return problems;
   }
 }
 

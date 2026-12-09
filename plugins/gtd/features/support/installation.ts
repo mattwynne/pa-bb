@@ -11,9 +11,9 @@ const props = (text: string) => {
     try { return [key, JSON.parse(value)]; } catch { return [key, value]; }
   }));
 };
-/** The note's single `## TODO` section, as the Obsidian plugin exposes it. */
-const todo = (note: string) => {
-  const heading = /^## TODO\r?$/m.exec(note);
+/** The note's single `## <heading>` section, as the Obsidian plugin exposes it. */
+const todo = (note: string, name = 'TODO') => {
+  const heading = new RegExp(`^## ${name}\\r?$`, 'mi').exec(note);
   const start = heading ? heading.index + heading[0].length + 1 : note.length;
   const end = /^#{1,2} /m.exec(note.slice(start))?.index ?? note.length - start;
   const trim = (text: string) => text.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
@@ -97,7 +97,11 @@ export class Installation {
         if (!valid && !input.allowMissingSection) throw new Error('Synthetic note has no TODO section');
         return { ...proof, section, ...(input.allowMissingSection && { sectionNewline: '\n', ...(!valid && { sectionMissing: true }) }) };
       }
-      case 'readNoteSection': return { hash: sha(note), text: todo(note).section };
+      case 'readNoteSection': return { hash: sha(note), text: todo(note, input.heading).section };
+      case 'readSectionLinks': {
+        const links = [...todo(note, input.heading).section.matchAll(/^- \[(.+)\]\((\S+)\)$/gm)].map(([, title, url]) => ({ title, url }));
+        return { hash: sha(note), links, incomplete: false };
+      }
       case 'writeNoteSection': {
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
         this.writes.push(method);
