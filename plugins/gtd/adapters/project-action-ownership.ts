@@ -10,7 +10,6 @@ import { correspondenceSections } from '../core/correspondence.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { deferDate, GtdError, projectAreaIds, type AreaSnapshot, type ProjectSnapshot } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
-import { relationshipsHeading } from '../core/relationships.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
@@ -69,8 +68,8 @@ const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevis
   'actionSaveReceipt', 'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
 const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSectionLinks']);
 const linkHeading = z.enum(Object.values(correspondenceSections));
-const sectionWriter = z.object({ expectedHash: hash, operationId: z.uuid(), heading: z.literal(relationshipsHeading) });
-const areaSectionWriter = sectionWriter.extend({ heading: z.enum(['Standard', relationshipsHeading]) });
+// GTD writes an Area's Standard through this SDK. Relationships tables are written by the projection.
+const areaSectionWriter = z.object({ expectedHash: hash, operationId: z.uuid(), heading: z.literal('Standard') });
 const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
   set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
 const deferDateWriter = z.object({ expectedHash: hash, operationId: z.uuid() }).and(z.union([
@@ -849,8 +848,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         enteredWrites.add(entered);
         try { return await call(); } finally { enteredWrites.delete(entered); }
       }
-      const format = options.method === 'writeNoteSection' ? sectionWriter
-        : options.method === 'writeProperties' ? propertyWriter
+      const format = options.method === 'writeProperties' ? propertyWriter
           : options.method === 'addSectionLink' ? linkAdd
             : linkWrites.has(options.method) ? linkMove : undefined;
       const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;

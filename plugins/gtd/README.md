@@ -42,13 +42,15 @@ A Project command is applied when GTD commits it, and Obsidian catches up afterw
 
 ## People and roles
 
-Area and project details show the people and roles from the note's `## relationships` section. The section uses one Person and Role table with a vault-relative People wikilink per row.
+GTD keeps who is involved in each Area and project. Each person is a Person with a stable `person-<uuid>` ID, found by the path of their note directly in the People folder. Obsidian shows the roles in the note's `## relationships` section, one Person and Role table with a vault-relative People wikilink per row:
 
 | Person | Role |
 | --- | --- |
-| [[People/Jo Example.md]] | Workshop coordinator |
+| [[People/Jo Example]] | Workshop coordinator |
 
-`gtd_list_relationships` reads the table and returns its note version and the source's People folder path. `gtd_update_relationships` applies explicit additions, role edits and removals in one note. It validates People note paths on additions and edits and creates the table on the first association if needed. The GTD detail pages are read-only.
+`gtd_list_relationships` returns each person's ID, name, note path and role, with Obsidian offline. `gtd_update_relationships` applies explicit additions, role edits and removals to one Area or project in one transaction, keyed by a request UUID. Name a person by ID or by note path; a People note GTD has not seen becomes a Person, which needs Obsidian to confirm the note. GTD then writes the table to the note, keeping each row's link text, and adds the section if needed. It never recreates a missing note, and it leaves a table edited in Obsidian alone: that note waits and `gtd catalog status` reports it. The GTD detail pages are read-only.
+
+The first start of a version with People imports every People note and Relationships table once, writing nothing to the vault. If a table cannot be read exactly, a row links to no People note, or a note is missing, nothing is imported; GTD shows no roles, names the category in the panel, the tools and `gtd catalog status`, and tries again at the next start.
 
 Choose **Update relationships** from an Area’s overflow menu to open a linked BB thread and apply clear changes as they are verified. From chat, ask for an update or a read-only review. Call `gtd_start_area_relationship_review` with the exact `source` and `id` from `gtd_list_areas` and a fresh `requestId` UUID. Pass `apply: true` for an explicitly requested update. The tool returns the thread link. Keep that UUID if the start is unconfirmed and inspect the thread before attempting recovery.
 
@@ -222,4 +224,4 @@ GTD shows the optional `## Bio` section alongside the saved portrait or initials
 
 GTD saves the chosen image beside the People note and adds an Obsidian image embed and a source link when available. The save runs through Obsidian's local vault access and requires a vault ready for direct filesystem access. Older attachments and existing note text are kept. If a save is unconfirmed, inspect both operation IDs in Obsidian before trying again.
 
-Agents can use `gtd_list_people` to browse the directory, optionally passing an exact `area` reference from `gtd_list_areas`, and `gtd_list_person_relationships` to see linked Areas, projects and roles. Use the exact source and note ID from the directory or `gtd_list_relationships` with `gtd_read_person`, `gtd_draft_person_bio`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar`. The bio tool opens the editable approval form in the thread. Present photo candidates and sources for the user's explicit selection.
+Agents can use `gtd_list_people` to browse the directory, optionally passing an exact `area` reference from `gtd_list_areas`, and `gtd_list_person_relationships` to see every linked Area, project and role. Use the exact source and Person ID (or note path) from the directory or `gtd_list_relationships` with `gtd_read_person`, `gtd_draft_person_bio`, `gtd_lookup_person_avatar` and `gtd_save_person_avatar`. The bio tool opens the editable approval form in the thread. Present photo candidates and sources for the user's explicit selection.

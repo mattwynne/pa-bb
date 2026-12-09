@@ -2,6 +2,8 @@ import { projectRules } from './core/project-rules.ts';
 import { obsidianProjection, obsidianVault, projectionPass } from './adapters/project-obsidian.ts';
 import { listedProject, sqliteProjectStore } from './adapters/project-sqlite.ts';
 import { sqliteAreaStore } from './adapters/area-sqlite.ts';
+import { sqlitePeopleStore } from './adapters/people-sqlite.ts';
+import { peopleCommands, preparePeopleImport, type ImportOwner } from './application/people.ts';
 import { areaCommands, type ChildArea } from './application/areas.ts';
 import { inNextActions, projectCommands, type ProjectOutcome } from './application/projects.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -16,8 +18,8 @@ import { nameActionProject } from './core/action-project-name.ts';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji, type askGtdHelper } from './core/project-emoji.ts';
 import { actionBrowseSurfaces, actionBrowseToolNames, actionCommands, registerActionTools } from './core/action-tools.ts';
 import { actionToolNames, listActions, openActions, prepareActionProject, type ActionChange, type ActionTarget } from './core/actions.ts';
-import { editRelationships, isPersonNotePath, parseRelationships } from './core/relationships.ts';
-import { projectAreas } from './core/area-presentation.ts';
+import { isPersonNotePath, parseRelationships, relationshipsHeading } from './core/relationships.ts';
+import { enclosingArea, projectAreas } from './core/area-presentation.ts';
 import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from './core/correspondence.ts';
 import { correspondenceActions, correspondenceToolNames, conversationId, registerCorrespondenceTools, type CorrespondenceWrite } from './core/correspondence-tools.ts';
 import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
@@ -32,7 +34,7 @@ import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from 
 import { Areas, compareAreas } from './core/areas.ts';
 import { archiveConversations, areaTargets, browseInput, changeInput, changeNames, deferToolInput,
   pacificCalendar, safeChangeError } from './core/project-changes.ts';
-import { actionTarget, areaStandardInput, createLocalProjectInput, createProjectNoteInput, decideThreadSuggestionInput, projectName, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, createProjectInput } from './contract.ts';
+import { actionTarget, areaStandardInput, createLocalProjectInput, createProjectNoteInput, decideThreadSuggestionInput, projectName, rpcContract, reference, newThreadInput, relationshipUpdate, createProjectInput } from './contract.ts';
 import { obsidianNoteHref, panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
 import { ActionChangedError, threadActions, type ProjectReference } from './core/threads.ts';
 import { threadSuggestions, type ProposeThreadLink } from './core/thread-suggestions.ts';
@@ -107,13 +109,22 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     { state: 'not_started' };
   let areaImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[];
     aliases?: { aliased: number; skipped: number } } = { state: 'not_started' };
-  // Projects import first, then Areas. The reason names whichever is still waiting.
+  let peopleImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[] } =
+    { state: 'not_started' };
+  // Projects import first, then Areas, then People. The reason names whichever is still waiting.
   /** Which part of the one-time import waits, and why: the categories of what holds it, or the reason. */
   const waitingFor = (state: typeof catalogImport) => [...new Set(state.problems?.map(problem => problem.reason) ?? [])].join(', ')
     || (state.reason ?? state.state);
-  const importWaiting = () => catalog.scope()
-    ? new GtdError('import_waiting', 'areas ' + waitingFor(areaImport))
-    : new GtdError('import_waiting', waitingFor(catalogImport));
+  const importWaiting = () => !catalog.scope() ? new GtdError('import_waiting', waitingFor(catalogImport))
+    : !areaCatalog.imported() ? new GtdError('import_waiting', 'areas ' + waitingFor(areaImport))
+    : new GtdError('import_waiting', 'people ' + waitingFor(peopleImport));
+  /** The part of the one-time import that waits, with the categories of what holds it, for the panel and tools. */
+  const waitingState = () => {
+    const [stage, state] = !catalog.scope() ? ['projects', catalogImport] as const
+      : !areaCatalog.imported() ? ['areas', areaImport] as const : ['people', peopleImport] as const;
+    return { stage, reason: (state.reason ?? state.state).slice(0, 64),
+      categories: [...new Set((state.problems ?? []).map(problem => problem.reason.slice(0, 64)))].slice(0, 12) };
+  };
   const blockedUntilImport = () => {
     const waiting = importWaiting();
     return { state: 'blocked' as const, message: `${waiting.message} ${waiting.hint}` };
@@ -131,6 +142,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (!record) throw new GtdError('invalid_source');
     return { ...ref, id: record.path };
   };
+  // GTD's People and roles, imported once after the Areas. Until then GTD shows no roles and refuses role changes.
+  const peopleCatalog = sqlitePeopleStore(db);
+  const peopleReady = () => areasReady() && peopleCatalog.imported();
+  const peopleFolder = () => posix.join(catalog.scope()?.root ?? '', 'People');
+  const people = peopleCommands(peopleCatalog.store, path => isPersonNotePath(path, peopleFolder()), () => 'person-' + randomUUID(),
+    () => wakeProjection());
   const production = projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite, catalog, areaCatalog);
   const projectActions = {
     create(id: string) {
@@ -261,12 +278,15 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     'gtd_list_people', 'gtd_list_person_relationships'] as const;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => bb.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
+  /** A Person by ID or by any path their note has had, or a People note GTD has not seen yet. */
+  const findPerson = (id: string) => peopleReady() ? people.find(id) : undefined;
   const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
     const [vaultId, ...path] = (config.vaultId ?? '').split('/');
     const root = path.join('/');
-    if (source !== vaultId || !relativeFolder.safeParse(id).success ||
-        !isPersonNotePath(id, posix.join(root, 'People'))) throw new GtdError('invalid_source');
-    return { vaultId, root, path: id };
+    const note = findPerson(id)?.path ?? id;
+    if (source !== vaultId || !relativeFolder.safeParse(note).success ||
+        !isPersonNotePath(note, posix.join(root, 'People'))) throw new GtdError('invalid_source');
+    return { vaultId, root, path: note };
   };
   const personSettings = (config: Config) => createHash('sha256').update(JSON.stringify([
     config.vaultId, config.gravatarEnabled, config.braveImageKey,
@@ -280,7 +300,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const target = personTarget(ref, config);
     const evidence = personEvidence.parse(await vaultRpc(bb.sdk, 'readPerson', includeReferences ? { ...target, references: true } : target, signal));
     const { properties } = evidence;
-    const { name, organization } = personSummary(ref.id, properties);
+    const { name, organization } = personSummary(target.path, properties);
     const bio = z.string().trim().min(1).max(4096).safeParse(properties.bio).data;
     const photoContext = bioAffiliation(bio) ?? organization;
     const email = z.email().safeParse(typeof properties.email === 'string' ? properties.email.trim() : undefined).data;
@@ -288,14 +308,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     return { page: { name, ...(organization ? { organization } : {}), ...(bio ? { bio } : {}),
       ...(photoContext ? { photoContext } : {}), initials, version: evidence.hash,
       avatar: evidence.avatar, ...(evidence.avatarUnavailable ? { avatarUnavailable: true as const } : {}),
-      href: panelHref(recordDestination('people', ref.source, ref.id)) }, email, references: evidence.references ?? [] };
+      href: panelHref(recordDestination('people', ref.source, findPerson(ref.id)?.id ?? ref.id)) }, email, references: evidence.references ?? [] };
   };
   const readPerson = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
     try {
       const config = await settings.get();
       const { page } = await readPersonData(ref, config, signal);
       const location = choices.vaults.find(vault => vault.selection === config.vaultId);
-      const obsidianHref = location && obsidianNoteHref(ref.id, { vault: location.name, root: location.root });
+      const obsidianHref = location && obsidianNoteHref(personTarget(ref, config).path, { vault: location.name, root: location.root });
       return { ...page, ...(obsidianHref ? { obsidianHref } : {}) };
     } catch {
       if (!signal.aborted) bb.log.warn('GTD person_read unavailable');
@@ -304,23 +324,34 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   };
   const peopleDirectory = (selection: Awaited<ReturnType<typeof configured>>, signal: AbortSignal) =>
     backendFor(selection).readPeople(signal);
+  /** The Projects and Areas whose roles count as an Area's: the Area and every Project filed in it or its child Areas. */
+  const areaOwners = (ref: z.infer<typeof reference>) => {
+    const area = localArea(ref);
+    if (!areasReady() || !area) throw new GtdError('invalid_source');
+    const areas = areaCatalog.listed();
+    return [area.area.id, ...catalog.store.list().filter(project => project.areaIds.some(id => enclosingArea(areas, id)?.id === area.area.id))
+      .map(project => project.id)];
+  };
+  /** Read the People folder; a note GTD has not seen becomes a Person. */
+  const readDirectory = async (signal: AbortSignal) => {
+    if (!peopleReady()) throw importWaiting();
+    const selection = await configured('projectsFolder');
+    const directory = await peopleDirectory(selection, signal);
+    if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
+    people.discover(directory.notes.map(note => note.path));
+    return { ...directory, notes: new Map(directory.notes.map(note => [note.path, note])) };
+  };
   const listPeople = async ({ offset, area }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
     try {
-      const selection = await configured('projectsFolder', !!area);
-      const backend = backendFor(selection);
-      const [directory, filter] = await Promise.all([
-        peopleDirectory(selection, signal),
-        area ? backend.readPeopleForArea(areaNote(area), signal) : undefined,
-      ]);
-      if ((await configured('projectsFolder', !!area)).key !== selection.key) throw new GtdError('source_unavailable');
-      const { source, notes } = directory;
-      const complete = directory.complete && (filter?.complete ?? true);
-      const people = [...new Map(notes.filter(note => !filter || filter.ids.has(note.path))
-        .map(({ path, properties, malformed }) =>
-          [path, { id: path, ...personSummary(path, malformed ? {} : properties) }] as const)).values()];
-      people.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      const { source, notes, complete } = await readDirectory(signal);
+      const filter = area && peopleCatalog.involvedIn(areaOwners(area));
+      const listed = peopleCatalog.list().filter(person => notes.has(person.path) && (!filter || filter.has(person.id))).map(person => {
+        const note = notes.get(person.path)!;
+        return { id: person.id, notePath: person.path, ...personSummary(person.path, note.malformed ? {} : note.properties) };
+      });
+      listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
       if (!complete) bb.log.warn('GTD people_list partial');
-      return { source, people: people.slice(offset, offset + 50), nextOffset: offset + 50 < people.length ? offset + 50 : null, complete };
+      return { source, people: listed.slice(offset, offset + 50), nextOffset: offset + 50 < listed.length ? offset + 50 : null, complete };
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code !== 'cancelled') bb.log.warn(`GTD people_list ${code}`);
@@ -330,20 +361,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   // Resolve People links from action text to existing People notes. Unmatched links stay unresolved.
   const resolvePeople = async ({ links }: z.infer<typeof peopleResolveInput>, signal: AbortSignal) => {
     try {
-      const selection = await configured('projectsFolder');
-      const backend = backendFor(selection);
-      const directory = await peopleDirectory(selection, signal);
-      if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
-      const prefix = backend.peopleFolder.slice(0, backend.peopleFolder.lastIndexOf('/') + 1);
-      const notes = new Map(directory.notes.map(note => [note.path, note]));
-      const people = [...new Set(links)].flatMap(link => {
-        const note = notes.get(prefix + link + '.md');
-        if (!note) return [];
+      const directory = await readDirectory(signal);
+      const prefix = peopleFolder().slice(0, peopleFolder().lastIndexOf('/') + 1);
+      const resolved = [...new Set(links)].flatMap(link => {
+        const note = directory.notes.get(prefix + link + '.md');
+        const person = note && people.find(note.path);
+        if (!note || !person) return [];
         const { name } = personSummary(note.path, note.malformed ? {} : note.properties);
-        return [{ link, id: note.path, name, href: panelHref(recordDestination('people', directory.source, note.path)) }];
+        return [{ link, id: person.id, name, href: panelHref(recordDestination('people', directory.source, person.id)) }];
       });
       if (!directory.complete) bb.log.warn('GTD people_resolve partial');
-      return { source: directory.source, people, complete: directory.complete };
+      return { source: directory.source, people: resolved, complete: directory.complete };
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code !== 'cancelled') bb.log.warn(`GTD people_resolve ${code}`);
@@ -352,15 +380,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   };
   const listPersonRelationships = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
     try {
-      const selection = await configured('projectsFolder', true);
-      personTarget(ref, selection.config);
-      const read = await backendFor(selection).readPersonRelationships(ref.id, signal);
-      if ((await configured('projectsFolder', true)).key !== selection.key) throw new GtdError('source_unavailable');
-      // Relationships are read from notes; an Area is named by its GTD ID where GTD knows the note.
-      const result = { ...read, relationships: read.relationships.map(row =>
-        row.kind === 'area' ? { ...row, id: areaCatalog.aliasOwner(row.id) ?? row.id } : row) };
-      if (!result.complete) bb.log.warn('GTD person_relationships partial');
-      return result;
+      if (!peopleReady()) throw importWaiting();
+      personTarget(ref, await settings.get());
+      const person = findPerson(ref.id);
+      const relationships = (person ? people.involvedIn(person.id) : []).flatMap(({ ownerId, role }) => {
+        const project = localProject({ source: ref.source, id: ownerId })?.project;
+        const area = project ? undefined : areaCatalog.resolve(ownerId)?.area;
+        const owner = project ?? area;
+        return owner ? [{ kind: project ? 'project' as const : 'area' as const, id: owner.id, title: owner.title, role }] : [];
+      });
+      relationships.sort((a, b) => a.kind.localeCompare(b.kind) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+      return { relationships };
     } catch (error) {
       const { code } = safeError(error, signal);
       if (code !== 'cancelled') bb.log.warn(`GTD person_relationships ${code}`);
@@ -466,7 +496,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     },
   });
   bb.agents.registerTool({
-    name: personToolNames[0], description: 'Open a People note by exact source and ID from the People directory or GTD relationships. Returns the page link, its Obsidian link when available, the avatar if stored, and the current version.',
+    name: personToolNames[0], description: 'Open a person by exact source and Person ID (or People note path) from the People directory or GTD relationships. Returns the page link, its Obsidian link when available, the avatar if stored, and the current version.',
     parameters: personReference, async execute(input, context) {
       try {
         const { avatar, ...page } = await readPerson(input, context.signal);
@@ -477,7 +507,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   });
   bb.agents.registerTool({
     name: personToolNames[4], parameters: peopleListInput,
-    description: 'List profiles directly in the configured People folder. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue.',
+    description: 'List profiles directly in the configured People folder, each with its Person ID and note path. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue.',
     async execute(input, context) {
       try { return { content: [toolText(await listPeople(input, context.signal))] }; }
       catch { return { isError: true, content: [toolText('Could not load People. Check the configured Obsidian vault.')] }; }
@@ -485,7 +515,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   });
   bb.agents.registerTool({
     name: personToolNames[5], parameters: personReference,
-    description: 'List Areas and projects with a recorded role for an exact People note. Read-only. A partial result may omit relationships.',
+    description: 'List every Area and project where a person has a role, by exact source and Person ID or People note path. Read-only and complete.',
     async execute(input, context) {
       try { return { content: [toolText(await listPersonRelationships(input, context.signal))] }; }
       catch { return { isError: true, content: [toolText('Could not load related Areas and projects.')] }; }
@@ -595,7 +625,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       throw new Error('Could not read the standard. Check the Area note in Obsidian and try again.');
     }
   };
-  const actionsFolder = (kind: ActionTarget['kind']) => kind === 'area' ? 'areasFolder' : 'projectsFolder';
   /** The note that stores a Project's Obsidian-backed content. A catalog Project's stable ID resolves to its current note. */
   const notePath = async (target: ActionTarget, signal: AbortSignal) => {
     if (target.kind === 'area') return areaNote(target).id;
@@ -603,69 +632,49 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     return production.projectionPath(target, signal);
   };
   const relationshipToolNames = ['gtd_list_relationships', 'gtd_update_relationships'] as const;
-  const relationshipReadError = 'Could not load relationships. Check the note and its Person and Role table in Obsidian.';
-  const relationshipData = async (target: ActionTarget, signal: AbortSignal) => {
-    const input = { ...target, id: await notePath(target, signal) };
-    const folder = actionsFolder(input.kind);
-    const selection = await configured(folder);
-    const backend = backendFor(selection);
-    const checkRelationshipScope = async () => {
-      if ((await configured(folder)).key !== selection.key) throw new GtdError('source_unavailable');
-      if (closing || signal.aborted) throw new GtdError('cancelled');
-    };
-    const { hash, text } = await backend.readRelationships(input, signal);
-    await checkRelationshipScope();
-    const table = parseRelationships(text, backend.peopleFolder);
-    return { hash, table, backend, checkRelationshipScope, id: input.id };
+  const relationshipReadError = 'Could not load relationships. Try again shortly.';
+  /** The Project or Area a relationships target names, by ID or by a path it has had. A folder Area has no roles. */
+  const roleOwner = (target: ActionTarget) => {
+    const owner = target.kind === 'project' ? localProject(target)?.project : localArea(target)?.area;
+    if (!owner || 'folder' in owner && owner.folder) throw new GtdError('invalid_source');
+    return owner.id;
   };
+  const relationshipRows = (ownerId: string) => people.involved(ownerId)
+    .map(({ person, role }) => ({ person: person.id, name: person.name, notePath: person.path, role }));
   const readRelationships = async (input: ActionTarget, signal: AbortSignal) => {
     try {
-      const { hash, table, backend } = await relationshipData(input, signal);
-      if (!table) {
-        diagnose('relationships_read', 'invalid_section');
-        return { state: 'invalid_section' } as const;
-      }
-      return { state: 'ready', version: hash, peopleFolder: backend.peopleFolder,
-        relationships: table.rows.filter(row => isPersonNotePath(row.person, backend.peopleFolder))
-          .map(({ person, name, role }) => ({ person, name, role })) } as const;
+      if (!peopleReady()) return { state: 'waiting', waiting: waitingState() } as const;
+      return { state: 'ready', peopleFolder: peopleFolder(), relationships: relationshipRows(roleOwner(input)) } as const;
     } catch (error) {
-      const { code } = safeError(error, signal);
-      if (code !== 'cancelled') diagnose('relationships_read', code);
+      diagnose('relationships_read', safeError(error, signal).code);
       throw new Error(relationshipReadError);
     }
   };
+  /** Apply role changes in GTD. A People note GTD has not seen must be in the People folder now, which needs Obsidian. */
   const updateRelationships = (input: z.output<typeof relationshipUpdate>, signal: AbortSignal) => withWrite(async () => {
-    let operationId: string | undefined;
     try {
-      const { hash, table, backend, checkRelationshipScope, id } = await relationshipData(input, signal);
-      if (hash !== input.version) return { outcome: 'not_saved', reason: 'changed' };
-      if (!table) return { outcome: 'not_saved', reason: 'invalid_section' };
-      // A legacy row pointing to a reference note can still be removed by its exact path.
-      if (input.changes.some(change => change.operation === 'set'
-        ? !isPersonNotePath(change.person, backend.peopleFolder)
-        : !change.person.startsWith(backend.peopleFolder + '/')))
-        return { outcome: 'not_saved', reason: 'outside_people_folder' };
-      const text = editRelationships(table, input.changes);
-      if (text === null) return { outcome: 'unchanged' };
-      if (text.length > standardTextLimit || !parseRelationships(text, backend.peopleFolder))
-        return { outcome: 'not_saved', reason: 'invalid_section' };
-      const people = await backend.verifyPeople(input.changes.filter(change => change.operation === 'set').map(change => change.person), signal);
-      if (people === 'unavailable') throw new GtdError('source_unavailable');
-      if (people === 'person_missing') return { outcome: 'not_saved', reason: people };
-      await checkRelationshipScope();
-      operationId = input.operationId;
-      const result = await backend.writeRelationships({ ...input, id }, { text, expectedHash: hash, operationId }, signal);
-      if (result.operationId !== operationId) throw new GtdError('source_unavailable');
-      if (result.outcome !== 'saved_locally_pending_sync') diagnose('relationships_write', result.reason ?? result.outcome);
-      return result;
+      if (!peopleReady()) return { outcome: 'not_saved', reason: 'import_waiting' } as const;
+      const ownerId = roleOwner(input);
+      const unseen = people.unseen(input.changes);
+      let found: string[] = [];
+      if (unseen.length) {
+        const directory = await peopleDirectory(await configured('projectsFolder'), signal);
+        found = unseen.filter(path => directory.notes.some(note => note.path === path));
+        if (found.length < unseen.length && !directory.complete) return { outcome: 'not_saved', reason: 'unavailable' } as const;
+      }
+      const outcome = people.update({ requestId: input.requestId, ownerId, changes: input.changes, found });
+      return outcome.state === 'applied' || outcome.state === 'unchanged'
+        ? { outcome: outcome.state, relationships: relationshipRows(ownerId) }
+        : { outcome: 'not_saved', reason: outcome.state } as const;
     } catch (error) {
-      diagnose('relationships_write', operationId ? 'uncertain' : safeError(error, signal).code);
-      return operationId ? { outcome: 'uncertain', operationId } : { outcome: 'not_saved', reason: 'unavailable' };
+      const { code } = safeError(error, signal);
+      diagnose('relationships_write', code);
+      return { outcome: 'not_saved', reason: code === 'invalid_source' ? 'invalid' : 'unavailable' } as const;
     }
   });
   bb.agents.registerTool({
     name: relationshipToolNames[0], parameters: actionTarget,
-    description: 'List people and roles in one GTD Area or project note. Use the kind and exact source and note ID from GTD inventory. Returns the People folder and a note version for reviewed changes.',
+    description: 'List people and roles on one GTD Area or project. Use the kind and exact source and ID from GTD inventory. Each row gives the Person ID, name and People note path. Complete with Obsidian offline. Until GTD has imported People, says the import is waiting and why.',
     async execute(input, context) {
       try { return { content: [{ type: 'text', text: JSON.stringify(await readRelationships(input, context.signal)) }] }; }
       catch { return { isError: true, content: [{ type: 'text', text: relationshipReadError }] }; }
@@ -673,10 +682,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   });
   bb.agents.registerTool({
     name: relationshipToolNames[1], parameters: relationshipUpdate,
-    description: 'Apply user-authorized relationship changes to one GTD Area or project note. An explicit Area update request covers clear changes under the relationship review skill. Set adds a verified note directly in the People folder or updates its role; remove drops the row. Supply the reviewed version from gtd_list_relationships and a fresh operation UUID. Inspect the receipt after uncertainty.',
+    description: 'Apply user-authorized role changes to one GTD Area or project, all together or none. An explicit Area update request covers clear changes under the relationship review skill. Name each person by Person ID or the exact path of a note directly in the People folder. Set adds or updates a role; remove drops it. A People note GTD has not seen needs Obsidian. Use a fresh request UUID; repeating it returns the first outcome. Saved in GTD when applied; Obsidian is updated afterwards.',
     async execute(input, context) {
       try { return { content: [{ type: 'text', text: JSON.stringify(await updateRelationships(input, context.signal)) }] }; }
-      catch { return { isError: true, content: [{ type: 'text', text: 'The relationships tool is shutting down. Read again before making changes.' }] }; }
+      catch { return { isError: true, content: [{ type: 'text', text: 'The relationships tool is shutting down. Repeat the request with the same request ID.' }] }; }
     },
   });
   const saveEvidence = actionSaveEvidence(bb, id => {
@@ -1476,7 +1485,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     inventoryRevision: () => {
       if (!catalog.scope()) return null;
       const [epoch, value] = catalog.revision().split(':');
-      return `${epoch}:${Number(value) + areaCatalog.revision() + (areasReady() ? 1 : 0)}`;
+      return `${epoch}:${Number(value) + areaCatalog.revision() + (areasReady() ? 1 : 0) + peopleCatalog.revision() + (peopleReady() ? 1 : 0)}`;
     },
     async browseInventory(input, context) {
       try {
@@ -1484,10 +1493,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         return { projects, areas };
       } catch (error) {
         if (!(error instanceof GtdError && error.code === 'import_waiting')) throw error;
-        const stage = catalog.scope() ? 'areas' as const : 'projects' as const;
-        const state = stage === 'areas' ? areaImport : catalogImport;
-        return { waiting: { stage, reason: (state.reason ?? state.state).slice(0, 64),
-          categories: [...new Set((state.problems ?? []).map(problem => problem.reason.slice(0, 64)))].slice(0, 12) } };
+        return { waiting: waitingState() };
       }
     },
     resolveProjectReference: input => localProject(input)?.project.id ?? null,
@@ -1732,10 +1738,20 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       const areas = areaCatalog.imported() ? areaCatalog : undefined;
       const project = obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
         { hold: production.holdOwner, rebind: production.rebind, follow: production.follow }, catalog.aliasOwner, areas);
-      const pass = await projectionPass(catalog, project, signal, 32, areas);
+      // Roles are projected once People are imported, to the note each Project or Area now has.
+      const roles = peopleReady() ? {
+        pending: (limit: number) => peopleCatalog.pending(limit).map(item => {
+          const project = catalog.resolve({ source: scope.source, id: item.ownerId });
+          const area = project ? undefined : areaCatalog.resolve(item.ownerId);
+          const owner = project ?? area;
+          return { ...item, generation: owner?.generation ?? '', path: area?.area.folder ? null : owner?.path ?? null };
+        }),
+        projected: peopleCatalog.projected, failed: peopleCatalog.failed,
+      } : undefined;
+      const pass = await projectionPass(catalog, project, signal, 32, areas, roles);
       more = pass.more;
-      if (!pass.projects && !pass.areas) return;
-      bb.log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} ` +
+      if (!pass.projects && !pass.areas && !pass.roles) return;
+      bb.log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} ` +
         `vault_changes=${pass.changed} failed=${pass.failed}${pass.reasons.length ? ' reasons=' + pass.reasons.join(',') : ''}`);
     }).finally(() => {
       projecting = undefined;
@@ -1801,16 +1817,72 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     bb.log.warn(`GTD catalog stage=area_import outcome=waiting reason=${result.reason}` +
       (problems ? ` areas=${problems.length} categories=${categories}` : ''));
   }
+  /** Every Project and Area with the Relationships section of its note: `null` with no note, `missing` when it has gone. */
+  async function readRoleTables(signal: AbortSignal): Promise<ImportOwner[]> {
+    const scope = catalog.scope()!;
+    const vault = obsidianVault(projectionSdk, scope.source, scope.root);
+    const owners = [
+      ...catalog.store.list().map(project => ({ id: project.id, title: project.title, path: localProject({ source: scope.source, id: project.id })!.path })),
+      ...areaCatalog.listed().map(area => ({ id: area.id, title: area.title, path: area.notePath?.endsWith('.md') ? area.notePath : null })),
+    ];
+    const read: ImportOwner[] = [];
+    let next = 0;
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      while (next < owners.length) {
+        const { id, title, path } = owners[next++];
+        signal.throwIfAborted();
+        const section = path ? await vault.section(path, relationshipsHeading, signal) : null;
+        read.push({ id, title, section: section?.text ?? null, ...(path && !section && { missing: true }) });
+      }
+    }));
+    return read;
+  }
+  /** The first start after the Areas are imported imports every Person and role once. It writes nothing to the vault. */
+  async function importPeopleCatalog(signal: AbortSignal) {
+    if (!areasReady() || peopleCatalog.imported()) return;
+    peopleImport = { state: 'running' };
+    const result = await withOwnershipTransition(async () => {
+      try {
+        const { config } = await configured('projectsFolder');
+        const directory = await new ObsidianBackend(projectionSdk, scopeFor(config)).readPeople(signal);
+        if (!directory.complete || directory.source !== catalog.scope()!.source) return { state: 'waiting' as const, reason: 'vault_incomplete' };
+        const read = preparePeopleImport(directory.notes.map(note => note.path), await readRoleTables(signal),
+          section => parseRelationships(section, peopleFolder()),
+          () => 'person-' + randomUUID());
+        if (!('prepared' in read)) return { state: 'waiting' as const, reason: 'people', problems: read.problems };
+        peopleCatalog.importPeople(() => read.prepared);
+        return { state: 'imported' as const };
+      } catch (error) {
+        return { state: 'waiting' as const, reason: signal.aborted ? 'cancelled' : safeError(error, signal).code === 'unconfigured' ? 'unconfigured' : 'unavailable' };
+      }
+    });
+    if (result.state === 'imported') {
+      peopleImport = { state: 'imported' };
+      const { people: count, roles } = peopleCatalog.counts();
+      bb.log.info(`GTD catalog stage=people_import outcome=imported people=${count} roles=${roles}`);
+      invalidate();
+      wakeProjection();
+      return;
+    }
+    const problems = 'problems' in result ? result.problems : undefined;
+    peopleImport = { state: 'waiting', reason: result.reason, ...(problems && { problems }) };
+    const categories = [...new Set(problems?.map(problem => problem.reason))].sort().join(',');
+    bb.log.warn(`GTD catalog stage=people_import outcome=waiting reason=${result.reason}` +
+      (problems ? ` notes=${problems.length} categories=${categories}` : ''));
+  }
   const importBoth = async (signal: AbortSignal) => {
     await importCatalog(signal);
     await importAreaCatalog(signal);
+    await importPeopleCatalog(signal);
   };
   bb.background.service('project-catalog-import', { async start(signal) {
     void importBoth(AbortSignal.any([signal, namingLifetime.signal, AbortSignal.timeout(180_000)]))
       .catch(() => {
-        if (catalog.scope()) areaImport = { state: 'waiting', reason: 'unavailable' };
-        else catalogImport = { state: 'waiting', reason: 'unavailable' };
-        bb.log.warn(`GTD catalog stage=${catalog.scope() ? 'area_import' : 'import'} outcome=waiting reason=unavailable`);
+        const stage = !catalog.scope() ? 'import' : !areaCatalog.imported() ? 'area_import' : 'people_import';
+        if (stage === 'import') catalogImport = { state: 'waiting', reason: 'unavailable' };
+        else if (stage === 'area_import') areaImport = { state: 'waiting', reason: 'unavailable' };
+        else peopleImport = { state: 'waiting', reason: 'unavailable' };
+        bb.log.warn(`GTD catalog stage=${stage} outcome=waiting reason=unavailable`);
       })
       .finally(() => { if (catalog.scope()) wakeProjection(); });
   } });
@@ -1823,6 +1895,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       await importAreaCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => {
         areaImport = { state: 'waiting', reason: 'unavailable' };
       });
+    // People that need attention wait for the next start too.
+    if (areasReady() && !peopleCatalog.imported() && peopleImport.state !== 'running' && peopleImport.reason !== 'people')
+      await importPeopleCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
     const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)]);
     await withWrite(async () => {
       await runProjection(signal);
@@ -1838,7 +1913,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
           ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
             notUpdated: catalog.failures() }),
           areas: areas ? { ...areaImport, state: 'imported', areas: areaCatalog.listed().length,
-            awaitingObsidian: areaCatalog.pendingCount(), notUpdated: areaCatalog.failures() } : areaImport }) };
+            awaitingObsidian: areaCatalog.pendingCount(), notUpdated: areaCatalog.failures() } : areaImport,
+          people: peopleReady() ? { ...peopleImport, state: 'imported', ...peopleCatalog.counts(),
+            awaitingObsidian: peopleCatalog.pendingCount(), notUpdated: peopleCatalog.failures() } : peopleImport }) };
       },
     }),
     'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',

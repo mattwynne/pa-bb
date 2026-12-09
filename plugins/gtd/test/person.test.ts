@@ -18,7 +18,7 @@ test('exact People routes preserve vault and note identity', () => {
     { kind: 'person', record: { source: 'one', id } });
 });
 
-test('People directory and reverse relationships share the configured vault and exact note paths', async t => {
+test('People directory and reverse relationships share the configured vault, Person IDs and exact note paths', async t => {
   const person = { source: 'vault', id: 'People/Avery Chen.md' };
   const area = 'Areas/Learning.md';
   const home = 'Areas/Home.md';
@@ -27,11 +27,9 @@ test('People directory and reverse relationships share the configured vault and 
   const jo = 'People/Jo Example.md';
   const taylor = 'People/Taylor Example.md';
   const wrongPath = 'Areas/Support/Avery Chen.md';
-  let refuseProject = false;
   let refusePeople = false;
   const installation = new Installation({ rpc: ({ method, input }) => {
     if (method === 'readPerson') return { hash: version, properties: {}, avatar: null };
-    if (method === 'readNoteSection' && input.path === project && refuseProject) throw new Error('private-note-sentinel');
     if (method === 'vaultInventory' && refusePeople && input.folders?.includes('People')) throw new Error('private note sentinel');
   } });
   t.after(() => installation.host.harness.lifecycle.dispose());
@@ -42,54 +40,61 @@ test('People directory and reverse relationships share the configured vault and 
   installation.notes.set(wrongPath, '');
   installation.notes.set(person.id, `---\nname: Avery Chen\norganisation: Workshop\nemail: private@example.test\n---\n`);
   for (const path of [nested, jo, taylor]) installation.notes.set(path, '');
-  installation.project(project, table('| [[People/Jo Example]] | Trainer |\n| [[People/Avery Chen/Meeting notes]] | Member |') + '\n## TODO\n\n',
-    { area: [area, home] });
+  installation.project(project, table('| [[People/Jo Example]] | Trainer |') + '\n## TODO\n\n', { area: [area, home] });
   await installation.imported();
   const ids = Object.fromEntries((await installation.host.harness.behavior.callRpc('listAreas', {}) as { areas: { id: string; notePath: string }[] })
     .areas.map(row => [row.notePath, row.id]));
   const host = installation.host;
-  const directory = { source: 'vault', complete: true, nextOffset: null,
-    people: [{ id: person.id, name: 'Avery Chen', organization: 'Workshop' },
-      { id: jo, name: 'Jo Example' }, { id: taylor, name: 'Taylor Example' }] };
   const call = (method: string, input: unknown) => host.harness.behavior.callRpc(method, input);
   const tool = async (name: string, input: unknown) => {
     const result = await host.harness.behavior.callAgentTool(name, input, { signal: AbortSignal.timeout(5000) });
     assert.ok(typeof result !== 'string' && !result.isError);
     return JSON.parse((result.content[0] as { text: string }).text);
   };
-  assert.deepEqual(await call('listPeople', {}), directory);
+  const directory = await call('listPeople', {}) as { people: { id: string; notePath: string }[] };
+  const personId = (path: string) => directory.people.find(row => row.notePath === path)!.id;
+  assert.deepEqual(directory, { source: 'vault', complete: true, nextOffset: null, people: [
+    { id: personId(person.id), notePath: person.id, name: 'Avery Chen', organization: 'Workshop' },
+    { id: personId(jo), notePath: jo, name: 'Jo Example' }, { id: personId(taylor), notePath: taylor, name: 'Taylor Example' }] });
+  for (const row of directory.people) assert.match(row.id, /^person-[0-9a-f-]{36}$/);
   assert.deepEqual(await tool('gtd_list_people', {}), directory);
-  // An Area is named by its GTD ID; the path it had still finds it.
+  // An Area is named by its GTD ID; the path it had still finds it. Its people include those on its Projects.
   const learning = { area: { source: person.source, id: ids[area] } };
   const filtered = { ...directory, people: directory.people.slice(0, 2) };
   assert.deepEqual(await call('listPeople', learning), filtered);
   assert.deepEqual(await call('listPeople', { area: { source: person.source, id: area } }), filtered);
   assert.deepEqual(await tool('gtd_list_people', learning), filtered);
   assert.deepEqual(await call('listPeople', { ...learning, offset: 1 }), { ...filtered, people: [directory.people[1]] });
-  assert.deepEqual(await call('listPeople', { area: { source: person.source, id: ids[home] } }),
-    { ...directory, people: [directory.people[1]] });
+  assert.deepEqual(await call('listPeople', { area: { source: person.source, id: ids[home] } }), { ...directory, people: [directory.people[1]] });
   await assert.rejects(call('listPeople', { area: { source: 'another-vault', id: ids[area] } }));
-  // Action text People links resolve only to notes directly in the People folder.
+  // Action text People links resolve only to notes directly in the People folder, to their Person.
   assert.deepEqual(await call('resolvePeople', { links: ['People/Avery Chen', 'People/jo example', 'People/Jo Example', 'People/Avery Chen/Meeting notes', 'People/Nobody', 'Areas/Learning'] }), {
     source: 'vault', complete: true, people: [
-      { link: 'People/Avery Chen', id: person.id, name: 'Avery Chen', href: panelHref(recordDestination('people', 'vault', person.id)) },
-      { link: 'People/Jo Example', id: jo, name: 'Jo Example', href: panelHref(recordDestination('people', 'vault', jo)) },
+      { link: 'People/Avery Chen', id: personId(person.id), name: 'Avery Chen', href: panelHref(recordDestination('people', 'vault', personId(person.id))) },
+      { link: 'People/Jo Example', id: personId(jo), name: 'Jo Example', href: panelHref(recordDestination('people', 'vault', personId(jo))) },
     ] });
   for (const method of ['readPerson', 'readPersonPortrait', 'listPersonRelationships'])
     await assert.rejects(call(method, { ...person, id: nested }));
-  const areaMatch = { kind: 'area', id: ids[area], title: 'Learning', role: 'Coordinator' };
-  const relationships = { complete: true, relationships: [areaMatch] };
+  // A person is found by ID or by their note path, and the page links by ID.
+  assert.equal((await call('readPerson', { ...person, id: personId(person.id) }) as { href: string }).href,
+    panelHref(recordDestination('people', 'vault', personId(person.id))));
+  assert.deepEqual(await call('readPerson', person), await call('readPerson', { ...person, id: personId(person.id) }));
+  const relationships = { relationships: [{ kind: 'area', id: ids[area], title: 'Learning', role: 'Coordinator' }] };
   assert.deepEqual(await call('listPersonRelationships', person), relationships);
+  assert.deepEqual(await call('listPersonRelationships', { ...person, id: personId(person.id) }), relationships);
   assert.deepEqual(await tool('gtd_list_person_relationships', person), relationships);
+  const { projects } = await installation.tool('gtd_list_projects', { status: 'all' }) as { projects: { id: string; title: string }[] };
+  const projectId = projects.find(row => row.title === 'Build a bench')!.id;
   assert.deepEqual(await call('listPersonRelationships', { ...person, id: jo }), {
-    complete: true, relationships: [{ kind: 'project', id: project, title: 'Build a bench', role: 'Trainer' }],
+    relationships: [{ kind: 'project', id: projectId, title: 'Build a bench', role: 'Trainer' }],
   });
+  assert.match(projectId, /^project-/);
+  assert.deepEqual(await call('listPersonRelationships', { ...person, id: taylor }), { relationships: [] });
   await assert.rejects(call('listPersonRelationships', { ...person, id: wrongPath }));
-  refuseProject = true;
-  assert.deepEqual(await call('listPeople', learning), { ...directory, complete: false, people: [directory.people[0]] });
-  assert.deepEqual(await call('listPersonRelationships', person), { complete: false, relationships: [areaMatch] });
-  assert.match(JSON.stringify(host.harness.inspection.logEntries), /GTD person_relationships partial/);
-  assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /private-note-sentinel/);
+  // Reverse relationships are answered by GTD, with Obsidian offline.
+  installation.offline = true;
+  assert.deepEqual(await call('listPersonRelationships', person), relationships);
+  installation.offline = false;
   refusePeople = true;
   await assert.rejects(call('resolvePeople', { links: ['People/Avery Chen'] }), /Could not load People/);
   const logs = JSON.stringify(host.harness.inspection.logEntries);

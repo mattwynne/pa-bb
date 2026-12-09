@@ -30,7 +30,7 @@ const todo = (note: string, name = 'TODO') => {
   return {
     section: heading ? trim(note.slice(start, start + end)) : '', valid: !!heading,
     put: (draft: string) => heading ? note.slice(0, start) + '\n' + (trim(draft) ? trim(draft) + '\n\n' : '') + note.slice(start + end)
-      : note + '\n## TODO\n\n' + trim(draft) + '\n',
+      : note + `\n## ${name}\n\n` + trim(draft) + '\n',
   };
 };
 
@@ -152,7 +152,7 @@ export class Installation {
       case 'writeNoteSection': {
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
         this.writes.push(method);
-        this.notes.set(input.path, todo(note).put(input.text));
+        this.notes.set(input.path, todo(note, input.heading).put(input.text));
         this.receipts.set(input.operationId, { outcome: 'saved_locally_pending_sync', hash: sha(this.notes.get(input.path)!), previousHash: sha(note) });
         return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
       }
@@ -196,8 +196,9 @@ export class Installation {
     this.host.harness.behavior.runService('project-catalog-import');
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
-      // Projects import first, then Areas.
-      if (status.state === 'waiting' || status.state === 'imported' && ['imported', 'waiting'].includes(status.areas?.state)) return status;
+      // Projects import first, then Areas, then People.
+      if (status.state === 'waiting' || status.state === 'imported' && (status.areas?.state === 'waiting' ||
+        status.areas?.state === 'imported' && ['imported', 'waiting'].includes(status.people?.state))) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Import did not settle');
@@ -205,7 +206,8 @@ export class Installation {
   /** Import the catalog and let the first projection settle, as an installation that has upgraded. */
   async imported() {
     const status = await this.startImport();
-    if (status.state !== 'imported' || status.areas.state !== 'imported') throw new Error('Import waited: ' + JSON.stringify(status));
+    if (status.state !== 'imported' || status.areas.state !== 'imported' || status.people.state !== 'imported')
+      throw new Error('Import waited: ' + JSON.stringify(status));
     await this.projected();
     return this;
   }
@@ -213,7 +215,7 @@ export class Installation {
   async projected() {
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
-      if (status.awaitingObsidian === 0) return status;
+      if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Projection did not settle');

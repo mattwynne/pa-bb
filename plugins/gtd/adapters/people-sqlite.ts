@@ -1,0 +1,122 @@
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { PeopleImport, PeopleJournalEntry, PeopleStore, PersonState, RoleOutcome, RoleRow } from '../application/people.ts';
+import { pathKey } from '../core/path-key.ts';
+
+type Db = ReturnType<BbPluginApi['storage']['database']>;
+type RoleRecord = { owner_id: string; person_id: string; role: string; position: number; cell: string | null; line: string | null };
+type TableRecord = { owner_id: string; baseline: string; revision: number; pending: number; failure: string | null };
+const roleRow = (row: RoleRecord): RoleRow => ({ personId: row.person_id, role: row.role, cell: row.cell, line: row.line });
+
+export function sqlitePeopleStore(db: Db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gtd_people_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_person_aliases (path TEXT PRIMARY KEY, path_key TEXT NOT NULL UNIQUE, person_id TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_roles (
+      owner_id TEXT NOT NULL, person_id TEXT NOT NULL, role TEXT NOT NULL, position INTEGER NOT NULL, cell TEXT, line TEXT,
+      PRIMARY KEY (owner_id, person_id)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS gtd_roles_person ON gtd_roles (person_id);
+    CREATE TABLE IF NOT EXISTS gtd_role_tables (
+      owner_id TEXT PRIMARY KEY, baseline TEXT NOT NULL, revision INTEGER NOT NULL, pending INTEGER NOT NULL, failure TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_role_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, outcome TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_people_journal (
+      sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, command TEXT NOT NULL, owner_id TEXT, person_id TEXT NOT NULL,
+      before_value TEXT, after_value TEXT, at INTEGER NOT NULL
+    ) STRICT;
+  `);
+  const person = (id: string) => db.prepare<[string], PersonState>('SELECT id, name, path FROM gtd_people WHERE id = ?').get(id);
+  const ownerOf = (path: string) => db.prepare<[string], { person_id: string }>(
+    'SELECT person_id FROM gtd_person_aliases WHERE path_key = ?').get(pathKey(path))?.person_id;
+  const insertPerson = (row: PersonState) => {
+    db.prepare('INSERT INTO gtd_people VALUES (?, ?, ?)').run(row.id, row.name, row.path);
+    db.prepare('INSERT INTO gtd_person_aliases VALUES (?, ?, ?)').run(row.path, pathKey(row.path), row.id);
+  };
+  /** Mark an owner's table for projection. An owner with no table yet starts from no rows. */
+  const mark = (ownerId: string) => db.prepare(`INSERT INTO gtd_role_tables VALUES (?, '', 1, 1, NULL)
+    ON CONFLICT (owner_id) DO UPDATE SET revision = revision + 1, pending = 1`).run(ownerId);
+  const imported = () => !!db.prepare('SELECT 1 FROM gtd_people_catalog WHERE slot = 1').get();
+
+  const store: PeopleStore = {
+    transaction: run => db.transaction(run).immediate(),
+    person,
+    byPath: path => person(ownerOf(path) ?? ''),
+    addPerson: insertPerson,
+    roles: ownerId => db.prepare<[string], RoleRecord>('SELECT * FROM gtd_roles WHERE owner_id = ? ORDER BY position').all(ownerId).map(roleRow),
+    rolesOf: personId => db.prepare<[string], { owner_id: string; role: string }>(
+      'SELECT owner_id, role FROM gtd_roles WHERE person_id = ? ORDER BY owner_id').all(personId).map(row => ({ ownerId: row.owner_id, role: row.role })),
+    setRole(ownerId, personId, role) {
+      db.prepare(`INSERT INTO gtd_roles (owner_id, person_id, role, position)
+        VALUES (?, ?, ?, (SELECT coalesce(max(position), 0) + 1 FROM gtd_roles WHERE owner_id = ?))
+        ON CONFLICT (owner_id, person_id) DO UPDATE SET role = excluded.role, line = NULL`).run(ownerId, personId, role, ownerId);
+      mark(ownerId);
+    },
+    removeRole(ownerId, personId) {
+      db.prepare('DELETE FROM gtd_roles WHERE owner_id = ? AND person_id = ?').run(ownerId, personId);
+      mark(ownerId);
+    },
+    request(id) {
+      const row = db.prepare<[string], { fingerprint: string; outcome: string }>(
+        'SELECT fingerprint, outcome FROM gtd_role_requests WHERE request_id = ?').get(id);
+      return row && { fingerprint: row.fingerprint, outcome: JSON.parse(row.outcome) as RoleOutcome };
+    },
+    recordRequest(id, fingerprint, outcome) {
+      db.prepare('INSERT INTO gtd_role_requests VALUES (?, ?, ?)').run(id, fingerprint, JSON.stringify(outcome));
+    },
+    journal({ requestId, command, ownerId, personId, before, after }: PeopleJournalEntry) {
+      db.prepare(`INSERT INTO gtd_people_journal (request_id, command, owner_id, person_id, before_value, after_value, at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(requestId, command, ownerId, personId, before, after, Date.now());
+    },
+  };
+
+  return {
+    store, imported,
+    /** Every Person, by name. */
+    list: () => db.prepare<[], PersonState>('SELECT id, name, path FROM gtd_people ORDER BY name, id').all(),
+    /** The Person IDs with a role on any of these Projects or Areas. */
+    involvedIn: (ownerIds: string[]) => new Set(db.prepare<[string], { person_id: string }>(
+      'SELECT DISTINCT person_id FROM gtd_roles WHERE owner_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ownerIds))
+      .map(row => row.person_id)),
+    counts: () => db.prepare<[], { people: number; roles: number }>(
+      'SELECT (SELECT count(*) FROM gtd_people) AS people, (SELECT count(*) FROM gtd_roles) AS roles').get()!,
+    /** One transaction: every Person with their note path as an alias, every role, and each table as the note had it. */
+    importPeople: (prepare: () => PeopleImport) => db.transaction(() => {
+      if (imported()) return false;
+      const { people, roles, tables } = prepare();
+      for (const row of people) insertPerson(row);
+      const positions = new Map<string, number>();
+      for (const row of roles) {
+        const position = (positions.get(row.ownerId) ?? 0) + 1;
+        positions.set(row.ownerId, position);
+        db.prepare('INSERT INTO gtd_roles VALUES (?, ?, ?, ?, ?, ?)').run(row.ownerId, row.personId, row.role, position, row.cell, row.line);
+      }
+      for (const { ownerId, baseline } of tables) db.prepare('INSERT INTO gtd_role_tables VALUES (?, ?, 1, 0, NULL)').run(ownerId, baseline);
+      db.prepare('INSERT INTO gtd_people_catalog VALUES (1, ?)').run(Date.now());
+      return { people: people.length, roles: roles.length, tables: tables.length };
+    }).immediate(),
+    journal: (limit = 20) => db.prepare<[number], { request_id: string; command: PeopleJournalEntry['command']; owner_id: string | null;
+      person_id: string; before_value: string | null; after_value: string | null }>(
+      'SELECT * FROM gtd_people_journal ORDER BY sequence DESC LIMIT ?').all(limit)
+      .map((row): PeopleJournalEntry => ({ requestId: row.request_id, command: row.command, ownerId: row.owner_id, personId: row.person_id,
+        before: row.before_value, after: row.after_value })),
+    // Projection bookkeeping, as for Projects and Areas. A revision guards against clearing a mark for a later change.
+    pending: (limit: number) => db.prepare<[number], TableRecord>(
+      'SELECT * FROM gtd_role_tables WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
+      .map(row => ({ ownerId: row.owner_id, baseline: row.baseline, revision: row.revision,
+        rows: store.roles(row.owner_id).map(role => ({ ...role, path: person(role.personId)!.path })) })),
+    pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_role_tables WHERE pending = 1').get()!.count,
+    /** Changes whenever a role changes or its projection fails, so the panel refreshes. */
+    revision: () => db.prepare<[], { value: number }>(
+      'SELECT coalesce(sum(revision), 0) + count(failure) AS value FROM gtd_role_tables').get()!.value,
+    /** Record the table GTD wrote, or found already matching. */
+    projected(ownerId: string, revision: number, baseline: string) {
+      db.prepare(`UPDATE gtd_role_tables SET baseline = ?, failure = NULL, pending = CASE WHEN revision = ? THEN 0 ELSE 1 END
+        WHERE owner_id = ?`).run(baseline, revision, ownerId);
+    },
+    failed(ownerId: string, reason: string) { db.prepare('UPDATE gtd_role_tables SET failure = ? WHERE owner_id = ?').run(reason, ownerId); },
+    failures: () => db.prepare<[], { reason: string; count: number }>(
+      'SELECT failure AS reason, count(*) AS count FROM gtd_role_tables WHERE failure IS NOT NULL GROUP BY failure').all(),
+  };
+}
+export type SqlitePeople = ReturnType<typeof sqlitePeopleStore>;

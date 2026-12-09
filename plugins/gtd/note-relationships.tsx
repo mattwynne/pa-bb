@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { rpcContract } from './contract.ts';
+import { importWaitingMessage } from './app.tsx';
 import { PersonLink } from './person-link.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 
@@ -29,8 +30,8 @@ export function NoteRelationships({ kind, source, id, revision, hasNote }: z.out
   let message: string;
   if (!hasNote) message = 'This Area needs an Obsidian note to store relationships.';
   else if (!result) message = 'Loading relationships…';
-  else if (result === 'error') message = 'Could not load relationships. Check the note in Obsidian.';
-  else if (result.state === 'invalid_section') message = 'Check the Person and Role table in Obsidian.';
+  else if (result === 'error') message = 'Could not load relationships. Try again shortly.';
+  else if (result.state === 'waiting') message = importWaitingMessage(result.waiting);
   else message = 'No relationships recorded.';
 
   return <FoldableSection title="Relationships">

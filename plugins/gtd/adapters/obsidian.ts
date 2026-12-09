@@ -1,8 +1,7 @@
 import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
 import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
-import { isPersonNotePath, parseRelationships, relationshipsHeading, type relationshipRow } from '../core/relationships.ts';
-import { projectAreas } from '../core/area-presentation.ts';
+import { isPersonNotePath } from '../core/relationships.ts';
 import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -181,14 +180,6 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   get peopleFolder() { return this.scope('People'); }
 
-  private relationshipTarget({ kind, source, id }: ActionTarget) {
-    return kind === 'area' ? this.areaSection(source, id, relationshipsHeading) : this.projectSection(source, id, relationshipsHeading);
-  }
-
-  async readRelationships(target: ActionTarget, signal: AbortSignal) {
-    return noteSection.parse(await vaultRpc(this.sdk, 'readNoteSection', this.relationshipTarget(target), signal));
-  }
-
   async readPeople(signal: AbortSignal) {
     const generation = this.generation;
     const { vaultId, root = '' } = this.config;
@@ -199,78 +190,6 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
     this.checkGeneration(generation, signal);
     return { source: vaultId, complete: !inventory.incomplete,
       notes: inventory.notes.filter(note => isPersonNotePath(note.path, this.peopleFolder)) };
-  }
-
-  async readPersonRelationships(id: string, signal: AbortSignal) {
-    const generation = this.generation;
-    const { projects, areas } = await this.readBoth(signal);
-    const targets = [
-      ...areas.areas.filter(area => area.id.endsWith('.md')).map(area => ({ ...area, kind: 'area' as const })),
-      ...projects.projects.map(project => ({ ...project, kind: 'project' as const })),
-    ];
-    const matches: { kind: ActionTarget['kind']; id: string; title: string; role: string }[] = [];
-    const complete = await this.scanRelationships(targets, signal, ({ kind, id: targetId, title }, rows) => {
-      const row = rows.find(row => row.person === id);
-      if (row) matches.push({ kind, id: targetId, title, role: row.role });
-    });
-    this.checkGeneration(generation, signal);
-    matches.sort((a, b) => a.kind.localeCompare(b.kind) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
-    return { relationships: matches.slice(0, 200), complete: complete && projects.complete && areas.complete && matches.length <= 200 };
-  }
-
-  async readPeopleForArea(area: { source: string; id: string }, signal: AbortSignal) {
-    const generation = this.generation;
-    if (area.source !== this.config.vaultId) throw new GtdError('invalid_source');
-    const { projects, areas } = await this.readBoth(signal);
-    const selected = areas.areas.find(record => record.id === area.id);
-    if (!selected) throw new GtdError('invalid_source');
-    const targets = [
-      ...(selected.id.endsWith('.md') ? [{ ...selected, kind: 'area' as const }] : []),
-      ...projects.projects.filter(project => projectAreas(areas.areas, project).includes(selected))
-        .map(project => ({ ...project, kind: 'project' as const })),
-    ];
-    const ids = new Set<string>();
-    const complete = await this.scanRelationships(targets, signal, (_, rows) => {
-      for (const { person } of rows) ids.add(person);
-    });
-    this.checkGeneration(generation, signal);
-    return { ids, complete: complete && projects.complete && areas.complete };
-  }
-
-  private async scanRelationships<T extends { kind: ActionTarget['kind']; id: string }>(
-    targets: T[], signal: AbortSignal, visit: (target: T, rows: z.output<typeof relationshipRow>[]) => void,
-  ) {
-    let complete = true;
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(8, targets.length) }, async () => {
-      while (!signal.aborted && next < targets.length) {
-        const target = targets[next++];
-        try {
-          const ref = { kind: target.kind, source: this.config.vaultId, id: target.id };
-          const { text } = await this.readRelationships(ref, signal);
-          const table = parseRelationships(text, this.peopleFolder);
-          if (!table) complete = false;
-          else visit(target, table.rows);
-        } catch {
-          complete = false;
-        }
-      }
-    }));
-    return complete;
-  }
-
-  async verifyPeople(paths: string[], signal: AbortSignal) {
-    if (!paths.length) return 'verified';
-    const { vaultId, root = '' } = this.config;
-    const inventory = await readVaultInventory(this.sdk, { vaultId, root, folders: [this.peopleFolder], fields: [] }, signal);
-    const notes = new Set(inventory.notes.map(note => note.path));
-    if (paths.every(path => notes.has(path))) return 'verified';
-    return inventory.incomplete ? 'unavailable' : 'person_missing';
-  }
-
-  async writeRelationships(target: ActionTarget,
-    change: { text: string; expectedHash: string; operationId: string }, signal: AbortSignal) {
-    return sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.relationshipTarget(target), ...change }, signal));
   }
 
   async listContexts(signal: AbortSignal) {

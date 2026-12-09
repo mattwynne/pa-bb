@@ -1,91 +1,58 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { Installation } from '../features/support/installation.ts';
 
-test('relationship tools share the UI read and apply checked batches without rewriting other rows', async t => {
-  const area = { kind: 'area', source: 'vault', id: 'Areas/Learning.md' };
-  const projectPath = 'Projects/Done/Workshop.md';
+test('relationship tools and the panel share GTD roles, and Obsidian receives them without other rows changing', async t => {
   const jo = 'People/Jo Example.md';
   const sam = 'People/Sam Example.md';
-  const legacy = 'People/Jo Example/Meeting notes.md';
-  const legacyRow = '| [[People/Jo Example/Meeting notes]] | Host |';
-  const sections = new Map([[area.id, ''], [projectPath, '| Person | Role |\n| --- | --- |\n| [[People/Jo Example\\|Jo]] | Trainer |\n' + legacyRow]]);
-  const version = (id: string) => createHash('sha256').update(id + sections.get(id)).digest('hex');
-  let writes = 0;
-  let lostReply = false;
-  let readFailure = false;
-  const installation = new Installation({ rpc: ({ method, input }) => {
-      if (input?.heading !== 'relationships' || !['readNoteSection', 'writeNoteSection'].includes(method)) return;
-      assert.equal(input.vaultId, 'vault');
-      assert.ok(sections.has(input.path));
-      if (method === 'readNoteSection') {
-        if (readFailure) throw new Error('private-note-read-sentinel');
-        return { hash: version(input.path), text: sections.get(input.path) };
-      }
-      assert.equal(method, 'writeNoteSection');
-      assert.equal(input.expectedHash, version(input.path));
-      writes++;
-      sections.set(input.path, input.text);
-      if (lostReply) throw new Error('private-note-save-sentinel');
-      return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
-  } });
+  const projectPath = 'Projects/Done/Workshop.md';
+  const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
-  installation.folders.push('People', 'People/Jo Example');
-  for (const path of [jo, sam, legacy]) installation.notes.set(path, '# Person\n');
-  installation.notes.set(area.id, '## TODO\n\n');
-  const project = { kind: 'project', source: 'vault', id: installation.project(projectPath) };
+  installation.folders.push('People');
+  installation.notes.set(jo, '# Person\n');
+  installation.notes.set('Areas/Learning.md', '## TODO\n\n');
+  installation.project(projectPath, '## Relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Jo Example\\|Jo]] | Trainer |\n\n## TODO\n\n');
   await installation.imported();
+  const area = { kind: 'area', source: 'vault', id: 'Areas/Learning.md' };
+  const project = { kind: 'project', source: 'vault', id: projectPath };
   const host = installation.host;
-  const tool = async (name: string, input: object) => {
-    const result = await host.harness.behavior.callAgentTool(`gtd_${name}`, input);
-    assert.ok(typeof result !== 'string' && !result.isError);
-    return JSON.parse((result.content[0] as { text: string }).text);
-  };
-  const update = (target: { kind: string; source: string; id: string }, changes: object[], reviewed = version(target.kind === 'project' ? projectPath : target.id), operationId = randomUUID()) =>
-    tool('update_relationships', { ...target, version: reviewed, changes, operationId });
+  const update = (target: object, changes: object[], requestId = randomUUID()) =>
+    installation.tool('gtd_update_relationships', { ...target, requestId, changes });
   const set = (person: string, role: string) => ({ operation: 'set', person, role });
-  const remove = (person: string) => ({ operation: 'remove', person });
-  {
-    const initial = await tool('list_relationships', area);
-    assert.deepEqual(initial, { state: 'ready', relationships: [], peopleFolder: 'People', version: version(area.id) });
-    assert.deepEqual(await host.harness.behavior.callRpc('readRelationships', area), initial);
-    const role = 'Ops | R&D *lead*';
-    assert.equal((await update(area, [set(jo, role)])).outcome, 'saved_locally_pending_sync');
-    assert.match(sections.get(area.id)!, /\[\[People\/Jo Example.md\]\]/);
-    assert.deepEqual((await tool('list_relationships', area)).relationships, [{ person: jo, name: 'Jo Example', role }]);
-    assert.deepEqual(await update(area, [remove(jo)], initial.version), { outcome: 'not_saved', reason: 'changed' });
-    assert.deepEqual(await update(area, [set(jo, role)]), { outcome: 'unchanged' });
 
-    assert.deepEqual(await update(project, [set(sam, 'Host'), set('People/Missing.md', 'Helper')]),
-      { outcome: 'not_saved', reason: 'person_missing' });
-    assert.deepEqual(await update(project, [set('Areas/Other.md', 'Helper')]),
-      { outcome: 'not_saved', reason: 'outside_people_folder' });
-    assert.deepEqual(await update(project, [set(legacy, 'Helper')]),
-      { outcome: 'not_saved', reason: 'outside_people_folder' });
-    assert.deepEqual((await tool('list_relationships', project)).relationships, [{ person: jo, name: 'Jo', role: 'Trainer' }]);
-    assert.equal(writes, 1);
-    const original = sections.get(projectPath)!;
-    assert.equal((await update(project, [set(sam, 'Host')])).outcome, 'saved_locally_pending_sync');
-    assert.ok(sections.get(projectPath)!.startsWith(original + '\n'));
-    assert.equal((await update(project, [set(jo, 'Mentor'), remove(sam), remove(legacy)])).outcome, 'saved_locally_pending_sync');
-    assert.ok(!sections.get(projectPath)!.includes(legacyRow));
-    assert.deepEqual((await tool('list_relationships', project)).relationships, [{ person: jo, name: 'Jo', role: 'Mentor' }]);
+  const initial = await installation.tool('gtd_list_relationships', project);
+  assert.deepEqual(await host.harness.behavior.callRpc('readRelationships', project), initial);
+  const joId = initial.relationships[0].person;
+  assert.match(joId, /^person-/);
+  assert.deepEqual(initial, { state: 'ready', peopleFolder: 'People', relationships: [{ person: joId, name: 'Jo Example', notePath: jo, role: 'Trainer' }] });
 
-    lostReply = true;
-    const operationId = randomUUID();
-    assert.deepEqual(await update(project, [remove(jo)], version(projectPath), operationId), { outcome: 'uncertain', operationId });
-    assert.deepEqual((await tool('list_relationships', project)).relationships, []);
-    assert.equal(writes, 4);
+  // A People note GTD has not seen becomes a Person; a known Person can be named by ID or by note path.
+  installation.notes.set(sam, '# Person\n');
+  const role = 'Ops | R&D *lead*';
+  const request = randomUUID();
+  const applied = await update(area, [set(sam, role), set(jo, 'Mentor')], request);
+  assert.equal(applied.outcome, 'applied');
+  assert.deepEqual(applied.relationships.map((row: { name: string; role: string }) => [row.name, row.role]), [['Sam Example', role], ['Jo Example', 'Mentor']]);
+  assert.deepEqual(await update(area, [set(sam, role), set(jo, 'Mentor')], request), applied);
+  assert.deepEqual(await update(area, [set(jo, 'Other')], request), { outcome: 'not_saved', reason: 'conflict' });
+  assert.equal((await update(area, [set(joId, 'Mentor')])).outcome, 'unchanged');
+  for (const [person, reason] of [['People/Missing.md', 'person_missing'], ['Areas/Other.md', 'outside_people_folder'],
+    ['People/Jo Example/Notes.md', 'outside_people_folder']])
+    assert.deepEqual(await update(project, [set(person, 'Helper')]), { outcome: 'not_saved', reason });
+  assert.equal((await update(project, [set(joId, 'Lead trainer')])).outcome, 'applied');
 
-    sections.set(area.id, '| Person | Role |\n| --- | --- |\nUnexpected note content');
-    assert.deepEqual(await tool('list_relationships', area), { state: 'invalid_section' });
-    assert.deepEqual(await update(area, [remove(jo)]), { outcome: 'not_saved', reason: 'invalid_section' });
-    readFailure = true;
-    await assert.rejects(host.harness.behavior.callRpc('readRelationships', project), /Could not load relationships/);
-    const logs = JSON.stringify(host.harness.inspection.logEntries);
-    assert.match(logs, /GTD relationships_write uncertain/);
-    assert.match(logs, /GTD relationships_read source_unavailable/);
-    assert.doesNotMatch(logs, /sentinel|Workshop|Example/);
-  }
+  await installation.projected();
+  // The Area note gains a table; the Project row keeps its link text.
+  assert.match(installation.notes.get('Areas/Learning.md')!,
+    /## relationships\n\n\| Person \| Role \|\n\| --- \| --- \|\n\| \[\[People\/Sam Example\]\] \| Ops \\\| R\\&D \\\*lead\\\* \|\n\| \[\[People\/Jo Example\]\] \| Mentor \|/);
+  assert.match(installation.notes.get(projectPath)!, /\| \[\[People\/Jo Example\\\|Jo\]\] \| Lead trainer \|\n\n## TODO/);
+  const status = await installation.cli('catalog', 'status');
+  assert.deepEqual([status.people.people, status.people.roles, status.people.awaitingObsidian], [2, 3, 0]);
+
+  await assert.rejects(host.harness.behavior.callRpc('readRelationships', { ...project, id: 'Projects/Nothing.md' }), /Could not load relationships/);
+  const logs = JSON.stringify(host.harness.inspection.logEntries);
+  assert.match(logs, /GTD relationships_read invalid_source/);
+  assert.match(logs, /GTD catalog stage=people_import outcome=imported people=1 roles=1/);
+  assert.doesNotMatch(logs, /Workshop|Example|Trainer|Mentor/);
 });

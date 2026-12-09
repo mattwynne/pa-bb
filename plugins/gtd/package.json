@@ -58,6 +58,6 @@
     "typecheck": "tsc --noEmit && bb plugin types --check",
     "test": "node --import tsx --test test/*.test.ts",
     "test:ui": "vitest run test/app.test.tsx",
-    "spec": "node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/support/*.ts' --import 'features/step_definitions/*.ts' --format progress && node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/support/*.ts' --import 'features/step_definitions/*.ts' --format progress --world-parameters '{\"store\":\"memory\"}' --tags 'not @installation' features/projects.feature features/areas.feature"
+    "spec": "node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/support/*.ts' --import 'features/step_definitions/*.ts' --format progress && node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/support/*.ts' --import 'features/step_definitions/*.ts' --format progress --world-parameters '{\"store\":\"memory\"}' --tags 'not @installation' features/projects.feature features/areas.feature features/people.feature"
   }
 }

@@ -4,10 +4,11 @@ import { z } from 'zod';
 import type { AreaState } from '../application/areas.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { noteOperationId } from '../core/operation-id.ts';
-import { relationshipTable, relationshipsHeading } from '../core/relationships.ts';
+import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
 import { pathKey } from '../core/path-key.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
+import { noteSection } from '../contract.ts';
 import { areaLookup, noteEvidence, projectFromNote, readVaultInventory, vaultRpc } from './obsidian.ts';
 
 /** The vault operations the projection needs. Paths are vault-relative. */
@@ -19,6 +20,10 @@ export interface ProjectVault {
   move(path: string, destination: string, kind: 'note' | 'folder', expectedHash: string | undefined, signal: AbortSignal): Promise<void>;
   create(path: string, text: string, signal: AbortSignal): Promise<void>;
   setProperties(path: string, expectedHash: string, set: Record<string, unknown>, remove: string[], signal: AbortSignal): Promise<void>;
+  /** A section's text and the note's version, or `null` when the note is missing. */
+  section(path: string, heading: string, signal: AbortSignal): Promise<{ hash: string; text: string } | null>;
+  /** Throws unless the section was saved. A missing section is added. */
+  writeSection(path: string, heading: string, text: string, expectedHash: string, signal: AbortSignal): Promise<void>;
 }
 /** The Plan 033 Action owner of each Project, whose TODO section must follow the note. */
 export interface ProjectOwners {
@@ -31,6 +36,9 @@ export type Layout = { root: string; projectsFolder: string; areasFolder: string
 export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
 export type AreaProjectionItem = { area: AreaState; generation: string; path: string };
 export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string };
+/** A Project or Area whose roles changed: the table GTD last wrote or imported, and its rows now. */
+export type RoleProjectionItem = { ownerId: string; generation: string; path: string | null; baseline: string; revision: number;
+  rows: { path: string; role: string; cell: string | null; line: string | null }[] };
 
 type Scan = Awaited<ReturnType<ProjectVault['inventory']>>;
 export class ProjectionHold extends Error { constructor(readonly reason: string) { super(reason); } }
@@ -66,7 +74,33 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }, { check, areas: projectAreas });
+  }, { check, areas: projectAreas, roles: projectRoles });
+
+  /**
+   * Write each changed Relationships table to GTD's end state. A table that is neither what GTD last wrote or imported
+   * nor what it would write now was edited in Obsidian: that note waits and its rows are left alone.
+   */
+  async function projectRoles(items: RoleProjectionItem[], signal: AbortSignal) {
+    const people = posix.join(layout.root, 'People');
+    const out: ({ id: string; baseline: string; changed: number } | { id: string; failure: string })[] = [];
+    for (const item of items) {
+      if (signal.aborted) break;
+      try {
+        out.push({ id: item.ownerId, ...await owners.hold(item.generation, async () => {
+          const current = item.path && await vault.section(item.path, relationshipsHeading, signal);
+          if (!current) throw new ProjectionHold('note_missing');
+          const wanted = renderRelationships(item.baseline, people, item.rows);
+          if (sameRelationships(current.text, wanted, people)) return { baseline: wanted, changed: 0 };
+          if (!sameRelationships(current.text, item.baseline, people)) throw new ProjectionHold('relationships_edited');
+          await vault.writeSection(item.path!, relationshipsHeading, wanted, current.hash, signal);
+          return { baseline: wanted, changed: 1 };
+        }) });
+      } catch (error) {
+        out.push({ id: item.ownerId, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
+      }
+    }
+    return out;
+  }
 
   /** Move each renamed Area's note and companion folder. GTD never creates an Area note. */
   async function projectAreas(items: AreaProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
@@ -264,12 +298,14 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
 }
 
 type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
+export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projected(ownerId: string, revision: number, baseline: string): void;
+  failed(ownerId: string, reason: string): void };
 /**
  * Project one page of marked Areas, then of marked Projects, and record each result. A failure keeps the mark.
  * An Area that moved marks the Projects filed in it, so their Area field follows in this pass.
  */
 export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'projected' | 'failed' | 'markFiled'>,
-  project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks) {
+  project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks, roleMarks?: RoleMarks) {
   const areaItems = areaMarks?.pending(limit) ?? [];
   const areaReasons = new Set<string>();
   let areasFailed = 0, areasChanged = 0;
@@ -298,8 +334,21 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
     }
   }
   for (const reason of areaReasons) reasons.add(reason);
-  return { areas: areaItems.length, projects: results.length, changed: changed + areasChanged, failed: failed + areasFailed,
-    reasons: [...reasons].sort(), more: (items.length === limit || areaItems.length === limit) && failed + areasFailed === 0 };
+  // Roles follow, so a table is written where its note now is.
+  const roleItems = roleMarks?.pending(limit) ?? [];
+  for (const result of roleItems.length ? await project.roles(roleItems, signal) : []) {
+    if ('baseline' in result) {
+      roleMarks!.projected(result.id, roleItems.find(row => row.ownerId === result.id)!.revision, result.baseline);
+      changed += result.changed;
+    } else {
+      roleMarks!.failed(result.id, result.failure);
+      reasons.add(result.failure);
+      failed++;
+    }
+  }
+  return { areas: areaItems.length, projects: results.length, roles: roleItems.length, changed: changed + areasChanged,
+    failed: failed + areasFailed, reasons: [...reasons].sort(),
+    more: (items.length === limit || areaItems.length === limit || roleItems.length === limit) && failed + areasFailed === 0 };
 }
 
 const moveReply = z.object({ outcome: z.string() });
@@ -329,6 +378,16 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
     async setProperties(path, expectedHash, set, remove, signal) {
       const reply = moveReply.parse(await rpc('writeProperties', { vaultId: source, path, expectedHash, operationId: noteOperationId(),
         ...(Object.keys(set).length && { set: set as Record<string, string | string[]> }), ...(remove.length && { remove }) }, signal));
+      if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold(reply.outcome === 'not_saved' ? 'save_refused' : 'uncertain');
+    },
+    async section(path, heading, signal) {
+      if (!await this.note(path, signal)) return null;
+      return noteSection.parse(await rpc('readNoteSection', { vaultId: source, path, heading }, signal));
+    },
+    async writeSection(path, heading, text, expectedHash, signal) {
+      // The TODO section must come through any other section's write unchanged.
+      const reply = moveReply.parse(await rpc('writeNoteSection', { vaultId: source, path, heading, text, expectedHash,
+        operationId: noteOperationId(), preserveTodo: true }, signal));
       if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold(reply.outcome === 'not_saved' ? 'save_refused' : 'uncertain');
     },
   };

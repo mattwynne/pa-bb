@@ -92,3 +92,108 @@ Feature: Obsidian shows what GTD decided
     When I rename the Area "Home" to "House"
     Then no note is created for it
     And GTD shows that Obsidian is not yet updated for the Area "House" because its note is missing
+
+  Scenario: A role change appears in the note's Relationships table
+    Given the People notes "Alex Example" and "Sam Example"
+    And the note for "Paint the fence" starts with this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Painter |
+      """
+    And GTD has imported People and roles
+    When I give "Sam Example" the role "Owner" on the Project "Paint the fence"
+    Then the note for "Paint the fence" has this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Painter |
+      | [[People/Sam Example]] | Owner |
+      """
+    And the rest of the note for "Paint the fence" is unchanged
+
+  Scenario: Rows keep the link text they had
+    Given the People notes "Alex Example" and "Sam Example"
+    And the note for "Paint the fence" starts with this Relationships table:
+      """
+      | Person | Role |
+      | :--- | ---: |
+      | [[People/Alex Example\|Alex]] | Painter |
+      |[[People/Sam Example]]|Owner|
+      """
+    And GTD has imported People and roles
+    When I give "Alex Example" the role "Lead painter" on the Project "Paint the fence"
+    Then the note for "Paint the fence" has this Relationships table:
+      """
+      | Person | Role |
+      | :--- | ---: |
+      | [[People/Alex Example\|Alex]] | Lead painter |
+      |[[People/Sam Example]]|Owner|
+      """
+
+  Scenario: A note with no Relationships section gets one when its first role is added
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    When I give "Alex Example" the role "Painter" on the Project "Paint the fence"
+    Then the note for "Paint the fence" has this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Painter |
+      """
+
+  Scenario: A new Project's first role fills the empty table GTD wrote into its note
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    And I create the Project "Fix the gate" in "Home"
+    When I give "Alex Example" the role "Builder" on the Project "Fix the gate"
+    Then the note for "Fix the gate" has this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Builder |
+      """
+
+  Scenario: A table edited in Obsidian is left alone and the note waits
+    Given the People notes "Alex Example" and "Sam Example"
+    And the note for "Paint the fence" starts with this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Painter |
+      """
+    And GTD has imported People and roles
+    And someone adds the row "| [[People/Sam Example]] | Neighbour |" to the table for "Paint the fence" in Obsidian
+    When I give "Sam Example" the role "Owner" on the Project "Paint the fence"
+    Then the note for "Paint the fence" still has the row "| [[People/Sam Example]] | Neighbour |"
+    And GTD shows that Obsidian is not yet updated for the roles on "Paint the fence" because relationships_edited
+    And the Project "Paint the fence" lists "Alex Example" as "Painter" and "Sam Example" as "Owner"
+
+  Scenario: A table Obsidian already shows as GTD decided settles without a write
+    Given the People notes "Alex Example" and "Sam Example"
+    And the note for "Paint the fence" starts with this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Painter |
+      """
+    And GTD has imported People and roles
+    And someone adds the row "| [[People/Sam Example]] | Owner |" to the table for "Paint the fence" in Obsidian
+    When I give "Sam Example" the role "Owner" on the Project "Paint the fence"
+    Then nothing more was written to the vault and nothing waits
+
+  Scenario: A missing note is not recreated for a role change
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    And someone deletes the note for "Paint the fence" in Obsidian
+    When I give "Alex Example" the role "Painter" on the Project "Paint the fence"
+    Then no note is created for it
+    And GTD shows that Obsidian is not yet updated for the roles on "Paint the fence" because note_missing
+
+  Scenario: Running the role projection twice changes nothing the second time
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    And I give "Alex Example" the role "Painter" on the Project "Paint the fence"
+    And the projection has brought the vault up to date
+    When the projection runs again
+    Then nothing in the vault changes

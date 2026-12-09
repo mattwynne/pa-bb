@@ -138,7 +138,6 @@ function PersonRelationships({ record }: { record: z.infer<typeof personReferenc
       <p role="status">Could not load relationships. Check the Obsidian vault and try again.</p>
       <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry relationships</button>
     </div> : <>
-      {!result.complete && <p role="status">Some relationships could not be listed.</p>}
       {result.relationships.length ? <ul className="gtd-rows gtd-relationship-rows">
         {result.relationships.map(({ kind, id, title, role }) => <li key={`${kind}:${id}`}>
           <div>
@@ -147,7 +146,7 @@ function PersonRelationships({ record }: { record: z.infer<typeof personReferenc
           </div>
           <span className="gtd-relationship-role">{role}</span>
         </li>)}
-      </ul> : result.complete && <p className="gtd-empty">No Area or project relationships recorded.</p>}
+      </ul> : <p className="gtd-empty">No Area or project relationships recorded.</p>}
     </>}
   </section>;
 }

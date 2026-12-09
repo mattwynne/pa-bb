@@ -8,20 +8,15 @@ export function isPersonNotePath(path: string, peopleFolder: string) {
   return path.startsWith(prefix) && path.endsWith('.md') && !path.slice(prefix.length).includes('/');
 }
 
-export const personPath = z.string().max(1024).refine(path =>
-  path.endsWith('.md') && path.split('/').length > 1 &&
-  path.split('/').every(part => part && part === part.trim() && part !== '.' && part !== '..') &&
-  !/[\\|#\[\]\x00-\x1f\x7f]/u.test(path),
-).describe('Exact Obsidian Markdown path under the selected source’s People folder.');
+export const personRef = z.string().min(1).max(1024).refine(ref => !/[\\|#\[\]\x00-\x1f\x7f]/u.test(ref))
+  .describe('A Person ID from GTD, or the exact Markdown path of a note directly in the People folder.');
 const role = z.string().trim().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/u);
-export const relationshipRow = z.object({ person: personPath, name: z.string(), role }).strict();
-const identity = z.object({ person: personPath }).strict();
+const identity = z.object({ person: personRef }).strict();
 export const relationshipChanges = z.array(z.discriminatedUnion('operation', [
   identity.extend({ operation: z.literal('set'), role }),
   identity.extend({ operation: z.literal('remove') }),
 ])).min(1).max(25).refine(changes => new Set(changes.map(change => change.person)).size === changes.length,
   'Supply at most one change per person.');
-export type RelationshipChange = z.output<typeof relationshipChanges>[number];
 
 const tableRow = /^\s{0,3}\|((?:\\.|[^|\\])*)\|((?:\\.|[^|\\])*)\|[ \t]*$/u;
 const wikiLink = /^\[\[([^|\[\]\\]+)(?:\\\|([^\[\]]+))?\]\]$/u;
@@ -29,10 +24,10 @@ const divider = /^:?-{3,}:?$/u;
 const unescape = (text: string) => text.replace(/\\([!-/:-@[-`{-~])/gu, '$1');
 const escapeRole = (text: string) => text.replace(/[\\|`*_~[\]<>!&]/gu, '\\$&');
 
-// Keep the original cells and row text so an edit preserves unrelated rows and link aliases.
+/** Read a Relationships table exactly, keeping each row's text, or `null`. An empty section has no rows. */
 export function parseRelationships(section: string, peopleFolder: string) {
   const prefix = peopleFolder.slice(0, peopleFolder.lastIndexOf('/') + 1);
-  if (!section.trim()) return { header: relationshipTable, prefix, rows: [] };
+  if (!section.trim()) return { header: relationshipTable, rows: [] };
   const [title, rule, ...lines] = section.split(/\r?\n/u);
   const columns = tableRow.exec(title);
   const alignment = tableRow.exec(rule ?? '');
@@ -46,29 +41,32 @@ export function parseRelationships(section: string, peopleFolder: string) {
     if (!cells || !link) return null;
     const target = prefix + link[1];
     const person = target.endsWith('.md') ? target : target + '.md';
-    const name = link[2] ? unescape(link[2]) : person.split('/').at(-1)!.slice(0, -3);
-    const row = relationshipRow.safeParse({ person, name, role: unescape(cells[2].trim()) });
-    if (!row.success || !person.startsWith(peopleFolder + '/') || seen.has(person)) return null;
+    const parsed = role.safeParse(unescape(cells[2].trim()));
+    if (!parsed.success || person.length > 1024 || !person.startsWith(peopleFolder + '/') || seen.has(person)) return null;
     seen.add(person);
-    rows.push({ ...row.data, cell: cells[1].trim(), line });
+    rows.push({ person, role: parsed.data, cell: cells[1].trim(), line });
   }
-  return { header: title + '\n' + rule, prefix, rows };
+  return { header: title + '\n' + rule, rows };
 }
 
-export function editRelationships(table: NonNullable<ReturnType<typeof parseRelationships>>, changes: RelationshipChange[]) {
-  const rows = new Map(table.rows.map(row => [row.person, row.line]));
-  const existing = new Map(table.rows.map(row => [row.person, row]));
-  let changed = false;
-  for (const change of changes) {
-    if (change.operation === 'remove') {
-      if (rows.delete(change.person)) changed = true;
-    } else {
-      const current = existing.get(change.person);
-      if (current?.role === change.role) continue;
-      const cell = current?.cell ?? `[[${change.person.slice(table.prefix.length)}]]`;
-      rows.set(change.person, `| ${cell} | ${escapeRole(change.role)} |`);
-      changed = true;
-    }
-  }
-  return changed ? [table.header, ...rows.values()].join('\n') : null;
+/**
+ * The table GTD would write: the header the note had, then each row in order. An imported row keeps its line while
+ * its role is unchanged and its link text always; a new row links the People note by path.
+ */
+export function renderRelationships(baseline: string, peopleFolder: string,
+  rows: { path: string; role: string; cell: string | null; line: string | null }[]) {
+  const table = parseRelationships(baseline, peopleFolder);
+  if (!rows.length) return table?.rows.length ? table.header : '';
+  const prefix = peopleFolder.slice(0, peopleFolder.lastIndexOf('/') + 1);
+  return [table?.header ?? relationshipTable, ...rows.map(row => row.line ??
+    `| ${row.cell ?? `[[${row.path.slice(prefix.length, -3)}]]`} | ${escapeRole(row.role)} |`)].join('\n');
+}
+
+/** Whether two Relationships sections say the same thing. A table with no rows is the same as no table. */
+export function sameRelationships(a: string, b: string, peopleFolder: string) {
+  const normal = (text: string) => {
+    const trimmed = text.replace(/\r\n?/gu, '\n').replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/gu, '');
+    return parseRelationships(trimmed, peopleFolder)?.rows.length === 0 ? '' : trimmed;
+  };
+  return normal(a) === normal(b);
 }

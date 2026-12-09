@@ -3,7 +3,7 @@ export { actionTextLimit, type ActionStatus } from './domain/action.ts';
 import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { relationshipChanges, relationshipRow } from './core/relationships.ts';
+import { relationshipChanges } from './core/relationships.ts';
 import { avatarLookup, avatarResults, avatarSave, avatarSaved, bioDraftResult, bioSave, bioSaved, peopleList, peopleListInput, peopleResolved, peopleResolveInput, personPage, personPortrait, personReference, personRelationships } from './person-contract.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
 import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
@@ -130,18 +130,18 @@ const actionsSnapshot = z.object({
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
-const relationshipSnapshot = z.discriminatedUnion('state', [
-  z.object({ state: z.literal('ready'), version: noteHash, peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
-  z.object({ state: z.literal('invalid_section') }).strict(),
-]);
+const relationshipRow = z.object({ person: z.string().max(1024), name: z.string(), notePath: z.string().max(1024), role: z.string().max(512) }).strict();
 export const relationshipUpdate = actionTarget.extend({
-  version: noteHash.describe('Whole-note version from gtd_list_relationships.'),
-  operationId: z.uuid().describe('Fresh UUID for this save. Inspect its receipt after uncertainty.'),
+  requestId: z.uuid().describe('Fresh UUID for this request. Repeating it returns the first outcome; never mint another to retry an uncertain request.'),
   changes: relationshipChanges,
 });
 export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
-export const importWaiting = z.object({ stage: z.enum(['projects', 'areas']), reason: z.string().max(64),
+export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people']), reason: z.string().max(64),
   categories: z.array(z.string().max(64)).max(12) }).strict();
+const relationshipSnapshot = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('ready'), peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
+  z.object({ state: z.literal('waiting'), waiting: importWaiting }).strict(),
+]);
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 export const correspondenceAdd = reference.extend({
   url: correspondenceLink.shape.url.regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u).describe('Exact verified provider URL. Keep it unchanged.'),

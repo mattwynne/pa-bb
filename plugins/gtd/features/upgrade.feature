@@ -117,3 +117,33 @@ Feature: An existing installation upgrades itself
     When GTD starts on the new version
     Then the Area "Home" is imported with the name its note has
     And the first projection changes nothing in the vault
+
+  Scenario: The first start after the People release imports every Person and role once and writes nothing
+    Given an installation with People notes and Relationships tables whose Projects and Areas are already imported
+    When GTD starts on the new version
+    Then every People note is a Person and every role is served from GTD
+    And the folder Area has no roles
+    And nothing in the vault changed, including after a projection pass
+    When GTD starts again
+    Then no People import runs and the People and roles are the same
+
+  Scenario Outline: A table GTD cannot import exactly makes the whole People import wait
+    Given an installation whose Project "Fix the gate" has the Relationships row "<row>"
+    When GTD starts on the new version
+    Then the People import waits with the category <category> and imports no Person or role
+    And the panel and the tools show no roles and say the import of People is waiting because of <category>
+    And nothing in the vault changed
+    When the row is corrected and GTD starts again
+    Then every People note is a Person and every role is served from GTD
+
+    Examples:
+      | row                                            | category         |
+      | \| Alex Example \| Builder \|                  | table_unreadable |
+      | \| [[People/Nobody]] \| Builder \|             | person_missing   |
+      | \| [[People/Alex Example/Meeting]] \| Builder \| | person_missing   |
+
+  Scenario: A Project whose note is missing makes the People import wait
+    Given an installation with People notes and Relationships tables whose Projects and Areas are already imported
+    And someone deletes the note of the Project "Fix the gate" in Obsidian
+    When GTD starts on the new version
+    Then the People import waits with the category note_missing and imports no Person or role

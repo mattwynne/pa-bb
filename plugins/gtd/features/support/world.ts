@@ -16,12 +16,28 @@ import { memoryProjectStore } from '../../adapters/project-memory.ts';
 import { obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
 import { sqliteProjectStore, type SqliteProjects } from '../../adapters/project-sqlite.ts';
 import { projectRules } from '../../core/project-rules.ts';
+import { peopleCommands, type PeopleCommands, type PeopleStore } from '../../application/people.ts';
+import { memoryPeopleStore } from '../../adapters/people-memory.ts';
+import { sqlitePeopleStore, type SqlitePeople } from '../../adapters/people-sqlite.ts';
+import { isPersonNotePath } from '../../core/relationships.ts';
 
 export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
 export const areaId = (title: string) => `Areas/${title}.md`;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 type Entry = { properties: Record<string, unknown>; body: string } | { file: string };
+/** A note body's `## <heading>` section, as the Obsidian plugin reads and writes it. */
+export function bodySection(body: string, heading: string) {
+  const match = new RegExp(`^## ${heading}[ \\t]*$`, 'mi').exec(body);
+  const start = match ? match.index + match[0].length + 1 : body.length;
+  const end = match ? start + (/^#{1,2} /m.exec(body.slice(start))?.index ?? body.length - start) : body.length;
+  const trim = (text: string) => text.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
+  return {
+    text: match ? trim(body.slice(start, end)) : '',
+    put: (draft: string) => match ? body.slice(0, start) + '\n' + (trim(draft) ? trim(draft) + '\n\n' : '') + body.slice(end)
+      : body + (body && !body.endsWith('\n') ? '\n' : '') + `\n## ${heading}\n\n` + trim(draft) + '\n',
+  };
+}
 
 /** A synthetic vault behind the projection's boundary. Notes are Markdown files with frontmatter properties. */
 export class FakeVault implements ProjectVault {
@@ -79,6 +95,19 @@ export class FakeVault implements ProjectVault {
     for (const key of remove) delete properties[key];
     this.entries.set(path, { ...entry, properties });
   }
+  async section(path: string, heading: string) {
+    this.reachable();
+    const entry = this.entries.get(path);
+    if (!entry || !('properties' in entry)) return null;
+    return { hash: digest(entry), text: bodySection(entry.body, heading).text };
+  }
+  async writeSection(path: string, heading: string, text: string, expectedHash: string) {
+    this.reachable();
+    const entry = this.entries.get(path);
+    if (!entry || !('properties' in entry) || digest(entry) !== expectedHash) throw new ProjectionHold('save_refused');
+    this.writes++;
+    this.entries.set(path, { ...entry, body: bodySection(entry.body, heading).put(text) });
+  }
   /** A folder move by someone else, or by the projection. */
   moveFolder(path: string, destination: string) {
     if (!this.folders.delete(path)) throw new ProjectionHold('move_refused');
@@ -112,6 +141,12 @@ export class GtdWorld extends World {
   firstOutcome?: ProjectOutcome;
   vault?: FakeVault;
   vaultBefore?: string;
+  peopleCatalog?: SqlitePeople;
+  memoryPeople?: ReturnType<typeof memoryPeopleStore>;
+  peopleStore!: PeopleStore;
+  people!: PeopleCommands;
+  /** Notes directly in the vault's People folder. */
+  peopleNotes = new Set<string>();
 
   constructor(options: IWorldOptions) {
     super(options);
@@ -156,6 +191,12 @@ export class GtdWorld extends World {
     const areaActions = { create: (id: string) => { this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${id}`,
       owner: { kind: 'area', id }, actions: [] }); } };
     this.areas = areaCommands(this.areaStore, this.store, this.projects, areaActions, projectRules, () => 'area-' + randomUUID());
+    if (kind === 'memory') this.peopleStore = (this.memoryPeople ??= memoryPeopleStore()).store;
+    else this.peopleStore = (this.peopleCatalog = sqlitePeopleStore(this.db as never)).store;
+    this.people = peopleCommands(this.peopleStore, path => isPersonNotePath(path, 'People'), () => 'person-' + randomUUID());
+  }
+  peopleJournal() {
+    return this.peopleCatalog ? this.peopleCatalog.journal(100) : this.memoryPeople!.journal();
   }
   /** GTD's Areas, as the one-time import leaves them: top-level Areas with notes, each with an ID. */
   importAreas(titles: string[]) {
@@ -208,13 +249,19 @@ export class GtdWorld extends World {
     const vault = this.vault!;
     const areas = this.areaCatalog?.imported() ? this.areaCatalog : undefined;
     const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {}, follow: async () => {} }, this.catalog!.aliasOwner, areas);
-    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas);
+    // Roles are projected to each owner's current note.
+    const people = this.peopleCatalog!;
+    const roles = { projected: people.projected, failed: people.failed, pending: (limit: number) => people.pending(limit).map(item => {
+      const owner = this.catalog!.resolve({ source: layout.source, id: item.ownerId }) ?? this.areaCatalog?.resolve(item.ownerId);
+      return { ...item, generation: owner?.generation ?? '', path: owner?.path ?? null };
+    }) };
+    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas, roles);
   }
   /** Run passes until nothing is marked or a pass fails. */
   async settle() {
     for (let pass = 0; pass < 5; pass++) {
       const result = await this.project();
-      if (!result.projects && !result.areas || result.failed) return result;
+      if (!result.projects && !result.areas && !result.roles || result.failed) return result;
     }
     throw new Error('Projection did not settle');
   }

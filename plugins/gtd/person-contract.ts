@@ -20,7 +20,7 @@ export const bioDraftResult = z.discriminatedUnion('outcome', [
   z.object({ outcome: z.literal('unavailable') }).strict(),
 ]);
 export const personReference = z.object({
-  source: z.string().min(1).max(64), id: z.string().min(1).max(1024).describe('Exact People note path from GTD relationships.'),
+  source: z.string().min(1).max(64), id: z.string().min(1).max(1024).describe('Person ID from GTD, or the exact path of a note directly in the People folder.'),
 }).strict();
 export const personAvatar = z.object({
   path: z.string().max(1024), mime: imageMime, base64: imageBase64, source: pageUrl.optional(),
@@ -35,7 +35,7 @@ export const peopleListInput = z.object({
 }).strict();
 export const peopleList = z.object({
   source: personReference.shape.source,
-  people: z.array(z.object({ id: personReference.shape.id, name: z.string(), organization: z.string().optional() }).strict()).max(50),
+  people: z.array(z.object({ id: personReference.shape.id, name: z.string(), notePath: z.string().max(1024), organization: z.string().optional() }).strict()).max(50),
   nextOffset: z.number().int().nullable(),
   complete: z.boolean(),
 }).strict();
@@ -54,8 +54,7 @@ export const peopleResolved = z.object({
 export const personRelationships = z.object({
   relationships: z.array(z.object({
     kind: z.enum(['area', 'project']), id: z.string().max(1024), title: z.string(), role: z.string().max(512),
-  }).strict()).max(200),
-  complete: z.boolean(),
+  }).strict()),
 }).strict();
 export const personPage = z.object({
   name: z.string(), organization: z.string().optional(), initials: z.string(), version,
