@@ -10,6 +10,7 @@ import { GtdTabs } from './gtd-tabs.tsx';
 import { imageUrl, PersonAvatar, PersonLink } from './person-link.tsx';
 import { obsidianNoteActions, RowActions } from './row-actions.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
+import { importWaitingMessage } from './app.tsx';
 import type { Area } from './core/model.ts';
 import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
 
@@ -102,7 +103,10 @@ function PeopleDirectory() {
       {result === 'error' ? <div>
         <p role="status">Could not load People. Check the Obsidian vault in GTD settings.</p>
         <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry</button>
-      </div> : !result ? <p role="status">Loading People…</p> : <>
+      </div> : !result ? <p role="status">Loading People…</p> : 'waiting' in result ? <div>
+        <p role="status">{importWaitingMessage(result.waiting)}</p>
+        <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry</button>
+      </div> : <>
         {!result.complete && <p role="status">{area ? 'Some people or relationships could not be loaded.' : 'Some People notes could not be listed.'}</p>}
         {result.people.length ? <ul className="gtd-rows gtd-people-rows">
           {result.people.map(person => <li key={person.id}><PersonLink source={result.source} {...person} /></li>)}
@@ -157,6 +161,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   const client = useRef(rpc);
   client.current = rpc;
   const [page, setPage] = useState<Page>();
+  const [waiting, setWaiting] = useState<string>();
   const [loadError, setLoadError] = useState(false);
   const [openNotice, setOpenNotice] = useState('');
   const [revision, refresh] = useState(0);
@@ -179,7 +184,8 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     let current = true;
     void client.current.call('readPerson', record).then(person => {
       if (!current) return;
-      setPage(person);
+      if ('waiting' in person) { setWaiting(importWaitingMessage(person.waiting)); setPage(undefined); }
+      else { setWaiting(undefined); setPage(person); }
       setLoadError(false);
     }, () => { if (current) { setLoadError(true); setPage(undefined); } });
     return () => { current = false; };
@@ -294,8 +300,8 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     } finally { if (alive.current) setBusy(undefined); }
   }
 
-  if (!page) return <div><p role="status">{loadError ? 'Could not open this People note.' : 'Loading person…'}</p>
-    {loadError && <button type="button" onClick={() => { setLoadError(false); refresh(value => value + 1); }}>Retry</button>}</div>;
+  if (!page) return <div><p role="status">{loadError ? 'Could not open this People note.' : waiting ?? 'Loading person…'}</p>
+    {(loadError || waiting) && <button type="button" onClick={() => { setLoadError(false); setWaiting(undefined); refresh(value => value + 1); }}>Retry</button>}</div>;
 
   const parsedSource = uploadSource.trim() ? pageUrl.safeParse(uploadSource.trim()).data : undefined;
   const noteActions = obsidianNoteActions(page.obsidianHref, url => navigate.openUrl(url), setOpenNotice);

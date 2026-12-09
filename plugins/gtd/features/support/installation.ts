@@ -11,6 +11,8 @@ export type InstallationOptions = {
   dependencies?: NonNullable<Parameters<typeof plugin>[1]>;
   /** GTD's clock for local calendar days. */
   clock?: () => number;
+  /** GTD settings beside the synthetic vault. */
+  settings?: Record<string, unknown>;
 };
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const props = (text: string) => {
@@ -68,7 +70,7 @@ export class Installation {
   }
   private start() {
     const vault = this;
-    return createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'vault' }, sdk: {
+    return createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'vault', ...this.options.settings }, sdk: {
       threads: {
         async list({ offset, archived }: { offset?: number; archived?: boolean } = {}) { return offset || archived ? [] : [...vault.links.keys()].map(id => ({ id }) as never); },
         async experimental_listPluginMetadata({ threadIds }: { threadIds?: string[] } = {}) {
@@ -145,6 +147,13 @@ export class Installation {
         return { ...proof, section, ...(input.allowMissingSection && { sectionNewline: '\n', ...(!valid && { sectionMissing: true }) }) };
       }
       case 'readNoteSection': return { hash: sha(note), text: todo(note, input.heading).section };
+      // A People note's profile, as the Obsidian plugin reads it. The synthetic vault has no images.
+      case 'readPerson': {
+        const properties = Object.fromEntries(Object.entries(props(note)).filter(([key]) =>
+          ['name', 'organization', 'organisation', 'email'].includes(key) && typeof props(note)[key] === 'string'));
+        const bio = todo(note, 'Bio').section;
+        return { hash: sha(note), properties: { ...properties, ...(bio && { bio }) }, avatar: null };
+      }
       // The section's first open task, as Obsidian reads it.
       case 'readSectionTask': return { text: /^- \[[ /]\] (.+)$/m.exec(todo(note, input.heading).section)?.[1] ?? null };
       case 'readSectionLinks': {
@@ -204,9 +213,11 @@ export class Installation {
     this.host.harness.behavior.runService('project-catalog-import');
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
-      // Projects import first, then Areas, then People.
+      // Projects import first, then Areas, then People, then GTD copies their profiles.
+      const people = status.people;
       if (status.state === 'waiting' || status.state === 'imported' && (status.areas?.state === 'waiting' ||
-        status.areas?.state === 'imported' && ['imported', 'waiting'].includes(status.people?.state))) return status;
+        status.areas?.state === 'imported' && (people?.state === 'waiting' ||
+          people?.state === 'imported' && ['filled', 'waiting'].includes(people.profiles?.state)))) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Import did not settle');
@@ -214,7 +225,8 @@ export class Installation {
   /** Import the catalog and let the first projection settle, as an installation that has upgraded. */
   async imported() {
     const status = await this.startImport();
-    if (status.state !== 'imported' || status.areas.state !== 'imported' || status.people.state !== 'imported')
+    if (status.state !== 'imported' || status.areas.state !== 'imported' || status.people.state !== 'imported' ||
+        status.people.profiles.state !== 'filled')
       throw new Error('Import waited: ' + JSON.stringify(status));
     await this.projected();
     return this;

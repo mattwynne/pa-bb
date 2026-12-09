@@ -5,9 +5,29 @@
 export type PersonState = { id: string; name: string; path: string; contact: string | null };
 /** A person note as the People source lists it: its path, the Person ID it declares and its contact reference. */
 export type PersonEntry = { path: string; id: string | null; contact: string | null };
-/** Where GTD's People come from: the People folder today, a CRM plugin later. A profile read can sit beside `readPeople`. */
+/**
+ * What GTD shows about a person, copied from the People source. The source owns it; GTD keeps a copy so that showing a
+ * person never reads the source. `photoUnavailable` records an image the note embeds that could not be opened.
+ */
+export type Profile = { name: string; organization: string | null; bio: string | null;
+  photo: { mime: PhotoMime; base64: string; path: string; source: string | null } | null; photoUnavailable: boolean };
+export type PhotoMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+/** The type of image these bytes hold, by their signature. */
+export function photoMime(bytes: Buffer): PhotoMime | undefined {
+  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
+  if (/^GIF8[79]a/.test(bytes.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+}
+/** A profile copy, the note it was copied from and that note's version. A renamed note is copied again for its name. */
+export type ProfileCopy = Profile & { version: string; notePath: string; copiedAt: number };
+/** Where GTD's People come from: the People folder today, a CRM plugin later. */
 export interface PeopleSource {
   readPeople(signal: AbortSignal): Promise<{ complete: boolean; notes: PersonEntry[] }>;
+  /** The version of the note at this path now, without reading its photo; `null` when there is no note. */
+  noteVersion(path: string, signal: AbortSignal): Promise<string | null>;
+  /** The profile the note at this path has now, with that note's version. */
+  readProfile(path: string, signal: AbortSignal): Promise<Profile & { version: string }>;
 }
 /** One role on a Project or Area, in table order. `cell` and `line` keep the note's own text for an imported row. */
 export type RoleRow = { personId: string; role: string; cell: string | null; line: string | null };
@@ -34,6 +54,14 @@ export interface PeopleStore {
   declare(id: string, declared: boolean): void;
   /** Why GTD does not follow the person's note now, or `null`. */
   flag(id: string, problem: string | null): void;
+  problem(id: string): string | null;
+  /** The contact the person's note stands for now. */
+  contact(id: string, contact: string | null): void;
+  /** Every Person, with the note path and version of their profile copy, if any. */
+  everyone(): (PersonState & { version: string | null; copiedFrom: string | null })[];
+  /** A person's profile copy; without `photo`, its photo is left out. */
+  profile(id: string, photo?: boolean): ProfileCopy | undefined;
+  putProfile(id: string, copy: ProfileCopy): void;
   roles(ownerId: string): RoleRow[];
   rolesOf(personId: string): { ownerId: string; role: string }[];
   /** Set a role and mark the owner's table for projection. An existing row keeps its place and link text. */
@@ -103,6 +131,7 @@ export function peopleCommands(store: PeopleStore, paths: PeoplePaths, newId: ()
             }
             store.flag(owner.id, null);
             store.declare(owner.id, true);
+            if (owner.contact !== entry.contact) store.contact(owner.id, entry.contact);
             continue;
           }
           const known = current(entry.path);
@@ -116,8 +145,14 @@ export function peopleCommands(store: PeopleStore, paths: PeoplePaths, newId: ()
             }
             // A note that lost its ID, or declares another, is projected again; the projector never overwrites another ID.
             store.declare(known.id, false);
+            if (store.problem(known.id) === 'note_missing') store.flag(known.id, null);
+            if (known.contact !== entry.contact) store.contact(known.id, entry.contact);
           }
         }
+        // A person whose note is not in the complete listing has no note now. Their copy is kept.
+        const listed = new Set(entries.map(entry => paths.key(entry.path)));
+        for (const person of store.everyone())
+          if (!listed.has(paths.key(person.path)) && store.problem(person.id) !== 'duplicate_note') store.flag(person.id, 'note_missing');
       });
     },
     /**
@@ -172,6 +207,99 @@ export function peopleCommands(store: PeopleStore, paths: PeoplePaths, newId: ()
   };
 }
 export type PeopleCommands = ReturnType<typeof peopleCommands>;
+
+/** How long a refresh trusts that a copied note has not changed before it checks the note's version again. */
+export const PROFILE_CHECK_MS = 5 * 60_000;
+/** How many notes a fill or refresh reads at once. */
+const READS = 8;
+async function eachLimited<T>(items: T[], run: (item: T) => Promise<void>) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(READS, items.length) }, async () => {
+    while (next < items.length) await run(items[next++]!);
+  }));
+}
+
+/**
+ * GTD's copy of each person's profile, from the People source. Showing a person reads only the copy. The copy follows
+ * the source: a fill once, a refresh on a schedule, and one person at once when a command finds their note changed.
+ */
+export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now = Date.now) {
+  /** The People whose note GTD follows now: a person whose note has gone or been replaced has none. */
+  const followed = () => store.transaction(() => store.everyone().filter(person =>
+    store.problem(person.id) !== 'note_missing' && store.byPath(person.path)?.id === person.id));
+  /** Copy what the person's note gives now. */
+  const put = (id: string, profile: Profile & { version: string }) => store.transaction(() => {
+    const person = store.person(id);
+    if (person) store.putProfile(id, { ...profile, notePath: person.path, copiedAt: now() });
+  });
+  /** Follow a complete listing. An incomplete one, or a source that cannot be reached, changes nothing. */
+  const follow = async (source: PeopleSource, signal: AbortSignal) => {
+    const listing = await source.readPeople(signal);
+    if (listing.complete) commands.reconcile(listing.notes);
+    return listing.complete;
+  };
+  return {
+    follow,
+    /** A person as GTD shows them: GTD's view, why their note is not followed, and their copy. */
+    view: (id: string, photo = true) => store.transaction(() => {
+      const person = store.person(id);
+      return person && { person, problem: store.problem(id), profile: store.profile(id, photo) };
+    }),
+    /** Every Person with their copy, without photos. */
+    directory: () => store.transaction(() => store.everyone().map(person =>
+      ({ person, problem: store.problem(person.id), profile: store.profile(person.id, false) }))),
+    /**
+     * The first fill: copy every followed person's profile, all together, or name what it waits for. A note that
+     * cannot be read makes it wait; a photo that cannot be opened is copied as unavailable.
+     */
+    async fill(source: PeopleSource, signal: AbortSignal, filled: (write: () => void) => void):
+      Promise<{ state: 'filled'; profiles: number } | { state: 'waiting'; reason: string; problems?: { title: string; reason: string }[] }> {
+      if (!await follow(source, signal)) return { state: 'waiting', reason: 'vault_incomplete' };
+      const copies: [string, Profile & { version: string }][] = [];
+      const problems: { title: string; reason: string }[] = [];
+      await eachLimited(followed(), async person => {
+        try { copies.push([person.id, await source.readProfile(person.path, signal)]); }
+        catch { signal.throwIfAborted(); problems.push({ title: person.name, reason: 'note_unreadable' }); }
+      });
+      if (problems.length) return { state: 'waiting', reason: 'profiles', problems };
+      filled(() => { for (const [id, profile] of copies) put(id, profile); });
+      return { state: 'filled', profiles: copies.length };
+    },
+    /**
+     * Follow the listing, copy anyone who has no copy yet, and, when `checkVersions`, re-read each note whose version
+     * differs from its copy. A note that cannot be read keeps its copy. Returns how many copies changed.
+     */
+    async refresh(source: PeopleSource, signal: AbortSignal, checkVersions: boolean) {
+      if (!await follow(source, signal)) return { complete: false, copied: 0, unread: 0 };
+      let copied = 0, unread = 0;
+      await eachLimited(followed(), async person => {
+        try {
+          // A person with no copy, or whose note was renamed, is copied now; any other note only when its version changed.
+          if (person.version !== null && person.copiedFrom === person.path) {
+            if (!checkVersions || await source.noteVersion(person.path, signal) === person.version) return;
+          }
+          put(person.id, await source.readProfile(person.path, signal));
+          copied++;
+        } catch { signal.throwIfAborted(); unread++; }
+      });
+      return { complete: true, copied, unread };
+    },
+    /** A command read this person's note: bring their copy up to it, unless it is the version copied already. */
+    seen(id: string, profile: Profile & { version: string }) {
+      if (store.transaction(() => store.profile(id)?.version) !== profile.version) put(id, profile);
+    },
+    /** A save the source confirmed: show the saved value at once, then copy the note as it is now. */
+    async saved(id: string, change: Partial<Profile>, read: () => Promise<Profile & { version: string }>) {
+      store.transaction(() => {
+        const copy = store.profile(id);
+        if (copy) store.putProfile(id, { ...copy, ...change, copiedAt: now() });
+      });
+      // The note now differs from the version copied; if it cannot be read now, the next version check copies it.
+      try { put(id, await read()); } catch { /* The next refresh copies the note. */ }
+    },
+  };
+}
+export type PeopleProfiles = ReturnType<typeof peopleProfiles>;
 
 /** A Project or Area as the import reads it: its note's Relationships section, `null` when it has no note. */
 export type ImportOwner = { id: string; title: string; section: string | null; missing?: boolean };

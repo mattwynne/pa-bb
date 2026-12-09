@@ -136,7 +136,7 @@ export const relationshipUpdate = actionTarget.extend({
   changes: relationshipChanges,
 });
 export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
-export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people']), reason: z.string().max(64),
+export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles']), reason: z.string().max(64),
   categories: z.array(z.string().max(64)).max(12) }).strict();
 const relationshipSnapshot = z.discriminatedUnion('state', [
   z.object({ state: z.literal('ready'), peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
@@ -182,9 +182,10 @@ export const archiveMailVerification = z.discriminatedUnion('status', [
   z.object({ status: z.enum(['ambiguous', 'unresolved', 'unavailable']) }),
 ]);
 export const rpcContract = defineRpcContract({
-  readPerson: { input: personReference, output: personPage },
+  // Until GTD has copied the People profiles, which part of the one-time import is waiting.
+  readPerson: { input: personReference, output: z.union([personPage, z.object({ waiting: importWaiting }).strict()]) },
   readPersonPortrait: { input: personReference, output: personPortrait.nullable() },
-  listPeople: { input: peopleListInput, output: peopleList },
+  listPeople: { input: peopleListInput, output: z.union([peopleList, z.object({ waiting: importWaiting }).strict()]) },
   resolvePeople: { input: peopleResolveInput, output: peopleResolved },
   listPersonRelationships: { input: personReference, output: personRelationships },
   draftPersonBio: { input: personReference, output: bioDraftResult },

@@ -16,7 +16,8 @@ import { memoryProjectStore } from '../../adapters/project-memory.ts';
 import { obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
 import { sqliteProjectStore, type SqliteProjects } from '../../adapters/project-sqlite.ts';
 import { projectRules } from '../../core/project-rules.ts';
-import { peopleCommands, type PeopleCommands, type PeopleStore } from '../../application/people.ts';
+import { peopleCommands, peopleProfiles, type PeopleCommands, type PeopleProfiles, type PeopleStore } from '../../application/people.ts';
+import { FakePeopleSource } from './people-source.ts';
 import { memoryPeopleStore } from '../../adapters/people-memory.ts';
 import { sqlitePeopleStore, type SqlitePeople } from '../../adapters/people-sqlite.ts';
 import { isPersonNotePath } from '../../core/relationships.ts';
@@ -149,6 +150,10 @@ export class GtdWorld extends World {
   people!: PeopleCommands;
   /** Notes directly in the vault's People folder. */
   peopleNotes = new Set<string>();
+  profiles!: PeopleProfiles;
+  /** The People source the profile copies come from. */
+  peopleSource = new FakePeopleSource();
+  private memoryFilled = false;
 
   constructor(options: IWorldOptions) {
     super(options);
@@ -195,7 +200,19 @@ export class GtdWorld extends World {
     this.areas = areaCommands(this.areaStore, this.store, this.projects, areaActions, projectRules, () => 'area-' + randomUUID());
     if (kind === 'memory') this.peopleStore = (this.memoryPeople ??= memoryPeopleStore()).store;
     else this.peopleStore = (this.peopleCatalog = sqlitePeopleStore(this.db as never)).store;
-    this.people = peopleCommands(this.peopleStore, { isPerson: path => isPersonNotePath(path, 'People'), key: pathKey }, () => 'person-' + randomUUID());
+    const paths = { isPerson: (path: string) => isPersonNotePath(path, 'People'), key: pathKey };
+    this.people = peopleCommands(this.peopleStore, paths, () => 'person-' + randomUUID());
+    this.profiles = peopleProfiles(this.peopleStore, this.people);
+  }
+  /** Whether GTD has made its first copy of the People profiles. */
+  get filled() { return this.peopleCatalog ? this.peopleCatalog.filled() : this.memoryFilled; }
+  /** GTD's first copy of the People profiles, as a start runs it until it is done. */
+  async fill() {
+    if (this.filled) return { state: 'filled' as const, profiles: 0 };
+    return this.profiles.fill(this.peopleSource, AbortSignal.timeout(5000), write => {
+      if (this.peopleCatalog) this.peopleCatalog.fill(write);
+      else this.peopleStore.transaction(() => { write(); this.memoryFilled = true; });
+    });
   }
   peopleJournal() {
     return this.peopleCatalog ? this.peopleCatalog.journal(100) : this.memoryPeople!.journal();

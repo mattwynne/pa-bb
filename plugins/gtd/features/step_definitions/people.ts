@@ -23,11 +23,12 @@ const listed = (world: GtdWorld, kind: string, title: string) =>
 const roleChanges = (world: GtdWorld) => world.peopleJournal().filter(entry => entry.command.endsWith('_role')).reverse();
 
 Given('GTD knows the People {string} and {string}', function (this: PeopleWorld, first: string, second: string) {
-  for (const name of [first, second]) this.peopleNotes.add(path(name));
+  for (const name of [first, second]) { this.peopleNotes.add(path(name)); this.peopleSource.notes.set(path(name), {}); }
   this.people.reconcile([first, second].map(name => ({ path: path(name), id: null, contact: null })));
 });
 Given('the People folder also has the note {string}', function (this: PeopleWorld, note: string) {
   this.peopleNotes.add(note);
+  this.peopleSource.notes.set(note, {});
 });
 Given('{string} has the role {string} on the {word} {string}', async function (this: PeopleWorld, person: string, role: string, kind: string, title: string) {
   assert.equal(update(this, kind, title, [{ operation: 'set', person: ref(this, person), role }]).state, 'applied');

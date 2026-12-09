@@ -3,13 +3,12 @@ import { obsidianProjection, obsidianVault, projectionPass } from './adapters/pr
 import { listedProject, sqliteProjectStore } from './adapters/project-sqlite.ts';
 import { sqliteAreaStore } from './adapters/area-sqlite.ts';
 import { sqlitePeopleStore } from './adapters/people-sqlite.ts';
-import { peopleCommands, preparePeopleImport, type ImportOwner, type PeopleSource } from './application/people.ts';
+import { PROFILE_CHECK_MS, peopleCommands, peopleProfiles, preparePeopleImport, type ImportOwner, photoMime } from './application/people.ts';
 import { pathKey } from './core/path-key.ts';
 import { areaCommands, type ChildArea } from './application/areas.ts';
 import { inNextActions, projectCommands, type ProjectOutcome } from './application/projects.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { projectActionOwnership } from './adapters/project-action-ownership.ts';
-import { personSummary } from './core/person-summary.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { flowTools, registerFlow } from './core/flow.ts';
@@ -28,7 +27,7 @@ import { z } from 'zod';
 import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
 import { mutations, type Command } from './core/mutations.ts';
 import { splitActionContexts, withActionContexts } from './core/contexts.ts';
-import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, pageUrl, peopleListInput, peopleResolveInput, personAvatar, personPage, personReference } from './person-contract.ts';
+import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, peopleListInput, peopleResolveInput, personReference } from './person-contract.ts';
 import { PersonLookup } from './core/person-lookup.ts';
 import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
 import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from './core/person-profile.ts';
@@ -112,17 +111,22 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     aliases?: { aliased: number; skipped: number } } = { state: 'not_started' };
   let peopleImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[] } =
     { state: 'not_started' };
+  // After the People import, GTD copies every person's profile once. Until then People pages say the copy is waiting.
+  let profileFill: { state: 'not_started' | 'running' | 'waiting' | 'filled'; reason?: string; problems?: { title: string; reason: string }[] } =
+    { state: 'not_started' };
   // Projects import first, then Areas, then People. The reason names whichever is still waiting.
   /** Which part of the one-time import waits, and why: the categories of what holds it, or the reason. */
-  const waitingFor = (state: typeof catalogImport) => [...new Set(state.problems?.map(problem => problem.reason) ?? [])].join(', ')
+  const waitingFor = (state: { state: string; reason?: string; problems?: { reason: string }[] }) => [...new Set(state.problems?.map(problem => problem.reason) ?? [])].join(', ')
     || (state.reason ?? state.state);
   const importWaiting = () => !catalog.scope() ? new GtdError('import_waiting', waitingFor(catalogImport))
     : !areaCatalog.imported() ? new GtdError('import_waiting', 'areas ' + waitingFor(areaImport))
-    : new GtdError('import_waiting', 'people ' + waitingFor(peopleImport));
+    : !peopleCatalog.imported() ? new GtdError('import_waiting', 'people ' + waitingFor(peopleImport))
+    : new GtdError('import_waiting', 'profiles ' + waitingFor(profileFill));
   /** The part of the one-time import that waits, with the categories of what holds it, for the panel and tools. */
   const waitingState = () => {
     const [stage, state] = !catalog.scope() ? ['projects', catalogImport] as const
-      : !areaCatalog.imported() ? ['areas', areaImport] as const : ['people', peopleImport] as const;
+      : !areaCatalog.imported() ? ['areas', areaImport] as const : !peopleCatalog.imported() ? ['people', peopleImport] as const
+      : ['profiles', profileFill] as const;
     return { stage, reason: (state.reason ?? state.state).slice(0, 64),
       categories: [...new Set((state.problems ?? []).map(problem => problem.reason.slice(0, 64)))].slice(0, 12) };
   };
@@ -147,9 +151,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const peopleCatalog = sqlitePeopleStore(db);
   const peopleReady = () => areasReady() && peopleCatalog.imported();
   const peopleFolder = () => posix.join(catalog.scope()?.root ?? '', 'People');
-  const people = peopleCommands(peopleCatalog.store, { isPerson: path => isPersonNotePath(path, peopleFolder()), key: pathKey },
-    () => 'person-' + randomUUID(),
-    () => wakeProjection());
+  const peoplePaths = { isPerson: (path: string) => isPersonNotePath(path, peopleFolder()), key: pathKey };
+  const people = peopleCommands(peopleCatalog.store, peoplePaths, () => 'person-' + randomUUID(), () => wakeProjection());
+  // What GTD shows about each person is its copy of their profile; showing a person never reads Obsidian.
+  const profiles = peopleProfiles(peopleCatalog.store, people);
+  const profilesReady = () => peopleReady() && peopleCatalog.filled();
   const production = projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite, catalog, areaCatalog);
   const projectActions = {
     create(id: string) {
@@ -282,13 +288,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     Date.now, dependencies?.publicRead);
   /** A Person by ID or by any path their note has had, or a People note GTD has not seen yet. */
   const findPerson = (id: string) => peopleReady() ? people.find(id) : undefined;
+  /** The note a command reads or writes. A person whose note has gone, or another person's note replaced, has none. */
   const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
     const [vaultId, ...path] = (config.vaultId ?? '').split('/');
     const root = path.join('/');
     const person = findPerson(id);
     const note = person?.path ?? id;
-    // A person whose note another person's note has replaced has no note.
-    if (person && peopleCatalog.store.byPath(note)?.id !== person.id) throw new GtdError('invalid_source');
+    if (person && (peopleCatalog.store.byPath(note)?.id !== person.id || profiles.view(person.id, false)?.problem === 'note_missing'))
+      throw new GtdError('invalid_source');
     if (source !== vaultId || !relativeFolder.safeParse(note).success ||
         !isPersonNotePath(note, posix.join(root, 'People'))) throw new GtdError('invalid_source');
     return { vaultId, root, path: note };
@@ -296,36 +303,57 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const personSettings = (config: Config) => createHash('sha256').update(JSON.stringify([
     config.vaultId, config.gravatarEnabled, config.braveImageKey,
   ])).digest('hex');
-  const personEvidence = z.object({
-    hash: personPage.shape.version, properties: z.record(z.string(), z.unknown()),
-    references: z.array(pageUrl).max(16).optional(),
-    avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(),
-  }).strict();
-  const readPersonData = async (ref: z.infer<typeof personReference>, config: Config, signal: AbortSignal, includeReferences = false) => {
+  /** A command reads the person's note now; a version newer than GTD's copy brings the copy up to it. */
+  const readPersonNote = async (ref: z.infer<typeof personReference>, config: Config, signal: AbortSignal) => {
     const target = personTarget(ref, config);
-    const evidence = personEvidence.parse(await vaultRpc(bb.sdk, 'readPerson', includeReferences ? { ...target, references: true } : target, signal));
-    const { properties } = evidence;
-    const { name, organization } = personSummary(target.path, properties);
-    const bio = z.string().trim().min(1).max(4096).safeParse(properties.bio).data;
-    const photoContext = bioAffiliation(bio) ?? organization;
-    const email = z.email().safeParse(typeof properties.email === 'string' ? properties.email.trim() : undefined).data;
-    const initials = name.trim().split(/\s+/u).slice(0, 2).map(word => [...word][0]).join('').toLocaleUpperCase();
-    return { page: { name, ...(organization ? { organization } : {}), ...(bio ? { bio } : {}),
-      ...(photoContext ? { photoContext } : {}), initials, version: evidence.hash,
-      avatar: evidence.avatar, ...(evidence.avatarUnavailable ? { avatarUnavailable: true as const } : {}),
-      href: panelHref(recordDestination('people', ref.source, findPerson(ref.id)?.id ?? ref.id)) }, email, references: evidence.references ?? [] };
+    const read = await new ObsidianBackend(bb.sdk, scopeFor(config)).readPerson(target.path, signal, true);
+    const personId = findPerson(ref.id)?.id;
+    if (personId) profiles.seen(personId, read.profile);
+    const photoContext = bioAffiliation(read.profile.bio ?? undefined) ?? read.profile.organization ?? undefined;
+    return { ...read, photoContext };
   };
+  /** After a save, or a save refused because the note changed, copy the note as it is now. */
+  const recopy = (ref: z.infer<typeof personReference>, path: string, config: Config, change: Parameters<typeof profiles.saved>[1] = {}) => {
+    const personId = findPerson(ref.id)?.id;
+    return personId ? profiles.saved(personId, change,
+      () => new ObsidianBackend(bb.sdk, scopeFor(config)).readProfile(path, AbortSignal.timeout(15_000))) : Promise.resolve();
+  };
+  // A copy GTD has not made yet has no version, so a save against it is refused as changed and copies the note.
+  const noVersion = '0'.repeat(64);
+  const person = (ref: z.infer<typeof personReference>, photo: boolean) => {
+    const found = ref.source === catalog.scope()?.source ? findPerson(ref.id) : undefined;
+    const view = found && profiles.view(found.id, photo);
+    if (!view) throw new GtdError('invalid_source');
+    return view;
+  };
+  /** A person's page, from GTD's copy of their profile only. */
   const readPerson = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
     try {
+      if (!profilesReady()) return { waiting: waitingState() };
       const config = await settings.get();
-      const { page } = await readPersonData(ref, config, signal);
-      const location = choices.vaults.find(vault => vault.selection === config.vaultId);
-      const obsidianHref = location && obsidianNoteHref(personTarget(ref, config).path, { vault: location.name, root: location.root });
-      return { ...page, ...(obsidianHref ? { obsidianHref } : {}) };
+      const { person: found, problem, profile } = person(ref, true);
+      const name = profile?.name ?? found.name;
+      const organization = profile?.organization ?? undefined;
+      const bio = profile?.bio ?? undefined;
+      const photoContext = bioAffiliation(bio) ?? organization;
+      const initials = name.trim().split(/\s+/u).slice(0, 2).map(word => [...word][0]).join('').toLocaleUpperCase();
+      const photo = profile?.photo;
+      const location = problem !== 'note_missing' && choices.vaults.find(vault => vault.selection === config.vaultId);
+      const obsidianHref = location && obsidianNoteHref(found.path, { vault: location.name, root: location.root });
+      return { name, ...(organization ? { organization } : {}), ...(bio ? { bio } : {}), ...(photoContext ? { photoContext } : {}),
+        initials, version: profile?.version ?? noVersion,
+        avatar: photo ? { path: photo.path, mime: photo.mime, base64: photo.base64, ...(photo.source ? { source: photo.source } : {}) } : null,
+        ...(profile?.photoUnavailable ? { avatarUnavailable: true as const } : {}),
+        href: panelHref(recordDestination('people', ref.source, found.id)), ...(obsidianHref ? { obsidianHref } : {}) };
     } catch {
       if (!signal.aborted) bb.log.warn('GTD person_read unavailable');
-      throw new Error('Could not open this People note. Check the vault and the relationship link.');
+      throw new Error('Could not open this person.');
     }
+  };
+  const readPersonPortrait = (ref: z.infer<typeof personReference>) => {
+    if (!profilesReady()) return null;
+    const photo = person(ref, true).profile?.photo;
+    return photo ? { mime: photo.mime, base64: photo.base64 } : null;
   };
   /** The Projects and Areas whose roles count as an Area's: the Area and every Project filed in it or its child Areas. */
   const areaOwners = (ref: z.infer<typeof reference>) => {
@@ -335,58 +363,51 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     return [area.area.id, ...catalog.store.list().filter(project => project.areaIds.some(id => enclosingArea(areas, id)?.id === area.area.id))
       .map(project => project.id)];
   };
-  /** Read the People folder and bring GTD's view up to date with it. */
+  /** Every Person GTD has, from their copies, including a person whose note has gone. */
+  const listPeople = async ({ offset, area }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
+    try {
+      if (!profilesReady()) return { waiting: waitingState() };
+      const filter = area && peopleCatalog.involvedIn(areaOwners(area));
+      const listed = profiles.directory().filter(({ person }) => !filter || filter.has(person.id)).map(({ person, profile }) =>
+        ({ id: person.id, notePath: person.path, name: profile?.name ?? person.name,
+          ...(profile?.organization ? { organization: profile.organization } : {}) }));
+      listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
+      return { source: catalog.scope()!.source, people: listed.slice(offset, offset + 50),
+        nextOffset: offset + 50 < listed.length ? offset + 50 : null, complete: true };
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      if (code !== 'cancelled') bb.log.warn(`GTD people_list ${code}`);
+      throw new Error('Could not load People.');
+    }
+  };
+  // Resolve People links from action text to People whose note is there now. Unmatched links stay unresolved.
+  const resolvePeople = ({ links }: z.infer<typeof peopleResolveInput>) => {
+    if (!profilesReady()) throw importWaiting();
+    const prefix = peopleFolder().slice(0, peopleFolder().lastIndexOf('/') + 1);
+    const source = catalog.scope()!.source;
+    const resolved = [...new Set(links)].flatMap(link => {
+      // As Obsidian lists it: the exact path of the person's note now.
+      const found = people.find(prefix + link + '.md');
+      const view = found?.path === prefix + link + '.md' && profiles.view(found.id, false);
+      if (!view || view.problem === 'note_missing') return [];
+      return [{ link, id: found.id, name: view.profile?.name ?? found.name, href: panelHref(recordDestination('people', source, found.id)) }];
+    });
+    return { source, people: resolved, complete: true };
+  };
+  /** The People folder now, for a role change that names a note GTD has not seen. */
   const readDirectory = async (signal: AbortSignal) => {
-    if (!peopleReady()) throw importWaiting();
     const selection = await configured('projectsFolder');
     const directory = await backendFor(selection).readPeople(signal);
     if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
     if (directory.complete) people.reconcile(directory.notes);
-    return { ...directory, notes: new Map(directory.notes.map(note => [note.path, note])) };
-  };
-  const listPeople = async ({ offset, area }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
-    try {
-      const { source, notes, complete } = await readDirectory(signal);
-      const filter = area && peopleCatalog.involvedIn(areaOwners(area));
-      const listed = peopleCatalog.list().filter(person => notes.has(person.path) && peopleCatalog.store.byPath(person.path)?.id === person.id &&
-        (!filter || filter.has(person.id))).map(person => {
-        const note = notes.get(person.path)!;
-        return { id: person.id, notePath: person.path, ...personSummary(person.path, note.malformed ? {} : note.properties) };
-      });
-      listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
-      if (!complete) bb.log.warn('GTD people_list partial');
-      return { source, people: listed.slice(offset, offset + 50), nextOffset: offset + 50 < listed.length ? offset + 50 : null, complete };
-    } catch (error) {
-      const { code } = safeError(error, signal);
-      if (code !== 'cancelled') bb.log.warn(`GTD people_list ${code}`);
-      throw new Error(code === 'unconfigured' ? 'Choose an Obsidian vault in GTD settings.' : 'Could not load People. Check the Obsidian vault and try again.');
-    }
-  };
-  // Resolve People links from action text to existing People notes. Unmatched links stay unresolved.
-  const resolvePeople = async ({ links }: z.infer<typeof peopleResolveInput>, signal: AbortSignal) => {
-    try {
-      const directory = await readDirectory(signal);
-      const prefix = peopleFolder().slice(0, peopleFolder().lastIndexOf('/') + 1);
-      const resolved = [...new Set(links)].flatMap(link => {
-        const note = directory.notes.get(prefix + link + '.md');
-        const person = note && people.find(note.path);
-        if (!note || !person) return [];
-        const { name } = personSummary(note.path, note.malformed ? {} : note.properties);
-        return [{ link, id: person.id, name, href: panelHref(recordDestination('people', directory.source, person.id)) }];
-      });
-      if (!directory.complete) bb.log.warn('GTD people_resolve partial');
-      return { source: directory.source, people: resolved, complete: directory.complete };
-    } catch (error) {
-      const { code } = safeError(error, signal);
-      if (code !== 'cancelled') bb.log.warn(`GTD people_resolve ${code}`);
-      throw new Error(code === 'unconfigured' ? 'Choose an Obsidian vault in GTD settings.' : 'Could not load People. Check the Obsidian vault and try again.');
-    }
+    return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
   };
   const listPersonRelationships = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
     try {
       if (!peopleReady()) throw importWaiting();
-      personTarget(ref, await settings.get());
-      const person = findPerson(ref.id);
+      // A person whose note has gone keeps their roles; a People note GTD has not seen has none.
+      const person = ref.source === catalog.scope()?.source ? findPerson(ref.id) : undefined;
+      if (!person) personTarget(ref, await settings.get());
       const relationships = (person ? people.involvedIn(person.id) : []).flatMap(({ ownerId, role }) => {
         const project = localProject({ source: ref.source, id: ownerId })?.project;
         const area = project ? undefined : areaCatalog.resolve(ownerId)?.area;
@@ -404,9 +425,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const lookupPersonAvatar = async (input: z.infer<typeof avatarLookup>, signal: AbortSignal) => {
     try {
       const config = await settings.get();
-      const { page, email, references } = await readPersonData(input, config, signal, true);
-      return await lookup.search({ source: input.source, id: input.id, version: page.version, settings: personSettings(config) },
-        { name: page.name, organization: input.organization ?? page.photoContext, email, references },
+      const { profile, photoContext, email, references } = await readPersonNote(input, config, signal);
+      return await lookup.search({ source: input.source, id: input.id, version: profile.version, settings: personSettings(config) },
+        { name: profile.name, organization: input.organization ?? photoContext, email, references },
         { gravatarEnabled: config.gravatarEnabled ?? true, braveImageKey: config.braveImageKey }, signal);
     } catch {
       if (!signal.aborted) bb.log.warn('GTD avatar_lookup unavailable');
@@ -430,6 +451,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       const result = avatarSaved.parse(await vaultRpc(bb.sdk, 'savePersonAvatar', { ...target, ...ids, expectedHash,
         base64: selection.base64, ...(selection.source ? { source: selection.source } : {}) }, signal));
       if (result.operationId !== operationId || result.attachmentOperationId !== attachmentOperationId) throw new Error('receipt');
+      // The page shows the saved photo at once; the copy then takes the note as the save left it.
+      const mime = photoMime(Buffer.from(selection.base64, 'base64'));
+      if (result.outcome === 'saved_locally_pending_sync') await recopy(input, target.path, config, mime && result.attachmentPath
+        ? { photo: { mime, base64: selection.base64, path: result.attachmentPath, source: selection.source ?? null }, photoUnavailable: false } : {});
+      else if (result.reason === 'changed') await recopy(input, target.path, config);
       return result;
     } catch {
       bb.log.warn(`GTD avatar_save ${dispatched ? 'uncertain' : 'unavailable'}`);
@@ -443,15 +469,15 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const request = AbortSignal.any([signal, namingLifetime.signal]);
     try {
       const config = await settings.get();
-      const { page, references } = await readPersonData(ref, config, request, true);
-      const affiliation = page.photoContext?.match(/^[\p{L}\p{M} &'’.,()-]+$/u)?.[0];
-      const result = bioResearch.parse(await research({ name: page.name, affiliation, references: publicReferences(references) }, request));
+      const { profile, photoContext, references } = await readPersonNote(ref, config, request);
+      const affiliation = photoContext?.match(/^[\p{L}\p{M} &'’.,()-]+$/u)?.[0];
+      const result = bioResearch.parse(await research({ name: profile.name, affiliation, references: publicReferences(references) }, request));
       request.throwIfAborted();
       if (result.outcome === 'insufficient_evidence') return result;
       if (!result.sources.every(source => safeCitation(source.url))) throw new Error('invalid sources');
       const draftId = randomUUID();
       if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
-      bioDrafts.set(draftId, { ...ref, version: page.version, vault: config.vaultId, expires: Date.now() + 15 * 60_000 });
+      bioDrafts.set(draftId, { ...ref, version: profile.version, vault: config.vaultId, expires: Date.now() + 15 * 60_000 });
       return { ...result, draftId };
     } catch {
       if (!request.aborted) bb.log.warn('GTD person_bio_draft unavailable');
@@ -473,6 +499,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       const result = bioSaved.parse(await vaultRpc(bb.sdk, 'savePersonBio',
         { ...target, expectedHash: draft.version, operationId, bio: input.text }, signal));
       if (result.operationId !== operationId) throw new Error('receipt');
+      if (result.outcome === 'saved_locally_pending_sync') await recopy(input, target.path, config, { bio: input.text });
+      else if (result.reason === 'changed') await recopy(input, target.path, config);
       return result;
     } catch {
       bb.log.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
@@ -500,21 +528,23 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     },
   });
   bb.agents.registerTool({
-    name: personToolNames[0], description: 'Open a person by exact source and Person ID (or People note path) from the People directory or GTD relationships. Returns the page link, its Obsidian link when available, the avatar if stored, and the current version.',
+    name: personToolNames[0], description: 'Open a person by exact source and Person ID (or People note path) from the People directory or GTD relationships. Shows GTD\'s copy of their profile, with Obsidian offline: the page link, the Obsidian link when their note is there, the photo if any, and the version of the note it was copied from. Until GTD has copied the profiles, says the copy is waiting and why.',
     parameters: personReference, async execute(input, context) {
       try {
-        const { avatar, ...page } = await readPerson(input, context.signal);
-        return { content: [toolText({ ...page, avatar: avatar && { path: avatar.path, source: avatar.source } }),
+        const page = await readPerson(input, context.signal);
+        if ('waiting' in page) return { content: [toolText(page)] };
+        const { avatar, ...shown } = page;
+        return { content: [toolText({ ...shown, avatar: avatar && { path: avatar.path, source: avatar.source } }),
           ...(avatar ? [{ type: 'image' as const, mimeType: avatar.mime, data: avatar.base64 }] : [])] };
-      } catch { return { isError: true, content: [toolText('Could not open this People note.')] }; }
+      } catch { return { isError: true, content: [toolText('Could not open this person.')] }; }
     },
   });
   bb.agents.registerTool({
     name: personToolNames[4], parameters: peopleListInput,
-    description: 'List profiles directly in the configured People folder, each with its Person ID and note path. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue.',
+    description: 'List every Person GTD has, from its copy of their profiles, each with its Person ID and note path. Complete with Obsidian offline; includes a person whose note has gone. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue. Until GTD has copied the profiles, says the copy is waiting and why.',
     async execute(input, context) {
       try { return { content: [toolText(await listPeople(input, context.signal))] }; }
-      catch { return { isError: true, content: [toolText('Could not load People. Check the configured Obsidian vault.')] }; }
+      catch { return { isError: true, content: [toolText('Could not load People.')] }; }
     },
   });
   bb.agents.registerTool({
@@ -1475,12 +1505,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   });
   bb.rpc.register(rpcContract, {
     readPerson(input, context) { return readPerson(input, context.experimental_signal); },
-    async readPersonPortrait(input, context) {
-      const { avatar } = await readPerson(input, context.experimental_signal);
-      return avatar && { mime: avatar.mime, base64: avatar.base64 };
-    },
+    readPersonPortrait: async input => readPersonPortrait(input),
     listPeople: (input, context) => listPeople(input, context.experimental_signal),
-    resolvePeople: (input, context) => resolvePeople(input, context.experimental_signal),
+    resolvePeople: async input => resolvePeople(input),
     listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
     draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
     savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },
@@ -1490,7 +1517,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     inventoryRevision: () => {
       if (!catalog.scope()) return null;
       const [epoch, value] = catalog.revision().split(':');
-      return `${epoch}:${Number(value) + areaCatalog.revision() + (areasReady() ? 1 : 0) + peopleCatalog.revision() + (peopleReady() ? 1 : 0)}`;
+      return `${epoch}:${Number(value) + areaCatalog.revision() + (areasReady() ? 1 : 0) + peopleCatalog.revision() + (peopleReady() ? 1 : 0) + (profilesReady() ? 1 : 0)}`;
     },
     async browseInventory(input, context) {
       try {
@@ -1756,7 +1783,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         pendingPeople: peopleCatalog.pendingPeople, personProjected: peopleCatalog.personProjected, personFailed: peopleCatalog.personFailed,
       } : undefined;
       // A People note renamed in Obsidian is followed by the ID it declares before anything is written.
-      if (roles) await followPeople(scope, signal);
+      if (roles) await refreshPeople(scope, signal);
       const pass = await projectionPass(catalog, project, signal, 32, areas, roles);
       more = pass.more;
       if (!pass.projects && !pass.areas && !pass.roles && !pass.people) return;
@@ -1768,13 +1795,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     });
     return projecting;
   }
-  /** Bring GTD's People up to date with a complete People folder listing. Obsidian being unavailable changes nothing. */
-  async function followPeople(scope: { source: string }, signal: AbortSignal) {
+  let profilesCheckedAt = 0;
+  /**
+   * Bring GTD's People up to date with a complete People folder listing, copy anyone who has no copy yet, and every
+   * PROFILE_CHECK_MS re-read each note whose version changed. Obsidian being unavailable changes nothing.
+   */
+  async function refreshPeople(scope: { source: string }, signal: AbortSignal) {
     try {
       const { config } = await configured('projectsFolder');
-      const source: PeopleSource = new ObsidianBackend(projectionSdk, scopeFor(config));
-      const listing = await source.readPeople(signal);
-      if (listing.complete && config.vaultId === scope.source) people.reconcile(listing.notes);
+      if (config.vaultId !== scope.source) return;
+      const source = new ObsidianBackend(projectionSdk, scopeFor(config));
+      if (!peopleCatalog.filled()) return void await profiles.follow(source, signal);
+      const check = Date.now() - profilesCheckedAt >= PROFILE_CHECK_MS;
+      const { complete, copied, unread } = await profiles.refresh(source, signal, check);
+      if (check && complete && !unread) profilesCheckedAt = Date.now();
+      if (copied || unread) bb.log[unread ? 'warn' : 'info'](`GTD people_refresh copied=${copied} unread=${unread}`);
     } catch {
       if (!signal.aborted) bb.log.warn('GTD people_follow unavailable');
     }
@@ -1890,18 +1925,46 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     bb.log.warn(`GTD catalog stage=people_import outcome=waiting reason=${result.reason}` +
       (problems ? ` notes=${problems.length} categories=${categories}` : ''));
   }
+  /** The first start after the People import copies every person's profile once. It writes nothing to the vault. */
+  async function fillProfiles(signal: AbortSignal) {
+    if (!peopleReady() || peopleCatalog.filled()) return;
+    profileFill = { state: 'running' };
+    let result: Awaited<ReturnType<typeof profiles.fill>>;
+    try {
+      const { config } = await configured('projectsFolder');
+      result = await profiles.fill(new ObsidianBackend(projectionSdk, scopeFor(config)), signal, peopleCatalog.fill);
+    } catch (error) {
+      result = { state: 'waiting', reason: signal.aborted ? 'cancelled' : safeError(error, signal).code === 'unconfigured' ? 'unconfigured' : 'unavailable' };
+    }
+    if (result.state === 'filled') {
+      profileFill = { state: 'filled' };
+      profilesCheckedAt = Date.now();
+      const { profiles: count, bios, photos, photoBytes, photosUnavailable } = peopleCatalog.profileCounts();
+      bb.log.info(`GTD catalog stage=profile_fill outcome=filled profiles=${count} bios=${bios} photos=${photos} photo_bytes=${photoBytes} ` +
+        `photos_unavailable=${photosUnavailable}`);
+      invalidate();
+      return;
+    }
+    const { problems } = result;
+    profileFill = { state: 'waiting', reason: result.reason, ...(problems && { problems }) };
+    const categories = [...new Set(problems?.map(problem => problem.reason))].sort().join(',');
+    bb.log.warn(`GTD catalog stage=profile_fill outcome=waiting reason=${result.reason}` +
+      (problems ? ` notes=${problems.length} categories=${categories}` : ''));
+  }
   const importBoth = async (signal: AbortSignal) => {
     await importCatalog(signal);
     await importAreaCatalog(signal);
     await importPeopleCatalog(signal);
+    await fillProfiles(signal);
   };
   bb.background.service('project-catalog-import', { async start(signal) {
     void importBoth(AbortSignal.any([signal, namingLifetime.signal, AbortSignal.timeout(180_000)]))
       .catch(() => {
-        const stage = !catalog.scope() ? 'import' : !areaCatalog.imported() ? 'area_import' : 'people_import';
+        const stage = !catalog.scope() ? 'import' : !areaCatalog.imported() ? 'area_import' : !peopleCatalog.imported() ? 'people_import' : 'profile_fill';
         if (stage === 'import') catalogImport = { state: 'waiting', reason: 'unavailable' };
         else if (stage === 'area_import') areaImport = { state: 'waiting', reason: 'unavailable' };
-        else peopleImport = { state: 'waiting', reason: 'unavailable' };
+        else if (stage === 'people_import') peopleImport = { state: 'waiting', reason: 'unavailable' };
+        else profileFill = { state: 'waiting', reason: 'unavailable' };
         bb.log.warn(`GTD catalog stage=${stage} outcome=waiting reason=unavailable`);
       })
       .finally(() => { if (catalog.scope()) wakeProjection(); });
@@ -1918,6 +1981,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     // People that need attention wait for the next start too.
     if (areasReady() && !peopleCatalog.imported() && peopleImport.state !== 'running' && peopleImport.reason !== 'people')
       await importPeopleCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+    // A profile copy that waits is tried again each pass: a note that could not be read may read now.
+    if (peopleReady() && !peopleCatalog.filled() && profileFill.state !== 'running')
+      await fillProfiles(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
     const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)]);
     await withWrite(async () => {
       await runProjection(signal);
@@ -1935,7 +2001,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
           areas: areas ? { ...areaImport, state: 'imported', areas: areaCatalog.listed().length,
             awaitingObsidian: areaCatalog.pendingCount(), notUpdated: areaCatalog.failures() } : areaImport,
           people: peopleReady() ? { ...peopleImport, state: 'imported', ...peopleCatalog.counts(),
-            awaitingObsidian: peopleCatalog.pendingCount(), notUpdated: peopleCatalog.failures() } : peopleImport }) };
+            awaitingObsidian: peopleCatalog.pendingCount(), notUpdated: peopleCatalog.failures(),
+            profiles: profilesReady() ? { state: 'filled', ...peopleCatalog.profileCounts() } : profileFill } : peopleImport }) };
       },
     }),
     'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',

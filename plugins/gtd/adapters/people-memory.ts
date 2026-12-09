@@ -1,4 +1,4 @@
-import type { PeopleJournalEntry, PeopleStore, PersonState, RoleOutcome, RoleRow } from '../application/people.ts';
+import type { PeopleJournalEntry, PeopleStore, PersonState, ProfileCopy, RoleOutcome, RoleRow } from '../application/people.ts';
 import { pathKey } from '../core/path-key.ts';
 
 /** An in-memory People store. A failed transaction restores the previous state. */
@@ -8,13 +8,15 @@ export function memoryPeopleStore() {
   let roles = new Map<string, RoleRow[]>();
   let requests = new Map<string, { fingerprint: string; outcome: RoleOutcome }>();
   let entries: PeopleJournalEntry[] = [];
+  let problems = new Map<string, string>();
+  let profiles = new Map<string, ProfileCopy>();
   const store: PeopleStore = {
     transaction(run) {
-      const saved = { people: new Map(people), paths: new Map(paths), roles: structuredClone(roles), requests: new Map(requests),
-        entries: [...entries] };
+      const saved = { people: structuredClone(people), paths: new Map(paths), roles: structuredClone(roles), requests: new Map(requests),
+        entries: [...entries], problems: new Map(problems), profiles: new Map(profiles) };
       try { return run(); }
       catch (error) {
-        ({ people, paths, roles, requests, entries } = saved);
+        ({ people, paths, roles, requests, entries, problems, profiles } = saved);
         throw error;
       }
     },
@@ -32,7 +34,16 @@ export function memoryPeopleStore() {
     },
     // This store keeps no projection state.
     declare() {},
-    flag() {},
+    flag(id, problem) { if (problem) problems.set(id, problem); else problems.delete(id); },
+    problem: id => problems.get(id) ?? null,
+    contact(id, contact) { people.get(id)!.contact = contact; },
+    everyone: () => [...people.values()].map(person => ({ ...person, version: profiles.get(person.id)?.version ?? null,
+      copiedFrom: profiles.get(person.id)?.notePath ?? null })),
+    profile(id, photo = true) {
+      const copy = structuredClone(profiles.get(id));
+      return copy && (photo ? copy : { ...copy, photo: null });
+    },
+    putProfile(id, copy) { profiles.set(id, structuredClone(copy)); },
     roles: ownerId => (roles.get(ownerId) ?? []).map(row => ({ ...row })),
     rolesOf: personId => [...roles].flatMap(([ownerId, rows]) => rows.filter(row => row.personId === personId).map(row => ({ ownerId, role: row.role }))),
     setRole(ownerId, personId, role) {

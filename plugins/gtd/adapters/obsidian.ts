@@ -9,7 +9,9 @@ import { z } from 'zod';
 import { correspondenceReceipt, noteSection, noteSaveReceipt, sectionSaveResult, type areaStandardInput } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
-import type { PeopleSource } from '../application/people.ts';
+import type { PeopleSource, Profile } from '../application/people.ts';
+import { personSummary } from '../core/person-summary.ts';
+import { pageUrl, personAvatar } from '../person-contract.ts';
 
 export const relativeFolder = z.string().min(1).max(1024).refine(value =>
   !/[\\\x00-\x1f\x7f]/.test(value) && value.split('/').every(part => !!part && part !== '.' && part !== '..'),
@@ -158,6 +160,23 @@ export function personEntry(note: { properties: Record<string, unknown>; malform
   return { id: note.properties.id === undefined ? null : value(note.properties.id) ?? 'unreadable',
     contact: contact && contact.length <= 256 ? contact : null };
 }
+const personEvidence = z.object({
+  hash: z.string().regex(/^[a-f0-9]{64}$/), properties: z.record(z.string(), z.unknown()),
+  references: z.array(pageUrl).max(16).optional(),
+  avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(),
+}).strict();
+/** The profile a People note gives: the fields GTD shows, and for a command, the email and links it may search with. */
+export function noteProfile(path: string, evidence: z.infer<typeof personEvidence>) {
+  const { properties } = evidence;
+  const { name, organization } = personSummary(path, properties);
+  const profile: Profile & { version: string } = { version: evidence.hash, name, organization: organization ?? null,
+    bio: z.string().trim().min(1).max(4096).safeParse(properties.bio).data ?? null,
+    photo: evidence.avatar && { mime: evidence.avatar.mime, base64: evidence.avatar.base64, path: evidence.avatar.path,
+      source: evidence.avatar.source ?? null },
+    photoUnavailable: !!evidence.avatarUnavailable };
+  const email = z.email().safeParse(typeof properties.email === 'string' ? properties.email.trim() : undefined).data;
+  return { profile, email, references: evidence.references ?? [] };
+}
 export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSource {
   private generation = 0;
 
@@ -188,18 +207,32 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
 
   get peopleFolder() { return this.scope('People'); }
 
-  /** The People folder as GTD's People source. Each note also carries the properties today's profile reads use. */
+  /** The People folder as GTD's People source: each note directly in it, with the ID and contact it declares. */
   async readPeople(signal: AbortSignal) {
     const generation = this.generation;
     const { vaultId, root = '' } = this.config;
     const inventory = await readVaultInventory(this.sdk, {
-      vaultId, root, folders: [this.peopleFolder], metadataFolders: [this.peopleFolder], metadataDepth: 1,
-      fields: ['name', 'organization', 'organisation', 'id', 'contact_id'],
+      vaultId, root, folders: [this.peopleFolder], metadataFolders: [this.peopleFolder], metadataDepth: 1, fields: ['id', 'contact_id'],
     }, signal);
     this.checkGeneration(generation, signal);
     return { source: vaultId, complete: !inventory.incomplete,
       notes: inventory.notes.filter(note => isPersonNotePath(note.path, this.peopleFolder)).map(note => ({ ...note, ...personEntry(note) })) };
   }
+
+  async noteVersion(path: string, signal: AbortSignal) {
+    const note = z.object({ hash: z.string() }).loose().nullable()
+      .parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId: this.config.vaultId, path, reportMissing: true }, signal));
+    return note?.hash ?? null;
+  }
+
+  /** A People note as a profile. With `references`, also the email and links a command may search with. */
+  async readPerson(path: string, signal: AbortSignal, references = false) {
+    if (!isPersonNotePath(path, this.peopleFolder)) throw new GtdError('invalid_source');
+    const target = { vaultId: this.config.vaultId, root: this.config.root ?? '', path, ...(references ? { references: true } : {}) };
+    return noteProfile(path, personEvidence.parse(await vaultRpc(this.sdk, 'readPerson', target, signal)));
+  }
+
+  async readProfile(path: string, signal: AbortSignal) { return (await this.readPerson(path, signal)).profile; }
 
   async listContexts(signal: AbortSignal) {
     const root = this.config.root ?? '';

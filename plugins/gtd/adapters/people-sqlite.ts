@@ -1,11 +1,17 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { PeopleImport, PeopleJournalEntry, PeopleStore, PersonState, RoleOutcome, RoleRow } from '../application/people.ts';
+import type { PeopleImport, PeopleJournalEntry, PeopleStore, PersonState, PhotoMime, ProfileCopy, RoleOutcome, RoleRow } from '../application/people.ts';
 import { pathKey } from '../core/path-key.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 type RoleRecord = { owner_id: string; person_id: string; role: string; position: number; cell: string | null; line: string | null };
 type TableRecord = { owner_id: string; baseline: string; revision: number; pending: number; failure: string | null };
+type ProfileRecord = { note_path: string; version: string; copied_at: number; name: string; organization: string | null; bio: string | null;
+  photo_path: string | null; photo_source: string | null; photo_mime: PhotoMime | null; photo: Uint8Array | null; photo_unavailable: number };
 const roleRow = (row: RoleRecord): RoleRow => ({ personId: row.person_id, role: row.role, cell: row.cell, line: row.line });
+const profileCopy = (row: ProfileRecord): ProfileCopy => ({ version: row.version, notePath: row.note_path, copiedAt: row.copied_at, name: row.name,
+  organization: row.organization, bio: row.bio, photoUnavailable: !!row.photo_unavailable,
+  photo: row.photo && row.photo_mime && row.photo_path ? { mime: row.photo_mime, base64: Buffer.from(row.photo).toString('base64'),
+    path: row.photo_path, source: row.photo_source } : null });
 
 export function sqlitePeopleStore(db: Db) {
   db.exec(`
@@ -24,6 +30,12 @@ export function sqlitePeopleStore(db: Db) {
       owner_id TEXT PRIMARY KEY, baseline TEXT NOT NULL, revision INTEGER NOT NULL, pending INTEGER NOT NULL, failure TEXT
     ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_role_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, outcome TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_person_profiles (
+      person_id TEXT PRIMARY KEY, note_path TEXT NOT NULL, version TEXT NOT NULL, copied_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+      name TEXT NOT NULL, organization TEXT, bio TEXT,
+      photo_path TEXT, photo_source TEXT, photo_mime TEXT, photo BLOB, photo_unavailable INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_person_profiles_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), filled_at INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_people_journal (
       sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, command TEXT NOT NULL, owner_id TEXT, person_id TEXT NOT NULL,
       before_value TEXT, after_value TEXT, at INTEGER NOT NULL
@@ -64,6 +76,27 @@ export function sqlitePeopleStore(db: Db) {
     flag(id, problem) {
       db.prepare('UPDATE gtd_people SET failure = ? WHERE id = ? AND failure IS NOT ?').run(problem, id, problem);
     },
+    problem: id => db.prepare<[string], { failure: string | null }>('SELECT failure FROM gtd_people WHERE id = ?').get(id)?.failure ?? null,
+    contact(id, contact) {
+      db.prepare('UPDATE gtd_people SET contact = ?, version = version + 1 WHERE id = ? AND contact IS NOT ?').run(contact, id, contact);
+    },
+    everyone: () => db.prepare<[], PersonState & { version: string | null; copiedFrom: string | null }>(`SELECT p.id, p.name, p.path, p.contact,
+      c.version, c.note_path AS copiedFrom FROM gtd_people p LEFT JOIN gtd_person_profiles c ON c.person_id = p.id ORDER BY p.id`).all(),
+    profile(id, photo = true) {
+      // The directory and pills never read the photo itself.
+      const row = db.prepare<[string], ProfileRecord>(`SELECT note_path, version, copied_at, name, organization, bio, photo_path, photo_source,
+        photo_mime, ${photo ? 'photo' : 'NULL AS photo'}, photo_unavailable FROM gtd_person_profiles WHERE person_id = ?`).get(id);
+      return row && profileCopy(row);
+    },
+    putProfile(id, { notePath, version, copiedAt, name, organization, bio, photo, photoUnavailable }) {
+      db.prepare(`INSERT INTO gtd_person_profiles (person_id, note_path, version, copied_at, name, organization, bio, photo_path, photo_source,
+        photo_mime, photo, photo_unavailable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (person_id) DO UPDATE SET note_path = excluded.note_path, version = excluded.version, copied_at = excluded.copied_at, revision = revision + 1,
+        name = excluded.name, organization = excluded.organization, bio = excluded.bio, photo_path = excluded.photo_path,
+        photo_source = excluded.photo_source, photo_mime = excluded.photo_mime, photo = excluded.photo,
+        photo_unavailable = excluded.photo_unavailable`).run(id, notePath, version, copiedAt, name, organization, bio, photo?.path ?? null,
+        photo?.source ?? null, photo?.mime ?? null, photo ? Buffer.from(photo.base64, 'base64') : null, Number(photoUnavailable));
+    },
     roles: ownerId => db.prepare<[string], RoleRecord>('SELECT * FROM gtd_roles WHERE owner_id = ? ORDER BY position').all(ownerId).map(roleRow),
     rolesOf: personId => db.prepare<[string], { owner_id: string; role: string }>(
       'SELECT owner_id, role FROM gtd_roles WHERE person_id = ? ORDER BY owner_id').all(personId).map(row => ({ ownerId: row.owner_id, role: row.role })),
@@ -91,8 +124,18 @@ export function sqlitePeopleStore(db: Db) {
     },
   };
 
+  const filled = () => !!db.prepare('SELECT 1 FROM gtd_person_profiles_catalog WHERE slot = 1').get();
   return {
-    store, imported,
+    store, imported, filled,
+    /** Write the first fill's copies and record it as done, in one transaction. */
+    fill: (write: () => void) => db.transaction(() => {
+      if (filled()) return;
+      write();
+      db.prepare('INSERT INTO gtd_person_profiles_catalog VALUES (1, ?)').run(Date.now());
+    }).immediate(),
+    profileCounts: () => db.prepare<[], { profiles: number; bios: number; photos: number; photoBytes: number; photosUnavailable: number }>(
+      `SELECT count(*) AS profiles, count(bio) AS bios, count(photo) AS photos, coalesce(sum(length(photo)), 0) AS photoBytes,
+      coalesce(sum(photo_unavailable), 0) AS photosUnavailable FROM gtd_person_profiles`).get()!,
     /** Every Person, by name. */
     list: () => db.prepare<[], PersonState>('SELECT id, name, path, contact FROM gtd_people ORDER BY name, id').all(),
     /** The Person IDs with a role on any of these Projects or Areas. */
@@ -130,11 +173,12 @@ export function sqlitePeopleStore(db: Db) {
       .map(row => ({ ownerId: row.owner_id, baseline: row.baseline, revision: row.revision,
         rows: store.roles(row.owner_id).map(role => ({ ...role, path: person(role.personId)!.path })) })),
     pendingCount: () => db.prepare<[], { count: number }>(`SELECT (SELECT count(*) FROM gtd_role_tables WHERE pending = 1) +
-      (SELECT count(*) FROM gtd_people WHERE declared = 0) AS count`).get()!.count,
+      (SELECT count(*) FROM gtd_people WHERE declared = 0 AND failure IS NOT 'note_missing') AS count`).get()!.count,
     /** Changes whenever a role or a Person changes or a projection fails, so the panel refreshes. */
     revision: () => db.prepare<[], { value: number }>(`SELECT
       (SELECT coalesce(sum(revision), 0) + count(failure) FROM gtd_role_tables) +
-      (SELECT coalesce(sum(version), 0) + count(failure) FROM gtd_people) AS value`).get()!.value,
+      (SELECT coalesce(sum(version), 0) + count(failure) FROM gtd_people) +
+      (SELECT coalesce(sum(revision), 0) FROM gtd_person_profiles) AS value`).get()!.value,
     /** Record the table GTD wrote, or found already matching. */
     projected(ownerId: string, revision: number, baseline: string) {
       db.prepare(`UPDATE gtd_role_tables SET baseline = ?, failure = NULL, pending = CASE WHEN revision = ? THEN 0 ELSE 1 END
@@ -144,9 +188,9 @@ export function sqlitePeopleStore(db: Db) {
     failures: () => db.prepare<[], { reason: string; count: number }>(`SELECT reason, count(*) AS count FROM (
       SELECT failure AS reason FROM gtd_role_tables WHERE failure IS NOT NULL
       UNION ALL SELECT failure FROM gtd_people WHERE failure IS NOT NULL) GROUP BY reason ORDER BY reason`).all(),
-    /** People whose note does not yet declare their ID. A note GTD does not follow now waits until it does. */
+    /** People whose note does not yet declare their ID. A note GTD does not follow now, or that has gone, waits until it does. */
     pendingPeople: (limit: number) => db.prepare<[number], { id: string; path: string }>(`SELECT id, path FROM gtd_people
-      WHERE declared = 0 AND (failure IS NULL OR failure != 'duplicate_note') ORDER BY failure IS NOT NULL, id LIMIT ?`).all(limit)
+      WHERE declared = 0 AND (failure IS NULL OR failure NOT IN ('duplicate_note', 'note_missing')) ORDER BY failure IS NOT NULL, id LIMIT ?`).all(limit)
       .map(row => ({ personId: row.id, path: row.path })),
     /** The note declares the person's ID. */
     personProjected(id: string, path: string) {

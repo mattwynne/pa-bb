@@ -1,16 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { panelHref, recordDestination, readRoute } from '../app-routes.ts';
 import { publicTarget } from '../core/person-profile.ts';
-import { plugin } from '../server.ts';
 import { Installation } from '../features/support/installation.ts';
 
-const person = { source: 'one', id: 'Fixture/People/Avery Chen.md' };
+const person = { source: 'vault', id: 'People/Avery Chen.md' };
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtgAAAAASUVORK5CYII=';
 const email = 'Avery@Example.test';
 const version = 'b'.repeat(64);
+/**
+ * An installation that has imported and copied one person, Avery Chen, whose People note Obsidian answers with `rpc`.
+ * Every other call goes to the synthetic vault.
+ */
+async function withAvery(rpc: (method: string, input: any) => unknown, options: ConstructorParameters<typeof Installation>[0] = {}) {
+  const installation = new Installation({ ...options, rpc: ({ method, input }) =>
+    method === 'vaultLocations' || input?.path === person.id && ['readPerson', 'savePersonAvatar', 'savePersonBio'].includes(method)
+      ? rpc(method, input) : undefined });
+  installation.folders.push('People');
+  installation.notes.set(person.id, '');
+  await installation.imported();
+  return installation;
+}
 
 test('exact People routes preserve vault and note identity', () => {
   const id = 'Fixture/People/Avery 陳 % #.md';
@@ -27,11 +38,7 @@ test('People directory and reverse relationships share the configured vault, Per
   const jo = 'People/Jo Example.md';
   const taylor = 'People/Taylor Example.md';
   const wrongPath = 'Areas/Support/Avery Chen.md';
-  let refusePeople = false;
-  const installation = new Installation({ rpc: ({ method, input }) => {
-    if (method === 'readPerson') return { hash: version, properties: {}, avatar: null };
-    if (method === 'vaultInventory' && refusePeople && input.folders?.includes('People')) throw new Error('private note sentinel');
-  } });
+  const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
   const table = (rows: string) => `## Relationships\n\n| Person | Role |\n| --- | --- |\n${rows}\n`;
   installation.folders.push('People', 'People/Avery Chen', 'Areas/Support');
@@ -91,15 +98,13 @@ test('People directory and reverse relationships share the configured vault, Per
   assert.match(projectId, /^project-/);
   assert.deepEqual(await call('listPersonRelationships', { ...person, id: taylor }), { relationships: [] });
   await assert.rejects(call('listPersonRelationships', { ...person, id: wrongPath }));
-  // Reverse relationships are answered by GTD, with Obsidian offline.
+  // People are shown from GTD's copy, the same with Obsidian offline.
+  const shown = await Promise.all([call('listPeople', {}), call('resolvePeople', { links: ['People/Avery Chen'] }), call('readPerson', person),
+    call('readPersonPortrait', person), call('listPersonRelationships', person)]);
   installation.offline = true;
-  assert.deepEqual(await call('listPersonRelationships', person), relationships);
-  installation.offline = false;
-  refusePeople = true;
-  await assert.rejects(call('resolvePeople', { links: ['People/Avery Chen'] }), /Could not load People/);
-  const logs = JSON.stringify(host.harness.inspection.logEntries);
-  assert.match(logs, /GTD people_resolve source_unavailable/);
-  assert.doesNotMatch(logs, /private note sentinel|Avery Chen/);
+  assert.deepEqual(await Promise.all([call('listPeople', {}), call('resolvePeople', { links: ['People/Avery Chen'] }), call('readPerson', person),
+    call('readPersonPortrait', person), call('listPersonRelationships', person)]), shown);
+  assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /Avery Chen|private@example/);
 });
 
 test('UI and agent can review candidates or supply an image using the same exact People note boundary', async () => {
@@ -108,21 +113,21 @@ test('UI and agent can review candidates or supply an image using the same exact
   const sentinels = 'provider-api-key-private-sentinel';
   let outcome: 'multiple' | 'none' | 'offline' = 'multiple';
   const contact = { name: 'Avery Chen', organization: 'Example Robotics', email };
-  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture', braveImageKey: sentinels },
-    sdk: { plugins: { async callRpc({ method, input }: any) {
-      if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
-      assert.equal(input.vaultId, person.source);
-      assert.equal(input.path, person.id);
-      assert.equal(input.root, 'Fixture');
-      if (method === 'readPerson') return { hash: version, properties: contact, avatar: null };
-      assert.equal(method, 'savePersonAvatar');
-      changes.push(input);
-      return { operationId: input.operationId, attachmentOperationId: input.attachmentOperationId, outcome: 'saved_locally_pending_sync' };
-    } } } });
+  let avatar: { path: string; mime: string; base64: string; source?: string } | null = null;
   const thumbnail = (id: string) => `https://imgs.search.brave.com/image/${id}`;
   const source = (id: string) => `https://example.org/${id}`;
   const candidate = (id: string, src = thumbnail(id)) => ({ title: 'Avery Chen', url: source(id), thumbnail: { src } });
-  await plugin(host.bb, { avatarFetch: async (input, options) => {
+  const installation = await withAvery((method, input) => {
+    if (method === 'vaultLocations') return { vaults: [{ id: 'vault', name: 'Synthetic', root: '' }], incomplete: false };
+    assert.equal(input.vaultId, person.source);
+    assert.equal(input.root, '');
+    if (method === 'readPerson') return { hash: avatar ? 'c'.repeat(64) : version, properties: contact, avatar };
+    assert.equal(method, 'savePersonAvatar');
+    changes.push(input);
+    avatar = { path: 'People/avatar.png', mime: 'image/png', base64: input.base64, ...(input.source ? { source: input.source } : {}) };
+    return { operationId: input.operationId, attachmentOperationId: input.attachmentOperationId, attachmentPath: avatar.path,
+      outcome: 'saved_locally_pending_sync' };
+  }, { settings: { braveImageKey: sentinels }, dependencies: { avatarFetch: async (input, options) => {
     const url = new URL(input.toString());
     requestLog.push(url);
     assert.equal(options?.redirect, 'error');
@@ -138,7 +143,8 @@ test('UI and agent can review candidates or supply an image using the same exact
       return Response.json({ results: outcome === 'none' ? [] : [candidate('a'), candidate('b'), candidate('skip', 'https://other.example/image')] });
     } else assert.equal(url.hostname, 'imgs.search.brave.com');
     return new Response(Buffer.from(png, 'base64'), { headers: { 'Content-Type': 'image/png' } });
-  } });
+  } } });
+  const host = installation.host;
   try {
     const call = (method: string, input: unknown = person) => host.harness.behavior.callRpc(method, input) as Promise<any>;
     const details = await call('readPerson');
@@ -148,7 +154,7 @@ test('UI and agent can review candidates or supply an image using the same exact
     assert.match(details.href, /^\/plugins\/gtd\/people\//);
     assert.equal(details.obsidianHref, 'obsidian://open?vault=Synthetic&file=People%2FAvery%20Chen.md');
     assert.equal(requestLog.length, 0);
-    await assert.rejects(call('readPerson', { ...person, id: 'Fixture/Other/Avery Chen.md' }));
+    await assert.rejects(call('readPerson', { ...person, id: 'Other/Avery Chen.md' }));
     assert.equal(changes.length, 0);
 
     const tool = async (name: string, input: unknown) => {
@@ -166,6 +172,12 @@ test('UI and agent can review candidates or supply an image using the same exact
       selection: { kind: 'candidate', candidateId: lookup.candidates[2].id } };
     const saved = await call('savePersonAvatar', change);
     assert.equal(saved.outcome, 'saved_locally_pending_sync');
+    // The page shows the saved photo at once, from the copy, with the version the save left the note at.
+    installation.offline = true;
+    const after = await call('readPerson');
+    assert.deepEqual([after.avatar?.base64, after.avatar?.source, after.version], [png, source('b'), 'c'.repeat(64)]);
+    assert.deepEqual(await call('readPersonPortrait'), { mime: 'image/png', base64: png });
+    installation.offline = false;
     assert.equal(changes[0]?.base64, png);
     assert.equal(changes[0]?.source, source('b'));
     assert.equal(requestLog.at(-1)?.href, thumbnail('b'));
@@ -173,7 +185,7 @@ test('UI and agent can review candidates or supply an image using the same exact
 
     outcome = 'none';
     assert.deepEqual(await call('lookupPersonAvatar'), {
-      version, candidates: [], providers: { contacts: 'unsupported', gravatar: 'no_match', brave: 'no_match' },
+      version: 'c'.repeat(64), candidates: [], providers: { contacts: 'unsupported', gravatar: 'no_match', brave: 'no_match' },
     });
     outcome = 'offline';
     const offline = await call('lookupPersonAvatar');
@@ -194,17 +206,14 @@ test('profile portraits precede other providers and only the public bio affiliat
   const queried: string[] = [];
   const reads: string[] = [];
   let sparse = false;
-  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture', braveImageKey: 'fixture' },
-    sdk: { plugins: { async callRpc({ method, input }) {
-      if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
-      assert.equal(method, 'readPerson');
-      const references = !sparse && input && typeof input === 'object' && 'references' in input && input.references
-        ? [profile + '?token=synthetic', wrong, 'https://127.0.0.1/profile'] : undefined;
-      return { hash: version, properties: sparse ? {} : { bio: 'Avery Chen serves on the North Shore & District Arts Council. Private contact: avery@example.test.' },
-        avatar: null, ...(references ? { references } : {}) };
-    } } } });
-  t.after(() => host.harness.lifecycle.dispose());
-  await plugin(host.bb, {
+  const installation = await withAvery((method, input) => {
+    if (method === 'vaultLocations') return { vaults: [{ id: 'vault', name: 'Synthetic', root: '' }], incomplete: false };
+    assert.equal(method, 'readPerson');
+    const references = !sparse && input && typeof input === 'object' && 'references' in input && input.references
+      ? [profile + '?token=synthetic', wrong, 'https://127.0.0.1/profile'] : undefined;
+    return { hash: version, properties: sparse ? {} : { bio: 'Avery Chen serves on the North Shore & District Arts Council. Private contact: avery@example.test.' },
+      avatar: null, ...(references ? { references } : {}) };
+  }, { settings: { braveImageKey: 'fixture' }, dependencies: {
     publicRead: async (url, kind) => {
       reads.push(url.href);
       if (kind === 'image') {
@@ -221,7 +230,9 @@ test('profile portraits precede other providers and only the public bio affiliat
       queried.push(new URL(input.toString()).searchParams.get('q')!);
       throw new Error('private provider detail');
     },
-  });
+  } });
+  const host = installation.host;
+  t.after(() => host.harness.lifecycle.dispose());
   const page = await host.harness.behavior.callRpc('readPerson', person) as any;
   assert.match(page.bio, /North Shore & District Arts Council/);
   assert.equal(page.photoContext, 'North Shore & District Arts Council');
@@ -251,10 +262,8 @@ test('a bio draft uses exact note evidence, only approval writes, and an interve
   let hash = version;
   let evidence: 'draft' | 'insufficient_evidence' | 'unavailable' = 'draft';
   let writes = 0;
-  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Fixture' },
-    sdk: { plugins: { async callRpc({ method, input }: any) {
-      if (method === 'vaultLocations') return { vaults: [{ id: 'one', name: 'Synthetic', root: 'Fixture' }], incomplete: false };
-      assert.equal(input.path, person.id);
+  const installation = await withAvery((method, input) => {
+      if (method === 'vaultLocations') return { vaults: [{ id: 'vault', name: 'Synthetic', root: '' }], incomplete: false };
       if (method === 'readPerson') return { hash, properties: { bio, email: 'private@example.test' }, avatar: null,
         ...(input.references ? { references: [profile] } : {}) };
       assert.equal(method, 'savePersonBio');
@@ -262,14 +271,15 @@ test('a bio draft uses exact note evidence, only approval writes, and an interve
       assert.equal(input.bio, approved);
       writes++;
       bio = input.bio;
+      hash = 'c'.repeat(64);
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
-    } } } });
-  t.after(() => host.harness.lifecycle.dispose());
-  await plugin(host.bb, { researchBio: async seed => {
+    }, { dependencies: { researchBio: async seed => {
     assert.deepEqual(seed, { name: 'Avery Chen', affiliation: 'North Shore Arts Council', references: [profile] });
     if (evidence === 'unavailable') throw new Error('private account response');
     return evidence === 'draft' ? { outcome: 'draft', text: proposed, sources: [{ title: 'Council board', url: profile }] } : { outcome: evidence };
-  } });
+  } } });
+  let host = installation.host;
+  t.after(() => host.harness.lifecycle.dispose());
   const call = (method: string, input: unknown = person) => host.harness.behavior.callRpc(method, input) as Promise<any>;
   const draft = await call('draftPersonBio');
   assert.equal(draft.text, proposed);
@@ -279,6 +289,8 @@ test('a bio draft uses exact note evidence, only approval writes, and an interve
   hash = 'a'.repeat(64);
   const save = { ...person, draftId: draft.draftId, text: approved, operationId: randomUUID() };
   assert.equal((await call('savePersonBio', save)).reason, 'changed');
+  // A save refused because the note changed brings the copy up to the note.
+  assert.equal((await call('readPerson')).version, hash);
   assert.equal((await call('savePersonBio', save)).reason, 'expired');
   assert.equal(writes, 0);
   evidence = 'insufficient_evidence';
@@ -306,5 +318,10 @@ test('a bio draft uses exact note evidence, only approval writes, and an interve
   host.harness.behavior.submitInteraction((await interaction()).id, approved);
   await confirmed;
   assert.equal(writes, 1);
-  assert.equal((await call('readPerson')).bio, approved);
+  // The saved bio shows at once, from the copy, and after a restart with Obsidian offline.
+  installation.offline = true;
+  assert.deepEqual([(await call('readPerson')).bio, (await call('readPerson')).version], [approved, 'c'.repeat(64)]);
+  await installation.restart();
+  host = installation.host;
+  assert.equal((await host.harness.behavior.callRpc('readPerson', person) as any).bio, approved);
 });
