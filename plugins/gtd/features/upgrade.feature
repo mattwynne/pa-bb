@@ -35,3 +35,14 @@ Feature: An existing installation upgrades itself
     Then it lists each such Project with its reason and changes nothing
     When GTD starts on the new version
     Then the import waits listing the same Projects and nothing in the vault changes
+
+  Scenario: An agent's prepared Area change works as before
+    Given an installation that has already imported
+    When an agent prepares and then applies assigning "Fix the gate" to only "Areas/Work.md"
+    Then "Fix the gate" belongs to only "Areas/Work.md"
+
+  Scenario: A Project created at a requested note path can be found by that path
+    Given an installation that has already imported
+    When an agent creates the Project note "Projects/Active/Build a shed.md"
+    Then that path refers to the new Project
+    And after it is renamed, another Project note at that path is refused

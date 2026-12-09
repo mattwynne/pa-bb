@@ -756,7 +756,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     return groups;
   }, [inventory.projects, inventory.areas]);
   const unassignedProjects = projectsByArea.get(undefined) ?? [];
-  const hasUnassigned = inventory.standalone || unassigned || !!unassignedProjects.length;
+  const hasUnassigned = unassigned || !!unassignedProjects.length;
   const creationTarget = area || unassigned ? key(inventory.source, area?.id ?? '') : undefined;
   const inArea = area ? projectsByArea.get(area.id) ?? [] : unassignedProjects;
   const visible = inArea.filter(p => status === 'all' || p.status === status);
@@ -871,7 +871,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
         {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
         <FoldableSection key={`projects:${key(inventory.source, area?.id ?? '')}`} title="Projects" tools={
-          <FilterControls label="Project status" action={(area || inventory.standalone && unassigned) && <button ref={addProject} type="button" className="gtd-row-action"
+          <FilterControls label="Project status" action={(area || inventory.standalone && unassigned && !!unassignedProjects.length) && <button ref={addProject} type="button" className="gtd-row-action"
             aria-label="Add project" title="Add project" disabled={!!busy || !!inventory.error}
             onClick={() => setCreateTarget(creationTarget)}><Icon name="Plus" aria-hidden="true" /></button>}>
             {(Object.keys(projectStatuses) as ProjectFilter[]).map(value => <FilterOption key={value} type="radio" name={statusGroup}

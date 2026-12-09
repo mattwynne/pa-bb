@@ -31,6 +31,14 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 - Rollback to an older binary, multiple vaults, or concurrent users.
 - New rehearsal harnesses, cohorts, fences, shadow imports or cutover manifests.
 
+## Known gaps
+
+Left for a later slice:
+
+- A Project note created directly in Obsidian after the import does not appear in GTD. Create Projects through GTD.
+- The panel does not yet show when Obsidian has not caught up with a Project. `gtd_list_projects` reports `obsidian: "not_updated"` and `gtd catalog status` gives counts.
+- The projector does not re-read a note just before each write, and does not check that an owned row still matches the note's `id`. Nothing observed depends on this; it is listed, not built.
+
 ## Acceptance
 
 [`features/projects.feature`](../../plugins/gtd/features/projects.feature) runs against the application with the in-memory and SQLite stores. [`features/projection.feature`](../../plugins/gtd/features/projection.feature) runs the Obsidian projection over a fake vault boundary. [`features/upgrade.feature`](../../plugins/gtd/features/upgrade.feature) uses a real SQLite file.

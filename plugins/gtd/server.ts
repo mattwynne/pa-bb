@@ -743,12 +743,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return { state: 'unavailable' as const, id, message: 'The Haiku helper is unavailable.' };
     }
   }
-  /** Create a Project in GTD's catalog, optionally with the body for its first Obsidian note. */
-  const createCatalogProject = async (input: { requestId: string; title: string; areaIds: string[]; body?: string }, signal: AbortSignal) => {
+  /** Create a Project in GTD's catalog, optionally with the body for its first note and the path its caller asked for. */
+  const createCatalogProject = async (input: { requestId: string; title: string; areaIds: string[]; body?: string; path?: string },
+    signal: AbortSignal) => {
     signal.throwIfAborted();
     const outcome = catalog!.store.transaction(() => {
+      // A path that already refers to another Project is in use, unless this is a retry of the same request.
+      if (input.path && catalog!.aliasOwner(input.path) && !catalog!.store.request(input.requestId)) return { state: 'exists' } as const;
       const result = projects!.create(input);
+      if (result.state !== 'applied' && result.state !== 'unchanged') return result;
       if (result.state === 'applied' && input.body !== undefined) catalog!.setBody(result.project.id, input.body);
+      // The requested path stays a reference to the new Project, as Inbox Zero's proposed path does.
+      if (input.path) catalog!.alias(input.path, result.project.id);
       return result;
     });
     if (outcome.state === 'exists') return { state: 'exists' } as const;
@@ -793,7 +799,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       if (local) {
         const name = posix.basename(input.id, '.md');
         if (input.source !== local.source || !input.id.endsWith('.md') || !projectName.safeParse(name).success) return { state: 'blocked' } as const;
-        return await createCatalogProject({ requestId: input.operationId, title: name, areaIds: [], body: input.text }, signal);
+        return await createCatalogProject({ requestId: input.operationId, title: name, areaIds: [], body: input.text, path: input.id }, signal);
       }
       const selection = await configured('projectsFolder', true);
       if (cohort?.route({ ...input, kind: 'project' }, 'legacy-write') === 'fenced') return { state: 'blocked' } as const;
@@ -1602,16 +1608,19 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   // A prepared status change is a request ID. Applying it runs the normal status command.
   const prepareCatalogStatus = (input: z.infer<typeof prepareInput>, record = true) => {
     const bound = localProject(input);
-    if (!bound || !input.status || input.status === 'deferred') return { state: 'blocked' };
+    const areaIds = input.areaPaths ?? (input.areaPath === undefined ? undefined : input.areaPath ? [input.areaPath] : []);
+    if (!bound || input.status === 'deferred' || !input.status && !areaIds) return { state: 'blocked' };
     if (!record) return { state: 'prepared' };
     const planId = randomUUID();
-    catalog!.prepare(planId, bound.project.id, input.status);
+    catalog!.prepare(planId, bound.project.id, input.status ? { status: input.status } : { areaIds: areaIds! });
     return { state: 'prepared', planId };
   };
   const applyCatalogStatus = (planId: string) => {
     const prepared = catalog!.prepared(planId);
     if (!prepared) return;
-    return { state: projects!.setStatus({ requestId: planId, id: prepared.projectId, status: prepared.status }).state, planId };
+    const command = { requestId: planId, id: prepared.projectId };
+    return { state: ('status' in prepared ? projects!.setStatus({ ...command, status: prepared.status })
+      : projects!.assign({ ...command, areaIds: prepared.areaIds })).state, planId };
   };
   const checkCatalogStatus = (planId: string) =>
     catalog!.prepared(planId) && { state: catalog!.store.request(planId)?.outcome.state ?? 'prepared', planId };

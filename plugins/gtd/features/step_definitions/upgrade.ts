@@ -200,3 +200,31 @@ Then('the import waits listing the same Projects and nothing in the vault change
   assert.deepEqual(this.installation.writes, []);
   assert.equal(JSON.stringify([...this.installation.notes].sort()), this.ids.get('vault'));
 });
+
+When('an agent prepares and then applies assigning {string} to only {string}', async function (this: UpgradeWorld, title: string, area: string) {
+  const { id } = this.expected.find(project => project.title === title)!;
+  const prepared = await this.installation.tool('gtd_prepare_project_change',
+    { source: 'vault', id, areaPaths: [area], expectedHash: '0'.repeat(64) });
+  assert.equal(prepared.state, 'prepared', JSON.stringify(prepared));
+  const applied = await this.installation.tool('gtd_apply_project_change', { planId: prepared.planId });
+  assert.equal(applied.state, 'applied', JSON.stringify(applied));
+});
+Then('{string} belongs to only {string}', async function (this: UpgradeWorld, title: string, area: string) {
+  assert.deepEqual((await listed(this)).find(project => project.title === title)?.areaIds, [area]);
+});
+When('an agent creates the Project note {string}', async function (this: UpgradeWorld, path: string) {
+  this.status = await this.installation.tool('gtd_create_project_note',
+    { source: 'vault', id: path, text: '## Notes\n\nSynthetic.\n', operationId: randomUUID() });
+  assert.equal(this.status.state, 'created', JSON.stringify(this.status));
+  this.ids.set('path', path);
+});
+Then('that path refers to the new Project', async function (this: UpgradeWorld) {
+  assert.equal(await this.installation.rpcCall('resolveProjectReference', { source: 'vault', id: this.ids.get('path') }), this.status.id);
+});
+Then('after it is renamed, another Project note at that path is refused', async function (this: UpgradeWorld) {
+  const renamed = await this.installation.tool('gtd_change_project', { source: 'vault', id: this.status.id, name: 'Build a barn' });
+  assert.equal(renamed.state, 'applied', JSON.stringify(renamed));
+  const again = await this.installation.tool('gtd_create_project_note',
+    { source: 'vault', id: this.ids.get('path'), text: '', operationId: randomUUID() });
+  assert.equal(again.state, 'exists', JSON.stringify(again));
+});

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../../server.ts';
 
+// The synthetic installation has no model, so the emoji helper is unavailable.
+const load = (bb: Parameters<typeof plugin>[0]) => plugin(bb, { chooseEmoji: async () => { throw new Error('No model'); } });
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const props = (text: string) => {
   const front = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] ?? '';
@@ -38,7 +40,7 @@ export class Installation {
   /** Runs before each note read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
   host = this.start();
-  ready = plugin(this.host.bb);
+  ready = load(this.host.bb);
 
   private start() {
     const vault = this;
@@ -54,7 +56,7 @@ export class Installation {
       plugins: { callRpc: async ({ method, input }: { method: string; input: any }) => vault.rpc(method, input) },
     } as never });
   }
-  async restart() { this.host = await this.host.harness.lifecycle.reload(plugin); }
+  async restart() { this.host = await this.host.harness.lifecycle.reload(load); }
 
   private async rpc(method: string, input: any): Promise<unknown> {
     const fingerprint = sha('synthetic vault');
