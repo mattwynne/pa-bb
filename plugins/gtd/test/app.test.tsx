@@ -366,6 +366,9 @@ function catalogSetup(destination: Destination, waiting?: object) {
         { id: 'area-3', title: 'Workshop', notePath: 'Areas/Workshop/' }] },
     },
     resolveAreaReference: async (input: unknown) => (input as { id: string }).id === 'Areas/Learning.md' ? 'area-1' : null,
+    readRelationships: async (input: unknown) => ({ state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People',
+      relationships: (input as { id: string }).id === 'area-1' ? [{ person: 'People/Jo Example.md', name: 'Jo Example', role: 'Coordinator' }] : [] }),
+    readPersonPortrait: async () => null,
     readAreaMailStatus: async () => [],
     readAreaStandard: async () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
     readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, text: 'Check the supplies', status: 'todo', complete: false }] }),
@@ -390,6 +393,17 @@ test('a link to a path an Area had opens that Area with its Actions', async () =
   const unknown = catalogSetup(recordDestination('areas', 'one', 'Areas/Gone.md'));
   expect(await unknown.findByText(/This Area is unavailable/)).toBeTruthy();
   unknown.lifecycle.unmount();
+});
+
+test('an Area with a note shows its relationships; an Area that is only a folder needs a note for them', async () => {
+  const slot = catalogSetup(recordDestination('areas', 'one', 'area-1'));
+  const relationships = await slot.findByRole('region', { name: 'Relationships' });
+  expect(await within(relationships).findByText('Coordinator')).toBeTruthy();
+  expect(within(relationships).queryByText(/needs an Obsidian note/)).toBeNull();
+  slot.lifecycle.unmount();
+  const folder = catalogSetup(recordDestination('areas', 'one', 'area-3'));
+  expect(await within(await folder.findByRole('region', { name: 'Relationships' })).findByText(/needs an Obsidian note/)).toBeTruthy();
+  folder.lifecycle.unmount();
 });
 
 test('an Area that is only a folder offers to add a note for its standard and shows its Actions', async () => {

@@ -899,7 +899,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         {area && <AreaStandard key={`standard:${key(inventory.source, area.id)}`} source={inventory.source} id={area.id} hasNote={!!area.notePath?.endsWith('.md')} />}
         {area && <NoteActions key={`actions:${key(inventory.source, area.id)}`} standalone={inventory.standalone} kind="area" source={inventory.source} id={area.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
-        {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
+        {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} hasNote={!!area.notePath?.endsWith('.md')} />}
         <FoldableSection key={`projects:${key(inventory.source, area?.id ?? '')}`} title="Projects" tools={
           <FilterControls label="Project status" action={(area || inventory.standalone && unassigned && !!unassignedProjects.length) && <button ref={addProject} type="button" className="gtd-row-action"
             aria-label="Add project" title="Add project" disabled={!!busy || !!inventory.error}
@@ -931,7 +931,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       {project && <div className="gtd-detail-sections" key={key(inventory.source, project.id)}>
         <NoteActions standalone={inventory.standalone} kind="project" source={inventory.source} id={project.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(project, 'project', action)} refreshProjects={() => refreshInventory(true)} />
-        <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} />
+        <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} hasNote />
         <ProjectCorrespondence key={JSON.stringify([inventory.source, project.id])} source={inventory.source} id={project.id} revision={inventory.revision} />
         <LinkedThreads kind="project" id={project.id} source={inventory.source} action={newThreadAction(project, 'project')} />
       </div>}

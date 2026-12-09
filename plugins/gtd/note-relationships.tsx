@@ -7,15 +7,13 @@ import { FoldableSection } from './foldable-section.tsx';
 
 type Snapshot = z.output<typeof rpcContract.readRelationships.output>;
 
-export function NoteRelationships({ kind, source, id, revision }: z.output<typeof rpcContract.readRelationships.input> & {
-  revision: number;
+export function NoteRelationships({ kind, source, id, revision, hasNote }: z.output<typeof rpcContract.readRelationships.input> & {
+  revision: number; hasNote: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
   const [result, setResult] = useState<Snapshot | 'error'>();
-  // A Project always has a note. A folder-only Area has none.
-  const hasNote = kind === 'project' || id.endsWith('.md');
 
   useEffect(() => {
     if (!hasNote) return;
