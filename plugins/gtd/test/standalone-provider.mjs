@@ -46,6 +46,11 @@ export default function fixture(bb) {
     const result = { vaultId, path, destination, operationId, outcome: 'moved_locally_pending_sync',
       ...(expectedHash && { localExpectedHash: expectedHash }) };
     if (kind === 'folder' && await present(join(root, 'hold-folder'))) throw new Error('synthetic private folder dispatch failure');
+    if (kind === 'note' && await present(join(root, 'refuse-note'))) {
+      const refused = { ...result, outcome: 'not_moved' };
+      await record(operationId, refused);
+      return refused;
+    }
     if (await present(join(vault, destination)) ||
         expectedHash && (await note(path))?.hash !== expectedHash) return { ...result, outcome: 'not_moved' };
     await rename(join(vault, path), join(vault, destination));
@@ -96,6 +101,8 @@ export default function fixture(bb) {
       return result;
     },
     async gtdExplicitMove({ path, operationId }) {
+      const lookup = join(root, 'origin-lookup.json');
+      if (!operationId && await present(lookup)) operationId = JSON.parse(await readFile(lookup, 'utf8'))[path];
       if (!operationId) return null;
       const result = await receipt(operationId);
       return result?.path === path && result.explicit ? result.explicit : null;

@@ -52,6 +52,13 @@ export function standaloneStore(db: Db) {
       plan_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, path TEXT NOT NULL, outcome TEXT NOT NULL
     ) STRICT;
   `);
+  db.transaction(() => {
+    const columns = db.prepare<[], { name: string }>('PRAGMA table_info(gtd_standalone_move_outcomes)').all();
+    for (const name of ['source', 'owner', 'destination']) {
+      if (!columns.some(column => column.name === name))
+        db.exec(`ALTER TABLE gtd_standalone_move_outcomes ADD COLUMN ${name} TEXT`);
+    }
+  }).immediate();
   const catalog = () => db.prepare<[], { scope: string; revision: string }>(
     'SELECT scope, revision FROM gtd_standalone_catalog WHERE slot = 1').get();
   const scope = (): StandaloneScope | undefined => {
@@ -112,39 +119,79 @@ export function standaloneStore(db: Db) {
   const deliveryFor = (id: string) => db.prepare<[string], Delivery>(`
     SELECT project_id AS projectId, status, plan_id AS planId, state FROM gtd_standalone_delivery WHERE project_id = ?
   `).get(id);
-  const command = db.transaction((request: StatusRequest, physical?: { from: string; to: string }) => {
+  const moveEvidence = (planId: string) => db.prepare<[string], { state: 'links_verified' | 'move_not_verified';
+    projectId: string; source: string | null; owner: string | null; destination: string | null }>(`
+    SELECT outcome AS state, project_id AS projectId, source, owner, destination
+    FROM gtd_standalone_move_outcomes WHERE plan_id = ?
+  `).get(planId);
+  function recordMoveOutcome(row: ProjectRecord, planId: string, destination: string, confirmed: boolean) {
+    db.prepare(`INSERT INTO gtd_standalone_move_outcomes (plan_id, project_id, path, outcome, source, owner, destination)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(planId, row.project.id, confirmed ? destination : row.path,
+        confirmed ? 'links_verified' : 'move_not_verified', scope()!.source, row.path, destination);
+  }
+  const recordStatus = db.prepare('INSERT INTO gtd_standalone_status_requests VALUES (?, ?, ?, ?, ?, ?)');
+  const command = db.transaction((request: StatusRequest & { origin: 'gtd' }) => {
     const prior = statusRequest(request.requestId);
     if (prior) {
       if (prior.projectId !== request.projectId || prior.status !== request.status || prior.origin !== request.origin) return { state: 'blocked' } as const;
       return { state: prior.outcome, id: prior.projectId, status: prior.status, revision: prior.revision, requestId: prior.requestId } as const;
     }
     const row = byId(request.projectId);
-    if (!row || request.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done' ||
-        (request.origin === 'obsidian') !== !!physical ||
-        physical && (row.path !== physical.from || deliveryFor(row.project.id) || !destinationAllowed(row.project.id, physical.to)))
+    if (!row || request.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done')
       return { state: 'blocked' } as const;
     const changed = row.project.status !== request.status;
-    const revision = row.revision + Number(changed || !!physical);
+    const revision = row.revision + Number(changed);
     const outcome = changed ? 'committed' : 'unchanged';
-    if (changed || physical) {
+    if (changed) {
       const { status } = changeProject({ title: row.project.title, status: row.project.status, areaIds: [], deferUntil: null },
         { kind: 'move', status: request.status });
       const project = { ...row.project, status };
-      db.prepare('UPDATE gtd_standalone_projects SET project = ?, path = ?, revision = ? WHERE id = ?')
-        .run(JSON.stringify(project), physical?.to ?? row.path, revision, row.project.id);
-      if (physical) rememberPath(row.project.id, physical.to);
+      db.prepare('UPDATE gtd_standalone_projects SET project = ?, revision = ? WHERE id = ?')
+        .run(JSON.stringify(project), revision, row.project.id);
       // An in-flight plan remains attached to its original target. Its
       // receipt only changes physical location. Settlement compares that
       // location to the latest status and queues the remaining move.
-      else db.prepare('INSERT OR IGNORE INTO gtd_standalone_delivery VALUES (?, ?, NULL, ?)').run(row.project.id, status, 'pending');
+      db.prepare('INSERT OR IGNORE INTO gtd_standalone_delivery VALUES (?, ?, NULL, ?)').run(row.project.id, status, 'pending');
     }
-    db.prepare('INSERT INTO gtd_standalone_status_requests VALUES (?, ?, ?, ?, ?, ?)')
-      .run(request.requestId, row.project.id, request.status, request.origin, revision, outcome);
+    recordStatus.run(request.requestId, row.project.id, request.status, request.origin, revision, outcome);
     return { state: outcome, id: row.project.id, status: request.status, revision, requestId: request.requestId } as const;
   }).immediate;
 
+  const acceptMove = db.transaction((request: StatusRequest & { origin: 'obsidian' }, from: string, to: string,
+    retirePlan: (planId: string) => string | undefined, updateBinding: (planId?: string) => void) => {
+    const prior = statusRequest(request.requestId);
+    if (prior) return prior.projectId === request.projectId && prior.origin === request.origin && prior.status === request.status
+      ? { state: 'already_recorded', status: prior.status } as const : { state: 'blocked' } as const;
+    const row = byId(request.projectId);
+    if (!row || row.path !== from || !destinationAllowed(request.projectId, to) ||
+        request.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done')
+      return { state: 'blocked' } as const;
+    const work = deliveryFor(request.projectId);
+    if (work?.planId && moveEvidence(work.planId)?.state !== 'move_not_verified') {
+      const destination = retirePlan(work.planId);
+      if (!destination) return { state: 'held' } as const;
+      recordMoveOutcome(row, work.planId, destination, false);
+    }
+    // An outbound intent owns the logical status. This observation can still
+    // supply the physical location needed to deliver the outstanding intent.
+    const status = work ? row.project.status : request.status;
+    const outcome = status === row.project.status ? 'unchanged' : 'committed';
+    const revision = row.revision + 1;
+    rememberPath(request.projectId, to);
+    db.prepare('UPDATE gtd_standalone_projects SET project = ?, path = ?, revision = ? WHERE id = ?')
+      .run(JSON.stringify({ ...row.project, status }), to, revision, request.projectId);
+    if (work && status === request.status)
+      db.prepare('DELETE FROM gtd_standalone_delivery WHERE project_id = ?').run(request.projectId);
+    else if (work)
+      db.prepare("UPDATE gtd_standalone_delivery SET status = ?, plan_id = NULL, state = 'pending' WHERE project_id = ?")
+        .run(status, request.projectId);
+    recordStatus.run(request.requestId, request.projectId, request.status, request.origin, revision, outcome);
+    updateBinding(work?.planId ?? undefined);
+    return { state: outcome, id: request.projectId, status, revision, requestId: request.requestId } as const;
+  }).immediate;
+
   return {
-    scope, catalog, records, backend, resolve, byId, byGeneration, command, statusRequest, revision, deliveryFor,
+    scope, catalog, records, backend, resolve, byId, byGeneration, command, acceptMove, statusRequest, revision, deliveryFor,
     imported: (generation: string) => byGeneration(generation) !== undefined,
     touchProject(generation: string) {
       db.prepare('UPDATE gtd_standalone_projects SET revision = revision + 1 WHERE generation = ?').run(generation);
@@ -162,31 +209,32 @@ export function standaloneStore(db: Db) {
     deliveries: () => db.prepare<[], Delivery>(`
       SELECT project_id AS projectId, status, plan_id AS planId, state FROM gtd_standalone_delivery ORDER BY rowid
     `).all(),
-    attachPlan(id: string, path: string, destination: string, status: LifecycleStatus, planId: string) {
+    attachPlan(id: string, path: string, destination: string, status: LifecycleStatus, planId: string, replacing: string | null = null) {
       const row = byId(id);
       if (!row || row.path !== path || row.project.status !== status || alias(path) !== id || !destinationAllowed(id, destination) ||
-          db.prepare("UPDATE gtd_standalone_delivery SET plan_id = ?, status = ?, state = 'pending' WHERE project_id = ? AND plan_id IS NULL")
-            .run(planId, status, id).changes !== 1) throw new Error('Project move superseded');
+          replacing && moveEvidence(replacing)?.state !== 'move_not_verified' ||
+          db.prepare("UPDATE gtd_standalone_delivery SET plan_id = ?, status = ?, state = 'pending' WHERE project_id = ? AND plan_id IS ?")
+            .run(planId, status, id, replacing).changes !== 1) throw new Error('Project move superseded');
     },
     ownsPlan: (planId: string) => !!db.prepare('SELECT 1 FROM gtd_standalone_delivery WHERE plan_id = ?').get(planId),
+    moveEvidence,
     moveOutcome(planId: string) {
-      const row = db.prepare<[string], { outcome: 'links_verified' | 'move_not_verified' }>(
-        'SELECT outcome FROM gtd_standalone_move_outcomes WHERE plan_id = ?').get(planId);
-      if (row) return { state: row.outcome, operationId: planId,
-        moveOutcome: row.outcome === 'links_verified' ? 'moved_locally_pending_sync' as const : 'not_moved' as const };
+      const row = moveEvidence(planId);
+      if (row) return { state: row.state, operationId: planId,
+        moveOutcome: row.state === 'links_verified' ? 'moved_locally_pending_sync' as const : 'not_moved' as const };
     },
     holdDelivery(id: string) {
       return db.prepare("UPDATE gtd_standalone_delivery SET state = 'needs_attention' WHERE project_id = ? AND state <> 'needs_attention'").run(id).changes > 0;
     },
-    settlePlan(generation: string, planId: string, path: string, confirmed: boolean, companion: boolean) {
+    settlePlan(generation: string, planId: string, destination: string, confirmed: boolean, companion: boolean) {
       const row = byGeneration(generation);
       if (!row) return;
       const work = deliveryFor(row.project.id);
       if (work?.planId !== planId) throw new Error('Unrelated Project move');
-      db.prepare('INSERT INTO gtd_standalone_move_outcomes VALUES (?, ?, ?, ?)')
-        .run(planId, row.project.id, path, confirmed ? 'links_verified' : 'move_not_verified');
+      const path = confirmed ? destination : row.path;
+      recordMoveOutcome(row, planId, destination, confirmed);
       if (!confirmed) {
-        db.prepare("UPDATE gtd_standalone_delivery SET plan_id = NULL, state = 'needs_attention' WHERE plan_id = ?").run(planId);
+        db.prepare("UPDATE gtd_standalone_delivery SET state = 'needs_attention' WHERE plan_id = ?").run(planId);
         return;
       }
       rememberPath(row.project.id, path);
@@ -194,10 +242,10 @@ export function standaloneStore(db: Db) {
       if (row.project.status === work.status) db.prepare('DELETE FROM gtd_standalone_delivery WHERE plan_id = ?').run(planId);
       else db.prepare("UPDATE gtd_standalone_delivery SET plan_id = NULL, state = 'pending' WHERE plan_id = ?").run(planId);
     },
-    alreadyAtStatus(id: string, status: LifecycleStatus, path: string) {
+    alreadyAtStatus(id: string, status: LifecycleStatus, path: string, replacing: string | null = null) {
       const row = byId(id);
-      if (row?.path === path && row.project.status === status)
-        db.prepare('DELETE FROM gtd_standalone_delivery WHERE project_id = ? AND plan_id IS NULL').run(id);
+      if (row?.path === path && row.project.status === status && (!replacing || moveEvidence(replacing)?.state === 'move_not_verified'))
+        db.prepare('DELETE FROM gtd_standalone_delivery WHERE project_id = ? AND plan_id IS ?').run(id, replacing);
     },
   };
 }

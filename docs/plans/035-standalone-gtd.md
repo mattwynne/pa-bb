@@ -57,15 +57,29 @@ Obsidian adapter tries the remaining delivery from the last confirmed path.
 It retains the original note and companion operation IDs during interruption.
 A matching late receipt updates delivery evidence. If the desired status
 has changed, the next delivery starts from the confirmed destination.
+The stable Project ID and its established path aliases continue to resolve
+BB thread links after either kind of move.
 `gtd_check_project_change` accepts the request ID or the adapter plan ID.
-`bb gtd standalone sync` checks pending delivery in a rehearsal.
+A definitive Obsidian refusal keeps its plan ID and pauses retries for that
+status. After addressing the cause, use `gtd_check_project_change` with the
+refused plan ID and `finishLinks: true` to recheck the current path and TODOs.
+GTD prepares a fresh move only if delivery is still needed. The old refusal
+remains readable. `bb gtd standalone sync` checks pending delivery in a
+rehearsal.
 
 For a deliberate move in Obsidian, use its checked Desktop move tool with
 `gtdStatusChange: true`, an exact operation ID, and the note's complete
 pre-move hash. Use the same intent option for a companion folder move.
 Obsidian records the explicit origin and notifies GTD. GTD rechecks the live
 receipt, exact imported identity, source and destination, and any competing
-work before it enters the normal status command. Use
+work before it records the move. A proof that has already been recorded
+leaves both Project path records unchanged, including when the audit
+discovers it without an operation ID. When a fresh proof moves the note
+before GTD has dispatched its own move, GTD checks and records the physical
+location, preserves the latest committed GTD status, and queues only the
+remaining projection. Ordinary local TODO edits follow the Project if
+the destination still matches the saved TODO baseline. Uncertain saves
+and save-gated work hold the rebind. Use
 `gtd_accept_obsidian_project_move` with the exact operation IDs to check an
 unsettled notification. The provider checks for later recorded moves touching
 either endpoint and requires the same destination file version it captured at
@@ -76,6 +90,14 @@ invalidates the old proof when the local filesystem reports the changed
 file version. The rehearsal covers direct renames of the landing note.
 There is no event-history guarantee for arbitrary external vault changes or
 filesystems that cannot supply a usable move witness.
+
+An edit or an Obsidian link rewrite can change the note's version before
+intake. A companion folder change can also invalidate its witness. GTD
+holds these moves. The original operation ID cannot be retagged. Where
+the note and any companion can be safely restored to their verified source
+paths, check their identity, contents and pending work before making a
+fresh explicit move with new IDs. Keep ambiguous states held for inspection.
+The Desktop rehearsal does not cover link rewrites within the landing note.
 
 Inbox Zero can resolve a previously recorded Project path to the imported ID.
 A save-gated approval waits for its confirmed Obsidian save even while the task
@@ -98,7 +120,15 @@ locally while the adapter has work to deliver.
   original location. Reopen committed before the receipt arrived. Restart
   resumed the original companion step and then returned both paths to Active.
   A duplicate identity held manual intake and replay of the accepted move
-  produced one status command.
+  produced one status command. The audit also received an old origin without
+  an operation ID and kept both path bindings usable. It reconciled competing
+  physical and GTD moves while retaining a local TODO edit, and cleared the
+  delivery when the physical and GTD targets matched. A definitive refusal
+  produced no new receipt across repeated syncs, then recovered through an
+  explicit check of the refused plan. Agent checks rejected mismatched
+  receipts and a success receipt supplied for the refused plan. An
+  uncertain save-gated approval held a subsequent rebind with its
+  original save operation intact.
 - A separate managed Obsidian Desktop test used checked note and companion
   moves, a delayed Done receipt, and actual Inbox Zero review execution with
   synthetic mail. It also withheld the explicit move notification across a
@@ -119,5 +149,11 @@ PA_GTD_TEST_NATIVE=1 node --import tsx --test test/standalone-native.test.js
 The native check also needs the Obsidian and Inbox Zero plugin dependencies
 and managed Desktop support. The import holds catalogs with ambiguous IDs,
 unsettled writes, or unsupported TODO sections. A live migration must first
-establish eligibility and review recovery for its actual data. Opening the
-upgraded store with the Plan 033 binary is outside the rehearsal.
+establish eligibility and review recovery for its actual data. Before a
+cutover, rehearse restoring consistent copies of the GTD and Obsidian BB
+stores and matching vault state with compatible builds. The Plan 033
+GTD binary has no verified rollback path for an imported catalog. The
+earlier Obsidian binary rejects the new explicit-move witness in stored
+receipts, so rolling back binaries in place after these writes would break
+receipt reads. This rehearsal retains the original copy and verifies the
+forward upgrade only.

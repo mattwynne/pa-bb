@@ -138,6 +138,13 @@ class ChangeError extends Error {}
 const refuse = (message: string): never => {
   throw new ChangeError(message);
 };
+export function checkSuppliedMoveReceipt(receipt: z.infer<typeof checkInput>['receipt'], move?: {
+  operationId: string; source: string | null; owner: string | null; destination?: string | null; refused?: boolean;
+}) {
+  if (receipt && (!move || move.refused || receipt.operationId !== move.operationId || receipt.vaultId !== move.source ||
+      receipt.path !== move.owner || receipt.destination !== move.destination))
+    refuse('The receipt does not match this project plan.');
+}
 export function safeChangeError(e: unknown) {
   return e instanceof ChangeError
     ? e.message
@@ -210,10 +217,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     const row = db.prepare<[string], { evidence: string }>('SELECT evidence FROM gtd_imported_move_outcomes WHERE id = ?').get(input.planId);
     if (!row) return;
     const { source, ...outcome } = JSON.parse(row.evidence) as HistoricalMoveOutcome;
-    const receipt = input.receipt;
-    if (receipt && (receipt.operationId !== outcome.operationId || receipt.vaultId !== source ||
-        receipt.path !== outcome.owner || receipt.destination !== outcome.destination || outcome.state !== 'links_verified'))
-      refuse('The receipt does not match this project plan.');
+    checkSuppliedMoveReceipt(input.receipt, { ...outcome, source, refused: outcome.state !== 'links_verified' });
     return outcome;
   }
 
@@ -374,11 +378,13 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         p.relativeAreaDeclaration = declaration;
       if (e.entries.has(destinationStem) || e.entries.has(destinationStem + '.md'))
         refuse('Destination note or support folder already exists.');
-      const refs = await readThreadReferences(bb.sdk, s.source, signal, false);
-      if (refs.warnings.length || refs.refs.some((r) => r.id === p.destination))
-        refuse('Thread coverage is incomplete or destination already has references.');
-      p.threads = refs.refs.filter((r) => r.id === item.id).map((r) => r.threadId);
-      if (!fromPanel && p.threads.length > 20) refuse('More than 20 linked conversations; manual review required.');
+      if (!standalone) {
+        const refs = await readThreadReferences(bb.sdk, s.source, signal, false);
+        if (refs.warnings.length || refs.refs.some((r) => r.id === p.destination))
+          refuse('Thread coverage is incomplete or destination already has references.');
+        p.threads = refs.refs.filter((r) => r.id === item.id).map((r) => r.threadId);
+        if (!fromPanel && p.threads.length > 20) refuse('More than 20 linked conversations; manual review required.');
+      }
       if (p.project === 'paired') p.folderOperation = operationId(now);
       await production?.reviewMove(p.source, p.owner, p.destination, p.project === 'paired', p.expectedHash, signal)
         .catch(() => refuse('GTD could not verify settled TODOs and the exact project destination. Check ownership status and any pending delivery.'));
@@ -555,8 +561,12 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     active.add(input.planId);
     try {
       const { plan: p, ...row } = storedPlan(input.planId, recovering);
-      if (p.standalone && p.settled) return { state: p.noteRefused ? 'move_not_verified' : 'links_verified',
-        operationId: input.planId, moveOutcome: p.noteRefused ? 'not_moved' as const : 'moved_locally_pending_sync' as const };
+      if (p.standalone && p.settled) {
+        checkSuppliedMoveReceipt(input.receipt, { operationId: input.planId, source: p.source, owner: p.owner,
+          destination: p.destination, refused: p.noteRefused });
+        return { state: p.noteRefused ? 'move_not_verified' : 'links_verified',
+          operationId: input.planId, moveOutcome: p.noteRefused ? 'not_moved' as const : 'moved_locally_pending_sync' as const };
+      }
       await unchanged(p.config);
       const s = await scope();
       if (!p.destination) {
@@ -583,9 +593,14 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         p, p.folderOperation, p.owner.slice(0, -3), p.destination.slice(0, -3), signal,
       ) : undefined;
       const moveOutcome = outcomeFor(receipt) ?? (p.noteRefused ? 'not_moved' : null);
+      if (p.standalone && moveOutcome === 'not_moved') checkSuppliedMoveReceipt(input.receipt);
       const settleOwned = async (moved: boolean) => {
         try {
-          await owned!.settle(moved, () => { p.settled = true; recordPlan(input.planId, p); });
+          await owned!.settle(moved, () => {
+            if (!moved && p.standalone) p.noteRefused = true;
+            p.settled = true;
+            recordPlan(input.planId, p);
+          });
           return true;
         } catch {
           bb.log.warn('GTD project_move ownership_settlement_held');
@@ -627,10 +642,12 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
         moveOutcome: moveOutcome,
         action: 'Inspect the Obsidian move receipt and check the project inventory. For a partial or uncertain operation, do not replay.',
       };
-      const refs = await readThreadReferences(bb.sdk, s.source, signal, false);
+      // Standalone settlement binds the destination as an alias of the same
+      // Project. Existing stable IDs and established path aliases stay valid.
+      const refs = p.standalone ? { refs: [], warnings: [] } : await readThreadReferences(bb.sdk, s.source, signal, false);
       if (refs.warnings.length) refuse('Thread coverage incomplete.');
       await unchanged(s.config);
-      const ids = new Set(p.threads);
+      const ids = new Set(p.standalone ? [] : p.threads);
       const before = refs.refs.filter((r) => r.id === p.id);
       const after = refs.refs.filter((r) => r.id === destinationId);
       if (before.length + after.length !== ids.size || [...before, ...after].some((r) => !ids.has(r.threadId)))
@@ -774,6 +791,19 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     if (p?.standalone && p.destination && (p.status === 'active' || p.status === 'done'))
       return { source: p.source, from: p.owner, to: p.destination, status: p.status as 'active' | 'done', settled: !!p.settled,
         refused: !!p.noteRefused, expectedHash: p.expectedHash, reviewProof: p.reviewProof };
+  }
+
+  function retireUndispatchedStatus(planId: string, source: string, path: string, generation?: string, checkOnly = false) {
+    if (active.has(planId) || !catalog?.ownsPlan(planId)) return;
+    const row = db.prepare<[string], { plan: string; move_op: string | null; attempted: string }>(
+      'SELECT plan, move_op, attempted FROM project_change_plans WHERE id = ?').get(planId);
+    if (!row || row.move_op || row.attempted !== '[]') return;
+    const plan = JSON.parse(row.plan) as Plan;
+    if (!plan.standalone || !plan.destination || plan.settled || plan.source !== source || plan.owner !== path ||
+        plan.ownedGeneration !== generation || plan.noteAttempted || plan.noteRefused || plan.folderAttempted || plan.areaOperation)
+      return;
+    if (!checkOnly) recordPlan(planId, { ...plan, settled: true, noteRefused: true });
+    return plan.destination;
   }
 
   async function change(input: z.infer<typeof changeInput>, signal: AbortSignal) {
@@ -1197,5 +1227,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     for (const [stage, { count, operations }] of failures)
       bb.log.warn(`GTD reactivation ${stage} count=${count}${operations.length ? ` move_operations=${operations.join(',')}` : ''}`);
   }
-  return { browse, prepare, prepareStandaloneStatus, standalonePlan, retainHistoricalMoves, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate, archiveConversations };
+  return { browse, prepare, prepareStandaloneStatus, standalonePlan, retireUndispatchedStatus,
+    retainHistoricalMoves, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate, archiveConversations };
 }

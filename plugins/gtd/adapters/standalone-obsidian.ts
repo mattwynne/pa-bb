@@ -1,5 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { projectChanges } from '../core/project-changes.ts';
+import type { z } from 'zod';
+import { checkSuppliedMoveReceipt, type checkInput, type projectChanges } from '../core/project-changes.ts';
 import type { projectActionOwnership } from './project-action-ownership.ts';
 import type { LifecycleStatus, ProjectRef, StandaloneStore } from './standalone-sqlite.ts';
 
@@ -10,8 +11,8 @@ export function standaloneObsidian(bb: BbPluginApi, store: StandaloneStore, acti
   const db = bb.storage.database();
   let running: Promise<void> | undefined;
   let offset = 0;
-  function sync(signal: AbortSignal, projectId?: string) {
-    if (running) return running;
+  function sync(signal: AbortSignal, projectId?: string, retryPlanId?: string): Promise<void> {
+    if (running) return retryPlanId ? running.then(() => sync(signal, projectId, retryPlanId)) : running;
     running = (async () => {
       const scope = store.scope();
       if (!scope) return;
@@ -20,29 +21,41 @@ export function standaloneObsidian(bb: BbPluginApi, store: StandaloneStore, acti
       if (!projectId) offset = offset + page.length < work.length ? offset + page.length : 0;
       for (const { projectId } of page) {
         if (signal.aborted) break;
-        const row = store.byId(projectId);
+        const before = store.byId(projectId);
         const pending = store.deliveryFor(projectId);
-        if (!row || !pending) continue;
+        if (!before || !pending || retryPlanId && pending.planId !== retryPlanId) continue;
+        const refused = !!pending.planId && store.moveEvidence(pending.planId)?.state === 'move_not_verified';
+        if (refused && !retryPlanId && pending.status === before.project.status) continue;
         const ownerSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
         try {
-          let planId = pending.planId;
-          if (!planId) {
+          let planId = refused ? null : pending.planId;
+          if (planId === null) {
+            let todo = await actions.sync(before.path, scope.source, 0, ownerSignal);
+            const moved = store.byId(projectId);
+            if (moved && moved.path !== before.path && store.deliveryFor(projectId))
+              todo = await actions.sync(moved.path, scope.source, 0, ownerSignal);
+            const row = store.byId(projectId);
+            const latest = store.deliveryFor(projectId);
+            if (!row || !latest) continue;
+            const replacing = refused && latest.planId === pending.planId ? pending.planId : null;
+            if (latest.planId !== replacing) continue;
             const status = row.project.status;
             if (status !== 'active' && status !== 'done') continue;
-            const todo = await actions.sync(row.path, scope.source, 0, ownerSignal);
-            if (todo.state !== 'owned') throw new Error('TODO delivery needs attention');
+            if (todo.state !== 'owned' || todo.path !== row.path) throw new Error('TODO delivery needs attention');
             const plan = await changes.prepareStandaloneStatus({ source: scope.source, id: row.path, status }, ownerSignal, {
-              attach: (planId, destination) => store.attachPlan(projectId, row.path, destination, status, planId),
+              attach: (planId, destination) => store.attachPlan(projectId, row.path, destination, status, planId, replacing),
             });
             if (plan.state === 'already_complete') {
-              store.alreadyAtStatus(projectId, status, row.path);
+              store.alreadyAtStatus(projectId, status, row.path, replacing);
               continue;
             }
             if (!plan.planId) throw new Error('Move plan unavailable');
             planId = plan.planId;
           }
           const result = await changes.apply({ planId }, ownerSignal);
-          if (result.state !== 'links_verified') throw new Error('Move incomplete');
+          if (store.moveEvidence(planId)?.state === 'move_not_verified')
+            bb.log.warn('GTD standalone stage=move_delivery outcome=held reason=move_refused');
+          else if (result.state !== 'links_verified') throw new Error('Move incomplete');
         } catch {
           if (store.holdDelivery(projectId))
             bb.log.warn('GTD standalone stage=move_delivery outcome=held reason=evidence_unavailable');
@@ -50,6 +63,23 @@ export function standaloneObsidian(bb: BbPluginApi, store: StandaloneStore, acti
       }
     })().finally(() => { running = undefined; });
     return running;
+  }
+
+  async function checkOutcome(input: z.infer<typeof checkInput>, signal: AbortSignal) {
+    const evidence = store.moveEvidence(input.planId);
+    const outcome = store.moveOutcome(input.planId);
+    if (!evidence || !outcome) return;
+    if (input.receipt) {
+      const plan = evidence.source === null ? changes.standalonePlan(input.planId) : undefined;
+      checkSuppliedMoveReceipt(input.receipt, { operationId: input.planId, source: evidence.source ?? plan?.source ?? null,
+        owner: evidence.owner ?? plan?.from ?? null, destination: evidence.destination ?? plan?.to ?? null,
+        refused: evidence.state === 'move_not_verified' });
+    }
+    if (input.finishLinks && evidence.state === 'move_not_verified' && store.ownsPlan(input.planId)) {
+      await sync(signal, evidence.projectId, input.planId);
+      return { ...outcome, delivery: store.deliveryFor(evidence.projectId) ?? null };
+    }
+    return outcome;
   }
 
   function preview(input: Target, signal: AbortSignal, preview: boolean) {
@@ -82,5 +112,5 @@ export function standaloneObsidian(bb: BbPluginApi, store: StandaloneStore, acti
     return changes.apply({ planId }, signal);
   }
 
-  return { sync, preview, apply };
+  return { sync, preview, apply, checkOutcome };
 }

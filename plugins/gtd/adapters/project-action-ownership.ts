@@ -115,7 +115,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   legacyEvidence: (binding: Binding, planId?: string, movingGeneration?: string) => LegacyEvidence,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
   rebindAdmissions: (move: { planId: string; generation: string; source: string; path: string }) => void,
-  standalone?: StandaloneStore) {
+  standalone?: StandaloneStore,
+  retireUndispatchedStatus?: (planId: string, source: string, path: string, generation?: string, checkOnly?: boolean) => string | undefined) {
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);
   const { put } = registry;
@@ -892,7 +893,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           db.transaction(() => {
             put({ ...active, path: location, move: undefined,
               baseline: { ...active.baseline, hash: note.hash, newline: note.sectionNewline } });
-            standalone?.settlePlan(active.generation, move.planId, location, moved, !!move.folderOperation);
+            standalone?.settlePlan(active.generation, move.planId, move.destination, moved, !!move.folderOperation);
             rebindAdmissions({ planId: move.planId, generation: active.generation, source, path: location });
             recordPlan();
           }).immediate();
@@ -989,8 +990,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         if (prior) return { state: 'unavailable' as const };
       }
       try {
-        if (row.move || row.attempt || pending(row.generation) || standalone.deliveryFor(catalog.project.id) ||
-            hasActionProjection(current(row), row.baseline.actions)) throw new Hold('pending');
+        if (row.attempt || pending(row.generation) || row.move &&
+            !retireUndispatchedStatus?.(row.move.planId, row.source, row.path, row.generation, true)) throw new Hold('pending');
         await scope(row);
         await directory(row, signal);
         const from = row.path;
@@ -1005,8 +1006,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         identity(evidence, to, bindingId(row));
         if (posix.basename(to) !== posix.basename(from) || !vacant(evidence, from)) throw new Hold('binding');
         const status = projectFromNote(evidence.projectRoot, to);
+        const previous = projectFromNote(evidence.projectRoot, from);
         if (!status || status === 'invalid' || status.status !== 'active' && status.status !== 'done' ||
-            status.status === catalog.project.status) throw new Hold('binding');
+            !previous || previous === 'invalid' || previous.status === status.status) throw new Hold('binding');
         const readOrigin = (path: string, id?: string) => rpc('gtdExplicitMove', {
           vaultId: row.source, path, ...(id && { operationId: id }),
         }, signal).then(result => explicitMove.nullable().parse(result));
@@ -1029,18 +1031,25 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         if (digest(await readOrigin(from, proof.operationId)) !== digest(proof) ||
             folder && digest(await readOrigin(folder.path, folder.operationId)) !== digest(folder)) throw new Hold('receipt');
         signal.throwIfAborted();
-        return db.transaction(() => {
-          if (hasActionProjection(current(row), row.baseline.actions) || pending(row.generation) ||
-              legacyEvidence(row).held || legacyEvidence({ ...row, path: to }).held) throw new Hold('pending');
-          const result = standalone.command({ requestId: proof.operationId, projectId: catalog.project.id,
-            status: status.status as 'active' | 'done', origin: 'obsidian' }, { from, to });
-          if (result.state === 'blocked') throw new Hold('binding');
-          put({ ...row, path: to, hold: undefined, identityHeld: undefined,
+        const result = standalone.acceptMove({ requestId: proof.operationId, projectId: catalog.project.id,
+          status: status.status as 'active' | 'done', origin: 'obsidian' }, from, to,
+        planId => !row.move || row.move.planId === planId
+          ? retireUndispatchedStatus?.(planId, row.source, from, row.move && row.generation) : undefined,
+        planId => {
+          if (digest(registry.generation(row.generation)) !== digest(row)) throw new Hold('revision_changed');
+          if (row.move && row.move.planId !== planId || pending(row.generation) ||
+              [row, { ...row, path: to }].some(binding =>
+                legacyEvidence(binding, planId).held)) throw new Hold('pending');
+          put({ ...row, path: to, move: undefined, hold: undefined, identityHeld: undefined,
             baseline: { ...row.baseline, hash: verified.hash, newline: verified.sectionNewline } });
+        });
+        if (result.state === 'blocked') throw new Hold('binding');
+        if (result.state === 'held') throw new Hold('pending');
+        if (result.state !== 'already_recorded') {
           lastInventory.delete('project');
           identityHeldAt.delete(row.generation);
-          return result;
-        }).immediate();
+        }
+        return result;
       } catch (error) {
         const category = reason(error);
         // Existing delivery or disconnected scope leaves the catalog available.
@@ -1299,7 +1308,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       if (signal.aborted) break;
       results.push(...await Promise.all(rows.slice(i, i + 4).map(async row => {
         const evidence = audits.get(ownerKind(row))?.evidence;
-        if (ownsProject(row) && evidence && !row.move && !evidence.paths.has(pathKey(row.path))) {
+        if (ownsProject(row) && evidence && !evidence.paths.has(pathKey(row.path)) &&
+            (!row.move || retireUndispatchedStatus?.(row.move.planId, row.source, row.path, row.generation, true))) {
           await adoptProjectMove({ kind: 'project', source: row.source, id: row.path }, signal);
           return statusRow(registry.generation(row.generation)!);
         }

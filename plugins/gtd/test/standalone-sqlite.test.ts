@@ -42,3 +42,60 @@ test('status, receipt, and delivery commit together and late move settlement adv
     assert.equal(store.command({ ...done, status: 'active' }).state, 'blocked');
   } finally { db.close(); }
 });
+
+test('a previously accepted provider operation cannot rebind the Project on a later trip', () => {
+  const db = new Database(':memory:');
+  try {
+    const store = standaloneStore(db);
+    const path = 'Projects/Active/Paint the bench.md';
+    const destination = 'Projects/Done/Paint the bench.md';
+    const id = 'project-' + randomUUID(), generation = randomUUID();
+    store.importCatalog({ source: 'generated', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' }, 'reviewed', () => [{
+      project: { id, title: 'Paint the bench', status: 'active' }, generation, path, companion: false,
+    }]);
+    const inbound = { requestId: randomUUID(), projectId: id, status: 'done', origin: 'obsidian' } as const;
+    assert.equal(store.acceptMove(inbound, path, destination, () => undefined, () => {}).state, 'committed');
+    store.command({ requestId: randomUUID(), projectId: id, status: 'active', origin: 'gtd' });
+    const planId = randomUUID();
+    store.attachPlan(id, destination, path, 'active', planId);
+    store.settlePlan(generation, planId, path, true, false);
+    const latest = store.byId(id);
+    const unexpectedBinding = () => assert.fail('A repeated origin cannot write the binding');
+    assert.deepEqual(store.acceptMove(inbound, path, destination, () => undefined, unexpectedBinding),
+      { state: 'already_recorded', status: 'done' });
+    assert.equal(store.acceptMove({ ...inbound, status: 'active' }, path, destination, () => undefined, unexpectedBinding).state, 'blocked');
+    assert.deepEqual(store.byId(id), latest);
+    assert.equal(store.deliveryFor(id), undefined);
+  } finally { db.close(); }
+});
+
+test('verified inbound movement replaces an undelivered plan atomically and queues only the latest projection', () => {
+  const db = new Database(':memory:');
+  try {
+    const store = standaloneStore(db);
+    const path = 'Projects/Active/Paint the bench.md';
+    const destination = 'Projects/Done/Paint the bench.md';
+    const id = 'project-' + randomUUID(), generation = randomUUID();
+    store.importCatalog({ source: 'generated', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' }, 'reviewed', () => [{
+      project: { id, title: 'Paint the bench', status: 'active' }, generation, path, companion: false,
+    }]);
+    store.command({ requestId: randomUUID(), projectId: id, status: 'done', origin: 'gtd' });
+    const planId = randomUUID();
+    store.attachPlan(id, path, destination, 'done', planId);
+    store.command({ requestId: randomUUID(), projectId: id, status: 'active', origin: 'gtd' });
+    const inbound = { requestId: randomUUID(), projectId: id, status: 'done', origin: 'obsidian' } as const;
+    assert.equal(store.acceptMove(inbound, path, destination, () => undefined, () => assert.fail('Plan still active')).state, 'held');
+    const retire = (id: string) => { assert.equal(id, planId); return destination; };
+    assert.throws(() => store.acceptMove(inbound, path, destination, retire, () => { throw new Error('Generated binding failure'); }),
+      /Generated binding failure/);
+    assert.equal(store.byId(id)?.path, path);
+    assert.equal(store.deliveryFor(id)?.planId, planId);
+    assert.equal(store.statusRequest(inbound.requestId), undefined);
+    assert.equal(store.moveOutcome(planId), undefined);
+    assert.equal(store.acceptMove(inbound, path, destination, retire, accepted => assert.equal(accepted, planId)).state, 'unchanged');
+    assert.equal(store.byId(id)?.path, destination);
+    assert.equal(store.byId(id)?.project.status, 'active');
+    assert.deepEqual(store.deliveryFor(id), { projectId: id, planId: null, status: 'active', state: 'pending' });
+    assert.equal(store.moveOutcome(planId)?.moveOutcome, 'not_moved');
+  } finally { db.close(); }
+});

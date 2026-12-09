@@ -38,7 +38,8 @@ import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
 import { bioAffiliation, publicReferences, safeCitation, type PublicRead } from './core/person-profile.ts';
 import { Areas, compareAreas, normalizeAreaSnapshot } from './core/areas.ts';
 import { areaRenames, renameAreaInput } from './core/area-renames.ts';
-import { applyInput, browseInput, changeInput, changeNames, checkInput, deferInput, pacificCalendar, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
+import { applyInput, browseInput, changeInput, changeNames, checkInput, checkSuppliedMoveReceipt, deferInput,
+  pacificCalendar, prepareInput, projectChanges, safeChangeError } from './core/project-changes.ts';
 import { actionTarget, areaStandardInput, createProjectNoteInput, decideThreadSuggestionInput, rpcContract, reference, newThreadInput, relationshipUpdate, standardTextLimit, createProjectInput } from './contract.ts';
 import { obsidianNoteHref, panelHref, readRoute, recordDestination, type PanelPath } from './app-routes.ts';
 import { ActionChangedError, threadActions, type ProjectReference } from './core/threads.ts';
@@ -265,7 +266,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const standalone = !cohort && (rehearsal || standaloneInstalled) ? standaloneStore(db) : undefined;
   const localProject = (ref: z.infer<typeof reference>) => standalone?.resolve(ref);
   const production = cohort ? undefined : projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite,
-    ({ planId, generation, source, path }) => mutationQueue.rebindWaitingForMove(planId, 'production:' + generation, JSON.stringify([source, path])), standalone);
+    ({ planId, generation, source, path }) => mutationQueue.rebindWaitingForMove(planId, 'production:' + generation, JSON.stringify([source, path])),
+    standalone, (...args) => changes.retireUndispatchedStatus(...args));
   const backupProduction = production ? productionInspectionBackup(db) : undefined;
   if (cohort || production) bb = Object.create(bb, { sdk: { value: cohort?.guardedSdk ?? production!.guardedSdk } });
 
@@ -1615,12 +1617,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     const owned = await ownedProject(input.source, input.id);
     return owned ? owned.prepareProject(input.id, projectCommand(input), input.expectedHash, signal) : changes.prepare(input, signal);
   });
-  changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reports available move progress and exact operation IDs. With finishLinks:true, recheck and continue checked local delivery from its saved steps. This can replay an exact original attempt when Obsidian proves nonpublication. The disposable GTD cohort also checks pending delivery automatically. Inspect an uncertain receipt before starting another change.', async (input, signal) => {
+  changeTool(changeNames[2],checkInput,'Inspect an existing project change plan. Read-only by default. Reports available move progress and exact operation IDs. With finishLinks:true, recheck and continue checked local delivery from its saved steps. For an attached standalone plan with a definitive refusal, finishLinks:true checks the current Project and can prepare a new delivery. This can replay an exact uncertain attempt when Obsidian proves nonpublication. Inspect an uncertain receipt before starting another change.', async (input, signal) => {
     try {
-      const outcome = standalone?.moveOutcome(input.planId);
+      const outcome = await projection?.checkOutcome(input, signal);
       if (outcome) return outcome;
       const request = standalone?.statusRequest(input.planId);
       if (request && !changes.standalonePlan(input.planId)) {
+        checkSuppliedMoveReceipt(input.receipt);
         if (input.finishLinks) await projection!.sync(signal, request.projectId);
         return { ...request, currentStatus: standalone!.byId(request.projectId)?.project.status,
           delivery: standalone!.deliveryFor(request.projectId) ?? null };
@@ -2473,7 +2476,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           const input = adoptInput.parse({ source: options.source, id: options.id, operationId: options['operation-id'],
             folderOperationId: options['folder-operation-id'] });
           const result = await withWrite(() => adoptProjectMove(input, context.signal ?? AbortSignal.timeout(30_000)));
-          return { exitCode: result.state === 'committed' || result.state === 'already_recorded' ? 0 : 2, stdout: JSON.stringify(result) };
+          return { exitCode: ['committed', 'unchanged', 'already_recorded'].includes(result.state) ? 0 : 2, stdout: JSON.stringify(result) };
         },
       }),
     }),

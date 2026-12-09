@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
-import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -106,7 +106,7 @@ async function fixture(id, code) {
   await writeFile(join(dir, 'server.mjs'), code);
   await cli('plugin', 'install', dir, '--yes', '--json');
 }
-async function agent(name, args) {
+async function agent(name, args, errorPattern) {
   const { personalProject } = await (await fetch(base + '/api/v1/sidebar-bootstrap')).json();
   const file = join(root, randomUUID() + '.result');
   const prompt = 'Run generated standalone rehearsal ' + Buffer.from(JSON.stringify({ name, args, file })).toString('base64url');
@@ -114,7 +114,8 @@ async function agent(name, args) {
     '--provider', 'acp-standalone-review', '--title', 'Generated agent · ' + name, '--prompt', prompt, '--json');
   assert.ok(created.threadId ?? created.thread?.id ?? created.id, JSON.stringify(created));
   const outcome = await until(async () => present(file).then(async exists => exists && JSON.parse(await readFile(file, 'utf8'))));
-  assert.equal(outcome.error, undefined, name + ': ' + outcome.error);
+  if (errorPattern) assert.match(outcome.error ?? '', errorPattern);
+  else assert.equal(outcome.error, undefined, name + ': ' + outcome.error);
   return { value: outcome.result, threadId: created.threadId ?? created.thread?.id ?? created.id };
 }
 const projectList = () => rpc('gtd', 'listProjects', {});
@@ -126,6 +127,20 @@ const fileText = path => readFile(join(vault, path), 'utf8');
 const pathExists = path => present(join(vault, path));
 const reviewed = (...args) => command('gtd', 'standalone', 'import', ...args);
 const statusFromAgent = status => agent('gtd_change_project', { ...stableRef, status, requestId: randomUUID() });
+const checkMove = (planId, options = {}, errorPattern) => agent('gtd_check_project_change', { planId, ...options }, errorPattern);
+const moveEvidence = (planId, from = path, destination = donePath) => ({ operationId: planId, vaultId: source,
+  path: from, destination, physical: 'moved_locally_pending_sync', outcome: 'moved_supported_links_updated' });
+const receiptMismatch = /receipt does not match this project plan/i;
+async function explicitMove(from = path, to = donePath) {
+  const operationId = randomUUID();
+  const folderOperationId = randomUUID();
+  await rpc('obsidian', 'manualMove', { vaultId: source, path: from, destination: to, operationId, kind: 'note',
+    expectedHash: hash(await fileText(from)) });
+  await rpc('obsidian', 'manualMove', { vaultId: source, path: from.slice(0, -3), destination: to.slice(0, -3),
+    operationId: folderOperationId, kind: 'folder' });
+  return { ...stableRef, operationId, folderOperationId };
+}
+const acceptMove = input => agent('gtd_accept_obsidian_project_move', input);
 
 let browser;
 try {
@@ -333,24 +348,86 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   assert.equal(await pathExists(path.slice(0, -3) + '/Supplies.md'), true);
   assert.equal(await pathExists(donePath), false);
   assert.deepEqual((await actions()).actions, beforeRestart.actions);
-  assert.equal((await agent('gtd_check_project_change', { planId: pending.deliveries[0].planId })).value.state, 'links_verified');
+  const deliveredPlan = pending.deliveries[0].planId;
+  const deliveredReceipt = moveEvidence(deliveredPlan);
+  assert.equal((await checkMove(deliveredPlan, { receipt: deliveredReceipt })).value.state, 'links_verified');
+  for (const mismatch of [{ operationId: randomUUID() }, { vaultId: 'other' }, { path: donePath }, { destination: path }])
+    await checkMove(deliveredPlan, { receipt: { ...deliveredReceipt, ...mismatch } }, receiptMismatch);
+  await checkMove(first.value.requestId, { receipt: deliveredReceipt }, receiptMismatch);
   assert.equal(await status(), 'active');
 
-  const operationId = randomUUID();
-  const folderOperationId = randomUUID();
-  await rpc('obsidian', 'manualMove', { vaultId: source, path, destination: donePath, operationId, kind: 'note',
-    expectedHash: hash(await fileText(path)) });
-  await rpc('obsidian', 'manualMove', { vaultId: source, path: path.slice(0, -3), destination: donePath.slice(0, -3),
-    operationId: folderOperationId, kind: 'folder' });
+  await writeFile(join(generated, 'refuse-note'), '');
+  await statusFromAgent('done');
+  const refused = (await sync()).deliveries[0];
+  const countReceipts = () => readdir(join(generated, 'receipts')).then(files => files.length);
+  const receiptCount = await countReceipts();
+  assert.ok(refused.planId);
+  assert.equal(refused.state, 'needs_attention');
+  assert.equal((await checkMove(refused.planId)).value.moveOutcome, 'not_moved');
+  await checkMove(refused.planId, { receipt: moveEvidence(refused.planId), finishLinks: true }, receiptMismatch);
+  for (let i = 0; i < 3; i++) assert.deepEqual((await sync()).deliveries, [refused]);
+  assert.equal(await countReceipts(), receiptCount);
+  await rm(join(generated, 'refuse-note'));
+  assert.equal((await checkMove(refused.planId, { finishLinks: true })).value.moveOutcome, 'not_moved');
+  assert.equal(await pathExists(donePath), true);
+  assert.equal(await countReceipts(), receiptCount + 2);
+  await statusFromAgent('active');
+  await sync();
+
+  const adoption = await explicitMove();
   await writeFile(join(vault, path), await fileText(donePath));
-  const adoption = { ...stableRef, operationId, folderOperationId };
-  assert.equal((await agent('gtd_accept_obsidian_project_move', adoption)).value.state, 'needs_attention');
+  assert.equal((await acceptMove(adoption)).value.state, 'needs_attention');
   assert.equal(await status(), 'active');
   await rm(join(vault, path));
-  assert.equal((await agent('gtd_accept_obsidian_project_move', adoption)).value.state, 'committed');
+  assert.equal((await acceptMove(adoption)).value.state, 'committed');
   assert.equal(await status(), 'done');
-  assert.equal((await agent('gtd_accept_obsidian_project_move', adoption)).value.state, 'already_recorded');
+  assert.equal((await acceptMove(adoption)).value.state, 'already_recorded');
+  assert.equal((await statusFromAgent('active')).value.state, 'committed');
+  assert.deepEqual(await sync(), { deliveries: [] });
+  assert.equal(await pathExists(path), true);
+  assert.deepEqual(await rpc('gtd', 'readThreadLinks', { threadIds: [linked.threadId] }),
+    { [linked.threadId]: { project: stableRef } });
+  async function relocate(from, to) {
+    await rename(join(vault, from), join(vault, to));
+    await rename(join(vault, from.slice(0, -3)), join(vault, to.slice(0, -3)));
+  }
+  await relocate(path, donePath);
+  const lookup = join(generated, 'origin-lookup.json');
+  await writeFile(lookup, JSON.stringify({ [path]: adoption.operationId, [path.slice(0, -3)]: adoption.folderOperationId }));
+  // The provider deliberately offers the old proof so this exercises the GTD
+  // duplicate check even on a filesystem without a usable move witness.
+  await sync();
+  assert.equal(await status(), 'active');
+  assert.deepEqual((await actions()).actions, beforeRestart.actions);
+  await rm(lookup);
+  await relocate(donePath, path);
+
+  const competing = await explicitMove();
+  const localEdit = (await agent('gtd_list_actions', target)).value;
+  const brush = localEdit.actions.find(action => action.text === 'Check the brush');
+  const revised = 'Check the clean brush';
+  assert.equal((await agent('gtd_edit_action', { ...target, line: brush.line, version: localEdit.version, text: revised })).value.outcome, 'saved_in_gtd');
+  assert.doesNotMatch(await fileText(donePath), new RegExp(revised));
+  await statusFromAgent('done');
+  assert.equal((await sync()).deliveries[0].planId, null, 'Missing source blocks dispatch before adoption');
+  await statusFromAgent('active');
+  const rebound = (await acceptMove(competing)).value;
+  assert.equal(rebound.state, 'unchanged');
+  assert.equal(rebound.status, 'active');
+  assert.equal(await status(), 'active');
+  assert.ok((await actions()).actions.some(action => action.id === brush.id && action.text === revised));
+  assert.equal((await sync()).deliveries.length, 0);
+  assert.equal(await pathExists(donePath), false);
+  assert.match(await fileText(path), new RegExp(revised));
+
+  const matching = await explicitMove();
+  await statusFromAgent('done');
+  await writeFile(lookup, JSON.stringify({ [path]: matching.operationId, [path.slice(0, -3)]: matching.folderOperationId }));
+  assert.equal((await sync()).deliveries.length, 0);
+  assert.equal(await pathExists(donePath), true);
   assert.equal(await status(), 'done');
+  assert.equal((await acceptMove(matching)).value.state, 'already_recorded');
+  await rm(lookup);
 
   const save = { requestId: randomUUID(), target, text: 'Send the updated plan' };
   await writeFile(join(generated, 'hold-save'), '');
@@ -359,6 +436,14 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   assert.equal(await inbox('mutationOutcome', { requestId: save.requestId }), 'pending');
   assert.ok((await actions()).actions.some(action => action.text === save.text));
   assert.doesNotMatch(await fileText(donePath), /Send the updated plan/);
+  await sync();
+  const ownership = () => command('gtd', 'ownership', 'status', '--source', source, '--project', donePath);
+  const gated = await until(ownership, row => !!row.pending?.saveOperationId);
+  const blockedBySave = (await acceptMove(await explicitMove(donePath, path))).value;
+  assert.deepEqual(blockedBySave, { state: 'needs_attention', reason: 'pending' });
+  assert.equal(await status(), 'done');
+  assert.equal((await ownership()).pending.saveOperationId, gated.pending.saveOperationId);
+  await relocate(path, donePath);
   await rm(join(generated, 'hold-save'));
   await sync();
   await until(() => inbox('mutationOutcome', { requestId: save.requestId }), value => value === 'applied', 85_000);
@@ -372,7 +457,9 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
     taskIds: oldIds, projectId: id, receipt: pending.deliveries[0].planId,
     oldBookmark: 'resolved', threadAssociation: 'preserved', historicalStatusReceipt: historicalPlan, widths: [1280, 390],
     renderedTaskControls: ['add', 'edit', 'in progress', 'complete'],
-    standaloneRestart: 'verified', lateDoneReceipt: 'Active', manualStatus: 'Done once', saveGate: 'pending then applied' };
+    standaloneRestart: 'verified', lateDoneReceipt: 'Active', manualStatus: 'Done once',
+    moveRecovery: { staleNotification: 'ignored', competingStatus: 'Active with TODO edit', matchingStatus: 'delivery cleared',
+      refusal: 'checked retry only', suppliedReceipt: 'exact plan and success required' }, saveGate: 'held rebind, then applied' };
   await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n');
   console.log(JSON.stringify(evidence));
   console.log('Evidence: ' + artifacts);
