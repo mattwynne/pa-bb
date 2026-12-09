@@ -52,6 +52,12 @@ Feature: GTD shows whether it and Obsidian agree
       | areas    | Garden     |
     And the agent tool reads the same as the view
 
+  Scenario: An Area kept as a folder and a child Area are not reported gone
+    Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it
+    And GTD's scheduled checks have run
+    Then GTD keeps 3 Areas
+    And the view says GTD and Obsidian agree, with the time of the last check
+
   Scenario: Two People notes naming one person hold that person, and the second note is not followed
     Given someone adds the People note "People/Alex Copy.md" naming Alex's ID in Obsidian
     When GTD's scheduled checks have run

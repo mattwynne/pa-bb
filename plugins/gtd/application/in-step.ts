@@ -15,7 +15,7 @@ export interface InStepStore {
 }
 export type InStepSources = {
   store: InStepStore;
-  /** GTD's copies of the folder listings, absent before the first complete one; the Areas copy holds its folder's own entries. */
+  /** GTD's copies of the folder listings, absent before the first complete one. */
   copies: () => { projects?: ListingCopy<string>; people?: ListingCopy<string>; areas?: ListingCopy<AreaTarget> };
   /** The owners whose actions the TODO audit has still to write, by generation. */
   undelivered: () => string[];
@@ -59,15 +59,18 @@ export function inStep(sources: InStepSources) {
       area: copies.areas && new Set(copies.areas.items.map(item => item.path)),
       person: copies.people && new Set(copies.people.items),
     };
+    // An Area kept as a folder is followed by its folder path, which GTD stores with a trailing slash.
+    const path = (entity: ReturnType<InStepStore['entities']>[number]) => entity.owner === 'area' ? entity.path.replace(/\/$/, '') : entity.path;
     // A note has gone when the projector found it missing, or when the latest complete listing of its folder lacks it.
     const missing = new Set(holds.filter(hold => hold.reason === 'note_missing' && (hold.part === 'note' || hold.part === 'person'))
       .map(hold => `${hold.owner}:${hold.id}`));
     return {
-      gone: entities.filter(entity => missing.has(`${entity.owner}:${entity.id}`) || listed[entity.owner] && !listed[entity.owner]!.has(entity.path)),
+      gone: entities.filter(entity => missing.has(`${entity.owner}:${entity.id}`) || listed[entity.owner] && !listed[entity.owner]!.has(path(entity))),
       unfollowed: [
         ...notes('projects', copies.projects?.items ?? [], followed('project')),
-        // The copy holds what is directly in the Areas folder; deeper notes are supporting material.
-        ...notes('areas', (copies.areas?.items ?? []).filter(item => item.kind === 'note').map(item => item.path), sources.areaNotes()),
+        // Only notes directly in the Areas folder are Areas; deeper notes are supporting material or child Areas.
+        ...notes('areas', (copies.areas?.items ?? []).filter(item => item.kind === 'note' &&
+          item.path.slice(0, item.path.lastIndexOf('/')) === copies.areas!.folder).map(item => item.path), sources.areaNotes()),
         ...notes('people', copies.people?.items ?? [], followed('person')),
       ],
     };

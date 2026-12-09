@@ -212,7 +212,9 @@ export function offlineNotes() {
 /** An installation over these notes, imported and settled, whose mailbox knows every conversation the table names. */
 export async function offlineInstallation(notes: Map<string, string>, options?: ConstructorParameters<typeof Installation>[0]) {
   const installation = new Installation(options);
-  installation.folders.push('People', 'Contexts');
+  // Every folder a note is in, as the vault lists it.
+  for (const path of notes.keys()) for (let at = path.indexOf('/'); at > 0; at = path.indexOf('/', at + 1))
+    if (!installation.folders.includes(path.slice(0, at))) installation.folders.push(path.slice(0, at));
   installation.notes = new Map(notes);
   for (const id of ['quote', 'receipt', 'order'])
     installation.mailbox.set(`https://app.fastmail.com/mail/Inbox/T-${id}`, { status: 'ok', unread: 0, sender: null, latestAt: null });

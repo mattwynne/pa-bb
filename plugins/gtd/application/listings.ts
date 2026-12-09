@@ -49,6 +49,8 @@ export function listingCopies(store: ListingStore) {
     }),
     notes: (kind: FolderKind) => store.transaction(() => store.notes(kind)),
     contexts: () => store.transaction(() => store.contexts()),
+    /** The whole copy of the Areas folder, nested entries included. */
+    areas: () => store.transaction(() => store.targets()),
     /** The notes and folders directly in `folder`, from the copy, in path order. */
     targets(folder?: string) {
       return store.transaction(() => {

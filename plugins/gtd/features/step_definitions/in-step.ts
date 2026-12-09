@@ -32,6 +32,18 @@ Given('GTD is installed over a vault with one of everything a page shows, with a
   this.now = Date.now();
   this.installation = await offlineInstallation(offlineNotes(), { clock: () => this.now });
 });
+Given('GTD is installed over a vault that also has the Area folder {string} and the note {string} with a Project filed in it',
+  async function (this: InStepWorld, folder: string, nested: string) {
+    this.now = Date.now();
+    const notes = offlineNotes();
+    // A nested note becomes a child Area once a Project is filed in it.
+    notes.set(`${folder}/Plan.md`, '# Plan\n').set(nested, '# Kitchen\n')
+      .set('Projects/Tile the kitchen.md', `---\nid: project-${randomUUID()}\narea: ${nested}\n---\n\n## TODO\n\n- [ ] Buy tiles\n`);
+    this.installation = await offlineInstallation(notes, { clock: () => this.now });
+  });
+Then('GTD keeps {int} Areas', async function (this: InStepWorld, count: number) {
+  assert.equal((await this.installation!.cli('catalog', 'status')).areas.areas, count);
+});
 Given("GTD's scheduled checks have run", async function (this: InStepWorld) {
   this.logged = this.installation!.host.harness.inspection.logEntries.length;
   await checks(this);

@@ -194,11 +194,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   // Whether GTD and Obsidian agree, from GTD's own records and copies.
   const recordPanel = { project: 'projects', area: 'areas', person: 'people' } as const;
   const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => importsDone() === 6,
-    copies: () => {
-      const areas = listings.targets();
-      return { projects: listings.notes('projects'), people: listings.notes('people'),
-        areas: areas && { source: areas.source, folder: areas.root, items: areas.entries } };
-    },
+    copies: () => ({ projects: listings.notes('projects'), people: listings.notes('people'), areas: listings.areas() }),
     undelivered: () => production.undelivered(),
     areaNotes: () => new Set(areaCatalog.listed().flatMap(area => area.notePath ? [area.notePath] : [])),
     href: (owner, id) => panelHref(recordDestination(recordPanel[owner], catalog.scope()?.source ?? '', id)) });
