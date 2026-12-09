@@ -843,9 +843,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     // Area Actions, and Projects filed in an Area, need the Areas imported.
     if ((originalTarget.kind === 'area' || command.kind === 'project') && !areaCatalog.imported()) return 'rejected' as const;
     if (command.kind === 'project' && !localArea(command.area)) return 'rejected' as const;
-    // An Action may follow a Project request that GTD has accepted but not yet created.
+    // An Action, or an edit of the Action a request added, may follow a Project request GTD has accepted but not yet created.
     const bound = originalTarget.kind === 'project' ? localProject(originalTarget)?.project.id : localArea(originalTarget)?.area.id;
-    if (command.kind !== 'project' && !bound && prerequisite?.command.kind !== 'project') return 'rejected' as const;
+    const afterProject = prerequisite?.command.kind === 'project' || prerequisite?.command.kind === 'add_action' &&
+      !!prerequisite.command.afterProject && mutationQueue.request(caller, prerequisite.command.afterProject)?.command.kind === 'project';
+    if (command.kind !== 'project' && !bound && !afterProject) return 'rejected' as const;
     return mutationQueue.accept(caller, command, 'gtd-catalog', JSON.stringify([originalTarget.source, bound ?? originalTarget.id]), dependency);
   });
   function mutationCaller(caller: { kind: string; pluginId?: string }) {

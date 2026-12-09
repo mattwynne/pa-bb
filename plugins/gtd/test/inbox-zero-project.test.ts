@@ -29,15 +29,12 @@ test('durable project and action commands preserve their dependency order and re
   assert.equal(await rpc('addAction', { ...add, afterProject: randomUUID() }), 'rejected');
   assert.equal(await rpc('addAction', add), 'accepted');
   assert.equal(await outcome(add.requestId), 'pending');
-  // An edit of an added Action is accepted once GTD has created its Project.
-  assert.equal(await rpc('changeAction', edit), 'rejected');
-  await harness.behavior.runSchedule('deliver-mutations');
-  for (const requestId of [input.requestId, add.requestId]) assert.equal(await outcome(requestId), 'applied');
+  // The whole chain is accepted before GTD creates the Project, as Inbox Zero submits it, and applied in order.
   assert.equal(await rpc('changeAction', edit), 'accepted');
-  assert.equal(await rpc('changeAction', edit), 'accepted');
-  bb.storage.database().prepare('UPDATE gtd_mutations SET retry_at = 0').run();
+  assert.equal(await rpc('changeAction', { ...edit, requestId: randomUUID(), action: { addedBy: randomUUID() } }), 'rejected');
   await harness.behavior.runSchedule('deliver-mutations');
-  assert.equal(await outcome(edit.requestId), 'applied');
+  for (const requestId of [input.requestId, add.requestId, edit.requestId]) assert.equal(await outcome(requestId), 'applied');
+  assert.equal(await rpc('changeAction', edit), 'accepted');
   // A replayed handoff changes nothing.
   assert.equal(await rpc('requestProjectCreation', input), 'accepted');
   const projects = (await rpc('listProjects', { status: 'all' }) as { projects: { id: string; title: string; areaIds?: string[] }[] }).projects
