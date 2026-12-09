@@ -22,7 +22,7 @@ export type CorrespondenceWrite = { source: string; id: string; expectedHash: st
   | { kind: 'snooze' | 'reschedule'; urls: string[]; returnDate: string }
   | { kind: 'unsnooze'; urls: string[] });
 type SaveResult = z.infer<typeof correspondenceReceipt> & { failure?: z.infer<typeof correspondenceFailure> };
-export type LinkResult = SaveResult | { operationId: string; outcome: 'unchanged' };
+type LinkResult = SaveResult | { operationId: string; outcome: 'unchanged' };
 export const correspondenceToolNames = ['gtd_list_correspondence', 'gtd_open_correspondence', 'gtd_archive_correspondence', 'gtd_add_correspondence',
   'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence'] as const;
 export const conversationId = (url: string) => createHash('sha256').update(url).digest('hex');

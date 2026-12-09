@@ -168,20 +168,6 @@ export class LocalReceipts {
     return rows.map(row => record.parse(JSON.parse(row.payload)));
   }
 
-  laterMoveTouches(row: Extract<LocalReceipt, { kind: 'move' }>, after: number) {
-    const paths = receiptPaths(row).map(path => path.normalize('NFC').toLocaleLowerCase('und'));
-    const candidates = this.db.prepare(`SELECT ${projection} ${projectedEvents}
-      WHERE intent.event = 'intent' AND intent.mirror = ? AND intent.kind = 'move' AND intent.sequence > ?`)
-      .iterate(row.mirrorId, after) as Iterable<Stored>;
-    for (const candidate of candidates) {
-      const { row: later, dispatched } = this.decode(candidate);
-      if ((!dispatched && later.outcome !== 'moved_locally_pending_sync') || later.outcome === 'not_moved') continue;
-      if (receiptPaths(later).some(path => paths.some(other => pathsOverlap(path.normalize('NFC').toLocaleLowerCase('und'), other))))
-        return true;
-    }
-    return false;
-  }
-
   outstanding(mirrors: string[], limit: number, after = 0) {
     const rows = this.db.prepare(`SELECT intent.sequence AS sequence, intent.payload AS payload, 0 AS dispatched
       ${pendingEvents} WHERE open.mirror IN (SELECT value FROM json_each(?))

@@ -8,7 +8,7 @@ export type Binding = { source: string; root: string; projectsFolder: string; ar
   ({ kind?: 'project'; projectId: string } | { kind: 'area'; areaId: string });
 export const bindingId = (binding: Binding) => binding.kind === 'area' ? binding.areaId : binding.projectId;
 export type Attempt = { requestId?: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
-export type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
+type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
   | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';
 export type Registry = Binding & { generation: string; active: boolean;

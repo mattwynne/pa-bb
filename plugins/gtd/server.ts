@@ -1958,7 +1958,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     setTimeout(() => void runProjection().catch(() => bb.log.warn('GTD projection outcome=held reason=unavailable')), 0).unref?.();
   }
   function runProjection(signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)])): Promise<void> {
-    if (closing || !production) return Promise.resolve();
+    if (closing) return Promise.resolve();
     const scope = catalog.scope();
     if (!scope) return Promise.resolve();
     if (projecting) return projecting;
@@ -1967,7 +1967,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     projecting = withWrite(async () => {
       const project = obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
         { hold: production.holdOwner, rebind: production.rebind }, catalog.aliasOwner);
-      const pass = await projectionPass(catalog!, project, signal);
+      const pass = await projectionPass(catalog, project, signal);
       more = pass.more;
       if (!pass.projects) return;
       bb.log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} projects=${pass.projects} ` +
@@ -2033,57 +2033,53 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     });
   });
   bb.cli.register(defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
-    ...({
-      'catalog status': cliCommand({ summary: 'Show whether GTD serves Projects from its own catalog and what Obsidian has not yet caught up on',
-        async run() {
-          const imported = !!catalog.scope();
-          return { exitCode: 0, stdout: JSON.stringify({ ...catalogImport, state: imported ? 'imported' : catalogImport.state,
-            ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
-              notUpdated: catalog.failures() }) }) };
-        },
-      }),
-      'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
-        async run() {
-          const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]);
-          const scope = catalog.scope();
-          if (!scope) return { exitCode: 0, stdout: JSON.stringify(await checkCatalog(signal, true)) };
-          // After the import, compare each projected Project with its note. Areas GTD never read are information.
-          const records = catalog.projectedNotes();
-          const byId = new Map(records.map(record => [record.project.id, record]));
-          const found = (await obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-            { hold: production.holdOwner, rebind: production.rebind }, catalog.aliasOwner).check(records, signal))
-            .map(({ id, reason }) => ({ title: byId.get(id)!.project.title, reason, unread: !byId.get(id)!.areasRead }));
-          const information = found.filter(row => row.unread && row.reason.startsWith('area_'));
-          return { exitCode: 0, stdout: JSON.stringify({ state: 'checked', projects: records.length,
-            problems: found.filter(row => !information.includes(row)).map(({ title, reason }) => ({ title, reason })),
-            information: information.map(({ title, reason }) => ({ title, reason })) }) };
-        },
-      }),
+    'catalog status': cliCommand({ summary: 'Show whether GTD serves Projects from its own catalog and what Obsidian has not yet caught up on',
+      async run() {
+        const imported = !!catalog.scope();
+        return { exitCode: 0, stdout: JSON.stringify({ ...catalogImport, state: imported ? 'imported' : catalogImport.state,
+          ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
+            notUpdated: catalog.failures() }) }) };
+      },
     }),
-    ...({
-      'ownership preview': ownershipControl('activate', false),
-      'ownership activate': ownershipControl('activate', true),
-      'ownership release-preview': ownershipControl('release', false),
-      'ownership release': ownershipControl('release', true),
-      'ownership status': cliCommand({ summary: 'Read durable TODO ownership and delivery status',
-        options: ownershipSelection, async run({ options: { project, area, source, offset } }) {
-          const path = project ?? area;
-          if (project && area || !path && source || path && offset)
-            throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
-          const result = production.status(path, source, offset, area ? 'area' : 'project');
-          return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
-        } }),
-      'ownership sync': cliCommand({ summary: 'Check owner identities and reconcile pending TODO delivery',
-        options: ownershipSelection, async run({ options: { project, area, source, offset } }, context) {
-          const path = project ?? area;
-          if (project && area || !path && source || path && offset)
-            throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
-          const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(90_000)]);
-          const result = await withWrite(() => production.sync(path, source, offset ?? 0, signal, area ? 'area' : 'project'));
-          return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
-            stdout: JSON.stringify(result) };
-        } }),
+    'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
+      async run() {
+        const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]);
+        const scope = catalog.scope();
+        if (!scope) return { exitCode: 0, stdout: JSON.stringify(await checkCatalog(signal, true)) };
+        // After the import, compare each projected Project with its note. Areas GTD never read are information.
+        const records = catalog.projectedNotes();
+        const byId = new Map(records.map(record => [record.project.id, record]));
+        const found = (await obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
+          { hold: production.holdOwner, rebind: production.rebind }, catalog.aliasOwner).check(records, signal))
+          .map(({ id, reason }) => ({ title: byId.get(id)!.project.title, reason, unread: !byId.get(id)!.areasRead }));
+        const information = found.filter(row => row.unread && row.reason.startsWith('area_'));
+        return { exitCode: 0, stdout: JSON.stringify({ state: 'checked', projects: records.length,
+          problems: found.filter(row => !information.includes(row)).map(({ title, reason }) => ({ title, reason })),
+          information: information.map(({ title, reason }) => ({ title, reason })) }) };
+      },
     }),
+    'ownership preview': ownershipControl('activate', false),
+    'ownership activate': ownershipControl('activate', true),
+    'ownership release-preview': ownershipControl('release', false),
+    'ownership release': ownershipControl('release', true),
+    'ownership status': cliCommand({ summary: 'Read durable TODO ownership and delivery status',
+      options: ownershipSelection, async run({ options: { project, area, source, offset } }) {
+        const path = project ?? area;
+        if (project && area || !path && source || path && offset)
+          throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
+        const result = production.status(path, source, offset, area ? 'area' : 'project');
+        return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
+      } }),
+    'ownership sync': cliCommand({ summary: 'Check owner identities and reconcile pending TODO delivery',
+      options: ownershipSelection, async run({ options: { project, area, source, offset } }, context) {
+        const path = project ?? area;
+        if (project && area || !path && source || path && offset)
+          throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
+        const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(90_000)]);
+        const result = await withWrite(() => production.sync(path, source, offset ?? 0, signal, area ? 'area' : 'project'));
+        return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
+          stdout: JSON.stringify(result) };
+      } }),
     ...actionCommands(actionPorts),
     'actions inspect-save': saveEvidence.command,
     'mutations needing-attention': cliCommand({ summary: 'List accepted project and action commands that need attention', async run() {

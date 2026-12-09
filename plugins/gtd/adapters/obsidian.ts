@@ -19,7 +19,7 @@ export const vaultSelectionSchema = z.string().min(1).max(1100).refine(value => 
   const [id, ...parts] = value.split('/');
   return vaultIdSchema.safeParse(id).success && (!parts.length || relativeFolder.safeParse(parts.join('/')).success);
 });
-export const vaultStatus = z.object({
+const vaultStatus = z.object({
     vaultId: vaultIdSchema, name: z.string().nullable(), cloudConnected: z.boolean(), enabled: z.boolean(),
     phase: z.string().max(64), lastSuccess: z.string().nullable(), failure: z.string().max(128).nullable(),
 });
@@ -32,7 +32,7 @@ const inventorySchema = z.object({
   incomplete: z.boolean(),
 });
 type VaultInventorySource = z.infer<typeof inventorySchema>['source'];
-export function inventorySource(vault: VaultInventorySource, root: string, scope: string, observedAt: string) {
+function inventorySource(vault: VaultInventorySource, root: string, scope: string, observedAt: string) {
   const vaultName = root.split('/').at(-1) || vault.name;
   return {
     backend: 'obsidian' as const, id: vault.vaultId, name: vaultName || 'Obsidian vault',
@@ -59,7 +59,7 @@ const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']
 export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInput, signal: AbortSignal) {
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
 }
-export const vaultSelection = (id: string, root: string) => root ? `${id}/${root}` : id;
+const vaultSelection = (id: string, root: string) => root ? `${id}/${root}` : id;
 
 export async function vaultOptions(sdk: BbPluginApi['sdk'], signal: AbortSignal = AbortSignal.timeout(10000)) {
   const schema = z.object({ vaults: z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240) })),
