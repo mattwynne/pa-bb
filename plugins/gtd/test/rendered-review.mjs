@@ -357,7 +357,7 @@ try {
           { kind: 'area', id: 'Areas/Learning.md', title: 'Learning', role: 'Workshop coordinator' },
           { kind: 'project', id: projectId, title, role: 'Trainer' },
         ] : [];
-        return route.fulfill({ json: { ok: true, result: { complete: true, relationships } } });
+        return route.fulfill({ json: { ok: true, result: { relationships } } });
       }
       if (mode === 'person-avatar' && method === 'draftPersonBio') {
         if (++bioSearches === 1) return route.fulfill({ json: { ok: true, result: { outcome: 'insufficient_evidence' } } });
@@ -426,6 +426,8 @@ try {
           projects[0].areaId = 'Areas/Learning/Consulting.md';
           projects.push({ id: 'Projects/Unresolved.md', title: 'Unresolved project', status: 'active' });
         }
+        // As GTD's catalog lists them: every Area with its note or folder path.
+        for (const area of areas) area.notePath ??= area.id;
         const complete = mode !== 'malformed';
         result = {
           projects: { source, projects, complete, warnings: complete ? [] : ['invalid_project'],
@@ -492,9 +494,11 @@ try {
         const roles = { 'Areas/Learning.md': 'Workshop coordinator', [projectId]: 'Trainer' };
         const role = ['people-relationships', 'person-avatar', 'people-directory'].includes(mode) ? roles[input.id] : undefined;
         const relationshipPerson = mode === 'people-relationships' ? jo : avery;
-        const relationships = role ? [{ person: relationshipPerson.id, name: relationshipPerson === jo ? 'Jo Example' : 'Avery Chen', role }] : [];
+        const relationships = role ? [{ person: relationshipPerson.id, name: relationshipPerson === jo ? 'Jo Example' : 'Avery Chen',
+          notePath: relationshipPerson === jo ? 'People/Jo Example.md' : 'People/Avery Chen.md', role }] : [];
         result = mode === 'people-relationships' && input.id === projectId && watchRevision ?
-          { state: 'invalid_section' } : { state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People', relationships };
+          { state: 'waiting', waiting: { stage: 'people', reason: 'people', categories: ['table_unreadable'] } }
+          : { state: 'ready', peopleFolder: 'People', relationships };
       }
       if (method === 'changeNoteAction') {
         if (input.change.text === 'Synthetic lost reply') {
@@ -989,7 +993,7 @@ try {
     }
     if (mode === 'people-directory') {
       const tabs = nav.getByRole('navigation', { name: 'GTD views' });
-      assert.deepEqual(await tabs.getByRole('link').allTextContents(), ['Areas', 'Actions', 'People']);
+      assert.deepEqual(await tabs.getByRole('link').allTextContents(), ['Areas', 'Actions', 'People', 'History']);
       await link('People').press('Enter');
       await heading('People').waitFor();
       assert.equal(await link('People').getAttribute('aria-current'), 'page');
@@ -1071,7 +1075,7 @@ try {
       await page.screenshot({ path: join(artifacts, `project-people-relationships-${width}.png`) });
       publish(1);
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-      await people().getByText('Check the Person and Role table in Obsidian.').waitFor();
+      await people().getByText(/GTD is waiting to import your People and their roles from Obsidian\. Some notes need attention: a Relationships table GTD cannot read exactly\./).waitFor();
       await switchArea('Home');
       await people().getByText('No relationships recorded.').waitFor();
       await switchArea('Folder');
