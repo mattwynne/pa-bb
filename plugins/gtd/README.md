@@ -170,13 +170,13 @@ Sound local access remains usable when cloud sync is paused/disconnected. Sync t
 
 ## Email correspondence
 
-Add `## Active conversations` and `## Archived conversations` to the project landing note, with one Markdown bullet per email conversation. Use the thread subject as the link text. Move a bullet between sections in Obsidian when its project relevance changes. Use the Correspondence filter on the project page to switch between Active and Archived.
+GTD keeps each project's active, archived and snoozed email conversations and shows them without reading Obsidian. The project landing note's `## Active conversations`, `## Archived conversations` and `## Snoozed conversations` sections follow, with one Markdown bullet per conversation and the thread subject as the link text. An edit to those sections in Obsidian is taken in when the TODO audit next reads the note, about every 11 minutes, if GTD's list has not changed meanwhile. Otherwise the page says why the note is not updated, and GTD leaves the note alone until they agree. Use the Correspondence filter on the project page to switch between Active and Archived.
 
-BB also reads older `## Correspondence` sections as active. BB preserves the note order for Active and Archived and shows each exact URL once. Entries under Snoozed, Active, and Archived take precedence over legacy entries, in that order.
+GTD imported the sections once. A project with an older `## Correspondence` section, or a section GTD cannot read exactly, makes the import wait and name the category until the note is fixed.
 
 Agents can attach a verified Fastmail or Gmail link with `gtd_add_correspondence`. Supply the exact project reference, email subject, URL and a fresh operation UUID. New links go under Active conversations by default. Pass `status: archived` to file a link for reference. Adding an exact URL already in the project returns its existing status.
 
-Use `gtd_list_correspondence` to list saved links and `gtd_open_correspondence` to return an exact saved URL. On request, `gtd_archive_correspondence` moves a saved link to the archived section in one Obsidian save. Attachment and archive use Obsidian's `addSectionLink` and `moveSectionLink` RPCs. If a save is uncertain, inspect the Obsidian receipt using the operation ID before attempting another edit.
+Use `gtd_list_correspondence` to list saved links and `gtd_open_correspondence` to return an exact saved URL. On request, `gtd_archive_correspondence` moves a saved link to Archived. Each change is one GTD save and works while Obsidian is unreachable. Repeating an operation ID returns its first outcome.
 
 For Gmail, use an account-qualified conversation URL. The Workspace tool `gworkspace_resolve_gmail_thread_url` verifies a thread in the selected account and returns the URL and subject. The Gmail account address is part of the link destination. Only save the URL where that address may be stored.
 
@@ -186,9 +186,9 @@ BB reads mailbox metadata for active conversations to show unread counts and the
 
 Choose **Snooze** on an active conversation and enter a future date. GTD checks for zero unread messages before saving. Find deferred links and their return dates under **Snoozed conversations**, where you can change the date or choose **Unsnooze**. Agents use `gtd_snooze_correspondence` and `gtd_unsnooze_correspondence`. Listing with `status: snoozed` reads the saved links and dates without refreshing mail.
 
-Snoozed links live in the note's `## Snoozed conversations` section. A bullet uses the same subject and URL, with the return date as its Markdown link title, for example `- [Supplier quote](<https://example.invalid/conversation> "2026-12-04")`. GTD uses the Vancouver calendar. On project refresh it saves due links and links with confirmed unread mail back to Active. A reply that has already been read by then leaves the snooze in place until its date. Snoozed links stay out of project unread indicators. Mailbox read state and placement are independent.
+Snoozed links live in the note's `## Snoozed conversations` section. A bullet uses the same subject and URL, with the return date as its Markdown link title, for example `- [Supplier quote](<https://example.invalid/conversation> "2026-12-04")`. GTD uses the Vancouver calendar. Opening the project and project refresh return due links, and refresh also returns links with confirmed unread mail, to Active. A reply that has already been read by then leaves the snooze in place until its date. Snoozed links stay out of project unread indicators. Mailbox read state and placement are independent.
 
-Area project lists check active conversations for the selected Area and status. Each refresh reads up to 12 project notes, three at a time, and checks up to 16 distinct supported mailbox links. **Unread email** means a mailbox confirmed at least one unread message. **Mail status incomplete** means some evidence was unavailable or skipped and no unread mail was confirmed. An empty list or a complete zero count needs no badge.
+Area project lists check active conversations for the selected Area and status. Each refresh uses GTD's saved lists for up to 12 projects and checks up to 16 distinct supported mailbox links. **Unread email** means a mailbox confirmed at least one unread message. **Mail status incomplete** means some evidence was unavailable or skipped and no unread mail was confirmed. An empty list or a complete zero count needs no badge.
 
 ## Development
 

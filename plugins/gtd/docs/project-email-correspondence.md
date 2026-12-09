@@ -4,7 +4,7 @@ In a project’s Correspondence panel, open **Find and attach** to search the se
 
 For the equivalent agent workflow, use `email_search`, then pass the selected result’s account key and local message ID to `email_resolve_archived_conversation`. Pass its verified URL and title to `gtd_add_correspondence`. For EML imports, MsgVault retains the original MIME digest and RFC Message-ID. Fastmail and Gmail check candidates within the originating account and verify the original bytes before returning a provider conversation link. A missing identifier, removed message, changed MIME, or unconfirmed provider response can leave a result unresolved or unavailable.
 
-GTD project pages link to related Fastmail and Gmail conversations and show unread messages for active conversations. Obsidian owns the project lists. The connected mailbox owns read and unread state.
+GTD project pages link to related Fastmail and Gmail conversations and show unread messages for active conversations. GTD keeps each project's active, archived and snoozed lists and shows them without reading Obsidian. The project note's conversation sections follow GTD. The connected mailbox owns read and unread state.
 
 ## Project note
 
@@ -20,11 +20,15 @@ Use `## Active conversations` for current work and `## Archived conversations` f
 - [Previous venue booking](<conversation-url>)
 ~~~
 
-Use the same format for Fastmail and Gmail. Preserve the note's list order and use the saved URL unchanged when opening a conversation. The list travels with the landing note when the project moves. Existing links to specific messages can serve as references where they already appear. Add an existing conversation to the list once its conversation URL has been verified.
+Use the same format for Fastmail and Gmail. Preserve the list order and use the saved URL unchanged when opening a conversation. Add an existing conversation to the list once its conversation URL has been verified.
+
+GTD writes only these three sections, after each change, and keeps every line it already finds as written. It takes in an edit made in Obsidian when the TODO audit next reads the note, about every 11 minutes, if GTD's list has not changed since it last wrote or read the sections. When both changed, or a section holds something other than conversation links, GTD keeps its list, says why the note is not updated and leaves the note alone until they agree. A missing project note keeps its conversations; GTD does not create the note.
+
+GTD imported each project's sections once. The import waits and names the category for a project it cannot read exactly, such as an older `## Correspondence` section, until the note is fixed.
 
 ## BB display
 
-The project page displays **Correspondence** alongside BB threads. Active conversations show the saved subject as a link and, when available, unread count, latest sender and message date. Use the Correspondence filter to switch to Archived and see its saved links. Older `## Correspondence` notes contribute to the active list unless the exact URL already appears in either explicit section.
+The project page displays **Correspondence** alongside BB threads. Active conversations show the saved subject as a link and, when available, unread count, latest sender and message date. Use the Correspondence filter to switch to Archived and see its saved links.
 
 Refresh on opening a project, returning to the BB window, and periodically while the GTD page is visible. Share in-flight lookups across views and limit concurrency. The Area-list indicator shows **Unread email** when an active conversation has confirmed unread mail. It shows **Mail status incomplete** when evidence is missing and none of the confirmed counts are positive.
 
@@ -41,7 +45,7 @@ Mailbox read state is authoritative. Count eligible messages individually and ta
 
 ## First delivery
 
-The project page shows saved links for both providers. Account-qualified Gmail links and supported Fastmail links can show mailbox metadata. Fastmail links with a single message anchor and links with a dotted thread and message anchor both use the authenticated JMAP thread for status. Rows for the same verified Fastmail thread retain the first saved title and URL. Area project lists show the unread and incomplete indicators for the selected filter. The scan covers up to 12 project notes and 16 distinct supported mailbox links per refresh.
+The project page shows saved links for both providers. Account-qualified Gmail links and supported Fastmail links can show mailbox metadata. Fastmail links with a single message anchor and links with a dotted thread and message anchor both use the authenticated JMAP thread for status. Rows for the same verified Fastmail thread retain the first saved title and URL. Area project lists show the unread and incomplete indicators for the selected filter. The scan covers up to 12 projects and 16 distinct supported mailbox links per refresh, using GTD's saved lists.
 
 ## Implementation and acceptance
 
