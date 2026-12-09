@@ -1,0 +1,116 @@
+# 041 — Project conversations and Area mail read only GTD's own data
+
+**Status** · Implemented; review and go-live pending. Continues [040](040-gtd-area-pages-and-contexts-read-gtd-data.md) under [ADR 0011](../adrs/0011-show-gtd-from-its-own-copy.md).
+
+## Owner decisions
+
+1. **A Project's saved email conversations are GTD's.** GTD keeps each Project's Active, Archived and Snoozed conversations (with return dates) and their order. Every change is one SQLite transaction: the list, a journal entry, the request outcome and the mark for projection. That covers add, archive, snooze, change date, unsnooze and the refresh that returns due or unread snoozed conversations. A change works with Obsidian unreachable, and repeating an operation ID returns the first outcome.
+2. **The note follows.** The projector writes the note's three conversation sections to GTD's lists and nothing else in the note.
+3. **An Obsidian edit is taken in on the TODO audit's read.** The read happens about every 11 minutes. An edit is taken in when GTD's list has not changed since GTD last wrote or read the sections. If both changed, the list is held with slice 6's hold line, and nothing is overwritten. A hold covers only the conversation sections and never stops TODO or Relationships delivery.
+4. **Mail status stays live.** Mailbox lookups are unchanged, but they are fed from GTD's lists. Mail status is not cached, and Inbox Zero's contracts are unchanged.
+5. **An archived conversation can return to Active** through `gtd_unsnooze_correspondence`. There is no new panel control.
+6. **A missing Project note** keeps its conversations. The projector holds the list as `note_missing` and creates no note, as it does for Standards.
+
+## Outcome
+
+Project pages, the Correspondence panel, the Area mail markers and the correspondence read tools show GTD's lists at once and work with Obsidian unreachable. Opening a Project page returns due snoozed conversations to Active as one GTD change. No GTD page or read tool calls the vault to show conversations.
+
+## Design
+
+- **Storage.** [`adapters/conversation-sqlite.ts`](../../plugins/gtd/adapters/conversation-sqlite.ts) defines three tables:
+  - `gtd_project_conversations`, keyed by (Project, URL);
+  - `gtd_project_conversation_sync`: the revision, the lists last written or read in the note (the baseline), the note version, whether a write is pending, and any hold;
+  - an import marker.
+
+  Requests and the journal use the Project tables. The revision is the paging `version` the list tool returns. Conversation IDs remain sha256(URL).
+- **Application.** [`application/correspondence.ts`](../../plugins/gtd/application/correspondence.ts) holds the view, the changes, the take-in rule, the import and the 40-per-list limit. Active keeps room for the snoozed conversations, as today. [`core/correspondence-tools.ts`](../../plugins/gtd/core/correspondence-tools.ts) maps the panel, agent and Inbox Zero calls onto it and keeps their reply shapes. The `receipt` and `uncertain` outcomes are gone, because a change no longer sends anything to Obsidian.
+- **Projection.** The existing projector writes each changed section through Obsidian's `writeNoteSection` (with `preserveTodo`), against the note version, under the existing per-note hold. It only writes when the sections still show GTD's list or the baseline; otherwise the list is held as `conversations_edited`. A line it already finds, in any of the three sections, keeps its text exactly as written. A new section goes at the end of the note, as today.
+- **Take-in.** The scheduled pass already reads a page of TODO-audit owners each minute, so every Project note is read about every 11 minutes. The pass now reports which notes it read and at which version. GTD reads the conversation sections only of notes whose version changed since GTD last wrote or read them:
+  - if the sections equal the baseline, GTD's change is still to be written;
+  - if they equal GTD's list, the two are settled;
+  - if GTD has nothing pending, the edit is taken in with one journal entry;
+  - otherwise the list is held.
+
+  The pass logs `conversation_refresh` with the time of the audit step.
+- **Area notes are read by two checks.** A top-level Area note is a TODO-audit owner, so the audit reads it about every 11 minutes. Slice 6's 5-minute version check also reads it, for its Standard. The Standard take-in was not moved onto the audit's read, because a child Area's note is not a TODO-audit owner and its Standard would never be read.
+- **Holds wait for the note.** These holds are excluded from projection passes until the note's version changes or the owner changes the list: `conversations_edited`, `conversations_invalid` (a line other than a conversation link), `section_unreadable` (for example two headings), `section_refused` and `note_missing`. The panel shows one plain hold line; the list tool returns `notUpdated`; catalog status lists each held Project by ID and category.
+- **Import.** The first start reads every Project note's sections exactly and writes nothing to the vault. It runs right after the Project import, before the Area import. A Project gets an empty list only when a complete listing shows its note is absent. The import waits, names the category, and is retried every 5 minutes when:
+  - Obsidian is unreachable;
+  - the listing is incomplete;
+  - a section cannot be read exactly (`conversations_invalid` or `section_unreadable`);
+  - a note still has an older `## Correspondence` section (`legacy_section`).
+
+  While it waits, the panel shows the earlier slices' waiting message (stage `correspondence`) with Retry.
+- **Saves never wait on the vault.** A change is a synchronous SQLite transaction and does not use `withWrite`. Measured on copies, an archive took 0.8 ms on its own and 1.0 ms started during a 665 ms scheduled round of 31 vault reads.
+
+## Not in this slice
+
+- Any new operation, or any change to how pages look, beyond the waiting message and the hold line.
+- Caching mail status, changing what the mail plugins are asked, or changing mailbox state.
+- Changes to the Obsidian plugin or to Inbox Zero.
+- Harnesses, fences or rehearsal modes.
+
+## Known gaps
+
+- Inbox Zero still has two messages that tell the owner to look in Obsidian after a refused add (`deck.ts` and `review-items.ts`). They are stale but harmless; Inbox Zero has its own owner.
+- A note whose TODO section is held gets no conversation take-in until the TODO hold clears, because the take-in rides on the TODO audit's read.
+- While the import waits, `gtd_list_correspondence` returns `not_read` rather than the waiting category; the panel and catalog status name the category.
+- An Obsidian edit to the sections can take about 11 minutes to show.
+- `readCorrespondence` no longer returns `incomplete: false`; no consumer read it.
+- **Obsidian's section writer omits a blank line.** When a note ends with its TODO section and no blank line, and GTD asks the writer to keep TODO unchanged (`preserveTodo`), a new section's heading follows TODO's last line directly. Today's link writer put a blank line there. This is a fault in Obsidian's section writer. It affects the Standard and Relationships sections too, so one small Obsidian change can fix all three. It renders the same. GTD keeps `preserveTodo`.
+- **Limits.**
+  - GTD's contract allows at most 40 conversations per list.
+  - Obsidian's link reader stops at 40 links. GTD no longer uses it.
+  - Obsidian's section reader and writer refuse a section over 16,000 characters.
+
+  After this slice, the import and the take-in depend on GTD's own section parser (40 entries per section) and on Obsidian's 16,000-character section read. The projection depends on the writer's 16,000-character limit. An archive is refused when the Project's Archived list already has 40. The largest live list is an Archived list of 33. The limit is unchanged in this slice.
+
+## Size
+
+Non-test GTD source was 13,114 lines before this slice and 13,409 after (+295).
+
+- **Added:**
+  - the application module (+224);
+  - SQLite (+82);
+  - the projector and the conversation source (+73);
+  - the memory store (+25);
+  - the line keeping and Area lookup in `core/correspondence.ts` (+7);
+  - the app's category words (+2).
+- **Removed:**
+  - the Obsidian correspondence reads, writes and receipts (−56);
+  - the old tool paths and receipts (−40);
+  - `server.ts`, after the shared `waited` helper replaced six waiting blocks (−10);
+  - the panel's receipt handling (−6);
+  - the contract (−5);
+  - the TODO audit's link-write guard (−1).
+
+## Acceptance
+
+[`features/correspondence.feature`](../../plugins/gtd/features/correspondence.feature) covers:
+
+- changing conversations, repeats and the journal;
+- the 40 limits;
+- snoozing against mail status, and the refresh;
+- the state before the import;
+- the projection, which leaves the rest of the note alone and keeps lines as written;
+- take-in, holds and the hold line;
+- the missing note;
+- with Obsidian offline: the panel, the agent and Inbox Zero, and opening the Project page;
+- the audit read logging its time;
+- a held list beside TODO and Relationships delivery;
+- the Area markers.
+
+It runs against the in-memory and SQLite stores, with its `@vault` and `@installation` rules on SQLite. [`features/upgrade.feature`](../../plugins/gtd/features/upgrade.feature) adds the one-time import and its waiting categories. [`features/projection.feature`](../../plugins/gtd/features/projection.feature) adds a renamed note and a held list that does not stop a note moving.
+
+A trial on fresh copies of the owner's data ran with the final build and the real Obsidian plugin.
+
+- **The import:** it read 571 conversations in 155 Projects without waiting and changed no vault file.
+- **The changes:** 12 changes across every note shape present:
+  - adds on notes with no sections;
+  - archives on Active-only notes;
+  - archived-to-active on Archived-only notes;
+  - snoozes on notes with both.
+- **The results:**
+  - nothing was held, and every other file was unchanged;
+  - 11 notes were byte-identical outside the three sections; the twelfth is the blank-line gap above;
+  - 8 of the 9 changes that today's Obsidian link writers can also make gave byte-identical notes.
