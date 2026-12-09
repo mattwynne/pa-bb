@@ -3,7 +3,15 @@ import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import { rpcContract, standardTextLimit } from './contract.ts';
 import { importWaitingMessage } from './app.tsx';
 
-type Version = { text: string; hash: string };
+type Version = { text: string; hash: string; notUpdated?: { reason: string } };
+/** Why Obsidian's Area note does not show the Standard GTD shows, in plain words. */
+const holdWords: Record<string, string> = {
+  standard_edited: 'The Area note in Obsidian has a different standard. GTD shows this one and leaves the note alone until one of them is changed to match the other.',
+  standard_invalid: 'The Area note in Obsidian has a standard GTD cannot keep. GTD shows this one and leaves the note alone until the note\'s standard is changed.',
+  section_refused: 'Obsidian could not save this standard in the Area note. GTD tries again when the note changes.',
+  section_unreadable: 'GTD cannot read the Standard section of the Area note, for example because it has two Standard headings. GTD tries again when the note changes.',
+  note_missing: 'The Area note is missing in Obsidian. GTD keeps this standard and adds it to the note if the note returns.',
+};
 
 export function AreaStandard({ source, id, hasNote }: { source: string; id: string; hasNote: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -115,6 +123,8 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
           </div>
         </form> : version.text ? <p className="gtd-standard-text">{version.text}</p>
           : <button type="button" className="gtd-standard-add" ref={editButton} onClick={() => openEditor('')}>Add standard</button>}
+    {version?.notUpdated && !editing && <p role="status" className="gtd-standard-hint">
+      {holdWords[version.notUpdated.reason] ?? 'The Area note in Obsidian does not show this standard yet. GTD tries again shortly.'}</p>}
     {notice && <p role="status" className="gtd-standard-hint">{notice}</p>}
   </section>;
 }

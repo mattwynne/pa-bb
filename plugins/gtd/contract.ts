@@ -130,7 +130,9 @@ const actionsSnapshot = z.object({
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
 /** An Area's Standard as GTD keeps it, and the version a save names. */
-export const areaStandard = z.object({ text: standardText, hash: noteHash }).strict();
+/** Why Obsidian's note does not show what GTD holds, in the shape catalog status lists it. */
+export const notUpdated = z.object({ id: z.string(), reason: z.string().max(64) }).strict();
+export const areaStandard = z.object({ text: standardText, hash: noteHash, notUpdated: notUpdated.optional() }).strict();
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
 const relationshipRow = z.object({ person: z.string().max(1024), name: z.string(), notePath: z.string().max(1024), role: z.string().max(512) }).strict();
 export const relationshipUpdate = actionTarget.extend({
@@ -139,7 +141,7 @@ export const relationshipUpdate = actionTarget.extend({
 });
 /** A Standard is saved in GTD; Obsidian's note follows. */
 export const standardSaveResult = z.object({ operationId: z.string().uuid(), outcome: z.enum(['saved_in_gtd', 'not_saved']),
-  reason: z.enum(['changed', 'invalid_section', 'import_waiting']).optional() }).strict();
+  reason: z.enum(['changed', 'invalid_section', 'import_waiting', 'no_standard']).optional() }).strict();
 export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles', 'standards']), reason: z.string().max(64),
   categories: z.array(z.string().max(64)).max(12) }).strict();
 const relationshipSnapshot = z.discriminatedUnion('state', [
@@ -224,7 +226,7 @@ export const rpcContract = defineRpcContract({
     output: correspondenceChangeResult,
   },
   listContexts: { input: z.null(), output: z.object({
-    source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor), complete: z.boolean(),
+    source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor),
   }).strict() },
   requestProjectCreation: { input: projectCommand, output: mutationAcceptance },
   addAction: { input: addActionCommand, output: mutationAcceptance },

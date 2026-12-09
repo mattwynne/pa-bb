@@ -328,7 +328,7 @@ test('actions render Markdown, person pills for known People links and coloured 
   }, { rpc: {
     readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, status: 'todo',
       text: 'Sign [the form](https://example.com/form) for [[People/Alex Example|Alex]] and [[People/Sam Unknown]] [[Contexts/Errands]]' }] }),
-    listContexts: async () => ({ source: 'one', names: ['Errands'], colors: { Errands: '#336699' }, complete: true }),
+    listContexts: async () => ({ source: 'one', names: ['Errands'], colors: { Errands: '#336699' } }),
     resolvePeople: async (input: unknown) => {
       resolved.push(input);
       return { source: 'one', people: [{ link: 'People/Alex Example', id: alex.id, name: 'Alex Example',

@@ -33,7 +33,7 @@ test('the Actions view reads active projects and Areas and preserves context suf
     return { version, line: actions.find(action => action.text.startsWith(start))!.line };
   };
   assert.deepEqual(await harness.behavior.callRpc('listContexts', null),
-    { source: 'vault', names: ['Anna', 'Deep Work', 'Errands'], colors: { 'Deep Work': '#7C3AED' }, complete: true });
+    { source: 'vault', names: ['Anna', 'Deep Work', 'Errands'], colors: { 'Deep Work': '#7C3AED' } });
   const browse = () => harness.behavior.callRpc('browseActions', null) as Promise<{
     complete: boolean; nextComplete: boolean; actions: { text: string; next: boolean; areas: { id: string; title: string }[] }[];
   }>;
@@ -54,7 +54,7 @@ test('the Actions view reads active projects and Areas and preserves context suf
     return JSON.parse((value.content[0] as { text: string }).text);
   };
   const firstContextPage = await agentRead('gtd_list_contexts', { limit: 2 });
-  assert.deepEqual(firstContextPage, { source: 'vault', complete: true, names: ['Anna', 'Deep Work'], colors: { 'Deep Work': '#7C3AED' }, nextOffset: 2 });
+  assert.deepEqual(firstContextPage, { source: 'vault', names: ['Anna', 'Deep Work'], colors: { 'Deep Work': '#7C3AED' }, nextOffset: 2 });
   assert.deepEqual((await agentRead('gtd_list_contexts', { offset: firstContextPage.nextOffset })).names, ['Errands']);
   assert.deepEqual((await agentRead('gtd_browse_actions', { context: 'Errands' })).actions, []);
   assert.deepEqual((await agentRead('gtd_browse_actions', { mode: 'all', contexts: ['Deep Work', 'Errands'] })).actions

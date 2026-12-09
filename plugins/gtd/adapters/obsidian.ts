@@ -6,7 +6,7 @@ import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceReceipt, noteSection, noteSaveReceipt, sectionSaveResult } from '../contract.ts';
+import { correspondenceReceipt, noteSection, noteSaveReceipt } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 import type { PeopleSource, Profile } from '../application/people.ts';
@@ -254,7 +254,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
       const name = contextName.safeParse(posix.basename(path, '.md'));
       if (!name.success) continue;
       const color = contextColor.safeParse(properties.color);
-      colors.set(name.data, !malformed && color.success ? color.data : colors.get(name.data) ?? null);
+      colors.set(name.data, !malformed && color.success ? color.data : null);
     }
     const source = this.config.vaultId;
     const under = (path: string) => path.startsWith(areas + '/');

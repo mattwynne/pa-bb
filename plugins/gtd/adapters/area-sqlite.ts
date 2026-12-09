@@ -168,21 +168,21 @@ export function sqliteAreaStore(db: Db) {
     standardsImported,
     /** Store every imported Standard and record the import, in one transaction, once. */
     importStandards: (write: () => void) => db.transaction(() => {
-      if (standardsImported()) return false;
+      if (standardsImported()) return;
       write();
       db.prepare('INSERT INTO gtd_area_standards_catalog VALUES (1, ?)').run(Date.now());
-      return true;
     }).immediate(),
     /** Standards the note does not show yet, with where the Area's note is. A hold that waits for the note to change is left out. */
     pendingStandards: (limit: number) => db.prepare<[number], StandardRow & { generation: string; path: string }>(`
       SELECT s.*, a.generation, a.path FROM gtd_area_standards s JOIN gtd_areas a ON a.id = s.area_id
-      WHERE s.pending = 1 AND a.folder = 0 AND (s.failure IS NULL OR s.failure NOT IN ('section_refused', 'standard_edited', 'standard_invalid')) ORDER BY s.failure IS NOT NULL, s.revision LIMIT ?`).all(limit)
+      WHERE s.pending = 1 AND a.folder = 0 AND (s.failure IS NULL OR s.failure NOT IN ('section_refused', 'standard_edited', 'standard_invalid', 'section_unreadable', 'note_missing')) ORDER BY s.failure IS NOT NULL, s.revision LIMIT ?`).all(limit)
       .map(row => ({ areaId: row.area_id, generation: row.generation, path: row.path, text: row.text, baseline: row.baseline,
         revision: row.revision })),
     standardCounts: () => db.prepare<[], { standards: number; awaitingObsidian: number }>(
       "SELECT count(CASE WHEN text != '' THEN 1 END) AS standards, count(CASE WHEN pending = 1 THEN 1 END) AS awaitingObsidian FROM gtd_area_standards").get()!,
-    standardFailures: () => db.prepare<[], { reason: string; count: number }>(
-      'SELECT failure AS reason, count(*) AS count FROM gtd_area_standards WHERE failure IS NOT NULL GROUP BY failure').all(),
+    /** Each Standard Obsidian's note does not show, by Area ID, and why. */
+    standardFailures: () => db.prepare<[], { id: string; reason: string }>(
+      'SELECT area_id AS id, failure AS reason FROM gtd_area_standards WHERE failure IS NOT NULL ORDER BY area_id').all(),
   };
 }
 export type SqliteAreas = ReturnType<typeof sqliteAreaStore>;

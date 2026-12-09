@@ -254,7 +254,7 @@ try {
     const standardSaves = [];
     let standardText = 'Practice weekly.', standardHash = 'a'.repeat(64);
     const standardReads = [];
-    let homeStandard = '', homeReads = 0;
+    let homeStandard = '', homeReads = 0, learningHold;
     let actionState = 'loading', releaseActions;
     let actionVersion = 'a'.repeat(64);
     let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false;
@@ -414,7 +414,7 @@ try {
       if (method === 'inventoryRevision') return route.fulfill({ json: { ok: true, result: watchRevision } });
       if (method === 'listContexts') return route.fulfill({ json: {
         ok: true, result: { source: 'one', names: contextPickerEmpty ? [] : ['Anna', 'Deep Work', 'Errands'],
-          colors: contextPickerEmpty ? {} : { Anna: '#DB2777', 'Deep Work': '#7C3AED', Errands: '#EA580C' }, complete: true },
+          colors: contextPickerEmpty ? {} : { Anna: '#DB2777', 'Deep Work': '#7C3AED', Errands: '#EA580C' } },
       } });
       if (method === 'browseActions') {
         if (actionBrowseFailure) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
@@ -650,7 +650,8 @@ try {
           if (homeReads === 1) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
           return route.fulfill({ json: { ok: true, result: { waiting: { stage: 'standards', reason: 'categories', categories: ['standard_unreadable'] } } } });
         }
-        result = { text: input.id === 'Areas/Learning.md' ? standardText : homeStandard, hash: standardHash };
+        result = { text: input.id === 'Areas/Learning.md' ? standardText : homeStandard, hash: standardHash,
+          ...(input.id === 'Areas/Learning.md' && learningHold && { notUpdated: { id: 'area-learning', reason: learningHold } }) };
       }
       if (method === 'saveAreaStandard') {
         standardSaves.push(input);
@@ -1863,6 +1864,21 @@ try {
       await switchArea('Learning');
       await standard.getByText('Edit made in Obsidian.', { exact: true }).waitFor();
       assert.equal(await standard.count(), 1);
+      // A Standard Obsidian's note does not show says why, in one status line a screen reader announces.
+      for (const [reason, words] of [['standard_edited', /different standard.*until one of them is changed to match the other/], ['note_missing', /Area note is missing in Obsidian/]]) {
+        learningHold = reason;
+        await switchArea('Folder');
+        await switchArea('Learning');
+        const line = standard.getByRole('status').filter({ hasText: words });
+        await line.waitFor();
+        assert.ok(!/standard_edited|note_missing/.test(await standard.innerText()), 'The panel shows no category codes');
+        await page.screenshot({ path: join(artifacts, `standard-hold-${reason}-${width}.png`) });
+      }
+      learningHold = undefined;
+      await switchArea('Folder');
+      await switchArea('Learning');
+      await standard.getByText('Edit made in Obsidian.', { exact: true }).waitFor();
+      assert.equal(await standard.getByRole('status').count(), 0);
       await switchArea();
       assert.equal(await standard.count(), 0);
       assert.ok(!standardReads.includes('Areas/Folder/'));

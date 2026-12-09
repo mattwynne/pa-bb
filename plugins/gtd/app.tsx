@@ -65,6 +65,7 @@ export function importWaitingMessage({ stage, reason, categories }: z.infer<type
     : stage === 'standards' ? 'Area standards' : 'Projects';
   const why = reason === 'vault_incomplete' ? 'Obsidian could not list the whole vault.'
     : reason === 'unavailable' ? 'Obsidian is not available.'
+    : reason === 'not_read' ? 'GTD has not read this Area note yet.'
     : categories.length ? `Some ${stage === 'people' || stage === 'profiles' || stage === 'standards' ? 'notes' : what} need attention: ${categories.map(category => categoryWords[category] ?? category.replaceAll('_', ' ')).join(', ')}.`
     : 'The import has not finished yet.';
   return `GTD is waiting to ${stage === 'profiles' ? 'copy' : 'import'} your ${what} from Obsidian. ${why} Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog ${stage === 'people' || stage === 'profiles' || stage === 'standards' ? 'status' : 'check'} for the details.`;
@@ -416,7 +417,7 @@ function ActionsPanel() {
           </FilterControls>
         </div>
       </header>
-      {!data?.projectsOnly && (contextError || (catalog && (!catalogMatches || !catalog.complete))) &&
+      {!data?.projectsOnly && (contextError || (catalog && !catalogMatches)) &&
         <p role="status">Some contexts could not be loaded. Use Refresh to try again.</p>}
       {data?.projectsOnly ? <p role="status">Showing Project actions. Area actions require Obsidian.</p>
         : data && !(mode === 'next' ? data.nextComplete : data.complete) &&

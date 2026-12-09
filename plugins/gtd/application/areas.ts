@@ -16,7 +16,7 @@ export type AreaJournalEntry = { requestId: string; areaId: string; command: str
 export type AreaStandard = { text: string; revision: number; baseline: string; version: string | null; pending: boolean; failure: string | null };
 export type StandardOutcome =
   | { state: 'applied' | 'unchanged'; text: string; version: string }
-  | { state: 'changed' | 'invalid_section' | 'not_found' | 'invalid' | 'conflict' };
+  | { state: 'changed' | 'invalid_section' | 'not_found' | 'invalid' | 'not_read' | 'conflict' };
 /** A nested note to record as a child Area when a Project is filed in it. */
 export type ChildArea = { parentId: string; title: string; path: string };
 
@@ -129,6 +129,8 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
   digest(value: string): string },
   committed: (areaId: string) => void = () => {}) {
   const current = (id: string) => store.standard(id) ?? empty;
+  /** The version of each note GTD has not yet read whose Standard section it could not read exactly. */
+  const unreadable = new Map<string, string>();
   /** The version a reader saw: a save that names an older one is refused as changed. */
   const versionOf = (id: string, standard: AreaStandard) =>
     rules.digest(JSON.stringify([id, standard.revision, standard.text]));
@@ -169,14 +171,22 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
     });
   }
   return {
-    observe,
-    /** The Standard as GTD shows it, with the version a save must name. */
+    /**
+     * The Standard as GTD shows it, with the version a save must name and why Obsidian's note does not show it, if it
+     * waits. `null` until GTD has read the Area's note; `undefined` for an Area with no note.
+     */
     view(id: string) {
       return store.transaction(() => {
         if (!area(id)) return undefined;
-        const standard = current(id);
-        return { text: standard.text, version: versionOf(id, standard) };
+        const standard = store.standard(id);
+        if (!standard) return null;
+        return { text: standard.text, version: versionOf(id, standard),
+          ...(standard.failure && { notUpdated: { id, reason: standard.failure } }) };
       });
+    },
+    /** The Areas whose note GTD has not yet read: an Area added after the import. */
+    unread<T extends { id: string }>(notes: T[]) {
+      return store.transaction(() => notes.filter(note => !store.standard(note.id)));
     },
     save({ requestId, id, text, expectedVersion }: { requestId: string; id: string; text: string; expectedVersion: string }): StandardOutcome {
       const draft = rules.normalize(text);
@@ -187,6 +197,7 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
         const result = ((): StandardOutcome => {
           if (!store.get(id)) return { state: 'not_found' };
           if (!area(id)) return { state: 'invalid' };
+          if (!store.standard(id)) return { state: 'not_read' };
           const before = current(id);
           if (versionOf(id, before) !== expectedVersion) return { state: 'changed' };
           if (rules.standard(draft)) return { state: 'invalid_section' };
@@ -210,16 +221,31 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
       const counts = { takenIn: 0, unread: 0, held: 0, cleared: 0 };
       let next = 0;
       const check = async ({ id, path }: { id: string; path: string }) => {
-        const seen = store.transaction(() => current(id));
+        const row = store.transaction(() => store.standard(id)), seen = row ?? empty;
+        let version: string | null = null;
         try {
-          if (seen.version !== null && await source.noteVersion(path, signal) === seen.version) return;
+          version = await source.noteVersion(path, signal);
+          // Only a note that changed is read. A section GTD could not read waits for the note to change too.
+          if (version === null || version === (row ? row.version : unreadable.get(id))) return;
           const read = await source.readStandard(path, signal);
           if (!read) return;
+          unreadable.delete(id);
           const result = observe(id, read, seen);
           if (result === 'taken_in') counts.takenIn++;
           if (result === 'held') counts.held++;
           if (result === 'cleared') counts.cleared++;
-        } catch { signal.throwIfAborted(); counts.unread++; }
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!(error instanceof StandardUnreadable) || version === null) { counts.unread++; return; }
+          const held = row ? store.transaction(() => {
+            const now = current(id);
+            if (JSON.stringify(now) !== JSON.stringify(seen)) return false;
+            store.putStandard(id, { ...now, version, failure: 'section_unreadable' });
+            return now.failure !== 'section_unreadable';
+          }) : !unreadable.has(id);
+          unreadable.set(id, version);
+          if (held) counts.held++;
+        }
       };
       await Promise.all(Array.from({ length: Math.min(READS, notes.length) }, async () => {
         while (next < notes.length) await check(notes[next++]!);

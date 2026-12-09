@@ -42,12 +42,12 @@ export function safeChangeError(e: unknown) {
 /** Browse the configured Areas folder one level at a time, from GTD's copy of it. Reads only. */
 export function areaTargets(settings: () => Promise<Config>, copies: Pick<ListingCopies, 'targets'>) {
   async function scope() {
-    const { vaultId, projectsFolder, areasFolder } = await settings();
+    const { vaultId, areasFolder } = await settings();
     if (vaultId === '__none__') return refuse('Choose a vault first.');
     const [source, ...rest] = vaultId.split('/');
-    return { source, areas: [rest.join('/'), areasFolder].filter(Boolean).join('/'), config: { vaultId, projectsFolder, areasFolder } };
+    return { source, areas: [rest.join('/'), areasFolder].filter(Boolean).join('/') };
   }
-  return async function browse(input: z.infer<typeof browseInput>, _signal: AbortSignal) {
+  return async function browse(input: z.infer<typeof browseInput>) {
     const s = await scope();
     const folder = input.folder ?? s.areas;
     if (folder !== s.areas && !folder.startsWith(s.areas + '/'))
@@ -67,7 +67,6 @@ export function areaTargets(settings: () => Promise<Config>, copies: Pick<Listin
       source: s.source,
       folder,
       entries,
-      incomplete: false,
       nextOffset: start + entries.length < copy!.entries.length ? start + entries.length : null,
     };
   };

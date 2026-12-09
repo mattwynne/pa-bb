@@ -36,7 +36,6 @@ export function ContextPicker({ source, selected, onChange, disabled, contexts }
     <summary>Contexts{selected.length ? ` · ${selected.join(', ')}` : ''}</summary>
     {unavailable ? <p role="status">Could not load contexts. <button type="button" onClick={retry}>Retry</button></p>
       : !catalog ? <p role="status">Loading contexts…</p>
-        : !catalog.complete ? <p role="status">Some contexts could not be loaded. <button type="button" onClick={retry}>Retry</button></p>
           : !names.length ? <p>Create context notes in the Obsidian vault’s <code>Contexts</code> folder.</p> : null}
     {!!names.length && <div className="gtd-context-options" role="group" aria-label="Contexts">
       {names.map(name => <label key={name}>

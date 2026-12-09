@@ -39,17 +39,3 @@ export function sqliteListingStore(db: Db): ListingStore {
   };
 }
 
-/** The same copies in memory. A failed transaction restores the previous state. */
-export function memoryListingStore(): ListingStore {
-  let copies: { contexts?: ListingCopy<ContextDefinition>; targets?: ListingCopy<AreaTarget> } = {};
-  return {
-    transaction(run) {
-      const saved = structuredClone(copies);
-      try { return run(); } catch (error) { copies = saved; throw error; }
-    },
-    contexts: () => structuredClone(copies.contexts),
-    putContexts(copy) { copies.contexts = structuredClone({ ...copy, items: [...copy.items].sort((a, b) => a.name.localeCompare(b.name)) }); },
-    targets: () => structuredClone(copies.targets),
-    putTargets(copy) { copies.targets = structuredClone({ ...copy, items: [...copy.items].sort((a, b) => a.path.localeCompare(b.path, 'en')) }); },
-  };
-}

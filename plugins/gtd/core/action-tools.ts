@@ -40,9 +40,9 @@ function page<T>(rows: T[], { limit = 100, offset = 0 }: z.input<typeof paging>)
 
 export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
   const contexts = async (input: z.input<typeof paging>, signal: AbortSignal) => {
-    const { source, complete, names, colors } = await ports.listContexts(signal);
+    const { source, names, colors } = await ports.listContexts(signal);
     const { items, nextOffset } = page(names, input);
-    return { source, complete, names: items,
+    return { source, names: items,
       colors: Object.fromEntries(items.filter(name => Object.hasOwn(colors, name)).map(name => [name, colors[name]])), nextOffset };
   };
   const actions = async (input: z.input<typeof browseInput>, signal: AbortSignal) => {
@@ -87,8 +87,8 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
       const { json, ...query } = input.options;
       try {
         const result = await contexts(query, context.signal ?? AbortSignal.timeout(30000));
-        return { exitCode: result.complete ? 0 : 2, stdout: json ? JSON.stringify(result)
-          : [...result.names.map(name => JSON.stringify(name)), ...footer(result)].join('\n') };
+        return { exitCode: 0, stdout: json ? JSON.stringify(result)
+          : [...result.names.map(name => JSON.stringify(name)), ...footer({ ...result, complete: true })].join('\n') };
       } catch { throw new PluginCliError(failure, { code: 'source_unavailable' }); }
     } }),
     'actions browse': cliCommand({ summary: 'Browse open actions across GTD projects and Areas', options: {

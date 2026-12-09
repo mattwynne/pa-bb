@@ -243,7 +243,7 @@ export class Installation {
       const status = await this.cli('catalog', 'status');
       // A held Standard waits for the owner, not for the projection.
       const standards = status.areas?.standards;
-      const held = (standards?.notUpdated ?? []).reduce((sum: number, row: { count: number }) => sum + row.count, 0);
+      const held = (standards?.notUpdated ?? []).length;
       if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian && (standards?.awaitingObsidian ?? 0) <= held) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }

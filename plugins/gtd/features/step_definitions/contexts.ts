@@ -107,3 +107,15 @@ Then('the Area {string} lists {string} in GTD', async function (this: ContextsWo
   const { actions } = await this.installation!.tool('gtd_list_actions', { ...await area(this, title), kind: 'area' });
   assert.ok(actions.some((row: { text: string }) => row.text === action), JSON.stringify(actions.length));
 });
+const standard = async (world: ContextsWorld, title: string) => {
+  const ref = await area(world, title);
+  const page = await world.installation!.host.harness.behavior.callRpc('readAreaStandard', ref);
+  assert.deepEqual(await world.installation!.tool('gtd_read_area_standard', ref), page);
+  return page as { text?: string; waiting?: { stage: string; reason: string } };
+};
+Then('the Standard of {string} says GTD has not read its note yet, on the page and to the agent', async function (this: ContextsWorld, title: string) {
+  assert.deepEqual((await standard(this, title)).waiting, { stage: 'standards', reason: 'not_read', categories: [] });
+});
+Then('the Standard of {string} is empty on the page and to the agent', async function (this: ContextsWorld, title: string) {
+  assert.equal((await standard(this, title)).text, '');
+});

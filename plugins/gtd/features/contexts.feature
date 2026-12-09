@@ -39,3 +39,6 @@ Feature: GTD shows the Contexts and the Area picker from its own copies
     Then the Area picker offers "Areas/Home/Garden.md"
     When an agent files the Project "Paint the fence" in "Areas/Home/Garden.md"
     Then "Garden" is a child Area of "Home" with "Paint the fence" filed in it
+    And the Standard of "Garden" says GTD has not read its note yet, on the page and to the agent
+    When the scheduled pass runs
+    Then the Standard of "Garden" is empty on the page and to the agent

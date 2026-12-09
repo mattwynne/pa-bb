@@ -49,8 +49,12 @@ export function listingCopies(store: ListingStore) {
     /** How many Contexts and Areas folder entries the copies hold, `null` before the first listing. */
     counts: () => store.transaction(() => ({ contexts: store.contexts()?.items.length ?? null, areaTargets: store.targets()?.items.length ?? null })),
     /** Whether the copy has this note under the Areas folder. */
-    hasNote(path: string) {
-      return store.transaction(() => !!store.targets()?.items.some(item => item.kind === 'note' && item.path === path));
+    /** Whether the copy of `folder` in `source` lists the note. A copy of another vault or folder lists nothing. */
+    hasNote(source: string, folder: string, path: string) {
+      return store.transaction(() => {
+        const copy = store.targets();
+        return copy?.source === source && copy.folder === folder && copy.items.some(item => item.kind === 'note' && item.path === path);
+      });
     },
   };
 }

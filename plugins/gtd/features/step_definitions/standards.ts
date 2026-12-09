@@ -62,6 +62,10 @@ Then('the save is {word}', function (this: StandardWorld, state: string) {
   assert.equal(this.standardOutcome?.state, state);
   if (state !== 'applied') assert.equal(standardJournal(this).length, 0);
 });
+Given('GTD has imported their Standards, which are empty', function (this: StandardWorld) {
+  this.areaStore.transaction(() => { for (const area of this.areaStore.list()) this.areaStore.putStandard(area.id,
+    { text: '', revision: 0, baseline: '', version: null, pending: false, failure: null }); });
+});
 Given('the Area {string} that is only a folder', function (this: StandardWorld, title: string) {
   this.areaStore.transaction(() => this.areaStore.add({ id: 'area-' + randomUUID(), title, parentId: null, folder: true }, `Areas/${title}/`));
 });
@@ -110,9 +114,12 @@ Then('another projection pass writes nothing', async function (this: StandardWor
 });
 Then('GTD shows nothing waiting for Standards', function (this: StandardWorld) {
   assert.deepEqual([this.areaCatalog!.standardCounts().awaitingObsidian, this.areaCatalog!.standardFailures()], [0, []]);
+  for (const { id } of areaNotes(this)) assert.equal(this.standards.view(id)?.notUpdated, undefined);
 });
-Then('GTD shows that Obsidian is not yet updated for the Standard of {string} because {word}', function (this: StandardWorld, _title: string, reason: string) {
-  assert.deepEqual(this.areaCatalog!.standardFailures(), [{ reason, count: 1 }]);
+Then('GTD shows that Obsidian is not yet updated for the Standard of {string} because {word}', function (this: StandardWorld, title: string, reason: string) {
+  const { id } = this.area(title);
+  assert.deepEqual(this.areaCatalog!.standardFailures(), [{ id, reason }]);
+  assert.deepEqual(view(this, title).notUpdated, { id, reason });
   assert.equal(this.areaCatalog!.standardCounts().awaitingObsidian, 1);
 });
 Given('the child Area {string} of {string} with its note and no Standard section', async function (this: StandardWorld, child: string, parent: string) {
@@ -149,8 +156,10 @@ Then('the projection does not try it again', async function (this: StandardWorld
   this.vault!.refuseSections = refuse;
   assert.deepEqual([pass.standards, this.vault!.writes, noteBody(this, 'Home').body], [0, writes, body]);
 });
-Then('GTD shows that the Standard of {string} waits because {word}', function (this: StandardWorld, _title: string, reason: string) {
-  assert.deepEqual([this.areaCatalog!.standardFailures(), this.areaCatalog!.standardCounts().awaitingObsidian], [[{ reason, count: 1 }], 0]);
+Then('GTD shows that the Standard of {string} waits because {word}', function (this: StandardWorld, title: string, reason: string) {
+  const { id } = this.area(title);
+  assert.deepEqual([this.areaCatalog!.standardFailures(), this.areaCatalog!.standardCounts().awaitingObsidian], [[{ id, reason }], 0]);
+  assert.deepEqual(view(this, title).notUpdated, { id, reason });
 });
 Then('the journal records no Standard taken in', function (this: StandardWorld) {
   assert.equal(standardJournal(this).filter(entry => entry.command === 'standard_observed').length, 0);
@@ -209,7 +218,12 @@ Then('catalog status shows nothing waiting for Standards', async function (this:
 });
 Then('catalog status shows the Standard of one Area not updated because {word}', async function (this: StandardWorld, reason: string) {
   const { areas } = await this.installation!.cli('catalog', 'status');
-  assert.deepEqual([areas.standards.awaitingObsidian, areas.standards.notUpdated], [1, [{ reason, count: 1 }]]);
+  const home = await area(this, 'Home');
+  assert.deepEqual([areas.standards.awaitingObsidian, areas.standards.notUpdated], [1, [{ id: home.id, reason }]]);
+  // The Area page and the agent read the same hold.
+  const shown = await this.installation!.host.harness.behavior.callRpc('readAreaStandard', { source: 'vault', id: areaId('Home') });
+  assert.deepEqual((shown as { notUpdated?: unknown }).notUpdated, { id: home.id, reason });
+  assert.deepEqual((await readTool(this, 'Home')).notUpdated, { id: home.id, reason });
 });
 Then('the panel and the agent tool show the Standard {string} for {string}', async function (this: StandardWorld, standard: string, title: string) {
   const panel = await this.installation!.host.harness.behavior.callRpc('readAreaStandard', { source: 'vault', id: areaId(title) });
@@ -268,11 +282,16 @@ Given('the note {string} has two Standard sections', function (this: StandardWor
   notes.set(path, notes.get(path)! + '\n## Standard\n\nA second one.\n');
   this.before = snapshot(this.installation!);
 });
-When('the note {string} has one Standard section again and the scheduled pass runs', async function (this: StandardWorld, path: string) {
+When('the note {string} has one Standard section again and GTD starts again', async function (this: StandardWorld, path: string) {
   const notes = this.installation!.notes;
   notes.set(path, notes.get(path)!.replace('\n## Standard\n\nA second one.\n', ''));
-  await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
-  this.status = await this.installation!.cli('catalog', 'status');
+  await this.installation!.restart();
+  await this.installation!.startImport();
+  for (let attempt = 0; attempt < 400; attempt++) {
+    this.status = await this.installation!.cli('catalog', 'status');
+    if (!['not_started', 'running'].includes(this.status.areas.standards.state)) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
 });
 const expectedStandards = { Home: 'Sweep weekly.', Work: '### Weekly\n\nClear the desk.', Garden: '' };
 const served = async (world: StandardWorld) => Object.fromEntries(await Promise.all(Object.keys(expectedStandards)
@@ -307,4 +326,9 @@ Then('the Standard import has finished and {string} has an empty Standard', asyn
 });
 Then('GTD wrote nothing to the vault', function (this: StandardWorld) {
   assert.equal(this.installation!.writes.length, (this.before as { writes: number }).writes);
+});
+Then('the Standard of {string} waits until GTD has read its note, and a save is refused until then', function (this: StandardWorld, title: string) {
+  const { id } = this.area(title);
+  assert.equal(this.standards.view(id), null);
+  assert.equal(this.standards.save({ requestId: randomUUID(), id, text: 'Water before nine.', expectedVersion: 'a'.repeat(64) }).state, 'not_read');
 });

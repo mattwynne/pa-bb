@@ -28,7 +28,7 @@ import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, e
 import { z } from 'zod';
 import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
 import { mutations, type Command } from './core/mutations.ts';
-import { splitActionContexts, withActionContexts } from './core/contexts.ts';
+import { contextsFolder, splitActionContexts, withActionContexts } from './core/contexts.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, peopleListInput, peopleResolveInput, personReference } from './person-contract.ts';
 import { PersonLookup } from './core/person-lookup.ts';
 import { researchPersonBio, type ResearchBio } from './core/person-bio.ts';
@@ -98,7 +98,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
     braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
   });
-  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'standard_read' | 'standard_save' | 'watch' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_recovery' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
+  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'watch' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_read' | 'correspondence_recovery' | 'correspondence_mail' | 'correspondence_archive' | 'correspondence_add' | 'correspondence_snooze' | 'area_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
     const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
       'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
     bb.log.warn(`GTD ${stage} ${safe}`);
@@ -664,8 +664,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const readStandard = (input: z.infer<typeof reference>) => {
     if (!standardsReady()) return { waiting: standardWaiting() };
     const view = standards.view(localArea(input)?.area.id ?? '');
-    if (!view) throw new Error('This Area has no Standard. Add an Area note in Obsidian to set one.');
-    return { text: view.text, hash: view.version };
+    if (view === undefined) throw new Error('This Area has no Standard. Add an Area note in Obsidian to set one.');
+    // An Area added after the import shows its Standard once GTD has read its note, on the next pass.
+    if (view === null) return { waiting: { stage: 'standards' as const, reason: 'not_read', categories: [] } };
+    return { text: view.text, hash: view.version, ...(view.notUpdated && { notUpdated: view.notUpdated }) };
   };
   /** Save a Standard in GTD, as the panel and the agent tool do. Repeating an operation ID returns its first outcome. */
   const saveStandard = (input: z.infer<typeof areaStandardInput>) => {
@@ -675,6 +677,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       expectedVersion: input.expectedHash });
     if (outcome.state === 'applied' || outcome.state === 'unchanged') return { operationId, outcome: 'saved_in_gtd' as const };
     if (outcome.state === 'changed' || outcome.state === 'invalid_section') return { operationId, outcome: 'not_saved' as const, reason: outcome.state };
+    if (outcome.state === 'not_read') return { operationId, outcome: 'not_saved' as const, reason: 'import_waiting' as const };
+    if (outcome.state === 'not_found' || outcome.state === 'invalid') return { operationId, outcome: 'not_saved' as const, reason: 'no_standard' as const };
     return { operationId, outcome: 'not_saved' as const };
   };
   const standardToolNames = ['gtd_read_area_standard', 'gtd_save_area_standard'] as const;
@@ -688,7 +692,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   });
   bb.agents.registerTool({
     name: standardToolNames[1], parameters: areaStandardInput,
-    description: 'Save an explicitly requested Standard for one GTD Area. Read it first with gtd_read_area_standard and pass that version as expectedHash, with a fresh UUID operationId; repeating an operationId returns its first outcome. saved_in_gtd means GTD saved it, and Obsidian\'s Area note follows. not_saved with changed means the Standard changed since it was read: read it again. invalid_section means the text has a heading that would start a new section, an unclosed code block, HTML block or comment, or a Standard, TODO or Relationships heading. Edit the Standard here, not in the Area note.',
+    description: 'Save an explicitly requested Standard for one GTD Area. Read it first with gtd_read_area_standard and pass that version as expectedHash, with a fresh UUID operationId; repeating an operationId returns its first outcome. saved_in_gtd means GTD saved it; Obsidian\'s Area note follows when it can, and otherwise gtd_read_area_standard reports notUpdated with the reason. import_waiting means GTD has not read the Area note yet: try again shortly. no_standard means the Area has no note. not_saved with changed means the Standard changed since it was read: read it again. invalid_section means the text has a heading that would start a new section, an unclosed code block, HTML block or comment, or a Standard, TODO or Relationships heading. Edit the Standard here, not in the Area note.',
     async execute(input) {
       return { content: [{ type: 'text', text: JSON.stringify(saveStandard(input)) }] };
     },
@@ -1042,22 +1046,24 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (input.name !== undefined) return projects.rename({ requestId: request, id, title: input.name });
     if (input.status) return setCatalogStatus({ ...input, status: input.status, requestId: request });
     if (!areasReady()) return { state: 'invalid' };
+    const { vaultId, root, areasFolder } = scopeFor((await configured('areasFolder')).config);
+    const listed = (path: string) => listings.hasNote(vaultId, [root, areasFolder].filter(Boolean).join('/'), path);
     // Each reference is an Area ID or a path GTD knows. A nested note GTD does not yet know becomes a child Area.
     const areaIds: string[] = [], children: ChildArea[] = [];
     for (const ref of input.areaPaths ?? (input.areaPath ? [input.areaPath] : [])) {
       const known = localArea({ source: input.source, id: ref });
       if (known) { areaIds.push(known.area.id); continue; }
-      const child = childArea(ref);
+      const child = childArea(ref, listed);
       if (!child) return { state: 'invalid' };
       children.push(child);
     }
     return areaCmds.fileProject({ requestId: request, projectId: id, areaIds, children });
   };
   /** A nested note in a known top-level Area, one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */
-  const childArea = (path: string): ChildArea | undefined => {
+  const childArea = (path: string, listed: (path: string) => boolean): ChildArea | undefined => {
     if (!path.endsWith('.md') || path !== posix.normalize(path)) return;
     const parent = areaCatalog.listed().find(area => !area.parentId && path.startsWith(area.notePath!.replace(/\/$|\.md$/u, '') + '/'));
-    if (!parent || !listings.hasNote(path)) return;
+    if (!parent || !listed(path)) return;
     return { parentId: parent.id, title: posix.basename(path, '.md'), path };
   };
   const linkChanges = new Map<string, Promise<unknown>>();
@@ -1222,9 +1228,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const listContexts = async (signal: AbortSignal) => {
     try {
       const { config } = await configured('projectsFolder');
-      const copy = listings.contexts();
-      if (!copy || copy.source !== scopeFor(config).vaultId) throw new GtdError('source_unavailable');
-      return { source: copy.source, complete: true, names: copy.items.map(item => item.name),
+      const copy = listings.contexts(), { vaultId, root } = scopeFor(config);
+      // A copy of another vault or folder is not shown: the controls say the Contexts could not be loaded until the next pass.
+      if (!copy || copy.source !== vaultId || copy.folder !== [root, contextsFolder].filter(Boolean).join('/')) throw new GtdError('source_unavailable');
+      return { source: copy.source, names: copy.items.map(item => item.name),
         colors: Object.fromEntries(copy.items.flatMap(({ name, color }) => color ? [[name, color]] : [])) };
     } catch (error) {
       const safe = safeError(error, signal);
@@ -1833,15 +1840,18 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   };
   /** Every PROFILE_CHECK_MS, take in each Standard section whose note changed. Obsidian being unavailable changes nothing. */
   async function refreshStandards(scope: { source: string; root: string }, signal: AbortSignal) {
-    if (Date.now() - standardsCheckedAt < PROFILE_CHECK_MS) return;
+    // Every pass reads the notes of Areas GTD has not read yet; every note's version is checked every PROFILE_CHECK_MS.
+    const due = Date.now() - standardsCheckedAt >= PROFILE_CHECK_MS;
+    const notes = due ? standardNotes() : standards.unread(standardNotes());
+    if (!notes.length) return;
     try {
       const started = performance.now();
-      const { takenIn, unread, held, cleared } = await standards.refresh(standardNotes(), standardSource(scope), signal);
-      if (!unread) standardsCheckedAt = Date.now();
+      const { takenIn, unread, held, cleared } = await standards.refresh(notes, standardSource(scope), signal);
+      if (due) standardsCheckedAt = Date.now();
       // A Standard that starts or stops waiting is logged once; a check that finds nothing new is logged only after a start.
       if (!standardsLogged || takenIn || unread || held || cleared) {
         standardsLogged = true;
-        bb.log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${standardNotes().length} taken_in=${takenIn} held=${held} ` +
+        bb.log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${notes.length} taken_in=${takenIn} held=${held} ` +
           `cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
       }
     } catch {
@@ -2033,6 +2043,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     }
     const { problems } = result;
     standardImport = { state: 'waiting', reason: result.reason, ...(problems && { problems }) };
+    standardsCheckedAt = Date.now();
     const categories = [...new Set(problems?.map(problem => problem.reason))].sort().join(',');
     bb.log.warn(`GTD catalog stage=standard_import outcome=waiting reason=${result.reason}` +
       (problems ? ` notes=${problems.length} categories=${categories}` : ''));
@@ -2068,8 +2079,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       await importAreaCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => {
         areaImport = { state: 'waiting', reason: 'unavailable' };
       });
-    // A Standard import that waits is tried again each pass: a section that could not be read may read now.
-    if (areasReady() && !areaCatalog.standardsImported() && standardImport.state !== 'running')
+    // A Standard import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix is
+    // tried again every PROFILE_CHECK_MS.
+    if (areasReady() && !areaCatalog.standardsImported() && standardImport.state !== 'running' &&
+        (standardImport.reason !== 'standards' || Date.now() - standardsCheckedAt >= PROFILE_CHECK_MS))
       await importStandards(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
     // People that need attention wait for the next start too.
     if (areasReady() && !peopleCatalog.imported() && peopleImport.state !== 'running' && peopleImport.reason !== 'people')
@@ -2195,7 +2208,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         return { exitCode, stdout: stdout || 'No active projects without an emoji prefix.' };
       },
     }),
-    'area-targets': cliCommand({summary:'Browse exact Area note targets, including nested notes',options:{folder:{type:'string',description:'Full folder path returned by a previous browse'},offset:{type:'integer',min:0,max:5000,description:'Continue at returned nextOffset'},json:{type:'boolean',description:'Emit structured target paths'}},async run(input,context){try{const {json,...args}=input.options;const result=await browseAreaTargets(browseInput.parse(args),context.signal??AbortSignal.timeout(30000));return {exitCode:result.incomplete?2:0,stdout:json?JSON.stringify(result):[...result.entries.map(e=>`${e.kind}: ${e.path}`),...(result.incomplete?['Partial listing.']:[]),...(result.nextOffset===null?[]:[`Continue with --offset ${result.nextOffset}`])].join('\n')};}catch(e){throw new PluginCliError(safeChangeError(e),{code:'source_unavailable'});}}}),
+    'area-targets': cliCommand({summary:'Browse exact Area note targets, including nested notes',options:{folder:{type:'string',description:'Full folder path returned by a previous browse'},offset:{type:'integer',min:0,max:5000,description:'Continue at returned nextOffset'},json:{type:'boolean',description:'Emit structured target paths'}},async run(input,context){try{const {json,...args}=input.options;const result=await browseAreaTargets(browseInput.parse(args));return {exitCode:0,stdout:json?JSON.stringify(result):[...result.entries.map(e=>`${e.kind}: ${e.path}`),...(result.nextOffset===null?[]:[`Continue with --offset ${result.nextOffset}`])].join('\n')};}catch(e){throw new PluginCliError(safeChangeError(e),{code:'source_unavailable'});}}}),
     areas: cliCommand({ summary: 'List areas of focus from the Areas folder', options: {
       limit: { type: 'integer', min: 1, max: 200, description: 'Areas per page, 1–200 (default 200); output may page earlier at 48 KB' },
       cursor: { type: 'string', description: 'Continue a returned listing; expires after five idle minutes' },

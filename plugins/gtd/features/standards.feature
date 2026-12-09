@@ -7,6 +7,7 @@ Feature: An Area's Standard is GTD's
 
     Background:
       Given a GTD catalog with the top-level Areas "Home" and "Work"
+      And GTD has imported their Standards, which are empty
 
     Scenario: A saved Standard is shown at once and after a restart
       When I save the Standard "Keep the house tidy." for "Home"
@@ -61,6 +62,8 @@ Feature: An Area's Standard is GTD's
 
     Scenario: A child Area's note gets a Standard section on its first save
       Given the child Area "Garden" of "Home" with its note and no Standard section
+      Then the Standard of "Garden" waits until GTD has read its note, and a save is refused until then
+      When GTD checks the Area notes
       Then the Standard of "Garden" is ""
       When I save the Standard "Water before nine." for "Garden"
       Then the note for the Area "Home/Garden" has the Standard "Water before nine." and is otherwise unchanged
@@ -192,5 +195,5 @@ Feature: An Area's Standard is GTD's
       When GTD starts on the new version
       Then the Standard import waits with the category standard_unreadable, and the panel and the agent say so
       And nothing in the vault changed
-      When the note "Areas/Work.md" has one Standard section again and the scheduled pass runs
+      When the note "Areas/Work.md" has one Standard section again and GTD starts again
       Then every Standard is served from GTD and the nested note's Area has an empty one
