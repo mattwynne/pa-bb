@@ -223,7 +223,7 @@ Feature: Obsidian shows what GTD decided
       """
       | Person | Role |
       | --- | --- |
-      | [[People/Alex Example]] | Painter |
+      | [[People/Alex Example\|Alex]] | Painter |
       """
     And GTD has imported People and roles
     When someone renames the People note "Alex Example" to "Alex Sample" in Obsidian <links>
@@ -231,20 +231,53 @@ Feature: Obsidian shows what GTD decided
     Then the Project "Paint the fence" lists "Alex Sample" as "Painter"
     And "Alex Sample" is found by the path "People/Alex Sample.md" and still by "People/Alex Example.md"
     And the journal records that GTD followed the note once
-    And nothing more was written to the vault and nothing waits
+    And the note for "Paint the fence" has this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Sample\|Alex]] | Painter |
+      """
+    And <written> written to the vault and nothing waits
     When I give "Sam Example" the role "Owner" on the Project "Paint the fence"
     Then the note for "Paint the fence" has this Relationships table:
       """
       | Person | Role |
       | --- | --- |
-      | [[People/Alex Sample]] | Painter |
+      | [[People/Alex Sample\|Alex]] | Painter |
       | [[People/Sam Example]] | Owner |
       """
 
     Examples:
-      | links                       |
-      | and updates the links to it |
-      | without updating links      |
+      | links                       | written           |
+      | and updates the links to it | nothing more was  |
+      | without updating links      | one table was     |
+
+  Scenario: A People note renamed only in case is the same note
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    When someone renames the People note "Alex Example" to "Alex example" in Obsidian without updating links
+    And the projection runs
+    Then "Alex example" is found by the path "People/Alex example.md" and still by "People/Alex Example.md"
+    And the journal records that GTD followed the note once
+
+  Scenario: A new People note at a renamed note's old path is a new Person
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    And "Alex Example" has the role "Painter" on the Project "Paint the fence"
+    When someone renames the People note "Alex Example" to "Alex Sample" in Obsidian without updating links
+    And the projection runs
+    And someone adds the People note "Alex Example" with the contact_id "contact-4" in Obsidian
+    And the projection runs
+    Then "Alex Example" is a Person standing for the contact "contact-4", and their note declares their ID and nothing else changed
+    And the Project "Paint the fence" lists "Alex Sample" as "Painter"
+
+  Scenario: A People note renamed onto another person's note takes its place
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    When someone deletes the People note "Sam Example" and renames "Alex Example" to "Sam Example" in Obsidian
+    And the projection runs
+    Then "Sam Example" is found by the path "People/Sam Example.md" and still by "People/Alex Example.md"
+    And GTD shows that it does not follow the People note of the other person because note_missing
 
   Scenario: A People note that already declares another id keeps it and waits
     Given the People notes "Alex Example" and "Sam Example"

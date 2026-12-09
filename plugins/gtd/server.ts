@@ -4,6 +4,7 @@ import { listedProject, sqliteProjectStore } from './adapters/project-sqlite.ts'
 import { sqliteAreaStore } from './adapters/area-sqlite.ts';
 import { sqlitePeopleStore } from './adapters/people-sqlite.ts';
 import { peopleCommands, preparePeopleImport, type ImportOwner, type PeopleSource } from './application/people.ts';
+import { pathKey } from './core/path-key.ts';
 import { areaCommands, type ChildArea } from './application/areas.ts';
 import { inNextActions, projectCommands, type ProjectOutcome } from './application/projects.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -146,7 +147,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const peopleCatalog = sqlitePeopleStore(db);
   const peopleReady = () => areasReady() && peopleCatalog.imported();
   const peopleFolder = () => posix.join(catalog.scope()?.root ?? '', 'People');
-  const people = peopleCommands(peopleCatalog.store, path => isPersonNotePath(path, peopleFolder()), () => 'person-' + randomUUID(),
+  const people = peopleCommands(peopleCatalog.store, { isPerson: path => isPersonNotePath(path, peopleFolder()), key: pathKey },
+    () => 'person-' + randomUUID(),
     () => wakeProjection());
   const production = projectActionOwnership(bb, () => settings.get(), legacyOwnershipEvidence, withWrite, catalog, areaCatalog);
   const projectActions = {
@@ -283,7 +285,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
     const [vaultId, ...path] = (config.vaultId ?? '').split('/');
     const root = path.join('/');
-    const note = findPerson(id)?.path ?? id;
+    const person = findPerson(id);
+    const note = person?.path ?? id;
+    // A person whose note another person's note has replaced has no note.
+    if (person && peopleCatalog.store.byPath(note)?.id !== person.id) throw new GtdError('invalid_source');
     if (source !== vaultId || !relativeFolder.safeParse(note).success ||
         !isPersonNotePath(note, posix.join(root, 'People'))) throw new GtdError('invalid_source');
     return { vaultId, root, path: note };
@@ -322,8 +327,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       throw new Error('Could not open this People note. Check the vault and the relationship link.');
     }
   };
-  const peopleDirectory = (selection: Awaited<ReturnType<typeof configured>>, signal: AbortSignal) =>
-    backendFor(selection).readPeople(signal);
   /** The Projects and Areas whose roles count as an Area's: the Area and every Project filed in it or its child Areas. */
   const areaOwners = (ref: z.infer<typeof reference>) => {
     const area = localArea(ref);
@@ -336,7 +339,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const readDirectory = async (signal: AbortSignal) => {
     if (!peopleReady()) throw importWaiting();
     const selection = await configured('projectsFolder');
-    const directory = await peopleDirectory(selection, signal);
+    const directory = await backendFor(selection).readPeople(signal);
     if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
     if (directory.complete) people.reconcile(directory.notes);
     return { ...directory, notes: new Map(directory.notes.map(note => [note.path, note])) };
@@ -345,7 +348,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     try {
       const { source, notes, complete } = await readDirectory(signal);
       const filter = area && peopleCatalog.involvedIn(areaOwners(area));
-      const listed = peopleCatalog.list().filter(person => notes.has(person.path) && (!filter || filter.has(person.id))).map(person => {
+      const listed = peopleCatalog.list().filter(person => notes.has(person.path) && peopleCatalog.store.byPath(person.path)?.id === person.id &&
+        (!filter || filter.has(person.id))).map(person => {
         const note = notes.get(person.path)!;
         return { id: person.id, notePath: person.path, ...personSummary(person.path, note.malformed ? {} : note.properties) };
       });
@@ -658,8 +662,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       const unseen = people.unseen(input.changes);
       let found: string[] = [];
       if (unseen.length) {
-        const directory = await peopleDirectory(await configured('projectsFolder'), signal);
-        found = unseen.filter(path => directory.notes.some(note => note.path === path));
+        // GTD catches up with the People folder first, so a new note at an earlier note's path is its own Person.
+        const directory = await readDirectory(signal);
+        found = unseen.filter(path => directory.notes.has(path));
         if (found.length < unseen.length && !directory.complete) return { outcome: 'not_saved', reason: 'unavailable' } as const;
       }
       const outcome = people.update({ requestId: input.requestId, ownerId, changes: input.changes, found });

@@ -21,6 +21,7 @@ import { memoryPeopleStore } from '../../adapters/people-memory.ts';
 import { sqlitePeopleStore, type SqlitePeople } from '../../adapters/people-sqlite.ts';
 import { isPersonNotePath } from '../../core/relationships.ts';
 import { personEntry } from '../../adapters/obsidian.ts';
+import { pathKey } from '../../core/path-key.ts';
 
 export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
 export const areaId = (title: string) => `Areas/${title}.md`;
@@ -194,7 +195,7 @@ export class GtdWorld extends World {
     this.areas = areaCommands(this.areaStore, this.store, this.projects, areaActions, projectRules, () => 'area-' + randomUUID());
     if (kind === 'memory') this.peopleStore = (this.memoryPeople ??= memoryPeopleStore()).store;
     else this.peopleStore = (this.peopleCatalog = sqlitePeopleStore(this.db as never)).store;
-    this.people = peopleCommands(this.peopleStore, path => isPersonNotePath(path, 'People'), () => 'person-' + randomUUID());
+    this.people = peopleCommands(this.peopleStore, { isPerson: path => isPersonNotePath(path, 'People'), key: pathKey }, () => 'person-' + randomUUID());
   }
   peopleJournal() {
     return this.peopleCatalog ? this.peopleCatalog.journal(100) : this.memoryPeople!.journal();

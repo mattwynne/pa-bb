@@ -32,9 +32,12 @@ export function sqlitePeopleStore(db: Db) {
   const person = (id: string) => db.prepare<[string], PersonState>('SELECT id, name, path, contact FROM gtd_people WHERE id = ?').get(id);
   const ownerOf = (path: string) => db.prepare<[string], { person_id: string }>(
     'SELECT person_id FROM gtd_person_aliases WHERE path_key = ?').get(pathKey(path))?.person_id;
+  /** A path names the person whose note is there now; a new note at an earlier note's path takes it over. */
+  const alias = (path: string, id: string) => db.prepare(`INSERT INTO gtd_person_aliases VALUES (?, ?, ?)
+    ON CONFLICT (path_key) DO UPDATE SET path = excluded.path, person_id = excluded.person_id`).run(path, pathKey(path), id);
   const insertPerson = (row: PersonState) => {
     db.prepare('INSERT INTO gtd_people (id, name, path, contact) VALUES (?, ?, ?, ?)').run(row.id, row.name, row.path, row.contact);
-    db.prepare('INSERT INTO gtd_person_aliases VALUES (?, ?, ?)').run(row.path, pathKey(row.path), row.id);
+    alias(row.path, row.id);
   };
   /** Mark an owner's table for projection. An owner with no table yet starts from no rows. */
   const mark = (ownerId: string) => db.prepare(`INSERT INTO gtd_role_tables VALUES (?, '', 1, 1, NULL)
@@ -46,12 +49,14 @@ export function sqlitePeopleStore(db: Db) {
     person,
     byPath: path => person(ownerOf(path) ?? ''),
     addPerson: insertPerson,
-    follow(id, path, name) {
+    follow(id, path, name, relink) {
       db.prepare('UPDATE gtd_people SET path = ?, name = ?, version = version + 1 WHERE id = ?').run(path, name, id);
-      db.prepare(`INSERT INTO gtd_person_aliases VALUES (?, ?, ?)
-        ON CONFLICT (path_key) DO UPDATE SET path = excluded.path, person_id = excluded.person_id`).run(path, pathKey(path), id);
-      // The next table GTD writes links the note where it is now.
-      db.prepare('UPDATE gtd_roles SET cell = NULL, line = NULL WHERE person_id = ?').run(id);
+      alias(path, id);
+      for (const row of db.prepare<[string], RoleRecord>('SELECT * FROM gtd_roles WHERE person_id = ?').all(id)) {
+        db.prepare('UPDATE gtd_roles SET cell = ?, line = ? WHERE owner_id = ? AND person_id = ?')
+          .run(row.cell && relink(row.cell), row.line && relink(row.line), row.owner_id, id);
+        mark(row.owner_id);
+      }
     },
     declare(id, declared) {
       db.prepare('UPDATE gtd_people SET declared = ?, version = version + 1 WHERE id = ? AND declared != ?').run(Number(declared), id, Number(declared));

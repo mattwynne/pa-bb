@@ -256,7 +256,8 @@ When('someone renames the People note {string} to {string} in Obsidian {}', func
   entries.set(path(to), entries.get(path(from))!);
   entries.delete(path(from));
   if (links === 'and updates the links to it')
-    for (const entry of entries.values()) if ('body' in entry) entry.body = entry.body.replaceAll(`[[People/${from}]]`, `[[People/${to}]]`);
+    for (const entry of entries.values()) if ('body' in entry) entry.body = entry.body.replaceAll(`[[People/${from}]]`, `[[People/${to}]]`)
+      .replaceAll(`[[People/${from}\\|`, `[[People/${to}\\|`);
   this.vaultBefore = this.vault!.snapshot();
 });
 Then('{string} is found by the path {string} and still by {string}', function (this: PeopleWorld, name: string, now: string, before: string) {
@@ -288,3 +289,16 @@ Then('{string} is still found only by the path {string}, and neither note is a P
     assert.deepEqual([found.name, found.path], [name, note]);
     assert.equal(this.peopleCatalog!.list().length, 2);
   });
+Then('one table was written to the vault and nothing waits', function (this: PeopleWorld) {
+  assert.equal(this.vault!.writes, Number(this.ids.get('imported writes')) + 1);
+  assert.deepEqual([this.peopleCatalog!.pendingCount(), this.peopleCatalog!.failures()], [0, []]);
+});
+When('someone deletes the People note {string} and renames {string} to {string} in Obsidian', function (this: PeopleWorld, gone: string, from: string, to: string) {
+  const entries = this.vault!.entries;
+  entries.delete(path(gone));
+  entries.set(path(to), entries.get(path(from))!);
+  entries.delete(path(from));
+});
+Then('GTD shows that it does not follow the People note of the other person because {word}', function (this: PeopleWorld, reason: string) {
+  assert.deepEqual(this.peopleCatalog!.failures(), [{ reason, count: 1 }]);
+});

@@ -116,7 +116,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
           const current = item.path && await vault.section(item.path, relationshipsHeading, signal);
           if (!current) throw new ProjectionHold('note_missing');
           const wanted = renderRelationships(item.baseline, people, item.rows);
-          if (sameRelationships(current.text, wanted, people, person)) return { baseline: current.text, changed: 0 };
+          // A table already as GTD would write it settles; one that only links a renamed note's old path is rewritten.
+          if (sameRelationships(current.text, wanted, people)) return { baseline: current.text, changed: 0 };
           if (!sameRelationships(current.text, item.baseline, people, person)) throw new ProjectionHold('relationships_edited');
           await vault.writeSection(item.path!, relationshipsHeading, wanted, current.hash, signal);
           return { baseline: wanted, changed: 1 };
@@ -327,9 +328,9 @@ type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
 export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projected(ownerId: string, revision: number, baseline: string): void;
   failed(ownerId: string, reason: string): void;
   /** The Person a People note path names, so a link to a renamed note still counts as theirs. */
-  person?(path: string): string | undefined;
-  pendingPeople?(limit: number): PersonProjectionItem[]; personProjected?(id: string, path: string): void;
-  personFailed?(id: string, reason: string): void };
+  person(path: string): string | undefined;
+  pendingPeople(limit: number): PersonProjectionItem[]; personProjected(id: string, path: string): void;
+  personFailed(id: string, reason: string): void };
 /**
  * Project one page of marked Areas, then of marked Projects, and record each result. A failure keeps the mark.
  * An Area that moved marks the Projects filed in it, so their Area field follows in this pass.
@@ -377,13 +378,13 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
     }
   }
   // Then each People note GTD has not yet seen declare its Person ID.
-  const peopleItems = roleMarks?.pendingPeople?.(limit) ?? [];
+  const peopleItems = roleMarks?.pendingPeople(limit) ?? [];
   for (const result of peopleItems.length ? await project.people(peopleItems, signal) : []) {
     if ('path' in result) {
-      roleMarks!.personProjected!(result.id, result.path);
+      roleMarks!.personProjected(result.id, result.path);
       changed += result.changed;
     } else {
-      roleMarks!.personFailed!(result.id, result.failure);
+      roleMarks!.personFailed(result.id, result.failure);
       reasons.add(result.failure);
       failed++;
     }

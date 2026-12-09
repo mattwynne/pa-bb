@@ -25,8 +25,11 @@ export interface PeopleStore {
   /** The Person a People note path refers to: their current note or an earlier one. */
   byPath(path: string): PersonState | undefined;
   addPerson(person: PersonState): void;
-  /** The person's note is now at `path`: it becomes the current alias and their roles link to it. */
-  follow(id: string, path: string, name: string): void;
+  /**
+   * The person's note is now at `path`: it becomes the current alias, and each of their table rows is relinked and
+   * marked for projection, so Obsidian links the note where it is now.
+   */
+  follow(id: string, path: string, name: string, relink: (text: string) => string): void;
   /** Whether the note is known to declare the person's ID. An undeclared person is marked for projection. */
   declare(id: string, declared: boolean): void;
   /** Why GTD does not follow the person's note now, or `null`. */
@@ -42,11 +45,26 @@ export interface PeopleStore {
 }
 
 export const personName = (path: string) => path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/u, '');
+/** A table row's link to a renamed People note, pointed at its new name. Display text and the rest of the row are kept. */
+const relink = (from: string, to: string) => (text: string) => text.replace(/\[\[([^|[\]\\]+)/u, (link, target: string) => {
+  const md = target.endsWith('.md') ? '.md' : '';
+  const stem = md ? target.slice(0, -3) : target;
+  const folder = stem.slice(0, stem.lastIndexOf('/') + 1);
+  return stem.slice(folder.length) === personName(from) ? `[[${folder}${personName(to)}${md}` : link;
+});
+/** How People note paths are recognised and compared. */
+export type PeoplePaths = { isPerson(path: string): boolean; key(path: string): string };
 /** A Relationships table read exactly, or `null`. Each row names a People note path and keeps its own text. */
 export type ReadTable = (section: string) => { rows: { person: string; role: string; cell: string; line: string }[] } | null;
 
-export function peopleCommands(store: PeopleStore, isPersonPath: (path: string) => boolean, newId: () => string,
+export function peopleCommands(store: PeopleStore, paths: PeoplePaths, newId: () => string,
   committed: (ownerId: string) => void = () => {}) {
+  const isPersonPath = paths.isPerson;
+  /** The person whose note is at this path now. An earlier path of a person whose note has moved names nobody. */
+  const current = (path: string) => {
+    const person = store.byPath(path);
+    return person && paths.key(person.path) === paths.key(path) ? person : undefined;
+  };
   const find = (ref: string) => store.person(ref) ?? store.byPath(ref);
   const add = (path: string, requestId: string, person: PersonState = { id: newId(), name: personName(path), path, contact: null }) => {
     store.addPerson(person);
@@ -55,9 +73,12 @@ export function peopleCommands(store: PeopleStore, isPersonPath: (path: string) 
   };
   return {
     find: (ref: string) => store.transaction(() => find(ref)),
-    /** Of these People references, the note paths GTD has not yet seen. The caller checks they exist before giving them a role. */
+    /**
+     * Of these People references, the note paths GTD has not seen, or that an earlier note had. The caller brings
+     * GTD up to date with the People folder and checks they exist before giving them a role.
+     */
     unseen: (changes: RoleChange[]) => store.transaction(() => changes.filter(change => change.operation === 'set' &&
-      !find(change.person) && isPersonPath(change.person)).map(change => change.person)),
+      !store.person(change.person) && !current(change.person) && isPersonPath(change.person)).map(change => change.person)),
     /**
      * Bring GTD's view up to date with the People source. A note declaring a Person's ID is that person's note, so a
      * renamed note is followed. Two notes declaring one ID are both left alone. A note GTD has not seen becomes a
@@ -74,17 +95,28 @@ export function peopleCommands(store: PeopleStore, isPersonPath: (path: string) 
           if (owner) {
             if (declaring.get(owner.id)! > 1) { store.flag(owner.id, 'duplicate_note'); continue; }
             if (owner.path !== entry.path) {
-              store.follow(owner.id, entry.path, personName(entry.path));
+              // A note renamed onto another person's note: that person's note is gone.
+              const displaced = current(entry.path);
+              if (displaced && displaced.id !== owner.id) store.flag(displaced.id, 'note_missing');
+              store.follow(owner.id, entry.path, personName(entry.path), relink(owner.path, entry.path));
               store.journal({ requestId, command: 'follow_note', ownerId: null, personId: owner.id, before: owner.path, after: entry.path });
             }
             store.flag(owner.id, null);
             store.declare(owner.id, true);
             continue;
           }
-          const known = store.byPath(entry.path);
+          const known = current(entry.path);
+          // A new note, including one at a path an earlier note had, is a new Person.
           if (!known) add(entry.path, requestId, { id: newId(), name: personName(entry.path), path: entry.path, contact: entry.contact });
-          // A note that lost its ID, or declares another, is projected again; the projector never overwrites another ID.
-          else if (known.path === entry.path) store.declare(known.id, false);
+          else {
+            // A note renamed only in case is the same note.
+            if (known.path !== entry.path) {
+              store.follow(known.id, entry.path, personName(entry.path), relink(known.path, entry.path));
+              store.journal({ requestId, command: 'follow_note', ownerId: null, personId: known.id, before: known.path, after: entry.path });
+            }
+            // A note that lost its ID, or declares another, is projected again; the projector never overwrites another ID.
+            store.declare(known.id, false);
+          }
         }
       });
     },
