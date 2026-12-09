@@ -232,5 +232,4 @@ export function registerFlow(bb: BbPluginApi, select: () => Promise<Selection | 
       catch { return { isError: true, content: [{ type: 'text', text: 'Could not load Areas from GTD history.' }] }; }
     },
   });
-  return (scope: string, offset: number) => store.areas(scope, offset, now());
 }

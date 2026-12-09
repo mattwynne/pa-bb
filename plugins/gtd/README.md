@@ -22,28 +22,9 @@ The immediate status folders are `Active`, `Deferred`, `Someday`, `Done`, and `C
 
 Areas use immediate Markdown notes and folders. The filename without `.md`, or the folder name for a folder-only Area, supplies the display name. A note and folder with the same name form one Area whose ID is the note path. Empty and attachment-only folders remain eligible. Nested notes can be Area targets without appearing as separate Areas in the index. Project landing notes with invalid YAML make the project inventory partial.
 
-## Review identities before cutover
-
-Run `bb gtd cutover identity-preview` for a summary on the configured legacy Obsidian source. Save the full report privately.
-
-```sh
-umask 077
-bb gtd cutover identity-preview --json > identity-review.json
-```
-
-The report pins the visible inventory, vault directory and checked note revisions. `reviewed` means the evidence passed the rechecks. Inspect `findings` and each row's `holds` before using a proposal. Findings identify held or unmatched BB thread and History references and flag provider and GTD legacy work observed before or after the scan. `held` with exit code 2 means the scan could not establish its evidence. The review is bounded to 1,000 rows, 2 MB of inventory and report data each, and five minutes, within the provider's own limits. Missing required directory evidence, incomplete inventory, or a changed or conflicted note holds the report. Visible inventory can omit hidden entries, and the checks are successive reads.
-
-The inventory checks metadata throughout Projects and Areas, including nested targets. For People and Contexts it checks metadata only for notes directly in those folders. Deeper support notes contribute visible paths only. Both inventory reads must be complete on each pass.
-
-`identityCandidates` counts checked canonical landing notes with an observed ID or a reservation. `observedStableId` records a unique valid declaration, including an existing underscore ID. `reservedId` is a proposal tied to the checked path and revision. Repeating the same path and bytes reuses the proposal. Folder-only Areas need a verified binding. People and Contexts remain provisional. Area assignments retain the original parsed value and legacy paths. Member evidence records exact nested targets with a review hold and can show where a canonical Area declares an existing stable ID. Note aliases are reported separately from BB references and historical keys.
-
-Use `--review-stdin` with single-line JSON of up to 16 KiB to include optional review evidence. An `areaChoice` takes the exact `projectPath`, `expectedDeclaration` and current `targetAreaPath`. A checked canonical Area landing note can yield a proposal. To record a user's choice of a nested support note, retain its exact path in the private review input. The report returns it as `held_nested_target` and reserves identities only for eligible landing notes. Each entry in `moves` takes `kind`, `oldPath`, `operationId` and `baselineHash`. A checked move receipt must bind a landing source to an eligible landing destination of the same kind and match the source hash and current destination version. Competing mappings to the same destination need review. Actual bookmarks are unavailable. A current path match or note alias alone leaves historical lineage unknown.
-
-GTD stores only proposal reservations for this review. Obsidian's checked reads may refresh its receipt or conflict records. The strict `cutover preview` and `cutover rehearse` commands retain their existing gates.
-
 ## Import existing Area TODOs
 
-Use the production TODO import for exact top-level Area landing notes with unique, existing `area-` or `area_` IDs. Area import requires an Obsidian plugin build that reports support for the checked Area ID exclusion. Before importing, verify the vault backup contains the notes and their IDs. Create and verify an inspection backup of the GTD database with `bb gtd ownership backup`. Keep using the original database for edits.
+Use the production TODO import for exact top-level Area landing notes with unique, existing `area-` or `area_` IDs. Area import requires an Obsidian plugin build that reports support for the checked Area ID exclusion. Before importing, verify the vault backup contains the notes and their IDs.
 
 ```sh
 bb gtd ownership preview --area 'Areas/Workshop.md'

@@ -4,7 +4,6 @@ import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugi
 import { z } from 'zod';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
-import { isDeclaredIdentity } from '../application/shadow.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource, changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { correspondenceSections } from '../core/correspondence.ts';
@@ -26,6 +25,8 @@ import { ProjectionHold } from './project-obsidian.ts';
 import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
+const declaredAreaId = /^area[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+const isDeclaredAreaId = (value: unknown): value is string => typeof value === 'string' && declaredAreaId.test(value);
 const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
 const pathInput = z.object({ vaultId: vaultIdSchema, path: relativeFolder, destination: relativeFolder.optional() });
 const scopeEvidence = z.discriminatedUnion('state', [
@@ -296,7 +297,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const rows = evidence.paths.get(pathKey(path));
     const note = rows?.[0];
     const id = note?.properties.id;
-    const valid = evidence.kind === 'area' ? isDeclaredIdentity('area', id) : stableProjectId.safeParse(id).success;
+    const valid = evidence.kind === 'area' ? isDeclaredAreaId(id) : stableProjectId.safeParse(id).success;
     if (rows?.length !== 1 || note?.path !== path || note.malformed || typeof id !== 'string' || !valid ||
         expectedId !== undefined && id !== expectedId ||
         evidence.identities.get(projectIdKey(id))?.length !== 1) throw new Hold('binding');

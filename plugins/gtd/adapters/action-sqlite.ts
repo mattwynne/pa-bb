@@ -5,16 +5,13 @@ import { replayActionReceipt, type ActionDecision, type ActionState, type Action
 
 type ActionDb = Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>;
 
-// The caller owns the connection. The preview stores its rows separately and
-// has no publication queue.
+// The caller owns the connection.
 export const sqliteActionStore = (db: ActionDb, publication: 'queue' | 'baseline-projection' = 'queue') =>
   createStore(db, publication);
-export const sqliteShadowActionStore = (db: ActionDb) => createStore(db, 'shadow');
 
 export const sqliteProductionActionStore = (db: ActionDb) => createStore(db, 'baseline-projection', 'gtd_production_action');
 
-function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shadow',
-  table = mode === 'shadow' ? 'gtd_shadow_action' : 'gtd_action'): ActionStore {
+function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection', table = 'gtd_action'): ActionStore {
   db.transaction(() => db.exec(`
     CREATE TABLE IF NOT EXISTS ${table}_owners (
       kind TEXT NOT NULL CHECK (kind IN ('project', 'area')),
@@ -50,7 +47,7 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shad
       sequence INTEGER PRIMARY KEY REFERENCES ${table}_requests(sequence),
       effects TEXT NOT NULL
     ) STRICT;
-    ${mode !== 'shadow' && table === 'gtd_action' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
+    ${table === 'gtd_action' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
       sequence INTEGER PRIMARY KEY REFERENCES gtd_action_journal(sequence)
     ) STRICT;` : ''}
   `)).immediate();
@@ -109,10 +106,7 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection' | 'shad
     const sequence = Number(insertReceipt.run(request.id, digest, kind, id, request.kind, request.source,
       JSON.stringify(commit.decision)).lastInsertRowid);
     if (commit.journal) insertJournal.run(sequence, JSON.stringify(commit.journal));
-    if (commit.publish) {
-      if (mode === 'shadow') throw new Error('shadow_publication_refused');
-      if (mode === 'queue') insertPublication!.run(sequence);
-    }
+    if (commit.publish && mode === 'queue') insertPublication!.run(sequence);
     return { ...commit.decision, sequence, owner: { kind, id } };
   });
 
