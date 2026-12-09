@@ -261,10 +261,6 @@ export const rpcContract = defineRpcContract({
     ]),
     output: z.union([sectionResult, moveOutput]),
   },
-  gtdExplicitMove: {
-    input: vault.extend({ path: moveInput.shape.path, operationId: operationId.optional() }),
-    output: moveOutput.extend({ expectedHash: hash.optional(), kind: z.enum(['note', 'folder']) }).nullable(),
-  },
   moveReceipt: { input: vault.extend({ operationId, includeLocalExpectedHash: z.literal(true).optional() }), output: moveOutput.extend({
     localExpectedHash: hash.optional(),
     localExpectedTree: hash.optional(),
@@ -289,7 +285,6 @@ const target = { vaultId: vault.shape.vaultId, path: z.string().min(1).max(1024)
 const version = { ...target, expectedHash: z.string().regex(/^[a-f0-9]{64}$/) };
 const page = { cursor: z.string().uuid().optional(), limit: z.number().int().min(1).max(50).optional() };
 const moveNoteTool = moveInput.omit({ kind: true });
-const gtdStatusChange = z.literal(true).optional().describe('Only when explicitly requested, record this checked Desktop move as evidence of the user’s intent to change an imported GTD Project’s status. A Project support folder needs its own move evidence.');
 const folderPrefix = z.string().min(1).max(1024).refine(value => !/[\\\\\x00-\x1f\x7f]/.test(value) && value.split('/').every(part => !!part && part !== '.' && part !== '..'));
 export const tools = {
   obsidian_recover_receipts: { description: 'List outstanding local operations, inspect an exact ID, choose an evidence check, and request a verified terminal receipt using the returned token. Changes receipt state only. Report unresolved evidence with its original operation ID. Local outcomes do not verify cloud delivery.', parameters: recoveryInput },
@@ -301,8 +296,8 @@ export const tools = {
   obsidian_get_note_metadata: { description: 'Get compact properties, tasks and resolved links with original source spans. Set backlinks to include incoming links and coverage. With Desktop, backlinkSources lists bounded referring filenames and backlinks contains no occurrence rows. Desktop coverage is partial and can omit hidden notes. Does not grant edit proof.', parameters: z.object({ ...target, backlinks: z.boolean().optional() }).strict() },
   obsidian_resolve_link: { description: 'Resolve an internal link within its explicit source vault/note. Returns missing or ambiguous candidates instead of guessing; never fetches external URLs or crosses vaults.', parameters: z.object({ ...target, link: z.string().min(1).max(1024) }).strict() },
   obsidian_list_tasks: { description: 'List task markers, statuses, and source locations. A blank marker means todo, slash means in_progress, and remaining markers mean done. Filter by status or complete. complete=false includes todo and in-progress tasks. When both filters are supplied, both must match.', parameters: z.object({ vaultId: target.vaultId.optional(), path: target.path.optional(), folder: z.string().max(1024).optional(), status: z.enum(taskStatuses).optional(), complete: z.boolean().optional(), ...page }).strict() },
-  obsidian_move_note: { description: 'Move or rename one note directly in Desktop. Supply exact source and destination paths and generate a fresh operation UUID before calling. Inspect a lost outcome by that ID before retrying.', parameters: moveNoteTool.extend({ gtdStatusChange }) },
-  obsidian_move_folder: { description: 'Move or rename a folder directly in Desktop. Supply exact source and destination paths and generate a fresh operation UUID before calling. Inspect a lost outcome by that ID before retrying.', parameters: moveNoteTool.omit({ expectedHash: true }).extend({ gtdStatusChange }) },
+  obsidian_move_note: { description: 'Move or rename one note directly in Desktop. Supply exact source and destination paths and generate a fresh operation UUID before calling. Inspect a lost outcome by that ID before retrying.', parameters: moveNoteTool },
+  obsidian_move_folder: { description: 'Move or rename a folder directly in Desktop. Supply exact source and destination paths and generate a fresh operation UUID before calling. Inspect a lost outcome by that ID before retrying.', parameters: moveNoteTool.omit({ expectedHash: true }) },
   obsidian_move_status: { description: 'Inspect one durable move receipt without replaying the move.', parameters: vault.extend({ operationId }) },
   obsidian_create_note: { description: 'Create a Markdown note in an existing folder without overwriting. Executes without a confirmation. Returns a durable local-save receipt, not proof of iCloud or phone delivery. Inspect uncertain outcomes; never blindly recreate.', parameters: z.object({ ...target, text: z.string().max(64000) }).strict() },
   obsidian_edit_note: { description: 'Ordinary complete-read/CAS append, exact replacement or task edit. Use a space, /, or x as the task marker for todo, in progress, or done. Alternatively resolve an inspected conflict with token and expected logical/incoming hash or explicit absence. Choose keep_local, accept_incoming or replace. Never mix resolution and ordinary edits; inspect a stale token again.', parameters: z.object({

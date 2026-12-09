@@ -563,10 +563,6 @@ export class ICloud implements MirrorCatalog, VaultFiles {
       input.expectedTree ? async () => (await filesystem.projectMoveTree(root, signal)).revision : undefined);
   }
 
-  async gtdMoveOrigin(vaultId: string, revision: number, operationId: string) {
-    return await this.filesystem?.gtdMoveOrigin(vaultId, revision, operationId) ?? null;
-  }
-
   async moveReceipt(vaultId: string, revision: number, operationId: string) {
     const local = await this.filesystem?.moveReceipt(vaultId, revision, operationId);
     if (local) return local;

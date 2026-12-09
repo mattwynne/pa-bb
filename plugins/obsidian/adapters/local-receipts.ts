@@ -23,6 +23,7 @@ const record = z.discriminatedUnion('kind', [
   z.object({ ...base, kind: z.literal('move'), destination: base.path,
     directory: z.literal(true).optional(),
     expectedTree: hash.optional(),
+    // Written by the retired GTD status-move option; kept readable, never written.
     gtdMoveVersion: hash.optional(),
     // Written by the retired managed-worker folder delivery; kept readable, never written.
     folderDelivery: z.unknown().optional(),

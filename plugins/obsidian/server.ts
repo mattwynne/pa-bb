@@ -41,16 +41,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
   const service: Obsidian = new Obsidian(dependencies?.catalog ?? icloud, dependencies?.files ?? icloud, parser, dependencies?.repository ?? bbState(bb, diagnose), randomUUID, Date.now, diagnose);
   const admission = new Admission();
   const applyNoteChange = noteChanges(bb, service);
-  // The disposable cohort holds conflicts for explicit resolution.
-  let disposableMirror: string | undefined;
-  const cohort = process.env.PA_GTD_DISPOSABLE_COHORT;
-  if (cohort && cohort.length <= 16000) {
-    try {
-      disposableMirror = z.object({ vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/), generation: z.uuidv4(),
-        fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).parse(JSON.parse(cohort)).vaultId;
-    } catch { diagnose('state', 'unknown'); }
-  }
-  const sweepTargets = () => icloud.conflictAccess().targets.filter(target => target.mirrorId !== disposableMirror);
+  const sweepTargets = () => icloud.conflictAccess().targets;
   const sweepStop = new AbortController();
   const sweeper = new ConflictSweeper(icloud, sweepTargets, dependencies?.merge ?? agentMerge(bb), (outcome, kind) => {
     const safe = /^[a-z_]{1,32}$/.test(outcome) ? outcome : 'unknown';
@@ -116,40 +107,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     try { return await run(); }
     finally { sectionWritesAndMoves.delete(operationId); }
   }
-  type ExplicitMove = { vaultId: string; path: string; destination: string; operationId: string; kind: 'note' | 'folder'; expectedHash?: string };
-  const movesDb = bb.storage.database();
-  const explicitMoves = () => {
-    movesDb.exec(`CREATE TABLE IF NOT EXISTS gtd_explicit_moves (
-      operation_id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, path TEXT NOT NULL, proof TEXT NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS gtd_explicit_move_path ON gtd_explicit_moves(vault_id, path);`);
-    return movesDb;
-  };
-  async function moveFromTool(input: Omit<Parameters<Obsidian['movePath']>[0], 'kind' | 'captureGtdOrigin'> & { gtdStatusChange?: true },
-    kind: ExplicitMove['kind'], signal: AbortSignal) {
-    const { gtdStatusChange, ...move } = input;
-    if (!gtdStatusChange) return service.movePath({ ...move, kind }, signal);
-    if (!move.operationId || kind === 'note' && !move.expectedHash)
-      throw new VaultError('invalid_path', 'Supply a fresh operation ID and the complete pre-move note hash for a GTD status move.');
-    const db = explicitMoves();
-    return oneDelivery(move.operationId, async () => {
-      const operationId = move.operationId!;
-      if (db.prepare('SELECT 1 FROM gtd_explicit_moves WHERE operation_id = ?').get(operationId) ||
-          await service.moveReceipt({ vaultId: move.vaultId, operationId }))
-        throw new VaultError('operation_reused');
-      const result = await service.movePath({ ...move, operationId, kind, captureGtdOrigin: true }, signal);
-      if (result.outcome === 'moved_locally_pending_sync') {
-        const proof: ExplicitMove = { ...move, operationId, kind };
-        db.prepare('INSERT INTO gtd_explicit_moves VALUES (?, ?, ?, ?)').run(operationId, move.vaultId, move.path, JSON.stringify(proof));
-        // This is a wake-up hint. GTD independently checks the persisted
-        // origin, the current inventory and any competing delivery.
-        await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method: 'obsidianProjectMoveObserved',
-          input: { source: move.vaultId, path: move.path, kind, operationId }, outputSchema: z.null(),
-          signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
-        }).catch(() => bb.log.warn('Obsidian gtd_move_notice outcome=unavailable'));
-      }
-      return result;
-    });
+  function moveFromTool(input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'>, kind: 'note' | 'folder', signal: AbortSignal) {
+    return service.movePath({ ...input, kind }, signal);
   }
   bb.rpc.register(rpcContract, {
     applyNoteChange(input, context) {
@@ -407,22 +366,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           }
         }
       }), context);
-    },
-    gtdExplicitMove({ vaultId, path, operationId }, context) {
-      gtdOnly(context);
-      return evidence(async () => {
-        const row = explicitMoves().prepare<[string, string, string | null], { proof: string }>(
-          'SELECT proof FROM gtd_explicit_moves WHERE vault_id = ? AND path = ? AND operation_id = coalesce(?, operation_id) ORDER BY rowid DESC LIMIT 1'
-        ).get(vaultId, path, operationId ?? null);
-        if (!row) return null;
-        // An old tagged move cannot be used as a fallback for a stale newer one.
-        const proof = JSON.parse(row.proof) as ExplicitMove;
-        const receipt = await service.gtdMoveOrigin(vaultId, proof.operationId);
-        if (!receipt || receipt.path !== path || receipt.destination !== proof.destination ||
-            receipt.outcome !== 'moved_locally_pending_sync' ||
-            proof.kind === 'note' && receipt.localExpectedHash !== proof.expectedHash) return null;
-        return { ...proof, outcome: receipt.outcome };
-      }, context);
     },
     moveReceipt(input, context) { return evidence(() => service.moveReceipt(input), context); },
     status() { return service.status(); },

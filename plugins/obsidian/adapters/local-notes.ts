@@ -412,19 +412,6 @@ export class LocalNotes {
     } finally { await parent.close(); }
   }
 
-  async moveEntryVersion(root: string, path: string) {
-    const parent = await this.parent(root, path);
-    try {
-      const info = await lstat(parent.path, { bigint: true }).catch(error => {
-        if (missing(error)) return null;
-        throw error;
-      });
-      await this.verifyParent(root, path, parent.folder);
-      if (!info || !info.isFile() && !info.isDirectory() || info.ctimeNs <= 0n) return null;
-      return digest(physicalIdentity(info) + ':' + info.ctimeNs);
-    } finally { await parent.close(); }
-  }
-
   async removeCopy(root: string, path: string, expected: Observation) {
     const parent = await this.parent(root, path);
     try {
