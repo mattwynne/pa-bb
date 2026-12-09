@@ -36,7 +36,8 @@ const ticketCalendar = process.argv.includes('--ticket-calendar');
 const markDone = process.argv.includes('--mark-done');
 const archiveResult = process.argv.includes('--archive-result');
 const queueOrder = process.argv.includes('--queue-order');
-const preparationRecheck = process.argv.includes('--preparation-recheck');
+const needsYouThread = process.argv.includes('--needs-you-thread');
+const preparationRecheck = process.argv.includes('--preparation-recheck') || needsYouThread;
 const gtdArchiveGate = process.argv.includes('--gtd-archive-gate');
 const gtdHandoff = process.argv.includes('--gtd-handoff');
 const explicitCc = process.argv.includes('--explicit-cc');
@@ -256,13 +257,16 @@ async function checkStates({ page, base, artifacts }) {
       assert.equal(await page.getByText(/no readable text/).count(), 0);
     }
     const draft = row('Tdraft', 'Draft awaits send', { lane: 'applying', status: 'needs_you',
-      attention: { reason: 'Saved in Fastmail Drafts.', nextStep: 'Review and send the reply in Fastmail Drafts.' },
-      mail: mail('Draft awaits send'), markDoneKey: '1'.repeat(64) });
+      attention: { reason: 'Saved in Fastmail Drafts.', nextStep: 'Review and send the reply in Fastmail Drafts.',
+        thread: { state: 'open', threadId: 'thr_draft', role: 'review' } },
+      threadId: 'thr_draft', mail: mail('Draft awaits send'), markDoneKey: '1'.repeat(64) });
     const interrupted = row('Tcontact', 'Interrupted contact write', { lane: 'applying', status: 'needs_you',
-      attention: { reason: 'The contact save could not be confirmed.', nextStep: 'Check Fastmail Contacts before trying again.' } });
+      attention: { reason: 'The contact save could not be confirmed.', nextStep: 'Check Fastmail Contacts before trying again.',
+        thread: { state: 'open', threadId: 'thr_earlier', role: 'earlier_review' } } });
     const pending = row('Tpending', 'Venue follow-up', { lane: 'applying', status: 'needs_you', work: 'follow_up' });
     const blocked = row('Tblocked', 'Unverified venue email', { lane: 'preparing', status: 'blocked',
-      attention: { reason: 'Could not verify the original Fastmail messages.', nextStep: 'Check the original in Fastmail and handle it manually.' },
+      attention: { reason: 'Could not verify the original Fastmail messages.', nextStep: 'Check the original in Fastmail and handle it manually.',
+        thread: { state: 'start' } },
       mail: mail('Unverified venue email'), markDoneKey: '3'.repeat(64) });
     const done = row('Tdone', 'Research finished', { lane: 'done', status: 'done', archiveResultKey: '2'.repeat(64),
       result: { status: 'done', sentence: 'Archived the email.', items: [
@@ -306,6 +310,9 @@ async function checkStates({ page, base, artifacts }) {
     await blockedRow.getByText(blocked.attention.reason).waitFor();
     await blockedRow.getByText(blocked.attention.nextStep).waitFor();
     await blockedRow.getByRole('link', { name: 'Open original in Fastmail' }).waitFor();
+    // Every flagged row offers its thread beside the reason, without a disclosure.
+    assert.ok(await blockedRow.getByRole('button', { name: 'Start thread', exact: true }).isVisible());
+    assert.equal(await blockedRow.locator('details').count(), 0);
     await blockedRow.getByRole('button', { name: 'Mark done', exact: true }).waitFor();
     assert.doesNotMatch(await blockedRow.innerText(), /Approved|Applying|Outcome details|Archived/);
     await tab(preparingName).locator('.deck-spinner').waitFor();
@@ -324,6 +331,12 @@ async function checkStates({ page, base, artifacts }) {
     assert.equal(await panel.getByText('Needs you', { exact: true }).count(), 2);
     await panel.getByText(draft.attention.nextStep).waitFor();
     await panel.getByText(interrupted.attention.nextStep).waitFor();
+    for (const flagged of [draft, interrupted]) {
+      const entry = panel.getByRole('listitem').filter({ hasText: flagged.subject });
+      assert.ok(await entry.getByRole('button', { name: 'Open thread', exact: true }).isVisible());
+      assert.equal(await entry.getByRole('link', { name: 'Open conversation in BB' }).count(), 0, 'one thread control per flagged row');
+    }
+    assert.equal(await panel.getByRole('button', { name: /thread$/ }).count(), 2, 'rows without a flag keep their plain links');
     assert.equal(await panel.getByText(blocked.subject, { exact: true }).count(), 0);
     await panel.getByText('Follow-up in progress').waitFor();
     assert.equal(await panel.getByText('Moved email').count(), 0);
@@ -374,11 +387,14 @@ async function checkStates({ page, base, artifacts }) {
       await page.screenshot({ path: join(artifacts, 'board-ready-and-applying-' + width + '.png') });
     }
     const failedRefresh = { ...cards.invite, refresh: { status: 'failed', message: 'The updated checklist could not be prepared.' },
-      attention: { reason: 'The updated checklist could not be prepared.', nextStep: 'Open the BB conversation to check the current evidence.' } };
+      threadId: 'thr_invite', attention: { reason: 'The updated checklist could not be prepared.',
+        nextStep: 'Open the BB conversation to check the current evidence.', thread: { state: 'open', threadId: 'thr_invite', role: 'review' } } };
     snapshot = session({ current: failedRefresh.conversationId, attentionCount: 1, conversations: [failedRefresh] });
     await tab('Now 1, Needs you 1').click();
     await panel.getByText('Needs you', { exact: true }).waitFor();
     await panel.getByRole('alert').filter({ hasText: failedRefresh.refresh.message }).waitFor();
+    assert.ok(await panel.getByRole('button', { name: 'Open thread', exact: true }).isVisible());
+    await shot('board-now-needs-you');
     assert.ok(await panel.getByRole('button', { name: 'Apply 1 item and archive', exact: true }).isDisabled());
 
     await tab('Done 0').click();
@@ -581,6 +597,22 @@ async function agent() {
           await tool(bridge, 'inbox_review_report_follow_up', { revision, rowId, outcome: 'done',
             summary: 'The venue confirmed a Saturday opening.' });
           text = 'The venue confirmed a Saturday opening.';
+        } else if (prompt.includes('Help the owner resolve one Inbox Zero Review entry')) {
+          const entry = JSON.parse(/^Entry \(data\): (.+)$/m.exec(prompt)[1]);
+          const keys = JSON.parse(/^Current keys \(data\): (.+)$/m.exec(prompt)[1]);
+          const board = JSON.parse((await tool(bridge, 'inbox_review_read', {})).content[0].text).session;
+          const row = board.conversations.find(row => row.conversationId === entry.conversationId);
+          assert.equal(board.id, entry.sessionId);
+          assert.equal(row.recheckKey, keys.recheckKey);
+          assert.equal(row.markDoneKey, keys.markDoneKey);
+          assert.ok(prompt.includes(row.attention.reason));
+          // Review accepts this thread for its own entry's follow-ups, where nothing is pending, and offers it no card tools.
+          await assert.rejects(tool(bridge, 'inbox_review_complete_follow_up', { revision: randomUUID(), rowId: randomUUID() }), /not pending/);
+          await assert.rejects(tool(bridge, 'inbox_review_original', { emailId: entry.emailIds[0] }));
+          await assert.rejects(tool(bridge, 'inbox_review_card', { context: 'Synthetic card from a started thread.', items: [] }));
+          const opened = JSON.parse((await tool(bridge, 'inbox_review_open_thread',
+            { sessionId: entry.sessionId, conversationId: entry.conversationId })).content[0].text);
+          text = 'Synthetic help ready in ' + opened.threadId + '.';
         } else if (prompt.includes('Hold synthetic Review thread until ')) {
           const release = /Hold synthetic Review thread until (\/\S+)/.exec(prompt)[1];
           for (let attempt = 0; attempt < 120; attempt++) {
@@ -1075,6 +1107,62 @@ export default bb => {
     await page.keyboard.press('Enter');
     await status.filter({ hasText: 'Loading standing rules…' }).waitFor();
     await page.screenshot({ path: join(artifacts, 'review-loading-desktop.png') });
+    if (needsYouThread) {
+      const preparing = deck.getByRole('tab', { name: boardTabName('Preparing') });
+      await preparing.click();
+      const row = deck.getByRole('listitem').filter({ hasText: fixtures.subjects[0] });
+      const entry = async () => (await readSession()).conversations.find(row => row.conversationId === 'T1');
+      const start = row.getByRole('button', { name: 'Start thread', exact: true });
+      await row.getByText('Needs you', { exact: true }).waitFor();
+      await start.waitFor();
+      assert.deepEqual((await entry()).attention.thread, { state: 'start' });
+      assert.equal(await row.locator('details').count(), 0, 'the control is visible without expanding anything');
+      await page.screenshot({ path: join(artifacts, 'needs-you-start-thread-desktop.png') });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await row.getByRole('link', { name: 'Open original in Fastmail' }).focus();
+      await page.keyboard.press('Shift+Tab');
+      await start.and(page.locator(':focus')).waitFor();
+      assert.equal(await start.evaluate(node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'), true);
+      assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await page.screenshot({ path: join(artifacts, 'needs-you-start-thread-narrow.png') });
+      await page.keyboard.press('Enter');
+      await page.waitForURL(url => url.pathname.includes('/threads/'));
+      const started = (await entry()).attention.thread;
+      assert.equal(started.state, 'open');
+      assert.equal(started.role, 'help');
+      assert.ok(page.url().includes(started.threadId), 'Review opens the thread it started');
+      const session = await readSession();
+      const thread = await showThread(started.threadId);
+      assert.equal(thread.title, 'Needs you: ' + fixtures.subjects[0]);
+      assert.equal(thread.projectId, (await showThread(session.parentThreadId)).projectId);
+      assert.equal(thread.parentThreadId, session.parentThreadId);
+      await cli('thread', 'wait', started.threadId);
+      assert.equal((await cli('thread', 'output', started.threadId)).trim(), 'Synthetic help ready in ' + started.threadId + '.');
+      await page.screenshot({ path: join(artifacts, 'needs-you-started-thread-narrow.png') });
+      // The same control opens the same thread again and reopens it once archived.
+      await cli('thread', 'archive', started.threadId);
+      assert.ok((await showThread(started.threadId)).archivedAt);
+      await page.setViewportSize({ width: 1280, height: 960 });
+      await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+      await preparing.click();
+      const open = row.getByRole('button', { name: 'Open thread', exact: true });
+      await open.waitFor();
+      assert.equal(await row.getByRole('button', { name: 'Start thread', exact: true }).count(), 0);
+      await row.getByRole('button', { name: 'Recheck', exact: true }).waitFor();
+      await row.getByRole('button', { name: 'Mark done', exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'needs-you-open-thread-desktop.png') });
+      await open.click();
+      await page.waitForURL(url => url.pathname.includes('/threads/'));
+      assert.ok(page.url().includes(started.threadId));
+      assert.equal((await showThread(started.threadId)).archivedAt, null, 'Review reopened the archived thread');
+      assert.deepEqual((await entry()).attention.thread, started);
+      assert.equal((await entry()).status, 'blocked', 'opening a thread changes nothing about the entry');
+      assert.equal(await readFile(effects, 'utf8').then(text => text.includes('"M1"'), () => false), false, 'no mail write for the entry');
+      assert.doesNotMatch(await cli('plugin', 'logs', 'inbox-zero'), /SYNTHETIC_PRIVATE_ARCHIVE_PREVIEW|attention_thread_spawn/);
+      assert.deepEqual(errors, []);
+      console.log('Verified the Needs you thread control in disposable BB: start, brief, tool limits, reopen and keyboard focus. Screenshots: ' + artifacts);
+      return;
+    }
     if (preparationRecheck) {
       const preparing = deck.getByRole('tab', { name: boardTabName('Preparing') });
       await preparing.click();

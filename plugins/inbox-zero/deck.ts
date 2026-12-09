@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import type { automaticArchive, ChecklistItem, deckRpc, FollowUpReport, mailbox, Proposal, recheck, refresh, refreshedRevision, ReplyContext, revision, skip, submission, View } from './deck-contract.ts';
-import { preparePrompt } from './deck-prompts.ts';
+import { helpPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
 import type { ArchiveAction, ArchiveGtd, ChecklistProgress, ContactProof, MailSnapshot, MailTarget, PreparedItem, reviewExecution } from './review-execution.ts';
@@ -15,6 +15,10 @@ type Status = NonNullable<View['session']>['conversations'][number]['status'];
 type Row = NonNullable<View['session']>['conversations'][number];
 type Result = NonNullable<NonNullable<View['session']>['conversations'][number]['result']>;
 type ArchiveOutcome = z.output<typeof deckRpc.deckArchiveResult.output>['outcome'];
+type AttentionThread = NonNullable<Row['attention']>['thread'];
+type Opened = Omit<z.output<typeof deckRpc.deckOpenThread.output>, 'view'>;
+type Binding = { sessionId: string; conversationId: string };
+type Holder = Binding & { threadId?: string };
 type Preparation = { source: MailSnapshot; contact?: ContactProof; replies: ReplyContext };
 type RefreshRequest = { id: string; requestedAt: number };
 type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
@@ -31,6 +35,12 @@ type Conversation = {
   startingIds?: string[]; screened?: number; moved?: number;
   threadId?: string; prep?: 'pending' | 'sent'; prompts?: number;
   spawnUnconfirmed?: true;
+  /** Preparation stopped because another review holds the archive. */
+  heldByEarlierReview?: true;
+  /** The last lookup of that review's thread by its binding. No threadId means the thread could not be found. */
+  heldThread?: Holder;
+  /** The thread Review started for this flagged entry, and when an unconfirmed start was attempted. */
+  helpThreadId?: string; helpSpawnAt?: number;
   recheck?: PreparationRecheck;
   preparationNextStep?: string;
   originalLink?: { emailId: string; url: string };
@@ -72,6 +82,13 @@ export type DeckPorts = {
   state(threadId: string): Promise<ThreadState>;
   matches(threadId: string, sessionId: string, conversationId: string): Promise<boolean>;
   send(threadId: string, prompt: string): Promise<void>;
+  /** Threads started from a flagged entry. They carry their own binding, which the review thread checks reject. */
+  help: {
+    find(projectId: string, sessionId: string, conversationId: string): Promise<string | undefined>;
+    spawn(projectId: string, entry: Binding, prompt: string, subject: string, parentThreadId?: string, holder?: Binding): Promise<string>;
+    /** The entry a started thread belongs to, and the earlier review it stands in for. Undefined for any other thread. */
+    binding(threadId: string): Promise<(Binding & { holder?: Binding }) | undefined>;
+  };
   diagnose: Diagnose;
   review: ReturnType<typeof reviewExecution>;
   validateCustom?: (projectId: string, revision: string, target: MailTarget, snapshot: MailSnapshot,
@@ -81,6 +98,17 @@ export class DeckError extends Error {}
 
 const lookAhead = 5;
 const refreshTimeout = 5 * 60_000;
+// After an unconfirmed start, Review only looks for the thread during this window before starting another.
+const helpSpawnSettle = 60_000;
+const holdReason = 'An earlier review is holding this archive for a pending follow-up.';
+const findThreadStep = 'Open or start this entry’s thread to check what happened, then recheck preparation.';
+// Rows saved before each flagged entry had a thread control carry wording that sent the owner to find a thread.
+const retiredHoldReasons = [holdReason + ' Find the original review thread in session history.',
+  'An earlier review still holds this conversation for a pending follow-up.'];
+const retiredNextSteps = ['Find the original review thread in session history and check the pending follow-up.',
+  'Check the Personal project for the original review conversation, then recheck its binding.',
+  'Check the Personal project for the original review conversation before rechecking.',
+  'Check the original review conversation before rechecking.'];
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
 const isOpen = (item: Conversation) => openStatuses.includes(item.status);
 const changedNotice = 'The email or related mail changed. Review prepared the card again.';
@@ -150,7 +178,18 @@ function activeFollowUp(item: Conversation, rowId?: string) {
   return rowId ? item.followUps?.[rowId]?.active === true : Object.values(item.followUps ?? {}).some(row => row.active);
 }
 
-function attentionFor(item: Conversation, recheckKey: string | undefined): Row['attention'] {
+function threadFor(item: Conversation, holder: Holder | undefined): AttentionThread {
+  if (holder) {
+    const checked = item.heldThread?.sessionId === holder.sessionId && item.heldThread.conversationId === holder.conversationId;
+    const original = checked ? item.heldThread!.threadId : holder.threadId;
+    if (original) return { state: 'open', threadId: original, role: 'earlier_review' };
+    // The entry's own thread cannot settle another review's follow-up. Only a thread started to stand in for it can.
+  } else if (item.threadId) return { state: 'open', threadId: item.threadId, role: 'review' };
+  if (item.helpThreadId) return { state: 'open', threadId: item.helpThreadId, role: 'help' };
+  return { state: 'start' };
+}
+
+function attentionFor(item: Conversation, recheckKey: string | undefined): Omit<NonNullable<Row['attention']>, 'thread'> | undefined {
   if (item.status === 'ready' && item.refresh?.status === 'failed') return {
     reason: item.refresh.message,
     nextStep: 'Open the BB conversation to check the current evidence.',
@@ -221,7 +260,8 @@ function interruptedChecklist(item: Conversation, sentence: string) {
 }
 
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState): void; held?(accountId: string, emailId: string, exceptSession?: string): boolean;
-  completeDetached?(threadId: string, sessionId: string, conversationId: string, report: FollowUpReport, manual: boolean): boolean;
+  holder?(accountId: string, emailIds: string[], exceptSession?: string): Holder | undefined;
+  completeDetached?(threadId: string, sessionId: string, conversationId: string, report: FollowUpReport, manual: boolean, standIn?: boolean): boolean;
 }, ports: DeckPorts) {
   let disposed = false;
   let working: Promise<void> | undefined;
@@ -237,6 +277,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   const warnings = new Map<string, string>();
   const verifying = new Set<string>();
   const resultTasks = new Map<string, { action: 'archiveResult' | 'archiveThread'; done: Promise<ArchiveOutcome> }>();
+  const opening = new Map<string, Promise<Opened>>();
 
   function runResultTask(conversationId: string, action: 'archiveResult' | 'archiveThread', work: () => Promise<ArchiveOutcome>) {
     const done = Promise.resolve().then(work).finally(() => { resultTasks.delete(conversationId); });
@@ -248,6 +289,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const state = store.read();
     // Retired session shapes (fixed batches, stop/resume, chat lanes) are treated as finished.
     if (state.session && !Array.isArray((state.session as Partial<Session>).conversations)) state.session = null;
+    for (const item of state.session?.conversations ?? []) {
+      if (item.detail && retiredHoldReasons.includes(item.detail)) {
+        item.detail = holdReason;
+        item.heldByEarlierReview = true;
+      }
+      if (item.preparationNextStep && retiredNextSteps.includes(item.preparationNextStep)) {
+        if (item.heldByEarlierReview) delete item.preparationNextStep;
+        else item.preparationNextStep = findThreadStep;
+      }
+    }
     return state;
   }
   const lookup = (session: Session, id: string) => session.conversations.find(item => item.conversationId === id);
@@ -283,6 +334,22 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     });
   }
 
+  /** The lane and Needs you flag of one conversation, with the thread that can resolve the flag. */
+  function flag(session: Session, item: Conversation, current: string | undefined) {
+    const lane = laneFor(item, current);
+    const recheckKey = session.phase !== 'switching' ? preparationRecheckKey(item) : undefined;
+    const found = lane ? attentionFor(item, recheckKey) : undefined;
+    if (!found) return { lane, recheckKey };
+    const blockedByHold = item.status === 'blocked' && item.heldByEarlierReview;
+    const holder = blockedByHold ? store.holder?.(session.mailbox.accountId, item.emailIds) : undefined;
+    const thread = threadFor(item, holder);
+    const attention = !blockedByHold ? found : holder ? { reason: holdReason,
+      nextStep: (thread.state === 'start' ? 'Start a thread' : thread.role === 'earlier_review' ? 'Open the earlier review thread' : 'Open the thread') +
+        ' to settle the pending follow-up, then recheck preparation.' }
+      : { reason: 'The earlier review no longer holds this archive.', nextStep: recheckKey ? 'Recheck preparation to continue.' : found.nextStep };
+    return { lane, recheckKey, holder, attention: { ...attention, thread } };
+  }
+
   function view(): View {
     const { revision, session } = read();
     if (!session) return { revision, session: null };
@@ -299,9 +366,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const current = currentOf(session);
     const skimById = new Map(session.discovery.skim?.map(row => [row.emailId, row]));
     const conversations: Row[] = session.conversations.map(item => {
-      const lane = laneFor(item, current);
-      const recheckKey = session.phase !== 'switching' ? preparationRecheckKey(item) : undefined;
-      const attention = lane ? attentionFor(item, recheckKey) : undefined;
+      const { lane, recheckKey, attention } = flag(session, item, current);
       const work = item.apply ? item.apply.resumeArchive ? 'archive' : item.apply.started ? 'running' : 'queued' :
         activeFollowUp(item) ? 'follow_up' : item.archiveGtd?.length && !item.result?.archiveState ? 'gtd' : undefined;
       // The displayed original already has its own verified date. Use the existing mailbox skim for the rest.
@@ -373,7 +438,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     item.status = 'preparing';
     item.prep = 'pending';
     item.notice = notice;
-    for (const key of ['source', 'contact', 'replies', 'candidateIds', 'proposal', 'items', 'revision', 'apply', 'refresh'] as const) delete item[key];
+    for (const key of ['source', 'contact', 'replies', 'candidateIds', 'proposal', 'items', 'revision', 'apply', 'refresh',
+      'heldByEarlierReview', 'heldThread'] as const) delete item[key];
   }
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
@@ -710,10 +776,22 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
   }
 
-  async function recordFollowUp(threadId: string, sessionId: string, conversationId: string, report: FollowUpReport, manual = false) {
-    if (!await ports.matches(threadId, sessionId, conversationId)) throw new DeckError('Use this email’s review thread.');
+  /**
+   * `standIn` is a thread Review started from a flagged entry. It is accepted only for the conversation it stands in for:
+   * the earlier review whose thread could not be found, or its own entry while that entry's review thread is unusable.
+   */
+  async function recordFollowUp(threadId: string, sessionId: string, conversationId: string, report: FollowUpReport, manual = false, standIn = false) {
+    const wrongThread = new DeckError('Use this email’s review thread.');
+    if (standIn) {
+      const binding = await ports.help.binding(threadId);
+      const target = binding?.holder ?? binding;
+      if (target?.sessionId !== sessionId || target.conversationId !== conversationId) throw wrongThread;
+      const own = read().session?.id === sessionId ? lookup(read().session!, conversationId) : undefined;
+      if (own && (binding?.holder || own.helpThreadId !== threadId ||
+          own.threadId && await ports.matches(own.threadId, sessionId, conversationId))) throw wrongThread;
+    } else if (!await ports.matches(threadId, sessionId, conversationId)) throw wrongThread;
     if (read().session?.id !== sessionId) {
-      if (!store.completeDetached?.(threadId, sessionId, conversationId, report, manual))
+      if (!store.completeDetached?.(threadId, sessionId, conversationId, report, manual, standIn))
         throw new DeckError('This exact follow-up is not pending. Read the session history.');
       return { recorded: true, archiveQueued: false, notice: 'The earlier review ended. Check the original before archiving.' };
     }
@@ -722,7 +800,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const existing = item.followUps?.[rowId];
       const row = item.result?.items.find(row => row.id === rowId);
       const approved = item.items?.some(row => row.id === rowId && row.item.type === 'custom' && row.item.operation.kind === 'follow_up');
-      if (item.threadId !== threadId || item.revision !== revision || !approved || resultTasks.has(conversationId))
+      if ((standIn ? item.helpThreadId : item.threadId) !== threadId || item.revision !== revision || !approved || resultTasks.has(conversationId))
         throw new DeckError('This exact follow-up is not pending. Read the current review result.');
       if (isDeepStrictEqual(report, existing?.report)) return { recorded: true, archiveQueued: Boolean(item.apply?.resumeArchive) };
       if (existing?.report && (!manual || existing.report.outcome === 'done') ||
@@ -739,8 +817,103 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return result;
   }
 
-  const completeFollowUp = (threadId: string, sessionId: string, conversationId: string, revision: string, rowId: string) =>
-    recordFollowUp(threadId, sessionId, conversationId, { revision, rowId, outcome: 'done', summary: 'Completion confirmed by the owner.' }, true);
+  const completeFollowUp = (threadId: string, sessionId: string, conversationId: string, revision: string, rowId: string, standIn = false) =>
+    recordFollowUp(threadId, sessionId, conversationId, { revision, rowId, outcome: 'done', summary: 'Completion confirmed by the owner.' }, true, standIn);
+
+  // Needs you threads ------------------------------------------------------
+  async function reopened(threadId: string, role: NonNullable<Opened['role']>): Promise<Opened> {
+    if (!await ports.reopen(threadId)) throw new DeckError('BB could not reopen this thread. Try again.');
+    return { outcome: 'opened', threadId, role };
+  }
+
+  async function helpThread(session: Session, item: Conversation, holder: Holder | undefined): Promise<Opened> {
+    const entry = { sessionId: session.id, conversationId: item.conversationId };
+    const bound = async (threadId: string) => {
+      const binding = await ports.help.binding(threadId);
+      return binding?.sessionId === entry.sessionId && binding.conversationId === entry.conversationId;
+    };
+    const existing = item.helpThreadId && await bound(item.helpThreadId) ? item.helpThreadId
+      : await ports.help.find(session.projectId, entry.sessionId, entry.conversationId);
+    if (existing) {
+      if (existing !== item.helpThreadId || item.helpSpawnAt) edit(entry.sessionId, entry.conversationId, live => {
+        live.helpThreadId = existing;
+        delete live.helpSpawnAt;
+      });
+      return reopened(existing, 'help');
+    }
+    // BB may still be creating a thread whose reply was lost. Look for it again before starting another.
+    if (item.helpSpawnAt && Date.now() - item.helpSpawnAt < helpSpawnSettle) return { outcome: 'unconfirmed' };
+    const parent = await ensureParent(session);
+    const row = view().session?.conversations.find(row => row.conversationId === item.conversationId);
+    if (read().session?.id !== session.id || !row?.attention) throw new DeckError('This entry changed. Read the Review board again.');
+    const prompt = helpPrompt({ ...entry, subject: item.subject, folder: session.folder, accountId: session.mailbox.accountId,
+      emailIds: item.emailIds, lane: row.lane, status: row.status }, { reason: row.attention.reason, nextStep: row.attention.nextStep }, {
+      ...(row.recheckKey ? { recheckKey: row.recheckKey } : {}), ...(row.markDoneKey ? { markDoneKey: row.markDoneKey } : {}),
+      ...(row.revision ? { revision: row.revision } : {}),
+      followUps: (row.result?.items ?? []).filter(outcome => outcome.type === 'custom' && outcome.status !== 'done')
+        .map(outcome => ({ rowId: outcome.id, label: outcome.label, status: outcome.status })),
+    }, holder && { sessionId: holder.sessionId, conversationId: holder.conversationId });
+    edit(entry.sessionId, entry.conversationId, live => {
+      live.helpSpawnAt = Date.now();
+      delete live.helpThreadId;
+    });
+    let threadId: string;
+    try {
+      threadId = await ports.help.spawn(session.projectId, entry, prompt, item.subject, parent,
+        holder && { sessionId: holder.sessionId, conversationId: holder.conversationId });
+    } catch {
+      // The start might have succeeded. The next request reads BB back before starting another thread.
+      ports.diagnose('attention_thread_spawn', 'unconfirmed');
+      return { outcome: 'unconfirmed' };
+    }
+    edit(entry.sessionId, entry.conversationId, live => {
+      live.helpThreadId = threadId;
+      delete live.helpSpawnAt;
+    });
+    return { outcome: 'started', threadId, role: 'help' };
+  }
+
+  async function resolveThread(sessionId: string, conversationId: string): Promise<Opened> {
+    const session = live(sessionId);
+    const item = lookup(session, conversationId);
+    const { attention, holder } = item ? flag(session, item, currentOf(session)) : {};
+    if (!item || !attention) throw new DeckError('This entry is not flagged Needs you. Read the Review board again.');
+    if (holder) {
+      // The original review thread that holds the archive is where its follow-up can be settled.
+      const known = attention.thread.state === 'open' && attention.thread.role === 'earlier_review' ? attention.thread.threadId : undefined;
+      const original = known && await ports.matches(known, holder.sessionId, holder.conversationId) ? known
+        : await ports.find(session.projectId, holder.sessionId, holder.conversationId);
+      const usable = original && (original === known || await ports.matches(original, holder.sessionId, holder.conversationId));
+      const checked = { sessionId: holder.sessionId, conversationId: holder.conversationId, ...(usable ? { threadId: original } : {}) };
+      if (!isDeepStrictEqual(item.heldThread, checked)) edit(sessionId, conversationId, live => { live.heldThread = checked; });
+      return usable ? reopened(original, 'earlier_review') : helpThread(session, item, holder);
+    }
+    if (item.threadId && await ports.matches(item.threadId, sessionId, conversationId)) return reopened(item.threadId, 'review');
+    // An unconfirmed earlier start may have created the review thread.
+    const found = await ports.find(session.projectId, sessionId, conversationId);
+    if (found && await ports.matches(found, sessionId, conversationId)) {
+      if (!launches.has(conversationId)) edit(sessionId, conversationId, live => {
+        if (live.threadId || live.status !== 'blocked' || pendingRecheck(live)) return;
+        live.threadId = found;
+        delete live.spawnUnconfirmed;
+      });
+      return reopened(found, 'review');
+    }
+    return helpThread(session, item, holder);
+  }
+
+  /** Open the BB thread that can resolve a flagged entry, starting one when none exists. Concurrent requests share one result. */
+  async function openThread({ sessionId, conversationId }: z.infer<typeof skip>) {
+    const session = live(sessionId);
+    if (disposed || session.phase === 'switching') throw new DeckError('Review is changing. Read the board again.');
+    const key = sessionId + '/' + conversationId;
+    let task = opening.get(key);
+    if (!task) {
+      task = resolveThread(sessionId, conversationId).finally(() => { opening.delete(key); });
+      opening.set(key, task);
+    }
+    return { ...await task, view: view() };
+  }
 
   async function markDone({ sessionId, conversationId, resultKey }: z.output<typeof deckRpc.deckMarkDone.input>) {
     const session = live(sessionId);
@@ -1009,7 +1182,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (inspected.emailIds.some(emailId => store.held?.(session.mailbox.accountId, emailId))) {
       save((_current, live) => {
         live.status = 'blocked';
-        live.detail = 'An earlier review is holding this archive for a pending follow-up. Find the original review thread in session history.';
+        live.detail = holdReason;
+        live.heldByEarlierReview = true;
       });
       return;
     }
@@ -1094,6 +1268,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       live.status = 'blocked';
       live.detail = detail;
       live.preparationNextStep = nextStep;
+      if (reason === 'archive_held') live.heldByEarlierReview = true;
       if (reason === 'mailbox_membership_missing' && stage === 'membership') delete live.originalLink;
       if (reason === 'thread_mismatch') {
         delete live.threadId;
@@ -1116,7 +1291,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
             pendingRecheck(live)?.key !== request?.key) throw new DeckError('Preparation changed.');
         return change(live, current);
       });
-    const fail = (reason: string, detail: string, nextStep: string) =>
+    const fail = (reason: string, detail: string, nextStep?: string) =>
       failPreparation(session, initial, stage, reason, detail, nextStep);
     try {
       if (request && !item.startingIds) {
@@ -1126,8 +1301,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       stage = 'membership';
       if (request && item.emailIds.some(emailId => store.held?.(session.mailbox.accountId, emailId)))
-        return fail('archive_held', 'An earlier review still holds this conversation for a pending follow-up.',
-          'Find the original review thread in session history and check the pending follow-up.');
+        return fail('archive_held', holdReason);
       const emailIds = await members(session, item);
       if (request && !emailIds.length)
         return fail('mailbox_membership_missing', 'Review could not find any of the original messages in this mailbox.',
@@ -1171,8 +1345,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (!await ports.reopen(existing)) throw new ReviewCheckError(stage, 'unconfirmed');
       } else {
         if (item.spawnUnconfirmed)
-          return fail('thread_unverified', 'BB could not confirm whether it created the earlier review conversation.',
-            'Check the Personal project for the original review conversation, then recheck its binding.');
+          return fail('thread_unverified', 'BB could not confirm whether it created the earlier review conversation.', findThreadStep);
         parent = await ensureParent(session);
       }
       const related = save((live, current) => {
@@ -1232,10 +1405,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     try {
       const threadId = item.threadId ?? await reviewCheck('thread_lookup', () => ports.find(session.projectId, session.id, item.conversationId));
       if (!threadId) return block('Thread creation could not be verified.', 'thread_unverified',
-        request ? 'Check the Personal project for the original review conversation before rechecking.' : undefined);
+        request ? findThreadStep : undefined);
       if (request && !await ports.matches(threadId, session.id, item.conversationId))
-        return block('The BB review conversation binding could not be verified.', 'thread_mismatch',
-          'Check the original review conversation before rechecking.');
+        return block('The BB review conversation binding could not be verified.', 'thread_mismatch', findThreadStep);
       if (!item.threadId) edit(session.id, item.conversationId, live => {
         if (live.status === 'preparing' && pendingRecheck(live)?.key === request?.key) {
           live.threadId = threadId;
@@ -1653,12 +1825,13 @@ Approved row (data): ${JSON.stringify({ revision: item.revision, rowId: custom.i
     return working;
   }
 
-  return { view, start, submit, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, markDone, archiveResult, publish, revise, finishRefresh, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp, recordFollowUp,
+  return { view, start, submit, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult, publish, revise, finishRefresh, owns, wake, relatedOriginal, reviewOriginal, unsubscribeEvidence, completeFollowUp, recordFollowUp,
     async dispose() {
       disposed = true;
       halt();
       execution?.controller.abort();
       await Promise.all([working, scan?.done, skimScan?.done, execution?.done, cleanupRun?.done, ...launches.values()]);
       await Promise.allSettled([...resultTasks.values()].map(task => task.done));
+      await Promise.allSettled(opening.values());
     } };
 }

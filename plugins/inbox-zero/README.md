@@ -13,7 +13,14 @@ Review verifies each conversation's starting messages and screens them against t
 
 **Needs you** flags a conversation in its current tab. Each tab shows its conversation count and a separate count when any of those conversations need attention.
 
-When preparation stops, the card shows what happened and links to the original in Fastmail and the BB conversation when Review has verified them. Choose **Recheck** to try preparation again. Approve the resulting checklist in Now. Choose **Mark done** after handling the email yourself.
+Every flagged conversation shows its reason, its next step and one thread control:
+
+- **Open thread** opens the thread that can resolve it. That is the conversation's own thread or, when an earlier review holds the archive for a pending follow-up, that review's original thread. Review reopens the thread first if it was archived.
+- **Start thread** appears when no thread exists, for example when preparation stopped before one was created. Review starts a thread in the review's project and opens it. The thread is briefed with the session, the conversation, the reason, the next step and the current keys. It can read the board and session history, recheck preparation, and mark the entry done when you ask. Choosing the control again opens the same thread. If BB does not confirm the new thread, Review looks for it before it starts another.
+
+A started thread has no extra authority over mail. Archiving, sending and **Mark done** still need your request in that thread. Review accepts its follow-up reports and confirmations only for the conversation it stands in for: an entry whose own thread can no longer be found, or the earlier review whose original thread is gone. The brief says when it stands in for a missing thread.
+
+When preparation stops, the card shows what happened and links to the original in Fastmail when Review has verified it. Choose **Recheck** to try preparation again. Approve the resulting checklist in Now. Choose **Mark done** after handling the email yourself.
 
 Progress counts standing-rule archives and conversations that moved out of the mailbox. Review archives the BB chat for a moved conversation when it can verify the archive. Preparation agents quote the relevant lines and link the original. Standing-rule checks read every text part, including HTML-only mail and messages split around inline images. If a body still can't be read, the email goes to review and the log names the reason.
 
@@ -43,7 +50,7 @@ Preparation checks for relevant Sent mail, existing drafts, People records, GTD 
 
 In the BB plugin log, filter by `stage=review_cleanup_…`, `stage=prepare_…` or `stage=checklist_…` to see the failed check, its reason and outcome. The session ID and opaque message value correlate entries for the same message within one plugin run.
 
-Agents read the board with `inbox_review_read`. It provides the current card, each conversation's lane, active work and any owner handoff. At the owner's request, agents can choose a mailbox, apply, skip, refresh, mark done or archive using the matching Review tools. Use the exact session, conversation and revision or result key from the read.
+Agents read the board with `inbox_review_read`. It provides the current card, each conversation's lane, active work and any owner handoff. Each flagged conversation's `attention.thread` names the thread that can resolve it and its role (`review`, `earlier_review` or `help`), or says that one can be started. `inbox_review_open_thread` reopens or starts that thread, as the board control does, so an agent can give the owner the link as `@thread:<id>`. At the owner's request, agents can choose a mailbox, apply, skip, refresh, mark done or archive using the matching Review tools. Use the exact session, conversation and revision or result key from the read.
 
 ### Manual session history
 

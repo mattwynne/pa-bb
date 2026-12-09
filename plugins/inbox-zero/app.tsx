@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
-import { definePluginApp, UrlLink, useRpc } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, UrlLink, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc } from './deck-contract.ts';
 import { ConversationChat, ReviewCard, type Row } from './review-card.tsx';
@@ -55,7 +55,8 @@ function Progress({ session }: { session: Session }) {
 function ConversationLinks({ row }: { row: Row }) {
   const sourceUrl = row.sourceUrl ?? row.mail?.message.url;
   return <div className="deck-row-links">
-    {row.threadId && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
+    {/* A flagged row offers its thread through the control beside the reason. */}
+    {row.threadId && !row.attention && <UrlLink href={'/threads/' + encodeURIComponent(row.threadId)}>Open conversation in BB</UrlLink>}
     {sourceUrl && <UrlLink href={sourceUrl} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>}
   </div>;
 }
@@ -89,8 +90,20 @@ function AttentionDetails({ attention }: { attention: NonNullable<Row['attention
   </>;
 }
 
-function BoardRows({ session, tab, busy, recheck, markDone, archiveResult }: {
+/** The way into the BB thread that can resolve a flagged conversation. Review starts one when none exists. */
+function AttentionThread({ row, busy, open }: { row: Row; busy: boolean; open: (row: Row) => void }) {
+  if (!row.attention) return null;
+  const start = row.attention.thread.state === 'start';
+  return <div className="deck-row-actions">
+    <button className="deck-secondary" type="button" aria-disabled={busy}
+      title={start ? 'Start a BB thread briefed on this conversation' : 'Open the BB thread for this conversation'}
+      onClick={() => { if (!busy) open(row); }}>{start ? 'Start thread' : 'Open thread'}</button>
+  </div>;
+}
+
+function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveResult }: {
   session: Session; tab: Exclude<Tab, 'now'>; busy: boolean;
+  openThread: (row: Row) => void;
   recheck: (row: Row, button: HTMLButtonElement) => void;
   markDone: (row: Row, button: HTMLButtonElement) => void;
   archiveResult: (row: Row, button: HTMLButtonElement) => void;
@@ -112,6 +125,7 @@ function BoardRows({ session, tab, busy, recheck, markDone, archiveResult }: {
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
         <DraftLink row={row} />
         {row.attention && <AttentionDetails attention={row.attention} />}
+        <AttentionThread row={row} busy={busy} open={openThread} />
         {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail || row.sourceUrl) && <details>
           <summary>Outcome details</summary>
           {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
@@ -128,6 +142,7 @@ function BoardRows({ session, tab, busy, recheck, markDone, archiveResult }: {
         <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
         {tab === 'preparing' && !rechecking && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
         {row.attention && <AttentionDetails attention={row.attention} />}
+        <AttentionThread row={row} busy={busy} open={openThread} />
         {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
         <DraftLink row={row} />
         {tab === 'applying' && (row.attention && row.result?.items.length ? <details>
@@ -149,6 +164,7 @@ function BoardRows({ session, tab, busy, recheck, markDone, archiveResult }: {
 
 function ReviewPanel() {
   const rpc = useRpc<typeof deckRpc>();
+  const navigate = useBbNavigate();
   const [state, setState] = useState<State>();
   const [catalog, setCatalog] = useState<Catalog>();
   const [mailbox, setMailbox] = useState('');
@@ -258,6 +274,16 @@ function ReviewPanel() {
     }), 'Your decision could not be confirmed. Check Applying before trying again.').then(ok => { if (ok) requests.current.delete(key); });
   }
 
+  function openThread(row: Row) {
+    if (!session) return;
+    void perform(row.attention?.thread.state === 'start' ? 'Starting a thread…' : 'Opening the thread…', async () => {
+      const result = await rpc.call('deckOpenThread', { sessionId: session.id, conversationId: row.conversationId });
+      if (result.threadId) navigate.toThread(result.threadId);
+      else setError('BB has not confirmed the new thread yet. Try again in a moment. Review opens that thread once it appears.');
+      return result.view;
+    }, 'Could not open a thread for this conversation. Try again.');
+  }
+
   const line = session ? statusLine(session, current) : undefined;
   const text = request ?? line?.text ?? (!state && !readError ? 'Loading review…' : undefined);
   const working = Boolean(request) || Boolean(line?.working) || (!state && !readError);
@@ -320,6 +346,7 @@ function ReviewPanel() {
     {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
     {session && <div id="deck-panel" role="tabpanel" aria-labelledby={'deck-tab-' + tab} tabIndex={0}>
       {tab !== 'now' ? <BoardRows session={session} tab={tab} busy={busy || readError || session.phase === 'switching'}
+        openThread={openThread}
         recheck={(row, button) => {
           if (document.activeElement === button) removedButton.current = button;
           void perform('Requesting a recheck…', async () => {
@@ -351,6 +378,7 @@ function ReviewPanel() {
             {current.attention && <AttentionBadge />}
           </div>
           {current.attention && current.refresh?.status !== 'failed' && <AttentionDetails attention={current.attention} />}
+          <AttentionThread row={current} busy={busy || readError || session.phase === 'switching'} open={openThread} />
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
           <ReviewCard key={current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
             selected={selected} select={ids => setSelection({ revision: current.revision!, ids })} busy={busy || readError}

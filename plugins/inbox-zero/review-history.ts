@@ -87,15 +87,30 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
   const saveFollowUp = db.prepare(`${insertFollowUp}
     ON CONFLICT(session,conversation,revision,row_id) DO UPDATE SET state=excluded.state, body=excluded.body`);
   const restoreFollowUp = db.prepare(`${insertFollowUp} ON CONFLICT DO NOTHING`);
-  const getFollowUp = db.prepare(`SELECT body, blocks, state FROM iz_review_follow_ups
-    WHERE session=? AND conversation=? AND revision=? AND row_id=? AND thread=?`);
+  const getFollowUp = db.prepare(`SELECT body, blocks, state, thread FROM iz_review_follow_ups
+    WHERE session=? AND conversation=? AND revision=? AND row_id=?`);
   const finishFollowUp = db.prepare(`UPDATE iz_review_follow_ups SET state=?, body=?
-    WHERE session=? AND conversation=? AND revision=? AND row_id=? AND thread=?`);
+    WHERE session=? AND conversation=? AND revision=? AND row_id=?`);
   const blocker = db.prepare(`SELECT 1 FROM iz_review_follow_ups
     WHERE session=? AND conversation=? AND revision=? AND blocks=1 AND state!='done' LIMIT 1`);
   const getHold = db.prepare('SELECT 1 FROM iz_review_archive_holds WHERE message=? AND session!=?');
   const holdKey = (accountId: string, emailId: string) => createHash('sha256').update(JSON.stringify([accountId, emailId])).digest('hex');
   const held = (accountId: string, emailId: string, exceptSession = '') => Boolean(getHold.get(holdKey(accountId, emailId), exceptSession));
+  const getHolder = db.prepare('SELECT session, conversation FROM iz_review_archive_holds WHERE message=? AND session!=? LIMIT 1');
+  const followUpThread = db.prepare('SELECT thread FROM iz_review_follow_ups WHERE session=? AND conversation=? LIMIT 1');
+  const eventThread = db.prepare(`SELECT json_extract(body, '$.threadId') AS thread FROM iz_review_history
+    WHERE session=? AND json_extract(body, '$.conversationId')=? AND json_extract(body, '$.threadId') IS NOT NULL
+    ORDER BY seq DESC LIMIT 1`);
+  /** The review and conversation holding any of these messages, with its review thread when history recorded one. */
+  function holder(accountId: string, emailIds: string[], exceptSession = '') {
+    for (const emailId of emailIds) {
+      const hold = getHolder.get(holdKey(accountId, emailId), exceptSession) as { session: string; conversation: string } | undefined;
+      if (!hold) continue;
+      const row = (followUpThread.get(hold.session, hold.conversation) ?? eventThread.get(hold.session, hold.conversation)) as
+        { thread: string | null } | undefined;
+      return { sessionId: hold.session, conversationId: hold.conversation, ...(row?.thread ? { threadId: row.thread } : {}) };
+    }
+  }
 
   function restore(session: DeckState['session']) {
     if (!session || !Array.isArray(session.conversations)) return;
@@ -243,14 +258,15 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     return { sessions: rows.slice(0, limit), nextBefore: rows.length > limit ? rows[limit - 1].seq : null };
   }
 
-  function completeDetached(threadId: string, sessionId: string, conversationId: string, report: FollowUpReport, manual: boolean) {
+  /** `standIn` accepts the thread Review started in place of a review thread it could not find. */
+  function completeDetached(threadId: string, sessionId: string, conversationId: string, report: FollowUpReport, manual: boolean, standIn = false) {
     const { revision, rowId } = report;
-    const binding = [sessionId, conversationId, revision, rowId, threadId];
+    const binding = [sessionId, conversationId, revision, rowId];
     db.exec('BEGIN IMMEDIATE');
     try {
-      const row = getFollowUp.get(...binding) as { body: string; blocks: number; state: string } | undefined;
+      const row = getFollowUp.get(...binding) as { body: string; blocks: number; state: string; thread: string } | undefined;
       let recorded = false;
-      if (row) {
+      if (row && (standIn || row.thread === threadId)) {
         const previous = JSON.parse(row.body) as ReviewEvent;
         const nextStep = report.outcome === 'done' ? undefined : report.nextStep;
         if (previous.followUpOutcome === report.outcome && previous.summary === report.summary && previous.nextStep === nextStep) {
@@ -277,5 +293,5 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     }
   }
 
-  return { record, read, held, completeDetached, restore };
+  return { record, read, held, holder, completeDetached, restore };
 }

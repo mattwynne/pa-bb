@@ -173,6 +173,11 @@ const preparedItem = z.object({
   draftEnvelope: draftEnvelope.optional(), eventSource: eventSourceDisplay.optional(),
 });
 const recheckStatus = z.enum(['queued', 'working', 'recovered', 'failed']);
+/** The BB thread that can resolve a Needs you entry, or that one can be started for it. */
+export const attentionThread = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('open'), threadId: z.string(), role: z.enum(['review', 'earlier_review', 'help']) }),
+  z.object({ state: z.literal('start') }),
+]);
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
@@ -187,7 +192,7 @@ const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   lane: z.enum(['up_next', 'preparing', 'now', 'applying', 'done']).nullable(),
   work: z.enum(['queued', 'running', 'follow_up', 'archive', 'gtd']).optional(),
-  attention: z.object({ reason: z.string(), nextStep: z.string() }).optional(),
+  attention: z.object({ reason: z.string(), nextStep: z.string(), thread: attentionThread }).optional(),
   chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
   markDoneKey: z.hash('sha256').optional(),
@@ -248,6 +253,11 @@ export const deckRpc = {
   deckSkip: { input: skip, output: view },
   deckRefresh: { input: refresh, output: view },
   deckRecheck: { input: recheck, output: z.object({ status: recheckStatus, view }) },
+  deckOpenThread: {
+    input: skip,
+    output: z.object({ view, outcome: z.enum(['opened', 'started', 'unconfirmed']), threadId: z.string().optional(),
+      role: z.enum(['review', 'earlier_review', 'help']).optional() }),
+  },
   deckMarkDone: {
     input: skip.extend({ resultKey }),
     output: z.object({ view, outcome: z.literal('done') }),

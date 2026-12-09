@@ -479,11 +479,13 @@ function blockedPreparation(t, savedRow = {}) {
     conversations: [{ conversationId: 'T1', emailIds: ['M1'], subject: row.subject, round: 1, status: 'blocked',
       detail: 'An earlier preparation failed.', ...savedRow }],
   } };
-  const host = { threadId: savedRow.threadId, busy: false, pending: [], inFolder: true, memberReads: 0 };
+  const host = { threadId: savedRow.threadId, busy: false, pending: [], inFolder: true, memberReads: 0, reopened: [], bound: {} };
   const dispatched = [];
+  const helps = [];
   const logs = [];
-  const deck = decisionDeck({ read: () => structuredClone(saved), save: next => { saved = structuredClone(next); },
-    held: () => Boolean(host.held) }, {
+  const key = (session, conversation) => session + '/' + conversation;
+  const make = () => decisionDeck({ read: () => structuredClone(saved), save: next => { saved = structuredClone(next); },
+    held: () => Boolean(host.held), holder: () => host.holder }, {
     review: f.review, diagnose: reviewDiagnostics(message => logs.push(message)),
     conversation: async (_mailbox, _before, id) => ({ rows: id === 'T1' ? [row] : [] }),
     membership: async (_mailbox, ids) => {
@@ -491,8 +493,23 @@ function blockedPreparation(t, savedRow = {}) {
       await host.waitForMembership;
       return ids.includes('M1') ? [{ ...row, inFolder: host.inFolder }] : [];
     },
-    find: async () => host.threadId, parent: async () => 'parent', matches: async id => id === host.threadId && !host.bindingMismatch,
-    reopen: async () => true, state: async () => host,
+    find: async (_project, session, conversation) => session === sessionId ? host.threadId : host.found?.[key(session, conversation)],
+    parent: async () => 'parent',
+    matches: async (id, session, conversation) => session === sessionId ? id === host.threadId && !host.bindingMismatch
+      : host.bound[id] === key(session, conversation),
+    reopen: async id => { host.reopened.push(id); return !host.reopenFails; }, state: async () => host,
+    help: {
+      find: async (_project, session, conversation) => host.helpListed && session === sessionId && conversation === 'T1' ? host.helpThreadId : undefined,
+      spawn: async (project, entry, prompt, subject, parent, holder) => {
+        helps.push({ project, entry, prompt, subject, parent, holder });
+        host.helpThreadId = 'help-' + helps.length;
+        if (host.loseHelpResponse) throw new Error('SYNTHETIC_PRIVATE_SPAWN_RESPONSE');
+        host.helpListed = true;
+        return host.helpThreadId;
+      },
+      binding: async id => host.helpListed && id === host.helpThreadId
+        ? { sessionId, conversationId: 'T1', ...(helps.at(-1).holder ? { holder: helps.at(-1).holder } : {}) } : undefined,
+    },
     spawn: async (_project, _session, _conversation, prompt) => {
       dispatched.push({ via: 'spawn', prompt });
       if (host.loseSpawnResponse) throw new Error('SYNTHETIC_PRIVATE_SPAWN_RESPONSE');
@@ -508,6 +525,7 @@ function blockedPreparation(t, savedRow = {}) {
     archive: async () => assert.fail('Recheck must not archive a BB conversation'),
     cleanup: { load: async () => null, screen: async () => assert.fail('Recheck must not screen standing rules') },
   });
+  let deck = make();
   t.after(async () => {
     await deck.dispose();
     assert.deepEqual(operationNames(f), []);
@@ -524,7 +542,14 @@ function blockedPreparation(t, savedRow = {}) {
     }
     assert.ok(condition(), 'Review reached the expected state');
   };
-  return { deck, f, host, logs, dispatched, view, result, request, until, sessionId,
+  return { deck, f, host, logs, dispatched, helps, view, result, request, until, sessionId,
+    open: () => deck.openThread({ sessionId, conversationId: 'T1' }).then(value => {
+      const { view: _view, ...opened } = deckRpc.deckOpenThread.output.parse(value);
+      return opened;
+    }),
+    // A plugin reload keeps the saved review and loses what was in memory.
+    async restart() { await deck.dispose(); deck = make(); },
+    change(edit) { edit(saved.session.conversations[0]); },
     publish(key, threadId = host.threadId) {
       const { recheckKey, ...value } = preparationCard.parse({ ...card(), recheckKey: key });
       return deck.publish(threadId, value, reference, recheckKey);
@@ -601,7 +626,10 @@ test('unavailable membership or evidence preserves attention without dispatch or
       throw new Error('SYNTHETIC_PRIVATE_PROVIDER_DATA from ' + method);
     };
     if (reason === 'mail left folder') host.inFolder = false;
-    if (reason === 'archive held by earlier review') host.held = true;
+    if (reason === 'archive held by earlier review') {
+      host.held = true;
+      host.holder = { sessionId: randomUUID(), conversationId: 'T0' };
+    }
     const input = request();
     deck.recheck(input);
     await until(() => result().recheck.status === 'failed');
@@ -609,6 +637,7 @@ test('unavailable membership or evidence preserves attention without dispatch or
     assert.equal(result().lane, 'preparing');
     assert.equal(result().sourceUrl, reason === 'mail left folder' ? undefined : f.messages[0].url);
     assert.match(result().attention.nextStep, /Fastmail|pending follow-up/);
+    assert.doesNotMatch(JSON.stringify(result()), /session history|Personal project/);
     assert.ok(logs.some(log => log.includes('outcome=blocked')));
     assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE|M1\b/);
     assert.deepEqual(dispatched, []);
@@ -656,6 +685,114 @@ test('manual completion and approved follow-up results are outside preparation r
   assert.equal(applied.result().recheckKey, undefined);
   assert.throws(() => applied.deck.recheck({ ...input, sessionId: applied.sessionId }), /flag changed/i);
   assert.equal(applied.result().result.archiveHeld, true);
+});
+
+test('a flagged entry with its own thread opens it, reopening an archived thread', async t => {
+  const { deck, host, result, open, helps, sessionId } = blockedPreparation(t, { threadId: 'thread' });
+  assert.deepEqual(result().attention.thread, { state: 'open', threadId: 'thread', role: 'review' });
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'thread', role: 'review' });
+  assert.deepEqual(host.reopened, ['thread'], 'Review asks BB to reopen the thread before linking to it');
+  host.reopenFails = true;
+  await assert.rejects(open(), /could not reopen/);
+  await assert.rejects(deck.openThread({ sessionId, conversationId: 'T2' }), /not flagged Needs you/);
+  await assert.rejects(deck.openThread({ sessionId: randomUUID(), conversationId: 'T1' }), /review changed/i);
+  assert.deepEqual(helps, []);
+});
+
+test('a flagged entry without a thread starts one briefed for that entry, and only one', async t => {
+  const fixture = blockedPreparation(t);
+  const { host, result, open, helps, sessionId, logs } = fixture;
+  const before = result();
+  assert.deepEqual(before.attention.thread, { state: 'start' });
+  const [first, second] = await Promise.all([open(), open()]);
+  assert.deepEqual(first, { outcome: 'started', threadId: 'help-1', role: 'help' });
+  assert.deepEqual(second, first, 'a second click while starting shares the same thread');
+  assert.equal(helps.length, 1);
+  const { project, entry, prompt, subject, parent, holder } = helps[0];
+  assert.deepEqual({ project, entry, subject, parent, holder },
+    { project: 'personal', entry: { sessionId, conversationId: 'T1' }, subject: 'Loading entrance', parent: 'parent', holder: undefined });
+  for (const text of [sessionId, '"conversationId":"T1"', before.attention.reason, before.attention.nextStep, before.recheckKey,
+    before.markDoneKey, 'inbox_review_read {}', 'inbox_review_history', 'inbox_review_recheck', 'inbox_review_mark_done',
+    'adds no authority over mail', 'explicit request in this thread'])
+    assert.ok(prompt.includes(text), 'the brief names ' + text);
+  assert.doesNotMatch(prompt, /follow_up|stands in/, 'a stopped preparation has no follow-up to record');
+  assert.deepEqual(result().attention.thread, { state: 'open', threadId: 'help-1', role: 'help' });
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'help-1', role: 'help' });
+  await fixture.restart();
+  fixture.change(row => { delete row.helpThreadId; });
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'help-1', role: 'help' }, 'a reload finds the thread by its binding');
+  assert.equal(helps.length, 1);
+  assert.deepEqual(host.reopened, ['help-1', 'help-1']);
+  assert.deepEqual(logs, []);
+});
+
+test('an unconfirmed start is read back before another thread is started', async t => {
+  const fixture = blockedPreparation(t);
+  const { host, result, open, helps, logs } = fixture;
+  host.loseHelpResponse = true;
+  assert.deepEqual(await open(), { outcome: 'unconfirmed' });
+  assert.deepEqual(result().attention.thread, { state: 'start' });
+  assert.deepEqual(await open(), { outcome: 'unconfirmed' }, 'Review waits for BB instead of starting a second thread');
+  assert.equal(helps.length, 1);
+  assert.deepEqual(logs, ['Inbox Zero attention_thread_spawn unconfirmed']);
+  await fixture.restart();
+  host.helpListed = true;
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'help-1', role: 'help' });
+  assert.equal(helps.length, 1);
+
+  const never = blockedPreparation(t);
+  never.host.loseHelpResponse = true;
+  await never.open();
+  never.change(row => { row.helpSpawnAt -= 61_000; });
+  never.host.loseHelpResponse = false;
+  assert.deepEqual(await never.open(), { outcome: 'started', threadId: 'help-2', role: 'help' },
+    'a thread BB never created does not leave the entry without one');
+});
+
+test('an archive held by an earlier review opens the original review thread', async t => {
+  const retired = 'An earlier review is holding this archive for a pending follow-up. Find the original review thread in session history.';
+  const { deck, host, result, open, helps, request, until } = blockedPreparation(t, { detail: retired });
+  const earlier = { sessionId: randomUUID(), conversationId: 'T0' };
+  const holdsIt = earlier.sessionId + '/' + earlier.conversationId;
+  host.held = true;
+  host.holder = { ...earlier, threadId: 'original' };
+  host.bound.original = holdsIt;
+  const flagged = (thread, nextStep) => {
+    assert.deepEqual(result().attention, { reason: 'An earlier review is holding this archive for a pending follow-up.', nextStep, thread });
+    assert.doesNotMatch(JSON.stringify(result()), /session history/);
+  };
+  const original = { state: 'open', threadId: 'original', role: 'earlier_review' };
+  const openOriginal = 'Open the earlier review thread to settle the pending follow-up, then recheck preparation.';
+  flagged(original, openOriginal);
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'original', role: 'earlier_review' });
+  assert.deepEqual(host.reopened, ['original']);
+  deck.recheck(request());
+  await until(() => result().recheck?.status === 'failed');
+  flagged(original, openOriginal);
+
+  // History has no thread for the earlier review. Review finds it by its binding.
+  host.holder = earlier;
+  host.found = { [holdsIt]: 'original' };
+  flagged({ state: 'start' }, 'Start a thread to settle the pending follow-up, then recheck preparation.');
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'original', role: 'earlier_review' });
+  flagged(original, openOriginal);
+  assert.deepEqual(helps, []);
+
+  // The original thread is gone. The started thread says so and stands in for the earlier review.
+  host.found = {};
+  host.bound = {};
+  assert.deepEqual(await open(), { outcome: 'started', threadId: 'help-1', role: 'help' });
+  assert.deepEqual(helps[0].holder, earlier);
+  assert.match(helps[0].prompt, /could not find that earlier review's original thread, so this new thread stands in for it/);
+  for (const text of [earlier.sessionId, 'inbox_review_complete_follow_up', 'inbox_review_report_follow_up'])
+    assert.ok(helps[0].prompt.includes(text));
+  flagged({ state: 'open', threadId: 'help-1', role: 'help' }, 'Open the thread to settle the pending follow-up, then recheck preparation.');
+  assert.deepEqual(await open(), { outcome: 'opened', threadId: 'help-1', role: 'help' });
+
+  host.held = false;
+  host.holder = undefined;
+  assert.equal(result().attention.reason, 'The earlier review no longer holds this archive.');
+  assert.equal(result().attention.nextStep, 'Recheck preparation to continue.');
 });
 
 test('Screener preparation offers an unchecked exact-message unsubscribe for an unwanted ticket promotion', async t => {
@@ -1019,11 +1156,12 @@ async function customReview(t, validateCustom, f = fixture()) {
   const rows = [{ conversationId: 'T1', emailId: 'M1', subject: f.messages[0].subject }];
   let state = { revision: 0, session: null };
   const handoffs = [];
+  const helps = [];
   const preparationPrompts = [];
   const host = { busy: true, pending: [], archive: async () => 'archived' };
   const diagnostics = [];
   const store = {
-    held: history.held, completeDetached: history.completeDetached,
+    held: history.held, holder: history.holder, completeDetached: history.completeDetached,
     read: () => structuredClone(state),
     save(next) { history.record(state.session, next.session); state = structuredClone(next); },
   };
@@ -1035,7 +1173,15 @@ async function customReview(t, validateCustom, f = fixture()) {
     membership: async () => rows.map(row => ({ ...row, inFolder: !host.moved })),
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
     spawn: async (_project, _session, _conversation, prompt) => { preparationPrompts.push(prompt); return 'thread'; },
-    matches: async id => id === 'thread',
+    matches: async id => id === 'thread' && !host.lost,
+    help: {
+      find: async () => undefined,
+      spawn: async (_project, entry, prompt, _subject, _parent, holder) => {
+        helps.push({ entry, prompt, holder });
+        return 'help';
+      },
+      binding: async id => id === 'help' && helps[0] ? { ...helps[0].entry, ...(helps[0].holder ? { holder: helps[0].holder } : {}) } : undefined,
+    },
     state: async () => host,
     send: async (threadId, prompt) => {
       handoffs.push({ threadId, prompt });
@@ -1058,7 +1204,8 @@ async function customReview(t, validateCustom, f = fixture()) {
   await until(() => view().conversations[0]?.threadId === 'thread');
   const sessionId = view().id;
   const binding = { inboxReviewSession: sessionId, inboxReviewConversation: 'T1' };
-  return { f, deck, history, handoffs, host, diagnostics, preparationPrompts, view, until, sessionId,
+  return { f, deck, history, handoffs, helps, host, diagnostics, preparationPrompts, view, until, sessionId,
+    open: conversationId => deck.openThread({ sessionId: view().id, conversationId }).then(({ view: _view, ...opened }) => opened),
     async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
     makeLegacyPending() { delete state.session.conversations[0].followUps; },
     makeLegacy() {
@@ -1454,7 +1601,8 @@ test('a draft handoff and an interrupted agent stay in Needs you with their dist
   assert.equal(view().attentionCount, 0);
   await deck.recordFollowUp('thread', sessionId, 'T1', report);
   assert.equal(view().attentionCount, 1);
-  assert.deepEqual(view().conversations[0].attention, { reason: report.summary, nextStep: report.nextStep });
+  assert.deepEqual(view().conversations[0].attention, { reason: report.summary, nextStep: report.nextStep,
+    thread: { state: 'open', threadId: 'thread', role: 'review' } });
   assert.equal(view().conversations[0].markDoneKey, undefined);
   host.busy = false;
   host.failed = true;
@@ -1632,6 +1780,67 @@ test('switching reviews preserves an archive hold and records later follow-up wi
   assert.equal(history.held(scope.accountId, 'M1'), false);
   assert.deepEqual(operationNames(f), []);
   assert.ok(read({}).events.some(row => row.operation === 'archive' && row.state === 'manual_review_needed'));
+});
+
+test('a started thread stands in only for the earlier review whose original thread is gone', async t => {
+  const { f, deck, view, publish, submit, until, sessionId, history, host, helps, open, read } = await customReview(t,
+    async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const row = followUp(randomUUID(), 'Check catering options', true);
+  const { revision } = await publish([row]);
+  submit(revision, [row.id]);
+  await until(() => view().conversations[0]?.result?.archiveHeld);
+  await deck.start({ ...scope, mailboxId: 'earlier' });
+  await until(() => view().id !== sessionId && view().conversations[0]?.status === 'blocked');
+  const earlier = { sessionId, conversationId: 'T1' };
+  const entry = { sessionId: view().id, conversationId: 'T1' };
+  assert.deepEqual(history.holder(scope.accountId, ['M1']), { ...earlier, threadId: 'thread' });
+  assert.deepEqual(view().conversations[0].attention.thread, { state: 'open', threadId: 'thread', role: 'earlier_review' });
+  assert.deepEqual(await open('T1'), { outcome: 'opened', threadId: 'thread', role: 'earlier_review' });
+
+  host.lost = true;
+  assert.deepEqual(await open('T1'), { outcome: 'started', threadId: 'help', role: 'help' });
+  assert.deepEqual(helps.map(({ entry, holder }) => ({ entry, holder })), [{ entry, holder: earlier }]);
+  assert.deepEqual(view().conversations[0].attention.thread, { state: 'open', threadId: 'help', role: 'help' });
+  const confirm = (threadId, target, standIn) => deck.completeFollowUp(threadId, target.sessionId, target.conversationId, revision, row.id, standIn);
+  await assert.rejects(confirm('help', earlier, false), /review thread/, 'the review thread check still rejects a started thread');
+  await assert.rejects(confirm('help', entry, true), /review thread/, 'the started thread has no follow-up authority over its own entry');
+  await assert.rejects(confirm('another', earlier, true), /review thread/);
+  await assert.rejects(deck.publish('help', card(), { inboxReviewSession: entry.sessionId, inboxReviewConversation: 'T1' }), /active preparation/);
+  await assert.rejects(deck.reviewOriginal('help', entry.sessionId, 'T1', 'M1'), /outside the current conversation/);
+  await assert.rejects(deck.recordFollowUp('help', earlier.sessionId, 'T1', { revision: randomUUID(), rowId: row.id, outcome: 'done', summary: 'Done.' }, false, true),
+    /not pending/);
+  assert.equal(history.held(scope.accountId, 'M1'), true);
+  assert.equal((await confirm('help', earlier, true)).recorded, true);
+  assert.equal(history.held(scope.accountId, 'M1'), false);
+  assert.equal(view().conversations[0].attention.reason, 'The earlier review no longer holds this archive.');
+  assert.ok(view().conversations[0].recheckKey);
+  assert.ok(read({}).events.some(event => event.event === 'manual_follow_up' && event.state === 'done'));
+  assert.deepEqual(operationNames(f), [], 'recording the follow-up writes no mail');
+});
+
+test('a started thread can settle its own entry’s follow-up only while the review thread is unusable', async t => {
+  const { f, deck, view, publish, submit, until, sessionId, host, helps, open } = await customReview(t,
+    async (_projectId, _revision, _mail, _snapshot, rows) => new Map(rows.map(row => [row.id, 'verified'])));
+  const row = followUp(randomUUID(), 'Check loading access', true);
+  const { revision } = await publish([row]);
+  submit(revision, [row.id]);
+  await until(() => view().conversations[0]?.work === 'follow_up');
+  await assert.rejects(open('T1'), /not flagged Needs you/);
+  Object.assign(host, { busy: false, failed: true });
+  await until(() => view().conversations[0]?.attention);
+  assert.deepEqual(await open('T1'), { outcome: 'opened', threadId: 'thread', role: 'review' });
+  host.lost = true;
+  assert.deepEqual(await open('T1'), { outcome: 'started', threadId: 'help', role: 'help' });
+  assert.equal(helps[0].holder, undefined);
+  for (const text of [revision, row.id, 'inbox_review_complete_follow_up', '"conversationId":"T1"'])
+    assert.ok(helps[0].prompt.includes(text), 'the brief names ' + text);
+  const confirm = () => deck.completeFollowUp('help', sessionId, 'T1', revision, row.id, true);
+  host.lost = false;
+  await assert.rejects(confirm(), /review thread/, 'the entry’s own usable thread keeps the follow-up');
+  host.lost = true;
+  assert.deepEqual(await confirm(), { recorded: true, archiveQueued: true });
+  await until(() => view().conversations[0]?.status === 'done');
+  assert.deepEqual(operationNames(f), ['archive'], 'the approved archive runs after its usual fresh check');
 });
 
 test('a custom GTD action captures into its approved existing target and reads back the exact action', async t => {
