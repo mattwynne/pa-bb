@@ -1,6 +1,6 @@
 # 041 — Project conversations and Area mail read only GTD's own data
 
-**Status** · Implemented; review and go-live pending. Continues [040](040-gtd-area-pages-and-contexts-read-gtd-data.md) under [ADR 0011](../adrs/0011-show-gtd-from-its-own-copy.md).
+**Status** · Delivered and running on local-path BB. Continues [040](040-gtd-area-pages-and-contexts-read-gtd-data.md) under [ADR 0011](../adrs/0011-show-gtd-from-its-own-copy.md).
 
 ## Owner decisions
 
@@ -130,4 +130,32 @@ The `correspondence` and `area-mail` modes of [`test/rendered-review.mjs`](../..
 - the new "Email could not refresh." text.
 
 Its stubs follow the new contracts: no receipts, and no `incomplete`. Every screen both runs share looks the same. The modes that need Obsidian Desktop (`native-refresh`) cannot start in the disposable environment and were not run.
+
+## Done
+
+The update is running in the owner's existing BB installation. Before the reload:
+
+- the GTD database was backed up;
+- the vault's Areas, Projects, People and Contexts folders (542 files) were checksummed;
+- every Project's conversations and every Area's mail markers were captured twice, 13 minutes apart, as counts, states and private hashes. The two captures matched.
+
+A trial of the final build on fresh copies imported every conversation without waiting and wrote nothing. Its 121 Project lists equal the live panel's lists by hash. With Obsidian refusing every call, showing every Project's conversations, the review read, the list and open tools, and every Area's mail markers attempted no vault call.
+
+No Inbox Zero review was in progress or due when GTD was reloaded. Inbox Zero's scheduled jobs do not call GTD.
+
+After the reload:
+
+- The one-time import took in 571 conversations in 155 Projects in about 30 seconds, with nothing waiting and nothing written.
+- The first scheduled pass logged the audit read: one audit step took 975 ms, and nothing was taken in or held. GTD logs later passes only when something changes.
+- Everything matched the captures:
+  - all 155 Projects;
+  - their 175 active, 396 archived and 0 snoozed conversations;
+  - all 121 list hashes;
+  - all 17 Areas' mail markers.
+- A Project's conversations now open in a median of 282 ms through the CLI, against 752 ms before.
+- `readCorrespondence` parses with Inbox Zero's own schema.
+- Catalog status shows the conversations imported, nothing awaiting Obsidian or held, and no warnings logged since the reload.
+- The 542 vault files were unchanged by checksum seven minutes after the reload, across two 5-minute version checks and the scheduled passes between them.
+
+No GTD page or read tool still calls the vault to show anything.
 
