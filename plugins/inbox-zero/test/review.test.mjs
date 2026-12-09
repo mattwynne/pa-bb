@@ -1929,8 +1929,9 @@ for (const scenario of ['save confirmed', 'email changed', 'mailbox switched', '
   });
 }
 
+// Skipped until ported (plan 036 Known gaps). Each family below shares this reason.
 const reviewSyncOptions = {
-  skip: process.env.PA_TEST_REVIEW_SYNC !== '1', timeout: 60_000,
+  skip: 'exercises the removed Obsidian-backed Project path; to be ported to the catalog in the Areas slice', timeout: 60_000,
 };
 for (const mode of ['direct', 'legacy']) {
   test('approved project correspondence through iCloud sync (' + mode + ')', reviewSyncOptions, t => syncCorrespondence(t, mode));
