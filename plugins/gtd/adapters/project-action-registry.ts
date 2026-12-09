@@ -87,8 +87,6 @@ export function productionActionRegistry(db: Db) {
     generation: (id: string) => get('SELECT checkpoint FROM gtd_production_owners WHERE generation = ?', id),
     activePath: (source: string, key: string) => get(
       'SELECT checkpoint FROM gtd_production_owners WHERE active = 1 AND source = ? AND path_key = ?', source, key),
-    hasId: (source: string, id: string) => !!db.prepare(
-      'SELECT 1 FROM gtd_production_owners WHERE active = 1 AND source = ? AND project_key = ?').get(source, projectIdKey(id)),
     activeBindings: (source: string) => db.prepare<[string], {
       path: string; project_key: string; kind: 'project' | 'area'; move_destination: string | null; move_plan: string | null;
     }>(`SELECT path, project_key, json_extract(checkpoint, '$.move.destination') AS move_destination,

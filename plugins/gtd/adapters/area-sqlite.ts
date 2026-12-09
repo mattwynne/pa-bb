@@ -11,7 +11,7 @@ type Row = { id: string; generation: string; title: string; parent_id: string | 
 
 const state = (row: Row): AreaState => ({ id: row.id, title: row.title, parentId: row.parent_id, folder: row.folder === 1 });
 /** The listing shape. `notePath` is where Obsidian has the Area. */
-export const listedArea = (row: Row): Area => ({ id: row.id, title: row.title, notePath: row.path,
+const listedArea = (row: Row): Area => ({ id: row.id, title: row.title, notePath: row.path,
   ...(row.parent_id && { parentId: row.parent_id }), ...(row.failure && { obsidian: 'not_updated' as const }) });
 
 export function sqliteAreaStore(db: Db) {
@@ -145,8 +145,6 @@ export function sqliteAreaStore(db: Db) {
     failed(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET failure = ? WHERE id = ?').run(reason, id); },
     failures: () => db.prepare<[], { reason: string; count: number }>(
       'SELECT failure AS reason, count(*) AS count FROM gtd_areas WHERE failure IS NOT NULL GROUP BY failure').all(),
-    /** Every Area ID within this Area, itself included. */
-    family,
   };
 }
 export type SqliteAreas = ReturnType<typeof sqliteAreaStore>;

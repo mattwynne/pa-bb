@@ -11,7 +11,6 @@ import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { deferDate, GtdError, projectAreaIds, type AreaSnapshot, type ProjectSnapshot } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipsHeading } from '../core/relationships.ts';
-import { ActionChangedError } from '../core/threads.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
@@ -72,7 +71,6 @@ const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSecti
 const linkHeading = z.enum(Object.values(correspondenceSections));
 const sectionWriter = z.object({ expectedHash: hash, operationId: z.uuid(), heading: z.literal(relationshipsHeading) });
 const areaSectionWriter = sectionWriter.extend({ heading: z.enum(['Standard', relationshipsHeading]) });
-const todoWriter = z.object({ heading: z.string(), expectedHash: hash });
 const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
   set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
 const deferDateWriter = z.object({ expectedHash: hash, operationId: z.uuid() }).and(z.union([
@@ -807,22 +805,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       return { state: 'waiting' as const, reason: reason(error) };
     }
   }
-  function checkLegacyId(vaultId: string, properties: Record<string, unknown>) {
-    if (typeof properties.id === 'string' && registry.hasId(vaultId, properties.id)) {
-      bb.log.warn('GTD ownership stage=legacy_todo outcome=blocked reason=binding');
-      throw new GtdError('invalid_source');
-    }
-  }
-  async function checkLegacyTodo({ vaultId, path, expectedHash }: { vaultId: string; path: string; expectedHash: string }, signal: AbortSignal) {
-    if (moveFence(vaultId, path)) throw new GtdError('invalid_source');
-    if (!registry.activeBindings(vaultId).length) return;
-    const evidence = await rpc('noteEvidence', { vaultId, path, requireUnconflicted: true }, signal)
-      .then(value => noteEvidence.parse(value)).catch(() => { throw new GtdError('source_unavailable'); });
-    // The receiving writer's CAS protects the exact bytes whose ID we inspected.
-    checkLegacyId(vaultId, evidence.properties);
-    if (moveFence(vaultId, path)) throw new GtdError('invalid_source');
-    if (evidence.hash !== expectedHash) throw new ActionChangedError();
-  }
   const guardedCall: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
     const call = () => bb.sdk.plugins.callRpc(options);
     if (options.pluginId !== 'obsidian' || readMethods.has(options.method)) return call();
@@ -842,27 +824,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       if (!touching.length) {
         const entered = { source: vaultId, path, destination };
         enteredWrites.add(entered);
-        try {
-          if (bindings.length && (options.method === 'applyNoteChange' || options.method === 'writeNoteSection' ||
-              options.method === 'replayLocalMutation' && raw?.type === 'section')) {
-            const todo = todoWriter.safeParse(change);
-            if (todo.success && todo.data.heading.toLowerCase() === 'todo') {
-              // Obsidian settles prior receipts first and checks the exclusions
-              // on the exact bytes admitted by the CAS for a fresh write.
-              if (options.method === 'applyNoteChange' && options.input && typeof options.input === 'object' && !Array.isArray(options.input)) {
-                const projects = bindings.filter(row => row.kind === 'project').map(row => row.project_key);
-                const areas = bindings.filter(row => row.kind === 'area').map(row => row.project_key);
-                // The pilot Obsidian contract accepts the singular Project field only.
-                const exclusion: Record<string, string | string[]> = projects.length === 1 ? { excludedProjectId: projects[0] }
-                  : projects.length ? { excludedProjectIds: projects } : {};
-                if (areas.length) exclusion.excludedAreaIds = areas;
-                return await bb.sdk.plugins.callRpc({ ...options, input: { ...options.input, ...exclusion } });
-              }
-              await checkLegacyTodo({ vaultId, path, expectedHash: todo.data.expectedHash }, signal);
-            }
-          }
-          return await call();
-        } finally { enteredWrites.delete(entered); }
+        try { return await call(); } finally { enteredWrites.delete(entered); }
       }
       const format = options.method === 'writeNoteSection' ? sectionWriter
         : options.method === 'writeProperties' ? propertyWriter

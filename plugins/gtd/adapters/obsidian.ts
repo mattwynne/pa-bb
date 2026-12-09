@@ -47,14 +47,6 @@ export const noteEvidence = z.object({
   receipt: noteSaveReceipt.shape.outcome.nullable(),
 });
 type RpcInput = Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'];
-const noteChangeTarget = z.strictObject({ vaultId: vaultIdSchema, path: relativeFolder });
-export const noteChange = z.discriminatedUnion('kind', [
-  noteChangeTarget.extend({ kind: z.literal('create'), text: z.string().max(64000) }),
-  noteChangeTarget.extend({ kind: z.literal('section'), heading: z.literal('TODO'),
-    expectedHash: noteEvidence.shape.hash, text: noteSection.shape.text }),
-]);
-export type NoteChange = z.output<typeof noteChange>;
-const noteChangeOutcome = z.enum(['accepted', 'retry', 'rejected', 'unresolved']);
 
 export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInput, signal: AbortSignal) {
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
@@ -300,19 +292,6 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
       if (!malformed && color.success) colors.set(name.data, color.data);
     }
     return { source: this.config.vaultId, names: [...names].sort((a, b) => a.localeCompare(b)), colors: Object.fromEntries(colors), complete: !inventory.incomplete };
-  }
-
-  async writeActions(target: ActionTarget,
-    change: { text: string; expectedHash: string; operationId: string }, signal: AbortSignal) {
-    return sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.actionTarget(target), ...change }, signal));
-  }
-
-  prepareActionChange(target: ActionTarget, text: string, expectedHash: string): NoteChange {
-    return { ...this.actionTarget(target), kind: 'section', heading: 'TODO', text, expectedHash };
-  }
-
-  async applyNoteChange(requestId: string, change: NoteChange, signal: AbortSignal) {
-    return noteChangeOutcome.parse(await vaultRpc(this.sdk, 'applyNoteChange', { requestId, change }, signal));
   }
 
   async readCorrespondenceSections({ source, id }: { source: string; id: string }, signal: AbortSignal) {
