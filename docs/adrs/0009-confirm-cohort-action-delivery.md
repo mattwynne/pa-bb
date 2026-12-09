@@ -1,6 +1,6 @@
 # 9. Separate the GTD commit from local delivery
 
-Status: accepted for the disposable cohorts in Plan 033 Phases 3 and 4.
+Status: accepted for the disposable cohorts in Plan 033 Phases 3 and 4. Its `applied` contract is superseded for Projects in the GTD SQLite catalog by [ADR 0010](0010-apply-gtd-project-changes-at-commit.md).
 
 This decision succeeds [ADR 0008](0008-transfer-responsibility-at-mutation-acceptance.md)
 within the explicitly selected cohort for its authoritative commands. The legacy

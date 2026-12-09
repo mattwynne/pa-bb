@@ -41,6 +41,6 @@ Updater iterations **017, 018 and 020–024 are historical**: the updater, sourc
 | [033 — Give GTD ownership of its state](033-gtd-owned-state.md) | Production TODO migration complete | GTD owns existing Project and Area TODOs. Supported Project moves preserve task IDs, and Obsidian shows the resulting TODO view. |
 | [034 — Use the local directory as the iCloud Drive working copy](034-local-first-icloud-mirrors.md) | Direct-write policy accepted | One paired local upgrade with a maintenance pause, settlement of legacy writes and separate local and cloud checks. A queued incoming replacement or deletion may win over a concurrent local save. |
 | [035 — Run GTD independently of Obsidian](035-standalone-gtd.md) | Rehearsed and merged | Standalone GTD code and its Project lifecycle follow-up through `97d4bef` were rehearsed and merged. [Iteration 036](036-gtd-projects-normal-update.md) picks up normal delivery. |
-| [036 — Ship SQLite-backed Projects through a normal GTD update](036-gtd-projects-normal-update.md) | Proposed | Finish offline Project and Action commands, Obsidian delivery, and automatic import through the normal BB update path. |
+| [036 — Ship SQLite-backed Projects through a normal GTD update](036-gtd-projects-normal-update.md) | In progress | Project commands commit to SQLite, an end-state projector updates Obsidian, and the first start imports the catalog. Obsidian is a one-way view ([ADR 0010](../adrs/0010-apply-gtd-project-changes-at-commit.md)). |
 
 See the [roadmap](../roadmap.md) for the proposed order beyond these iterations.

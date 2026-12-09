@@ -8,6 +8,8 @@ Use BB to browse Projects and Next Actions, add or edit Project tasks, and mark 
 
 When Obsidian is connected, it shows the resulting state. A user can also deliberately move a Project into a status folder there. GTD accepts that move through its normal status command when it can verify the Project's identity and the move's origin.
 
+> Superseded by [036](036-gtd-projects-normal-update.md): GTD does not read Project moves back from Obsidian.
+
 ## Architecture
 
 - **GTD commands and queries own GTD state.** BB, agent tools, and jobs use the same application interfaces. Commands and queries for the migrated workflows take stable GTD IDs and use GTD's own authorization. Preserve existing path-based references at the boundary and resolve them to stable IDs where the binding is known.
@@ -66,6 +68,8 @@ refused plan ID and `finishLinks: true` to recheck the current path and TODOs.
 GTD prepares a fresh move only if delivery is still needed. The old refusal
 remains readable. `bb gtd standalone sync` checks pending delivery in a
 rehearsal.
+
+> Superseded by [036](036-gtd-projects-normal-update.md): the verified inbound move and the Inbox Zero save gate below no longer apply to GTD-owned Projects.
 
 For a deliberate move in Obsidian, use its checked Desktop move tool with
 `gtdStatusChange: true`, an exact operation ID, and the note's complete

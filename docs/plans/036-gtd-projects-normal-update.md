@@ -1,23 +1,40 @@
 # 036 — Ship SQLite-backed Projects through a normal GTD update
 
-**Status** · Proposed.
+**Status** · In progress. Supersedes the verified inbound move and save gate parts of [035](035-standalone-gtd.md).
+
+## Owner decisions
+
+1. **Obsidian is a one-way view of Projects.** GTD writes Project state to Obsidian. Moving a note between status folders, renaming it or editing its Area links in Obsidian is not read back.
+2. **A change is applied when GTD commits it to SQLite.** This includes requests from Inbox Zero. A confirmed Obsidian save is not a condition for `applied` on a GTD-owned Project. See [ADR 0010](../adrs/0010-apply-gtd-project-changes-at-commit.md).
+3. **Release safety is a backup, not a rehearsal.** Back up, import automatically at startup and reload the live plugin.
 
 ## Outcome
 
-Update the existing GTD installation through BB, open it, and carry on with every Project. Keep Project and Action IDs, BB links, settings, and existing daily workflows. GTD saves Project and Project Action changes immediately with Obsidian disconnected. Obsidian catches up on reconnect.
+After a normal GTD update and reload, the owner opens GTD and carries on. Every existing Project, its Actions, IDs, linked BB threads and settings are present. Every Project command that worked before still works and is saved in SQLite first: create, create from an Action, rename, assign Areas, mark Done, reopen, move to Someday, defer, reactivate when due, and add, edit, complete and delete a Project Action. BB panels, agent tools and Inbox Zero use the same commands. Obsidian catches up afterwards. GTD keeps working while Obsidian is disconnected.
 
-## Work
+## Design
 
-1. **Finish the Project commands.** Extend the code rehearsed in [035](035-standalone-gtd.md), including the local lifecycle changes through `97d4bef`. Cover creation, rename, Area assignment, Someday, Done and reopen, dated deferral and due reactivation, and ordinary Project Action edits. Use one application boundary for BB, agent tools, and scheduled jobs. SQLite commits the state, command outcome, [change journal](033-gtd-owned-state.md#sqlite-state-and-the-change-journal), and any delivery work in a single transaction. Keep SQLite and Obsidian behind ports. Preserve existing access to Project relationships and correspondence and keep existing linked-thread behavior available.
-2. **Finish Obsidian delivery.** Reuse checked TODO saves and Project moves for the remaining commands, including creating the note for a new Project. Keep note and companion paths in the adapter. Retry interrupted delivery from verified evidence. A late receipt updates delivery and location only. A verified independent Obsidian move can enter through the normal status command. Existing Inbox Zero approvals that require an exact Obsidian save still wait for it.
-3. **Make the upgrade automatic.** Use the supported BB update path and the existing configured vault. Reuse the checked import to seed SQLite and preserve legacy links and recorded outcomes. Activate the catalog only after a complete, verified import. Keep the previous catalog authoritative while import is incomplete, and resume safely after interruption or reconnect. Remove the operator flag and manual import command from the normal upgrade path.
+- **One write path.** Each Project command is an application function ([`application/projects.ts`](../../plugins/gtd/application/projects.ts)) that runs one transaction: update the Project, append a journal entry with the request ID, command and before and after values, record the request outcome for retries, and mark the Project as needing projection. BB handlers, agent tools, the Inbox Zero RPC and the reactivation job call these functions. Status transitions, unique titles and deferral rules live there.
+- **Ports.** The functions depend on a Project store and a projection. SQLite and in-memory stores and the Obsidian and no-op projections implement them.
+- **Sync by end state.** A projector reads each marked Project, finds its note by last known path or GTD ID, and makes the vault match: create a missing note, move the note and companion folder to the folder and filename that the status and title require, and set the GTD-owned frontmatter (ID, Areas, deferral date). It records the path and clears the mark. It preserves other note content, is safe to rerun, and finishes an interrupted pass. While Obsidian is unavailable the mark stays. A failure is logged with a bounded reason and shown as "Obsidian not yet updated". It never blocks or reverts a GTD change.
+- **Project Actions** keep their Plan 033 store and TODO delivery. Commands on a GTD-owned Project report `applied` at commit. The TODO binding follows the note when the projector moves or creates it.
+- **Automatic import.** At startup, if the SQLite catalog is absent and a vault is configured and readable, GTD imports the complete catalog in one transaction and then serves it. If the vault cannot be read completely, or specific Projects prevent import, GTD keeps serving the previous way, retries at the next start and reports the reason in its log and catalog status.
+- **Existing references** resolve: path-based Project references and thread links map to the stable Project ID through import aliases.
+- Inbox Zero's Project status RPC keeps its shape. A prepared change is a request ID; applying it runs the status command.
+
+## Not in this slice
+
+- Reading Project changes back from Obsidian, verified or not.
+- Any save gate that waits for Obsidian.
+- SQLite ownership of Areas, Area Actions, People, roles, Context definitions or correspondence.
+- Changes to how the Markdown TODO section is reconciled.
+- Rollback to an older binary, multiple vaults, or concurrent users.
+- New rehearsal harnesses, cohorts, fences, shadow imports or cutover manifests.
 
 ## Acceptance
 
-- Upgrade an existing installation through the normal BB update path. Check every imported Project and its Actions, IDs, status, deferral date, links, and settings. Interrupt the import, restart, and verify that retry preserves the same data.
-- In BB and through agent tools, create a Project and edit its Actions offline. Rename it, defer and reactivate it, and mark it Done and reopen it. Verify journal entries and durable state after restart. Reconnect and confirm the Obsidian note and its Actions catch up under the same Project ID. Exercise an interrupted move, a late receipt after reopen, and the existing Inbox Zero save gate.
-- Express the command behavior in a few executable Gherkin scenarios against the application. Use real SQLite and Obsidian integration tests for transaction, upgrade, and delivery guarantees.
+[`features/projects.feature`](../../plugins/gtd/features/projects.feature) runs against the application with the in-memory and SQLite stores. [`features/projection.feature`](../../plugins/gtd/features/projection.feature) runs the Obsidian projection over a fake vault boundary. [`features/upgrade.feature`](../../plugins/gtd/features/upgrade.feature) uses a real SQLite file.
 
-**Done** means the reviewed release is loaded in the intended existing BB installation and the owner can use the Project workflow there. Record the running revision and a live check in the iteration ledger.
+## Done
 
-Areas, People, Context definitions, roles, and correspondence can gain SQLite ownership in later releases. Parallel Markdown TODO editing stays outside this iteration.
+The update is running in the owner's existing BB installation. A read-only check confirms the imported Project count matches the count before the update, the first projection changed nothing in the vault, linked threads resolve, and no work is held. Record the running revision and the check in the iteration ledger.
