@@ -148,7 +148,7 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (con
       result = await ports.change(change, context.signal, operationId);
       return result;
     } finally {
-      finish?.(operation !== 'delete' && result?.outcome === 'saved_locally_pending_sync' ? result.operationId : undefined,
+      finish?.(operation !== 'delete' && (result?.outcome === 'saved_locally_pending_sync' || result?.outcome === 'saved_in_gtd') ? result.operationId : undefined,
         !result || result.outcome === 'uncertain');
     }
   };

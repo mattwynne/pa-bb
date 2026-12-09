@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
+import { registerActionTools } from '../core/action-tools.ts';
 import { splitActionContexts } from '../core/contexts.ts';
 
 test('the Actions view reads active projects and Areas and preserves context suffixes across edits', async () => {
@@ -376,4 +377,21 @@ test('an agent can inspect successful, rejected and interrupted action saves by 
     assert.match(logs, new RegExp(`reply_unavailable stage=obsidian_request operationId=${operationId(5)}`));
     assert.doesNotMatch(JSON.stringify([normal, stale, busy, recovered, interrupted, logs]), /sentinel-private/);
   } finally { await harness.lifecycle.dispose(); }
+});
+
+test('a Project Action saved in GTD is confirmed thread-link evidence, as an Obsidian save is', async t => {
+  const { harness, bb } = createFakePluginHost({ pluginId: 'gtd' });
+  t.after(() => harness.lifecycle.dispose());
+  const target = { kind: 'project' as const, source: 'vault', id: 'project-00000000-0000-4000-8000-000000000001' };
+  const receipts: (string | undefined)[] = [];
+  let outcome: 'saved_in_gtd' | 'saved_locally_pending_sync' = 'saved_in_gtd';
+  registerActionTools(bb, {
+    list: async () => assert.fail('not listed'),
+    change: async () => ({ outcome, operationId: `${outcome}-receipt` }) as never,
+  }, () => receipt => { receipts.push(receipt); });
+  for (outcome of ['saved_in_gtd', 'saved_locally_pending_sync'] as const) {
+    const result = await harness.behavior.callAgentTool('gtd_add_action', { ...target, text: 'Draft the follow-up' }, { threadId: 'thr_000test123' });
+    assert.ok(typeof result !== 'string' && !result.isError);
+  }
+  assert.deepEqual(receipts, ['saved_in_gtd-receipt', 'saved_locally_pending_sync-receipt']);
 });
