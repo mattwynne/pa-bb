@@ -366,8 +366,8 @@ function catalogSetup(destination: Destination, waiting?: object) {
         { id: 'area-3', title: 'Workshop', notePath: 'Areas/Workshop/' }] },
     },
     resolveAreaReference: async (input: unknown) => (input as { id: string }).id === 'Areas/Learning.md' ? 'area-1' : null,
-    readRelationships: async (input: unknown) => ({ state: 'ready', version: 'a'.repeat(64), peopleFolder: 'People',
-      relationships: (input as { id: string }).id === 'area-1' ? [{ person: 'People/Jo Example.md', name: 'Jo Example', role: 'Coordinator' }] : [] }),
+    readRelationships: async (input: unknown) => ({ state: 'ready', peopleFolder: 'People', relationships: (input as { id: string }).id === 'area-1'
+      ? [{ person: 'person-00000000-0000-4000-8000-000000000001', name: 'Jo Example', notePath: 'People/Jo Example.md', role: 'Coordinator' }] : [] }),
     readPersonPortrait: async () => null,
     readAreaMailStatus: async () => [],
     readAreaStandard: async () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
