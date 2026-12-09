@@ -26,7 +26,6 @@ const env = { PATH: process.env.PATH, HOME: join(root, 'home'), NODE_ENV: 'produ
 const native = process.env.BB_REVIEW_MODE === 'native-refresh';
 const flowPreview = process.env.BB_REVIEW_MODE?.split(',').includes('flow-history');
 const peoplePreview = process.env.BB_REVIEW_MODE?.split(',').includes('person-avatar');
-const actionTextPreview = !process.env.BB_REVIEW_MODE || process.env.BB_REVIEW_MODE.split(',').includes('action-contexts');
 const avery = { source: 'one', id: 'People/Avery Chen.md' };
 const averyReference = 'People/Avery Chen/Meeting notes.md';
 const avatarBase64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -104,8 +103,8 @@ export default function (bb) {
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
   // Start again with the vault selected, so the first start imports the catalog.
   await cli('plugin', 'reload', 'gtd', '--json');
-  if (peoplePreview || actionTextPreview) {
-    // GTD's People pages and pills show its copy, which the first start fills after importing the catalog through
+  if (peoplePreview) {
+    // GTD's People pages show its copy, which the first start fills after importing the catalog through
     // Obsidian Desktop's vault listing.
     let status;
     for (let attempt = 0; attempt < 90; attempt++) {
@@ -147,7 +146,7 @@ try {
   assert.ok(unconfigured, 'Harmless GTD read must fail honestly before vault selection');
   assert.match(await cli('plugin', 'logs', 'gtd', '-n', '5'), /GTD list unconfigured/);
   console.log('Runtime checks: Obsidian status and property-write caller refusal, GTD unconfigured guard and bounded diagnostic verified.');
-  if (native || peoplePreview || actionTextPreview || flowPreview) await connectSyntheticVault(pkg);
+  if (native || peoplePreview || flowPreview) await connectSyntheticVault(pkg);
   if (flowPreview) await installFlowFixture({ cli, vault, root, project: ref.id });
   if (peoplePreview) {
     const log = openSync(join(root, 'daemon.log'), 'w', 0o600);
@@ -257,7 +256,7 @@ try {
     let homeStandard = '', homeReads = 0, learningHold;
     let actionState = 'loading', releaseActions;
     let actionVersion = 'a'.repeat(64);
-    let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false;
+    let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false, contextsFailure = false;
     const contextEdits = [];
     let areaActions = [
       { line: 1, text: mode === 'action-contexts'
@@ -354,7 +353,10 @@ try {
       if (method === 'readThreadLinks') return route.fulfill({ json: { ok: true,
         result: Object.fromEntries(input.threadIds.map(id => [id, threadLink(id)])) } });
       if (native) return route.continue();
-      if (mode === 'action-contexts' && ['resolvePeople', 'readPersonPortrait'].includes(method)) return route.continue();
+      // GTD's copy of the People folder, as it resolves the links in action text.
+      if (mode === 'action-contexts' && method === 'resolvePeople') return route.fulfill({ json: { ok: true, result: { source: 'one',
+        people: input.links.filter(link => link === 'People/Avery Chen').map(link => ({ link, id: avery.id, name: 'Avery Chen',
+          href: '/plugins/gtd/people/' + Buffer.from(JSON.stringify([avery.source, avery.id])).toString('base64url') })) } } });
       if (mode === 'person-avatar' && ['readPerson', 'readPersonPortrait', 'savePersonAvatar'].includes(method)) return route.continue();
       const portrait = { mime: 'image/gif', base64: previewPhoto([48, 120, 104]) };
       const readError = () => route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
@@ -412,6 +414,8 @@ try {
         } } } });
       }
       if (method === 'inventoryRevision') return route.fulfill({ json: { ok: true, result: watchRevision } });
+      // GTD's copy of the Contexts folder; it refuses when the copy is not of the configured vault and folder.
+      if (method === 'listContexts' && contextsFailure) return route.fulfill({ json: { ok: false, error: { code: 'source_unavailable', message: 'Synthetic copy of another folder' } } });
       if (method === 'listContexts') return route.fulfill({ json: {
         ok: true, result: { source: 'one', names: contextPickerEmpty ? [] : ['Anna', 'Deep Work', 'Errands'],
           colors: contextPickerEmpty ? {} : { Anna: '#DB2777', 'Deep Work': '#7C3AED', Errands: '#EA580C' } },
@@ -1140,8 +1144,16 @@ try {
       await switchArea('Folder');
       await people().getByText('This Area needs an Obsidian note to store relationships.').waitFor();
     } else if (mode === 'action-contexts') {
+      contextsFailure = true;
       await link('Actions').press('Enter');
       await heading('Actions').waitFor();
+      const contextsWarning = nav.getByRole('status').filter({ hasText: 'Some contexts could not be loaded. Use Refresh to try again.' });
+      await contextsWarning.waitFor();
+      await nav.getByText('Measure boards', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, `contexts-unavailable-actions-${width}.png`) });
+      contextsFailure = false;
+      await nav.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await contextsWarning.waitFor({ state: 'detached' });
       await nav.getByText('Measure boards', { exact: true }).waitFor();
       await nav.getByText('Call the library', { exact: true }).waitFor();
       const projectAction = nav.getByRole('listitem').filter({ hasText: 'Measure boards' }).first();
@@ -1206,6 +1218,18 @@ try {
       await actions.getByText('Action updated.').waitFor();
       assert.deepEqual(contextEdits.at(-1)?.contexts, ['Anna', 'Errands']);
       assert.equal(await pillColor(actions.locator('.gtd-context-pill').getByText('Anna', { exact: true })), 'rgb(219, 39, 119)');
+      contextsFailure = true;
+      await page.reload();
+      await heading(title).waitFor();
+      await actions.getByRole('button', { name: 'Add action', exact: true }).click();
+      await actions.locator('.gtd-context-picker summary').press('Enter');
+      const unavailable = actions.locator('.gtd-context-picker').getByRole('status').filter({ hasText: 'Could not load contexts.' });
+      await unavailable.waitFor();
+      assert.equal(await actions.getByRole('checkbox', { name: 'Anna', exact: true }).count(), 0);
+      await page.screenshot({ path: join(artifacts, `contexts-unavailable-picker-${width}.png`) });
+      contextsFailure = false;
+      await unavailable.getByRole('button', { name: 'Retry', exact: true }).press('Enter');
+      await actions.getByRole('checkbox', { name: 'Anna', exact: true }).waitFor();
       contextPickerEmpty = true;
       await page.reload();
       await heading(title).waitFor();
