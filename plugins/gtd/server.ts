@@ -2699,6 +2699,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       .finally(() => { if (catalog.scope()) wakeProjection(); });
   } });
   if (production) bb.background.schedule('production-action-delivery', '* * * * *', async () => {
+    // Obsidian can start after GTD. Until the import succeeds, try again, except while Projects need attention.
+    if (catalog && !catalog.scope() && catalogImport.state === 'waiting' && catalogImport.reason !== 'projects')
+      await importCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => undefined);
     const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)]);
     await withWrite(async () => {
       await runProjection(signal);
@@ -2715,10 +2718,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
               notUpdated: catalog.failures() }) }) };
         },
       }),
-      'catalog check': cliCommand({ summary: 'List the Projects GTD could not import without changing their notes. Reads only.',
+      'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
         async run() {
-          const result = await checkCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]), true);
-          return { exitCode: 0, stdout: JSON.stringify(result) };
+          const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]);
+          const scope = catalog.scope();
+          if (!scope) return { exitCode: 0, stdout: JSON.stringify(await checkCatalog(signal, true)) };
+          // After the import, compare each projected Project with its note. Areas GTD never read are information.
+          const records = catalog.projectedNotes();
+          const byId = new Map(records.map(record => [record.project.id, record]));
+          const found = (await obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
+            { hold: production!.holdOwner, rebind: production!.rebind }, catalog.aliasOwner).check(records, signal))
+            .map(({ id, reason }) => ({ title: byId.get(id)!.project.title, reason, unread: !byId.get(id)!.areasRead }));
+          const information = found.filter(row => row.unread && row.reason.startsWith('area_'));
+          return { exitCode: 0, stdout: JSON.stringify({ state: 'checked', projects: records.length,
+            problems: found.filter(row => !information.includes(row)).map(({ title, reason }) => ({ title, reason })),
+            information: information.map(({ title, reason }) => ({ title, reason })) }) };
         },
       }),
     }),

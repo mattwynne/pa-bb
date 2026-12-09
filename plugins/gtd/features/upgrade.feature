@@ -51,6 +51,7 @@ Feature: An existing installation upgrades itself
     Given an installation where "Fix the gate" declares an Area GTD cannot find
     When GTD starts on the new version
     Then everything is imported and "Fix the gate" is listed with no Areas
+    And the catalog check lists "Fix the gate" as information and nothing else
     When "Fix the gate" is renamed to "Fix the side gate" in GTD
     Then its note keeps its Area declaration
     When "Fix the side gate" is assigned to "Areas/Home.md" in GTD
@@ -68,3 +69,9 @@ Feature: An existing installation upgrades itself
     Given an installation where the companion folder of "Paint the fence" is in the Done folder
     When GTD starts on the new version
     Then the import waits because "Paint the fence" has a note_layout problem
+
+  Scenario: An import that waited for Obsidian completes once Obsidian is ready
+    Given the vault cannot be read completely
+    And GTD starts on the new version
+    When the vault can be read completely again
+    Then the import completes without another restart

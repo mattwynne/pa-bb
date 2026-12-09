@@ -179,6 +179,9 @@ export function sqliteProjectStore(db: Db) {
         areasRead: !db.prepare('SELECT 1 FROM gtd_project_unread_areas WHERE project_id = ?').get(row.id) })),
     /** The other Project an earlier reference to this path belongs to. */
     aliasOwner: ownerOf,
+    /** Projects Obsidian has caught up with, at their last projected note. */
+    projectedNotes: () => allRows.all().filter(row => row.path && !row.pending).map(row => ({ project: state(row), path: row.path!,
+      areasRead: !db.prepare('SELECT 1 FROM gtd_project_unread_areas WHERE project_id = ?').get(row.id) })),
     pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_projects WHERE pending = 1').get()!.count,
     projected(id: string, revision: number, path: string) {
       db.transaction(() => {

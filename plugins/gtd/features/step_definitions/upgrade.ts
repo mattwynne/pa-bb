@@ -303,3 +303,22 @@ Then('the import waits because {string} has a note_layout problem', function (th
   assert.equal(this.status.state, 'waiting', JSON.stringify(this.status));
   assert.deepEqual(reasons(this.status.problems), { [title]: ['note_layout'] });
 });
+
+When('the vault can be read completely again', async function (this: UpgradeWorld) {
+  assert.equal(this.status.reason, 'vault_incomplete');
+  this.installation.incomplete = false;
+  await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
+});
+Then('the import completes without another restart', async function (this: UpgradeWorld) {
+  const status = await this.installation.cli('catalog', 'status');
+  assert.equal(status.state, 'imported', JSON.stringify(status));
+  assert.equal(status.projects, this.expected.length);
+});
+
+Then('the catalog check lists {string} as information and nothing else', async function (this: UpgradeWorld, title: string) {
+  const check = await this.installation.cli('catalog', 'check');
+  assert.equal(check.state, 'checked', JSON.stringify(check));
+  assert.equal(check.projects, this.expected.length);
+  assert.deepEqual(check.problems, []);
+  assert.deepEqual(check.information, [{ title, reason: 'area_unresolved' }]);
+});
