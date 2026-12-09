@@ -53,6 +53,6 @@ test('relationship tools and the panel share GTD roles, and Obsidian receives th
   await assert.rejects(host.harness.behavior.callRpc('readRelationships', { ...project, id: 'Projects/Nothing.md' }), /Could not load relationships/);
   const logs = JSON.stringify(host.harness.inspection.logEntries);
   assert.match(logs, /GTD relationships_read invalid_source/);
-  assert.match(logs, /GTD catalog stage=people_import outcome=imported people=1 roles=1/);
+  assert.match(logs, /GTD catalog stage=people_import outcome=imported people=1 contacts=0 roles=1/);
   assert.doesNotMatch(logs, /Workshop|Example|Trainer|Mentor/);
 });

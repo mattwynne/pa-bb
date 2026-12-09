@@ -10,7 +10,10 @@ const roleRow = (row: RoleRecord): RoleRow => ({ personId: row.person_id, role: 
 export function sqlitePeopleStore(db: Db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_people_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
-    CREATE TABLE IF NOT EXISTS gtd_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_people (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, contact TEXT,
+      declared INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, failure TEXT
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_person_aliases (path TEXT PRIMARY KEY, path_key TEXT NOT NULL UNIQUE, person_id TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_roles (
       owner_id TEXT NOT NULL, person_id TEXT NOT NULL, role TEXT NOT NULL, position INTEGER NOT NULL, cell TEXT, line TEXT,
@@ -26,11 +29,11 @@ export function sqlitePeopleStore(db: Db) {
       before_value TEXT, after_value TEXT, at INTEGER NOT NULL
     ) STRICT;
   `);
-  const person = (id: string) => db.prepare<[string], PersonState>('SELECT id, name, path FROM gtd_people WHERE id = ?').get(id);
+  const person = (id: string) => db.prepare<[string], PersonState>('SELECT id, name, path, contact FROM gtd_people WHERE id = ?').get(id);
   const ownerOf = (path: string) => db.prepare<[string], { person_id: string }>(
     'SELECT person_id FROM gtd_person_aliases WHERE path_key = ?').get(pathKey(path))?.person_id;
   const insertPerson = (row: PersonState) => {
-    db.prepare('INSERT INTO gtd_people VALUES (?, ?, ?)').run(row.id, row.name, row.path);
+    db.prepare('INSERT INTO gtd_people (id, name, path, contact) VALUES (?, ?, ?, ?)').run(row.id, row.name, row.path, row.contact);
     db.prepare('INSERT INTO gtd_person_aliases VALUES (?, ?, ?)').run(row.path, pathKey(row.path), row.id);
   };
   /** Mark an owner's table for projection. An owner with no table yet starts from no rows. */
@@ -43,6 +46,19 @@ export function sqlitePeopleStore(db: Db) {
     person,
     byPath: path => person(ownerOf(path) ?? ''),
     addPerson: insertPerson,
+    follow(id, path, name) {
+      db.prepare('UPDATE gtd_people SET path = ?, name = ?, version = version + 1 WHERE id = ?').run(path, name, id);
+      db.prepare(`INSERT INTO gtd_person_aliases VALUES (?, ?, ?)
+        ON CONFLICT (path_key) DO UPDATE SET path = excluded.path, person_id = excluded.person_id`).run(path, pathKey(path), id);
+      // The next table GTD writes links the note where it is now.
+      db.prepare('UPDATE gtd_roles SET cell = NULL, line = NULL WHERE person_id = ?').run(id);
+    },
+    declare(id, declared) {
+      db.prepare('UPDATE gtd_people SET declared = ?, version = version + 1 WHERE id = ? AND declared != ?').run(Number(declared), id, Number(declared));
+    },
+    flag(id, problem) {
+      db.prepare('UPDATE gtd_people SET failure = ? WHERE id = ? AND failure IS NOT ?').run(problem, id, problem);
+    },
     roles: ownerId => db.prepare<[string], RoleRecord>('SELECT * FROM gtd_roles WHERE owner_id = ? ORDER BY position').all(ownerId).map(roleRow),
     rolesOf: personId => db.prepare<[string], { owner_id: string; role: string }>(
       'SELECT owner_id, role FROM gtd_roles WHERE person_id = ? ORDER BY owner_id').all(personId).map(row => ({ ownerId: row.owner_id, role: row.role })),
@@ -73,14 +89,17 @@ export function sqlitePeopleStore(db: Db) {
   return {
     store, imported,
     /** Every Person, by name. */
-    list: () => db.prepare<[], PersonState>('SELECT id, name, path FROM gtd_people ORDER BY name, id').all(),
+    list: () => db.prepare<[], PersonState>('SELECT id, name, path, contact FROM gtd_people ORDER BY name, id').all(),
     /** The Person IDs with a role on any of these Projects or Areas. */
     involvedIn: (ownerIds: string[]) => new Set(db.prepare<[string], { person_id: string }>(
       'SELECT DISTINCT person_id FROM gtd_roles WHERE owner_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ownerIds))
       .map(row => row.person_id)),
-    counts: () => db.prepare<[], { people: number; roles: number }>(
-      'SELECT (SELECT count(*) FROM gtd_people) AS people, (SELECT count(*) FROM gtd_roles) AS roles').get()!,
-    /** One transaction: every Person with their note path as an alias, every role, and each table as the note had it. */
+    counts: () => db.prepare<[], { people: number; contacts: number; roles: number }>(`SELECT (SELECT count(*) FROM gtd_people) AS people,
+      (SELECT count(contact) FROM gtd_people) AS contacts, (SELECT count(*) FROM gtd_roles) AS roles`).get()!,
+    /**
+     * One transaction: every Person with their note path as an alias, every role, and each table as the note had it.
+     * Each Person starts undeclared, so the first projection writes their ID into their note.
+     */
     importPeople: (prepare: () => PeopleImport) => db.transaction(() => {
       if (imported()) return false;
       const { people, roles, tables } = prepare();
@@ -105,18 +124,30 @@ export function sqlitePeopleStore(db: Db) {
       'SELECT * FROM gtd_role_tables WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
       .map(row => ({ ownerId: row.owner_id, baseline: row.baseline, revision: row.revision,
         rows: store.roles(row.owner_id).map(role => ({ ...role, path: person(role.personId)!.path })) })),
-    pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_role_tables WHERE pending = 1').get()!.count,
-    /** Changes whenever a role changes or its projection fails, so the panel refreshes. */
-    revision: () => db.prepare<[], { value: number }>(
-      'SELECT coalesce(sum(revision), 0) + count(failure) AS value FROM gtd_role_tables').get()!.value,
+    pendingCount: () => db.prepare<[], { count: number }>(`SELECT (SELECT count(*) FROM gtd_role_tables WHERE pending = 1) +
+      (SELECT count(*) FROM gtd_people WHERE declared = 0) AS count`).get()!.count,
+    /** Changes whenever a role or a Person changes or a projection fails, so the panel refreshes. */
+    revision: () => db.prepare<[], { value: number }>(`SELECT
+      (SELECT coalesce(sum(revision), 0) + count(failure) FROM gtd_role_tables) +
+      (SELECT coalesce(sum(version), 0) + count(failure) FROM gtd_people) AS value`).get()!.value,
     /** Record the table GTD wrote, or found already matching. */
     projected(ownerId: string, revision: number, baseline: string) {
       db.prepare(`UPDATE gtd_role_tables SET baseline = ?, failure = NULL, pending = CASE WHEN revision = ? THEN 0 ELSE 1 END
         WHERE owner_id = ?`).run(baseline, revision, ownerId);
     },
     failed(ownerId: string, reason: string) { db.prepare('UPDATE gtd_role_tables SET failure = ? WHERE owner_id = ?').run(reason, ownerId); },
-    failures: () => db.prepare<[], { reason: string; count: number }>(
-      'SELECT failure AS reason, count(*) AS count FROM gtd_role_tables WHERE failure IS NOT NULL GROUP BY failure').all(),
+    failures: () => db.prepare<[], { reason: string; count: number }>(`SELECT reason, count(*) AS count FROM (
+      SELECT failure AS reason FROM gtd_role_tables WHERE failure IS NOT NULL
+      UNION ALL SELECT failure FROM gtd_people WHERE failure IS NOT NULL) GROUP BY reason ORDER BY reason`).all(),
+    /** People whose note does not yet declare their ID. A note GTD does not follow now waits until it does. */
+    pendingPeople: (limit: number) => db.prepare<[number], { id: string; path: string }>(`SELECT id, path FROM gtd_people
+      WHERE declared = 0 AND (failure IS NULL OR failure != 'duplicate_note') ORDER BY failure IS NOT NULL, id LIMIT ?`).all(limit)
+      .map(row => ({ personId: row.id, path: row.path })),
+    /** The note declares the person's ID. */
+    personProjected(id: string, path: string) {
+      db.prepare('UPDATE gtd_people SET declared = 1, failure = NULL WHERE id = ? AND path = ?').run(id, path);
+    },
+    personFailed(id: string, reason: string) { db.prepare('UPDATE gtd_people SET failure = ? WHERE id = ?').run(reason, id); },
   };
 }
 export type SqlitePeople = ReturnType<typeof sqlitePeopleStore>;

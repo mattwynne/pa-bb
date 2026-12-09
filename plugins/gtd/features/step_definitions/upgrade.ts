@@ -108,12 +108,13 @@ Then('every Project is served from GTD with its previous ID, status, deferral da
   const links = await this.installation.rpcCall('readThreadLinks', { threadIds: ['thread-1'] }) as Record<string, any>;
   assert.deepEqual(links['thread-1'].project, { source: 'vault', id: this.expected[0].id });
 });
-Then('the first projection changes nothing in the vault', async function (this: UpgradeWorld) {
+Then('the first projection changes nothing in the vault but each People note\'s ID', async function (this: UpgradeWorld) {
   // The first scheduled pass projects the catalog and checks every Action list against its note.
   await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
   const status = await this.installation.projected();
   assert.deepEqual(status.notUpdated, []);
-  assert.deepEqual(this.installation.writes, []);
+  const people = [...this.installation.notes.keys()].filter(path => /^People\/[^/]+\.md$/.test(path)).sort();
+  assert.deepEqual([this.installation.writes, this.installation.propertyWrites.sort()], [people.map(() => 'writeProperties'), people]);
 });
 Then('no import runs and later GTD changes are kept', async function (this: UpgradeWorld) {
   assert.equal(this.status.state, 'imported');
@@ -289,7 +290,7 @@ When('{string} is assigned to {string} in GTD', async function (this: UpgradeWor
   await this.installation.projected();
 });
 Then('its note links to {string}', function (this: UpgradeWorld, area: string) {
-  assert.match(noteOf(this, 'Fix the side gate')[1], new RegExp(`^area: ${area}$`, 'm'));
+  assert.match(noteOf(this, 'Fix the side gate')[1], new RegExp(`^area: "${area}"$`, 'm'));
 });
 
 Given('an installation with an unsettled legacy move of {string} from {string}', async function (this: UpgradeWorld, title: string, from: string) {

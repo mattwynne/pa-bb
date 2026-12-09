@@ -97,6 +97,14 @@ test('synthetic Area review carries distinct identities and evidence to role cha
     host.harness.behavior.runService('project-catalog-import');
     const imported = await settle(status => status.people?.state === 'imported' || status.people?.state === 'waiting' || status.areas?.state === 'waiting');
     assert.equal(imported.people.state, 'imported', JSON.stringify(imported));
+    // The first projection after the import writes each People note's Person ID through Obsidian, and nothing else.
+    await settle(status => status.people.awaitingObsidian === 0);
+    const { people } = await review('list_people', {});
+    const declared = (path) => `---\nid: "${people.find(person => person.notePath === path).id}"\n---\n`;
+    assert.equal(get(avery), declared(avery) + oldAvery);
+    for (const id of aliases) assert.equal(get(id), '# Sam Example\n');
+    assert.deepEqual(files.saved.map(receipt => receipt.path), [avery]);
+    const withId = get(avery);
 
     const areas = await review('list_areas', {});
     assert.equal(areas.source.id, source);
@@ -150,7 +158,7 @@ test('synthetic Area review carries distinct identities and evidence to role cha
     assert.equal((await searchForMissing()).value.results.length, 0);
     assert.equal((await notes('resolve_link', { path: area.id, link: '[[Projects/Workshop.md]]' })).value.target, project.id);
     assert.equal(get(robin), undefined);
-    assert.equal(files.saved.length, 0, 'The draft and unresolved identity stay in review');
+    assert.equal(files.saved.length, 1, 'The draft and unresolved identity stay in review');
 
     // The scripted reviewer makes the corroborated handoff effective on the
     // Workshop only. Sam's name remains unresolved.
@@ -170,7 +178,7 @@ test('synthetic Area review carries distinct identities and evidence to role cha
     assert.equal(applied.outcome, 'applied');
     assert.deepEqual(await update(project, robin, 'Venue coordinator', handover), applied);
     assert.equal((await update(project, baselines[1].relationships[0].person, 'Former venue coordinator')).outcome, 'applied');
-    assert.ok(get(avery)?.startsWith(oldAvery));
+    assert.ok(get(avery)?.startsWith(withId));
     assert.equal(get(robin), draft.text);
     assert.deepEqual((await review('list_relationships', project)).relationships.map(({ notePath, role }) => [notePath, role]),
       [[avery, 'Former venue coordinator'], [robin, 'Venue coordinator']]);
@@ -178,6 +186,9 @@ test('synthetic Area review carries distinct identities and evidence to role cha
     await host.harness.behavior.runSchedule('production-action-delivery');
     await settle(status => status.people.awaitingObsidian === 0);
     assert.match(get(project.id), /## relationships\n\n\| Person \| Role \|\n\| --- \| --- \|\n\| \[\[People\/Avery Example\.md\]\] \| Former venue coordinator \|\n\| \[\[People\/Robin Example\]\] \| Venue coordinator \|\n/);
+    // Robin's note, which GTD saw for the first time, now declares their Person ID too.
+    const robinId = (await review('list_relationships', project)).relationships.find(row => row.notePath === robin).person;
+    assert.equal(get(robin), `---\nid: "${robinId}"\n---\n` + draft.text);
     assert.equal(get(area.id)?.includes('relationships'), false);
     assert.equal(get(past.id)?.includes('relationships'), false);
   } finally {

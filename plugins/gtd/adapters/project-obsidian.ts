@@ -40,6 +40,9 @@ export type ProjectionResult = { id: string; path: string; changed: number } | {
 export type RoleProjectionItem = { ownerId: string; generation: string; path: string | null; baseline: string; revision: number;
   rows: { path: string; role: string; cell: string | null; line: string | null }[] };
 
+/** A Person whose People note does not yet declare their ID. */
+export type PersonProjectionItem = { personId: string; path: string };
+
 type Scan = Awaited<ReturnType<ProjectVault['inventory']>>;
 export class ProjectionHold extends Error { constructor(readonly reason: string) { super(reason); } }
 const statusNames: Record<ProjectState['status'], string[]> = {
@@ -74,13 +77,36 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }, { check, areas: projectAreas, roles: projectRoles });
+  }, { check, areas: projectAreas, roles: projectRoles, people: projectPeople });
+
+  /**
+   * Make each People note declare its Person ID, writing that one property and nothing else. A note that declares
+   * another ID keeps it and waits. GTD never creates a People note.
+   */
+  async function projectPeople(items: PersonProjectionItem[], signal: AbortSignal) {
+    const out: ({ id: string; path: string; changed: number } | { id: string; failure: string })[] = [];
+    for (const { personId, path } of items) {
+      if (signal.aborted) break;
+      try {
+        const note = await vault.note(path, signal);
+        if (!note) throw new ProjectionHold('note_missing');
+        const declared = note.properties.id;
+        if (declared === personId) { out.push({ id: personId, path, changed: 0 }); continue; }
+        if (declared !== undefined) throw new ProjectionHold('different_id');
+        await vault.setProperties(path, note.hash, { id: personId }, [], signal);
+        out.push({ id: personId, path, changed: 1 });
+      } catch (error) {
+        out.push({ id: personId, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
+      }
+    }
+    return out;
+  }
 
   /**
    * Write each changed Relationships table to GTD's end state. A table that is neither what GTD last wrote or imported
    * nor what it would write now was edited in Obsidian: that note waits and its rows are left alone.
    */
-  async function projectRoles(items: RoleProjectionItem[], signal: AbortSignal) {
+  async function projectRoles(items: RoleProjectionItem[], signal: AbortSignal, person?: (path: string) => string | undefined) {
     const people = posix.join(layout.root, 'People');
     const out: ({ id: string; baseline: string; changed: number } | { id: string; failure: string })[] = [];
     for (const item of items) {
@@ -90,8 +116,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
           const current = item.path && await vault.section(item.path, relationshipsHeading, signal);
           if (!current) throw new ProjectionHold('note_missing');
           const wanted = renderRelationships(item.baseline, people, item.rows);
-          if (sameRelationships(current.text, wanted, people)) return { baseline: wanted, changed: 0 };
-          if (!sameRelationships(current.text, item.baseline, people)) throw new ProjectionHold('relationships_edited');
+          if (sameRelationships(current.text, wanted, people, person)) return { baseline: current.text, changed: 0 };
+          if (!sameRelationships(current.text, item.baseline, people, person)) throw new ProjectionHold('relationships_edited');
           await vault.writeSection(item.path!, relationshipsHeading, wanted, current.hash, signal);
           return { baseline: wanted, changed: 1 };
         }) });
@@ -299,7 +325,11 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
 
 type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
 export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projected(ownerId: string, revision: number, baseline: string): void;
-  failed(ownerId: string, reason: string): void };
+  failed(ownerId: string, reason: string): void;
+  /** The Person a People note path names, so a link to a renamed note still counts as theirs. */
+  person?(path: string): string | undefined;
+  pendingPeople?(limit: number): PersonProjectionItem[]; personProjected?(id: string, path: string): void;
+  personFailed?(id: string, reason: string): void };
 /**
  * Project one page of marked Areas, then of marked Projects, and record each result. A failure keeps the mark.
  * An Area that moved marks the Projects filed in it, so their Area field follows in this pass.
@@ -336,7 +366,7 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
   for (const reason of areaReasons) reasons.add(reason);
   // Roles follow, so a table is written where its note now is.
   const roleItems = roleMarks?.pending(limit) ?? [];
-  for (const result of roleItems.length ? await project.roles(roleItems, signal) : []) {
+  for (const result of roleItems.length ? await project.roles(roleItems, signal, roleMarks!.person) : []) {
     if ('baseline' in result) {
       roleMarks!.projected(result.id, roleItems.find(row => row.ownerId === result.id)!.revision, result.baseline);
       changed += result.changed;
@@ -346,9 +376,22 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       failed++;
     }
   }
-  return { areas: areaItems.length, projects: results.length, roles: roleItems.length, changed: changed + areasChanged,
-    failed: failed + areasFailed, reasons: [...reasons].sort(),
-    more: (items.length === limit || areaItems.length === limit || roleItems.length === limit) && failed + areasFailed === 0 };
+  // Then each People note GTD has not yet seen declare its Person ID.
+  const peopleItems = roleMarks?.pendingPeople?.(limit) ?? [];
+  for (const result of peopleItems.length ? await project.people(peopleItems, signal) : []) {
+    if ('path' in result) {
+      roleMarks!.personProjected!(result.id, result.path);
+      changed += result.changed;
+    } else {
+      roleMarks!.personFailed!(result.id, result.failure);
+      reasons.add(result.failure);
+      failed++;
+    }
+  }
+  return { areas: areaItems.length, projects: results.length, roles: roleItems.length, people: peopleItems.length,
+    changed: changed + areasChanged, failed: failed + areasFailed, reasons: [...reasons].sort(),
+    more: (items.length === limit || areaItems.length === limit || roleItems.length === limit || peopleItems.length === limit) &&
+      failed + areasFailed === 0 };
 }
 
 const moveReply = z.object({ outcome: z.string() });

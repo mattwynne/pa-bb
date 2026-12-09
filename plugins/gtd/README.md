@@ -42,7 +42,7 @@ A Project command is applied when GTD commits it, and Obsidian catches up afterw
 
 ## People and roles
 
-GTD keeps who is involved in each Area and project. Each person is a Person with a stable `person-<uuid>` ID, found by the path of their note directly in the People folder. Obsidian shows the roles in the note's `## relationships` section, one Person and Role table with a vault-relative People wikilink per row:
+GTD keeps who is involved in each Area and project. Each person is a Person: GTD's own view of a note directly in the People folder, with a stable `person-<uuid>` ID, a name, the note's path and, when the note has a `contact_id` property, that contact reference. GTD writes the ID into the note as its `id` property, adding that one property and nothing else, and then finds the note by it, so a People note renamed in Obsidian keeps its roles; earlier paths still find the person. GTD never overwrites a different `id` and does not follow two notes that declare the same ID; `gtd catalog status` reports either. It does not create People notes and never writes `contact_id`. A person's profile (organization, email, bio and photo) belongs to the People source, the note, not to GTD. Obsidian shows the roles in the note's `## relationships` section, one Person and Role table with a vault-relative People wikilink per row:
 
 | Person | Role |
 | --- | --- |
@@ -50,7 +50,7 @@ GTD keeps who is involved in each Area and project. Each person is a Person with
 
 `gtd_list_relationships` returns each person's ID, name, note path and role, with Obsidian offline. `gtd_update_relationships` applies explicit additions, role edits and removals to one Area or project in one transaction, keyed by a request UUID. Name a person by ID or by note path; a People note GTD has not seen becomes a Person, which needs Obsidian to confirm the note. GTD then writes the table to the note, keeping each row's link text, and adds the section if needed. It never recreates a missing note, and it leaves a table edited in Obsidian alone: that note waits and `gtd catalog status` reports it. The GTD detail pages are read-only.
 
-The first start of a version with People imports every People note and Relationships table once, writing nothing to the vault. If a table cannot be read exactly, a row links to no People note, or a note is missing, nothing is imported; GTD shows no roles, names the category in the panel, the tools and `gtd catalog status`, and tries again at the next start.
+The first start of a version with People imports every People note and Relationships table once, writing nothing to the vault; the projection that follows writes each People note's ID. If a table cannot be read exactly, a row links to no People note, or a note is missing, nothing is imported; GTD shows no roles, names the category in the panel, the tools and `gtd catalog status`, and tries again at the next start.
 
 Choose **Update relationships** from an Area’s overflow menu to open a linked BB thread and apply clear changes as they are verified. From chat, ask for an update or a read-only review. Call `gtd_start_area_relationship_review` with the exact `source` and `id` from `gtd_list_areas` and a fresh `requestId` UUID. Pass `apply: true` for an explicitly requested update. The tool returns the thread link. Keep that UUID if the start is unconfirmed and inspect the thread before attempting recovery.
 

@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { correspondenceReceipt, noteSection, noteSaveReceipt, sectionSaveResult, type areaStandardInput } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
+import type { PeopleSource } from '../application/people.ts';
 
 export const relativeFolder = z.string().min(1).max(1024).refine(value =>
   !/[\\\x00-\x1f\x7f]/.test(value) && value.split('/').every(part => !!part && part !== '.' && part !== '..'),
@@ -150,7 +151,14 @@ export function resolveAreaDeclaration(resolve: ReturnType<typeof areaLookup>, r
   return matches.every(match => match !== undefined) ? matches : [];
 }
 
-export class ObsidianBackend implements ProjectBackend, AreaBackend {
+/** The Person ID a People note declares and the contact it stands for. GTD never writes `contact_id`. */
+export function personEntry(note: { properties: Record<string, unknown>; malformed?: boolean }) {
+  const value = (raw: unknown) => typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() || null : null;
+  const contact = value(note.properties.contact_id);
+  return { id: note.properties.id === undefined ? null : value(note.properties.id) ?? 'unreadable',
+    contact: contact && contact.length <= 256 ? contact : null };
+}
+export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSource {
   private generation = 0;
 
   constructor(private sdk: BbPluginApi['sdk'], private config: { vaultId: string; folder: string; root?: string; areasFolder?: string }) {}
@@ -180,16 +188,17 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend {
 
   get peopleFolder() { return this.scope('People'); }
 
+  /** The People folder as GTD's People source. Each note also carries the properties today's profile reads use. */
   async readPeople(signal: AbortSignal) {
     const generation = this.generation;
     const { vaultId, root = '' } = this.config;
     const inventory = await readVaultInventory(this.sdk, {
       vaultId, root, folders: [this.peopleFolder], metadataFolders: [this.peopleFolder], metadataDepth: 1,
-      fields: ['name', 'organization', 'organisation'],
+      fields: ['name', 'organization', 'organisation', 'id', 'contact_id'],
     }, signal);
     this.checkGeneration(generation, signal);
     return { source: vaultId, complete: !inventory.incomplete,
-      notes: inventory.notes.filter(note => isPersonNotePath(note.path, this.peopleFolder)) };
+      notes: inventory.notes.filter(note => isPersonNotePath(note.path, this.peopleFolder)).map(note => ({ ...note, ...personEntry(note) })) };
   }
 
   async listContexts(signal: AbortSignal) {

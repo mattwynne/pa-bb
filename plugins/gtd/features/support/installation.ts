@@ -48,6 +48,8 @@ export class Installation {
   /** Thread ID → linked Project reference, as BB stores it in thread metadata. */
   links = new Map<string, string>();
   writes: string[] = [];
+  /** The notes whose properties were written. */
+  propertyWrites: string[] = [];
   /** Section save receipts by operation ID, as Obsidian keeps them. */
   receipts = new Map<string, { outcome: 'saved_locally_pending_sync'; hash: string; previousHash: string }>();
   incomplete = false;
@@ -167,10 +169,16 @@ export class Installation {
       case 'writeProperties': {
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved' };
         this.writes.push(method);
-        const properties = { ...props(note), ...input.set };
-        for (const key of input.remove ?? []) delete properties[key];
-        const front = Object.entries(properties).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
-        this.notes.set(input.path, note.replace(/^---\n[\s\S]*?\n---\n/, `---\n${front.join('\n')}\n---\n`));
+        this.propertyWrites.push(input.path);
+        // As the Obsidian plugin does: change only the named properties' lines, adding new ones last.
+        const line = (key: string, value: unknown) => `${key}: ${JSON.stringify(value)}`;
+        const [, front = null, rest = note] = /^---\n([\s\S]*?\n)?---\n([\s\S]*)$/.exec(note) ?? [];
+        const lines = (front ?? '').split('\n').slice(0, -1).filter(row => !(input.remove ?? []).includes(row.split(':')[0]));
+        for (const [key, value] of Object.entries(input.set ?? {})) {
+          const at = lines.findIndex(row => row.split(':')[0] === key);
+          if (at < 0) lines.push(line(key, value)); else lines[at] = line(key, value);
+        }
+        this.notes.set(input.path, `---\n${lines.map(row => row + '\n').join('')}---\n${rest}`);
         return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
       }
       default: throw new Error(`Synthetic vault does not support ${method}`);

@@ -197,3 +197,67 @@ Feature: Obsidian shows what GTD decided
     And the projection has brought the vault up to date
     When the projection runs again
     Then nothing in the vault changes
+
+  Scenario: The import writes nothing, then the first projection writes only each People note's ID
+    Given the People notes "Alex Example" and "Sam Example"
+    And the People note "Alex Example" has the contact_id "contact-1"
+    When GTD imports People and roles
+    Then nothing was written to the vault
+    And "Alex Example" stands for the contact "contact-1" and "Sam Example" for no contact
+    When the projection runs
+    Then each People note declares its Person ID and is otherwise unchanged
+    And nothing else in the vault changed
+    When the projection runs again
+    Then nothing in the vault changes
+
+  Scenario: A People note GTD sees for the first time becomes a Person with its contact and gets its ID
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    And someone adds the People note "Jo Example" with the contact_id "contact-2" in Obsidian
+    When the projection runs
+    Then "Jo Example" is a Person standing for the contact "contact-2", and their note declares their ID and nothing else changed
+
+  Scenario Outline: A People note renamed in Obsidian is followed by the ID it declares and keeps its roles
+    Given the People notes "Alex Example" and "Sam Example"
+    And the note for "Paint the fence" starts with this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Example]] | Painter |
+      """
+    And GTD has imported People and roles
+    When someone renames the People note "Alex Example" to "Alex Sample" in Obsidian <links>
+    And the projection runs
+    Then the Project "Paint the fence" lists "Alex Sample" as "Painter"
+    And "Alex Sample" is found by the path "People/Alex Sample.md" and still by "People/Alex Example.md"
+    And the journal records that GTD followed the note once
+    And nothing more was written to the vault and nothing waits
+    When I give "Sam Example" the role "Owner" on the Project "Paint the fence"
+    Then the note for "Paint the fence" has this Relationships table:
+      """
+      | Person | Role |
+      | --- | --- |
+      | [[People/Alex Sample]] | Painter |
+      | [[People/Sam Example]] | Owner |
+      """
+
+    Examples:
+      | links                       |
+      | and updates the links to it |
+      | without updating links      |
+
+  Scenario: A People note that already declares another id keeps it and waits
+    Given the People notes "Alex Example" and "Sam Example"
+    And the People note "Alex Example" declares the id "contact-7"
+    When GTD has imported People and roles
+    Then the People note "Alex Example" still declares the id "contact-7"
+    And the People note "Sam Example" declares its Person ID
+    And GTD shows that it does not follow the People note "Alex Example" because different_id
+
+  Scenario: Two People notes declaring one Person ID are both left alone
+    Given the People notes "Alex Example" and "Sam Example"
+    And GTD has imported People and roles
+    When someone copies the People note "Alex Example" to "Alex Copy" and renames the original to "Alex Moved" in Obsidian
+    And the projection runs
+    Then "Alex Example" is still found only by the path "People/Alex Example.md", and neither note is a Person of its own
+    And GTD shows that it does not follow the People note "Alex Example" because duplicate_note

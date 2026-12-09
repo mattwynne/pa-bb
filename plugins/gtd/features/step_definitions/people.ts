@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { Given, Then, When } from '@cucumber/cucumber';
 import { preparePeopleImport, type RoleChange, type RoleOutcome } from '../../application/people.ts';
 import { parseRelationships } from '../../core/relationships.ts';
+import { personEntry } from '../../adapters/obsidian.ts';
 import { Installation } from '../support/installation.ts';
 import { bodySection, type GtdWorld } from '../support/world.ts';
 
@@ -19,11 +20,11 @@ function update(world: PeopleWorld, kind: string, title: string, changes: RoleCh
 }
 const listed = (world: GtdWorld, kind: string, title: string) =>
   world.people.involved(ownerId(world, kind, title)).map(({ person, role }) => [person.name, role]);
-const roleChanges = (world: GtdWorld) => world.peopleJournal().filter(entry => entry.command !== 'add_person').reverse();
+const roleChanges = (world: GtdWorld) => world.peopleJournal().filter(entry => entry.command.endsWith('_role')).reverse();
 
 Given('GTD knows the People {string} and {string}', function (this: PeopleWorld, first: string, second: string) {
   for (const name of [first, second]) this.peopleNotes.add(path(name));
-  this.people.discover([path(first), path(second)]);
+  this.people.reconcile([first, second].map(name => ({ path: path(name), id: null, contact: null })));
 });
 Given('the People folder also has the note {string}', function (this: PeopleWorld, note: string) {
   this.peopleNotes.add(note);
@@ -142,23 +143,44 @@ Then('the agent is told GTD needs Obsidian for that', function (this: PeopleWorl
 
 // Obsidian shows what GTD decided.
 type Note = { properties: Record<string, unknown>; body: string };
+const personNote = (world: GtdWorld, name: string) => world.vault!.entries.get(path(name)) as Note;
 const noteOf = (world: GtdWorld, title: string) => world.vault!.entries.get(world.pathOf(title)!) as Note;
 const tableOf = (world: GtdWorld, title: string) => bodySection(noteOf(world, title).body, 'relationships').text;
 Given('the People notes {string} and {string}', function (this: PeopleWorld, first: string, second: string) {
-  for (const name of [first, second]) this.peopleNotes.add(path(name));
+  for (const name of [first, second]) this.vault!.entries.set(path(name), { properties: {}, body: `# ${name}\n` });
+});
+Given('the People note {string} has the contact_id {string}', function (this: PeopleWorld, name: string, contact: string) {
+  personNote(this, name).properties.contact_id = contact;
+});
+Given('the People note {string} declares the id {string}', function (this: PeopleWorld, name: string, id: string) {
+  personNote(this, name).properties.id = id;
 });
 Given('the note for {string} starts with this Relationships table:', function (this: PeopleWorld, title: string, table: string) {
   const note = noteOf(this, title);
   note.body = bodySection(note.body, 'Relationships').put(table);
 });
-Given('GTD has imported People and roles', async function (this: PeopleWorld) {
-  const owners = await Promise.all(this.store.transaction(() => this.store.list()).map(async project => {
-    const section = await this.vault!.section(this.pathOf(project.title)!, 'relationships');
+async function importPeople(world: PeopleWorld) {
+  const owners = await Promise.all(world.store.transaction(() => world.store.list()).map(async project => {
+    const section = await world.vault!.section(world.pathOf(project.title)!, 'relationships');
     return { id: project.id, title: project.title, section: section?.text ?? null };
   }));
-  const read = preparePeopleImport([...this.peopleNotes], owners, section => parseRelationships(section, 'People'), () => 'person-' + randomUUID());
+  const notes = (await world.vault!.inventory(['People'])).notes.map(note => ({ path: note.path, ...personEntry(note) }));
+  const read = preparePeopleImport(notes, owners, section => parseRelationships(section, 'People'), () => 'person-' + randomUUID());
   assert.ok('prepared' in read, JSON.stringify(read.problems));
-  this.peopleCatalog!.importPeople(() => read.prepared);
+  world.peopleCatalog!.importPeople(() => read.prepared);
+  world.vaultBefore = world.vault!.snapshot();
+  world.ids.set('imported writes', String(world.vault!.writes));
+}
+When('GTD imports People and roles', async function (this: PeopleWorld) {
+  this.ids.set('writes before import', String(this.vault!.writes));
+  this.ids.set('People notes before', JSON.stringify([...this.vault!.entries].filter(([note]) => note.startsWith('People/'))));
+  await importPeople(this);
+});
+// As in the release: the import, then the projection that writes each People note's ID.
+Given('GTD has imported People and roles', async function (this: PeopleWorld) {
+  await importPeople(this);
+  await this.settle();
+  this.vaultBefore = this.vault!.snapshot();
   this.ids.set('imported writes', String(this.vault!.writes));
 });
 Given('someone adds the row {string} to the table for {string} in Obsidian', function (this: PeopleWorld, row: string, title: string) {
@@ -190,3 +212,79 @@ Then('nothing more was written to the vault and nothing waits', function (this: 
   assert.equal(String(this.vault!.writes), this.ids.get('imported writes'));
   assert.deepEqual([this.peopleCatalog!.pendingCount(), this.peopleCatalog!.failures()], [0, []]);
 });
+
+// GTD's view of People follows the notes by the IDs they declare.
+const person = (world: GtdWorld, note: string) => world.people.find(note);
+When('the projection runs', async function (this: PeopleWorld) {
+  this.ids.set('writes before pass', String(this.vault!.writes));
+  await this.project();
+});
+Then('nothing was written to the vault', function (this: PeopleWorld) {
+  assert.equal(String(this.vault!.writes), this.ids.get('writes before import'));
+});
+Then('{string} stands for the contact {string} and {string} for no contact', function (this: PeopleWorld, first: string, contact: string, second: string) {
+  assert.equal(person(this, path(first))?.contact, contact);
+  assert.equal(person(this, path(second))?.contact, null);
+});
+Then('each People note declares its Person ID and is otherwise unchanged', function (this: PeopleWorld) {
+  const before = new Map<string, Note>(JSON.parse(this.ids.get('People notes before')!));
+  const after = [...this.vault!.entries].filter(([note]) => note.startsWith('People/')) as [string, Note][];
+  assert.deepEqual(after.map(([note]) => note), [...before.keys()]);
+  for (const [note, entry] of after) {
+    const { id, ...rest } = entry.properties;
+    assert.equal(id, person(this, note)!.id);
+    assert.deepEqual({ properties: rest, body: entry.body }, before.get(note));
+  }
+  assert.equal(this.vault!.writes - Number(this.ids.get('writes before pass')), before.size);
+});
+Then('nothing else in the vault changed', function (this: PeopleWorld) {
+  const others = (snapshot: string) => JSON.stringify((JSON.parse(snapshot)[0] as [string, unknown][]).filter(([note]) => !note.startsWith('People/')));
+  assert.equal(others(this.vault!.snapshot()), others(this.vaultBefore!));
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('someone adds the People note {string} with the contact_id {string} in Obsidian', function (this: PeopleWorld, name: string, contact: string) {
+  this.vault!.entries.set(path(name), { properties: { contact_id: contact }, body: `# ${name}\n` });
+});
+Then('{string} is a Person standing for the contact {string}, and their note declares their ID and nothing else changed',
+  function (this: PeopleWorld, name: string, contact: string) {
+    const found = person(this, path(name))!;
+    assert.equal(found.contact, contact);
+    assert.deepEqual(personNote(this, name), { properties: { contact_id: contact, id: found.id }, body: `# ${name}\n` });
+  });
+When('someone renames the People note {string} to {string} in Obsidian {}', function (this: PeopleWorld, from: string, to: string, links: string) {
+  const entries = this.vault!.entries;
+  entries.set(path(to), entries.get(path(from))!);
+  entries.delete(path(from));
+  if (links === 'and updates the links to it')
+    for (const entry of entries.values()) if ('body' in entry) entry.body = entry.body.replaceAll(`[[People/${from}]]`, `[[People/${to}]]`);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('{string} is found by the path {string} and still by {string}', function (this: PeopleWorld, name: string, now: string, before: string) {
+  const found = person(this, now)!;
+  assert.deepEqual([found.name, found.path, person(this, before)?.id], [name, now, found.id]);
+});
+Then('the journal records that GTD followed the note once', function (this: PeopleWorld) {
+  assert.equal(this.peopleJournal().filter(entry => entry.command === 'follow_note').length, 1);
+});
+Then('the People note {string} still declares the id {string}', function (this: PeopleWorld, name: string, id: string) {
+  assert.equal(personNote(this, name).properties.id, id);
+});
+Then('GTD shows that it does not follow the People note {string} because {word}', function (this: PeopleWorld, _name: string, reason: string) {
+  assert.deepEqual(this.peopleCatalog!.failures(), [{ reason, count: 1 }]);
+});
+Then('the People note {string} declares its Person ID', function (this: PeopleWorld, name: string) {
+  assert.equal(personNote(this, name).properties.id, person(this, path(name))!.id);
+});
+When('someone copies the People note {string} to {string} and renames the original to {string} in Obsidian',
+  function (this: PeopleWorld, name: string, copy: string, moved: string) {
+    const entries = this.vault!.entries;
+    entries.set(path(copy), structuredClone(entries.get(path(name))!));
+    entries.set(path(moved), entries.get(path(name))!);
+    entries.delete(path(name));
+  });
+Then('{string} is still found only by the path {string}, and neither note is a Person of its own',
+  function (this: PeopleWorld, name: string, note: string) {
+    const found = person(this, note)!;
+    assert.deepEqual([found.name, found.path], [name, note]);
+    assert.equal(this.peopleCatalog!.list().length, 2);
+  });

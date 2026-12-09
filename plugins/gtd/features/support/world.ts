@@ -20,6 +20,7 @@ import { peopleCommands, type PeopleCommands, type PeopleStore } from '../../app
 import { memoryPeopleStore } from '../../adapters/people-memory.ts';
 import { sqlitePeopleStore, type SqlitePeople } from '../../adapters/people-sqlite.ts';
 import { isPersonNotePath } from '../../core/relationships.ts';
+import { personEntry } from '../../adapters/obsidian.ts';
 
 export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
 export const areaId = (title: string) => `Areas/${title}.md`;
@@ -254,14 +255,18 @@ export class GtdWorld extends World {
     const roles = { projected: people.projected, failed: people.failed, pending: (limit: number) => people.pending(limit).map(item => {
       const owner = this.catalog!.resolve({ source: layout.source, id: item.ownerId }) ?? this.areaCatalog?.resolve(item.ownerId);
       return { ...item, generation: owner?.generation ?? '', path: owner?.path ?? null };
-    }) };
+    }), person: (path: string) => people.store.byPath(path)?.id, pendingPeople: people.pendingPeople,
+      personProjected: people.personProjected, personFailed: people.personFailed };
+    // As GTD does, follow the People folder by the IDs its notes declare before projecting.
+    if (people.imported() && vault.connected) this.people.reconcile((await vault.inventory(['People'])).notes
+      .filter(note => isPersonNotePath(note.path, 'People')).map(note => ({ path: note.path, ...personEntry(note) })));
     return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas, roles);
   }
   /** Run passes until nothing is marked or a pass fails. */
   async settle() {
     for (let pass = 0; pass < 5; pass++) {
       const result = await this.project();
-      if (!result.projects && !result.areas && !result.roles || result.failed) return result;
+      if (!result.projects && !result.areas && !result.roles && !result.people || result.failed) return result;
     }
     throw new Error('Projection did not settle');
   }

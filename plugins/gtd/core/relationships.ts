@@ -62,11 +62,20 @@ export function renderRelationships(baseline: string, peopleFolder: string,
     `| ${row.cell ?? `[[${row.path.slice(prefix.length, -3)}]]`} | ${escapeRole(row.role)} |`)].join('\n');
 }
 
-/** Whether two Relationships sections say the same thing. A table with no rows is the same as no table. */
-export function sameRelationships(a: string, b: string, peopleFolder: string) {
+/**
+ * Whether two Relationships sections say the same thing. A table with no rows is the same as no table, and links to
+ * notes `person` names as the same Person, such as a note before and after a rename, are the same link.
+ */
+export function sameRelationships(a: string, b: string, peopleFolder: string, person: (path: string) => string | undefined = () => undefined) {
   const normal = (text: string) => {
     const trimmed = text.replace(/\r\n?/gu, '\n').replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/gu, '');
-    return parseRelationships(trimmed, peopleFolder)?.rows.length === 0 ? '' : trimmed;
+    const table = parseRelationships(trimmed, peopleFolder);
+    if (!table) return trimmed;
+    if (!table.rows.length) return '';
+    return [table.header, ...table.rows.map(row => {
+      const id = person(row.person);
+      return id ? row.line.replace(row.cell, row.cell.replace(/^\[\[[^|\[\]\\]+/u, '[[' + id)) : row.line;
+    })].join('\n');
   };
   return normal(a) === normal(b);
 }

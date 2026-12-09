@@ -23,7 +23,8 @@ async function earlierInstallation(world: PeopleUpgradeWorld, gateRows: string[]
     if (world.blockPeople && method === 'vaultInventory' && input.folders?.includes('People')) throw new Error('People not readable yet');
   } });
   installation.folders.push('People', 'People/Alex Example', 'Areas/Garden');
-  for (const name of ['Alex Example', 'Sam Example', 'Jo Example']) installation.notes.set(`People/${name}.md`, `# ${name}\n`);
+  for (const name of ['Alex Example', 'Jo Example']) installation.notes.set(`People/${name}.md`, `# ${name}\n`);
+  installation.notes.set('People/Sam Example.md', '---\ncontact_id: contact-3\ntags: [friend]\n---\n# Sam Example\n');
   installation.notes.set('People/Alex Example/Meeting.md', '# Notes\n');
   installation.notes.set('Areas/Home.md', table(['| [[People/Sam Example]] | Owner |']) + '\n## TODO\n\n');
   installation.notes.set('Areas/Garden/Plan.md', '# Plan\n');
@@ -72,11 +73,28 @@ Then('the folder Area has no roles', async function (this: PeopleUpgradeWorld) {
   const result = await this.installation.host.harness.behavior.callAgentTool('gtd_list_relationships', { kind: 'area', source: 'vault', id: garden.id });
   assert.ok(typeof result !== 'string' && result.isError);
 });
-Then('nothing in the vault changed, including after a projection pass', async function (this: PeopleUpgradeWorld) {
-  assert.deepEqual(snapshot(this.installation), this.before);
-  await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
-  assert.deepEqual(snapshot(this.installation), this.before);
-});
+Then('the only change in the vault is one added ID property in each People note, including after another projection pass',
+  async function (this: PeopleUpgradeWorld) {
+    await this.installation.projected();
+    const check = async () => {
+      const before = new Map<string, string>(JSON.parse(this.before.notes));
+      const { people } = await this.installation.tool('gtd_list_people', {});
+      const ids = new Map<string, string>(people.map((person: { id: string; notePath: string }) => [person.notePath, person.id]));
+      assert.deepEqual([...this.installation.notes.keys()].sort(), [...before.keys()].sort());
+      for (const [path, text] of this.installation.notes) {
+        const id = ids.get(path);
+        if (!id) { assert.equal(text, before.get(path), path); continue; }
+        const was = before.get(path)!;
+        const line = `id: ${JSON.stringify(id)}\n`;
+        assert.equal(text, was.startsWith('---\n') ? was.replace(/\n---\n/, `\n${line}---\n`) : `---\n${line}---\n${was}`, path);
+      }
+      assert.equal(this.installation.writes.length - this.before.writes, ids.size);
+    };
+    await check();
+    await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
+    await check();
+    assert.equal(this.status.people.contacts ?? (await this.installation.cli('catalog', 'status')).people.contacts, 1);
+  });
 Then('nothing in the vault changed', function (this: PeopleUpgradeWorld) {
   assert.deepEqual(snapshot(this.installation), this.before);
 });

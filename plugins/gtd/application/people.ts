@@ -1,12 +1,21 @@
-/** A person GTD knows. `path` is where their People note was last seen; earlier paths still find them. */
-export type PersonState = { id: string; name: string; path: string };
+/**
+ * GTD's view of a person: its ID, a name, where its note is, and the contact it stands for in the People source, if any.
+ * `path` is where the note was last seen; earlier paths still find the person. The profile is the source's, not GTD's.
+ */
+export type PersonState = { id: string; name: string; path: string; contact: string | null };
+/** A person note as the People source lists it: its path, the Person ID it declares and its contact reference. */
+export type PersonEntry = { path: string; id: string | null; contact: string | null };
+/** Where GTD's People come from: the People folder today, a CRM plugin later. A profile read can sit beside `readPeople`. */
+export interface PeopleSource {
+  readPeople(signal: AbortSignal): Promise<{ complete: boolean; notes: PersonEntry[] }>;
+}
 /** One role on a Project or Area, in table order. `cell` and `line` keep the note's own text for an imported row. */
 export type RoleRow = { personId: string; role: string; cell: string | null; line: string | null };
 export type RoleChange = { person: string; operation: 'set'; role: string } | { person: string; operation: 'remove' };
 export type RoleOutcome =
   | { state: 'applied' | 'unchanged' }
   | { state: 'invalid' | 'conflict' | 'person_missing' | 'outside_people_folder' };
-export type PeopleJournalEntry = { requestId: string; command: 'set_role' | 'remove_role' | 'add_person'; ownerId: string | null;
+export type PeopleJournalEntry = { requestId: string; command: 'set_role' | 'remove_role' | 'add_person' | 'follow_note'; ownerId: string | null;
   personId: string; before: string | null; after: string | null };
 
 /** GTD's People and roles. Every call runs inside `transaction`. */
@@ -16,6 +25,12 @@ export interface PeopleStore {
   /** The Person a People note path refers to: their current note or an earlier one. */
   byPath(path: string): PersonState | undefined;
   addPerson(person: PersonState): void;
+  /** The person's note is now at `path`: it becomes the current alias and their roles link to it. */
+  follow(id: string, path: string, name: string): void;
+  /** Whether the note is known to declare the person's ID. An undeclared person is marked for projection. */
+  declare(id: string, declared: boolean): void;
+  /** Why GTD does not follow the person's note now, or `null`. */
+  flag(id: string, problem: string | null): void;
   roles(ownerId: string): RoleRow[];
   rolesOf(personId: string): { ownerId: string; role: string }[];
   /** Set a role and mark the owner's table for projection. An existing row keeps its place and link text. */
@@ -33,7 +48,7 @@ export type ReadTable = (section: string) => { rows: { person: string; role: str
 export function peopleCommands(store: PeopleStore, isPersonPath: (path: string) => boolean, newId: () => string,
   committed: (ownerId: string) => void = () => {}) {
   const find = (ref: string) => store.person(ref) ?? store.byPath(ref);
-  const add = (path: string, requestId: string, person: PersonState = { id: newId(), name: personName(path), path }) => {
+  const add = (path: string, requestId: string, person: PersonState = { id: newId(), name: personName(path), path, contact: null }) => {
     store.addPerson(person);
     store.journal({ requestId, command: 'add_person', ownerId: null, personId: person.id, before: null, after: path });
     return person;
@@ -43,11 +58,34 @@ export function peopleCommands(store: PeopleStore, isPersonPath: (path: string) 
     /** Of these People references, the note paths GTD has not yet seen. The caller checks they exist before giving them a role. */
     unseen: (changes: RoleChange[]) => store.transaction(() => changes.filter(change => change.operation === 'set' &&
       !find(change.person) && isPersonPath(change.person)).map(change => change.person)),
-    /** People notes GTD has not seen become People. */
-    discover(paths: string[]) {
+    /**
+     * Bring GTD's view up to date with the People source. A note declaring a Person's ID is that person's note, so a
+     * renamed note is followed. Two notes declaring one ID are both left alone. A note GTD has not seen becomes a
+     * Person with its contact reference.
+     */
+    reconcile(entries: PersonEntry[]) {
+      const declaring = new Map<string, number>();
+      for (const entry of entries) if (entry.id) declaring.set(entry.id, (declaring.get(entry.id) ?? 0) + 1);
       store.transaction(() => {
-        const requestId = 'discover:' + newId();
-        for (const path of paths) if (isPersonPath(path) && !store.byPath(path)) add(path, requestId);
+        const requestId = 'reconcile:' + newId();
+        for (const entry of entries) {
+          if (!isPersonPath(entry.path)) continue;
+          const owner = entry.id ? store.person(entry.id) : undefined;
+          if (owner) {
+            if (declaring.get(owner.id)! > 1) { store.flag(owner.id, 'duplicate_note'); continue; }
+            if (owner.path !== entry.path) {
+              store.follow(owner.id, entry.path, personName(entry.path));
+              store.journal({ requestId, command: 'follow_note', ownerId: null, personId: owner.id, before: owner.path, after: entry.path });
+            }
+            store.flag(owner.id, null);
+            store.declare(owner.id, true);
+            continue;
+          }
+          const known = store.byPath(entry.path);
+          if (!known) add(entry.path, requestId, { id: newId(), name: personName(entry.path), path: entry.path, contact: entry.contact });
+          // A note that lost its ID, or declares another, is projected again; the projector never overwrites another ID.
+          else if (known.path === entry.path) store.declare(known.id, false);
+        }
       });
     },
     /**
@@ -69,7 +107,7 @@ export function peopleCommands(store: PeopleStore, isPersonPath: (path: string) 
             if (change.operation === 'set' && !person) {
               if (!isPersonPath(change.person)) return { state: 'outside_people_folder' };
               if (!found.includes(change.person)) return { state: 'person_missing' };
-              const seen: PersonState = { id: newId(), name: personName(change.person), path: change.person };
+              const seen: PersonState = { id: newId(), name: personName(change.person), path: change.person, contact: null };
               apply.push(() => add(seen.path, requestId, seen));
               person = seen;
             }
@@ -108,12 +146,13 @@ export type ImportOwner = { id: string; title: string; section: string | null; m
 export type PeopleImport = { people: PersonState[]; roles: (RoleRow & { ownerId: string })[]; tables: { ownerId: string; baseline: string }[] };
 
 /**
- * Read every People note and Relationships table exactly, or name what makes the import wait.
+ * Read every People note and Relationships table exactly, or name what makes the import wait. Each Person is marked
+ * so the first projection writes their ID into their note; a note declaring an ID already keeps it and is held.
  * A missing or empty section is no roles. A row must link to a note directly in the People folder.
  */
-export function preparePeopleImport(peoplePaths: string[], owners: ImportOwner[], readTable: ReadTable, newId: () => string):
+export function preparePeopleImport(notes: PersonEntry[], owners: ImportOwner[], readTable: ReadTable, newId: () => string):
   { problems: { title: string; reason: string }[] } | { problems: []; prepared: PeopleImport } {
-  const people = peoplePaths.map(path => ({ id: newId(), name: personName(path), path }));
+  const people = notes.map(note => ({ id: newId(), name: personName(note.path), path: note.path, contact: note.contact }));
   const byPath = new Map(people.map(person => [person.path, person]));
   const problems: { title: string; reason: string }[] = [];
   const roles: PeopleImport['roles'] = [];

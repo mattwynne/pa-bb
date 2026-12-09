@@ -3,7 +3,7 @@ import { obsidianProjection, obsidianVault, projectionPass } from './adapters/pr
 import { listedProject, sqliteProjectStore } from './adapters/project-sqlite.ts';
 import { sqliteAreaStore } from './adapters/area-sqlite.ts';
 import { sqlitePeopleStore } from './adapters/people-sqlite.ts';
-import { peopleCommands, preparePeopleImport, type ImportOwner } from './application/people.ts';
+import { peopleCommands, preparePeopleImport, type ImportOwner, type PeopleSource } from './application/people.ts';
 import { areaCommands, type ChildArea } from './application/areas.ts';
 import { inNextActions, projectCommands, type ProjectOutcome } from './application/projects.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -332,13 +332,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     return [area.area.id, ...catalog.store.list().filter(project => project.areaIds.some(id => enclosingArea(areas, id)?.id === area.area.id))
       .map(project => project.id)];
   };
-  /** Read the People folder; a note GTD has not seen becomes a Person. */
+  /** Read the People folder and bring GTD's view up to date with it. */
   const readDirectory = async (signal: AbortSignal) => {
     if (!peopleReady()) throw importWaiting();
     const selection = await configured('projectsFolder');
     const directory = await peopleDirectory(selection, signal);
     if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
-    people.discover(directory.notes.map(note => note.path));
+    if (directory.complete) people.reconcile(directory.notes);
     return { ...directory, notes: new Map(directory.notes.map(note => [note.path, note])) };
   };
   const listPeople = async ({ offset, area }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
@@ -1747,17 +1747,32 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
           return { ...item, generation: owner?.generation ?? '', path: area?.area.folder ? null : owner?.path ?? null };
         }),
         projected: peopleCatalog.projected, failed: peopleCatalog.failed,
+        person: (path: string) => peopleCatalog.store.byPath(path)?.id,
+        pendingPeople: peopleCatalog.pendingPeople, personProjected: peopleCatalog.personProjected, personFailed: peopleCatalog.personFailed,
       } : undefined;
+      // A People note renamed in Obsidian is followed by the ID it declares before anything is written.
+      if (roles) await followPeople(scope, signal);
       const pass = await projectionPass(catalog, project, signal, 32, areas, roles);
       more = pass.more;
-      if (!pass.projects && !pass.areas && !pass.roles) return;
-      bb.log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} ` +
+      if (!pass.projects && !pass.areas && !pass.roles && !pass.people) return;
+      bb.log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} people=${pass.people} ` +
         `vault_changes=${pass.changed} failed=${pass.failed}${pass.reasons.length ? ' reasons=' + pass.reasons.join(',') : ''}`);
     }).finally(() => {
       projecting = undefined;
       if (projectAgain || more) wakeProjection();
     });
     return projecting;
+  }
+  /** Bring GTD's People up to date with a complete People folder listing. Obsidian being unavailable changes nothing. */
+  async function followPeople(scope: { source: string }, signal: AbortSignal) {
+    try {
+      const { config } = await configured('projectsFolder');
+      const source: PeopleSource = new ObsidianBackend(projectionSdk, scopeFor(config));
+      const listing = await source.readPeople(signal);
+      if (listing.complete && config.vaultId === scope.source) people.reconcile(listing.notes);
+    } catch {
+      if (!signal.aborted) bb.log.warn('GTD people_follow unavailable');
+    }
   }
   // The first start of this version imports the Project catalog once.
   const checkCatalog = (signal: AbortSignal, dryRun = false) => production.importCatalog(async readSignal => {
@@ -1846,7 +1861,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         const { config } = await configured('projectsFolder');
         const directory = await new ObsidianBackend(projectionSdk, scopeFor(config)).readPeople(signal);
         if (!directory.complete || directory.source !== catalog.scope()!.source) return { state: 'waiting' as const, reason: 'vault_incomplete' };
-        const read = preparePeopleImport(directory.notes.map(note => note.path), await readRoleTables(signal),
+        const read = preparePeopleImport(directory.notes, await readRoleTables(signal),
           section => parseRelationships(section, peopleFolder()),
           () => 'person-' + randomUUID());
         if (!('prepared' in read)) return { state: 'waiting' as const, reason: 'people', problems: read.problems };
@@ -1858,8 +1873,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     });
     if (result.state === 'imported') {
       peopleImport = { state: 'imported' };
-      const { people: count, roles } = peopleCatalog.counts();
-      bb.log.info(`GTD catalog stage=people_import outcome=imported people=${count} roles=${roles}`);
+      const { people: count, contacts, roles } = peopleCatalog.counts();
+      bb.log.info(`GTD catalog stage=people_import outcome=imported people=${count} contacts=${contacts} roles=${roles}`);
       invalidate();
       wakeProjection();
       return;
