@@ -6,7 +6,6 @@ import { actionApplication, type ActionCommand } from '../application/actions.ts
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource, changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
-import { correspondenceSections } from '../core/correspondence.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { deferDate, GtdError, projectAreaIds, type AreaSnapshot, type ProjectSnapshot } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
@@ -64,20 +63,16 @@ const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
 const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
 const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask',
-  'readSectionLinks', 'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'previewCorrespondencePatch', 'moveReceipt',
+  'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'moveReceipt',
   'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
-const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSectionLinks']);
-const linkHeading = z.enum(Object.values(correspondenceSections));
 const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
   set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
 const deferDateWriter = z.object({ expectedHash: hash, operationId: z.uuid() }).and(z.union([
   z.object({ set: z.strictObject({ 'defer-until': z.iso.date() }), remove: z.never().optional() }),
   z.object({ remove: z.tuple([z.literal('defer-until')]), set: z.never().optional() }),
 ]));
-const linkAdd = z.object({ expectedHash: hash, operationId: z.uuid(), heading: linkHeading });
-const linkMove = z.object({ expectedHash: hash, operationId: z.uuid(), from: z.array(linkHeading).min(1), to: linkHeading });
 const writes = new Set(['applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
-  'savePersonAvatar', 'savePersonBio', 'replayLocalMutation', ...linkWrites]);
+  'savePersonAvatar', 'savePersonBio', 'replayLocalMutation']);
 const overlap = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 
 function touches(ownerPath: string, path: string) {
@@ -433,6 +428,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     await scope(row);
     confirmAttempt(row, attempt, request, savedHash, readback?.section ?? attempt.text, readback?.sectionNewline);
   }
+  /** The version of each note the scheduled audit read, for the other sections GTD keeps in it. */
+  let seen: { generation: string; version: string }[] | undefined;
   async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold) {
     if (row.identityHeld) throw new Hold('binding');
     if (row.attempt) {
@@ -443,6 +440,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
+    seen?.push({ generation: row.generation, version: observed.hash });
     row = await observe(row, observed, signal);
     const request = pending(row.generation);
     const values = current(row);
@@ -846,11 +844,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         enteredWrites.add(entered);
         try { return await call(); } finally { enteredWrites.delete(entered); }
       }
-      const format = options.method === 'writeProperties' ? propertyWriter
-          : options.method === 'addSectionLink' ? linkAdd
-            : linkWrites.has(options.method) ? linkMove : undefined;
       const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;
-      const allowed = format?.safeParse(raw).success ||
+      const allowed = options.method === 'writeProperties' && propertyWriter.safeParse(raw).success ||
         options.method === 'writeProperties' && deferDateWriter.safeParse(raw).success;
       if (!row || row.kind === 'area' || path !== row.path || !allowed) throw new GtdError('invalid_source');
       return serial(row.generation, async () => {
@@ -954,9 +949,13 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);
-      const inspected = page.length ? await syncRows(page.slice(0, ownershipBatchLimit), signal, false) : [];
-      const more = page.length > inspected.length && inspected.length > 0;
-      observationOffset = more ? observationOffset + inspected.length : 0;
+      seen = [];
+      try {
+        const inspected = page.length ? await syncRows(page.slice(0, ownershipBatchLimit), signal, false) : [];
+        const more = page.length > inspected.length && inspected.length > 0;
+        observationOffset = more ? observationOffset + inspected.length : 0;
+        return seen;
+      } finally { seen = undefined; }
     }),
   };
 }

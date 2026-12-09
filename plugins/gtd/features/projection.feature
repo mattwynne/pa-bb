@@ -294,3 +294,17 @@ Feature: Obsidian shows what GTD decided
     And the projection runs
     Then "Alex Example" is still found only by the path "People/Alex Example.md", and neither note is a Person of its own
     And GTD shows that it does not follow the People note "Alex Example" because duplicate_note
+
+  Scenario: A Project's conversations follow its note when it is renamed
+    Given its note has the conversations "active: Quote, Invoice" and GTD has imported them
+    When I rename "Paint the fence" to "Paint the back fence"
+    And I archive "Quote" in "Paint the back fence"
+    Then the note for "Paint the back fence" has the conversations "active: Invoice; archived: Quote"
+
+  Scenario: Conversations held in a note do not stop the note moving
+    Given its note has the conversations "active: Quote, Invoice" and GTD has imported them
+    And someone changes the conversations in the note for "Paint the fence" to "active: Quote; archived: Invoice" in Obsidian
+    When I archive "Quote" in "Paint the fence"
+    And I mark "Paint the fence" Done
+    Then its note and companion folder are in the Done folder
+    And GTD shows that Obsidian is not yet updated for the conversations of "Paint the fence" because conversations_edited

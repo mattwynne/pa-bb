@@ -1,0 +1,214 @@
+Feature: A Project's saved conversations are GTD's
+  GTD keeps each Project's saved email conversations: active, archived, and snoozed with the date each returns, each list
+  in its order. A change is one transaction and shows at once, with Obsidian offline. The projection writes the Project
+  note's three conversation sections and nothing else. An edit made to those sections in Obsidian is taken in when the
+  TODO audit next reads the note, about every 11 minutes at today's counts, while GTD's list has not changed since GTD
+  last wrote or read them; when both changed, nothing is overwritten. Unread mail is looked up live and never stored.
+
+  Rule: Changing conversations
+
+    Background:
+      Given a GTD catalog with the Active Project "Paint the fence"
+      And GTD has imported its conversations "active: Quote, Invoice"
+
+    Scenario: An added conversation is shown at once and after a restart
+      When I add the conversation "Receipt" to "Paint the fence"
+      Then the conversations of "Paint the fence" are "active: Quote, Invoice, Receipt"
+      When GTD restarts
+      Then the conversations of "Paint the fence" are "active: Quote, Invoice, Receipt"
+      And the journal records the conversation changes "add"
+
+    Scenario: Adding a conversation the Project already has returns it with its state
+      When I archive "Quote" in "Paint the fence"
+      And I add the conversation "Quote" to "Paint the fence"
+      Then I am told it is already there, archived
+      And the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+
+    Scenario: Archiving, snoozing, changing the date and unsnoozing each show at once
+      When I archive "Quote" in "Paint the fence"
+      Then the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+      When I snooze "Invoice" in "Paint the fence" until 2027-01-10
+      Then the conversations of "Paint the fence" are "archived: Quote; snoozed: Invoice until 2027-01-10"
+      When I snooze "Invoice" in "Paint the fence" until 2027-02-01
+      Then the conversations of "Paint the fence" are "archived: Quote; snoozed: Invoice until 2027-02-01"
+      When I unsnooze "Invoice" in "Paint the fence"
+      Then the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+      When I unsnooze "Quote" in "Paint the fence"
+      Then the conversations of "Paint the fence" are "active: Invoice, Quote"
+      And the journal records the conversation changes "archive, snooze, snooze, unsnooze, unsnooze"
+
+    Scenario: A repeated change changes nothing and a reused request is refused
+      When I archive "Quote" in "Paint the fence" twice with the same request
+      Then the journal records the conversation changes "archive"
+      When I reuse that request to archive "Invoice" in "Paint the fence"
+      Then the change is refused as conflict
+      And the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+
+    Scenario Outline: Each list keeps at most 40 conversations, and Active keeps room for the snoozed ones
+      Given "Paint the fence" has <active> active, <snoozed> snoozed and <archived> archived conversations
+      When I <change>
+      Then the change is refused as full
+      And the journal records no conversation change
+
+      Examples:
+        | active | snoozed | archived | change                                   |
+        | 39     | 1       | 0        | add another conversation                 |
+        | 1      | 0       | 40       | archive the first active conversation    |
+        | 38     | 2       | 1        | unsnooze the first archived conversation |
+
+    Scenario Outline: A snooze needs the mailbox to confirm no unread mail
+      Given the mailbox reports <mail> for "Invoice"
+      When I snooze "Invoice" in "Paint the fence" until 2027-01-10
+      Then the change is refused as <reason>
+      And the conversations of "Paint the fence" are "active: Quote, Invoice"
+
+      Examples:
+        | mail                   | reason           |
+        | 2 unread messages      | unread           |
+        | that it is unavailable | mail_unavailable |
+
+    Scenario: Refreshing email returns due and unread snoozed conversations to Active once
+      Given "Paint the fence" has the snoozed conversations "Receipt until 2026-12-09, Booking until 2027-01-10, Survey until 2027-01-10"
+      And the mailbox reports 1 unread message for "Booking"
+      When I refresh email for "Paint the fence"
+      Then "Receipt, Booking" returned to Active
+      And the conversations of "Paint the fence" are "active: Quote, Invoice, Receipt, Booking; snoozed: Survey until 2027-01-10"
+      When I refresh email for "Paint the fence"
+      Then nothing returned to Active
+      And the journal records the conversation changes "unsnooze, unsnooze"
+
+  Rule: Before the import
+
+    Scenario: Until GTD has imported the conversations, nothing is shown or changed
+      Given a GTD catalog with the Active Project "Paint the fence"
+      Then the conversations of "Paint the fence" wait for the import
+      When I add the conversation "Receipt" to "Paint the fence"
+      Then the change is refused as not_read
+      When GTD has imported its conversations "active: Quote"
+      And I repeat that request
+      Then the conversations of "Paint the fence" are "active: Quote, Receipt"
+
+  @vault
+  Rule: The projection and the take-in
+
+    Background:
+      Given a GTD catalog connected to a vault
+      And the Active Project "Paint the fence" with a note and a companion folder
+      And its note has the conversations "active: Quote, Invoice" and GTD has imported them
+
+    Scenario: A change reaches the note's conversation sections and nothing else
+      When I archive "Quote" in "Paint the fence"
+      Then the note for "Paint the fence" has the conversations "active: Invoice; archived: Quote" and is otherwise unchanged
+      And GTD shows nothing waiting for conversations
+      And another projection pass writes nothing
+
+    Scenario: An edit made in Obsidian is taken in once
+      When someone changes the conversations in the note for "Paint the fence" to "active: Quote; archived: Invoice" in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      And GTD checks the Project notes the TODO audit read
+      Then the conversations of "Paint the fence" are "active: Quote; archived: Invoice"
+      And the journal records the conversation changes "conversations_observed"
+      And nothing was written to the vault
+
+    Scenario: An edit that changes only how the links are written is not an edit
+      When someone rewrites the conversation links in the note for "Paint the fence" without angle brackets in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      Then the journal records no conversation change
+      When I archive "Quote" in "Paint the fence"
+      Then the note for "Paint the fence" keeps the rewritten line for "Invoice"
+      And the note for "Paint the fence" keeps the rewritten line for "Quote"
+
+    Scenario: When both changed, nothing is overwritten until they agree
+      When someone changes the conversations in the note for "Paint the fence" to "active: Quote; archived: Invoice" in Obsidian
+      And I archive "Quote" in "Paint the fence"
+      And GTD checks the Project notes the TODO audit read
+      Then the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+      And the note for "Paint the fence" has the conversations "active: Quote; archived: Invoice"
+      And GTD shows that Obsidian is not yet updated for the conversations of "Paint the fence" because conversations_edited
+      And the projection does not write the conversations of "Paint the fence"
+      When someone changes the conversations in the note for "Paint the fence" to "active: Invoice; archived: Quote" in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      Then GTD shows nothing waiting for conversations
+
+    Scenario Outline: Sections GTD cannot read as conversations hold the list and are never overwritten
+      When someone <edit> in the note for "Paint the fence" in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      Then GTD shows that the conversations of "Paint the fence" wait because <reason>
+      When I archive "Quote" in "Paint the fence"
+      Then the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+      And GTD shows that Obsidian is not yet updated for the conversations of "Paint the fence" because <reason>
+      And the note for "Paint the fence" is as edited in Obsidian
+
+      Examples:
+        | edit                                                | reason                |
+        | adds the line "Call the painter" to Active          | conversations_invalid |
+        | adds a second Active conversations section          | section_unreadable    |
+
+    Scenario: A Project whose note has gone keeps its conversations and no note is created
+      Given someone deletes the note for "Paint the fence" in Obsidian
+      When I archive "Quote" in "Paint the fence"
+      Then no note is created for it
+      And the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
+      And GTD shows that Obsidian is not yet updated for the conversations of "Paint the fence" because note_missing
+
+    Scenario: Conversations the section writer refuses wait until the note changes
+      Given Obsidian's section writer refuses every save
+      When I archive "Quote" in "Paint the fence"
+      Then GTD shows that Obsidian is not yet updated for the conversations of "Paint the fence" because section_refused
+      And the projection does not write the conversations of "Paint the fence"
+      When Obsidian's section writer accepts saves again
+      And someone adds the line "Call first" to the Notes section in the note for "Paint the fence" in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      And the projection runs
+      Then the note for "Paint the fence" has the conversations "active: Invoice; archived: Quote"
+      And GTD shows nothing waiting for conversations
+
+  @installation
+  Rule: In the installed plugin
+
+    Scenario: The panel, the agent and Inbox Zero show the same conversations and change them, with Obsidian offline
+      Given an installation whose Project "Paint the fence" has the conversations "active: Quote, Invoice"
+      And Obsidian is not connected
+      When an agent archives "Quote" in "Paint the fence"
+      And Inbox Zero links "Receipt" to "Paint the fence"
+      Then the panel, the agent and Inbox Zero show "active: Invoice, Receipt; archived: Quote" for "Paint the fence"
+      And Inbox Zero's check of that link finds it linked
+
+    Scenario: Opening the Project page returns due snoozed conversations to Active as one change, with Obsidian offline
+      Given an installation whose Project "Paint the fence" has the conversations "active: Quote; snoozed: Invoice until 2026-12-01"
+      And Obsidian is not connected
+      When the Project page refreshes email for "Paint the fence"
+      Then "Invoice" returned to Active
+      And the panel, the agent and Inbox Zero show "active: Quote, Invoice" for "Paint the fence"
+
+    Scenario: The TODO audit's read takes in an Obsidian edit and writes nothing
+      Given an installation whose Project "Paint the fence" has the conversations "active: Quote, Invoice"
+      When someone archives "Quote" in the note for "Paint the fence" in Obsidian
+      And the scheduled pass has read every Project note
+      Then the panel, the agent and Inbox Zero show "active: Invoice; archived: Quote" for "Paint the fence"
+      And GTD wrote nothing to the vault
+      And the log shows the conversation check with the time of the audit step
+
+    Scenario: A held conversation list does not hold the TODO or Relationships of the same note
+      Given an installation whose Project "Paint the fence" has the conversations "active: Quote, Invoice"
+      And someone archives "Quote" in the note for "Paint the fence" in Obsidian
+      When an agent archives "Invoice" in "Paint the fence"
+      And an agent adds the Action "Oil the hinges" to "Paint the fence"
+      And an agent gives "Alex Example" the role "Helper" on "Paint the fence"
+      And Obsidian catches up
+      Then the note for "Paint the fence" has the Action "Oil the hinges", the role "Helper" and the conversations as edited
+      And catalog status shows the conversations of one Project not updated because conversations_edited
+
+    Scenario Outline: An Area's mail markers come from GTD's conversations, with Obsidian offline
+      Given an installation whose Project "Paint the fence" in the Area "Home" has the conversations "active: Quote, Invoice"
+      And the mailbox reports <quote> for "Quote"
+      And the mailbox reports <invoice> for "Invoice"
+      And Obsidian is not connected
+      Then the Area "Home" marks "Paint the fence" <marker>
+      And the panel, the agent and Inbox Zero show "active: Quote, Invoice" for "Paint the fence"
+
+      Examples:
+        | quote             | invoice                | marker     |
+        | 2 unread messages | no unread messages     | unread     |
+        | no unread messages | no unread messages    | clear      |
+        | no unread messages | that it is unavailable | incomplete |

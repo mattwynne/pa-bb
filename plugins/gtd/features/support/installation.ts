@@ -59,6 +59,8 @@ export class Installation {
   refuseFolderMove = false;
   /** Obsidian's section writer refuses every section save, as it does a section it cannot store exactly. */
   refuseSections = false;
+  /** The mail status Fastmail reports for each conversation URL. */
+  mailbox = new Map<string, unknown>();
   /** Obsidian is not running: every call to it fails. */
   offline = false;
   /** Runs before each note read, to stop GTD part-way through an import. */
@@ -82,8 +84,10 @@ export class Installation {
         async getPluginMetadata({ threadId }: { threadId: string }) { return { project: { source: 'vault', id: vault.links.get(threadId)! } }; },
       },
       plugins: { callRpc: async (call: Call) => {
-        if (vault.offline) throw new Error('Obsidian is not connected');
-        return await vault.options.rpc?.(call) ?? vault.rpc(call.method, call.input);
+        if (vault.offline && call.pluginId === 'obsidian') throw new Error('Obsidian is not connected');
+        // Fastmail answers from the synthetic mailbox: a conversation it does not have is not found.
+        return await vault.options.rpc?.(call) ?? (call.pluginId === 'fastmail' ? vault.mailbox.get(call.input.url) ?? { status: 'not_found' }
+          : vault.rpc(call.method, call.input));
       } },
       ...vault.options.sdk,
     } as never });
@@ -161,10 +165,6 @@ export class Installation {
       }
       // The section's first open task, as Obsidian reads it.
       case 'readSectionTask': return { text: /^- \[[ /]\] (.+)$/m.exec(todo(note, input.heading).section)?.[1] ?? null };
-      case 'readSectionLinks': {
-        const links = [...todo(note, input.heading).section.matchAll(/^- \[(.+)\]\((\S+)\)$/gm)].map(([, title, url]) => ({ title, url }));
-        return { hash: sha(note), links, incomplete: false };
-      }
       case 'writeNoteSection': {
         if (this.refuseSections) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
@@ -242,9 +242,10 @@ export class Installation {
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
       // A held Standard waits for the owner, not for the projection.
-      const standards = status.areas?.standards;
+      const standards = status.areas?.standards, conversations = status.conversations;
       const held = (standards?.notUpdated ?? []).length;
-      if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian && (standards?.awaitingObsidian ?? 0) <= held) return status;
+      if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian && (standards?.awaitingObsidian ?? 0) <= held &&
+          (conversations?.awaitingObsidian ?? 0) <= (conversations?.notUpdated ?? []).length) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Projection did not settle');

@@ -14,7 +14,7 @@ import { memoryAreaStore } from '../../adapters/area-memory.ts';
 import { sqliteAreaStore, type SqliteAreas } from '../../adapters/area-sqlite.ts';
 import { sqliteProductionActionStore } from '../../adapters/action-sqlite.ts';
 import { memoryProjectStore } from '../../adapters/project-memory.ts';
-import { obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
+import { conversationSource, obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
 import { sqliteProjectStore, type SqliteProjects } from '../../adapters/project-sqlite.ts';
 import { projectRules } from '../../core/project-rules.ts';
 import { peopleCommands, peopleProfiles, type PeopleCommands, type PeopleProfiles, type PeopleStore } from '../../application/people.ts';
@@ -24,6 +24,11 @@ import { sqlitePeopleStore, type SqlitePeople } from '../../adapters/people-sqli
 import { isPersonNotePath } from '../../core/relationships.ts';
 import { personEntry } from '../../adapters/obsidian.ts';
 import { pathKey } from '../../core/path-key.ts';
+import { projectConversations, type ProjectConversations } from '../../application/correspondence.ts';
+import { memoryConversationStore } from '../../adapters/conversation-memory.ts';
+import { sqliteConversationStore, type SqliteConversations } from '../../adapters/conversation-sqlite.ts';
+import { correspondenceActions } from '../../core/correspondence-tools.ts';
+import type { MailStatus } from '../../core/correspondence.ts';
 
 export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
 export const areaId = (title: string) => `Areas/${title}.md`;
@@ -170,6 +175,15 @@ export class GtdWorld extends World {
   /** The People source the profile copies come from. */
   peopleSource = new FakePeopleSource();
   private memoryFilled = false;
+  conversationCatalog?: SqliteConversations;
+  memoryConversations?: ReturnType<typeof memoryConversationStore>;
+  conversations!: ProjectConversations;
+  /** The saved conversations as the panel and the agent change them, with mail looked up in `mailbox`. */
+  mail!: ReturnType<typeof correspondenceActions>;
+  /** The mail status the mail plugins report for each conversation URL; the rest have no unread mail. */
+  mailbox = new Map<string, MailStatus>();
+  /** GTD's clock: noon in Vancouver on 9 December 2026. */
+  now = Date.UTC(2026, 11, 9, 19);
 
   constructor(options: IWorldOptions) {
     super(options);
@@ -220,6 +234,29 @@ export class GtdWorld extends World {
     const paths = { isPerson: (path: string) => isPersonNotePath(path, 'People'), key: pathKey };
     this.people = peopleCommands(this.peopleStore, paths, () => 'person-' + randomUUID());
     this.profiles = peopleProfiles(this.peopleStore, this.people);
+    const conversations = kind === 'memory'
+      ? (this.memoryConversations ??= memoryConversationStore(id => !!this.store.get(id))).store
+      : (this.conversationCatalog = sqliteConversationStore(this.db as never)).store;
+    this.conversations = projectConversations(conversations, value => createHash('sha256').update(value).digest('hex'));
+    this.mail = correspondenceActions(this.conversations, { project: ref => ref.id,
+      verify: async url => this.mailbox.get(url) ?? { status: 'ok', unread: 0, sender: null, latestAt: null } }, () => this.now);
+  }
+  /** The vault as the conversations' source: each Project note's three conversation sections. */
+  get conversationSource() {
+    const vault = this.vault!;
+    return conversationSource(vault, async () => vault.listed === false ? null
+      : new Set((await vault.inventory(['Projects'])).notes.map(note => note.path)));
+  }
+  /** The first import of every Project's conversations, as a start runs it. */
+  importConversations(projects: { id: string; title: string; path: string | null }[]) {
+    return this.conversations.importAll(projects, this.conversationSource, AbortSignal.timeout(5000), write => {
+      if (this.conversationCatalog) this.conversationCatalog.importAll(write);
+      else this.store.transaction(() => { write(); this.memoryConversations!.markImported(); });
+    });
+  }
+  conversationJournal() {
+    return (this.catalog ? this.catalog.journal(100) as unknown as { command: string; requestId: string }[] : this.memoryConversations!.journal())
+      .filter(entry => /^(add|archive|snooze|unsnooze|conversations_observed)$/.test(entry.command));
   }
   /** Whether GTD has made its first copy of the People profiles. */
   get filled() { return this.peopleCatalog ? this.peopleCatalog.filled() : this.memoryFilled; }
@@ -320,13 +357,15 @@ export class GtdWorld extends World {
       .filter(note => isPersonNotePath(note.path, 'People')).map(note => ({ path: note.path, ...personEntry(note) })));
     const standards = this.areaCatalog?.standardsImported() ? { pending: this.areaCatalog.pendingStandards,
       delivered: this.standards.delivered, held: this.standards.held } : undefined;
-    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas, roles, standards);
+    const conversations = this.conversationCatalog?.imported() ? { pending: this.conversationCatalog.pending,
+      delivered: this.conversations.delivered, held: this.conversations.held } : undefined;
+    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas, roles, standards, conversations);
   }
   /** Run passes until nothing is marked or a pass fails. */
   async settle() {
     for (let pass = 0; pass < 5; pass++) {
       const result = await this.project();
-      if (!result.projects && !result.areas && !result.roles && !result.people && !result.standards || result.failed) return result;
+      if (!result.projects && !result.areas && !result.roles && !result.people && !result.standards && !result.conversations || result.failed) return result;
     }
     throw new Error('Projection did not settle');
   }

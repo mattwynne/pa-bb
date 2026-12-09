@@ -1,12 +1,10 @@
-import { combineCorrespondence, correspondenceLinks, correspondenceSections, snoozedLinks } from '../core/correspondence.ts';
-import type { CorrespondenceWrite } from '../core/correspondence-tools.ts';
 import type { ActionTarget } from '../core/actions.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
 import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceReceipt, noteSection, noteSaveReceipt } from '../contract.ts';
+import { noteSection, noteSaveReceipt } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 import type { PeopleSource, Profile } from '../application/people.ts';
@@ -266,60 +264,6 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
         ...inventory.folders.filter(under).map(path => ({ path, kind: 'folder' as const })),
       ].sort((a, b) => a.path.localeCompare(b.path, 'en')) } }),
     };
-  }
-
-  async readCorrespondenceSections({ source, id }: { source: string; id: string }, signal: AbortSignal) {
-    const section = correspondenceLinks.extend({ hash: noteEvidence.shape.hash });
-    const read = async (heading: string) => section.parse(
-      await vaultRpc(this.sdk, 'readSectionLinks', this.projectSection(source, id, heading), signal));
-    const active = await read(correspondenceSections.active);
-    const archived = await read(correspondenceSections.archived);
-    const legacy = await read(correspondenceSections.legacy);
-    const snoozed = snoozedLinks.extend({ hash: noteEvidence.shape.hash }).parse(await vaultRpc(this.sdk,
-      'readSectionLinks', { ...this.projectSection(source, id, correspondenceSections.snoozed), dated: true }, signal));
-    if (active.hash !== archived.hash || active.hash !== legacy.hash || active.hash !== snoozed.hash) throw new GtdError('source_unavailable');
-    return { hash: active.hash, active, archived, legacy, snoozed };
-  }
-
-  async readCorrespondenceVersion(input: { source: string; id: string }, signal: AbortSignal) {
-    const { hash, active, archived, legacy, snoozed } = await this.readCorrespondenceSections(input, signal);
-    return { hash, correspondence: combineCorrespondence(active, archived, legacy, snoozed) };
-  }
-
-  async readCorrespondence(input: { source: string; id: string }, signal: AbortSignal) {
-    return (await this.readCorrespondenceVersion(input, signal)).correspondence;
-  }
-
-  async correspondenceReceipt({ source, id, operationId }: { source: string; id: string; operationId: string }, signal: AbortSignal) {
-    const { vaultId, path } = this.projectSection(source, id, correspondenceSections.active);
-    return noteEvidence.parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId, path, operationId }, signal));
-  }
-
-  private correspondencePatch(input: CorrespondenceWrite) {
-    if ('urls' in input) {
-      const from = input.kind === 'snooze' ? [correspondenceSections.active, correspondenceSections.legacy] : [correspondenceSections.snoozed];
-      const to = input.kind === 'unsnooze' ? correspondenceSections.active : correspondenceSections.snoozed;
-      const { vaultId, path } = this.projectSection(input.source, input.id, to);
-      return { type: 'edit_dated_links' as const,
-        vaultId, path, from, to, fromDated: input.kind !== 'snooze', urls: input.urls,
-        expectedHash: input.expectedHash, operationId: input.operationId,
-        ...(input.kind !== 'unsnooze' ? { returnDate: input.returnDate } : {}),
-      };
-    }
-    const { kind, source, id, url, expectedHash, operationId } = input;
-    const heading = kind === 'archive' || input.status === 'archived' ? 'Archived conversations' : 'Active conversations';
-    const target = this.projectSection(source, id, heading);
-    const base = { vaultId: target.vaultId, path: target.path, expectedHash, operationId, url };
-    return kind === 'archive'
-      ? { ...base, type: 'move_link' as const, from: ['Active conversations', 'Correspondence'], to: heading }
-      : { ...base, type: 'add_link' as const, heading, title: input.title };
-  }
-
-  async writeCorrespondence(input: CorrespondenceWrite, signal: AbortSignal, replay = false) {
-    const { type, ...patch } = this.correspondencePatch(input);
-    const method = { add_link: 'addSectionLink', move_link: 'moveSectionLink', edit_dated_links: 'editDatedSectionLinks' }[type];
-    return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : method,
-      replay ? { ...patch, type } : patch, signal));
   }
 
   private scope(folder: string) { return [this.config.root, folder].filter(Boolean).join('/'); }

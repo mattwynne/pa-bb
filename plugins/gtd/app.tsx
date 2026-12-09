@@ -58,17 +58,19 @@ const categoryWords: Record<string, string> = {
   table_unreadable: 'a Relationships table GTD cannot read exactly', person_missing: 'a Relationships row with no People note',
   note_missing: 'a missing note', note_unreadable: 'a People note GTD cannot read',
   standard_unreadable: 'a Standard section GTD cannot read exactly',
+  section_unreadable: 'a conversation section GTD cannot read exactly', conversations_invalid: 'a conversation section with other content',
+  legacy_section: 'an old Correspondence section',
 };
 /** Why the one-time import is waiting, in the owner's words. */
 export function importWaitingMessage({ stage, reason, categories }: z.infer<typeof importWaiting>) {
   const what = stage === 'areas' ? 'Areas' : stage === 'people' ? 'People and their roles' : stage === 'profiles' ? 'People profiles'
-    : stage === 'standards' ? 'Area standards' : 'Projects';
+    : stage === 'standards' ? 'Area standards' : stage === 'correspondence' ? 'saved email conversations' : 'Projects';
   const why = reason === 'vault_incomplete' ? 'Obsidian could not list the whole vault.'
     : reason === 'unavailable' ? 'Obsidian is not available.'
     : reason === 'not_read' ? 'GTD has not read this Area note yet.'
-    : categories.length ? `Some ${stage === 'people' || stage === 'profiles' || stage === 'standards' ? 'notes' : what} need attention: ${categories.map(category => categoryWords[category] ?? category.replaceAll('_', ' ')).join(', ')}.`
+    : categories.length ? `Some ${stage === 'people' || stage === 'profiles' || stage === 'standards' || stage === 'correspondence' ? 'notes' : what} need attention: ${categories.map(category => categoryWords[category] ?? category.replaceAll('_', ' ')).join(', ')}.`
     : 'The import has not finished yet.';
-  return `GTD is waiting to ${stage === 'profiles' ? 'copy' : 'import'} your ${what} from Obsidian. ${why} Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog ${stage === 'people' || stage === 'profiles' || stage === 'standards' ? 'status' : 'check'} for the details.`;
+  return `GTD is waiting to ${stage === 'profiles' ? 'copy' : 'import'} your ${what} from Obsidian. ${why} Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog ${stage === 'projects' || stage === 'areas' ? 'check' : 'status'} for the details.`;
 }
 class ImportWaiting extends Error {}
 async function browseInventory(rpc: InventoryRpc, includeAreas: boolean, fresh: boolean) {

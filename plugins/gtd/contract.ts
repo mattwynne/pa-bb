@@ -38,21 +38,20 @@ export const projectActionInput = reference.extend({
 });
 export const noteSaveReceipt = z.object({ operationId: z.string().uuid(), outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']) }).strict();
 export const sectionSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section', 'busy']).optional() });
-export const correspondenceReceipt = sectionSaveResult;
 export const correspondenceChange = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('snooze'), returnDate }).strict(),
   z.object({ kind: z.literal('unsnooze') }).strict(),
 ]);
 export const correspondenceChangeResult = z.discriminatedUnion('state', [
-  z.object({ state: z.enum(['snoozed', 'unsnoozed', 'unchanged', 'not_saved', 'uncertain']), receipt: correspondenceReceipt.optional() }).strict(),
-  z.object({ state: z.literal('blocked'), reason: z.enum(['not_listed', 'archived', 'unread', 'mail_unavailable', 'invalid_section', 'date_due']) }).strict(),
+  z.object({ state: z.enum(['snoozed', 'unsnoozed', 'unchanged']) }).strict(),
+  z.object({ state: z.literal('blocked'),
+    reason: z.enum(['not_listed', 'archived', 'unread', 'mail_unavailable', 'full', 'date_due', 'conflict', 'import_waiting']) }).strict(),
 ]);
 export const correspondenceRefresh = z.object({
   correspondence: projectCorrespondence,
   mail: correspondenceStatus,
   returned: z.array(correspondenceLink.extend({ reason: z.enum(['date', 'unread']) })).max(linkLimit),
   snoozedMailIncomplete: z.boolean(),
-  receipt: correspondenceReceipt.optional(),
 }).strict();
 export const createProjectInput = reference.extend({ name: projectName, operationId: z.uuid() });
 export const createLocalProjectInput = reference.omit({ id: true }).extend({
@@ -142,7 +141,7 @@ export const relationshipUpdate = actionTarget.extend({
 /** A Standard is saved in GTD; Obsidian's note follows. */
 export const standardSaveResult = z.object({ operationId: z.string().uuid(), outcome: z.enum(['saved_in_gtd', 'not_saved']),
   reason: z.enum(['changed', 'invalid_section', 'import_waiting', 'no_standard']).optional() }).strict();
-export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles', 'standards']), reason: z.string().max(64),
+export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles', 'standards', 'correspondence']), reason: z.string().max(64),
   categories: z.array(z.string().max(64)).max(12) }).strict();
 const relationshipSnapshot = z.discriminatedUnion('state', [
   z.object({ state: z.literal('ready'), peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
@@ -153,22 +152,17 @@ export const correspondenceAdd = reference.extend({
   url: correspondenceLink.shape.url.regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u).describe('Exact verified provider URL. Keep it unchanged.'),
   title: correspondenceLink.shape.title.trim().regex(/^[^\x00-\x1f\x7f]+$/).describe('Email subject, or (no subject).'),
   status: z.enum(['active', 'archived']).optional(),
-  expectedHash: noteHash.optional(),
+  expectedHash: noteHash.optional().describe('The version gtd_list_correspondence returned.'),
   operationId: z.uuid(),
 });
 const savedConversationStatus = z.enum(['active', 'archived', 'snoozed']);
 const savedConversationId = z.string().regex(/^[0-9a-f]{64}$/);
-export const correspondenceFailure = z.object({
-  stage: z.enum(['project_read', 'obsidian_save']),
-  code: z.enum(['forbidden', 'not_found', 'conflict', 'invalid', 'invalid_json', 'invalid_input', 'handler_error', 'invalid_output',
-    'non_json_result', 'unknown_method', 'transport_error', 'invalid_response', 'unknown_error', 'receipt_mismatch', 'cancelled', 'source_unavailable', 'invalid_source',
-    'invalid_configuration', 'unconfigured', 'incompatible', 'cursor_expired', 'capacity', 'import_waiting']),
-});
 export const correspondenceAddResult = z.union([
   z.object({ state: z.literal('already_linked'), status: savedConversationStatus, conversationId: savedConversationId }),
-  correspondenceReceipt.extend({ state: z.literal('added'), status: savedConversationStatus, conversationId: savedConversationId }),
-  z.object({ state: z.literal('uncertain'), operationId: z.uuid(), nextAction: z.string(), failure: correspondenceFailure.optional() }),
-  correspondenceReceipt.extend({ state: z.literal('not_saved'), nextAction: z.string(), failure: correspondenceFailure.optional() }),
+  z.object({ state: z.literal('added'), operationId: z.uuid(), status: savedConversationStatus, conversationId: savedConversationId }),
+  // Inbox Zero reads a waiting import as a project that could not be read.
+  z.object({ state: z.literal('not_saved'), operationId: z.uuid(), reason: z.literal('changed').optional(), nextAction: z.string(),
+    failure: z.object({ stage: z.literal('project_read'), code: z.literal('source_unavailable') }).optional() }),
   z.object({ code: z.enum(['unsupported', 'invalid_section', 'mail_unverified']), mailStatus: z.string().optional(), nextAction: z.string() }),
 ]);
 export const archiveSearchQuery = z.string().trim().min(1).max(1500).refine(value => !value.includes('\0'));
@@ -218,7 +212,8 @@ export const rpcContract = defineRpcContract({
     input: reference.extend({ url: correspondenceAdd.shape.url, operationId: z.uuid().optional() }),
     output: z.enum(['linked', 'not_saved', 'receipt_missing', 'receipt_uncertain', 'saved_link_missing', 'unavailable']),
   },
-  readCorrespondence: { input: reference, output: projectCorrespondence },
+  // Until GTD has imported the conversations, which part of the one-time import is waiting.
+  readCorrespondence: { input: reference, output: z.union([projectCorrespondence, z.object({ waiting: importWaiting }).strict()]) },
   readCorrespondenceStatus: { input: reference, output: correspondenceStatus },
   refreshCorrespondence: { input: reference, output: correspondenceRefresh },
   changeCorrespondenceSnooze: {

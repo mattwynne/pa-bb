@@ -147,3 +147,24 @@ Feature: An existing installation upgrades itself
     And someone deletes the note of the Project "Fix the gate" in Obsidian
     When GTD starts on the new version
     Then the People import waits with the category note_missing and imports no Person or role
+
+  Scenario: The first start imports every Project's saved conversations once and writes nothing
+    Given an installation whose Project notes have saved conversations in every state
+    When GTD starts on the new version
+    Then every Project's conversations are served from GTD in their order, with their return dates
+    And GTD wrote nothing to the vault
+    When GTD starts again
+    Then no conversation import runs and the conversations are the same
+
+  Scenario Outline: A conversation section GTD cannot import exactly makes the conversation import wait
+    Given an installation whose Project notes have saved conversations in every state
+    And the note of "Paint the fence" <problem>
+    When GTD starts on the new version
+    Then the conversation import waits with the category <category>, and the panel and the agent say so
+    And GTD wrote nothing to the vault
+
+    Examples:
+      | problem                                         | category              |
+      | has a line in Active conversations that is not a link | conversations_invalid |
+      | has two Active conversations sections           | section_unreadable    |
+      | still has the old Correspondence section        | legacy_section        |

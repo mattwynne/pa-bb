@@ -53,27 +53,12 @@ test('vault selector offers discovered roots, scopes folders relative to the vau
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
-test('correspondence reads scoped landing-note links and routes saved URLs to both providers', async t => {
+test('saved conversations are read from GTD and their mail is looked up at both providers', async t => {
   const gmail = 'https://mail.google.com/mail/?authuser=person%40example.com#all/beef';
   const fastmail = 'https://app.fastmail.com/mail/Archive/S_anchor?u=1234abcd';
   const archivedMail = gmail.replace('beef', 'abba');
-  const path = 'Projects/Active/Launch.md';
   let mailReads = 0;
-  let noteChanged = false;
   const installation = new Installation({ rpc: ({ pluginId, method, input }) => {
-    if (method === 'readSectionLinks' && input.path === path) {
-      assert.equal(pluginId, 'obsidian');
-      assert.equal(input.vaultId, 'vault');
-      const lists = {
-        'Active conversations': [{ title: 'Workshop', url: gmail }],
-        'Archived conversations': [{ title: 'Earlier booking', url: archivedMail }, { title: 'Duplicate', url: gmail }],
-        'Snoozed conversations': [],
-        Correspondence: [{ title: 'Duplicate', url: gmail }, { title: 'Old booking', url: archivedMail }, { title: 'Venue', url: fastmail }],
-      };
-      const heading = input.heading as keyof typeof lists;
-      assert.ok(Object.hasOwn(lists, heading));
-      return { hash: (noteChanged && heading === 'Correspondence' ? 'b' : 'a').repeat(64), links: lists[heading], incomplete: false };
-    }
     if (pluginId === 'google-workspace') {
       mailReads++;
       assert.equal(method, 'gmailConversationStatus');
@@ -88,15 +73,18 @@ test('correspondence reads scoped landing-note links and routes saved URLs to bo
     }
   } });
   t.after(() => installation.host.harness.lifecycle.dispose());
-  const ref = { source: 'vault', id: installation.project(path) };
+  const ref = { source: 'vault', id: installation.project('Projects/Active/Launch.md', '## TODO\n\n## Active conversations\n\n' +
+    `- [Workshop](<${gmail}>)\n- [Venue](<${fastmail}>)\n\n## Archived conversations\n\n- [Earlier booking](<${archivedMail}>)\n`) };
   installation.notes.set('Areas/Workshop.md', '## TODO\n\n');
   await installation.imported();
+  // Shown from GTD, and the mail looked up live, with Obsidian offline.
+  installation.offline = true;
   const rpc = installation.host.harness.behavior.callRpc;
   await assert.rejects(rpc('readCorrespondence', { ...ref, id: 'Areas/Workshop.md' }));
   assert.deepEqual(await rpc('readCorrespondence', ref), {
-    active: { links: [{ title: 'Workshop', url: gmail }, { title: 'Venue', url: fastmail }], incomplete: false },
-    archived: { links: [{ title: 'Earlier booking', url: archivedMail }], incomplete: false },
-    snoozed: { links: [], incomplete: false },
+    active: { links: [{ title: 'Workshop', url: gmail }, { title: 'Venue', url: fastmail }] },
+    archived: { links: [{ title: 'Earlier booking', url: archivedMail }] },
+    snoozed: { links: [] },
   });
   assert.equal(mailReads, 0);
   assert.deepEqual(await rpc('readCorrespondenceStatus', ref), [
@@ -104,39 +92,28 @@ test('correspondence reads scoped landing-note links and routes saved URLs to bo
     { url: fastmail, mail: { status: 'ok', unread: 3, sender: null, latestAt: null, threadKey: 'a'.repeat(64) } },
   ]);
   assert.equal(mailReads, 2);
-  noteChanged = true;
-  await assert.rejects(rpc('readCorrespondenceStatus', ref), /Could not read correspondence/);
-  assert.equal(mailReads, 2);
 });
 
 test('Area mail filters by status and includes projects in each assigned Area', async t => {
-  const paths: string[] = [];
   const fastmail = 'https://app.fastmail.com/mail/Archive/S_area?u=1234abcd';
   const installation = new Installation({ rpc: ({ pluginId, method, input }) => {
-    if (pluginId === 'fastmail') {
-      assert.equal(method, 'fastmailConversationStatus');
-      assert.deepEqual(input, { url: fastmail });
-      return { status: 'ok', unread: 1, sender: null, latestAt: null, threadKey: 'b'.repeat(64) };
-    }
-    if (method !== 'readSectionLinks') return;
-    paths.push(input.path);
-    const active = input.path.endsWith('/Matches.md') && input.heading === 'Correspondence';
-    const archived = input.path.endsWith('/Unassigned.md') && input.heading === 'Archived conversations';
-    const snoozed = input.path.endsWith('/Unassigned.md') && input.heading === 'Snoozed conversations';
-    const links = active || archived ? [{ title: 'Area mail', url: fastmail }] : snoozed
-      ? [{ title: 'Snoozed mail', url: fastmail.replace('S_area', 'S_snoozed'), returnDate: '2026-12-01' }] : [];
-    return { hash: 'a'.repeat(64), links, incomplete: false };
+    if (pluginId !== 'fastmail') return;
+    assert.equal(method, 'fastmailConversationStatus');
+    assert.deepEqual(input, { url: fastmail });
+    return { status: 'ok', unread: 1, sender: null, latestAt: null, threadKey: 'b'.repeat(64) };
   } });
   t.after(() => installation.host.harness.lifecycle.dispose());
   installation.folders.push('Areas/Learning');
   for (const area of ['Areas/Learning.md', 'Areas/Learning/Nested.md', 'Areas/Home.md']) installation.notes.set(area, '## TODO\n\n');
-  const matches = installation.project('Projects/Active/Matches.md', '## TODO\n\n',
+  const matches = installation.project('Projects/Active/Matches.md', `## TODO\n\n## Active conversations\n\n- [Area mail](<${fastmail}>)\n`,
     { area: ['Areas/Learning/Nested.md', 'Areas/Home.md', 'Areas/Learning.md'] });
   const other = installation.project('Projects/Active/Other.md', '## TODO\n\n', { area: 'Areas/Home.md' });
   installation.project('Projects/Done/Finished.md', '## TODO\n\n', { area: 'Areas/Learning.md' });
-  const unassigned = installation.project('Projects/Active/Unassigned.md');
+  const unassigned = installation.project('Projects/Active/Unassigned.md', `## TODO\n\n## Archived conversations\n\n- [Area mail](<${fastmail}>)\n\n` +
+    `## Snoozed conversations\n\n- [Snoozed mail](<${fastmail.replace('S_area', 'S_snoozed')}> "2026-12-01")\n`);
   await installation.imported();
-  paths.length = 0;
+  // The markers come from GTD's conversations: Obsidian is not asked.
+  installation.offline = true;
   const rpc = installation.host.harness.behavior.callRpc;
   const area = { source: 'vault', areaId: 'Areas/Learning.md', status: 'active' };
   const first = await Promise.all([rpc('readAreaMailStatus', area), rpc('readAreaMailStatus', area)]);
@@ -146,140 +123,6 @@ test('Area mail filters by status and includes projects in each assigned Area', 
     { id: matches, state: 'unread' }, { id: other, state: 'clear' },
   ]);
   await assert.rejects(rpc('readAreaMailStatus', { ...area, source: 'wrong' }));
-  assert.equal(paths.filter(path => path === 'Projects/Active/Matches.md').length, 8);
-  assert.equal(paths.filter(path => path === 'Projects/Active/Other.md').length, 4);
-  assert.equal(paths.filter(path => path === 'Projects/Active/Unassigned.md').length, 4);
-  assert.equal(paths.length, 16);
-});
-
-test('agent correspondence tools page saved links, open exact URLs, and archive with checked receipts', async t => {
-  const path = 'Projects/Active/Launch.md';
-  const url = 'https://mail.google.com/mail/?authuser=person%40example.com#all/beef';
-  const workshop = { title: 'Workshop', url };
-  const unsupported = { title: 'Lookalike', url: 'https://mail.google.com.example/mail/example' };
-  let active = [workshop, unsupported, ...Array.from({ length: 9 }, (_, i) => ({ title: `Link ${i}`, url: url.replace('beef', `abc${i}`) }))];
-  const archived: typeof active = [];
-  let hash = 'a'.repeat(64);
-  let loseReceipt = true;
-  const operations: string[] = [];
-  const installation = new Installation({ rpc: (args: any) => {
-    if (args.input?.path !== path || !['readSectionLinks', 'moveSectionLink'].includes(args.method)) return;
-    assert.equal(args.pluginId, 'obsidian');
-    if (args.method === 'readSectionLinks') return { hash, incomplete: false, links: args.input.heading === 'Active conversations' ? active
-      : args.input.heading === 'Archived conversations' ? archived : [] };
-    const { operationId } = args.input;
-    assert.deepEqual(args.input, { vaultId: 'vault', path, from: ['Active conversations', 'Correspondence'], to: 'Archived conversations',
-      url, expectedHash: hash, operationId });
-    operations.push(operationId);
-    if (loseReceipt) throw new Error('private sentinel ' + url);
-    active = active.filter(link => link.url !== url);
-    archived.push(workshop);
-    hash = 'b'.repeat(64);
-    return { operationId, outcome: 'saved_locally_pending_sync' };
-  } });
-  t.after(() => installation.host.harness.lifecycle.dispose());
-  const ref = { source: 'vault', id: installation.project(path) };
-  await installation.imported();
-  const host = installation.host;
-  {
-    const run = async (name: string, input: unknown, isError?: true) => {
-      const result = await host.harness.behavior.callAgentTool('gtd_' + name, input);
-      assert.ok(typeof result !== 'string');
-      assert.equal(result.isError, isError);
-      const content = result.content[0];
-      assert.equal(content?.type, 'text');
-      return JSON.parse(content.text);
-    };
-    const page = await run('list_correspondence', ref);
-    const [first, second] = page.conversations;
-    assert.deepEqual({ title: first.title, status: first.status, provider: first.provider }, { title: 'Workshop', status: 'active', provider: 'gmail' });
-    assert.equal(page.nextOffset, 10);
-    const continuation = { ...ref, offset: page.nextOffset, version: page.version };
-    assert.equal((await run('list_correspondence', continuation)).conversations.length, 1);
-    assert.deepEqual(await run('open_correspondence', { ...ref, conversationId: first.conversationId }),
-      { title: 'Workshop', href: url, status: 'active', provider: 'gmail' });
-    assert.equal((await run('open_correspondence', { ...ref, conversationId: second.conversationId }, true)).code, 'unsupported');
-
-    const operationId = '12345678-1234-4123-8123-123456789abc';
-    const input = { ...ref, conversationId: first.conversationId, operationId };
-    const uncertain = await run('archive_correspondence', input, true);
-    assert.equal(uncertain.state, 'uncertain');
-    assert.equal(uncertain.operationId, operationId);
-    assert.deepEqual(operations, [operationId]);
-    assert.doesNotMatch(JSON.stringify(uncertain) + JSON.stringify(host.harness.inspection.logEntries), /sentinel|person%40|Launch\.md/);
-
-    loseReceipt = false;
-    const confirmed = await run('archive_correspondence', { ...input, operationId: '12345678-1234-4123-8123-123456789def' });
-    assert.equal(confirmed.state, 'archived');
-    assert.equal(confirmed.outcome, 'saved_locally_pending_sync');
-    assert.deepEqual(await run('archive_correspondence', input), { state: 'already_archived' });
-    assert.equal(operations.length, 2);
-    assert.equal((await run('list_correspondence', continuation, true)).code, 'changed');
-    const filtered = await run('list_correspondence', { ...ref, status: 'archived' });
-    assert.deepEqual(filtered.conversations, [{ ...first, status: 'archived' }]);
-  }
-});
-test('adding correspondence verifies the provider and files an exact link once under the requested status', async t => {
-  const path = 'Projects/Active/Launch.md';
-  const gmail = 'https://mail.google.com/mail/?authuser=person%40example.com#all/beef';
-  const fastmail = 'https://app.fastmail.com/mail/Archive/S_anchor?u=1234abcd';
-  const badAccount = gmail.replace('person', 'other');
-  let hash = 'a'.repeat(64);
-  const sections = new Map<string, { title: string; url: string }[]>();
-  const verified: string[] = [];
-  const writes: Array<{ heading: string; url: string }> = [];
-  const installation = new Installation({ rpc: (args: any) => {
-    if (args.method === 'gmailConversationStatus' || args.method === 'fastmailConversationStatus') {
-      const { url } = args.input;
-      assert.equal(args.pluginId, url === fastmail ? 'fastmail' : 'google-workspace');
-      verified.push(url);
-      return url === badAccount ? { status: 'account_missing' } : { status: 'ok', unread: 0, sender: null, latestAt: null };
-    }
-    if (args.input?.path !== path || !['readSectionLinks', 'addSectionLink'].includes(args.method)) return;
-    assert.equal(args.pluginId, 'obsidian');
-    assert.equal(args.input.vaultId, 'vault');
-    const { heading, title, url, operationId } = args.input;
-    const links = sections.get(heading) ?? [];
-    if (args.method === 'readSectionLinks') return { hash, links, incomplete: false };
-    assert.equal(args.method, 'addSectionLink');
-    assert.equal(args.input.expectedHash, hash);
-    writes.push({ heading, url });
-    sections.set(heading, [...links, { title, url }]);
-    hash = (writes.length === 1 ? 'b' : 'c').repeat(64);
-    return { operationId, outcome: 'saved_locally_pending_sync' };
-  } });
-  t.after(() => installation.host.harness.lifecycle.dispose());
-  const ref = { source: 'vault', id: installation.project(path) };
-  await installation.imported();
-  const host = installation.host;
-  {
-    const add = async (url: string, index: number, status?: 'active' | 'archived', isError?: true) => {
-      const operationId = `12345678-1234-4123-8123-123456789ab${index}`;
-      const result = await host.harness.behavior.callAgentTool('gtd_add_correspondence', { ...ref, url, title: 'Re: [Launch] *plan*', status, operationId });
-      assert.ok(typeof result !== 'string');
-      assert.equal(result.isError, isError);
-      const content = result.content[0];
-      assert.equal(content?.type, 'text');
-      return JSON.parse(content.text);
-    };
-    const rejected = await add(badAccount, 1, undefined, true);
-    assert.equal(rejected.code, 'mail_unverified');
-    assert.equal(rejected.mailStatus, 'account_missing');
-    assert.equal((await add('https://mail.google.com.example/mail/Inbox/', 2, undefined, true)).code, 'unsupported');
-    assert.equal(writes.length, 0);
-    const active = await add(gmail, 3);
-    assert.equal(active.state, 'added');
-    assert.equal(active.status, 'active');
-    assert.deepEqual(await add(gmail, 4, 'archived'), { state: 'already_linked', status: 'active', conversationId: active.conversationId });
-    const archived = await add(fastmail, 5, 'archived');
-    assert.equal(archived.state, 'added');
-    assert.equal(archived.status, 'archived');
-    assert.deepEqual(verified, [badAccount, gmail, fastmail]);
-    assert.deepEqual(writes, [{ heading: 'Active conversations', url: gmail }, { heading: 'Archived conversations', url: fastmail }]);
-    const listing = await host.harness.behavior.callRpc('readCorrespondence', ref);
-    assert.deepEqual(listing, { active: { links: sections.get('Active conversations'), incomplete: false },
-      archived: { links: sections.get('Archived conversations'), incomplete: false }, snoozed: { links: [], incomplete: false } });
-  }
 });
 
 test('action conversion creates in the owning Area before removing the versioned action', async () => {
@@ -365,96 +208,6 @@ test('action conversion creates in the owning Area before removing the versioned
   }
 });
 
-test('snooze and refresh share agent and UI rules and persist both wake conditions', async t => {
-  const path = 'Projects/Active/Launch.md';
-  const url = 'https://mail.google.com/mail/?authuser=example%40example.com#all/beef';
-  const dueUrl = url.replace('beef', 'face');
-  const workshop = { title: 'Workshop', url };
-  const due = { title: 'Follow-up', url: dueUrl, returnDate: '2026-11-26' };
-  const active = 'Active conversations', snoozed = 'Snoozed conversations';
-  const sections = new Map<string, (typeof workshop & { returnDate?: string })[]>([[active, [workshop]], [snoozed, [due]]]);
-  let hash = 'a'.repeat(64);
-  let now = Date.parse('2026-11-26T06:59:59Z'); // Still November 25 in Vancouver.
-  let unread = 1, mailReads = 0, saves = 0, loseReceipt = false;
-  const installation = new Installation({ clock: () => now,
-    rpc: (args: any) => {
-      if (args.method === 'gmailConversationStatus') {
-        mailReads++;
-        return args.input.url === dueUrl || unread < 0 ? { status: 'unavailable' }
-          : { status: 'ok', unread, sender: null, latestAt: null };
-      }
-      if (args.input?.path !== path || !['readSectionLinks', 'editDatedSectionLinks'].includes(args.method)) return;
-      assert.equal(args.pluginId, 'obsidian');
-      if (args.method === 'readSectionLinks') {
-        assert.equal(!!args.input.dated, args.input.heading === snoozed);
-        return { hash, incomplete: false, links: sections.get(args.input.heading) ?? [] };
-      }
-      assert.equal(args.method, 'editDatedSectionLinks');
-      const { from, to, urls, returnDate, expectedHash, operationId } = args.input;
-      assert.equal(expectedHash, hash);
-      if (loseReceipt) throw new Error('private sentinel ' + url);
-      for (const heading of from) sections.set(heading, (sections.get(heading) ?? []).filter(link => !urls.includes(link.url)));
-      const moved = [workshop, due].filter(link => urls.includes(link.url))
-        .map(({ title, url }) => ({ title, url, ...(returnDate && { returnDate }) }));
-      sections.set(to, [...(sections.get(to) ?? []), ...moved]);
-      saves++;
-      hash = saves.toString(16).padStart(64, '0');
-      return { operationId, outcome: 'saved_locally_pending_sync' };
-    },
-  });
-  t.after(() => installation.host.harness.lifecycle.dispose());
-  const ref = { source: 'vault', id: installation.project(path) };
-  await installation.imported();
-  const host = installation.host;
-  {
-    const rpc = host.harness.behavior.callRpc;
-    const agent = async (name: string, input: unknown) => {
-      const result = await host.harness.behavior.callAgentTool('gtd_' + name, input);
-      assert.ok(typeof result !== 'string' && result.content[0]?.type === 'text');
-      return JSON.parse(result.content[0].text);
-    };
-    const { conversations: [row] } = await agent('list_correspondence', { ...ref, status: 'active' });
-    const target = { ...ref, conversationId: row.conversationId };
-    const snooze = (returnDate: string) => agent('snooze_correspondence', { ...target, returnDate, operationId: randomUUID() });
-    assert.equal(mailReads, 0);
-    assert.deepEqual(await snooze('2026-11-25'), { state: 'blocked', reason: 'date_due' });
-    assert.deepEqual(await snooze('2026-11-27'), { state: 'blocked', reason: 'unread' });
-    unread = -1;
-    assert.deepEqual(await snooze('2026-11-27'), { state: 'blocked', reason: 'mail_unavailable' });
-    assert.equal(saves, 0);
-    unread = 0;
-    assert.equal((await snooze('2026-11-27')).state, 'snoozed');
-    const beforeList = mailReads;
-    const listed = await agent('list_correspondence', { ...ref, status: 'snoozed' });
-    assert.deepEqual(listed.conversations.map((item: { returnDate: string }) => item.returnDate), ['2026-11-26', '2026-11-27']);
-    assert.equal(mailReads, beforeList);
-    assert.equal((await rpc('changeCorrespondenceSnooze', { ...ref, url, operationId: randomUUID(),
-      change: { kind: 'snooze', returnDate: '2026-11-29' } }) as { state: string }).state, 'snoozed');
-    const beforeMidnight = await agent('refresh_correspondence', ref);
-    assert.deepEqual(beforeMidnight.returned, []);
-    assert.equal(beforeMidnight.snoozedMailIncomplete, true);
-    assert.deepEqual(beforeMidnight.active, []);
-    now += 1000;
-    unread = 2;
-    loseReceipt = true;
-    const uncertain = await agent('refresh_correspondence', ref);
-    assert.equal(uncertain.receipt.outcome, 'uncertain');
-    assert.deepEqual(uncertain.returned, []);
-    assert.match(uncertain.nextAction, /receipt/);
-    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /sentinel|example%40|Launch\.md/);
-    loseReceipt = false;
-    const refreshed = await rpc('refreshCorrespondence', ref) as { returned: { reason: string }[]; mail: { mail: { unread?: number } }[] };
-    assert.deepEqual(refreshed.returned.map(row => row.reason), ['date', 'unread']);
-    assert.deepEqual(refreshed.mail.map(row => row.mail.unread), [undefined, 2]);
-    assert.equal(saves, 3);
-    unread = 0;
-    assert.deepEqual((await agent('refresh_correspondence', ref)).returned, []);
-    assert.equal((await snooze('2026-11-29')).state, 'snoozed');
-    assert.equal((await agent('unsnooze_correspondence', { ...target, operationId: randomUUID() })).state, 'unsnoozed');
-    assert.equal((await agent('list_correspondence', { ...ref, status: 'snoozed' })).conversations.length, 0);
-  }
-});
-
 test('a saved vault stays configured when Obsidian is unavailable at a later startup', async () => {
   const discovered = { vaults: [{ id: 'one', root: 'Life', name: 'Life' }], incomplete: false };
   const first = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Life' }, sdk: { plugins: { callRpc: async (args: any) => {
@@ -484,70 +237,3 @@ test('a saved vault stays configured when Obsidian is unavailable at a later sta
   } finally { await restarted.harness.lifecycle.dispose(); }
 });
 
-test('Review correspondence preserves the save boundary and reads only the exact project receipt', async t => {
-  const path = 'Projects/Active/Launch.md';
-  const url = 'https://app.fastmail.com/mail/Archive/T_example.M_example?u=1234abcd';
-  let operationId = randomUUID();
-  const hash = 'a'.repeat(64);
-  const title = 'Synthetic correspondence';
-  const missing = 'SYNTHETIC-PRIVATE-REPLY';
-  let receipt: 'not_saved' | 'uncertain' | 'saved_locally_pending_sync' | null = null;
-  let receiptHash = hash;
-  let linked = false;
-  let saves = 0;
-  let writeCheckBusy = false;
-  const installation = new Installation({ rpc: (args: any) => {
-    if (args.method === 'fastmailConversationStatus') {
-      assert.deepEqual(args.input, { url });
-      return { status: 'ok', unread: 0, sender: null, latestAt: null };
-    }
-    // The import's own note reads carry no operation ID; the vault answers them.
-    if (args.input?.path !== path || args.method === 'noteEvidence' && !args.input.operationId ||
-        !['readSectionLinks', 'noteEvidence', 'addSectionLink'].includes(args.method)) return;
-    assert.equal(args.pluginId, 'obsidian');
-    assert.equal(args.input.vaultId, 'vault');
-    if (args.method === 'readSectionLinks') return {
-      hash, incomplete: false, links: linked && args.input.heading === 'Active conversations' ? [{ title, url }] : [],
-    };
-    assert.equal(args.input.operationId, operationId);
-    if (args.method === 'noteEvidence') return { hash: receiptHash, properties: { private: missing }, receipt };
-    assert.equal(args.method, 'addSectionLink');
-    assert.equal(args.input.expectedHash, hash);
-    saves++;
-    if (writeCheckBusy) return { operationId, outcome: 'not_saved', reason: 'busy' };
-    throw new experimental_PluginRpcCallError({ code: 'transport_error', message: missing });
-  } });
-  t.after(() => installation.host.harness.lifecycle.dispose());
-  const reference = { source: 'vault', id: installation.project(path) };
-  await installation.imported();
-  const host = installation.host;
-  {
-    const rpc = host.harness.behavior.callRpc;
-    const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inbox-zero' } };
-    const result = await rpc('addCorrespondence', { ...reference, url, title, operationId }, caller);
-    assert.deepEqual(result, { state: 'uncertain', operationId, failure: { stage: 'obsidian_save', code: 'transport_error' },
-      nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' });
-    const inspect = () => rpc('inspectReviewCorrespondence', { ...reference, url, operationId }, caller);
-    await assert.rejects(rpc('inspectReviewCorrespondence', { ...reference, url, operationId }), /Use Inbox Zero/);
-    assert.equal(await inspect(), 'receipt_missing');
-    receipt = 'uncertain';
-    assert.equal(await inspect(), 'receipt_uncertain');
-    receipt = 'saved_locally_pending_sync';
-    assert.equal(await inspect(), 'saved_link_missing');
-    receipt = 'not_saved';
-    assert.equal(await inspect(), 'not_saved');
-    receiptHash = 'b'.repeat(64);
-    assert.equal(await inspect(), 'unavailable');
-    linked = true;
-    assert.equal(await inspect(), 'linked');
-    assert.equal(saves, 1);
-    linked = false;
-    writeCheckBusy = true;
-    operationId = randomUUID();
-    assert.deepEqual(await rpc('addCorrespondence', { ...reference, url, title, operationId }, caller), {
-      state: 'not_saved', operationId, outcome: 'not_saved', reason: 'busy',
-      nextAction: 'The iCloud mirror was busy before Obsidian started the save. Check the project again once the mirror is available.',
-    });
-    assert.doesNotMatch(JSON.stringify([result, host.harness.inspection.logEntries]), /SYNTHETIC-PRIVATE-REPLY|T_example/);
-  }
-});

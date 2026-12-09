@@ -2,6 +2,8 @@ import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { AreaState } from '../application/areas.ts';
+import { ConversationsUnreadable, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
+import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
@@ -48,10 +50,46 @@ export type RoleProjectionItem = { ownerId: string; generation: string; path: st
 
 /** An Area whose Standard the note does not show yet: GTD's Standard and the section as GTD last wrote or read it. */
 export type StandardProjectionItem = { areaId: string; generation: string; path: string; text: string; baseline: string; revision: number };
+/** A Project whose conversations the note does not show yet: GTD's list and the list as GTD last wrote or read it. */
+export type ConversationProjectionItem = { projectId: string; generation: string; path: string; conversations: Conversation[];
+  baseline: Conversation[]; revision: number };
 /** A Person whose People note does not yet declare their ID. */
 export type PersonProjectionItem = { personId: string; path: string };
 
 type Scan = Awaited<ReturnType<ProjectVault['inventory']>>;
+const conversationStates = Object.keys(correspondenceSections) as ConversationState[];
+/**
+ * The three conversation sections of a Project note, read exactly, with the note's version and the conversations they
+ * hold (`null` when a section holds anything else). `null` when there is no note.
+ */
+export async function readConversations(vault: Pick<ProjectVault, 'checkedSection'>, path: string, signal: AbortSignal) {
+  const read = await Promise.all(conversationStates.map(state => vault.checkedSection(path, correspondenceSections[state], signal)));
+  if (read.some(section => !section)) return null;
+  // The sections must come from one version of the note.
+  if (read.some(section => section!.hash !== read[0]!.hash)) throw new ProjectionHold('unavailable');
+  const entries = read.map((section, i) => sectionEntries(section!.text, conversationStates[i] === 'snoozed'));
+  const conversations = entries.every(Boolean) ? entries.flatMap((rows, i) =>
+    rows!.map(({ line: _line, ...row }): Conversation => ({ ...row, state: conversationStates[i]! }))) : null;
+  const unique = conversations && new Set(conversations.map(row => row.url)).size === conversations.length;
+  return { hash: read[0]!.hash, texts: read.map(section => section!.text), conversations: unique ? conversations : null };
+}
+/** The Project notes' conversation sections as the source GTD imports and takes in conversations from. */
+export const conversationSource = (vault: Pick<ProjectVault, 'checkedSection'>, listNotes: ConversationSource['listNotes']): ConversationSource => ({
+  async read(path, signal, legacy) {
+    try {
+      const [read, old] = await Promise.all([readConversations(vault, path, signal),
+        legacy ? vault.checkedSection(path, 'Correspondence', signal) : undefined]);
+      if (!read) return null;
+      // The import waits for a note that still has the old Correspondence section.
+      if (old?.text.trim()) throw new ConversationsUnreadable('legacy_section');
+      if (!read.conversations) throw new ConversationsUnreadable('conversations_invalid');
+      return { conversations: read.conversations, version: read.hash };
+    } catch (error) {
+      throw error instanceof ProjectionHold && error.reason === 'section_unreadable' ? new ConversationsUnreadable(error.reason) : error;
+    }
+  },
+  listNotes,
+});
 export class ProjectionHold extends Error { constructor(readonly reason: string) { super(reason); } }
 const statusNames: Record<ProjectState['status'], string[]> = {
   active: ['active'], deferred: ['deferred'], someday: ['someday'], done: ['done', 'completed'],
@@ -85,31 +123,59 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }, { check, areas: projectAreas, roles: projectRoles, people: projectPeople, standards: projectStandards });
+  }, { check, areas: projectAreas, roles: projectRoles, people: projectPeople, standards: projectStandards,
+    conversations: projectConversations });
 
   /**
    * Write each pending Standard to its Area note's Standard section, and nothing else in the note. A section that is
    * neither what GTD last wrote or read nor what it would write now was edited in Obsidian: it waits, and is left alone.
    */
-  async function projectStandards(items: StandardProjectionItem[], signal: AbortSignal) {
-    const out: ({ id: string; written: string; version: string | null; changed: number } | { id: string; failure: string })[] = [];
+  function projectStandards(items: StandardProjectionItem[], signal: AbortSignal) {
+    return eachHeld(items, item => item.areaId, signal, async item => {
+      const current = await vault.checkedSection(item.path, 'Standard', signal);
+      if (!current) throw new ProjectionHold('note_missing');
+      const section = standardText(current.text);
+      if (section === item.text) return { written: section, version: current.hash, changed: 0 };
+      if (section !== item.baseline) throw new ProjectionHold('standard_edited');
+      await vault.writeSection(item.path, 'Standard', item.text, current.hash, signal);
+      return { written: item.text, version: null, changed: 1 };
+    });
+  }
+  /** Write each item's sections under its owner's hold. A hold says why the note waits. */
+  async function eachHeld<T extends { generation: string; revision: number }, W>(items: T[], id: (item: T) => string, signal: AbortSignal,
+    write: (item: T) => Promise<{ written: W; version: string | null; changed: number }>) {
+    const out: SectionResult<W>[] = [];
     for (const item of items) {
       if (signal.aborted) break;
-      try {
-        out.push({ id: item.areaId, ...await owners.hold(item.generation, async () => {
-          const current = await vault.checkedSection(item.path, 'Standard', signal);
-          if (!current) throw new ProjectionHold('note_missing');
-          const section = standardText(current.text);
-          if (section === item.text) return { written: section, version: current.hash, changed: 0 };
-          if (section !== item.baseline) throw new ProjectionHold('standard_edited');
-          await vault.writeSection(item.path, 'Standard', item.text, current.hash, signal);
-          return { written: item.text, version: null, changed: 1 };
-        }) });
-      } catch (error) {
-        out.push({ id: item.areaId, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
-      }
+      try { out.push({ id: id(item), revision: item.revision, ...await owners.hold(item.generation, () => write(item)) }); }
+      catch (error) { out.push({ id: id(item), failure: error instanceof ProjectionHold ? error.reason : 'unavailable' }); }
     }
     return out;
+  }
+
+  /**
+   * Write each pending list to the Project note's conversation sections, and nothing else in the note. A section is
+   * written only while it shows what GTD last wrote or read; otherwise the sections wait and are left alone.
+   */
+  function projectConversations(items: ConversationProjectionItem[], signal: AbortSignal) {
+    return eachHeld(items, item => item.projectId, signal, async item => {
+      const note = await readConversations(vault, item.path, signal);
+      if (!note) throw new ProjectionHold('note_missing');
+      if (!note.conversations) throw new ProjectionHold('conversations_invalid');
+      const [found, wanted, base] = [note.conversations, item.conversations, item.baseline].map(list => sections(list).map(rows => JSON.stringify(rows)));
+      if (found.some((section, i) => section !== wanted[i] && section !== base[i])) throw new ProjectionHold('conversations_edited');
+      const writes = conversationStates.filter((_, i) => found[i] !== wanted[i]);
+      const moved = conversationStates.flatMap((state, i) => sectionEntries(note.texts[i]!, state === 'snoozed') ?? []);
+      for (const [n, state] of writes.entries()) {
+        const i = conversationStates.indexOf(state), heading = correspondenceSections[state];
+        // After the first write the note has a new version: the section must still be as read.
+        const current = n === 0 ? { hash: note.hash, text: note.texts[i]! } : await vault.checkedSection(item.path, heading, signal);
+        if (!current || current.text !== note.texts[i]) throw new ProjectionHold('unavailable');
+        await vault.writeSection(item.path, heading, renderSection(current.text,
+          item.conversations.filter(row => row.state === state), state === 'snoozed', moved), current.hash, signal);
+      }
+      return { written: item.conversations, version: writes.length ? null : note.hash, changed: writes.length };
+    });
   }
 
   /**
@@ -358,8 +424,12 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
 }
 
 type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
-export type StandardMarks = { pending(limit: number): StandardProjectionItem[];
-  delivered(id: string, revision: number, written: string, version: string | null): void; held(id: string, reason: string): void };
+type SectionResult<W> = { id: string; revision: number; written: W; version: string | null; changed: number } | { id: string; failure: string };
+/** A group of sections GTD writes: what is pending, and marks for what the note shows now or why it waits. */
+type SectionMarks<W, I> = { pending(limit: number): I[]; delivered(id: string, revision: number, written: W, version: string | null): void;
+  held(id: string, reason: string): void };
+export type ConversationMarks = SectionMarks<Conversation[], ConversationProjectionItem>;
+export type StandardMarks = SectionMarks<string, StandardProjectionItem>;
 export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projected(ownerId: string, revision: number, baseline: string): void;
   failed(ownerId: string, reason: string): void;
   /** The Person a People note path names, so a link to a renamed note still counts as theirs. */
@@ -372,7 +442,7 @@ export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projecte
  */
 export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'projected' | 'failed' | 'markFiled'>,
   project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks, roleMarks?: RoleMarks,
-  standardMarks?: StandardMarks) {
+  standardMarks?: StandardMarks, conversationMarks?: ConversationMarks) {
   const areaItems = areaMarks?.pending(limit) ?? [];
   const areaReasons = new Set<string>();
   let areasFailed = 0, areasChanged = 0;
@@ -425,22 +495,25 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       failed++;
     }
   }
-  // Each Standard is written to its note's Standard section. A held Standard holds only that section.
-  const standardItems = standardMarks?.pending(limit) ?? [];
-  for (const result of standardItems.length ? await project.standards(standardItems, signal) : []) {
+  const mark = <W>(marks: SectionMarks<W, unknown>, results: SectionResult<W>[]) => { for (const result of results) {
     if ('written' in result) {
-      standardMarks!.delivered(result.id, standardItems.find(row => row.areaId === result.id)!.revision, result.written, result.version);
+      marks.delivered(result.id, result.revision, result.written, result.version);
       changed += result.changed;
     } else {
-      standardMarks!.held(result.id, result.failure);
+      marks.held(result.id, result.failure);
       reasons.add(result.failure);
       failed++;
     }
-  }
+  } };
+  // Each Standard, and each Project's conversations, are written to their sections. A hold holds only those sections.
+  const standardItems = standardMarks?.pending(limit) ?? [], conversationItems = conversationMarks?.pending(limit) ?? [];
+  if (standardItems.length) mark(standardMarks!, await project.standards(standardItems, signal));
+  if (conversationItems.length) mark(conversationMarks!, await project.conversations(conversationItems, signal));
   return { areas: areaItems.length, projects: results.length, roles: roleItems.length, people: peopleItems.length,
-    standards: standardItems.length, changed: changed + areasChanged, failed: failed + areasFailed, reasons: [...reasons].sort(),
-    more: (items.length === limit || areaItems.length === limit || roleItems.length === limit || peopleItems.length === limit ||
-      standardItems.length === limit) && failed + areasFailed === 0 };
+    standards: standardItems.length, conversations: conversationItems.length, changed: changed + areasChanged,
+    failed: failed + areasFailed, reasons: [...reasons].sort(),
+    more: [items, areaItems, roleItems, peopleItems, standardItems, conversationItems].some(rows => rows.length === limit) &&
+      failed + areasFailed === 0 };
 }
 
 const moveReply = z.object({ outcome: z.string() });

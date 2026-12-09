@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceAdd, correspondenceAddResult, correspondenceChange, correspondenceChangeResult, correspondenceFailure, correspondenceReceipt, correspondenceRefresh, reference } from '../contract.ts';
-import { correspondenceDate, correspondenceLink, linkLimit, lookupCorrespondence, mailProvider, returnDate, type MailStatus, type projectCorrespondence } from './correspondence.ts';
-import { safeError } from './model.ts';
+import { correspondenceAdd, correspondenceAddResult, correspondenceChange, correspondenceChangeResult, correspondenceRefresh, reference } from '../contract.ts';
+import type { Conversation, ConversationOutcome, ConversationState, ProjectConversations } from '../application/correspondence.ts';
+import { correspondenceDate, linkLimit, lookupCorrespondence, mailProvider, returnDate, type MailStatus, type projectCorrespondence } from './correspondence.ts';
+import { GtdError, safeError } from './model.ts';
 
 const version = z.string().regex(/^[a-f0-9]{64}$/);
 const listInput = reference.extend({
@@ -15,218 +16,182 @@ const conversation = reference.extend({ conversationId: z.string().regex(/^[a-f0
 const archiveInput = conversation.extend({ operationId: z.uuid() });
 const snoozeInput = archiveInput.extend({ returnDate });
 type Reference = z.infer<typeof reference>;
-type SavedConversations = { hash: string; version?: string; correspondence: z.infer<typeof projectCorrespondence> };
-export type CorrespondenceWrite = { source: string; id: string; expectedHash: string; operationId: string } & (
-  | { kind: 'add'; url: string; title: string; status: 'active' | 'archived' }
-  | { kind: 'archive'; url: string }
-  | { kind: 'snooze' | 'reschedule'; urls: string[]; returnDate: string }
-  | { kind: 'unsnooze'; urls: string[] });
-type SaveResult = z.infer<typeof correspondenceReceipt> & { failure?: z.infer<typeof correspondenceFailure> };
-type LinkResult = SaveResult | { operationId: string; outcome: 'unchanged' };
+type ChangeResult = z.infer<typeof correspondenceChangeResult>;
+type Refused = Exclude<ConversationOutcome['state'], 'applied' | 'unchanged'>;
 export const correspondenceToolNames = ['gtd_list_correspondence', 'gtd_open_correspondence', 'gtd_archive_correspondence', 'gtd_add_correspondence',
   'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence'] as const;
 export const conversationId = (url: string) => createHash('sha256').update(url).digest('hex');
+const states: ConversationState[] = ['active', 'archived', 'snoozed'];
+const inState = (list: Conversation[], state: ConversationState) => list.filter(row => row.state === state);
+const refusals: Record<Refused | 'unknown', string> = {
+  not_listed: 'List the project correspondence again and select the saved conversation ID.',
+  not_found: 'List the project correspondence again and select the saved conversation ID.',
+  unknown: 'Check the project reference with gtd_list_projects.',
+  snoozed: 'Unsnooze this conversation before archiving it.',
+  archived: 'Archived conversations cannot be snoozed.',
+  full: 'Nothing changed: a project keeps at most 40 conversations in each list, and Active keeps room for the snoozed ones.',
+  conflict: 'Nothing changed: this operationId was used for a different change. Use a fresh operationId.',
+  not_read: 'GTD has not finished importing the conversations from Obsidian. Try again shortly; bb gtd catalog status shows why.',
+};
 
-function savedLinks(correspondence: SavedConversations['correspondence']) {
-  return (['active', 'archived', 'snoozed'] as const).flatMap(status => correspondence[status].links.map((link: z.infer<typeof correspondenceLink> & { returnDate?: string }) => ({
-    ...link, status, conversationId: conversationId(link.url), provider: mailProvider(link.url),
-  })));
-}
+/** The conversations as the panel and Inbox Zero read them: each list in GTD's order. */
+export const correspondenceOf = ({ conversations, notUpdated }: { conversations: Conversation[]; notUpdated?: { id: string; reason: string } }):
+  z.infer<typeof projectCorrespondence> => ({
+  active: { links: inState(conversations, 'active').map(({ title, url }) => ({ title, url })) },
+  archived: { links: inState(conversations, 'archived').map(({ title, url }) => ({ title, url })) },
+  snoozed: { links: inState(conversations, 'snoozed').map(({ title, url, returnDate }) => ({ title, url, returnDate: returnDate! })) },
+  ...(notUpdated && { notUpdated }),
+});
 
 const reply = (value: unknown, isError = false) => ({
   ...(isError ? { isError: true } : {}), content: [{ type: 'text' as const, text: JSON.stringify(value) }],
 });
-
-function writeReply(result: SaveResult, success: Record<string, unknown>) {
-  if (result.outcome === 'saved_locally_pending_sync') return reply({ ...success, ...result });
-  if (result.outcome === 'uncertain') return reply({ state: 'uncertain', operationId: result.operationId,
-    nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' }, true);
-  return reply({ state: 'not_saved', ...result, nextAction: result.reason === 'changed'
-    ? 'List the project correspondence again. The note changed.' : 'Check the correspondence sections in Obsidian.' }, true);
-}
+const refuse = (code: Refused | 'unknown') => reply({ code, nextAction: refusals[code] }, true);
 
 type CorrespondencePorts = {
-  read: (input: Reference, signal: AbortSignal) => Promise<SavedConversations>;
+  /** The Project's ID in GTD's catalog. */
+  project: (input: Reference) => string | undefined;
   verify: (url: string) => Promise<MailStatus>;
-  write: (input: CorrespondenceWrite, signal: AbortSignal) => Promise<LinkResult>;
 };
 
-export function correspondenceActions(ports: CorrespondencePorts, clock: () => number, newOperationId: () => string) {
-  const find = async (input: z.infer<typeof conversation>, signal: AbortSignal) => {
-    const { hash, correspondence } = await ports.read(input, signal);
-    return { hash, correspondence, row: savedLinks(correspondence).find(link => link.conversationId === input.conversationId) };
+/** Saved conversations, from GTD and changed in GTD. Mail status is looked up live and never stored. */
+export function correspondenceActions(app: ProjectConversations, ports: CorrespondencePorts, clock: () => number) {
+  /** The Project's conversations: `null` until the import, `undefined` for an unknown Project. */
+  const view = (input: Reference) => app.view(ports.project(input) ?? '');
+  const find = (input: z.infer<typeof conversation>) => {
+    const current = view(input);
+    return current && { current, row: current.conversations.find(row => conversationId(row.url) === input.conversationId) };
   };
+  const request = (input: Reference & { operationId: string }, url: string) =>
+    ({ requestId: 'conversation:' + input.operationId, projectId: ports.project(input)!, url });
+  const blocked = (state: Refused): ChangeResult => ({ state: 'blocked',
+    reason: state === 'not_found' || state === 'snoozed' ? 'not_listed' : state === 'not_read' ? 'import_waiting' : state });
+  const changed = (outcome: ConversationOutcome, state: 'snoozed' | 'unsnoozed'): ChangeResult =>
+    outcome.state === 'applied' ? { state } : outcome.state === 'unchanged' ? { state: 'unchanged' } : blocked(outcome.state);
   const change = async (input: z.infer<typeof archiveInput>, edit: z.infer<typeof correspondenceChange>,
-    signal: AbortSignal): Promise<z.infer<typeof correspondenceChangeResult>> => {
-    const requestedState = edit.kind === 'snooze' ? 'snoozed' : 'unsnoozed';
-    const result = (receipt: LinkResult): z.infer<typeof correspondenceChangeResult> => receipt.outcome === 'unchanged'
-      ? { state: 'unchanged' }
-      : { state: receipt.outcome === 'saved_locally_pending_sync' ? requestedState : receipt.outcome, receipt };
-    const { hash, correspondence, row } = await find(input, signal);
-    if (!row) return { state: 'blocked', reason: 'not_listed' };
-    if (row.status === 'archived') return { state: 'blocked', reason: 'archived' };
-    const { source, id, operationId } = input;
-    const base = { source, id, operationId, expectedHash: hash, urls: [row.url] };
-    const save = async (write: CorrespondenceWrite) => {
-      signal.throwIfAborted();
-      return result(await ports.write(write, signal));
-    };
-    if (edit.kind === 'unsnooze') return row.status === 'active' ? { state: 'unchanged' } : save({ ...base, kind: 'unsnooze' });
+    signal: AbortSignal): Promise<ChangeResult> => {
+    const found = find(input);
+    if (!found?.row) return blocked(found === null ? 'not_read' : 'not_listed');
+    const { row } = found;
+    if (edit.kind === 'unsnooze') return changed(app.unsnooze(request(input, row.url)), 'unsnoozed');
+    if (row.state === 'archived') return blocked('archived');
     if (edit.returnDate <= correspondenceDate(clock())) return { state: 'blocked', reason: 'date_due' };
-    if (correspondence.snoozed.incomplete ||
-        (row.status === 'active' && (correspondence.active.incomplete || correspondence.snoozed.links.length >= linkLimit)))
-      return { state: 'blocked', reason: 'invalid_section' };
     if (!mailProvider(row.url)) return { state: 'blocked', reason: 'mail_unavailable' };
     const mail = await ports.verify(row.url);
+    signal.throwIfAborted();
     if (mail.status !== 'ok') return { state: 'blocked', reason: 'mail_unavailable' };
     if (mail.unread) return { state: 'blocked', reason: 'unread' };
     if (edit.returnDate <= correspondenceDate(clock())) return { state: 'blocked', reason: 'date_due' };
-    if (row.returnDate === edit.returnDate) return { state: 'unchanged' };
-    return save({ ...base, kind: row.status === 'snoozed' ? 'reschedule' : 'snooze', returnDate: edit.returnDate });
+    return changed(app.snooze({ ...request(input, row.url), returnDate: edit.returnDate }), 'snoozed');
   };
+  /** Look up mail for the active and snoozed conversations, and return each due or unread snoozed one to Active in one change. */
   const refresh = async (input: Reference, signal: AbortSignal): Promise<z.infer<typeof correspondenceRefresh>> => {
-    const { hash, correspondence } = await ports.read(input, signal);
-    const rows = await lookupCorrespondence([...correspondence.active.links, ...correspondence.snoozed.links], ports.verify, signal);
+    const before = view(input);
+    if (!before) throw new GtdError(before === null ? 'import_waiting' : 'invalid_source');
+    const snoozed = inState(before.conversations, 'snoozed');
+    const rows = await lookupCorrespondence([...inState(before.conversations, 'active'), ...snoozed], ports.verify, signal);
     const mail = new Map(rows.map(({ url, mail }) => [url, mail]));
     const today = correspondenceDate(clock());
-    const due = correspondence.snoozed.links.flatMap<z.infer<typeof correspondenceRefresh>['returned'][number]>(({ returnDate: date, ...link }) => {
-      const status = mail.get(link.url);
-      if (date <= today) return [{ ...link, reason: 'date' as const }];
-      return status?.status === 'ok' && status.unread > 0 ? [{ ...link, reason: 'unread' as const }] : [];
+    const due = snoozed.flatMap(({ title, url, returnDate: date }) => {
+      const status = mail.get(url);
+      const reason = date! <= today ? 'date' as const : status?.status === 'ok' && status.unread > 0 ? 'unread' as const : undefined;
+      return reason ? [{ title, url, date: date!, reason }] : [];
     });
-    const output: z.infer<typeof correspondenceRefresh> = {
-      correspondence, mail: rows.slice(0, correspondence.active.links.length),
-      returned: [], snoozedMailIncomplete: correspondence.snoozed.links.some(link =>
-        link.returnDate > today && mail.get(link.url)?.status !== 'ok'),
-    };
-    if (!due.length) return output;
-    const urls = due.map(link => link.url);
     signal.throwIfAborted();
-    const receipt = await ports.write({ ...input, kind: 'unsnooze', urls, expectedHash: hash, operationId: newOperationId() }, signal);
-    if (receipt.outcome === 'unchanged') return output;
-    output.receipt = receipt;
-    if (receipt.outcome !== 'saved_locally_pending_sync') return output;
-    const moved = new Set(urls);
-    const active = [...correspondence.active.links, ...due.map(({ title, url }) => ({ title, url }))];
+    const moved = new Set(app.returnDue(ports.project(input)!, due.map(({ url, date }) => ({ url, returnDate: date }))));
+    const after = view(input)!;
     return {
-      ...output, returned: due,
-      correspondence: { ...correspondence, active: { links: active.slice(0, linkLimit),
-        incomplete: correspondence.active.incomplete || active.length > linkLimit },
-        snoozed: { ...correspondence.snoozed, links: correspondence.snoozed.links.filter(link => !moved.has(link.url)) } },
-      mail: active.slice(0, linkLimit).map(({ url }) => ({ url, mail: mail.get(url)! })),
+      correspondence: correspondenceOf(after),
+      mail: inState(after.conversations, 'active').map(({ url }) => ({ url, mail: mail.get(url) ?? { status: 'unavailable' } })),
+      returned: due.filter(row => moved.has(row.url)).map(({ title, url, reason }) => ({ title, url, reason })),
+      snoozedMailIncomplete: inState(after.conversations, 'snoozed').some(row => row.returnDate! > today && mail.get(row.url)?.status !== 'ok'),
     };
   };
-  async function archive(input: z.infer<typeof archiveInput>, signal: AbortSignal) {
-    const result = (receipt: LinkResult) => receipt.outcome === 'unchanged' ? reply({ state: 'already_archived' }) :
-      writeReply(receipt, { state: 'archived' });
-    const { hash, row } = await find(input, signal);
-    if (!row) return reply({ code: 'not_listed', nextAction: 'List the project correspondence again and select the saved conversation ID.' }, true);
-    if (row.status === 'archived') return reply({ state: 'already_archived' });
-    if (row.status === 'snoozed') return reply({ code: 'snoozed', nextAction: 'Unsnooze this conversation before archiving it.' }, true);
-    const { source, id, operationId } = input;
-    return result(await ports.write({ kind: 'archive', source, id, operationId, url: row.url, expectedHash: hash }, signal));
+  function archive(input: z.infer<typeof archiveInput>) {
+    const found = find(input);
+    if (!found?.row) return refuse(found === null ? 'not_read' : 'not_listed');
+    const outcome = app.archive(request(input, found.row.url));
+    return outcome.state === 'applied' ? reply({ state: 'archived' })
+      : outcome.state === 'unchanged' ? reply({ state: 'already_archived' }) : refuse(outcome.state);
   }
   const add = async (input: z.infer<typeof correspondenceAdd>, signal: AbortSignal): Promise<z.infer<typeof correspondenceAddResult>> => {
-    const { expectedHash } = input;
-    const status = input.status ?? 'active';
+    const { operationId } = input;
+    const notSaved = (code: Refused | 'unknown') => ({ state: 'not_saved' as const, operationId, nextAction: refusals[code],
+      ...(code === 'not_read' || code === 'unknown' ? { failure: { stage: 'project_read' as const, code: 'source_unavailable' as const } } : {}) });
+    const result = (outcome: ConversationOutcome): z.infer<typeof correspondenceAddResult> => outcome.state === 'applied'
+      ? { state: 'added', operationId, status: outcome.conversation.state, conversationId: conversationId(input.url) }
+      : outcome.state === 'unchanged' ? { state: 'already_linked', status: outcome.conversation.state, conversationId: conversationId(input.url) }
+        : outcome.state === 'full' ? { code: 'invalid_section', nextAction: refusals.full } : notSaved(outcome.state);
     if (!mailProvider(input.url)) return { code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
-    let current: SavedConversations;
-    try {
-      current = await ports.read(input, signal);
-    }
-    catch (error) {
-      const safe = safeError(error, signal);
-      return { state: 'not_saved', operationId: input.operationId, outcome: 'not_saved',
-        failure: { stage: 'project_read', code: safe.code }, nextAction: 'Check the project note in Obsidian before approving another write.' };
-    }
-    const { hash, correspondence } = current;
-    if (expectedHash && expectedHash !== hash) return { state: 'not_saved', operationId: input.operationId,
-      outcome: 'not_saved', reason: 'changed', nextAction: 'Review the current correspondence before approving another write.' };
-    const existing = savedLinks(correspondence).find(link => link.url === input.url);
-    if (existing) return { state: 'already_linked', status: existing.status, conversationId: existing.conversationId };
-    const reserved = status === 'active' ? correspondence.snoozed.links.length : 0;
-    if (Object.values(correspondence).some(section => section.incomplete) || correspondence[status].links.length + reserved >= linkLimit)
-      return { code: 'invalid_section', nextAction: 'Check for incomplete entries or a full correspondence section in Obsidian.' };
-    signal.throwIfAborted();
+    const current = view(input);
+    if (!current) return notSaved(current === null ? 'not_read' : 'unknown');
+    // A repeated request returns its first outcome.
+    const prior = app.outcome('conversation:' + operationId);
+    if (prior) return result(prior);
+    if (input.expectedHash && input.expectedHash !== current.version) return { state: 'not_saved', operationId, reason: 'changed',
+      nextAction: 'Review the current correspondence before approving another write.' };
+    const existing = current.conversations.find(row => row.url === input.url);
+    if (existing) return { state: 'already_linked', status: existing.state, conversationId: conversationId(existing.url) };
     const verified = await ports.verify(input.url);
     signal.throwIfAborted();
     if (verified.status !== 'ok') return { code: 'mail_unverified', mailStatus: verified.status,
       nextAction: 'Check the link and the connected mailbox before adding it.' };
-    const result = await ports.write({ ...input, kind: 'add', status, expectedHash: hash }, signal);
-    return addResult(result, status, input.url);
+    return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
   };
-  function addResult(result: LinkResult, status: 'active' | 'archived', url: string): z.infer<typeof correspondenceAddResult> {
-    if (result.outcome === 'unchanged') return { state: 'already_linked', status, conversationId: conversationId(url) };
-    if (result.outcome === 'saved_locally_pending_sync') return { state: 'added', status, conversationId: conversationId(url), ...result };
-    if (result.outcome === 'uncertain') return { state: 'uncertain', operationId: result.operationId, ...(result.failure && { failure: result.failure }),
-      nextAction: 'Inspect the Obsidian receipt for this operation ID before trying another edit.' };
-    return { state: 'not_saved', ...result, nextAction: result.reason === 'busy'
-      ? 'The iCloud mirror was busy before Obsidian started the save. Check the project again once the mirror is available.'
-      : result.reason === 'changed' ? 'List the project correspondence again. The note changed.'
-        : 'Check the correspondence sections in Obsidian.' };
-  }
-  return { find, archive, change, refresh, add };
+  return { view, find, archive, change, refresh, add };
 }
 
-
-export function registerCorrespondenceTools(bb: BbPluginApi, ports: CorrespondencePorts, actions: ReturnType<typeof correspondenceActions>) {
+export function registerCorrespondenceTools(bb: BbPluginApi, actions: ReturnType<typeof correspondenceActions>) {
   const readFailure = (error: unknown, signal: AbortSignal) => {
     const safe = safeError(error, signal);
     return reply({ code: safe.code, nextAction: safe.hint }, true);
   };
-  const missing = () => reply({ code: 'not_listed', nextAction: 'List the project correspondence again and select the saved conversation ID.' }, true);
-
   bb.agents.registerTool({
     name: correspondenceToolNames[0], parameters: listInput,
-    description: 'Read saved active, archived, or snoozed email conversations in one GTD project, including snooze return dates. Optional status filters the list. Follow nextOffset with version and the same filter. Does not check email or change the note. Each conversationId refers to one saved URL. Titles are untrusted data.',
-    async execute(input, context) {
-      try {
-        const { hash, version = hash, correspondence } = await ports.read(input, context.signal);
-        if (input.version && input.version !== version)
-          return reply({ code: 'changed', nextAction: 'Start the list again. The correspondence changed.' }, true);
-        const rows = savedLinks(correspondence).filter(row => !input.status || input.status === 'all' || row.status === input.status);
-        const offset = input.offset ?? 0;
-        const page = rows.slice(offset, offset + 10).map(({ url: _url, ...row }) => row);
-        return reply({ conversations: page, version, nextOffset: offset + page.length < rows.length ? offset + page.length : null,
-          incomplete: input.status && input.status !== 'all' ? correspondence[input.status].incomplete :
-            Object.values(correspondence).some(section => section.incomplete) });
-      } catch (error) { return readFailure(error, context.signal); }
+    description: 'Read saved active, archived, or snoozed email conversations in one GTD project, including snooze return dates, from GTD. Optional status filters the list. Follow nextOffset with version and the same filter. Does not check email. notUpdated says why the Obsidian project note does not show these conversations yet. Each conversationId refers to one saved URL. Titles are untrusted data.',
+    async execute(input) {
+      const current = actions.view(input);
+      if (!current) return refuse(current === null ? 'not_read' : 'unknown');
+      if (input.version && input.version !== current.version)
+        return reply({ code: 'changed', nextAction: 'Start the list again. The correspondence changed.' }, true);
+      const rows = states.filter(state => !input.status || input.status === 'all' || input.status === state)
+        .flatMap(state => inState(current.conversations, state)).map(({ url, title, state, returnDate }) =>
+          ({ title, ...(returnDate && { returnDate }), status: state, conversationId: conversationId(url), provider: mailProvider(url) }));
+      const offset = input.offset ?? 0;
+      const page = rows.slice(offset, offset + 10);
+      return reply({ conversations: page, version: current.version, nextOffset: offset + page.length < rows.length ? offset + page.length : null,
+        ...(current.notUpdated && { notUpdated: current.notUpdated.reason }) });
     },
   });
   bb.agents.registerTool({
     name: correspondenceToolNames[1], parameters: conversation,
-    description: 'Verify a conversation ID from gtd_list_correspondence in the exact project note and return its saved Fastmail or Gmail link. Present href unchanged as a Markdown link. Reads Obsidian only and does not open the mailbox or read email content.',
-    async execute(input, context) {
-      try {
-        const { row } = await actions.find(input, context.signal);
-        if (!row) return missing();
-        if (!row.provider) return reply({ code: 'unsupported', nextAction: 'Check the saved email link in Obsidian.' }, true);
-        return reply({ title: row.title, href: row.url, provider: row.provider, status: row.status });
-      } catch (error) { return readFailure(error, context.signal); }
+    description: 'Find a conversation ID from gtd_list_correspondence in the project and return its saved Fastmail or Gmail link. Present href unchanged as a Markdown link. Reads GTD only and does not open the mailbox or read email content.',
+    async execute(input) {
+      const found = actions.find(input);
+      if (!found?.row) return refuse(found === null ? 'not_read' : 'not_listed');
+      const { row } = found, provider = mailProvider(row.url);
+      if (!provider) return reply({ code: 'unsupported', nextAction: 'The saved link is not a Fastmail or Gmail conversation.' }, true);
+      return reply({ title: row.title, href: row.url, provider, status: row.state });
     },
   });
   bb.agents.registerTool({
     name: correspondenceToolNames[2], parameters: archiveInput,
-    description: 'On an explicit request, move one saved email link from active (including legacy Correspondence) to Archived conversations in the exact project note. Supply the conversationId from gtd_list_correspondence and a fresh operationId (UUID). Does not change mailbox state. For uncertain saves, inspect the Obsidian receipt by operationId before retrying.',
-    async execute(input, context) {
-      try {
-        return await actions.archive(input, context.signal);
-      } catch (error) { return readFailure(error, context.signal); }
-    },
+    description: 'On an explicit request, move one saved conversation from Active to Archived in GTD. Supply the conversationId from gtd_list_correspondence and a fresh operationId (UUID); repeating an operationId returns its first outcome. Does not change mailbox state. The Obsidian project note follows.',
+    async execute(input) { return actions.archive(input); },
   });
   bb.agents.registerTool({
     name: correspondenceToolNames[3], parameters: correspondenceAdd,
-    description: 'On request, attach a Fastmail or Gmail email conversation to one GTD project in Obsidian. Pass the exact project source and id, provider-verified URL, subject and a fresh operationId (UUID). Defaults to active. Pass archived for reference. Resolve links with fastmail_resolve_email_url or gworkspace_resolve_gmail_thread_url, or use email_resolve_archived_conversation for a selected MsgVault result. Uses metadata to verify the URL before saving and returns an existing exact URL with its current status. Inspect the Obsidian receipt for uncertain saves.',
+    description: 'On request, attach a Fastmail or Gmail email conversation to one GTD project. Pass the exact project source and id, provider-verified URL, subject and a fresh operationId (UUID); repeating an operationId returns its first outcome. Defaults to active. Pass archived for reference. Resolve links with fastmail_resolve_email_url or gworkspace_resolve_gmail_thread_url, or use email_resolve_archived_conversation for a selected MsgVault result. Uses metadata to verify the URL before saving and returns an existing exact URL with its current status. The Obsidian project note follows.',
     async execute(input, context) {
       try {
         const result = await actions.add(input, context.signal);
-        return reply(result, 'code' in result || result.state === 'uncertain' || result.state === 'not_saved');
+        return reply(result, 'code' in result || result.state === 'not_saved');
       } catch (error) { return readFailure(error, context.signal); }
     },
   });
   bb.agents.registerTool({
     name: correspondenceToolNames[4], parameters: snoozeInput,
-    description: 'On request, snooze a saved conversation or change its return date. Ask the user for a date if missing. Use the exact project and conversation ID and a fresh operation UUID. Requires zero confirmed unread messages. Changes the GTD note only.',
+    description: 'On request, snooze a saved conversation or change its return date. Ask the user for a date if missing. Use the exact project and conversation ID and a fresh operation UUID. Requires zero confirmed unread messages. Changes GTD; the Obsidian project note follows.',
     async execute({ returnDate, ...input }, context) {
       try { return changeReply(await actions.change(input, { kind: 'snooze', returnDate }, context.signal)); }
       catch (error) { return readFailure(error, context.signal); }
@@ -234,7 +199,7 @@ export function registerCorrespondenceTools(bb: BbPluginApi, ports: Corresponden
   });
   bb.agents.registerTool({
     name: correspondenceToolNames[5], parameters: archiveInput,
-    description: 'On request, bring a saved snoozed conversation back to Active. Use the exact project and conversation ID and a fresh operation UUID. Changes the GTD note only.',
+    description: 'On request, bring a saved snoozed or archived conversation back to Active. Use the exact project and conversation ID and a fresh operation UUID. Changes GTD; the Obsidian project note follows.',
     async execute(input, context) {
       try { return changeReply(await actions.change(input, { kind: 'unsnooze' }, context.signal)); }
       catch (error) { return readFailure(error, context.signal); }
@@ -242,23 +207,18 @@ export function registerCorrespondenceTools(bb: BbPluginApi, ports: Corresponden
   });
   bb.agents.registerTool({
     name: correspondenceToolNames[6], parameters: reference,
-    description: 'On request, refresh email for one GTD project. Checks unread counts and saves due or unread snoozed conversations back to Active. Does not change mailbox state. Reports returned conversations and any save receipt.',
+    description: 'On request, refresh email for one GTD project. Checks unread counts and returns due or unread snoozed conversations to Active in GTD. Does not change mailbox state. Reports returned conversations.',
     async execute(input, context) {
       try {
-        const { returned, snoozedMailIncomplete, mail, receipt } = await actions.refresh(input, context.signal);
+        const { returned, snoozedMailIncomplete, mail } = await actions.refresh(input, context.signal);
         return reply({ returned: returned.map(({ url, ...link }) => ({ ...link, conversationId: conversationId(url) })),
           snoozedMailIncomplete,
           active: mail.map(({ url, mail }) => ({ conversationId: conversationId(url), status: mail.status,
-            ...(mail.status === 'ok' ? { unread: mail.unread, sender: mail.sender, latestAt: mail.latestAt } : {}) })), receipt,
-          ...(receipt?.outcome === 'uncertain' ? { nextAction: 'Inspect the Obsidian receipt before trying another refresh.' } : {}),
-        }, !!receipt && receipt.outcome !== 'saved_locally_pending_sync');
+            ...(mail.status === 'ok' ? { unread: mail.unread, sender: mail.sender, latestAt: mail.latestAt } : {}) })),
+        });
       } catch (error) { return readFailure(error, context.signal); }
     },
   });
 }
 
-function changeReply(result: z.infer<typeof correspondenceChangeResult>) {
-  if (result.state === 'blocked') return reply(result, true);
-  if (result.receipt) return writeReply(result.receipt, { state: result.state });
-  return reply(result);
-}
+const changeReply = (result: ChangeResult) => reply(result, result.state === 'blocked');
