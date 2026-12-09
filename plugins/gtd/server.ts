@@ -2484,7 +2484,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
           const signal = context.signal ?? AbortSignal.timeout(120_000);
           const result = await withOwnershipTransition(() => production.importStandalone((selected, signal) =>
             new ObsidianBackend(bb.sdk, { vaultId: selected.source, root: selected.root, folder: selected.projectsFolder,
-              areasFolder: selected.areasFolder }).readProjects(signal), signal, options.revision));
+              areasFolder: selected.areasFolder }).readProjects(signal), changes.retainHistoricalMoves, signal, options.revision));
           return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
         },
       }),

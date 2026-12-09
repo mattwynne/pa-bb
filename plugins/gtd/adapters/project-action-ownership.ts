@@ -1014,12 +1014,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         if (!proof || proof.vaultId !== row.source || proof.path !== from || proof.destination !== to ||
             operationId && proof.operationId !== operationId || proof.kind !== 'note' || proof.expectedHash !== row.baseline.hash)
           throw new Hold('receipt');
-        if (catalog.companion) {
-          const folder = await readOrigin(from.slice(0, -3), folderOperationId);
-          if (!folder || folder.vaultId !== row.source || folder.path !== from.slice(0, -3) ||
-              folder.destination !== to.slice(0, -3) || folder.kind !== 'folder' ||
-              folderOperationId && folder.operationId !== folderOperationId) throw new Hold('receipt');
-        }
+        const folder = catalog.companion ? await readOrigin(from.slice(0, -3), folderOperationId) : null;
+        if (catalog.companion && (!folder || folder.vaultId !== row.source || folder.path !== from.slice(0, -3) ||
+            folder.destination !== to.slice(0, -3) || folder.kind !== 'folder' ||
+            folderOperationId && folder.operationId !== folderOperationId)) throw new Hold('receipt');
         if (evidence.folders.has(pathKey(to.slice(0, -3))) !== catalog.companion) throw new Hold('binding');
         await checkMoveAccess(row, to, signal);
         const verified = await checkMoveTodo(row, to, signal);
@@ -1028,6 +1026,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         if (!vacant(last, from) || last.folders.has(pathKey(to.slice(0, -3))) !== catalog.companion ||
             digest(registry.generation(row.generation)) !== digest(row)) throw new Hold('revision_changed');
         await scope(row);
+        if (digest(await readOrigin(from, proof.operationId)) !== digest(proof) ||
+            folder && digest(await readOrigin(folder.path, folder.operationId)) !== digest(folder)) throw new Hold('receipt');
         signal.throwIfAborted();
         return db.transaction(() => {
           if (hasActionProjection(current(row), row.baseline.actions) || pending(row.generation) ||
@@ -1051,7 +1051,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
 
   async function importStandalone(readProjects: (selected: Selected, signal: AbortSignal) => Promise<ProjectSnapshot>,
-    signal: AbortSignal, revision?: string) {
+    retainHistory: (scope: Selected) => void, signal: AbortSignal, revision?: string) {
     if (!standalone) throw new Hold('unavailable');
     const installed = standalone.catalog();
     if (installed) return installed.revision === revision
@@ -1096,12 +1096,16 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       }
       if (digest(await selection()) !== digest(selected)) throw new Hold('revision_changed');
       signal.throwIfAborted();
-      standalone.importCatalog(selected, review, () => candidates.map(({ project, checked, row }) => {
-        if (legacyEvidence(checked.binding).held) throw new Hold('legacy_pending');
-        const { generation } = row ?? activate(checked);
-        return { project: { ...project, id: bindingId(checked.binding) }, generation, path: project.id,
-          companion: lastInventory.folders.has(pathKey(project.id.slice(0, -3))) };
-      }));
+      standalone.importCatalog(selected, review, () => {
+        const imported = candidates.map(({ project, checked, row }) => {
+          if (legacyEvidence(checked.binding).held) throw new Hold('legacy_pending');
+          const { generation } = row ?? activate(checked);
+          return { project: { ...project, id: bindingId(checked.binding) }, generation, path: project.id,
+            companion: lastInventory.folders.has(pathKey(project.id.slice(0, -3))) };
+        });
+        retainHistory(selected);
+        return imported;
+      });
       return { state: 'imported' as const, revision: review, projects: candidates.length };
     } catch (error) {
       const category = reason(error);

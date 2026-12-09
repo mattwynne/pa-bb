@@ -122,7 +122,7 @@ export class FilesystemVault {
 
   async movePath(input: PathMove, revision: number, run: (before: () => Promise<void>) => Promise<unknown>, signal?: AbortSignal,
     checkedTree?: () => Promise<string>): Promise<PathMoveReceipt> {
-    const { vaultId, path, destination, operationId, expectedHash, expectedTree, kind } = input;
+    const { vaultId, path, destination, operationId, expectedHash, expectedTree, kind, captureGtdOrigin } = input;
     const folder = kind === 'folder';
     (folder ? validateRelativePath : validateNotePath)(destination);
     if (path === destination || (folder && (destination.startsWith(path + '/') || path.startsWith(destination + '/')))) throw new VaultError('invalid_path');
@@ -132,6 +132,7 @@ export class FilesystemVault {
         { mirrorId: vaultId, path, revision, ...(folder ? { directory: true as const } : {}) },
         async (root, { check, begin, dispatch, committed, rootIdentity }) => {
           const source = await this.files.entry(root, path);
+          const beforeMoveVersion = captureGtdOrigin ? await this.files.moveEntryVersion(root, path) : undefined;
           const base = {
             kind: 'move' as const, mirrorId: vaultId, path, destination, operationId,
             hash: expectedHash ?? digest(''), root: rootIdentity, inode: fileIdentity(source ?? rootIdentity),
@@ -163,7 +164,10 @@ export class FilesystemVault {
           await this.files.syncParent(root, destination);
           await check();
           if (!await this.moved(root, { ...base, outcome: 'uncertain' })) throw new VaultError('uncertain');
-          return { ...base, outcome: 'moved_locally_pending_sync' };
+          const gtdMoveVersion = captureGtdOrigin ? await this.files.moveEntryVersion(root, destination) : undefined;
+          if (captureGtdOrigin && (!beforeMoveVersion || !gtdMoveVersion || beforeMoveVersion === gtdMoveVersion || !await this.moved(root, { ...base, outcome: 'uncertain' }) ||
+              gtdMoveVersion !== await this.files.moveEntryVersion(root, destination))) throw new VaultError('uncertain');
+          return { ...base, outcome: 'moved_locally_pending_sync', ...(gtdMoveVersion && { gtdMoveVersion }) };
         }, signal);
       return { ...endpoints, outcome: row.outcome };
     } catch (error) {
@@ -172,6 +176,22 @@ export class FilesystemVault {
       if (['conflict', 'invalid_path', 'cancelled'].includes(error.category)) return { ...endpoints, outcome: 'not_moved' };
       throw error;
     }
+  }
+
+  async gtdMoveOrigin(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {
+    localExpectedHash: string;
+  }) | null> {
+    return this.ledger.run(async () => {
+      const entry = this.ledger.get(operationId);
+      const row = entry?.row;
+      if (!entry || row?.kind !== 'move' || row.mirrorId !== vaultId || row.outcome !== 'moved_locally_pending_sync' ||
+          !row.gtdMoveVersion || this.ledger.laterMoveTouches(row, entry.sequence)) return null;
+      const root = await this.directory(vaultId, revision);
+      if (!identity(row.root, await this.files.rootIdentity(root)) || !await this.moved(root, row) ||
+          row.gtdMoveVersion !== await this.files.moveEntryVersion(root, row.destination)) return null;
+      this.assertSelected(vaultId, revision);
+      return { vaultId, path: row.path, destination: row.destination, operationId, outcome: row.outcome, localExpectedHash: row.hash };
+    });
   }
 
   async moveReceipt(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {

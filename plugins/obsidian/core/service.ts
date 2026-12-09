@@ -1109,6 +1109,13 @@ export class Obsidian {
     return result;
   }
 
+  async gtdMoveOrigin(vaultId: string, operationId: string) {
+    const { revision } = await this.source(vaultId);
+    const receipt = await this.files.gtdMoveOrigin?.(vaultId, revision, operationId) ?? null;
+    this.check(vaultId, revision);
+    return receipt;
+  }
+
   async moveReceipt(input: { vaultId: string; operationId: string; includeLocalExpectedHash?: true }) {
     const { revision } = await this.source(input.vaultId);
     const receipt = await this.files.moveReceipt?.(input.vaultId, revision, input.operationId) ?? null;

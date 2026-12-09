@@ -60,7 +60,7 @@ const rpc = async (plugin, method, input = null) => {
   const file = join(root, 'rpc-' + randomUUID() + '.json');
   await writeFile(file, JSON.stringify(input));
   const result = await command('plugin', 'rpc', 'call', plugin, method, '--input-file', file, '--json');
-  return result.result ?? result;
+  return result && Object.hasOwn(result, 'result') ? result.result : result;
 };
 const present = file => access(file).then(() => true, () => false);
 async function until(read, accept = Boolean, duration = 30_000) {
@@ -170,6 +170,16 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
   await startDaemon();
   const linked = await agent('gtd_link_thread', { project: { source, id: path } });
+  const prepareStatus = async (id, status) => {
+    const plan = await inbox('inboxZeroPrepareStatus', { source, id, status, expectedHash: hash(await fileText(id)) });
+    assert.equal(plan.state, 'prepared', JSON.stringify(plan));
+    return plan.planId;
+  };
+  const historicalPlan = await prepareStatus(path, 'done');
+  assert.equal((await inbox('inboxZeroApplyStatus', { planId: historicalPlan })).state, 'links_verified');
+  const historicalReopen = await prepareStatus(donePath, 'active');
+  assert.equal((await inbox('inboxZeroApplyStatus', { planId: historicalReopen })).state, 'links_verified');
+  const neverApplied = await prepareStatus(path, 'done');
   const originalInventory = await projectList();
   const originalTasks = await rpc('gtd', 'readNoteActions', legacyTarget);
   await stop('daemon');
@@ -202,12 +212,24 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   assert.deepEqual(await rpc('gtd', 'readThreadLinks', { threadIds: [linked.threadId] }),
     { [linked.threadId]: { project: stableRef } });
 
+  const fenced = await inbox('inboxZeroApplyStatus', { planId: neverApplied });
+  assert.equal(fenced.ok, false, JSON.stringify(fenced));
+  assert.equal(await pathExists(path), true);
+  assert.equal(await pathExists(donePath), false);
+  assert.equal(await rpc('obsidian', 'moveReceipt', { vaultId: source, operationId: neverApplied }), null);
   await cli('plugin', 'remove', 'obsidian', '--json');
   await stop('server');
   delete env.PA_GTD_STANDALONE_REHEARSAL;
   await startServer();
   await startDaemon();
   assert.ok(!(await command('plugin', 'list', '--json')).plugins.some(plugin => plugin.id === 'obsidian'));
+  assert.deepEqual(await inbox('inboxZeroCheckStatus', { planId: historicalPlan }), { state: 'links_verified', destination: donePath });
+  const historicalCheck = (await agent('gtd_check_project_change', { planId: historicalPlan, finishLinks: true })).value;
+  assert.equal(historicalCheck.state, 'links_verified');
+  assert.equal(historicalCheck.operationId, historicalPlan);
+  assert.equal(historicalCheck.destination, donePath);
+  assert.equal(await status(), 'active');
+
   assert.equal((await agent('gtd_list_projects', { status: 'active' })).value.projects[0].id, id);
   const legacyLink = await agent('gtd_resolve_detail_link', legacyTarget);
   assert.equal(base + legacyLink.value.href, url(id));
@@ -348,7 +370,7 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   assert.doesNotMatch(logs, /synthetic private|Send the updated plan/);
   const evidence = { stockBB: (await cli('--version')).trim(), upgradedFrom: priorBuild, generatedProjects: 4,
     taskIds: oldIds, projectId: id, receipt: pending.deliveries[0].planId,
-    oldBookmark: 'resolved', threadAssociation: 'preserved', widths: [1280, 390],
+    oldBookmark: 'resolved', threadAssociation: 'preserved', historicalStatusReceipt: historicalPlan, widths: [1280, 390],
     renderedTaskControls: ['add', 'edit', 'in progress', 'complete'],
     standaloneRestart: 'verified', lateDoneReceipt: 'Active', manualStatus: 'Done once', saveGate: 'pending then applied' };
   await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n');
@@ -365,5 +387,5 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   await browser?.close();
   await stop('daemon');
   await stop('server');
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 }

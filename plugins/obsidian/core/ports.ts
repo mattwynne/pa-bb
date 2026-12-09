@@ -53,7 +53,7 @@ export type DesktopLinkOperation =
 export type DesktopLinkResult = { kind: 'start' } | { kind: Exclude<DesktopLinkOperation['kind'], 'start'>; value: unknown };
 export type InventoryInput = { vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; tags?: boolean; text?: string };
 export type Inventory = { notes: { path: string; properties: Record<string, unknown>; malformed: boolean; tags?: string[]; match?: { line: number; text: string } }[]; folders: string[]; incomplete: boolean };
-export type PathMove = { vaultId: string; path: string; destination: string; operationId: string; expectedHash?: string; expectedTree?: string; kind: 'note' | 'folder' };
+export type PathMove = { vaultId: string; path: string; destination: string; operationId: string; expectedHash?: string; expectedTree?: string; kind: 'note' | 'folder'; captureGtdOrigin?: true };
 export type PathMoveReceipt = Pick<PathMove, 'vaultId' | 'path' | 'destination' | 'operationId'> & {
   outcome: 'moved_locally_pending_sync' | 'not_moved' | 'uncertain';
 };
@@ -98,6 +98,7 @@ export interface VaultFiles {
     savedRevision?: string;
   }>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
+  gtdMoveOrigin?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & { localExpectedHash: string }) | null>;
   moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {
     localExpectedHash?: string; localExpectedTree?: string;
   }) | null>;

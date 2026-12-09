@@ -46,6 +46,9 @@ returned revision with `bb gtd standalone import --revision <revision>`.
 A changed revision holds import. Repeating the applied revision returns the
 recorded result. SQLite retains the Plan 033 task rows and mutation outcomes,
 and associates each imported path and task generation with the stable Project ID.
+It also retains settled legacy move outcomes from the exact imported scope.
+Agents and Inbox Zero can read the original outcome by plan ID after restart
+or after Obsidian disconnects. Pre-import plans remain fenced from dispatch.
 The catalog reopens from its committed import on restart.
 
 After import, the existing BB panels and agent tools read the same SQLite
@@ -64,9 +67,15 @@ Obsidian records the explicit origin and notifies GTD. GTD rechecks the live
 receipt, exact imported identity, source and destination, and any competing
 work before it enters the normal status command. Use
 `gtd_accept_obsidian_project_move` with the exact operation IDs to check an
-unsettled notification. A file-explorer move, sync observation, or an
-unmarked tool move has no verified user origin in this iteration. GTD holds
-that observation for inspection.
+unsettled notification. The provider checks for later recorded moves touching
+either endpoint and requires the same destination file version it captured at
+the explicit move. A file-explorer move, sync observation, or an unmarked
+tool move has no verified user origin in this iteration. GTD holds that
+observation for inspection. An external round trip of the landing note
+invalidates the old proof when the local filesystem reports the changed
+file version. The rehearsal covers direct renames of the landing note.
+There is no event-history guarantee for arbitrary external vault changes or
+filesystems that cannot supply a usable move witness.
 
 Inbox Zero can resolve a previously recorded Project path to the imported ID.
 A save-gated approval waits for its confirmed Obsidian save even while the task
@@ -77,7 +86,9 @@ locally while the adapter has work to deliver.
 
 - Stock BB 0.50.1 upgraded a generated copy with four Projects covering Active,
   Deferred, Someday and Done. It preserved the existing task IDs, BB bookmark,
-  linked thread and earlier applied request. After removing the Obsidian peer,
+  linked thread, earlier applied request and historical move receipt. The
+  prior Done receipt stayed readable after a later reopen and after Obsidian
+  removal. An unapplied pre-import plan stayed fenced. With Obsidian removed,
   it exercised Project lists, Project detail, Next Actions, task add/edit and
   completion, and Done/reopen through the rendered panels and actual BB agent
   tools. The rendered checks ran at 1280 and 390 pixels and exercised keyboard
@@ -90,8 +101,11 @@ locally while the adapter has work to deliver.
   produced one status command.
 - A separate managed Obsidian Desktop test used checked note and companion
   moves, a delayed Done receipt, and actual Inbox Zero review execution with
-  synthetic mail. The approval used an old Project path, waited for its
-  original save operation, then archived once after the save was confirmed.
+  synthetic mail. It also withheld the explicit move notification across a
+  recorded and a filesystem round trip. The old physical receipt still
+  matched the same note and bytes. GTD held the superseded intent. The
+  approval used an old Project path, waited for its original save operation,
+  then archived once after the save was confirmed.
 
 Run the stock rehearsal from `plugins/gtd` with the plugin dependencies
 installed and `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` pointing to stock BB

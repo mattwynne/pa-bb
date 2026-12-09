@@ -125,7 +125,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     CREATE INDEX IF NOT EXISTS gtd_explicit_move_path ON gtd_explicit_moves(vault_id, path);`);
     return movesDb;
   };
-  async function moveFromTool(input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'> & { gtdStatusChange?: true },
+  async function moveFromTool(input: Omit<Parameters<Obsidian['movePath']>[0], 'kind' | 'captureGtdOrigin'> & { gtdStatusChange?: true },
     kind: ExplicitMove['kind'], signal: AbortSignal) {
     const { gtdStatusChange, ...move } = input;
     if (!gtdStatusChange) return service.movePath({ ...move, kind }, signal);
@@ -137,7 +137,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       if (db.prepare('SELECT 1 FROM gtd_explicit_moves WHERE operation_id = ?').get(operationId) ||
           await service.moveReceipt({ vaultId: move.vaultId, operationId }))
         throw new VaultError('operation_reused');
-      const result = await service.movePath({ ...move, operationId, kind }, signal);
+      const result = await service.movePath({ ...move, operationId, kind, captureGtdOrigin: true }, signal);
       if (result.outcome === 'moved_locally_pending_sync') {
         const proof: ExplicitMove = { ...move, operationId, kind };
         db.prepare('INSERT INTO gtd_explicit_moves VALUES (?, ?, ?, ?)').run(operationId, move.vaultId, move.path, JSON.stringify(proof));
@@ -411,16 +411,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     gtdExplicitMove({ vaultId, path, operationId }, context) {
       gtdOnly(context);
       return evidence(async () => {
-        const rows = explicitMoves().prepare<[string, string, string | null], { proof: string }>(
-          'SELECT proof FROM gtd_explicit_moves WHERE vault_id = ? AND path = ? AND operation_id = coalesce(?, operation_id) ORDER BY rowid DESC LIMIT 2'
-        ).all(vaultId, path, operationId ?? null);
-        // Multiple possible origins require an exact operation from the user.
-        if (rows.length !== 1) return null;
-        const proof = JSON.parse(rows[0].proof) as ExplicitMove;
-        const receipt = await service.moveReceipt({ vaultId, operationId: proof.operationId, includeLocalExpectedHash: true });
+        const row = explicitMoves().prepare<[string, string, string | null], { proof: string }>(
+          'SELECT proof FROM gtd_explicit_moves WHERE vault_id = ? AND path = ? AND operation_id = coalesce(?, operation_id) ORDER BY rowid DESC LIMIT 1'
+        ).get(vaultId, path, operationId ?? null);
+        if (!row) return null;
+        // An old tagged move cannot be used as a fallback for a stale newer one.
+        const proof = JSON.parse(row.proof) as ExplicitMove;
+        const receipt = await service.gtdMoveOrigin(vaultId, proof.operationId);
         if (!receipt || receipt.path !== path || receipt.destination !== proof.destination ||
-            receipt.outcome !== 'moved_locally_pending_sync' || 'legacy' in receipt ||
-            proof.kind === 'note' && (!('localExpectedHash' in receipt) || receipt.localExpectedHash !== proof.expectedHash)) return null;
+            receipt.outcome !== 'moved_locally_pending_sync' ||
+            proof.kind === 'note' && receipt.localExpectedHash !== proof.expectedHash) return null;
         return { ...proof, outcome: receipt.outcome };
       }, context);
     },

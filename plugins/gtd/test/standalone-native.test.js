@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -42,11 +42,19 @@ test('standalone Projects accept explicit Desktop moves and Inbox Zero archives 
     mirrorWriteCheck: { ok: true, value: null }, pushChange: null,
     fileReceipts: { ok: true, value: [] }, fileMoveReceipts: { ok: true, value: [] },
   };
+  const providerCaller = { experimental_caller: { kind: 'plugin', pluginId: 'obsidian' } };
+  const notices = [];
+  let holdNotices = false;
   const obsidian = createFakePluginHost({ pluginId: 'obsidian', sdk: { plugins: {
     async list() { return { plugins: [{ id: 'icloud', enabled: true, status: 'running' }] }; },
     async callRpc({ pluginId, method, input, outputSchema }) {
-      if (pluginId === 'gtd') return outputSchema.parse(await gtd.harness.behavior.callRpc(method, input,
-        { experimental_caller: { kind: 'plugin', pluginId: 'obsidian' } }));
+      if (pluginId === 'gtd') {
+        if (holdNotices) {
+          notices.push({ method, input });
+          return outputSchema.parse(null);
+        }
+        return outputSchema.parse(await gtd.harness.behavior.callRpc(method, input, providerCaller));
+      }
       return outputSchema.parse(method === 'mirrorConfigure' ? { ok: true, value: { revision: input.revision } } : mirror[method]);
     },
   } } });
@@ -123,21 +131,69 @@ test('standalone Projects accept explicit Desktop moves and Inbox Zero archives 
   assert.equal(await bytes(support(from) + '/Supplies.md'), '# Supplies\n');
   assert.equal(await status(), 'active');
 
-  const operationId = noteOperationId();
-  const output = await obsidian.harness.behavior.callAgentTool('obsidian_move_note',
-    { vaultId, path: from, destination: to, operationId, expectedHash: hash(await bytes()), gtdStatusChange: true }, { threadId: 'synthetic' });
-  assert.equal(JSON.parse(output.content[0].text).outcome, 'moved_locally_pending_sync', JSON.stringify(output));
+  const desktopMove = async (kind, path, destination, explicit = false) => {
+    // The test also uses raw filesystem renames. Let Desktop index the
+    // exact source and empty destination before issuing a checked move.
+    const deadline = performance.now() + 8_000;
+    let ready = false;
+    do {
+      const observed = await obsidian.harness.behavior.callRpc('vaultInventory', {
+        vaultId, root: '', folders: ['Projects'], fields: [],
+      }, obsidianCaller).catch(() => undefined);
+      const entries = kind === 'folder' ? observed?.folders : observed?.notes.map(note => note.path);
+      ready = !!entries?.includes(path) && !entries?.includes(destination);
+      if (!ready) await setTimeout(120);
+    } while (!ready && performance.now() < deadline);
+    assert.ok(ready, 'Desktop indexed ' + path);
+    const operationId = noteOperationId();
+    const reply = await obsidian.harness.behavior.callAgentTool(kind === 'note' ? 'obsidian_move_note' : 'obsidian_move_folder',
+      { vaultId, path, destination, operationId, ...(kind === 'note' && { expectedHash: hash(await bytes(path)) }),
+        ...(explicit && { gtdStatusChange: true }) }, { threadId: 'synthetic' });
+    assert.equal(JSON.parse(reply.content[0].text).outcome, 'moved_locally_pending_sync',
+      JSON.stringify({ reply, path, destination, notices: notices.length, logs: obsidian.harness.inspection.logEntries.slice(-5) }));
+    return operationId;
+  };
+  const explicitReceipt = (path, operationId) => obsidian.harness.behavior.callRpc('gtdExplicitMove', { vaultId, path, operationId }, obsidianCaller);
+  const acceptMove = (operationId, folderOperationId) => cli('standalone', 'accept-move', '--source', vaultId, '--id', id,
+    '--operation-id', operationId, '--folder-operation-id', folderOperationId);
+
+  for (const laterMove of ['recorded', 'external']) {
+    holdNotices = true;
+    const operationId = await desktopMove('note', from, to, true);
+    const folderOperationId = await desktopMove('folder', support(from), support(to), true);
+    assert.equal((await explicitReceipt(from, operationId)).operationId, operationId);
+    const original = await bytes(to);
+    if (laterMove === 'recorded') {
+      await desktopMove('note', to, from);
+      await desktopMove('note', from, to);
+    } else {
+      await rename(join(directory, to), join(directory, from));
+      await setTimeout(5);
+      await rename(join(directory, from), join(directory, to));
+    }
+    assert.equal(await bytes(to), original);
+    const physicalReceipt = await obsidian.harness.behavior.callRpc('moveReceipt', { vaultId, operationId }, obsidianCaller);
+    assert.equal(physicalReceipt.outcome, 'moved_locally_pending_sync', 'The old receipt still matches the same physical note');
+    assert.equal(await explicitReceipt(from, operationId), null, 'The old explicit origin no longer applies to the current move');
+
+    holdNotices = false;
+    for (const { method, input } of notices.splice(0)) await gtd.harness.behavior.callRpc(method, input, providerCaller);
+    assert.equal((await acceptMove(operationId, folderOperationId)).state, 'needs_attention');
+    assert.equal(await status(), 'active');
+    assert.equal(gtd.bb.storage.database().prepare('SELECT 1 FROM gtd_standalone_status_requests WHERE request_id = ?').get(operationId), undefined);
+    await rename(join(directory, to), join(directory, from));
+    await rename(join(directory, support(to)), join(directory, support(from)));
+    await setTimeout(200);
+    await cli('ownership', 'sync', '--project', from);
+  }
+
+  const operationId = await desktopMove('note', from, to, true);
   await assert.rejects(() => obsidian.harness.behavior.callRpc('gtdExplicitMove', { vaultId, path: from, operationId }, inboxCaller), /Only GTD/);
-  const folderOperationId = noteOperationId();
-  const folder = await obsidian.harness.behavior.callAgentTool('obsidian_move_folder',
-    { vaultId, path: support(from), destination: support(to), operationId: folderOperationId, gtdStatusChange: true }, { threadId: 'synthetic' });
-  assert.equal(JSON.parse(folder.content[0].text).outcome, 'moved_locally_pending_sync', JSON.stringify(folder));
-  const acceptMove = () => cli('standalone', 'accept-move', '--source', vaultId, '--id', id, '--operation-id', operationId,
-    '--folder-operation-id', folderOperationId);
+  const folderOperationId = await desktopMove('folder', support(from), support(to), true);
   const observedDeadline = performance.now() + 10_000;
   while (await status() !== 'done' && performance.now() < observedDeadline) await setTimeout(100);
   assert.equal(await status(), 'done', 'The explicit Desktop notification entered the normal status command');
-  assert.equal((await acceptMove()).state, 'already_recorded');
+  assert.equal((await acceptMove(operationId, folderOperationId)).state, 'already_recorded');
 
   const mailTarget = { accountId: 'u12345678', mailboxId: 'review', conversationId: 'T1', emailIds: ['M1'], anchorId: 'M1' };
   const message = { id: 'M1', subject: 'Paint delivery', url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=12345678',
