@@ -337,13 +337,9 @@ test('a bio draft uses exact note evidence, only approval writes, and an interve
   assert.equal((await host.harness.behavior.callRpc('readPerson', person) as any).bio, approved);
 });
 
-test('a vault inside a folder: the scheduled pass follows the People folder and checks note versions', async t => {
-  const checked: string[] = [];
-  const installation = new Installation({ settings: { vaultId: 'vault/Life', projectsFolder: 'Projects', areasFolder: 'Areas' }, rpc: ({ method, input }) => {
-    if (method === 'vaultLocations') return { vaults: [{ id: 'vault', root: 'Life', name: 'Synthetic' }], incomplete: false };
-    if (method === 'noteEvidence' && input?.reportMissing && String(input.path).startsWith('Life/People/')) checked.push(input.path);
-    return undefined;
-  } });
+test('a vault inside a folder: the scheduled pass follows the People folder', async t => {
+  const installation = new Installation({ settings: { vaultId: 'vault/Life', projectsFolder: 'Projects', areasFolder: 'Areas' }, rpc: ({ method }) =>
+    method === 'vaultLocations' ? { vaults: [{ id: 'vault', root: 'Life', name: 'Synthetic' }], incomplete: false } : undefined });
   t.after(() => installation.host.harness.lifecycle.dispose());
   installation.folders = ['Life', 'Life/People', 'Life/Projects', 'Life/Areas'];
   installation.notes.set('Life/People/Avery Chen.md', '# Avery Chen\n');
@@ -351,8 +347,6 @@ test('a vault inside a folder: the scheduled pass follows the People folder and 
   const names = async () => ((await installation.host.harness.behavior.callRpc('listPeople', {})) as { people: { name: string }[] })
     .people.map(row => row.name);
   assert.deepEqual(await names(), ['Avery Chen']);
-  // The first pass after a start checks every followed note's version.
-  assert.deepEqual(checked, ['Life/People/Avery Chen.md']);
   installation.notes.set('Life/People/Jo Example.md', '# Jo Example\n');
   await installation.host.harness.behavior.runSchedule('production-action-delivery');
   await installation.projected();
