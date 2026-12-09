@@ -164,7 +164,6 @@ Then('it can be opened in Obsidian', async function (this: UpgradeWorld) {
 const unimportable: Record<string, string[]> = {
   'Plan the garden': ['defer_date_invalid'],
   'Learn the cello': ['defer_date_outside_deferred'],
-  'Fix the gate': ['area_unresolved'],
   'Sort the shed': ['defer_date_missing'],
   'Paint the fence': ['duplicate_title'],
 };
@@ -188,9 +187,10 @@ When('I check the catalog before the upgrade', async function (this: UpgradeWorl
   await this.installation.ready;
   this.status = await this.installation.cli('catalog', 'check');
 });
-Then('it lists each such Project with its reason and changes nothing', function (this: UpgradeWorld) {
+Then('it lists each such Project with its reason, and the Project whose Areas it cannot read as information, and changes nothing', function (this: UpgradeWorld) {
   assert.equal(this.status.state, 'checked', JSON.stringify(this.status));
   assert.deepEqual(reasons(this.status.problems), { ...unimportable, 'paint the fence': ['duplicate_title'] });
+  assert.deepEqual(reasons(this.status.information), { 'Fix the gate': ['area_unresolved'] });
   assert.deepEqual(this.installation.writes, []);
 });
 Then('the import waits listing the same Projects and nothing in the vault changes', async function (this: UpgradeWorld) {
@@ -227,4 +227,79 @@ Then('after it is renamed, another Project note at that path is refused', async 
   const again = await this.installation.tool('gtd_create_project_note',
     { source: 'vault', id: this.ids.get('path'), text: '', operationId: randomUUID() });
   assert.equal(again.state, 'exists', JSON.stringify(again));
+});
+
+const edit = (world: UpgradeWorld, path: string, change: (text: string) => string) =>
+  world.installation.notes.set(path, change(world.installation.notes.get(path)!));
+const noteOf = (world: UpgradeWorld, title: string) => {
+  const { id } = world.expected.find(project => project.title === title)!;
+  return [...world.installation.notes].find(([, text]) => text.includes(id))!;
+};
+async function legacyPlan(world: UpgradeWorld, from: string, to: string) {
+  await world.installation.ready;
+  world.installation.host.bb.storage.database().prepare('INSERT INTO project_change_plans (id, created, plan, move_op) VALUES (?, ?, ?, ?)')
+    .run(randomUUID(), Date.now(), JSON.stringify({ source: 'vault', id: from, owner: from, destination: to, status: 'active', threads: [] }), randomUUID());
+}
+
+Given('an installation where {string} declares an Area GTD cannot find', function (this: UpgradeWorld, title: string) {
+  installation(this);
+  edit(this, noteOf(this, title)[0], text => text.replace(/^area: .*$/m, 'area: "Areas/Gone.md"'));
+});
+Then('everything is imported and {string} is listed with no Areas', async function (this: UpgradeWorld, title: string) {
+  assert.equal(this.status.state, 'imported', JSON.stringify(this.status));
+  assert.equal(this.status.areasNotRead, 1);
+  assert.deepEqual((await listed(this)).find(project => project.title === title)?.areaIds, undefined);
+});
+When('{string} is renamed to {string} in GTD', async function (this: UpgradeWorld, title: string, name: string) {
+  const project = this.expected.find(item => item.title === title)!;
+  const result = await this.installation.tool('gtd_change_project', { source: 'vault', id: project.id, name });
+  assert.equal(result.state, 'applied', JSON.stringify(result));
+  project.title = name;
+  await this.installation.projected();
+});
+Then('its note keeps its Area declaration', function (this: UpgradeWorld) {
+  const [path, text] = noteOf(this, 'Fix the side gate');
+  assert.equal(path, 'Projects/Fix the side gate.md');
+  assert.match(text, /^area: "Areas\/Gone.md"$/m);
+});
+When('{string} is assigned to {string} in GTD', async function (this: UpgradeWorld, title: string, area: string) {
+  const { id } = this.expected.find(item => item.title === title)!;
+  const result = await this.installation.tool('gtd_change_project', { source: 'vault', id, areaPaths: [area] });
+  assert.equal(result.state, 'applied', JSON.stringify(result));
+  await this.installation.projected();
+});
+Then('its note links to {string}', function (this: UpgradeWorld, area: string) {
+  assert.match(noteOf(this, 'Fix the side gate')[1], new RegExp(`^area: ${area}$`, 'm'));
+});
+
+Given('an installation with an unsettled legacy move of {string} from {string}', async function (this: UpgradeWorld, title: string, from: string) {
+  installation(this);
+  await legacyPlan(this, from, this.expected.find(project => project.title === title)!.path);
+});
+Given('an unsettled legacy move to {string} from the current path of {string}', async function (this: UpgradeWorld, title: string, other: string) {
+  await legacyPlan(this, this.expected.find(project => project.title === other)!.path, this.expected.find(project => project.title === title)!.path);
+});
+Then('everything is imported', function (this: UpgradeWorld) {
+  assert.equal(this.status.state, 'imported', JSON.stringify(this.status));
+  assert.equal(this.status.projects, this.expected.length);
+});
+Then('{string} refers to {string}', async function (this: UpgradeWorld, path: string, title: string) {
+  assert.equal(await this.installation.rpcCall('resolveProjectReference', { source: 'vault', id: path }),
+    this.expected.find(project => project.title === title)!.id);
+});
+Then('one earlier path was skipped because it refers to another Project', function (this: UpgradeWorld) {
+  assert.deepEqual(this.status.historyAliases, { aliased: 1, skipped: 1 });
+});
+
+Given('an installation where the companion folder of {string} is in the Done folder', function (this: UpgradeWorld, title: string) {
+  installation(this);
+  const folders = this.installation.folders;
+  folders[folders.indexOf('Projects/Active/' + title)] = 'Projects/Done/' + title;
+  const sketch = this.installation.notes.get(`Projects/Active/${title}/Sketch.md`)!;
+  this.installation.notes.delete(`Projects/Active/${title}/Sketch.md`);
+  this.installation.notes.set(`Projects/Done/${title}/Sketch.md`, sketch);
+});
+Then('the import waits because {string} has a note_layout problem', function (this: UpgradeWorld, title: string) {
+  assert.equal(this.status.state, 'waiting', JSON.stringify(this.status));
+  assert.deepEqual(reasons(this.status.problems), { [title]: ['note_layout'] });
 });

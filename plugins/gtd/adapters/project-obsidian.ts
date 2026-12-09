@@ -24,7 +24,7 @@ export interface ProjectOwners {
   rebind(generation: string, path: string, signal: AbortSignal): Promise<void>;
 }
 export type Layout = { root: string; projectsFolder: string; areasFolder: string };
-export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null };
+export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
 export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string };
 
 type Scan = Awaited<ReturnType<ProjectVault['inventory']>>;
@@ -60,7 +60,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     return results;
   }, { check });
 
-  async function projectOne({ project, generation, path: lastPath, body }: ProjectionItem, scan: Scan, signal: AbortSignal) {
+  async function projectOne({ project, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scan, signal: AbortSignal) {
     let changed = 0;
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const entries = new Set([...scan.folders, ...scan.notes.map(note => note.path)]);
@@ -101,7 +101,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       await vault.move(stem(companion), stem(destination), 'folder', undefined, signal);
       changed++;
     }
-    changed += await fields(project, destination, notes.get(current)!.properties, scan, signal);
+    changed += await fields(project, destination, notes.get(current)!.properties, scan, areasRead, signal);
     await owners.rebind(generation, destination, signal);
     return { path: destination, changed };
   }
@@ -127,11 +127,13 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const content = body?.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
     return `---\nid: ${project.id}\n${area}${defer}---\n\n${content || `## ${relationshipsHeading}\n\n${relationshipTable}`}\n`;
   }
-  function differences(project: ProjectState, path: string, properties: Record<string, unknown>, resolve: (ref: unknown, from: string) => string | undefined) {
+  // A field GTD did not read is never written: Areas it could not read stay as they are until assigned in GTD.
+  function differences(project: ProjectState, path: string, properties: Record<string, unknown>,
+    resolve: (ref: unknown, from: string) => string | undefined, areasRead = true) {
     const areas = [properties.area ?? []].flat().map(ref => resolve(ref, path));
     const set: Record<string, unknown> = {};
     const remove: string[] = [];
-    if (areas.some(id => id === undefined) || !sameSet(areas as string[], project.areaIds)) {
+    if (areasRead && (areas.some(id => id === undefined) || !sameSet(areas as string[], project.areaIds))) {
       if (project.areaIds.length) set.area = areaValue(project.areaIds);
       else remove.push('area');
     }
@@ -143,12 +145,13 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   function areaResolver(scan: Scan) {
     return areaLookup(layout.root, areaRoot, new Set(scan.notes.map(row => row.path)), new Set(scan.folders));
   }
-  async function fields(project: ProjectState, path: string, scanned: Record<string, unknown>, scan: Scan, signal: AbortSignal) {
+  async function fields(project: ProjectState, path: string, scanned: Record<string, unknown>, scan: Scan, areasRead: boolean,
+    signal: AbortSignal) {
     const resolve = areaResolver(scan);
-    if (!differences(project, path, scanned, resolve)) return 0;
+    if (!differences(project, path, scanned, resolve, areasRead)) return 0;
     const note = await vault.note(path, signal);
     if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
-    const change = differences(project, path, note.properties, resolve);
+    const change = differences(project, path, note.properties, resolve, areasRead);
     if (!change) return 0;
     await vault.setProperties(path, note.hash, change.set, change.remove, signal);
     return 1;
@@ -163,13 +166,21 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       const parsed = projectFromNote(projectRoot, note.path);
       if (parsed && parsed !== 'invalid') titles.set(pathKey(parsed.title), (titles.get(pathKey(parsed.title)) ?? 0) + 1);
     }
+    // Folders where a Project note or its companion folder can sit.
+    const levels = new Set([projectRoot, ...scan.folders.filter(folder => posix.dirname(folder) === projectRoot &&
+      Object.values(statusNames).flat().includes(posix.basename(folder).toLowerCase()))]);
+    const companions = new Set(scan.folders.filter(folder => levels.has(posix.dirname(folder))).map(folder => pathKey(posix.basename(folder))));
+    const folders = new Set(scan.folders);
     const problems: { id: string; reason: string }[] = [];
     for (const { project, path } of projects) {
       const note = notes.get(path);
       const add = (reason: string) => problems.push({ id: project.id, reason });
       if (!note) { add('note_missing'); continue; }
-      if ((titles.get(pathKey(project.title)) ?? 0) > 1) add('duplicate_title');
-      if (target(project, path, scan.folders) !== path) add('note_layout');
+      const unique = (titles.get(pathKey(project.title)) ?? 0) <= 1;
+      if (!unique) add('duplicate_title');
+      // A companion folder away from its note means an earlier move stopped part-way.
+      if (target(project, path, scan.folders) !== path || unique && !folders.has(stem(path)) && companions.has(pathKey(project.title)))
+        add('note_layout');
       const raw = note.properties['defer-until'];
       if (project.status === 'deferred' && !project.deferUntil) add(raw === undefined ? 'defer_date_missing' : 'defer_date_invalid');
       const change = differences(project, path, note.properties, resolve);

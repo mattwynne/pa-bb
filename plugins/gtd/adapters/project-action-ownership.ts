@@ -21,7 +21,7 @@ import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { bindingId, productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type OwnedMove, type Registry } from './project-action-registry.ts';
 import { pathKey } from '../core/path-key.ts';
 import { areaFromNote, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
-import type { CatalogScope, ImportedProject, SqliteProjects } from './project-sqlite.ts';
+import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
 import { ProjectionHold } from './project-obsidian.ts';
 import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
@@ -54,7 +54,8 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
   | { operation: 'editByText'; text: string; status: Status }
   | { operation: 'undoCompletion'; line: number; sectionVersion: string; previousStatus?: 'todo' | 'in_progress' };
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
-type LegacyEvidence = { held: boolean; revision: string };
+/** `history`: only unsettled legacy move plans hold it. Import treats those as history. */
+type LegacyEvidence = { held: boolean; revision: string; history?: boolean };
 type Selected = Pick<Binding, 'source' | 'root' | 'projectsFolder' | 'areasFolder'>;
 type OwnerKind = ActionTarget['kind'];
 const ownerKind = (binding: Binding): OwnerKind => binding.kind ?? 'project';
@@ -313,7 +314,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       ? areaGuardEvidence.parse(await rpc('gtdOwnershipEvidence', { ...input, requireAreaIdentityExclusions: true }, signal))
       : guardEvidence.parse(await rpc('gtdOwnershipEvidence', input, signal));
   };
-  async function inspect(selected: Selected, evidence: Inventory, path: string, signal: AbortSignal): Promise<Review> {
+  async function inspect(selected: Selected, evidence: Inventory, path: string, signal: AbortSignal, importing = false): Promise<Review> {
     const project = projectFromNote(evidence.projectRoot, path);
     const projectLanding = !!project && project !== 'invalid';
     const area = evidence.kind === 'area' && areaFromNote(evidence.folder, path);
@@ -327,7 +328,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       ? { ...target, kind: 'area', areaId: id, fingerprint: first.fingerprint }
       : { ...target, projectId: id, fingerprint: first.fingerprint };
     const legacy = legacyEvidence(binding);
-    if (legacy.held) throw new Hold('legacy_pending');
+    if (legacy.held && !(importing && legacy.history)) throw new Hold('legacy_pending');
     const note = await snapshot(binding, signal);
     if (note.properties.id !== id) throw new Hold('binding');
     const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);
@@ -1021,7 +1022,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   /** Import the complete Project catalog in one transaction, or report why it must wait. A dry run only reports. */
   async function importCatalog(readCatalog: (signal: AbortSignal) => Promise<{ projects: ProjectSnapshot; areas: AreaSnapshot }>,
     check: (scope: CatalogScope, records: { project: ProjectState; path: string }[], signal: AbortSignal) => Promise<{ id: string; reason: string }[]>,
-    signal: AbortSignal, dryRun = false) {
+    history: (source: string) => MoveHistory, signal: AbortSignal, dryRun = false) {
     if (!catalog) return { state: 'waiting' as const, reason: 'unavailable' };
     if (catalog.scope()) return { state: 'imported' as const };
     try {
@@ -1041,7 +1042,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           const deferUntil = deferDate.safeParse(evidence.paths.get(pathKey(project.id))![0].properties['defer-until']).data;
           const state: ProjectState = { id, title: project.title, status: project.status, areaIds: [...projectAreaIds(project)],
             deferUntil: project.status === 'deferred' && deferUntil || null };
-          candidates.push({ project: state, path: project.id, row, checked: row ? undefined : await inspect(selected, evidence, project.id, signal) });
+          candidates.push({ project: state, path: project.id, row, checked: row ? undefined : await inspect(selected, evidence, project.id, signal, true) });
         } catch (error) {
           signal.throwIfAborted();
           problems.push({ title: project.title, reason: importProblem(evidence, project.id, error) });
@@ -1049,18 +1050,23 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       }
       const scope = { ...selected, ...(areas.complete && areas.source.id === selected.source && { areas: areas.areas }),
         ...(projects.source.obsidian && { obsidian: projects.source.obsidian }) };
-      // Projecting a just-imported Project must change nothing in its note.
+      // Projecting a just-imported Project must change nothing in its note. Areas it cannot read are left unread, not cleared.
       const titles = new Map(candidates.map(({ project }) => [project.id, project.title]));
-      for (const { id, reason } of await check(scope, candidates, signal)) problems.push({ title: titles.get(id)!, reason });
-      if (dryRun) return { state: 'checked' as const, projects: candidates.length, problems };
+      const information: typeof problems = [], unread = new Set<string>();
+      for (const { id, reason } of await check(scope, candidates, signal)) {
+        if (reason.startsWith('area_')) { unread.add(id); information.push({ title: titles.get(id)!, reason }); }
+        else problems.push({ title: titles.get(id)!, reason });
+      }
+      if (dryRun) return { state: 'checked' as const, projects: candidates.length, problems, information };
       if (problems.length) return { state: 'waiting' as const, reason: 'projects', problems };
       // Activation checks each new owner against a fresh grant for the selected folder.
       const access = await refreshAccess(selected, true);
       signal.throwIfAborted();
       if (!access) throw new Hold(access === null ? 'scope' : 'unavailable');
-      catalog.importCatalog(scope, () => candidates.map(({ project, path, row, checked }): ImportedProject =>
-        ({ project, generation: row?.generation ?? activate(checked!).generation, path })));
-      return { state: 'imported' as const, projects: candidates.length };
+      const imported = catalog.importCatalog(scope, () => candidates.map(({ project, path, row, checked }): ImportedProject =>
+        ({ project, generation: row?.generation ?? activate(checked!).generation, path, ...(unread.has(project.id) && { areasRead: false }) })),
+      history(selected.source));
+      return { state: 'imported' as const, projects: candidates.length, areasNotRead: unread.size, ...imported };
     } catch (error) {
       if (signal.aborted) return { state: 'waiting' as const, reason: 'cancelled' };
       return { state: 'waiting' as const, reason: reason(error) };

@@ -430,8 +430,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       .all(source) as { source: string; destination: string; plan: string }[]).some(row =>
       touches(row.source) || touches(row.destination) || JSON.parse(row.plan).assignments.some((assignment: { path: string }) => touches(assignment.path)));
     const undo = [...actionRemovals.values()].some(row => row.expiresAt > Date.now() && row.target.source === source && touches(row.target.id));
+    const current = commands.held || deferrals || reactivations || renaming || undo;
     return { revision: createHash('sha256').update(JSON.stringify(commands.rows)).digest('hex'),
-      held: commands.held || unfinishedMoves || deferrals || reactivations || renaming || undo };
+      held: current || unfinishedMoves, history: !current && unfinishedMoves };
   }
   function scopeSource(value: string) {
     const scope = JSON.parse(value);
@@ -2653,13 +2654,21 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     return projecting;
   }
   // The first start of this version imports the Project catalog once. Until it completes, Projects are served as before.
-  let catalogImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[] } =
+  let catalogImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[];
+    areasNotRead?: number; historyAliases?: { aliased: number; skipped: number } } =
     { state: 'not_started' };
   const checkCatalog = (signal: AbortSignal, dryRun = false) => production!.importCatalog(async readSignal => {
     const { config } = await configured('projectsFolder', true);
     return new ObsidianBackend(projectionSdk, scopeFor(config)).readBoth(readSignal);
   }, (scope, records, readSignal) => obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-    { hold: production!.holdOwner, rebind: production!.rebind }, catalog!.aliasOwner).check(records, readSignal), signal, dryRun);
+    { hold: production!.holdOwner, rebind: production!.rebind }, catalog!.aliasOwner).check(records, readSignal), moveHistory, signal, dryRun);
+  /** Moves the legacy Obsidian workflow recorded, newest first, as old and new note paths. */
+  function moveHistory(source: string) {
+    return (db.prepare(`SELECT json_extract(plan, '$.id') AS "from", json_extract(plan, '$.destination') AS "to" FROM project_change_plans
+      WHERE json_extract(plan, '$.source') = ? AND json_extract(plan, '$.destination') IS NOT NULL ORDER BY created DESC`)
+      .all(source) as { from: unknown; to: unknown }[]).filter((row): row is { from: string; to: string } =>
+      typeof row.from === 'string' && typeof row.to === 'string' && row.from !== row.to);
+  }
   async function importCatalog(signal: AbortSignal) {
     if (!catalog || !production || catalog.scope()) return;
     const config = await settings.get();
@@ -2667,8 +2676,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
     catalogImport = { state: 'running' };
     const result = await withOwnershipTransition(() => checkCatalog(signal));
     if (result.state === 'imported') {
-      catalogImport = { state: 'imported' };
-      bb.log.info(`GTD catalog stage=import outcome=imported projects=${catalog.store.list().length}`);
+      const { areasNotRead = 0, aliased = 0, skipped = 0 } = result as { areasNotRead?: number; aliased?: number; skipped?: number };
+      catalogImport = { state: 'imported', areasNotRead, historyAliases: { aliased, skipped } };
+      bb.log.info(`GTD catalog stage=import outcome=imported projects=${catalog.store.list().length} areas_not_read=${areasNotRead} ` +
+        `history_aliases=${aliased} history_skipped=${skipped}`);
       invalidate();
       wakeProjection();
       return;

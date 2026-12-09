@@ -9,7 +9,10 @@ type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[];
   obsidian?: { vault: string; root: string } };
 export type PreparedChange = { status: 'active' | 'someday' | 'done' } | { areaIds: string[] };
-export type ImportedProject = { project: ProjectState; generation: string; path: string };
+/** `areasRead: false` when import could not read the note's Area declaration. GTD then leaves that field alone. */
+export type ImportedProject = { project: ProjectState; generation: string; path: string; areasRead?: boolean };
+/** An earlier move recorded by the legacy Obsidian workflow, newest first. */
+export type MoveHistory = { from: string; to: string }[];
 type Row = { id: string; generation: string; title: string; status: ProjectState['status']; area_ids: string;
   defer_until: string | null; path: string | null; revision: number; pending: number; failure: string | null; body: string | null };
 
@@ -39,6 +42,7 @@ export function sqliteProjectStore(db: Db) {
     CREATE TABLE IF NOT EXISTS gtd_project_requests (
       request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, outcome TEXT NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_project_unread_areas (project_id TEXT PRIMARY KEY) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_project_journal (
       sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, project_id TEXT NOT NULL, command TEXT NOT NULL,
       before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL
@@ -55,6 +59,8 @@ export function sqliteProjectStore(db: Db) {
   const rowByPath = db.prepare<[string], Row>('SELECT * FROM gtd_projects WHERE path = ?');
   const aliasOf = db.prepare<[string], { project_id: string }>('SELECT project_id FROM gtd_project_aliases WHERE path = ?');
   const addAlias = db.prepare('INSERT OR IGNORE INTO gtd_project_aliases VALUES (?, ?, ?)');
+  const ownerOf = (path: string) => db.prepare<[string], { project_id: string }>(
+    'SELECT project_id FROM gtd_project_aliases WHERE path_key = ?').get(pathKey(path))?.project_id;
   const readCatalog = db.prepare<[], { scope: string }>('SELECT scope FROM gtd_project_catalog WHERE slot = 1');
   const values = (project: ProjectState) => ({ ...project, areaIds: JSON.stringify(project.areaIds) });
   const epoch = randomUUID();
@@ -91,6 +97,8 @@ export function sqliteProjectStore(db: Db) {
       db.prepare('INSERT INTO gtd_project_requests VALUES (?, ?, ?)').run(id, fingerprint, JSON.stringify(outcome));
     },
     journal({ requestId, projectId, command, before, after }: JournalEntry) {
+      // Once Areas are assigned in GTD, GTD's assignment is projected normally.
+      if (command === 'assign') db.prepare('DELETE FROM gtd_project_unread_areas WHERE project_id = ?').run(projectId);
       db.prepare(`INSERT INTO gtd_project_journal (request_id, project_id, command, before_value, after_value, at)
         VALUES (?, ?, ?, ?, ?, ?)`).run(requestId, projectId, command, before && JSON.stringify(before), JSON.stringify(after), Date.now());
     },
@@ -139,16 +147,24 @@ export function sqliteProjectStore(db: Db) {
       return aliasOf.get(path)?.project_id === id;
     },
     /** One transaction, all or nothing. */
-    importCatalog: (selected: CatalogScope, prepare: () => ImportedProject[]) => db.transaction(() => {
+    importCatalog: (selected: CatalogScope, prepare: () => ImportedProject[], history: MoveHistory = []) => db.transaction(() => {
       if (scope()) return false;
       // Import has just read each note, so an imported Project needs no projection until GTD changes it.
-      for (const { project, generation, path } of prepare()) {
+      for (const { project, generation, path, areasRead } of prepare()) {
         importRow.run({ ...values(project), generation, path });
         addAlias.run(path, pathKey(path), project.id);
         if (aliasOf.get(path)?.project_id !== project.id) throw new Error('Duplicate Project path');
+        if (areasRead === false) db.prepare('INSERT INTO gtd_project_unread_areas VALUES (?)').run(project.id);
+      }
+      // A legacy move's old path refers to the Project now at its destination, unless it already refers to another.
+      let aliased = 0, skipped = 0;
+      for (const { from, to } of history) {
+        const owner = ownerOf(to), taken = ownerOf(from);
+        if (!owner || taken && taken !== owner) skipped++;
+        else if (!taken) { addAlias.run(from, pathKey(from), owner); aliased++; }
       }
       db.prepare('INSERT INTO gtd_project_catalog VALUES (1, ?, ?)').run(JSON.stringify(selected), Date.now());
-      return true;
+      return { aliased, skipped };
     }).immediate(),
     journal: (limit = 20) => db.prepare<[number], { request_id: string; project_id: string; command: string;
       before_value: string | null; after_value: string }>(
@@ -159,10 +175,10 @@ export function sqliteProjectStore(db: Db) {
     // Projection bookkeeping. A revision guards against clearing a mark for a later change.
     pending: (limit: number) => db.prepare<[number], Row>(
       'SELECT * FROM gtd_projects WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
-      .map(row => ({ project: state(row), generation: row.generation, path: row.path, revision: row.revision, body: row.body })),
+      .map(row => ({ project: state(row), generation: row.generation, path: row.path, revision: row.revision, body: row.body,
+        areasRead: !db.prepare('SELECT 1 FROM gtd_project_unread_areas WHERE project_id = ?').get(row.id) })),
     /** The other Project an earlier reference to this path belongs to. */
-    aliasOwner: (path: string) => db.prepare<[string], { project_id: string }>(
-      'SELECT project_id FROM gtd_project_aliases WHERE path_key = ?').get(pathKey(path))?.project_id,
+    aliasOwner: ownerOf,
     pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_projects WHERE pending = 1').get()!.count,
     projected(id: string, revision: number, path: string) {
       db.transaction(() => {

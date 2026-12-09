@@ -32,7 +32,7 @@ Feature: An existing installation upgrades itself
   Scenario: The upgrade waits for Projects it cannot import exactly
     Given an installation with notes GTD cannot import without changing them
     When I check the catalog before the upgrade
-    Then it lists each such Project with its reason and changes nothing
+    Then it lists each such Project with its reason, and the Project whose Areas it cannot read as information, and changes nothing
     When GTD starts on the new version
     Then the import waits listing the same Projects and nothing in the vault changes
 
@@ -46,3 +46,25 @@ Feature: An existing installation upgrades itself
     When an agent creates the Project note "Projects/Active/Build a shed.md"
     Then that path refers to the new Project
     And after it is renamed, another Project note at that path is refused
+
+  Scenario: Areas GTD cannot read are left as they are until assigned in GTD
+    Given an installation where "Fix the gate" declares an Area GTD cannot find
+    When GTD starts on the new version
+    Then everything is imported and "Fix the gate" is listed with no Areas
+    When "Fix the gate" is renamed to "Fix the side gate" in GTD
+    Then its note keeps its Area declaration
+    When "Fix the side gate" is assigned to "Areas/Home.md" in GTD
+    Then its note links to "Areas/Home.md"
+
+  Scenario: An unfinished legacy move is history
+    Given an installation with an unsettled legacy move of "Paint the fence" from "Projects/Paint the old fence.md"
+    And an unsettled legacy move to "Paint the fence" from the current path of "Fix the gate"
+    When GTD starts on the new version
+    Then everything is imported
+    And "Projects/Paint the old fence.md" refers to "Paint the fence"
+    And one earlier path was skipped because it refers to another Project
+
+  Scenario: A note separated from its companion folder waits
+    Given an installation where the companion folder of "Paint the fence" is in the Done folder
+    When GTD starts on the new version
+    Then the import waits because "Paint the fence" has a note_layout problem
