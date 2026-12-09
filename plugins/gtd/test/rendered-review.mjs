@@ -2200,7 +2200,7 @@ try {
       archivedFixture = 'ready';
       conversationHold = 'conversations_edited';
       await refresh.click();
-      const holdLine = correspondence.getByText('The project note in Obsidian has different conversations. GTD shows these and leaves the note alone until one of them is changed to match the other.', { exact: true });
+      const holdLine = correspondence.getByText('The project note in Obsidian has different conversations. GTD shows its own and leaves the note alone until one of them is changed to match the other.', { exact: true });
       await holdLine.waitFor();
       await assertSingle([archivedMail, gmail]);
       assert.ok(await correspondence.evaluate(node => node.scrollWidth === node.clientWidth));

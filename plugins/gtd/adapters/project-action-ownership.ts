@@ -569,15 +569,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     put({ ...scopeOf(selected), path, ...(kind === 'area' ? { kind, areaId: id } : { projectId: id }), generation, active: true,
       localOnly: true, fingerprint: digest(id), observation: 1, baseline: { hash: digest(''), actions: [], text: '', newline: '\n', missing: true } });
   }
-  async function projectionPath(target: ActionTarget, signal: AbortSignal) {
-    if (!catalog?.scope() || target.kind !== 'project') return target.id;
-    const row = localRow(target);
-    if (!row || row.localOnly || row.move) throw new Hold('binding');
-    await checkedIdentity(row, signal);
-    const after = localRow(target);
-    if (!after || after.generation !== row.generation || after.path !== row.path || after.move) throw new Hold('binding');
-    return row.path;
-  }
   function localActions(target: ActionTarget, signal: AbortSignal) {
     signal.throwIfAborted();
     const row = localRow(target);
@@ -945,7 +936,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   let observationOffset = 0;
   return { request: find, status, guardedSdk,
-    importCatalog, importAreas, holdOwner, rebind, follow, takeAction, localRow, localActions, changeLocal, initializeLocalActions, projectionPath,
+    importCatalog, importAreas, holdOwner, rebind, follow, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);

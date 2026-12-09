@@ -7,6 +7,7 @@ import { ArchiveMailFinder } from './archive-mail-finder.tsx';
 import { importWaitingMessage } from './app.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
+import { holdWords } from './core/hold-words.ts';
 
 const refreshInterval = 5 * 60_000;
 const statuses = {
@@ -33,14 +34,6 @@ const blocked = {
   conflict: 'The change could not be saved. Refresh email and try again.',
   import_waiting: 'GTD has not finished importing the saved conversations. Try again shortly.',
 };
-const holdWords: Record<string, string> = {
-  conversations_edited: 'The project note in Obsidian has different conversations. GTD shows these and leaves the note alone until one of them is changed to match the other.',
-  conversations_invalid: 'The project note in Obsidian has conversation sections GTD cannot keep. GTD shows these and leaves the note alone until the note\'s sections are changed.',
-  section_refused: 'Obsidian could not save these conversations in the project note. GTD tries again when the note changes.',
-  section_unreadable: 'GTD cannot read the conversation sections of the project note, for example because one has two headings. GTD tries again when the note changes.',
-  note_missing: 'The project note is missing in Obsidian. GTD keeps these conversations and adds them to the note if the note returns.',
-};
-
 function ConversationRows({ links, mail, busy, onChange }: {
   links: Row[]; mail?: ReadonlyMap<string, MailStatus>; busy?: boolean;
   onChange?: (url: string, change: Change) => Promise<boolean>;
@@ -204,8 +197,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
     </FilterControls> : refreshButton}>
     {readError && <p role="status">Email could not refresh.</p>}
     {waiting && <p role="status">{waiting}</p>}
-    {conversations?.notUpdated && <p role="status">{holdWords[conversations.notUpdated.reason] ??
-      'The project note in Obsidian does not show these conversations yet. GTD tries again shortly.'}</p>}
+    {conversations?.notUpdated && <p role="status">{holdWords('project', 'conversations', conversations.notUpdated.reason)}</p>}
     {feedback && <p role="status">{feedback}</p>}
     {!conversations && !readError && !waiting && <p role="status">Loading correspondence…</p>}
     {conversations && selected && <>
