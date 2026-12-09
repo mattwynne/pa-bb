@@ -26,6 +26,7 @@ After a normal GTD update and reload, the owner sees the same People directory, 
 - **Refresh.** It runs in the existing scheduled pass. A person with no copy, or whose note path differs from the one copied, is read at once, so a rename shows the new name. Otherwise the version check decides. A refresh over unchanged notes reads no profile and changes nothing. Obsidian being unreachable changes nothing. The version check also re-reads a copy whose photo could not be opened, since the note's text does not show when the photo opens again. A note whose version cannot be checked on its own (Obsidian refuses evidence for frontmatter it cannot parse exactly, though it reads the profile) is read whole instead.
 - **Copies never go backwards.** A copy records the path it was read from. A background read writes only if the copy is still the version it started from, so a read that was in flight when a GTD save finished does not put the old bio or photo back.
 - **Missing notes.** A complete listing without a person's note marks them `note_missing`, unless two listed notes still declare their ID (`duplicate_note`). Their copy is kept and shown; the directory row, the person page and the read tools carry `noteMissing`, and the page says the note is missing instead of offering to open it in Obsidian. A note that comes back clears the mark.
+- **A vault inside a folder.** The scheduled pass compares the vault and folder the GTD setting names with the catalog's scope. Slice 4 compared the whole setting with the catalog's source alone, so with a vault inside a folder the pass never listed People. Renames, new notes and contact changes were followed only when the People directory was opened.
 - **Names.** A note whose file name is stored decomposed (NFD) is found by the composed name the listing gives. The Obsidian plugin's file reader matches names in composed form; [`fixtures/gtd-people-profiles.test.mjs`](../../fixtures/gtd-people-profiles.test.mjs) covers it through the real reader.
 
 ## Not in this slice
@@ -75,6 +76,10 @@ Non-test GTD source was 12,255 lines before this slice and 12,557 after (+302). 
 - a refresh read in flight when a bio is saved not putting the old bio back.
 
 [`test/person.test.ts`](../../plugins/gtd/test/person.test.ts) checks that the panel and the tools mark a person whose note has gone. Two `@installation` scenarios run the plugin with Obsidian disconnected. They check that the panel and the tools agree, that a photo save offline is `uncertain` with the page unchanged, and the waiting state before the fill. [`fixtures/gtd-people-profiles.test.mjs`](../../fixtures/gtd-people-profiles.test.mjs) fills the copy through the real Obsidian plugin and file reader from a decomposed file name, and checks that showing the person reads nothing from the vault.
+
+## Rendered review
+
+The People directory, the person page with and without a photo and bio, the waiting state, a missing note and relationship pills were reviewed with synthetic data, before and after, at desktop and phone widths, with the keyboard. The two review modes that use real GTD People data, a photo and bio saved through the real plugins and people pills resolved by GTD, cannot run where the disposable environment cannot start a desktop browser sandbox: GTD's catalog import lists the vault through Obsidian Desktop. They were already failing there before this slice. The real-backend and unreachable-source paths are covered in-process by the `@installation` scenarios, the panel and tool tests and the real-reader fixture.
 
 ## Done
 
