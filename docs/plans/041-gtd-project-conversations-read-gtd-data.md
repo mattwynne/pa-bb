@@ -58,7 +58,10 @@ Project pages, the Correspondence panel, the Area mail markers and the correspon
 - An Obsidian edit to the sections can take about 11 minutes to show.
 - Before the import, `readCorrespondence` returns `{ waiting }`, which Inbox Zero's reply schema does not accept; Inbox Zero shows its own read failure. This lasts only until the one-time import completes.
 - A section GTD changes is rewritten from its lines, joined by single newlines: each line stays as written, but blank lines between list items are not kept.
-- Two conversations swapping sections in one pending change can still leave one listed twice if the pass stops between the saves. The list is then held as `conversations_invalid` until the note is fixed.
+- Two conversations swapping sections in one pending change can still leave one listed twice if the pass stops between the saves. The cause is that a change to the three sections is three section writes, not one write. The list is then held as `conversations_invalid`. The owner clears it by removing the duplicated line from the note; GTD then writes its list on the next pass.
+- **For the small Obsidian change.** Two faults in Obsidian's section writer can be fixed together:
+  - the blank line it omits after TODO (above);
+  - writing several sections of one note as one write, so the swap case cannot leave a duplicate.
 - `readCorrespondence` no longer returns `incomplete: false`; no consumer read it.
 - **Obsidian's section writer omits a blank line.** When a note ends with its TODO section and no blank line, and GTD asks the writer to keep TODO unchanged (`preserveTodo`), a new section's heading follows TODO's last line directly. Today's link writer put a blank line there. This is a fault in Obsidian's section writer. It affects the Standard and Relationships sections too, so one small Obsidian change can fix all three. It renders the same. GTD keeps `preserveTodo`.
 - **Limits.**
