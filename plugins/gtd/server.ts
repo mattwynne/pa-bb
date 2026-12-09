@@ -1796,11 +1796,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
    * Bring GTD's People up to date with a complete People folder listing, copy anyone who has no copy yet, and every
    * PROFILE_CHECK_MS re-read each note whose version changed. Obsidian being unavailable changes nothing.
    */
-  async function refreshPeople(scope: { source: string }, signal: AbortSignal) {
+  async function refreshPeople(scope: { source: string; root: string }, signal: AbortSignal) {
     try {
       const { config } = await configured('projectsFolder');
-      if (config.vaultId !== scope.source) return;
-      const source = new ObsidianBackend(projectionSdk, scopeFor(config));
+      // The setting names the vault and its folder together; the catalog's scope keeps them apart.
+      const selected = scopeFor(config);
+      if (selected.vaultId !== scope.source || selected.root !== scope.root) return;
+      const source = new ObsidianBackend(projectionSdk, selected);
       if (!peopleCatalog.filled()) return void await profiles.follow(source, signal);
       const check = Date.now() - profilesCheckedAt >= PROFILE_CHECK_MS;
       const { complete, copied, unread } = await profiles.refresh(source, signal, check);
