@@ -96,7 +96,8 @@ function bindingOf(row: Registry): Binding {
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
   legacyEvidence: (binding: Binding) => LegacyEvidence,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
-  catalog?: SqliteProjects, areas?: SqliteAreas) {
+  catalog?: SqliteProjects, areas?: SqliteAreas,
+  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void) {
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);
   const { put } = registry;
@@ -870,6 +871,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       auditSignal.throwIfAborted();
       const audited = { key, checkedAt: startedAt, evidence };
       lastInventory.set(kind, audited);
+      // Each complete listing of the owner notes is GTD's copy of that folder.
+      listed?.(kind, { source: selected.source, folder: evidence.folder, items: [...evidence.paths.values()].flat().map(note => note.path) });
       return audited;
     } catch {
       return undefined;

@@ -123,14 +123,15 @@ const noteActionInput = areaActionInput.extend({
 const noteActionResult = actionChangeResult.or(
   z.object({ outcome: z.enum(['saved_locally_pending_sync', 'saved_in_gtd']), completionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
 );
+/** Why Obsidian's note does not show what GTD holds, in the shape catalog status lists it. */
+export const notUpdated = z.object({ id: z.string(), reason: z.string().max(64) }).strict();
 const actionsSnapshot = z.object({
   version: noteHash,
   actions: z.array(z.object({ id: z.uuid().optional(), line: actionLine, text: standardText, status: actionStatus, complete: z.boolean() }).strict()),
+  notUpdated: notUpdated.optional(),
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
 /** An Area's Standard as GTD keeps it, and the version a save names. */
-/** Why Obsidian's note does not show what GTD holds, in the shape catalog status lists it. */
-export const notUpdated = z.object({ id: z.string(), reason: z.string().max(64) }).strict();
 export const areaStandard = z.object({ text: standardText, hash: noteHash, notUpdated: notUpdated.optional() }).strict();
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
 const relationshipRow = z.object({ person: z.string().max(1024), name: z.string(), notePath: z.string().max(1024), role: z.string().max(512) }).strict();
@@ -144,7 +145,7 @@ export const standardSaveResult = z.object({ operationId: z.string().uuid(), out
 export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles', 'standards', 'correspondence']), reason: z.string().max(64),
   categories: z.array(z.string().max(64)).max(12) }).strict();
 const relationshipSnapshot = z.discriminatedUnion('state', [
-  z.object({ state: z.literal('ready'), peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
+  z.object({ state: z.literal('ready'), peopleFolder: z.string(), relationships: z.array(relationshipRow), notUpdated: notUpdated.optional() }).strict(),
   z.object({ state: z.literal('waiting'), waiting: importWaiting }).strict(),
 ]);
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
@@ -181,6 +182,23 @@ export const archiveMailVerification = z.discriminatedUnion('status', [
   z.object({ status: z.literal('verified'), url: correspondenceAdd.shape.url, title: correspondenceAdd.shape.title }),
   z.object({ status: z.enum(['ambiguous', 'unresolved', 'unavailable']) }),
 ]);
+const owner = z.enum(['project', 'area', 'person']);
+const time = z.number().int().nonnegative();
+/** Whether GTD and Obsidian agree, from GTD's own records: holds, gone notes, unfollowed notes, waiting changes and overdue checks. */
+export const inStepView = z.object({
+  checkedAt: time.nullable(), agree: z.boolean(), attention: z.number().int().nonnegative(),
+  holds: z.array(z.object({ owner, id: z.string(), name: z.string(), part: z.enum(['note', 'todo', 'relationships', 'standard', 'conversations', 'person']),
+    reason: z.string().max(64), words: z.string(), href: z.string() }).strict()),
+  gone: z.array(z.object({ owner, id: z.string(), name: z.string(), words: z.string(), href: z.string() }).strict()),
+  unfollowed: z.array(z.object({ folder: z.enum(['projects', 'areas', 'people']), path: z.string(), name: z.string() }).strict()),
+  writing: z.object({ count: z.number().int().nonnegative(), waiting: z.number().int().nonnegative() }).strict(),
+  notListed: z.array(z.enum(['projects', 'areas', 'people'])),
+  overdue: z.array(z.object({ job: z.string(), finishedAt: time.nullable(), words: z.string() }).strict()),
+  jobs: z.array(z.object({ job: z.string(), intervalMs: time, startedAt: time.nullable(), finishedAt: time.nullable(),
+    covered: z.number().int().nullable(), ms: time.nullable(), result: z.string().nullable(), overdue: z.boolean() }).strict()),
+  auditRotation: z.object({ owners: z.number().int().nonnegative(), perMinute: z.number().int().positive(), minutes: z.number().int().nonnegative() }).strict(),
+}).strict();
+
 export const rpcContract = defineRpcContract({
   // Until GTD has copied the People profiles, which part of the one-time import is waiting.
   readPerson: { input: personReference, output: z.union([personPage, z.object({ waiting: importWaiting }).strict()]) },
@@ -269,6 +287,7 @@ export const rpcContract = defineRpcContract({
   // Until GTD has imported the Standards, which part of the one-time import is waiting.
   readAreaStandard: { input: reference, output: z.union([areaStandard, z.object({ waiting: importWaiting }).strict()]) },
   saveAreaStandard: { input: areaStandardInput, output: standardSaveResult },
+  readInStep: { input: z.object({}).strict(), output: inStepView },
   listProjects: { input: listInput, output: pageSchema },
   listAreas: { input: areaListInput, output: areaPageSchema },
   createProject: { input: createProjectInput.or(createLocalProjectInput), output: createProjectResult },

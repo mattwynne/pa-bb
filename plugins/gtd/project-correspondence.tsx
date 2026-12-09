@@ -7,7 +7,7 @@ import { ArchiveMailFinder } from './archive-mail-finder.tsx';
 import { importWaitingMessage } from './app.tsx';
 import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
-import { holdWords } from './core/hold-words.ts';
+import { holdWords } from './domain/hold-words.ts';
 
 const refreshInterval = 5 * 60_000;
 const statuses = {

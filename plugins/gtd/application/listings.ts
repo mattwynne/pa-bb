@@ -12,7 +12,11 @@ export interface ListingStore {
   putContexts(copy: ListingCopy<ContextDefinition>): void;
   targets(): ListingCopy<AreaTarget> | undefined;
   putTargets(copy: ListingCopy<AreaTarget>): void;
+  notes(kind: FolderKind): ListingCopy<string> | undefined;
+  putNotes(kind: FolderKind, copy: ListingCopy<string>): void;
 }
+/** Folders whose note paths GTD copies from listings it already reads: the TODO audit's and the People follow's. */
+export type FolderKind = 'projects' | 'people';
 /** One listing of the Contexts and Areas folders. A part the source could not list completely is absent. */
 export interface ListingSource {
   readListings(signal: AbortSignal): Promise<{ contexts?: ListingCopy<ContextDefinition>; targets?: ListingCopy<AreaTarget> }>;
@@ -37,6 +41,13 @@ export function listingCopies(store: ListingStore) {
         return changed;
       });
     },
+    /** Keep a complete listing of a folder's notes. Returns whether the copy changed. */
+    copyNotes: (kind: FolderKind, copy: ListingCopy<string>) => store.transaction(() => {
+      const items = [...copy.items].sort(), changed = !sameCopy(store.notes(kind), { ...copy, items });
+      if (changed) store.putNotes(kind, { ...copy, items });
+      return changed;
+    }),
+    notes: (kind: FolderKind) => store.transaction(() => store.notes(kind)),
     contexts: () => store.transaction(() => store.contexts()),
     /** The notes and folders directly in `folder`, from the copy, in path order. */
     targets(folder?: string) {
@@ -59,3 +70,14 @@ export function listingCopies(store: ListingStore) {
   };
 }
 export type ListingCopies = ReturnType<typeof listingCopies>;
+
+type PeopleListing = { source: string; complete: boolean; notes: { path: string }[] };
+/** The People source, with each complete listing it gives kept as GTD's copy of the People folder. */
+export function keepingPeople<T extends { peopleFolder: string; readPeople(signal: AbortSignal): Promise<PeopleListing> }>(
+  source: T, copies: Pick<ReturnType<typeof listingCopies>, 'copyNotes'>): T {
+  return Object.create(source, { readPeople: { value: async (signal: AbortSignal) => {
+    const listing = await source.readPeople(signal);
+    if (listing.complete) copies.copyNotes('people', { source: listing.source, folder: source.peopleFolder, items: listing.notes.map(note => note.path) });
+    return listing;
+  } } }) as T;
+}

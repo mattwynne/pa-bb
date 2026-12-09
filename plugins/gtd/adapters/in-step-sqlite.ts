@@ -1,0 +1,47 @@
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { InStepStore } from '../application/in-step.ts';
+
+type Db = ReturnType<BbPluginApi['storage']['database']>;
+
+/**
+ * Reads, never writes, across GTD's tables: every hold the projector, the take-ins and the TODO audit recorded, every
+ * entity whose note has gone, and everything GTD has still to write. Each store's tables exist once GTD has started.
+ */
+export function sqliteInStepStore(db: Db): InStepStore {
+  const owners = `SELECT 'project' AS owner, id, title AS name FROM gtd_projects UNION ALL SELECT 'area', id, title FROM gtd_areas`;
+  const holds = db.prepare<[string | null, string | null], { owner: 'project' | 'area' | 'person'; id: string; name: string; part: string; reason: string }>(`
+    SELECT * FROM (
+      SELECT 'project' AS owner, id, title AS name, 'note' AS part, failure AS reason FROM gtd_projects WHERE failure IS NOT NULL
+      UNION ALL SELECT 'area', id, title, 'note', failure FROM gtd_areas WHERE failure IS NOT NULL
+      UNION ALL SELECT 'person', id, name, 'person', failure FROM gtd_people WHERE failure IS NOT NULL
+      UNION ALL SELECT 'area', s.area_id, a.title, 'standard', s.failure FROM gtd_area_standards s JOIN gtd_areas a ON a.id = s.area_id
+        WHERE s.failure IS NOT NULL
+      UNION ALL SELECT 'project', c.project_id, p.title, 'conversations', c.failure FROM gtd_project_conversation_sync c
+        JOIN gtd_projects p ON p.id = c.project_id WHERE c.failure IS NOT NULL
+      UNION ALL SELECT o.owner, o.id, o.name, 'relationships', r.failure FROM gtd_role_tables r JOIN (${owners}) o ON o.id = r.owner_id
+        WHERE r.failure IS NOT NULL
+      UNION ALL SELECT o.owner, o.id, o.name, 'todo', t.reason FROM (
+        SELECT coalesce(json_extract(checkpoint, '$.areaId'), json_extract(checkpoint, '$.projectId')) AS id,
+          coalesce(json_extract(checkpoint, '$.hold'), 'move_pending') AS reason FROM gtd_production_owners
+        WHERE active = 1 AND json_extract(checkpoint, '$.localOnly') IS NULL
+          AND (json_extract(checkpoint, '$.hold') IS NOT NULL OR json_extract(checkpoint, '$.move') IS NOT NULL)
+      ) t JOIN (${owners}) o ON o.id = t.id
+    ) WHERE ? IS NULL OR id = ? ORDER BY owner, name, part`);
+  // An entry the projector still has to write and that holds nothing, as `kind:id`.
+  const pending = db.prepare<[], { key: string }>(`
+    SELECT 'project:' || id AS key FROM gtd_projects WHERE pending = 1 AND failure IS NULL
+    UNION ALL SELECT 'area:' || id FROM gtd_areas WHERE pending = 1 AND failure IS NULL
+    UNION ALL SELECT 'standard:' || area_id FROM gtd_area_standards WHERE pending = 1 AND failure IS NULL
+    UNION ALL SELECT 'conversations:' || project_id FROM gtd_project_conversation_sync WHERE pending = 1 AND failure IS NULL
+    UNION ALL SELECT 'relationships:' || owner_id FROM gtd_role_tables WHERE pending = 1 AND failure IS NULL
+    UNION ALL SELECT 'person:' || id FROM gtd_people WHERE declared = 0 AND failure IS NULL
+    UNION ALL SELECT 'todo:' || generation FROM gtd_production_requests WHERE state = 'pending'`);
+  const paths = db.prepare<[], { owner: 'project' | 'person'; path: string }>(`
+    SELECT 'project' AS owner, path FROM gtd_projects WHERE path IS NOT NULL UNION ALL SELECT 'person', path FROM gtd_people`);
+  return {
+    transaction: run => db.transaction(run).deferred(),
+    holds: (id?: string) => holds.all(id ?? null, id ?? null) as ReturnType<InStepStore['holds']>,
+    pending: () => pending.all().map(row => row.key),
+    followed(owner) { return new Set(paths.all().filter(row => row.owner === owner).map(row => row.path)); },
+  };
+}

@@ -3,10 +3,11 @@ import { reference } from './contract.ts';
 type RecordRef = { source: string; id: string };
 export type PanelPath = 'areas' | 'projects';
 type RecordPanel = PanelPath | 'people';
-export type Destination = { panel: RecordPanel | 'actions' | 'history'; subPath?: string };
+export type Destination = { panel: RecordPanel | 'actions' | 'history' | 'obsidian'; subPath?: string };
 export const areasIndex: Destination = { panel: 'areas' };
 export const actionsIndex: Destination = { panel: 'actions' };
 export const historyIndex: Destination = { panel: 'history' };
+export const inStepIndex: Destination = { panel: 'obsidian' };
 export const peopleIndex: Destination = { panel: 'people' };
 export const unassignedArea: Destination = { panel: 'areas', subPath: 'unassigned' };
 
@@ -20,6 +21,12 @@ export function recordDestination(panel: RecordPanel, source: string, id: string
 
 export function panelHref({ panel, subPath }: Destination) {
   return `/plugins/gtd/${panel}${subPath ? `/${subPath}` : ''}`;
+}
+
+/** The destination a same-app href from `panelHref` names. */
+export function hrefDestination(href: string): Destination | undefined {
+  const [, panel, subPath] = /^\/plugins\/gtd\/(areas|projects|people)\/([A-Za-z0-9_-]+)$/.exec(href) ?? [];
+  return panel ? { panel: panel as RecordPanel, subPath } : undefined;
 }
 
 export function obsidianNoteHref(id: string, location?: { vault: string; root: string }) {

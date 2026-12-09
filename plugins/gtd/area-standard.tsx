@@ -2,7 +2,7 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import { rpcContract, standardTextLimit } from './contract.ts';
 import { importWaitingMessage } from './app.tsx';
-import { holdWords } from './core/hold-words.ts';
+import { holdWords } from './domain/hold-words.ts';
 
 type Version = { text: string; hash: string; notUpdated?: { reason: string } };
 export function AreaStandard({ source, id, hasNote }: { source: string; id: string; hasNote: boolean }) {

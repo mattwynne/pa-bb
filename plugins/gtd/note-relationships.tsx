@@ -5,6 +5,7 @@ import { rpcContract } from './contract.ts';
 import { importWaitingMessage } from './app.tsx';
 import { PersonLink } from './person-link.tsx';
 import { FoldableSection } from './foldable-section.tsx';
+import { holdWords } from './domain/hold-words.ts';
 
 type Snapshot = z.output<typeof rpcContract.readRelationships.output>;
 
@@ -42,5 +43,7 @@ export function NoteRelationships({ kind, source, id, revision, hasNote }: z.out
           <span className="gtd-relationship-role">{role}</span>
         </li>)}
       </ul> : <p className="gtd-empty" role="status">{message}</p>}
+    {result && result !== 'error' && result.state === 'ready' && result.notUpdated &&
+      <p role="status">{holdWords(kind, 'relationships', result.notUpdated.reason)}</p>}
   </FoldableSection>;
 }

@@ -11,6 +11,7 @@ import { ActionText } from './action-text.tsx';
 import { useActionPeople } from './action-people.ts';
 import { actionContexts, splitActionContexts, withActionContexts } from './core/contexts.ts';
 import { noteOperationId } from './core/operation-id.ts';
+import { holdWords } from './domain/hold-words.ts';
 
 type Snapshot = z.output<typeof rpcContract.readNoteActions.output>;
 type Change = z.input<typeof rpcContract.changeNoteAction.input>['change'];
@@ -429,6 +430,7 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
               </li>;
             })}
           </ul> : <p role="status">{empty}</p>}
+    {snapshot?.notUpdated && <p role="status">{holdWords(kind, 'todo', snapshot.notUpdated.reason)}</p>}
     {error && <p role="alert">{error}</p>}
     {namingProject && <p role="status">Preparing project title…</p>}
     {projectTarget && <dialog ref={projectDialog} className="gtd-project-dialog"

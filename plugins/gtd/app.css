@@ -509,3 +509,15 @@
 .gtd-person-candidates button:enabled:hover {
   background: color-mix(in srgb, var(--primary) 86%, var(--background));
 }
+.gtd-in-step-state { margin: 12px 0; }
+.gtd-in-step-state p { margin: 0 0 4px; }
+.gtd-nav .gtd-in-step-checked { color: var(--muted-foreground); }
+.gtd-nav [aria-labelledby^='gtd-in-step-'] { margin-block-start: 18px; }
+.gtd-nav [aria-labelledby^='gtd-in-step-'] h2 { margin-block-end: 6px; }
+.gtd-in-step-rows li { padding: 8px 0; }
+.gtd-in-step-rows p { margin: 0; }
+.gtd-in-step-words { color: var(--muted-foreground); margin: 2px 0 6px; }
+.gtd-in-step-rows a { text-decoration: underline; text-underline-offset: 2px; }
+.gtd-tab-count { display: inline-block; margin-inline-start: 6px; min-width: 18px; padding: 0 5px; border-radius: 9px; box-sizing: border-box;
+  background: var(--primary); color: var(--primary-foreground); font-size: 11px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
+.gtd-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

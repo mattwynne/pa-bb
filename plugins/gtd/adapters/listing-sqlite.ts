@@ -1,14 +1,15 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { AreaTarget, ContextDefinition, ListingCopy, ListingStore } from '../application/listings.ts';
+import type { AreaTarget, ContextDefinition, FolderKind, ListingCopy, ListingStore } from '../application/listings.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 
-/** GTD's copies of the Contexts and Areas folder listings, beside its other tables. */
+/** GTD's copies of the Contexts, Areas, Projects and People folder listings, beside its other tables. */
 export function sqliteListingStore(db: Db): ListingStore {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_listing_copies (kind TEXT PRIMARY KEY, source TEXT NOT NULL, folder TEXT NOT NULL, copied_at INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_context_copies (name TEXT PRIMARY KEY, color TEXT) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_area_target_copies (path TEXT PRIMARY KEY, kind TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_folder_note_copies (kind TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (kind, path)) STRICT;
   `);
   const scope = (kind: string) => db.prepare<[string], { source: string; folder: string }>(
     'SELECT source, folder FROM gtd_listing_copies WHERE kind = ?').get(kind);
@@ -36,6 +37,15 @@ export function sqliteListingStore(db: Db): ListingStore {
       for (const { path, kind } of copy.items) db.prepare('INSERT INTO gtd_area_target_copies VALUES (?, ?)').run(path, kind);
       record('area_targets', copy);
     },
+    notes(kind: FolderKind) {
+      const found = scope(kind);
+      return found && { ...found, items: db.prepare<[string], { path: string }>(
+        'SELECT path FROM gtd_folder_note_copies WHERE kind = ?').all(kind).map(row => row.path).sort() };
+    },
+    putNotes(kind: FolderKind, copy) {
+      db.prepare('DELETE FROM gtd_folder_note_copies WHERE kind = ?').run(kind);
+      for (const path of copy.items) db.prepare('INSERT INTO gtd_folder_note_copies VALUES (?, ?)').run(kind, path);
+      record(kind, copy);
+    },
   };
 }
-
