@@ -6,14 +6,9 @@ The one-time migration of existing Project and Area TODOs is complete and deploy
 
 GTD is the TODO editor and Obsidian shows the resulting TODO view. Ongoing reconciliation of direct Obsidian TODO edits is outside the rollout contract. Supported Project moves preserve action IDs. Renaming an owned Area or converting an owned TODO requires a checked release. Save-gated Inbox Zero approvals wait for confirmed local delivery before archiving.
 
-## Future Project status requirements
+## Follow-on architecture
 
-Implementation awaits user direction. In the deployed revision, GTD derives Project status from folders, Mark Done requires native completion, and task routes retain checked provider dependencies.
-
-- GTD should read and commit stable Project and task state with Obsidian disconnected. Done and reopen should appear in GTD immediately, with Obsidian view delivery retrying separately.
-- A receipt for a GTD-requested move can update only the confirmed file location and delivery evidence for that matching move. Project status remains controlled by the GTD status command, including when duplicate receipts arrive or a receipt arrives after reopen.
-- With the integration enabled, a deliberately initiated manual Obsidian status move may serve as a verified input to the normal GTD status command. Hold ambiguous observations for verification.
-- Inbox Zero continues to archive a save-gated conversation only after confirmed local delivery.
+In the deployed revision, Project status comes from folders, Mark Done waits for the native move, and task routes require checked Obsidian access. [Plan 035](035-standalone-gtd.md) defines the next iteration for independent GTD reads and writes and optional adapter delivery.
 
 ## Original Active Project ownership rollout
 

@@ -1,6 +1,6 @@
 # 033 — Give GTD ownership of its state
 
-**Status** · Architecture and migration plan. Opus 5.5 reviewed the initial draft. The action reconciliation and journal decisions below came from subsequent discovery.
+**Status** · Complete for the [production TODO migration](033-gtd-owned-state-production-todo.md#production-rollout-status). [Plan 035](035-standalone-gtd.md) carries forward the work to run GTD independently of Obsidian. The sections below record the original architecture and migration design.
 
 GTD will own projects, Areas, actions, contexts, people, and correspondence in its plugin SQLite database. BB, agent tools, and other plugins will use GTD queries and commands. People can keep editing the corresponding data in Obsidian. Those edits enter through the same use cases as BB edits. GTD changes become targeted edits to the vault.
 
