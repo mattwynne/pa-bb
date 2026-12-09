@@ -54,6 +54,7 @@ const categoryWords: Record<string, string> = {
   id_not_an_area_id: 'an id that is not an Area ID', duplicate_id: 'a duplicate ID', owner_mismatch: 'Actions held for another Area',
   todo_unreadable: 'a TODO section GTD cannot read exactly', note_layout: 'a note apart from its folder',
   area_outside_areas: 'a Project filed in a note outside Areas', duplicate_title: 'a duplicate title',
+  pending_change: 'a change still being saved', owner_unmatched: 'Actions held for an Area GTD cannot find',
 };
 /** Why the one-time import is waiting, in the owner's words. */
 export function importWaitingMessage({ stage, reason, categories }: z.infer<typeof importWaiting>) {

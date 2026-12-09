@@ -109,6 +109,8 @@ Feature: An existing installation upgrades itself
       | an Area note's id is not an Area ID                     | id_not_an_area_id |
       | an Area's TODO section cannot be read exactly           | todo_unreadable   |
       | GTD holds an Area's Actions under another Area's ID     | owner_mismatch    |
+      | GTD holds Actions for an Area note that has gone        | owner_unmatched   |
+      | an Action for an Area is still waiting to be saved      | pending_change    |
 
   Scenario: An unfinished Area rename is history
     Given an installation with an unfinished legacy rename of "Areas/Home.md" to "Areas/House.md"

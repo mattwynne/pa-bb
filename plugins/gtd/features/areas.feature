@@ -55,3 +55,24 @@ Feature: Areas are saved in GTD
     When someone changes the Action "Review the term" to "Review the whole term" in the note "Areas/School.md"
     And GTD checks Obsidian for changes
     Then the Area "Areas/School.md" lists "Review the whole term" and not "Review the term"
+
+  @installation
+  Scenario: A child Area's Actions follow its parent's rename
+    Given an installation whose Area "Home" has a folder with the nested note "Areas/Home/Garden.md" a Project is filed in
+    When an agent renames the Area "Home" to "House"
+    And Obsidian catches up
+    And someone adds the Action "Weed the beds" to the note "Areas/House/Garden.md"
+    And GTD checks Obsidian for changes
+    And an agent adds the Action "Mulch the beds" to the Area "Garden"
+    And GTD checks Obsidian for changes
+    Then the Area "Garden" and its note "Areas/House/Garden.md" list "Water the beds", "Weed the beds" and "Mulch the beds"
+
+  @installation
+  Scenario: A rename interrupted after an Area note without an id moved finishes later
+    Given an installation whose Area "Home" has no id and has a folder with the nested note "Areas/Home/Garden.md" a Project is filed in
+    And Obsidian refuses the next folder move
+    When an agent renames the Area "Home" to "House"
+    And Obsidian catches up
+    And someone adds the Action "Weed the beds" to the note "Areas/House.md"
+    And GTD checks Obsidian for changes
+    Then the Area "House" is at "Areas/House.md" with its folder, and lists "Review the Area" and "Weed the beds"

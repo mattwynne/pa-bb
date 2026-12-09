@@ -450,6 +450,19 @@ Given('an installation where GTD holds an Area\'s Actions under another Area\'s 
   this.installation.notes.set('Areas/Home.md', `---\nid: area-${randomUUID()}\n---\n\n## TODO\n\n`);
   await heldOwner(this, 'Areas/Home.md', 'area-' + randomUUID(), ['Sweep the porch']);
 });
+Given('an installation where GTD holds Actions for an Area note that has gone', async function (this: UpgradeWorld) {
+  installation(this);
+  await heldOwner(this, 'Areas/Gone.md', 'area-' + randomUUID(), ['Sweep the porch']);
+});
+Given('an installation where an Action for an Area is still waiting to be saved', async function (this: UpgradeWorld) {
+  installation(this);
+  await this.installation.ready;
+  const command = { kind: 'add_action', requestId: randomUUID(), target: { kind: 'area', source: 'vault', id: 'Areas/Home.md' },
+    text: 'Sweep the porch', contexts: [] };
+  this.installation.host.bb.storage.database().prepare(`INSERT INTO gtd_mutations (request_id, caller, command, scope, target, state, retry_at)
+    VALUES (?, 'inbox-zero', ?, '["obsidian","vault","Projects","Areas",true]', '["vault","Areas/Home.md"]', 'pending', 0)`)
+    .run(command.requestId, JSON.stringify(command));
+});
 Then('the Projects are imported, the Area import waits naming {string}, and the vault is unchanged',
   async function (this: UpgradeWorld, category: string) {
     assert.equal(this.status.state, 'imported', JSON.stringify(this.status));

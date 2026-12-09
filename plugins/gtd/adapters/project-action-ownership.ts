@@ -663,6 +663,19 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     lastInventory.delete('project');
     await syncOrHold(registry.generation(generation)!, signal);
   }
+  /**
+   * Point a child Area's Action owner at where its note now is, after its parent's folder moved. Its TODO section
+   * cannot be delivered until then, so unsent Actions do not hold this; an attempt in flight does.
+   */
+  function follow(generation: string, path: string, signal: AbortSignal) {
+    return serial(generation, async () => {
+      const row = registry.generation(generation);
+      if (!row?.active || row.move) throw new ProjectionHold('binding');
+      if (row.localOnly || row.path === path) return;
+      if (row.attempt) throw new ProjectionHold('todo_pending');
+      await rebind(generation, path, signal);
+    });
+  }
   /** Remove one open Project or Area Action for a conversion inside the caller's transaction. */
   function takeAction(generation: string, actionId: string, requestId: string, kind: OwnerKind = 'project') {
     const owner = { kind, id: generation };
@@ -678,7 +691,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const category = reason(error);
     return category === 'binding' ? 'note_layout' : category === 'legacy_pending' ? 'pending_change' : category;
   }
-  /** Import the complete Project catalog in one transaction, or report why it must wait. A dry run only reports. */
   /**
    * Import every Area once, in one transaction, or report why it must wait. Reads the vault; writes nothing to it.
    * An Area whose Actions GTD holds keeps them. Any other Area's TODO section is read exactly, or the import waits.
@@ -715,11 +727,13 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           problems.push({ title, reason: category === 'section' ? 'todo_unreadable' : category === 'binding' ? 'note_layout' : category });
         }
       };
+      const found = new Set<string>();
       for (const area of listed.areas) {
         // An Area that is only a folder keeps what GTD holds for its note's old path, which becomes an alias.
         const landing = area.id.endsWith('/') ? stem(area.id) + '.md' : area.id;
         const aliases = landing !== area.id && !evidence.paths.has(pathKey(landing)) ? [landing] : [];
         const owner = [area.id, ...aliases].map(path => registry.activePath(selected.source, pathKey(path))).find(row => row?.kind === 'area');
+        if (owner) found.add(pathKey(owner.path));
         await add(area.title, area.id, null, owner, aliases);
       }
       // A nested note a Project is filed in becomes a child Area of the Area it is in.
@@ -731,6 +745,14 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         if (parent) await add(posix.basename(ref.replace(/\/$/u, ''), '.md'), ref, parent.area.id, undefined, []);
         else if (!within(ref)) problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
       }
+      // A request accepted before the import that touches an Area must settle first.
+      for (const { area, path } of candidates)
+        if (legacyEvidence({ ...scopeOf(selected), path, kind: 'area', areaId: area.id, fingerprint: '' }).held)
+          problems.push({ title: area.title, reason: 'pending_change' });
+      // Every Area whose Actions GTD holds must be found, so none of them is left behind.
+      for (const row of registry.activeBindings(selected.source))
+        if (row.kind === 'area' && !found.has(pathKey(row.path)))
+          problems.push({ title: posix.basename(row.path, '.md'), reason: 'owner_unmatched' });
       if (problems.length) return { state: 'waiting' as const, reason: 'areas', problems };
       const access = await refreshAccess(selected, true);
       signal.throwIfAborted();
@@ -753,6 +775,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       return { state: 'waiting' as const, reason: reason(error) };
     }
   }
+  /** Import the complete Project catalog in one transaction, or report why it must wait. A dry run only reports. */
   async function importCatalog(readCatalog: (signal: AbortSignal) => Promise<{ projects: ProjectSnapshot; areas: AreaSnapshot }>,
     check: (scope: CatalogScope, records: { project: ProjectState; path: string }[], signal: AbortSignal) => Promise<{ id: string; reason: string }[]>,
     history: (source: string) => MoveHistory, signal: AbortSignal, dryRun = false) {
@@ -935,7 +958,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   let observationOffset = 0;
   return { request: find, status, guardedSdk,
-    importCatalog, importAreas, holdOwner, rebind, takeAction, localRow, localActions, changeLocal, initializeLocalActions, projectionPath,
+    importCatalog, importAreas, holdOwner, rebind, follow, takeAction, localRow, localActions, changeLocal, initializeLocalActions, projectionPath,
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);

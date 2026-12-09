@@ -92,8 +92,9 @@ export function sqliteAreaStore(db: Db) {
     /** The path Obsidian last had the Area at, for writing links to it. */
     pathOf: (id: string) => record(id)?.path,
     /** The Area a path refers to, if any. */
-    idOf: (path: string) => ownerOf(path),
     aliasOwner: ownerOf,
+    /** Reserve a path for an Area before its note moves there. False if another Area has it. */
+    claim: alias,
     /** One transaction, all or nothing: every Area, its aliases, and Project Area references rewritten from paths to IDs. */
     importAreas: (prepare: () => ImportedArea[], projectAreas: (toId: (path: string) => string | undefined) => void) =>
       db.transaction(() => {
@@ -136,7 +137,8 @@ export function sqliteAreaStore(db: Db) {
         if (from === to) return;
         for (const child of rows().filter(row => row.path.startsWith(from))) {
           const moved = to + child.path.slice(from.length);
-          db.prepare('UPDATE gtd_areas SET path = ? WHERE id = ?').run(moved, child.id);
+          // The child's Action owner follows its note in the next pass.
+          db.prepare('UPDATE gtd_areas SET path = ?, pending = 1 WHERE id = ?').run(moved, child.id);
           alias(moved, child.id);
         }
       }).immediate();

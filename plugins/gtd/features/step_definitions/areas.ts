@@ -140,3 +140,59 @@ Then('the Area {string} lists {string} and not {string}', async function (this: 
   assert.deepEqual(texts, [now], JSON.stringify(texts));
   assert.ok(!texts.includes(before));
 });
+
+async function nestedInstallation(world: AreaWorld, declared: boolean) {
+  const installation = world.installation = new Installation();
+  installation.notes.set('Areas/Home.md', (declared ? `---\nid: area-${randomUUID()}\n---\n\n` : '') + '## TODO\n\n- [ ] Review the Area\n');
+  installation.folders.push('Areas/Home');
+  installation.notes.set('Areas/Home/Garden.md', '## TODO\n\n- [ ] Water the beds\n');
+  installation.notes.set('Projects/Active/Paint the fence.md', `---\nid: project-${randomUUID()}\narea: "Areas/Home/Garden.md"\n---\n\n## TODO\n\n`);
+  await installation.imported();
+}
+const areaId = async (world: AreaWorld, title: string) => {
+  const { areas } = await world.installation!.tool('gtd_list_areas', {}) as { areas: { id: string; title: string; notePath: string }[] };
+  return areas.find(area => area.title === title)!;
+};
+const listed = async (world: AreaWorld, id: string) => (await world.installation!.tool('gtd_list_actions', { source: 'vault', id, kind: 'area' }))
+  .actions.map((row: { text: string }) => row.text);
+Given('an installation whose Area {string} has a folder with the nested note {string} a Project is filed in',
+  async function (this: AreaWorld, _area: string, _note: string) { await nestedInstallation(this, true); });
+Given('an installation whose Area {string} has no id and has a folder with the nested note {string} a Project is filed in',
+  async function (this: AreaWorld, _area: string, _note: string) { await nestedInstallation(this, false); });
+Given('Obsidian refuses the next folder move', function (this: AreaWorld) { this.installation!.refuseFolderMove = true; });
+When('an agent renames the Area {string} to {string}', async function (this: AreaWorld, from: string, to: string) {
+  const outcome = await this.installation!.tool('gtd_rename_area', { source: 'vault', id: (await areaId(this, from)).id, newFilename: to + '.md' });
+  assert.equal(outcome.state, 'applied', JSON.stringify(outcome));
+});
+When('Obsidian catches up', async function (this: AreaWorld) {
+  // A pass that Obsidian refused is retried by the next one, as the schedule does.
+  for (let pass = 0; pass < 3; pass++) {
+    await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+    await this.installation!.projected().catch(() => undefined);
+  }
+  await this.installation!.projected();
+});
+When('someone adds the Action {string} to the note {string}', function (this: AreaWorld, action: string, path: string) {
+  const notes = this.installation!.notes;
+  assert.ok(notes.has(path), [...notes.keys()].join(', '));
+  notes.set(path, notes.get(path)!.trimEnd() + `\n- [ ] ${action}\n`);
+});
+When('an agent adds the Action {string} to the Area {string}', async function (this: AreaWorld, action: string, title: string) {
+  const added = await this.installation!.tool('gtd_add_action', { source: 'vault', id: (await areaId(this, title)).id, kind: 'area', text: action });
+  assert.ok(!added.isError, JSON.stringify(added));
+});
+Then('the Area {string} and its note {string} list {string}, {string} and {string}',
+  async function (this: AreaWorld, title: string, path: string, first: string, second: string, third: string) {
+    const actions = [first, second, third];
+    assert.deepEqual((await listed(this, (await areaId(this, title)).id)).sort(), [...actions].sort());
+    const note = this.installation!.notes.get(path) ?? '';
+    for (const action of actions) assert.ok(note.includes(`- [ ] ${action}`), note);
+  });
+Then('the Area {string} is at {string} with its folder, and lists {string} and {string}',
+  async function (this: AreaWorld, title: string, path: string, first: string, second: string) {
+    const actions = [first, second];
+    const area = await areaId(this, title);
+    assert.equal(area.notePath, path);
+    assert.ok(this.installation!.folders.includes(path.slice(0, -3)), this.installation!.folders.join(', '));
+    assert.deepEqual((await listed(this, area.id)).sort(), [...actions].sort());
+  });

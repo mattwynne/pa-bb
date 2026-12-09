@@ -18,8 +18,8 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 
 - **One write path.** Each Area command is an application function ([`application/areas.ts`](../../plugins/gtd/application/areas.ts)) that runs one transaction: update the Area, append a journal entry with the request ID and before and after values, record the request outcome, and mark the Area and the Projects filed in it for projection. Filing a Project in a nested note records the child Area in the same transaction and journal entry as the assignment. It creates no note. SQLite and in-memory stores implement the port.
 - **One Action store.** Area Actions live in the same store and ownership registry as Project Actions, keyed by the owner's stable ID. Their TODO delivery and read-back are the Project ones.
-- **Projection.** The slice 1 projector also handles Areas. A rename moves the Area note and its companion folder; child Areas and filed Projects follow. A Project's Area links name the Area's current note. The projector never creates an Area note and never removes what it did not read.
-- **Automatic import.** At startup, after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. It records each note path as an alias, including the `.md` form of a folder Area, and rewrites Project Area references from paths to IDs. It adopts held owner rows and imports each TODO section exactly. An unfinished legacy Area rename is history. If an Area cannot be imported exactly, nothing is imported; GTD logs the categories, shows them in the panel and `gtd catalog check`, and retries.
+- **Projection.** The slice 1 projector also handles Areas. A rename moves the Area note and its companion folder; child Areas and filed Projects follow, and each child's TODO delivery follows its note. GTD reserves the new path before it moves the note, so a rename interrupted after the note moved finishes on the next pass, with or without an `id`. A Project's Area links name the Area's current note. The projector never creates an Area note and never removes what it did not read.
+- **Automatic import.** At startup, after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. It records each note path as an alias, including the `.md` form of a folder Area, and rewrites Project Area references from paths to IDs. It adopts held owner rows and imports each TODO section exactly. It waits while an earlier request that touches an Area is unsettled, and while any owner row matches no Area. An unfinished legacy Area rename is history. If an Area cannot be imported exactly, nothing is imported; GTD logs the categories, shows them in the panel and `gtd catalog check`, and retries.
 - **Existing references** resolve through the aliases. An unknown Area path stays unavailable.
 
 ## Not in this slice
@@ -34,6 +34,8 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 
 - A folder Area has no landing note, so Obsidian does not show its Actions. GTD shows them.
 - An Area note created directly in Obsidian after the import does not appear in GTD.
+- A child Area GTD records after the import, by filing a Project in a nested note, starts with no Actions. A TODO section already in that note is not shown in GTD.
+- An Area note without an `id` that is renamed or moved in Obsidian reports `note_missing`, and its TODO edits are no longer taken in. An Area note with an `id` is found and given back its GTD name.
 - The Inbox Zero iCloud sync rehearsal runs with direct mirror access only. Its legacy file-mode runs are skipped: GTD imports and delivers Actions only through Obsidian's directory grant. Running the legacy paths again needs Obsidian Desktop.
 - Code with no remaining caller, left for a later change: Obsidian's owned Project fields write (`writeOwnedProjectFields`, the `project_fields` replay type), the note identity check that serves it (`expectedNoteIdentity`), and checked moves.
 - Tables no longer read or written, left in place. Dropping them is a separate decision:
@@ -43,7 +45,7 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 
 ## Slice 3 removals
 
-The Area rename planner and its `area_renames` path, checked Area TODO activation and release (`gtd ownership activate`, `release-preview` and `release`; `ownership status` and `sync` keep `--area`), the legacy Area path that read Areas and their TODOs from Obsidian, the browse-inventory branch that ran before the catalog existed, the SQLite Action store's queue mode, Action publication, and the partial-inventory case in thread suggestions. Non-test GTD source is 11,733 lines, down from 12,034.
+The Area rename planner and its `area_renames` path, checked Area TODO activation and release (`gtd ownership activate`, `release-preview` and `release`; `ownership status` and `sync` keep `--area`), the legacy Area path that read Areas and their TODOs from Obsidian, the browse-inventory branch that ran before the catalog existed, the SQLite Action store's queue mode, Action publication, the partial-inventory case in thread suggestions, and the guarded TODO-write branch with its legacy ID check and the Obsidian adapter's unused TODO and note-change writes. Non-test GTD source is 11709 lines, down from 12,034.
 
 ## Acceptance
 

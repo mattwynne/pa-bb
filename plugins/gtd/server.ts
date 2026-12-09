@@ -358,7 +358,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       if ((await configured('projectsFolder', true)).key !== selection.key) throw new GtdError('source_unavailable');
       // Relationships are read from notes; an Area is named by its GTD ID where GTD knows the note.
       const result = { ...read, relationships: read.relationships.map(row =>
-        row.kind === 'area' ? { ...row, id: areaCatalog.idOf(row.id) ?? row.id } : row) };
+        row.kind === 'area' ? { ...row, id: areaCatalog.aliasOwner(row.id) ?? row.id } : row) };
       if (!result.complete) bb.log.warn('GTD person_relationships partial');
       return result;
     } catch (error) {
@@ -1731,7 +1731,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       // Before the Area import, a Project's Area references are still paths.
       const areas = areaCatalog.imported() ? areaCatalog : undefined;
       const project = obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-        { hold: production.holdOwner, rebind: production.rebind }, catalog.aliasOwner, areas);
+        { hold: production.holdOwner, rebind: production.rebind, follow: production.follow }, catalog.aliasOwner, areas);
       const pass = await projectionPass(catalog, project, signal, 32, areas);
       more = pass.more;
       if (!pass.projects && !pass.areas) return;
@@ -1748,7 +1748,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const { config } = await configured('projectsFolder', true);
     return new ObsidianBackend(projectionSdk, scopeFor(config)).readBoth(readSignal);
   }, (scope, records, readSignal) => obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-    { hold: production.holdOwner, rebind: production.rebind }, catalog.aliasOwner).check(records, readSignal), moveHistory, signal, dryRun);
+    { hold: production.holdOwner, rebind: production.rebind, follow: production.follow }, catalog.aliasOwner).check(records, readSignal), moveHistory, signal, dryRun);
   /** Moves the legacy Obsidian workflow recorded, newest first, as old and new note paths. */
   function moveHistory(source: string) {
     // The legacy workflow created this table; an installation that never ran it has no history.
@@ -1850,7 +1850,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         const records = catalog.projectedNotes();
         const byId = new Map(records.map(record => [record.project.id, record]));
         const found = (await obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-          { hold: production.holdOwner, rebind: production.rebind }, catalog.aliasOwner, areasReady() ? areaCatalog : undefined).check(records, signal))
+          { hold: production.holdOwner, rebind: production.rebind, follow: production.follow }, catalog.aliasOwner, areasReady() ? areaCatalog : undefined).check(records, signal))
           .map(({ id, reason }) => ({ title: byId.get(id)!.project.title, reason, unread: !byId.get(id)!.areasRead }));
         const information = found.filter(row => row.unread && row.reason.startsWith('area_'));
         return { exitCode: 0, stdout: JSON.stringify({ state: 'checked', projects: records.length,

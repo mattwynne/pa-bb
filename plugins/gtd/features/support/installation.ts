@@ -51,6 +51,8 @@ export class Installation {
   /** Section save receipts by operation ID, as Obsidian keeps them. */
   receipts = new Map<string, { outcome: 'saved_locally_pending_sync'; hash: string; previousHash: string }>();
   incomplete = false;
+  /** Obsidian refuses the next folder move once. */
+  refuseFolderMove = false;
   /** Obsidian is not running: every call to it fails. */
   offline = false;
   /** Runs before each note read, to stop GTD part-way through an import. */
@@ -110,9 +112,13 @@ export class Installation {
     }
     if (method === 'movePath' && input.kind === 'folder') {
       const index = this.folders.indexOf(input.path);
-      if (index < 0 || this.folders.includes(input.destination)) return { operationId: input.operationId, outcome: 'not_moved' };
+      if (index < 0 || this.folders.includes(input.destination) || this.refuseFolderMove)
+        return this.refuseFolderMove = false, { operationId: input.operationId, outcome: 'not_moved' };
       this.writes.push('movePath');
-      this.folders[index] = input.destination;
+      // A folder takes everything in it along.
+      const inside = (path: string) => path.startsWith(input.path + '/') ? input.destination + path.slice(input.path.length) : path;
+      this.folders = this.folders.map(folder => folder === input.path ? input.destination : inside(folder));
+      this.notes = new Map([...this.notes].map(([path, text]) => [inside(path), text]));
       return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
     }
     if (method === 'createNote') {

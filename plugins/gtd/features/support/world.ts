@@ -207,7 +207,7 @@ export class GtdWorld extends World {
   async project() {
     const vault = this.vault!;
     const areas = this.areaCatalog?.imported() ? this.areaCatalog : undefined;
-    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {} }, this.catalog!.aliasOwner, areas);
+    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {}, follow: async () => {} }, this.catalog!.aliasOwner, areas);
     return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas);
   }
   /** Run passes until nothing is marked or a pass fails. */

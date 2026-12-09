@@ -24,6 +24,8 @@ export interface ProjectVault {
 export interface ProjectOwners {
   hold<T>(generation: string, run: () => Promise<T>): Promise<T>;
   rebind(generation: string, path: string, signal: AbortSignal): Promise<void>;
+  /** Re-point a child Area's owner after its parent's folder moved. */
+  follow(generation: string, path: string, signal: AbortSignal): Promise<void>;
 }
 export type Layout = { root: string; projectsFolder: string; areasFolder: string };
 export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
@@ -44,7 +46,7 @@ const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.l
  * `areaPath` gives the note path a Project's Area reference is written as.
  */
 export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: ProjectOwners,
-  aliasOwner: (path: string) => string | undefined, areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner'>) {
+  aliasOwner: (path: string) => string | undefined, areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner' | 'claim'>) {
   const projectRoot = posix.join(layout.root, layout.projectsFolder);
   const areaRoot = posix.join(layout.root, layout.areasFolder);
   return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
@@ -72,25 +74,35 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     for (const item of items) {
       if (signal.aborted) break;
       try {
-        results.push({ id: item.area.id, ...await owners.hold(item.generation, () => projectArea(item, signal)) });
+        results.push({ id: item.area.id, ...item.area.parentId ? await followParent(item, signal)
+          : await owners.hold(item.generation, () => projectArea(item, signal)) });
       } catch (error) {
         results.push({ id: item.area.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
       }
     }
     return results;
   }
+  /** A child Area's note moves with its parent's folder. Its TODO section follows the note. */
+  async function followParent({ generation, path }: AreaProjectionItem, signal: AbortSignal) {
+    if (!await vault.note(path, signal)) throw new ProjectionHold('note_missing');
+    await owners.follow(generation, path, signal);
+    return { path, changed: 0 };
+  }
   async function projectArea({ area, generation, path: lastPath }: AreaProjectionItem, signal: AbortSignal) {
     // Only an Area with its own note directly in the Areas folder can be renamed.
-    if (area.folder || area.parentId) return { path: lastPath, changed: 0 };
+    if (area.folder) return { path: lastPath, changed: 0 };
     const scan = await vault.inventory([areaRoot], signal);
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const keys = new Set([...scan.folders, ...scan.notes.map(note => note.path)].map(pathKey));
     const recorded = notes.get(lastPath);
     const moved = scan.notes.filter(note => note.properties.id === area.id && posix.dirname(note.path) === areaRoot);
     if (moved.length > 1) throw new ProjectionHold('duplicate_id');
-    const current = recorded && (recorded.properties.id ?? area.id) === area.id ? lastPath : moved[0]?.path;
-    if (!current) throw new ProjectionHold('note_missing');
     const destination = `${areaRoot}/${area.title}.md`;
+    // A rename interrupted after its note moved is found at the destination GTD claimed for it, with or without an id.
+    const resumed = notes.get(destination);
+    const current = recorded && (recorded.properties.id ?? area.id) === area.id ? lastPath : moved[0]?.path ??
+      (resumed && (resumed.properties.id ?? area.id) === area.id && areas?.aliasOwner(destination) === area.id ? destination : undefined);
+    if (!current) throw new ProjectionHold('note_missing');
     const own = new Set([current, lastPath].flatMap(path => [pathKey(path), pathKey(stem(path))]));
     const occupied = (path: string) => keys.has(pathKey(path)) && !own.has(pathKey(path)) ||
       (areas?.aliasOwner(path) ?? area.id) !== area.id;
@@ -99,6 +111,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       if (occupied(destination) || occupied(stem(destination))) throw new ProjectionHold('destination_occupied');
       const note = await vault.note(current, signal);
       if (!note || note.properties.id !== notes.get(current)!.properties.id) throw new ProjectionHold('changed');
+      if (areas && !areas.claim(destination, area.id)) throw new ProjectionHold('destination_occupied');
       await vault.move(current, destination, 'note', note.hash, signal);
       changed++;
     }
