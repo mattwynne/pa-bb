@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, relative } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin as gtdPlugin } from '../../gtd/server.ts';
 import { plugin as icloudPlugin } from '../server.ts';
@@ -14,7 +15,8 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
   const scanningFilesystem = mode === 'direct' ? 'ready' : 'guarded';
   const directory = await mkdtemp('/tmp/pa-review-sync-');
   const remote = join(directory, 'replica/Vault');
-  const note = '# Synthetic project\n';
+  // GTD imports its catalog from the vault once; each Project note carries its stable ID.
+  const note = `---\nid: project-${randomUUID()}\n---\n\n# Synthetic project\n`;
   const hosts = new Map();
   const saves = [];
   const commits = [];
@@ -56,16 +58,14 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
           changes.push(input);
           await hooks.beforeNoteChange?.(input);
         }
+        if (id === 'gtd') await hooks.beforeGtdCall?.(method, input);
         if (id === 'gtd' && method === 'writeNoteSection') await hooks.beforeSectionWrite?.(input);
         if (id === 'gtd' && method === 'replayLocalMutation') await hooks.beforeLocalReplay?.(input);
-        // Provide ready-state inventory metadata without Desktop. Guarded
+        // Provide ready-state inventory metadata without Desktop, from the mirror's files. Guarded
         // inventory and all note mutations/receipts use the actual adapters.
-        if (method === 'vaultInventory' && areaId && (await status()).mirrors[0].filesystem === 'ready') {
+        if (method === 'vaultInventory' && (await status()).mirrors[0].filesystem === 'ready')
           return outputSchema.parse({ source: { vaultId: project.source, name: 'Synthetic', cloudConnected: true,
-            enabled: true, phase: 'ready', lastSuccess: null, failure: null },
-          notes: [areaId, project.id].map(path => ({ path, properties: {}, malformed: false })),
-          folders: ['Life/Projects', 'Life/Areas'], incomplete: false });
-        }
+            enabled: true, phase: 'ready', lastSuccess: null, failure: null }, ...await inventory(input), incomplete: false });
         return outputSchema.parse(await rpc(id, pluginId, method, input, signal));
       },
     } } });
@@ -85,7 +85,21 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
       await rm(directory, { recursive: true, force: true });
     }
   });
-  for (const folder of [local, baseline, join(remote, 'Life/Projects'), join(remote, 'Life/.obsidian')])
+  /** Notes and folders below the requested folders, with the requested frontmatter fields, as Desktop reports them. */
+  async function inventory({ root, folders = [root], fields = [] }) {
+    const entries = (await readdir(join(local, 'Life'), { recursive: true, withFileTypes: true }))
+      .map(entry => ({ path: relative(local, join(entry.parentPath, entry.name)), folder: entry.isDirectory() }))
+      .filter(({ path }) => !path.includes('/.') && folders.some(folder => path.startsWith(folder + '/')));
+    const notes = [];
+    for (const { path } of entries.filter(entry => !entry.folder && entry.path.endsWith('.md'))) {
+      const front = /^---\n([\s\S]*?)\n---\n/.exec(await readFile(join(local, path), 'utf8'))?.[1] ?? '';
+      const properties = Object.fromEntries(front.split('\n').map(line => line.split(': ')).filter(([key]) => fields.includes(key))
+        .map(([key, ...value]) => { try { return [key, JSON.parse(value.join(': '))]; } catch { return [key, value.join(': ')]; } }));
+      notes.push({ path, properties, malformed: false });
+    }
+    return { notes, folders: [...folders, ...entries.filter(entry => entry.folder).map(entry => entry.path)] };
+  }
+  for (const folder of [local, baseline, join(remote, 'Life/Projects'), join(remote, 'Life/Areas'), join(remote, 'Life/.obsidian')])
     await mkdir(folder, { recursive: true });
   await writeFile(join(remote, 'Life/.obsidian/app.json'), '{}');
   await writeFile(join(remote, project.id), note);
@@ -119,13 +133,29 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
     const grant = await rpc('obsidian', 'icloud', 'mirrorDirectoryGrant', { mirrorId: project.source, revision: 1 });
     assert.equal(grant.directory, local);
   }
+  // The first start imports GTD's Projects, then its Areas, and changes nothing in the vault.
+  const catalog = async () => JSON.parse((await gtd.harness.behavior.runCli(['catalog', 'status'])).stdout);
+  gtd.harness.behavior.runService('project-catalog-import');
+  let imported = await catalog();
+  for (let attempt = 0; attempt < 600 && !(imported.state === 'waiting' || imported.areas?.state === 'imported' || imported.areas?.state === 'waiting'); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    imported = await catalog();
+  }
+  assert.equal(imported.areas?.state, 'imported', JSON.stringify([imported, gtd.harness.inspection.logEntries, obsidian.harness.inspection.logEntries]));
+  /** Let GTD bring Obsidian up to date: project the catalog, then deliver Action lists. */
+  const catchUp = async () => {
+    await gtd.harness.behavior.runSchedule('production-action-delivery');
+    for (let attempt = 0; attempt < 600 && (await catalog()).awaitingObsidian; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+  };
+  await catchUp();
   return {
     note, saves, commits, changes, hooks, status, scanningFilesystem,
     writeReplica: body => writeFile(join(remote, project.id), body),
-    readReplica: () => readFile(join(remote, project.id), 'utf8'),
+    readReplica: (path = project.id) => readFile(join(remote, path), 'utf8'),
     writeConflict: body => writeFile(join(local, project.id + '.icloud-conflict1'), body),
     readConflict: () => readFile(join(local, project.id + '.icloud-conflict1'), 'utf8'),
     gtd: (method, input, signal) => rpc('inbox-zero', 'gtd', method, input, signal),
+    catalog, catchUp,
     drain: () => gtd.harness.behavior.runSchedule('deliver-mutations'),
     retry: () => gtd.bb.storage.database().prepare('UPDATE gtd_mutations SET retry_at = 0').run(),
     operationId: requestId => obsidian.bb.storage.database().prepare('SELECT operation_id FROM note_change_requests WHERE request_id = ?').get(requestId)?.operation_id,
