@@ -204,15 +204,12 @@ test('settings validation rejects traversal and survives reload; plugin imports 
     assert.doesNotMatch(result.stdout!, /unconfigured/); assert.match(result.stdout!, /source_unavailable/);
   } finally { await host.harness.lifecycle.dispose(); }
   const scan = await experimental_scanPublicSdkOnly(new URL('../', import.meta.url).pathname, {
-    allow: [/^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/, /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/],
+    allow: [/^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/, /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/, /^@cucumber\/cucumber$/],
   });
   // The opt-in native fixture runs the sibling provider and archive gate from the disposable checkout.
   assert.deepEqual(scan.violations.filter(({ file, specifier, reason }) =>
-    !(reason === 'outside-package' &&
-      ((file === 'test/project-action-ownership-native.test.js' &&
-        ['../../obsidian/server.ts', '../../inbox-zero/review-execution.ts'].includes(specifier)) ||
-       (file === 'test/standalone-native.test.js' &&
-        ['../../obsidian/server.ts', '../../inbox-zero/review-execution.ts', '../../inbox-zero/deck-contract.ts'].includes(specifier))))), []);
+    !(reason === 'outside-package' && file === 'test/project-action-ownership-native.test.js' &&
+      ['../../obsidian/server.ts', '../../inbox-zero/review-execution.ts'].includes(specifier))), []);
   assert.deepEqual(scan.privateDependencies, []);
 });
 

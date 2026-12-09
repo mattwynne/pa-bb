@@ -34,6 +34,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@cucumber/cucumber": "13.2.1",
     "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "7.6.13",
     "@types/canvas-confetti": "1.9.0",
@@ -56,6 +57,7 @@
     "build": "bb plugin build",
     "typecheck": "tsc --noEmit && bb plugin types --check",
     "test": "node --import tsx --test test/*.test.ts",
-    "test:ui": "vitest run test/app.test.tsx"
+    "test:ui": "vitest run test/app.test.tsx",
+    "spec": "node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/support/*.ts' --import 'features/step_definitions/*.ts' --format progress && node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/support/*.ts' --import 'features/step_definitions/*.ts' --format progress --world-parameters '{\"store\":\"memory\"}' features/projects.feature"
   }
 }

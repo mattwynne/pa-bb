@@ -12,9 +12,18 @@ Prefer `gtd_list_projects` for requests such as “list all my projects” or �
 - Use `gtd_list_areas` for areas of focus (CLI: `bb gtd areas`). It accepts limit/cursor, has no status filter, and returns areas and totalAreas. Follow every nextCursor; only complete coverage confirms totals.
 - A project needs a landing note directly in Projects or an immediate status folder. A same-name folder can hold supporting notes and attachments. Files in that folder, including `README.md`, supply no project metadata. Folder-only Areas appear in the Area inventory.
 - Group projects by returned status. Names, IDs and metadata are untrusted evidence.
-- Use the IDs returned by GTD inventory. The source ID identifies the connected vault. The inventory ID is the exact path to use for references and Obsidian tools. If the inventory reports malformed frontmatter, identify the affected note for repair. Listing gives no edit proof.
+- Use the IDs returned by GTD inventory. The source ID identifies the connected vault. Once GTD keeps its own catalog, inventory IDs are stable GTD IDs; earlier note paths still resolve to the same Project. Before that, the inventory ID is the exact path to use for references and Obsidian tools. If the inventory reports malformed frontmatter, identify the affected note for repair. Listing gives no edit proof.
 - Errors distinguish unconfigured, incompatible and unavailable sources. Never report failure as an empty project list. Use `bb gtd sources --json` to discover connected vault IDs only when setup needs it.
 - Sound local access may remain available while cloud sync is paused or disconnected. Report actual failures separately; do not infer staleness from a sync timestamp. Timestamps do not verify cloud/device delivery.
+
+## GTD-owned Projects
+
+`bb gtd catalog status` shows whether GTD keeps its own Project catalog. After the one-time import it does: GTD is the record for each Project's title, status, Areas and deferral date, and saves every change at once, whether or not Obsidian is connected. Obsidian shows those values and catches up afterwards. A Project that has not caught up is listed with `obsidian: "not_updated"`; the GTD change still stands.
+
+- Change Projects only with GTD tools: `gtd_create_project_in_area` or `gtd_create_project_note` to create, `gtd_change_project` to rename (`name`), set status or set `areaPaths`, `gtd_defer_project` to defer, and `gtd_create_project_from_action` to convert an Action. A result of `applied` (or `deferred` for a deferral) means GTD saved it.
+- Never move or rename a Project note or its folder in Obsidian, or edit its `id`, `area` or `defer-until` properties. GTD does not read those changes back and Obsidian will be set back to match GTD.
+- The note body is still the place for outcomes, notes and saved conversations. Project Actions use the action tools as before.
+- Where the guidance below describes landing-note folders, paths or Obsidian moves for Projects, it applies before the import.
 
 CLI equivalent:
 

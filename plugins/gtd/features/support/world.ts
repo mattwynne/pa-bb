@@ -1,0 +1,200 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
+import Database from 'better-sqlite3';
+import { After, setWorldConstructor, World, type IWorldOptions } from '@cucumber/cucumber';
+import { actionApplication } from '../../application/actions.ts';
+import { projectCommands, type ProjectActions, type ProjectCommands, type ProjectOutcome, type ProjectState,
+  type ProjectStore } from '../../application/projects.ts';
+import { memoryActionStore } from '../../adapters/action-memory.ts';
+import { sqliteProductionActionStore } from '../../adapters/action-sqlite.ts';
+import { memoryProjectStore } from '../../adapters/project-memory.ts';
+import { obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
+import { sqliteProjectStore, type SqliteProjects } from '../../adapters/project-sqlite.ts';
+import { projectRules } from '../../core/project-rules.ts';
+
+export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
+export const areaId = (title: string) => `Areas/${title}.md`;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+type Entry = { properties: Record<string, unknown>; body: string } | { file: string };
+
+/** A synthetic vault behind the projection's boundary. Notes are Markdown files with frontmatter properties. */
+export class FakeVault implements ProjectVault {
+  entries = new Map<string, Entry>();
+  folders = new Set(['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas']);
+  connected = true;
+  refuseMoves = false;
+  writes = 0;
+
+  async note(path: string) {
+    this.reachable();
+    const entry = this.entries.get(path);
+    return entry && 'properties' in entry ? { hash: digest(entry), properties: structuredClone(entry.properties) } : null;
+  }
+  async inventory(folders: string[]) {
+    this.reachable();
+    const under = (path: string) => folders.some(folder => path === folder || path.startsWith(folder + '/'));
+    return {
+      notes: [...this.entries].filter(([path, entry]) => 'properties' in entry && under(path))
+        .map(([path, entry]) => ({ path, properties: structuredClone((entry as { properties: Record<string, unknown> }).properties) })),
+      folders: [...this.folders].filter(under),
+    };
+  }
+  async move(path: string, destination: string, kind: 'note' | 'folder', expectedHash: string | undefined) {
+    this.reachable();
+    if (this.refuseMoves) throw new ProjectionHold('move_refused');
+    this.writes++;
+    if (kind === 'note') {
+      const entry = this.entries.get(path);
+      if (!entry || digest(entry) !== expectedHash || this.entries.has(destination)) throw new ProjectionHold('move_refused');
+      this.entries.delete(path);
+      this.entries.set(destination, entry);
+      return;
+    }
+    this.moveFolder(path, destination);
+  }
+  async create(path: string, text: string) {
+    this.reachable();
+    if (this.entries.has(path) || !this.folders.has(posix.dirname(path))) throw new ProjectionHold('create_refused');
+    this.writes++;
+    const [, front = '', body = ''] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text) ?? [];
+    const properties = Object.fromEntries(front.split('\n').filter(Boolean).map(line => {
+      const [key, ...rest] = line.split(': ');
+      const value = rest.join(': ');
+      try { return [key, JSON.parse(value)]; } catch { return [key, value]; }
+    }));
+    this.entries.set(path, { properties, body });
+  }
+  async setProperties(path: string, expectedHash: string, set: Record<string, unknown>, remove: string[]) {
+    this.reachable();
+    const entry = this.entries.get(path);
+    if (!entry || !('properties' in entry) || digest(entry) !== expectedHash) throw new ProjectionHold('save_refused');
+    this.writes++;
+    const properties = { ...entry.properties, ...structuredClone(set) };
+    for (const key of remove) delete properties[key];
+    this.entries.set(path, { ...entry, properties });
+  }
+  /** A folder move by someone else, or by the projection. */
+  moveFolder(path: string, destination: string) {
+    if (!this.folders.delete(path)) throw new ProjectionHold('move_refused');
+    this.folders.add(destination);
+    for (const [entry, value] of [...this.entries]) if (entry.startsWith(path + '/')) {
+      this.entries.delete(entry);
+      this.entries.set(destination + entry.slice(path.length), value);
+    }
+  }
+  snapshot() { return JSON.stringify([[...this.entries].sort(), [...this.folders].sort()]); }
+  private reachable() { if (!this.connected) throw new Error('Obsidian is not connected'); }
+}
+
+export class GtdWorld extends World {
+  directory = mkdtempSync(join(tmpdir(), 'gtd-spec-'));
+  storeKind: 'memory' | 'sqlite';
+  db?: Database.Database;
+  catalog?: SqliteProjects;
+  memory?: ReturnType<typeof memoryProjectStore>;
+  store!: ProjectStore;
+  actions!: ReturnType<typeof actionApplication>;
+  projects!: ProjectCommands;
+  memoryActions = memoryActionStore();
+  threads = new Map<string, string>();
+  ids = new Map<string, string>();
+  outcome?: ProjectOutcome;
+  firstOutcome?: ProjectOutcome;
+  vault?: FakeVault;
+  vaultBefore?: string;
+
+  constructor(options: IWorldOptions) {
+    super(options);
+    this.storeKind = options.parameters?.store === 'memory' ? 'memory' : 'sqlite';
+  }
+
+  get file() { return join(this.directory, 'gtd.db'); }
+  /** Open GTD over its stores, as a start or restart does. */
+  open(kind = this.storeKind) {
+    this.db?.close();
+    this.db = undefined;
+    this.catalog = undefined;
+    if (kind === 'memory') {
+      this.memory ??= memoryProjectStore();
+      this.store = this.memory.store;
+      this.actions = actionApplication(this.memoryActions, randomUUID);
+    } else {
+      this.db = new Database(this.file);
+      this.catalog = sqliteProjectStore(this.db as never);
+      this.store = this.catalog.store;
+      this.actions = actionApplication(sqliteProductionActionStore(this.db), randomUUID);
+    }
+    const owner = (id: string) => ({ kind: 'project' as const, id });
+    const port: ProjectActions = {
+      create: id => { this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${id}`, owner: owner(id), actions: [] }); },
+      take: (projectId, actionId, requestId) => {
+        const action = this.actions.queries.list(owner(projectId)).find(row => row.id === actionId && row.status !== 'done');
+        if (!action) return;
+        const result = this.actions.commands.execute({ kind: 'delete', owner: owner(projectId), actionId, requestId: 'take:' + requestId });
+        return result.status === 'committed' ? action.title : undefined;
+      },
+    };
+    this.projects = projectCommands(this.store, port, projectRules, () => 'project-' + randomUUID());
+  }
+  journal() {
+    return this.catalog ? this.catalog.journal(100) : this.memory!.journal();
+  }
+
+  byTitle(title: string): ProjectState {
+    const found = this.store.transaction(() => this.store.list()).filter(project => project.title === title);
+    if (found.length !== 1) throw new Error(`Expected one Project called ${title}, found ${found.length}`);
+    return found[0];
+  }
+  create(title: string, areas: string[] = []) {
+    const outcome = this.projects.create({ requestId: randomUUID(), title, areaIds: areas.map(areaId) });
+    if (outcome.state !== 'applied') throw new Error('Project not created: ' + outcome.state);
+    return outcome.project;
+  }
+  owner(title: string) { return { kind: 'project' as const, id: this.byTitle(title).id }; }
+  addAction(project: string, title: string) {
+    const outcome = this.actions.commands.execute({ kind: 'add', requestId: randomUUID(), owner: this.owner(project), title });
+    if (outcome.status !== 'committed') throw new Error('Action not added: ' + outcome.status);
+    this.ids.set(title, outcome.actionId!);
+    return outcome;
+  }
+  action(project: string, title: string) {
+    return this.actions.queries.list(this.owner(project)).find(action => action.title === title);
+  }
+  nextActions(project: string) {
+    const state = this.byTitle(project);
+    return state.status === 'active' ? this.actions.queries.next(this.owner(project)).map(action => action.title) : [];
+  }
+
+  // The vault side. Projection features always use the SQLite catalog, which keeps the projection marks.
+  async project() {
+    const vault = this.vault!;
+    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {} });
+    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000));
+  }
+  /** Run passes until nothing is marked or a pass fails. */
+  async settle() {
+    for (let pass = 0; pass < 5; pass++) {
+      const result = await this.project();
+      if (!result.projects || result.failed) return result;
+    }
+    throw new Error('Projection did not settle');
+  }
+  /** After a command, Obsidian catches up when it is connected. */
+  async catchUp() {
+    if (this.vault?.connected) await this.settle();
+    else if (this.vault) await this.project();
+  }
+  pathOf(title: string) {
+    const project = this.byTitle(title);
+    return [...this.vault!.entries].find(([, entry]) => 'properties' in entry && entry.properties.id === project.id)?.[0];
+  }
+}
+
+setWorldConstructor(GtdWorld);
+After(function (this: GtdWorld) {
+  this.db?.close();
+  rmSync(this.directory, { recursive: true, force: true });
+});

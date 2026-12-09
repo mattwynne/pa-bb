@@ -1,0 +1,194 @@
+import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { JournalEntry, ProjectOutcome, ProjectState, ProjectStore } from '../application/projects.ts';
+import type { Area, AreaBackend, Project, ProjectBackend } from '../core/model.ts';
+import { pathKey } from '../core/path-key.ts';
+
+type Db = ReturnType<BbPluginApi['storage']['database']>;
+export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[] };
+export type ImportedProject = { project: ProjectState; generation: string; path: string };
+type Row = { id: string; generation: string; title: string; status: ProjectState['status']; area_ids: string;
+  defer_until: string | null; path: string | null; revision: number; pending: number; failure: string | null; body: string | null };
+
+const state = (row: Row): ProjectState => ({ id: row.id, title: row.title, status: row.status,
+  areaIds: JSON.parse(row.area_ids), deferUntil: row.defer_until });
+/** The listing shape shared with Obsidian-backed catalogs. */
+export function listedProject(project: ProjectState, failure?: string | null): Project {
+  return { id: project.id, title: project.title, status: project.status,
+    ...(project.deferUntil !== null && { deferUntil: project.deferUntil }),
+    ...(project.areaIds.length && { areaIds: project.areaIds }),
+    ...(failure && { obsidian: 'not_updated' as const }) };
+}
+
+export function sqliteProjectStore(db: Db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gtd_project_catalog (
+      slot INTEGER PRIMARY KEY CHECK(slot = 1), scope TEXT NOT NULL, imported_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_projects (
+      id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE, title TEXT NOT NULL, status TEXT NOT NULL,
+      area_ids TEXT NOT NULL, defer_until TEXT, path TEXT, revision INTEGER NOT NULL,
+      pending INTEGER NOT NULL, failure TEXT, body TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_project_aliases (
+      path TEXT PRIMARY KEY, path_key TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_project_requests (
+      request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, outcome TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_project_journal (
+      sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, project_id TEXT NOT NULL, command TEXT NOT NULL,
+      before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+  `);
+  const rowById = db.prepare<[string], Row>('SELECT * FROM gtd_projects WHERE id = ?');
+  const allRows = db.prepare<[], Row>('SELECT * FROM gtd_projects ORDER BY id');
+  const insert = db.prepare(`INSERT INTO gtd_projects (id, generation, title, status, area_ids, defer_until, path, revision, pending)
+    VALUES (@id, @generation, @title, @status, @areaIds, @deferUntil, @path, 1, 1)`);
+  const update = db.prepare(`UPDATE gtd_projects SET title = @title, status = @status, area_ids = @areaIds,
+    defer_until = @deferUntil, revision = revision + 1, pending = 1 WHERE id = @id`);
+  const rowByPath = db.prepare<[string], Row>('SELECT * FROM gtd_projects WHERE path = ?');
+  const aliasOf = db.prepare<[string], { project_id: string }>('SELECT project_id FROM gtd_project_aliases WHERE path = ?');
+  const addAlias = db.prepare('INSERT OR IGNORE INTO gtd_project_aliases VALUES (?, ?, ?)');
+  const readCatalog = db.prepare<[], { scope: string }>('SELECT scope FROM gtd_project_catalog WHERE slot = 1');
+  const values = (project: ProjectState) => ({ ...project, areaIds: JSON.stringify(project.areaIds) });
+  const epoch = randomUUID();
+
+  const scope = (): CatalogScope | undefined => {
+    const row = readCatalog.get();
+    return row && JSON.parse(row.scope);
+  };
+  const record = (id: string) => rowById.get(id);
+  const resolve = ({ source, id }: { source: string; id: string }) => {
+    if (source !== scope()?.source) return;
+    // A stable ID, then a Project's current note path, then any earlier path.
+    const row = record(id) ?? rowByPath.get(id) ?? record(aliasOf.get(id)?.project_id ?? '');
+    return row && { project: state(row), generation: row.generation, path: row.path };
+  };
+
+  const store: ProjectStore = {
+    transaction: run => db.transaction(run).immediate(),
+    list: () => allRows.all().map(state),
+    get(id) {
+      const row = record(id);
+      return row && state(row);
+    },
+    save(project) {
+      if (update.run(values(project)).changes === 0)
+        insert.run({ ...values(project), generation: randomUUID(), path: null });
+    },
+    request(id) {
+      const row = db.prepare<[string], { fingerprint: string; outcome: string }>(
+        'SELECT fingerprint, outcome FROM gtd_project_requests WHERE request_id = ?').get(id);
+      return row && { fingerprint: row.fingerprint, outcome: JSON.parse(row.outcome) as ProjectOutcome };
+    },
+    recordRequest(id, fingerprint, outcome) {
+      db.prepare('INSERT INTO gtd_project_requests VALUES (?, ?, ?)').run(id, fingerprint, JSON.stringify(outcome));
+    },
+    journal({ requestId, projectId, command, before, after }: JournalEntry) {
+      db.prepare(`INSERT INTO gtd_project_journal (request_id, project_id, command, before_value, after_value, at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(requestId, projectId, command, before && JSON.stringify(before), JSON.stringify(after), Date.now());
+    },
+  };
+
+  function knownAreas(selected: CatalogScope) {
+    const areas = new Map(selected.areas?.map(area => [area.id, area]));
+    for (const project of store.list()) for (const id of project.areaIds)
+      if (!areas.has(id)) areas.set(id, { id, title: posix.basename(id, '.md') });
+    return [...areas.values()];
+  }
+  function source(selected: CatalogScope, name: string) {
+    return { backend: 'gtd', id: selected.source, name: 'GTD', scope: name,
+      observedAt: new Date().toISOString(), lastSuccessfulSync: null, sync: null };
+  }
+  function selectedScope() {
+    const selected = scope();
+    if (!selected) throw new Error('Project catalog unavailable');
+    return selected;
+  }
+  const backend: ProjectBackend = {
+    async checkAccess(signal) { signal.throwIfAborted(); },
+    async readProjects(signal) {
+      signal.throwIfAborted();
+      return { source: source(selectedScope(), 'Projects'), complete: true, warnings: [],
+        projects: allRows.all().map(row => listedProject(state(row), row.failure)) };
+    },
+  };
+  const areaBackend: AreaBackend = {
+    checkAccess: backend.checkAccess,
+    async readAreas(signal) {
+      signal.throwIfAborted();
+      const selected = selectedScope();
+      return { source: source(selected, 'Areas'), areas: knownAreas(selected),
+        complete: selected.areas !== undefined, warnings: selected.areas === undefined ? ['source_partial'] : [] };
+    },
+  };
+
+  return {
+    store, scope, resolve, backend, areaBackend,
+    generation: (id: string) => record(id)?.generation,
+    imported: (generation: string) => !!db.prepare('SELECT 1 FROM gtd_projects WHERE generation = ?').get(generation),
+    /** Bind an extra path reference, such as the note path Inbox Zero proposed for a new Project. */
+    alias(path: string, id: string) {
+      addAlias.run(path, pathKey(path), id);
+      return aliasOf.get(path)?.project_id === id;
+    },
+    /** One transaction. Imported Projects stay marked so the first projection verifies the vault. */
+    importCatalog: (selected: CatalogScope, prepare: () => ImportedProject[]) => db.transaction(() => {
+      if (scope()) return false;
+      for (const { project, generation, path } of prepare()) {
+        insert.run({ ...values(project), generation, path });
+        addAlias.run(path, pathKey(path), project.id);
+        if (aliasOf.get(path)?.project_id !== project.id) throw new Error('Duplicate Project path');
+      }
+      db.prepare('INSERT INTO gtd_project_catalog VALUES (1, ?, ?)').run(JSON.stringify(selected), Date.now());
+      return true;
+    }).immediate(),
+    journal: (limit = 20) => db.prepare<[number], { request_id: string; project_id: string; command: string;
+      before_value: string | null; after_value: string }>(
+      'SELECT request_id, project_id, command, before_value, after_value FROM gtd_project_journal ORDER BY sequence DESC LIMIT ?')
+      .all(limit).map(row => ({ requestId: row.request_id, projectId: row.project_id, command: row.command,
+        before: row.before_value === null ? null : JSON.parse(row.before_value) as ProjectState,
+        after: JSON.parse(row.after_value) as ProjectState })),
+    // Projection bookkeeping. A revision guards against clearing a mark for a later change.
+    pending: (limit: number) => db.prepare<[number], Row>(
+      'SELECT * FROM gtd_projects WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
+      .map(row => ({ project: state(row), generation: row.generation, path: row.path, revision: row.revision, body: row.body })),
+    pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_projects WHERE pending = 1').get()!.count,
+    projected(id: string, revision: number, path: string) {
+      db.transaction(() => {
+        db.prepare(`UPDATE gtd_projects SET path = ?, failure = NULL, body = NULL,
+          pending = CASE WHEN revision = ? THEN 0 ELSE 1 END WHERE id = ?`).run(path, revision, id);
+        addAlias.run(path, pathKey(path), id);
+      }).immediate();
+    },
+    reproject(generation: string) {
+      db.prepare('UPDATE gtd_projects SET pending = 1 WHERE generation = ?').run(generation);
+    },
+    failed(id: string, reason: string) {
+      db.prepare('UPDATE gtd_projects SET failure = ? WHERE id = ?').run(reason, id);
+    },
+    failure: (id: string) => record(id)?.failure ?? null,
+    failures: () => db.prepare<[], { reason: string; count: number }>(
+      'SELECT failure AS reason, count(*) AS count FROM gtd_projects WHERE failure IS NOT NULL GROUP BY failure').all(),
+    /** Initial Markdown for a Project's first note, used once by the projection. */
+    setBody(id: string, body: string) { db.prepare('UPDATE gtd_projects SET body = ? WHERE id = ?').run(body, id); },
+    aliases: (id: string) => db.prepare<[string], { path: string }>('SELECT path FROM gtd_project_aliases WHERE project_id = ?')
+      .all(id).map(row => row.path),
+    prepare(planId: string, projectId: string, status: 'active' | 'someday' | 'done') {
+      db.prepare('INSERT INTO gtd_project_requests VALUES (?, ?, ?)').run('prepared:' + planId, 'prepared', JSON.stringify({ projectId, status }));
+    },
+    prepared(planId: string) {
+      const row = db.prepare<[string], { outcome: string }>('SELECT outcome FROM gtd_project_requests WHERE request_id = ?').get('prepared:' + planId);
+      return row && JSON.parse(row.outcome) as { projectId: string; status: 'active' | 'someday' | 'done' };
+    },
+    revision() {
+      const actions = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gtd_production_action_journal'").get()
+        ? db.prepare<[], { value: number }>('SELECT coalesce(max(sequence), 0) AS value FROM gtd_production_action_journal').get()!.value : 0;
+      const projects = db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) + count(failure) AS value FROM gtd_projects').get()!.value;
+      return epoch + ':' + (projects + actions);
+    },
+  };
+}
+export type SqliteProjects = ReturnType<typeof sqliteProjectStore>;

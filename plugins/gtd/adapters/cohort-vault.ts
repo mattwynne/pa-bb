@@ -22,7 +22,8 @@ const stable = (kind: 'project' | 'area') => z.string().refine(value =>
   value.startsWith(kind + '-') && z.uuidv4().safeParse(value.slice(kind.length + 1)).success && value === value.toLowerCase());
 const binding = z.strictObject({ path, hash });
 export const cohortNoteLimit = 200;
-export const pathKey = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+import { pathKey } from '../core/path-key.ts';
+export { pathKey };
 export const cohortManifest = z.strictObject({
   generation: z.uuidv4(),
   vaultId: z.string().regex(/^[a-zA-Z0-9-]{1,64}$/),

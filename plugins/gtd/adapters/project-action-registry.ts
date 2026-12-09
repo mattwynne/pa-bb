@@ -1,6 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { BoundAction } from '../domain/action.ts';
-import { pathKey } from './cohort-vault.ts';
+import { pathKey } from '../core/path-key.ts';
 import type { TodoNewline } from './todo-section.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;

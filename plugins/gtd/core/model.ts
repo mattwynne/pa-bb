@@ -13,6 +13,8 @@ export const projectSchema = z.object({
   deferUntil: deferDate.nullable().optional(),
   areaId: z.string().min(1).max(1024).optional(),
   areaIds: areaIdsSchema.optional(),
+  /** Set when GTD could not yet bring the Obsidian note up to date. */
+  obsidian: z.literal('not_updated').optional(),
 }).strict();
 export type Project = z.infer<typeof projectSchema>;
 export function projectAreaIds(project?: Project): readonly string[] {
@@ -73,7 +75,7 @@ export const pageSchema = z.object({
 }).strict();
 export type ProjectPage = z.infer<typeof pageSchema>;
 
-export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true });
+export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true, obsidian: true });
 export type Area = z.infer<typeof areaSchema>;
 export const areaSnapshotSchema = snapshotSchema.omit({ projects: true }).extend({ areas: z.array(areaSchema).max(5000) });
 export type AreaSnapshot = z.infer<typeof areaSnapshotSchema>;

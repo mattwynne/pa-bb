@@ -5,7 +5,6 @@ import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/tes
 import { plugin } from '../server.ts';
 import { projectChanges } from '../core/project-changes.ts';
 import { productionActionRegistry } from '../adapters/project-action-registry.ts';
-import { standaloneStore } from '../adapters/standalone-sqlite.ts';
 import { leadingEmoji, parseProjectEmoji } from '../core/project-emoji.ts';
 
 const source = 'one', owner = 'Projects/Example.md', done = 'Projects/Done/Example.md';
@@ -167,45 +166,6 @@ test('agent rename requires the local catalog and legacy validation still explai
     /Use the exact project landing-note ID/);
   await assert.rejects(f.tool('gtd_create_project_in_area', { source, id: area, name: 'A / B' }),
     /Use a valid Obsidian filename/);
-});
-
-test('local deferral retires an attached unbound move and keeps an entered move for settlement', async t => {
-  const f = await setup();
-  t.after(() => f.handles.host.harness.lifecycle.dispose());
-  const scope = { source, root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
-  const db = f.handles.host.bb.storage.database();
-  const registry = productionActionRegistry(db);
-  const cases = [false, true].map(entered => {
-    const title = entered ? 'Entered' : 'Prepared';
-    const project = { title, id: 'project-' + randomUUID(), status: 'active' as const };
-    return { entered, project, generation: randomUUID(), path: `Projects/Active/${title}.md`, companion: false,
-      destination: `Projects/Done/${title}.md`, planId: randomUUID() };
-  });
-  standaloneStore(db).importCatalog(scope, 'reviewed', () => cases);
-  for (const row of cases) {
-    const expectedHash = digest({});
-    registry.put({ ...scope, projectId: row.project.id, generation: row.generation, path: row.path, active: true,
-      fingerprint: digest('fixture'), observation: 1, baseline: { hash: expectedHash, text: '', actions: [] },
-      ...(row.entered && { move: { planId: row.planId, destination: row.destination, expectedHash } }) });
-  }
-  await f.reload();
-  const reopened = f.handles.host.bb.storage.database();
-  const store = standaloneStore(reopened);
-  for (const row of cases) {
-    store.command({ requestId: randomUUID(), projectId: row.project.id, status: 'done', origin: 'gtd' });
-    const plan = { source, owner: row.path, destination: row.destination, status: 'done', standalone: true, direct: true,
-      ...(row.entered && { ownedGeneration: row.generation, noteAttempted: true }) };
-    reopened.prepare('INSERT INTO project_change_plans (id, created, plan) VALUES (?, ?, ?)')
-      .run(row.planId, Date.now(), JSON.stringify(plan));
-    store.attachPlan(row.project.id, row.path, row.destination, 'done', row.planId);
-    assert.equal((await f.tool('gtd_defer_project', { source, id: row.project.id, deferUntil: '2026-12-09' })).state, 'deferred');
-    assert.equal(store.byId(row.project.id)?.project.status, 'deferred');
-    assert.equal(store.deliveryFor(row.project.id)?.planId, row.entered ? row.planId : undefined);
-    assert.equal(store.moveOutcome(row.planId)?.moveOutcome, row.entered ? undefined : 'not_moved');
-    const saved = reopened.prepare<[string], { plan: string }>('SELECT plan FROM project_change_plans WHERE id = ?').get(row.planId)!;
-    assert.deepEqual(JSON.parse(saved.plan), row.entered ? plan : { ...plan, settled: true, noteRefused: true });
-  }
-  assert.equal(f.moves.size, 0);
 });
 
 test('GTD disposal drains an admitted project move through its support folder and thread link steps', async () => {
