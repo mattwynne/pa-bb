@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { AreaState } from '../application/areas.ts';
-import { ConversationsUnreadable, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
+import { ConversationsUnreadable, LIMIT, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { noteOperationId } from '../core/operation-id.ts';
@@ -70,8 +70,10 @@ export async function readConversations(vault: Pick<ProjectVault, 'checkedSectio
   const entries = read.map((section, i) => sectionEntries(section!.text, conversationStates[i] === 'snoozed'));
   const conversations = entries.every(Boolean) ? entries.flatMap((rows, i) =>
     rows!.map(({ line: _line, ...row }): Conversation => ({ ...row, state: conversationStates[i]! }))) : null;
-  const unique = conversations && new Set(conversations.map(row => row.url)).size === conversations.length;
-  return { hash: read[0]!.hash, texts: read.map(section => section!.text), conversations: unique ? conversations : null };
+  // Each URL once, and Active with room for the snoozed ones, which return to it.
+  const valid = conversations && new Set(conversations.map(row => row.url)).size === conversations.length &&
+    conversations.filter(row => row.state !== 'archived').length <= LIMIT;
+  return { hash: read[0]!.hash, texts: read.map(section => section!.text), conversations: valid ? conversations : null };
 }
 /** The Project notes' conversation sections as the source GTD imports and takes in conversations from. */
 export const conversationSource = (vault: Pick<ProjectVault, 'checkedSection'>, listNotes: ConversationSource['listNotes']): ConversationSource => ({
@@ -164,7 +166,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       if (!note.conversations) throw new ProjectionHold('conversations_invalid');
       const [found, wanted, base] = [note.conversations, item.conversations, item.baseline].map(list => sections(list).map(rows => JSON.stringify(rows)));
       if (found.some((section, i) => section !== wanted[i] && section !== base[i])) throw new ProjectionHold('conversations_edited');
-      const writes = conversationStates.filter((_, i) => found[i] !== wanted[i]);
+      // A section that gains a conversation is written last, so an interrupted move never lists one twice.
+      const gains = (state: ConversationState) => item.conversations.some(row => row.state === state &&
+        !note.conversations!.some(old => old.url === row.url && old.state === state));
+      const writes = conversationStates.filter((_, i) => found[i] !== wanted[i]).sort((a, b) => +gains(a) - +gains(b));
       const moved = conversationStates.flatMap((state, i) => sectionEntries(note.texts[i]!, state === 'snoozed') ?? []);
       for (const [n, state] of writes.entries()) {
         const i = conversationStates.indexOf(state), heading = correspondenceSections[state];

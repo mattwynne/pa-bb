@@ -20,6 +20,8 @@ export function sqliteConversationStore(db: Db) {
     CREATE TABLE IF NOT EXISTS gtd_project_conversations_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
   `);
   const imported = () => !!db.prepare('SELECT 1 FROM gtd_project_conversations_catalog').get();
+  const failures = () => db.prepare<[], { id: string; reason: string }>(
+    'SELECT project_id AS id, failure AS reason FROM gtd_project_conversation_sync WHERE failure IS NOT NULL ORDER BY project_id').all();
   const store: ConversationStore = {
     transaction: run => db.transaction(run).immediate(),
     imported,
@@ -66,17 +68,17 @@ export function sqliteConversationStore(db: Db) {
       ORDER BY s.failure IS NOT NULL, s.revision LIMIT ?`).all(...waiting, limit)
       .map(row => ({ projectId: row.project_id, generation: row.generation, path: row.path, revision: row.revision,
         baseline: JSON.parse(row.baseline) as Conversation[], conversations: store.list(row.project_id) })),
-    /** The Project a generation belongs to, and the version its conversation sections were last read at. */
+    /** The Project a generation belongs to, and its note. */
     byGeneration: (generation: string) => db.prepare<[string], { id: string; path: string | null }>(
       'SELECT id, path FROM gtd_projects WHERE generation = ?').get(generation),
     counts: () => db.prepare<[], { conversations: number; awaitingObsidian: number }>(`SELECT
       (SELECT count(*) FROM gtd_project_conversations) AS conversations,
       (SELECT count(*) FROM gtd_project_conversation_sync WHERE pending = 1) AS awaitingObsidian`).get()!,
     /** Each list Obsidian's note does not show, by Project ID, and why. */
-    failures: () => db.prepare<[], { id: string; reason: string }>(
-      'SELECT project_id AS id, failure AS reason FROM gtd_project_conversation_sync WHERE failure IS NOT NULL ORDER BY project_id').all(),
-    /** Changes whenever a list changes or its projection fails, so the panel refreshes. */
-    revision: () => db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) + count(failure) AS value FROM gtd_project_conversation_sync').get()!.value,
+    failures,
+    /** Changes whenever a list changes or a hold starts, ends or changes reason, so the panel refreshes. */
+    revision: () => db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) AS value FROM gtd_project_conversation_sync').get()!.value +
+      [...JSON.stringify(failures())].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) % 1e9, 0),
   };
 }
 export type SqliteConversations = ReturnType<typeof sqliteConversationStore>;

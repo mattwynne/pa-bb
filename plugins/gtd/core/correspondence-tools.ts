@@ -22,7 +22,8 @@ export const correspondenceToolNames = ['gtd_list_correspondence', 'gtd_open_cor
   'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence'] as const;
 export const conversationId = (url: string) => createHash('sha256').update(url).digest('hex');
 const states: ConversationState[] = ['active', 'archived', 'snoozed'];
-const inState = (list: Conversation[], state: ConversationState) => list.filter(row => row.state === state);
+const inState = (list: Conversation[], state: ConversationState) => list.filter(row => row.state === state)
+  .sort((a, b) => (a.returnDate ?? '').localeCompare(b.returnDate ?? '')); // Snoozed by date, as pages showed it.
 const refusals: Record<Refused | 'unknown', string> = {
   not_listed: 'List the project correspondence again and select the saved conversation ID.',
   not_found: 'List the project correspondence again and select the saved conversation ID.',

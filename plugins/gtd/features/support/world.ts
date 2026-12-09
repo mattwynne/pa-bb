@@ -56,6 +56,8 @@ export class FakeVault implements ProjectVault {
   refuseMoves = false;
   /** The section writer refuses every section save, as Obsidian does a section it cannot store exactly. */
   refuseSections = false;
+  /** The section writer saves this many more sections, then fails once, as when Obsidian goes away mid-pass. */
+  failAfter?: number;
   /** `false` when the vault cannot be listed completely. */
   listed = true;
   writes = 0;
@@ -125,6 +127,7 @@ export class FakeVault implements ProjectVault {
   async writeSection(path: string, heading: string, text: string, expectedHash: string) {
     this.reachable();
     if (this.refuseSections) throw new ProjectionHold('section_refused');
+    if (this.failAfter !== undefined && this.failAfter-- === 0) { this.failAfter = undefined; throw new ProjectionHold('unavailable'); }
     const entry = this.entries.get(path);
     if (!entry || !('properties' in entry) || digest(entry) !== expectedHash) throw new ProjectionHold('save_refused');
     this.writes++;

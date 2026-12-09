@@ -35,7 +35,6 @@ const states: ConversationState[] = ['active', 'archived', 'snoozed'];
 /** The conversations as the note's sections show them: each section's entries, in order. */
 export const sections = (list: Conversation[]) => states.map(state => list.filter(row => row.state === state)
   .map(({ url, title, returnDate }) => [url, title, returnDate ?? null]));
-const same = (a: Conversation[], b: Conversation[]) => JSON.stringify(sections(a)) === JSON.stringify(sections(b));
 const count = (list: Conversation[], state: ConversationState) => list.filter(row => row.state === state).length;
 /** Run `read` for each item, READS at a time. */
 async function inTurn<T>(items: T[], read: (item: T) => Promise<void>) {
@@ -78,13 +77,6 @@ export function projectConversations(store: ConversationStore, digest: (value: s
   /** A list that would pass the limit. Active keeps room for the snoozed ones, which return to it. */
   const full = (list: Conversation[], state: ConversationState) =>
     count(list, state) + (state === 'active' ? count(list, 'snoozed') : 0) >= LIMIT;
-  const unsnooze = (requestId: string, projectId: string, url: string) =>
-    run(requestId, ['unsnooze', projectId, url], projectId, url, 'unsnooze', (list, row) => {
-      if (!row) return { state: 'not_listed' };
-      if (row.state === 'active') return { state: 'unchanged', conversation: row };
-      if (row.state === 'archived' && full(list, 'active')) return { state: 'full' };
-      return move(list, { url, title: row.title, state: 'active' });
-    });
 
   /**
    * The sections as read by a read that started from `seen`. A section showing GTD's last write or read, or its list, is
@@ -104,10 +96,8 @@ export function projectConversations(store: ConversationStore, digest: (value: s
         return was ? 'cleared' as const : 'unchanged' as const;
       }
       if (note.every((section, i) => [base[i], ours[i]].some(other => JSON.stringify(other) === JSON.stringify(section)))) {
-        // The refusal of a section GTD's own rules accept is not tried again until the note changes.
-        const failure = was === 'section_refused' && before.version === read.version ? was : null;
-        put({ baseline: read.conversations, failure });
-        return was && !failure ? 'cleared' as const : 'unchanged' as const;
+        put({ baseline: read.conversations, failure: null });
+        return was ? 'cleared' as const : 'unchanged' as const;
       }
       if (before.pending) {
         put({ failure: 'conversations_edited' });
@@ -132,8 +122,9 @@ export function projectConversations(store: ConversationStore, digest: (value: s
       });
     },
     outcome: (requestId: string) => store.transaction(() => store.request(requestId)?.outcome),
-    add({ requestId, projectId, url, title, state }: { requestId: string; projectId: string; url: string; title: string;
+    add({ requestId, projectId, url, title: given, state }: { requestId: string; projectId: string; url: string; title: string;
       state: 'active' | 'archived' }) {
+      const title = given.replace(/\s+/g, ' ').trim(); // As a note reads it back.
       return run(requestId, ['add', projectId, url, title, state], projectId, url, 'add', (list, row) =>
         row ? { state: 'unchanged', conversation: row } : full(list, state) ? { state: 'full' } : [...list, { url, title, state }]);
     },
@@ -146,17 +137,21 @@ export function projectConversations(store: ConversationStore, digest: (value: s
     /** Snooze an active conversation, or change the date a snoozed one returns. */
     snooze({ requestId, projectId, url, returnDate }: { requestId: string; projectId: string; url: string; returnDate: string }) {
       return run(requestId, ['snooze', projectId, url, returnDate], projectId, url, 'snooze', (list, row) =>
-        !row ? { state: 'not_listed' } : row.state === 'archived' ? { state: 'archived' }
-          : row.returnDate === returnDate ? { state: 'unchanged', conversation: row }
+        !row ? { state: 'not_listed' } : row.returnDate === returnDate ? { state: 'unchanged', conversation: row }
             : row.state === 'active' && count(list, 'snoozed') >= LIMIT ? { state: 'full' }
               : move(list, { url, title: row.title, state: 'snoozed', returnDate }));
     },
     /** Return a snoozed or archived conversation to Active. */
-    unsnooze: ({ requestId, projectId, url }: { requestId: string; projectId: string; url: string }) => unsnooze(requestId, projectId, url),
-    /** Return each due or unread snoozed conversation to Active in one transaction, each once. */
+    unsnooze: ({ requestId, projectId, url }: { requestId: string; projectId: string; url: string }) =>
+      run(requestId, ['unsnooze', projectId, url], projectId, url, 'unsnooze', (list, row) => !row ? { state: 'not_listed' }
+        : row.state === 'active' ? { state: 'unchanged', conversation: row }
+          : row.state === 'archived' && full(list, 'active') ? { state: 'full' } : move(list, { url, title: row.title, state: 'active' })),
+    /** Return each conversation still snoozed until the date that was due to Active, in one transaction. */
     returnDue(projectId: string, rows: { url: string; returnDate: string }[]) {
-      return store.transaction(() => rows.filter(row => unsnooze(`return:${projectId}:${row.url}:${row.returnDate}`, projectId, row.url)
-        .state === 'applied').map(row => row.url));
+      return store.transaction(() => rows.filter(({ url, returnDate }) =>
+        run(`return:${projectId}:${url}:${current(projectId).revision}`, ['return', projectId, url, returnDate], projectId, url, 'unsnooze',
+          (list, row) => row?.state === 'snoozed' && row.returnDate === returnDate ? move(list, { url, title: row.title, state: 'active' })
+            : { state: 'not_listed' }).state === 'applied').map(row => row.url));
     },
     /** Take in the sections of each note whose version, as the audit read it, changed. A note that cannot be read keeps GTD's list. */
     async refresh(notes: { id: string; path: string; version: string }[], source: ConversationSource, signal: AbortSignal) {

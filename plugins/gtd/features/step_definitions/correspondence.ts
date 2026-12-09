@@ -135,6 +135,15 @@ Given('{string} has the snoozed conversations {string}', function (this: GtdWorl
 When('I refresh email for {string}', async function (this: ConversationWorld, title: string) {
   this.returned = (await this.mail.refresh(ref(this, title), AbortSignal.timeout(5000))).returned.map(row => row.title);
 });
+When('it is noon on {word}', function (this: GtdWorld, date: string) { this.now = Date.parse(date + 'T19:00:00Z'); });
+Given('while the mailbox is asked about {string}, {string} is snoozed in {string} until {word}',
+  function (this: ConversationWorld, asked: string, conversation: string, title: string, date: string) {
+    const get = this.mailbox.get.bind(this.mailbox);
+    this.mailbox.get = key => {
+      if (key === url(asked)) this.conversations.snooze({ ...request(this, title, conversation), returnDate: date });
+      return get(key);
+    };
+  });
 Then('{string} returned to Active', function (this: ConversationWorld, titles: string) {
   assert.deepEqual(this.returned, titles.split(', '));
 });
@@ -192,6 +201,11 @@ When('someone adds a second Active conversations section in the note for {string
 });
 When('someone adds the line {string} to the Notes section in the note for {string} in Obsidian', function (this: ConversationWorld, line: string, title: string) {
   edit(this, title, body => body.replace('Keep the gate closed.\n', `Keep the gate closed.\n${line}\n`));
+});
+Given('Obsidian goes away after the next section save', function (this: GtdWorld) { this.vault!.failAfter = 1; });
+When('someone fills Active with 40 conversations and snoozes one more in the note for {string} in Obsidian', function (this: ConversationWorld, title: string) {
+  const many = Array.from({ length: 40 }, (_, n) => `Mail ${n}`).join(', ');
+  edit(this, title, body => withConversations(body, parse(`active: ${many}; snoozed: Later until 2027-01-10`)));
 });
 When('GTD checks the Project notes the TODO audit read', async function (this: GtdWorld) {
   const notes = await Promise.all(this.store.transaction(() => this.store.list()).map(async project => {

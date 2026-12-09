@@ -77,6 +77,29 @@ Feature: A Project's saved conversations are GTD's
       Then nothing returned to Active
       And the journal records the conversation changes "unsnooze, unsnooze"
 
+    Scenario: A conversation returned early and snoozed again to the same date returns again when due
+      Given "Paint the fence" has the snoozed conversations "Booking until 2026-12-12"
+      And the mailbox reports 1 unread message for "Booking"
+      When I refresh email for "Paint the fence"
+      Then "Booking" returned to Active
+      Given the mailbox reports no unread messages for "Booking"
+      When I snooze "Booking" in "Paint the fence" until 2026-12-12
+      And it is noon on 2026-12-12
+      And I refresh email for "Paint the fence"
+      Then "Booking" returned to Active
+      And the conversations of "Paint the fence" are "active: Quote, Invoice, Booking"
+
+    Scenario: A conversation given a new date while email refreshes keeps it
+      Given "Paint the fence" has the snoozed conversations "Receipt until 2026-12-09"
+      And while the mailbox is asked about "Invoice", "Receipt" is snoozed in "Paint the fence" until 2027-02-01
+      When I refresh email for "Paint the fence"
+      Then nothing returned to Active
+      And the conversations of "Paint the fence" are "active: Quote, Invoice; snoozed: Receipt until 2027-02-01"
+
+    Scenario: A title is kept with single spaces, as a note reads it back
+      When I add the conversation "Paint  quote" to "Paint the fence"
+      Then the conversations of "Paint the fence" are "active: Quote, Invoice, Paint quote"
+
   Rule: Before the import
 
     Scenario: Until GTD has imported the conversations, nothing is shown or changed
@@ -118,6 +141,22 @@ Feature: A Project's saved conversations are GTD's
       Then the note for "Paint the fence" keeps the rewritten line for "Invoice"
       And the note for "Paint the fence" keeps the rewritten line for "Quote"
 
+    Scenario: A title GTD wrote reads back as its own, not as an edit
+      When I add the conversation "Paint  quote" to "Paint the fence"
+      And the projection runs
+      And GTD checks the Project notes the TODO audit read
+      Then the conversations of "Paint the fence" are "active: Quote, Invoice, Paint quote"
+      And the journal records the conversation changes "add"
+
+    Scenario: A move cut short between its two section saves is finished by the next pass
+      Given I archive "Quote" in "Paint the fence"
+      And Obsidian goes away after the next section save
+      When I unsnooze "Quote" in "Paint the fence"
+      And the projection runs
+      And the projection runs
+      Then the note for "Paint the fence" has the conversations "active: Invoice, Quote"
+      And GTD shows nothing waiting for conversations
+
     Scenario: When both changed, nothing is overwritten until they agree
       When someone changes the conversations in the note for "Paint the fence" to "active: Quote; archived: Invoice" in Obsidian
       And I archive "Quote" in "Paint the fence"
@@ -143,6 +182,7 @@ Feature: A Project's saved conversations are GTD's
         | edit                                                | reason                |
         | adds the line "Call the painter" to Active          | conversations_invalid |
         | adds a second Active conversations section          | section_unreadable    |
+        | fills Active with 40 conversations and snoozes one more | conversations_invalid |
 
     Scenario: A Project whose note has gone keeps its conversations and no note is created
       Given someone deletes the note for "Paint the fence" in Obsidian
