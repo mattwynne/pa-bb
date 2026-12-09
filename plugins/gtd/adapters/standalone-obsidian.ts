@@ -84,7 +84,8 @@ export function standaloneObsidian(bb: BbPluginApi, store: StandaloneStore, acti
 
   function preview(input: Target, signal: AbortSignal, preview: boolean) {
     const row = store.resolve(input);
-    if (!row || store.deliveryFor(row.project.id) || (input.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done'))
+    if (!row || !store.hasProjection(row) || store.deliveryFor(row.project.id) ||
+        (input.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done'))
       return { state: 'blocked' } as const;
     return changes.prepareStandaloneStatus({ ...input, id: row.path }, signal, { expectedHash: input.expectedHash, preview });
   }

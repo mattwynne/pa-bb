@@ -9,7 +9,7 @@ import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource, changeActions, listActions, openActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { correspondenceSections } from '../core/correspondence.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
-import { GtdError, type Project, type ProjectSnapshot, type ProjectStatus } from '../core/model.ts';
+import { deferDate, GtdError, type AreaSnapshot, type Project, type ProjectSnapshot, type ProjectStatus } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { hasProjectCompanion, statusMoveDestination } from '../core/project-move-target.ts';
 import { relationshipsHeading } from '../core/relationships.ts';
@@ -20,7 +20,7 @@ import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { bindingId, productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type OwnedMove, type Registry } from './project-action-registry.ts';
 import { pathKey } from './cohort-vault.ts';
 import { areaFromNote, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
-import type { StandaloneStore } from './standalone-sqlite.ts';
+import type { StandaloneScope, StandaloneStore } from './standalone-sqlite.ts';
 import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
@@ -618,10 +618,17 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const row = record && registry.generation(record.generation);
     if (row?.active && row.path === record?.path && ownsProject(row)) return row;
   }
+  function initializeLocalActions(selected: StandaloneScope, id: string, generation: string) {
+    const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:1`,
+      owner: { kind: 'project', id: generation }, actions: [] });
+    if (!('baseline' in seeded) || !seeded.baseline) throw new Hold('section');
+    put({ ...scopeOf(selected), path: id, projectId: id, generation, active: true, localOnly: true,
+      fingerprint: digest(id), observation: 1, baseline: { hash: digest(''), actions: [], text: '', newline: '\n', missing: true } });
+  }
   async function projectionPath(target: ActionTarget, signal: AbortSignal) {
     if (!standalone?.scope() || target.kind !== 'project') return target.id;
     const row = localRow(target);
-    if (!row || row.move) throw new Hold('binding');
+    if (!row || row.localOnly || row.move) throw new Hold('binding');
     await checkedIdentity(row, signal);
     const after = localRow(target);
     if (!after || after.generation !== row.generation || after.path !== row.path || after.move) throw new Hold('binding');
@@ -645,6 +652,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       // Preserve pre-upgrade outcomes and the exact save gate for peer requests.
       return prior.state;
     }
+    if (saveRequired && row.localOnly) return 'unavailable' as const;
     if (saveRequired && pending(row.generation)) return 'pending' as const;
     const result = commitAction(row, id, input, fingerprint, signal, saveRequired ? 'pending' : 'local');
     if (typeof result === 'string') return result;
@@ -1059,7 +1067,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     });
   }
 
-  async function importStandalone(readProjects: (selected: Selected, signal: AbortSignal) => Promise<ProjectSnapshot>,
+  async function importStandalone(readCatalog: (selected: Selected, signal: AbortSignal) =>
+    Promise<{ projects: ProjectSnapshot; areas: AreaSnapshot }>,
     retainHistory: (scope: Selected) => void, signal: AbortSignal, revision?: string) {
     if (!standalone) throw new Hold('unavailable');
     const installed = standalone.catalog();
@@ -1068,7 +1077,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       : { state: 'already_imported' as const };
     try {
       const selected = await selection();
-      const snapshot = await readProjects(selected, signal);
+      const { projects: snapshot, areas } = await readCatalog(selected, signal);
       const evidence = await inventory(selected, signal);
       if (!snapshot.complete || snapshot.source.id !== selected.source ||
           snapshot.projects.length !== evidence.paths.size) throw new Hold('inventory');
@@ -1086,10 +1095,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         candidates.push({ project, checked, row });
       }
       const lastInventory = await inventory(selected, signal);
-      const last = await readProjects(selected, signal);
-      if (!last.complete || digest(last.projects) !== digest(snapshot.projects) ||
+      const last = await readCatalog(selected, signal);
+      if (!last.projects.complete || digest(last.projects.projects) !== digest(snapshot.projects) ||
+          last.areas.complete !== areas.complete || digest(last.areas.areas) !== digest(areas.areas) ||
           digest(await selection()) !== digest(selected)) throw new Hold('revision_changed');
-      const review = digest([selected, candidates.map(({ project, checked, row }) => [
+      const scope = { ...selected, ...(areas.complete && areas.source.id === selected.source && { areas: areas.areas }) };
+      const review = digest([scope, candidates.map(({ project, checked, row }) => [
         project, checked.binding, checked.note.hash, checked.legacyRevision, checked.identityRevision, row?.generation, row?.baseline.actions,
       ])]);
       for (const { checked } of candidates) {
@@ -1105,11 +1116,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       }
       if (digest(await selection()) !== digest(selected)) throw new Hold('revision_changed');
       signal.throwIfAborted();
-      standalone.importCatalog(selected, review, () => {
+      standalone.importCatalog(scope, review, () => {
         const imported = candidates.map(({ project, checked, row }) => {
           if (legacyEvidence(checked.binding).held) throw new Hold('legacy_pending');
           const { generation } = row ?? activate(checked);
-          return { project: { ...project, id: bindingId(checked.binding) }, generation, path: project.id,
+          const deferUntil = project.status === 'deferred' ? deferDate.safeParse(checked.note.properties['defer-until']).data ?? null : undefined;
+          return { project: { ...project, id: bindingId(checked.binding), deferUntil }, generation, path: project.id,
             companion: lastInventory.folders.has(pathKey(project.id.slice(0, -3))) };
         });
         retainHistory(selected);
@@ -1298,7 +1310,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const selected = await selection().catch(() => undefined);
     const selectedScope = selected && digest(selected);
     const inScope = (row: Registry) => selectedScope === digest(scopeOf(row));
-    const selectedRows = rows.filter(row => row.active && inScope(row));
+    const selectedRows = rows.filter(row => row.active && !row.localOnly && inScope(row));
     const access = selected && selectedRows.length ? await refreshAccess(selected, true) : undefined;
     const kinds = [...new Set(selectedRows.filter(row => row.fingerprint === access).map(ownerKind))];
     const audits = new Map(selected && access ? await Promise.all(kinds.map(async kind =>
@@ -1307,6 +1319,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     for (let i = 0; i < rows.length; i += 4) {
       if (signal.aborted) break;
       results.push(...await Promise.all(rows.slice(i, i + 4).map(async row => {
+        if (row.localOnly) return statusRow(row);
         const evidence = audits.get(ownerKind(row))?.evidence;
         if (ownsProject(row) && evidence && !evidence.paths.has(pathKey(row.path)) &&
             (!row.move || retireUndispatchedStatus?.(row.move.planId, row.source, row.path, row.generation, true))) {
@@ -1354,7 +1367,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   let observationOffset = 0;
   return { route, read, change, request: find, status, control, guardedSdk, activeTarget, dependentOwner, checkLegacyTodo, moveReadiness,
-    reviewMove, runMove, moveFence, importStandalone, adoptProjectMove, localRow, localActions, changeLocal, projectionPath,
+    reviewMove, runMove, moveFence, importStandalone, adoptProjectMove, localRow, localActions, changeLocal, initializeLocalActions, projectionPath,
     blocksAreaRename: (source: string, path: string, destination: string, declaredId?: unknown) =>
       registry.activeBindings(source).some(row => row.kind === 'area' &&
         (overlapsOwner(row.path, path) || overlapsOwner(row.path, destination) ||

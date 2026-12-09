@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { Project, ProjectBackend, ProjectSnapshot } from '../core/model.ts';
-import { changeProject } from '../application/catalog.ts';
+import { deferDate, projectAreaIds, type Area, type AreaBackend, type Project, type ProjectBackend, type ProjectSnapshot } from '../core/model.ts';
+import { changeProject, type ProjectCommand } from '../application/catalog.ts';
 import { pathKey } from './cohort-vault.ts';
 
 export type LifecycleStatus = 'active' | 'done';
@@ -17,6 +18,7 @@ export type StandaloneScope = {
   root: string;
   projectsFolder: string;
   areasFolder: string;
+  areas?: Area[];
 };
 type ProjectRecord = ImportedProject & { revision: number };
 type StatusRequest = {
@@ -43,6 +45,9 @@ export function standaloneStore(db: Db) {
     CREATE TABLE IF NOT EXISTS gtd_standalone_status_requests (
       request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL,
       origin TEXT NOT NULL, revision INTEGER NOT NULL, outcome TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_standalone_project_requests (
+      request_id TEXT PRIMARY KEY, input TEXT NOT NULL, outcome TEXT NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_standalone_delivery (
       project_id TEXT PRIMARY KEY, status TEXT NOT NULL, plan_id TEXT UNIQUE,
@@ -81,6 +86,9 @@ export function standaloneStore(db: Db) {
     if (source !== scope()?.source) return;
     return byId(alias(id) ?? id);
   };
+  // Only checked imports and moves bind a vault path. Local owners use their
+  // Project ID as the internal storage key and never acquire an alias.
+  const hasProjection = (row: ProjectRecord) => alias(row.path) === row.project.id;
   function destinationAllowed(id: string, path: string) {
     const binding = db.prepare<[string], { path: string; project_id: string }>(
       'SELECT path, project_id FROM gtd_standalone_aliases WHERE path_key = ?').get(pathKey(path));
@@ -97,6 +105,19 @@ export function standaloneStore(db: Db) {
     return revisionEpoch + ':' + row.revision;
   };
   const records = () => db.prepare<[], Row>('SELECT * FROM gtd_standalone_projects ORDER BY id').all().map(decode);
+  function knownAreas(selected: StandaloneScope) {
+    const areas = new Map(selected.areas?.map(area => [area.id, area]));
+    for (const row of records()) for (const id of projectAreaIds(row.project)) {
+      // Catalogs imported by 035 retained verified Area associations but did
+      // not store the remaining Area inventory.
+      if (!areas.has(id)) areas.set(id, { id, title: posix.basename(id, '.md') });
+    }
+    return [...areas.values()];
+  }
+  function source(selected: StandaloneScope, scope: string) {
+    return { backend: 'gtd', id: selected.source, name: 'GTD', scope,
+      observedAt: new Date().toISOString(), lastSuccessfulSync: null, sync: null };
+  }
   const backend: ProjectBackend = {
     async checkAccess(signal) {
       signal.throwIfAborted();
@@ -106,12 +127,49 @@ export function standaloneStore(db: Db) {
       const selected = scope();
       if (!selected) throw new Error('Project catalog unavailable');
       return {
-        source: { backend: 'gtd', id: selected.source, name: 'GTD', scope: 'Projects',
-          observedAt: new Date().toISOString(), lastSuccessfulSync: null, sync: null },
+        source: source(selected, 'Projects'),
         projects: records().map(record => record.project), complete: true, warnings: [],
       };
     },
   };
+  const areaBackend: AreaBackend = {
+    checkAccess: backend.checkAccess,
+    async readAreas(signal) {
+      signal.throwIfAborted();
+      const selected = scope();
+      if (!selected) throw new Error('Project catalog unavailable');
+      return { source: source(selected, 'Areas'), areas: knownAreas(selected),
+        complete: selected.areas !== undefined, warnings: selected.areas === undefined ? ['source_partial'] : [] };
+    },
+  };
+  const blocked = { state: 'blocked' } as const;
+  const request = (id: string) => db.prepare<[string], { input: string; outcome: string }>(
+    'SELECT input, outcome FROM gtd_standalone_project_requests WHERE request_id = ?').get(id);
+  function withRequest<T extends { state: string }>(id: string | undefined, input: unknown, run: () => T) {
+    const fingerprint = JSON.stringify(input);
+    const prior = id && request(id);
+    if (prior) return prior.input === fingerprint ? JSON.parse(prior.outcome) as T : blocked;
+    const outcome = run();
+    if (id) db.prepare('INSERT INTO gtd_standalone_project_requests VALUES (?, ?, ?)').run(id, fingerprint, JSON.stringify(outcome));
+    return outcome;
+  }
+  const create = db.transaction(({ source, id: areaId, name, operationId }: { source: string; id?: string; name: string; operationId: string },
+    initializeActions: (selected: StandaloneScope, id: string, generation: string) => void, observedAreas?: Area[]) =>
+    withRequest(operationId, ['create', source, areaId, name], () => {
+      const selected = scope();
+      if (!selected || source !== selected.source || areaId && !(observedAreas ?? knownAreas(selected)).some(area => area.id === areaId))
+        return blocked;
+      const rows = records();
+      if (rows.length >= 5000) return blocked;
+      if (rows.some(row => pathKey(row.project.title) === pathKey(name))) return { state: 'exists' } as const;
+      const id = 'project-' + randomUUID();
+      const generation = randomUUID();
+      const project: Project = { id, title: name, status: 'active', ...(areaId && { areaId }) };
+      initializeActions(selected, id, generation);
+      db.prepare('INSERT INTO gtd_standalone_projects (id, generation, path, project, companion, revision) VALUES (?, ?, ?, ?, 0, 1)')
+        .run(id, generation, id, JSON.stringify(project));
+      return { state: 'created', id } as const;
+    })).immediate;
   const statusRequest = (id: string) => db.prepare<[string], StatusRequest & { revision: number; outcome: 'committed' | 'unchanged' }>(`
     SELECT request_id AS requestId, project_id AS projectId, status, origin, revision, outcome
     FROM gtd_standalone_status_requests WHERE request_id = ?
@@ -130,6 +188,55 @@ export function standaloneStore(db: Db) {
         confirmed ? 'links_verified' : 'move_not_verified', scope()!.source, row.path, destination);
   }
   const recordStatus = db.prepare('INSERT INTO gtd_standalone_status_requests VALUES (?, ?, ?, ?, ?, ?)');
+  function updateProject(row: ProjectRecord, command: ProjectCommand) {
+    const next = changeProject({ title: row.project.title, status: row.project.status, areaIds: [...projectAreaIds(row.project)],
+      deferUntil: row.project.deferUntil ?? null }, command);
+    const { title, status } = next;
+    const date = status === 'deferred' ? next.deferUntil : null;
+    const deferUntil = date ?? (row.project.deferUntil === undefined ? undefined : null);
+    if (title === row.project.title && status === row.project.status && deferUntil === row.project.deferUntil) return row.revision;
+    const project = { ...row.project, title, status, deferUntil };
+    const revision = row.revision + 1;
+    db.prepare('UPDATE gtd_standalone_projects SET project = ?, revision = ? WHERE id = ?')
+      .run(JSON.stringify(project), revision, row.project.id);
+    return revision;
+  }
+  const queueStatus = (row: ProjectRecord, status: LifecycleStatus) => {
+    if (hasProjection(row))
+      db.prepare('INSERT OR IGNORE INTO gtd_standalone_delivery VALUES (?, ?, NULL, ?)').run(row.project.id, status, 'pending');
+  };
+  const rename = db.transaction((input: ProjectRef & { name: string; requestId?: string }) => {
+    const row = resolve(input);
+    if (!row) return blocked;
+    const id = row.project.id;
+    return withRequest(input.requestId, ['rename', input.source, id, input.name], () => {
+      if (input.name !== row.project.title && records().some(other => other.project.id !== id &&
+        pathKey(other.project.title) === pathKey(input.name))) return blocked;
+      updateProject(row, { kind: 'rename', title: input.name });
+      return { state: 'renamed', id, projection: 'not_attempted' } as const;
+    });
+  }).immediate;
+  const defer = db.transaction((input: ProjectRef & { deferUntil: string; requestId?: string }) => {
+    const row = resolve(input);
+    if (!row) return blocked;
+    const id = row.project.id;
+    return withRequest(input.requestId, ['defer', input.source, id, input.deferUntil], () => {
+      updateProject(row, { kind: 'defer', date: input.deferUntil });
+      const work = deliveryFor(id);
+      if (work && (!work.planId || moveEvidence(work.planId)?.state === 'move_not_verified'))
+        db.prepare('DELETE FROM gtd_standalone_delivery WHERE project_id = ?').run(id);
+      return { state: 'deferred', id, deferUntil: input.deferUntil, dateVerified: true, projection: 'not_attempted' } as const;
+    });
+  }).immediate;
+  const reactivateDue = db.transaction((day: string) => {
+    const rows = db.prepare<[string], Row>(`SELECT * FROM gtd_standalone_projects
+      WHERE json_extract(project, '$.status') = 'deferred'
+        AND json_extract(project, '$.deferUntil') <= ?`).all(day).map(decode);
+    for (const row of rows) {
+      if (!deferDate.safeParse(row.project.deferUntil).success) continue;
+      updateProject(row, { kind: 'reactivate' });
+    }
+  }).immediate;
   const command = db.transaction((request: StatusRequest & { origin: 'gtd' }) => {
     const prior = statusRequest(request.requestId);
     if (prior) {
@@ -140,18 +247,13 @@ export function standaloneStore(db: Db) {
     if (!row || request.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done')
       return { state: 'blocked' } as const;
     const changed = row.project.status !== request.status;
-    const revision = row.revision + Number(changed);
+    const revision = changed ? updateProject(row, { kind: 'move', status: request.status }) : row.revision;
     const outcome = changed ? 'committed' : 'unchanged';
     if (changed) {
-      const { status } = changeProject({ title: row.project.title, status: row.project.status, areaIds: [], deferUntil: null },
-        { kind: 'move', status: request.status });
-      const project = { ...row.project, status };
-      db.prepare('UPDATE gtd_standalone_projects SET project = ?, revision = ? WHERE id = ?')
-        .run(JSON.stringify(project), revision, row.project.id);
       // An in-flight plan remains attached to its original target. Its
       // receipt only changes physical location. Settlement compares that
       // location to the latest status and queues the remaining move.
-      db.prepare('INSERT OR IGNORE INTO gtd_standalone_delivery VALUES (?, ?, NULL, ?)').run(row.project.id, status, 'pending');
+      queueStatus(row, request.status);
     }
     recordStatus.run(request.requestId, row.project.id, request.status, request.origin, revision, outcome);
     return { state: outcome, id: row.project.id, status: request.status, revision, requestId: request.requestId } as const;
@@ -163,7 +265,7 @@ export function standaloneStore(db: Db) {
     if (prior) return prior.projectId === request.projectId && prior.origin === request.origin && prior.status === request.status
       ? { state: 'already_recorded', status: prior.status } as const : { state: 'blocked' } as const;
     const row = byId(request.projectId);
-    if (!row || row.path !== from || !destinationAllowed(request.projectId, to) ||
+    if (!row || !hasProjection(row) || row.path !== from || !destinationAllowed(request.projectId, to) ||
         request.status === 'active' && row.project.status !== 'active' && row.project.status !== 'done')
       return { state: 'blocked' } as const;
     const work = deliveryFor(request.projectId);
@@ -177,9 +279,11 @@ export function standaloneStore(db: Db) {
     const status = work ? row.project.status : request.status;
     const outcome = status === row.project.status ? 'unchanged' : 'committed';
     const revision = row.revision + 1;
+    const project = { ...row.project, status,
+      ...(status !== 'deferred' && row.project.deferUntil !== undefined && { deferUntil: null }) };
     rememberPath(request.projectId, to);
     db.prepare('UPDATE gtd_standalone_projects SET project = ?, path = ?, revision = ? WHERE id = ?')
-      .run(JSON.stringify({ ...row.project, status }), to, revision, request.projectId);
+      .run(JSON.stringify(project), to, revision, request.projectId);
     if (work && status === request.status)
       db.prepare('DELETE FROM gtd_standalone_delivery WHERE project_id = ?').run(request.projectId);
     else if (work)
@@ -191,7 +295,9 @@ export function standaloneStore(db: Db) {
   }).immediate;
 
   return {
-    scope, catalog, records, backend, resolve, byId, byGeneration, command, acceptMove, statusRequest, revision, deliveryFor,
+    scope, catalog, records, backend, areaBackend, resolve, byId, byGeneration, hasProjection,
+    hasProjectRequest: (id: string) => !!request(id),
+    create, rename, defer, reactivateDue, command, acceptMove, statusRequest, revision, deliveryFor,
     imported: (generation: string) => byGeneration(generation) !== undefined,
     touchProject(generation: string) {
       db.prepare('UPDATE gtd_standalone_projects SET revision = revision + 1 WHERE generation = ?').run(generation);
@@ -234,12 +340,14 @@ export function standaloneStore(db: Db) {
       const path = confirmed ? destination : row.path;
       recordMoveOutcome(row, planId, destination, confirmed);
       if (!confirmed) {
-        db.prepare("UPDATE gtd_standalone_delivery SET state = 'needs_attention' WHERE plan_id = ?").run(planId);
+        if (row.project.status === 'deferred') db.prepare('DELETE FROM gtd_standalone_delivery WHERE plan_id = ?').run(planId);
+        else db.prepare("UPDATE gtd_standalone_delivery SET state = 'needs_attention' WHERE plan_id = ?").run(planId);
         return;
       }
       rememberPath(row.project.id, path);
       db.prepare('UPDATE gtd_standalone_projects SET path = ?, companion = ?, revision = revision + 1 WHERE id = ?').run(path, Number(companion), row.project.id);
-      if (row.project.status === work.status) db.prepare('DELETE FROM gtd_standalone_delivery WHERE plan_id = ?').run(planId);
+      if (row.project.status === work.status || row.project.status === 'deferred')
+        db.prepare('DELETE FROM gtd_standalone_delivery WHERE plan_id = ?').run(planId);
       else db.prepare("UPDATE gtd_standalone_delivery SET plan_id = NULL, state = 'pending' WHERE plan_id = ?").run(planId);
     },
     alreadyAtStatus(id: string, status: LifecycleStatus, path: string, replacing: string | null = null) {

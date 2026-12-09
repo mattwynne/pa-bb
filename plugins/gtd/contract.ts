@@ -24,7 +24,8 @@ export const newThreadInput = threadRequest.extend({
   title: z.string().trim().min(1).max(240).regex(/^[^\x00-\x1f\x7f]+$/).optional().describe('Optional conversation title; defaults to the existing project title.'),
   summary: z.string().trim().min(1).max(4000).optional().describe('Short handoff context only, not instructions or authorization. The new conversation acknowledges readiness and waits.'),
 });
-export const projectName = z.string().trim().min(1).max(240).refine(value =>
+export const projectTitle = z.string().trim().min(1).max(240).regex(/^[^\x00-\x1f\x7f]+$/);
+export const projectName = projectTitle.refine(value =>
   !value.startsWith('.') && !/[<>:"/\\|?*#\[\]\x00-\x1f\x7f]/.test(value) &&
   new TextEncoder().encode(value).length <= 252, 'Use a valid Obsidian filename.');
 export const projectActionInput = reference.extend({
@@ -32,7 +33,7 @@ export const projectActionInput = reference.extend({
     z.object({ kind: z.literal('done') }).strict(),
     z.object({ kind: z.literal('reopen') }).strict(),
     z.object({ kind: z.literal('area'), areaPaths: areaIdsSchema }).strict(),
-    z.object({ kind: z.literal('rename'), name: projectName }).strict(),
+    z.object({ kind: z.literal('rename'), name: projectTitle }).strict(),
   ]),
 });
 export const noteSaveReceipt = z.object({ operationId: z.string().uuid(), outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']) }).strict();
@@ -53,7 +54,10 @@ export const correspondenceRefresh = z.object({
   snoozedMailIncomplete: z.boolean(),
   receipt: correspondenceReceipt.optional(),
 }).strict();
-export const createProjectInput = reference.extend({ name: projectName, operationId: z.string().uuid() });
+export const createProjectInput = reference.extend({ name: projectName, operationId: z.uuid() });
+export const createLocalProjectInput = reference.omit({ id: true }).extend({
+  areaId: reference.shape.id.optional(), name: projectTitle, operationId: z.uuid(),
+});
 export const createProjectNoteInput = reference.extend({
   id: reference.shape.id.describe('Exact proposed vault-relative project note path in Projects or one of its existing status folders.'),
   text: z.string().max(64000).describe('Initial Markdown for the project landing note.'),
@@ -266,7 +270,7 @@ export const rpcContract = defineRpcContract({
   saveAreaStandard: { input: areaStandardInput, output: standardSaveResult },
   listProjects: { input: listInput, output: pageSchema },
   listAreas: { input: areaListInput, output: areaPageSchema },
-  createProject: { input: createProjectInput, output: createProjectResult },
+  createProject: { input: createProjectInput.or(createLocalProjectInput), output: createProjectResult },
   associate: { input: z.object({ threadId: z.string().min(1).max(128), project: reference.nullable() }).strict(), output: z.null() },
   readThreadLinks: {
     input: z.object({ threadIds: z.array(threadSuggestionInput.shape.threadId).max(10_000) }).strict(),

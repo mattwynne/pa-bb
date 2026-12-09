@@ -12,6 +12,7 @@ export type OwnedMove = { planId: string; destination: string; expectedHash: str
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
   | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';
 export type Registry = Binding & { generation: string; active: boolean;
+  localOnly?: true;
   baseline: { hash: string; text: string; actions: BoundAction[]; newline?: TodoNewline; missing?: true };
   observation: number; attempt?: Attempt; move?: OwnedMove;
   hold?: HoldReason; identityHeld?: boolean };
@@ -97,7 +98,7 @@ export function productionActionRegistry(db: Db) {
     }>(`SELECT path, project_key, json_extract(checkpoint, '$.move.destination') AS move_destination,
         coalesce(json_extract(checkpoint, '$.kind'), 'project') AS kind,
         json_extract(checkpoint, '$.move.planId') AS move_plan
-      FROM gtd_production_owners WHERE active = 1 AND source = ?`).all(source),
+      FROM gtd_production_owners WHERE active = 1 AND source = ? AND json_extract(checkpoint, '$.localOnly') IS NULL`).all(source),
     path: (path: string, source?: string) => db.prepare<[string, string | null], { checkpoint: string }>(
       `SELECT checkpoint FROM (
          SELECT checkpoint, row_number() OVER (PARTITION BY source ORDER BY active DESC, rowid DESC) AS preference

@@ -4,8 +4,8 @@ import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { noteEvidence, ObsidianBackend, readVaultInventory, relativeFolder, vaultOptions, type ProjectEvidence } from '../adapters/obsidian.ts';
 import { readThreadReferences } from './thread-references.ts';
-import { areaIdsSchema, projectAreaIds, statuses } from './model.ts';
-import { projectActionInput, projectName, reference } from '../contract.ts';
+import { areaIdsSchema, deferDate, projectAreaIds, statuses } from './model.ts';
+import { projectActionInput, projectName, projectTitle, reference } from '../contract.ts';
 import { noteSaveReceipt } from '../contract.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from './project-emoji.ts';
@@ -27,8 +27,11 @@ type MoveOutcome = z.infer<typeof moveOutcome>;
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 export const deferInput = z.object({
   id: relativeFolder.refine(id => id.endsWith('.md'), 'Use the exact project landing-note ID.'),
-  deferUntil: z.iso.date().refine(date => !date.startsWith('0000-'), 'Use a real calendar date in YYYY-MM-DD form.'),
+  deferUntil: deferDate,
 }).strict();
+export const deferToolInput = deferInput.extend({
+  id: reference.shape.id, source: reference.shape.source.optional(), requestId: z.uuid().optional(),
+});
 const savedLocally = 'saved_locally_pending_sync';
 function relativeAreaReference(value: unknown) {
   if (typeof value !== 'string') return false;
@@ -51,7 +54,10 @@ const changeParameters = z.object({
 }).strict();
 const oneChange = (x: z.infer<typeof changeParameters>) => [x.areaPath, x.areaPaths, x.status].filter(value => value !== undefined).length === 1;
 export const prepareInput = changeParameters.extend({ expectedHash: hash }).refine(oneChange, 'Choose exactly one change.');
-export const changeInput = changeParameters.extend({ requestId: z.uuid().optional() }).refine(oneChange, 'Choose exactly one change.');
+export const changeInput = changeParameters.extend({
+  requestId: z.uuid().optional(), name: projectTitle.optional(),
+}).refine(({ name, ...change }) => name === undefined ? oneChange(change) :
+  [change.areaPath, change.areaPaths, change.status].every(value => value === undefined), 'Choose exactly one change.');
 export const applyInput = z.object({ planId: z.string().uuid() }).strict();
 export const checkInput = z
   .object({
@@ -847,6 +853,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
   async function applyFromPanel(input: z.infer<typeof projectActionInput>, signal: AbortSignal,
     selectedScope?: Awaited<ReturnType<typeof scope>>) {
     if (input.change.kind === 'reopen') return { state: 'blocked' as const, message: 'Use the Project status tool to reopen this project.' };
+    if (input.change.kind === 'rename' && !projectName.safeParse(input.change.name).success)
+      return { state: 'blocked' as const, message: 'Use a valid Obsidian filename.' };
     const key = JSON.stringify([input.source, input.id]);
     if (panelChanges.has(key)) return { state: 'blocked' as const, message: 'A change for this project is already running.' };
     const lock = Symbol();

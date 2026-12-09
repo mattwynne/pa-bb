@@ -2,7 +2,7 @@ import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
-import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
+import { rpcContract, reference, projectName, projectTitle, type projectActionInput } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
@@ -199,8 +199,8 @@ function useLinks(ids: Iterable<string>) {
   return { links: links ?? {}, error: Boolean(error), loading: isLoading, hasCurrentRoster };
 }
 type ProjectChange = z.infer<typeof projectActionInput>['change'];
-function CreateProjectDialog({ area, source, onClose }: {
-  area: Area; source: string; onClose: (created: boolean) => void;
+function CreateProjectDialog({ area, source, standalone, onClose }: {
+  area?: Area; source: string; standalone?: boolean; onClose: (created: boolean) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const headingId = useId();
@@ -209,12 +209,13 @@ function CreateProjectDialog({ area, source, onClose }: {
   const input = useRef<HTMLInputElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const saving = useRef(false);
+  const retryId = useRef<string>(undefined);
   const [pending, setPending] = useState(false);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [created, setCreated] = useState(false);
-  const name = projectName.safeParse(draft);
+  const name = (standalone ? projectTitle : projectName).safeParse(draft);
   useLayoutEffect(() => { dialog.current?.showModal(); input.current?.focus(); }, []);
   useLayoutEffect(() => { if (unconfirmed) closeButton.current?.focus(); }, [unconfirmed]);
   const close = (refresh = created) => {
@@ -224,11 +225,12 @@ function CreateProjectDialog({ area, source, onClose }: {
   };
   const submit = async () => {
     if (!name.success || saving.current || unconfirmed) return;
-    const operationId = noteOperationId();
+    const operationId = retryId.current ?? noteOperationId();
     saving.current = true;
     setPending(true);
     setError('');
-    const result = await rpc.call('createProject', { source, id: area.id, name: name.data, operationId })
+    const areaRef = area ? (standalone ? { areaId: area.id } : { id: area.id }) : {};
+    const result = await rpc.call('createProject', { source, ...areaRef, name: name.data, operationId })
       .catch(() => ({ state: 'uncertain' } as const));
     saving.current = false;
     setPending(false);
@@ -239,10 +241,17 @@ function CreateProjectDialog({ area, source, onClose }: {
         setError(`Project saved. The emoji rename needs verification. Check GTD move plan ${result.emojiRecovery.planId} before retrying.`);
       } else close(true);
     } else if (result.state === 'uncertain') {
-      setUnconfirmed(true);
-      setError(`Obsidian could not confirm the save. Check the project list and the Obsidian receipt before trying again. Operation ID ${operationId}.`);
+      if (standalone) {
+        retryId.current = operationId;
+        setError('GTD could not confirm the save. Retry this same request.');
+      } else {
+        setUnconfirmed(true);
+        setError(`Obsidian could not confirm the save. Check the project list and the Obsidian receipt before trying again. Operation ID ${operationId}.`);
+      }
     } else {
+      retryId.current = undefined;
       setError(result.state === 'exists' ? 'This name is already in use in Projects. Choose a different name.'
+        : standalone ? 'GTD could not save the project. Refresh the project list and try again.'
         : 'The project could not be saved. Check the Area and vault status, then try again.');
       input.current?.focus();
     }
@@ -257,17 +266,17 @@ function CreateProjectDialog({ area, source, onClose }: {
     }}>
     <form onSubmit={event => { event.preventDefault(); void submit(); }}>
       <h2 id={headingId}>Add project</h2>
-      <p id={descriptionId} className="gtd-create-description">Create an active project in {area.title}.</p>
+      <p id={descriptionId} className="gtd-create-description">{area ? `Create an active project in ${area.title}.` : 'Create an active unassigned project.'}</p>
       <label>Project name
-        <input ref={input} value={draft} maxLength={240} readOnly={pending || unconfirmed}
+        <input ref={input} value={draft} maxLength={240} readOnly={pending || unconfirmed || !!retryId.current}
           onChange={event => { setDraft(event.target.value); setError(''); }} enterKeyHint="done" />
       </label>
-      {draft.trim() && !name.success && <p className="gtd-create-description">Use a valid Obsidian filename.</p>}
+      {draft.trim() && !name.success && <p className="gtd-create-description">{standalone ? 'Enter a project name without control characters.' : 'Use a valid Obsidian filename.'}</p>}
       {error && <p className="gtd-create-description" role="alert">{error}</p>}
-      {pending && <p className="gtd-create-description" role="status">Saving in Obsidian…</p>}
+      {pending && <p className="gtd-create-description" role="status">{standalone ? 'Saving in GTD…' : 'Saving in Obsidian…'}</p>}
       <div className="gtd-edit-actions">
         <button ref={closeButton} type="button" disabled={pending} onClick={() => close()}>{unconfirmed ? 'Close' : 'Cancel'}</button>
-        {!unconfirmed && <button type="submit" disabled={!name.success || pending}>Create project</button>}
+        {!unconfirmed && <button type="submit" disabled={!name.success || pending}>{retryId.current ? 'Retry save' : 'Create project'}</button>}
       </div>
     </form>
   </dialog>;
@@ -280,7 +289,7 @@ function ProjectActionDialog({ action, project, areas, standalone, onClose }: {
   const originalAreas = projectAreaIds(project);
   const [selected, selectAreas] = useState(originalAreas);
   const [name, setName] = useState(project.title);
-  const validName = projectName.safeParse(name);
+  const validName = (standalone ? projectTitle : projectName).safeParse(name);
   useLayoutEffect(() => { dialog.current?.showModal(); }, []);
   const close = (change?: ProjectChange) => { dialog.current?.close(); onClose(change); };
   const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Edit Areas' : action === 'reopen' ? 'Reopen project'
@@ -314,7 +323,7 @@ function ProjectActionDialog({ action, project, areas, standalone, onClose }: {
         : project.status === 'done'
         ? `Archive all BB threads linked to “${project.title}”.`
         : `Move “${project.title}” to Done and archive all its linked BB threads.`}</p>}
-      {action === 'rename' && name.trim() && !validName.success && <p>Use a valid Obsidian filename.</p>}
+      {action === 'rename' && name.trim() && !validName.success && <p>{standalone ? 'Enter a project name without control characters.' : 'Use a valid Obsidian filename.'}</p>}
       <div className="gtd-edit-actions">
         <button type="button" onClick={() => close()} autoFocus={action !== 'rename'}>Cancel</button>
         <button type="submit" disabled={!change}>{action === 'area' ? 'Save Areas' : action === 'rename' ? 'Rename' : title}</button>
@@ -748,7 +757,8 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     return groups;
   }, [inventory.projects, inventory.areas]);
   const unassignedProjects = projectsByArea.get(undefined) ?? [];
-  const hasUnassigned = unassigned || !!unassignedProjects.length;
+  const hasUnassigned = inventory.standalone || unassigned || !!unassignedProjects.length;
+  const creationTarget = area || unassigned ? key(inventory.source, area?.id ?? '') : undefined;
   const inArea = area ? projectsByArea.get(area.id) ?? [] : unassignedProjects;
   const visible = inArea.filter(p => status === 'all' || p.status === status);
   const mailRows = useAreaMailStatus(inventory.source, area?.id ?? (unassigned ? null : undefined), status,
@@ -775,6 +785,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     const disabled = !!busy || !inventory.standalone && !project.id.endsWith('.md');
     if (inventory.standalone) {
       return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
+        { label: 'Rename…', icon: 'Edit', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
         project.status === 'done'
           ? { label: 'Reopen project', icon: 'RotateCcw', disabled, run: trigger => setProjectAction({ kind: 'reopen', project, trigger }) }
           : { label: 'Mark as done', icon: 'Check', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
@@ -818,6 +829,10 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           {area && <RowActions label={`Actions for Area ${area.title}`} actions={areaActions} />}
         </div>
       </header>
+      {inventory.standalone && project?.status === 'deferred' && <p className="gtd-create-description">
+        {project.deferUntil ? <>Deferred until <time dateTime={project.deferUntil}>{project.deferUntil}</time></>
+          : 'Deferral date unknown'}
+      </p>}
       {inventory.loading && <p role="status">Loading GTD…</p>}
       {(inventory.error || watchError || partial) && <div className="gtd-read-error">
         {inventory.error && <p role="alert">{inventory.error}</p>}
@@ -863,9 +878,9 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
         {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
         <FoldableSection key={`projects:${key(inventory.source, area?.id ?? '')}`} title="Projects" tools={
-          <FilterControls label="Project status" action={area && !inventory.standalone && <button ref={addProject} type="button" className="gtd-row-action"
+          <FilterControls label="Project status" action={(area || inventory.standalone && unassigned) && <button ref={addProject} type="button" className="gtd-row-action"
             aria-label="Add project" title="Add project" disabled={!!busy || !!inventory.error}
-            onClick={() => setCreateTarget(key(inventory.source, area.id))}><Icon name="Plus" aria-hidden="true" /></button>}>
+            onClick={() => setCreateTarget(creationTarget)}><Icon name="Plus" aria-hidden="true" /></button>}>
             {(Object.keys(projectStatuses) as ProjectFilter[]).map(value => <FilterOption key={value} type="radio" name={statusGroup}
               label={projectStatuses[value]} checked={status === value} onChange={() => { lastProjectFilter = value; setStatus(value); }} />)}
           </FilterControls>
@@ -899,12 +914,12 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       </div>}
       {notice && <p role="status">{notice}</p>}
     </div>
-    {area && createTarget === key(inventory.source, area.id) && <CreateProjectDialog area={area} source={inventory.source} onClose={created => {
+    {createTarget && createTarget === creationTarget && <CreateProjectDialog area={area} source={inventory.source} standalone={inventory.standalone} onClose={created => {
       setCreateTarget(undefined);
       addProject.current?.focus({ preventScroll: true });
       if (created) {
         if (status !== 'active' && status !== 'all') { lastProjectFilter = 'active'; setStatus('active'); }
-        setNotice('Project created in Obsidian.');
+        setNotice(inventory.standalone ? 'Project created in GTD.' : 'Project created in Obsidian.');
         refreshInventory(true);
       }
     }} />}

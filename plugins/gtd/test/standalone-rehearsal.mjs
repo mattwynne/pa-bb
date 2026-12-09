@@ -40,6 +40,9 @@ const id = 'project-7502585e-65a4-4cf6-93d0-61af616d9336';
 const legacyTarget = { kind: 'project', source, id: path };
 const target = { kind: 'project', source, id };
 const stableRef = { source, id };
+const workshop = 'Areas/Workshop.md';
+const importedDate = '2000-01-01';
+const localLifecycle = process.env.BB_REVIEW_MODE === 'local-lifecycle';
 const url = (id) => base + '/plugins/gtd/projects/' + Buffer.from(JSON.stringify([source, id])).toString('base64url');
 const hash = text => createHash('sha256').update(text).digest('hex');
 const exec = promisify(execFile);
@@ -142,15 +145,65 @@ async function explicitMove(from = path, to = donePath) {
 }
 const acceptMove = input => agent('gtd_accept_obsidian_project_move', input);
 
+async function verifyPublishedCatalog(browser, projectId) {
+  // Reopen an actual catalog imported by the published 035 build. Its note
+  // hash alone cannot recover a defer-until value when the vault is absent.
+  await stop('daemon');
+  await stop('server');
+  await rm(vault, { recursive: true });
+  await cp(join(root, 'original-vault'), vault, { recursive: true });
+  await cp(join(root, 'before'), join(root, '035-catalog'), { recursive: true });
+  env.BB_DATA_DIR = join(root, '035-catalog');
+  env.PA_GTD_STANDALONE_REHEARSAL = '1';
+  const published035 = '902da43';
+  const publishedArchive = (await exec('git', ['archive', published035, 'plugins/gtd'],
+    { cwd: resolve(gtd, '../..'), encoding: 'buffer', maxBuffer: 16_000_000 })).stdout;
+  await writeFile(join(root, '035.tar'), publishedArchive);
+  await exec('tar', ['-xf', join(root, '035.tar'), '-C', join(root, 'code')]);
+  await cli('plugin', 'build', legacy);
+  await startServer();
+  await until(projectList, value => Array.isArray(value.projects));
+  const review035 = await reviewed();
+  assert.equal(review035.state, 'reviewed');
+  assert.equal((await reviewed('--revision', review035.revision)).state, 'imported');
+  const oldDeferred = (await projectList()).projects.find(project => project.id === projectId);
+  assert.equal(oldDeferred.status, 'deferred');
+  assert.equal(oldDeferred.deferUntil, undefined);
+  await cli('plugin', 'remove', 'obsidian', '--json');
+  await cli('plugin', 'config', 'gtd', 'set', 'automaticReactivation', 'true');
+  await stop('server');
+  delete env.PA_GTD_STANDALONE_REHEARSAL;
+  await cp(gtd, legacy, { recursive: true, filter: src => !['node_modules', 'dist'].includes(src.split('/').at(-1)) });
+  await cli('plugin', 'build', legacy);
+  await startServer();
+  const reopened = await until(projectList, value => Array.isArray(value.projects));
+  assert.ok(!(await command('plugin', 'list', '--json')).plugins.some(plugin => plugin.id === 'obsidian'));
+  assert.deepEqual(reopened.projects.find(project => project.id === projectId), oldDeferred);
+  assert.equal((await rpc('gtd', 'browseActions')).actions.some(action => action.id === oldDeferred.id), false);
+  const unknownPage = await browser.newPage({ viewport: { width: 390, height: 880 } });
+  await unknownPage.goto(url(oldDeferred.id));
+  await unknownPage.getByText('Deferral date unknown', { exact: true }).waitFor();
+  await unknownPage.screenshot({ path: join(artifacts, 'local-unknown-date-390.png') });
+  await unknownPage.close();
+}
+async function report(evidence) {
+  await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n');
+  console.log(JSON.stringify(evidence));
+  console.log('Evidence: ' + artifacts);
+}
+
 let browser;
-try {
+rehearsal: try {
   await mkdir(join(root, 'home'));
   await Promise.all(['Projects/Active/' + title, 'Projects/Done', 'Projects/Someday', 'Projects/Deferred', 'Areas']
     .map(folder => mkdir(join(vault, folder), { recursive: true })));
   await writeFile(join(vault, path), `---\nid: ${id}\n---\n\n## TODO\n\n- [ ] Sand the wood\n\n## Notes\n\nKeep this.\n`);
   await writeFile(join(vault, path.slice(0, -3), 'Supplies.md'), '# Supplies\n');
-  for (const [folder, title] of [['Deferred', 'Order stain'], ['Someday', 'Make a side table'], ['Done', 'Polish the seat']])
-    await writeFile(join(vault, 'Projects', folder, title + '.md'), `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Generated task\n`);
+  await writeFile(join(vault, workshop), '# Workshop\n');
+  for (const [folder, title] of [['Deferred', 'Order stain'], ['Someday', 'Make a side table'], ['Done', 'Polish the seat']]) {
+    const date = folder === 'Deferred' ? `defer-until: ${importedDate}\n` : '';
+    await writeFile(join(vault, 'Projects', folder, title + '.md'), `---\nid: project-${randomUUID()}\n${date}---\n\n## TODO\n\n- [ ] Generated task\n`);
+  }
   await mkdir(join(root, 'code'));
   const archive = (await exec('git', ['archive', priorBuild, 'plugins/gtd', 'shared'],
     { cwd: resolve(gtd, '../..'), encoding: 'buffer', maxBuffer: 16_000_000 })).stdout;
@@ -199,6 +252,7 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   const originalTasks = await rpc('gtd', 'readNoteActions', legacyTarget);
   await stop('daemon');
   await stop('server');
+  await cp(vault, join(root, 'original-vault'), { recursive: true });
   const oldDb = new Database(database(), { readonly: true });
   const oldIds = oldDb.prepare('SELECT id FROM gtd_production_action_rows WHERE owner_id = ? AND present = 1 ORDER BY id')
     .pluck().all(oldOwner.generation);
@@ -223,6 +277,16 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   const importedInventory = await projectList();
   assert.deepEqual(importedInventory.projects.map(({ title, status }) => [title, status]),
     originalInventory.projects.map(({ title, status }) => [title, status]));
+  const importedDeferred = importedInventory.projects.find(project => project.title === 'Order stain');
+  assert.equal(importedDeferred.deferUntil, importedDate);
+  const liveOnlyArea = 'Areas/Finishing.md';
+  if (localLifecycle) {
+    await rename(join(vault, workshop), join(vault, liveOnlyArea));
+    assert.deepEqual((await rpc('gtd', 'listAreas', {})).areas.map(area => area.id), [liveOnlyArea]);
+    assert.equal((await rpc('gtd', 'createProject', { source, areaId: workshop, name: 'Stale Area', operationId: randomUUID() })).state, 'blocked');
+    assert.equal((await rpc('gtd', 'createProject', { source, areaId: liveOnlyArea, name: 'Check Area ventilation', operationId: randomUUID() })).state, 'created');
+    await rename(join(vault, liveOnlyArea), join(vault, workshop));
+  }
   assert.equal(await inbox('mutationOutcome', { requestId: historic.requestId }), 'applied');
   assert.deepEqual(await rpc('gtd', 'readThreadLinks', { threadIds: [linked.threadId] }),
     { [linked.threadId]: { project: stableRef } });
@@ -238,6 +302,8 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   await startServer();
   await startDaemon();
   assert.ok(!(await command('plugin', 'list', '--json')).plugins.some(plugin => plugin.id === 'obsidian'));
+  if (localLifecycle)
+    assert.equal((await rpc('gtd', 'createProject', { source, name: title, operationId: randomUUID() })).state, 'exists');
   assert.deepEqual(await inbox('inboxZeroCheckStatus', { planId: historicalPlan }), { state: 'links_verified', destination: donePath });
   const historicalCheck = (await agent('gtd_check_project_change', { planId: historicalPlan, finishLinks: true })).value;
   assert.equal(historicalCheck.state, 'links_verified');
@@ -245,7 +311,7 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   assert.equal(historicalCheck.destination, donePath);
   assert.equal(await status(), 'active');
 
-  assert.equal((await agent('gtd_list_projects', { status: 'active' })).value.projects[0].id, id);
+  assert.ok((await agent('gtd_list_projects', { status: 'active' })).value.projects.some(project => project.id === id));
   const legacyLink = await agent('gtd_resolve_detail_link', legacyTarget);
   assert.equal(base + legacyLink.value.href, url(id));
   assert.equal((await agent('gtd_browse_actions', {})).value.actions[0].actionId, imported.actions[0].id);
@@ -302,6 +368,40 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
       await page.goto(base + '/plugins/gtd/actions');
       await page.getByText('Check the brush', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, 'next-actions-' + width + '.png') });
+
+      if (localLifecycle) {
+        const unassigned = base + '/plugins/gtd/areas/unassigned';
+        const projectName = 'Paint the porch seat ' + width;
+        const revisedName = projectName + ' / finish';
+        await page.goto(base + '/plugins/gtd/areas');
+        await page.getByRole('link', { name: 'Unassigned area', exact: true }).click();
+        await page.waitForURL(unassigned);
+        const add = page.getByRole('button', { name: 'Add project', exact: true });
+        await add.press('Enter');
+        const projectNameInput = page.getByRole('textbox', { name: 'Project name' });
+        assert.equal(await projectNameInput.evaluate(element => element.matches(':focus')), true);
+        await projectNameInput.fill(title);
+        await page.getByRole('button', { name: 'Create project', exact: true }).press('Enter');
+        await page.getByRole('alert').filter({ hasText: 'This name is already in use' }).waitFor();
+        await page.screenshot({ path: join(artifacts, 'local-create-error-' + width + '.png') });
+        await projectNameInput.fill(projectName);
+        await page.getByRole('button', { name: 'Create project', exact: true }).press('Enter');
+        await page.getByText('Project created in GTD.', { exact: true }).waitFor();
+        await page.getByRole('link', { name: projectName, exact: true }).click();
+        const projectUrl = page.url();
+        await page.getByRole('heading', { name: projectName, exact: true }).waitFor();
+        await page.getByLabel('Actions for project ' + projectName, { exact: true }).press('Enter');
+        await page.getByRole('button', { name: 'Rename…', exact: true }).press('Enter');
+        await page.getByRole('textbox', { name: 'Project name' }).fill(revisedName);
+        await page.getByRole('button', { name: 'Rename', exact: true }).press('Enter');
+        await page.getByRole('heading', { name: revisedName, exact: true }).waitFor();
+        assert.equal(page.url(), projectUrl);
+        await page.getByRole('button', { name: 'Add action', exact: true }).press('Enter');
+        await page.getByRole('textbox', { name: 'Action', exact: true }).fill('Apply a test finish ' + width);
+        await page.getByRole('button', { name: 'Add', exact: true }).press('Enter');
+        await page.getByText('Apply a test finish ' + width, { exact: true }).waitFor();
+        await page.screenshot({ path: join(artifacts, 'local-rename-and-task-' + width + '.png') });
+      }
       assert.deepEqual(errors, []);
     } catch (error) {
       await page.screenshot({ path: join(artifacts, 'ui-failed-' + width + '.png'), timeout: 3_000 }).catch(() => {});
@@ -314,10 +414,80 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   await stop('server');
   await startServer();
   await startDaemon();
+  if (localLifecycle) {
+    const areaCreate = { source, id: workshop, name: 'Paint the bench stand' };
+    assert.deepEqual((await agent('gtd_list_areas', {})).value.areas.map(area => area.id).sort(), [liveOnlyArea, workshop].sort());
+    const localCreated = (await agent('gtd_create_project_in_area', areaCreate)).value;
+    assert.equal(localCreated.state, 'created');
+    const localRef = { source, id: localCreated.id };
+    const localTarget = { ...localRef, kind: 'project' };
+    const exactCreation = { ...areaCreate, operationId: localCreated.operationId };
+    assert.deepEqual((await agent('gtd_create_project_in_area', exactCreation)).value, localCreated);
+    assert.equal((await agent('gtd_create_project', { source, name: 'Choose a brush / outdoor use' })).value.state, 'created');
+    assert.equal((await agent('gtd_add_action', { ...localTarget, text: 'Sand the stand' })).value.outcome, 'saved_in_gtd');
+    assert.equal(await inbox('addAction', { requestId: randomUUID(), target: localTarget, text: 'Requires a saved note' }), 'rejected');
+    const localTasks = await rpc('gtd', 'readNoteActions', localTarget);
+    const localLinked = await agent('gtd_link_thread', { project: localRef });
+    const renameLocal = { ...localRef, name: 'Paint the bench stand / final coat', requestId: randomUUID() };
+    const renamed = (await agent('gtd_change_project', renameLocal)).value;
+    assert.equal(renamed.id, localRef.id);
+    assert.equal(renamed.projection, 'not_attempted');
+    const listLocal = async () => (await projectList()).projects.find(project => project.id === localRef.id);
+    assert.equal((await listLocal()).areaId, workshop);
+    assert.deepEqual(await rpc('gtd', 'readNoteActions', localTarget), localTasks);
+    assert.deepEqual(await rpc('gtd', 'readThreadLinks', { threadIds: [localLinked.threadId] }), { [localLinked.threadId]: { project: localRef } });
+    const hasNext = async () => (await rpc('gtd', 'browseActions')).actions.some(action => action.id === localRef.id && action.next);
+    assert.equal(await hasNext(), true);
+    const deferLocal = { ...localRef, deferUntil: importedDate, requestId: randomUUID() };
+    const deferred = (await agent('gtd_defer_project', deferLocal)).value;
+    assert.equal(deferred.state, 'deferred');
+    assert.equal(deferred.projection, 'not_attempted');
+    assert.equal((await listLocal()).deferUntil, importedDate);
+    assert.equal(await hasNext(), false);
+    assert.deepEqual(await rpc('gtd', 'readNextAction', localRef), { text: null });
+    const deferredPage = await browser.newPage({ viewport: { width: 390, height: 880 }, hasTouch: true });
+    await deferredPage.goto(url(localRef.id));
+    await deferredPage.locator(`time[datetime="${importedDate}"]`).waitFor();
+    await deferredPage.screenshot({ path: join(artifacts, 'local-deferred-390.png') });
+    await deferredPage.close();
+
+    await stop('daemon');
+    await stop('server');
+    await startServer();
+    await startDaemon();
+    assert.equal((await listLocal()).status, 'deferred', 'The setting is disabled by default');
+    assert.equal(await hasNext(), false);
+    await cli('plugin', 'config', 'gtd', 'set', 'automaticReactivation', 'true');
+    await stop('daemon');
+    await stop('server');
+    await startServer();
+    await startDaemon();
+    await until(listLocal, value => value?.status === 'active');
+    assert.equal((await listLocal()).deferUntil, null);
+    assert.equal((await projectList()).projects.find(project => project.id === importedDeferred.id).status, 'active');
+    assert.equal(await hasNext(), true);
+    assert.deepEqual(await rpc('gtd', 'readNoteActions', localTarget), localTasks);
+    assert.deepEqual((await agent('gtd_create_project_in_area', exactCreation)).value, localCreated);
+    assert.deepEqual((await agent('gtd_change_project', renameLocal)).value, renamed);
+    assert.deepEqual((await agent('gtd_defer_project', deferLocal)).value, deferred);
+    assert.equal((await listLocal()).status, 'active');
+    await cli('plugin', 'config', 'gtd', 'set', 'automaticReactivation', 'false');
+  }
   assert.deepEqual(await actions(), beforeRestart);
   assert.equal(await status(), 'active');
   assert.equal(await inbox('mutationOutcome', { requestId: historic.requestId }), 'applied');
   assert.equal(await pathExists(path), true);
+
+  const evidence = { stockBB: (await cli('--version')).trim(), upgradedFrom: priorBuild, generatedProjects: 4,
+    taskIds: oldIds, projectId: id, oldBookmark: 'resolved', threadAssociation: 'preserved', historicalStatusReceipt: historicalPlan,
+    widths: [1280, 390], renderedTaskControls: ['add', 'edit', 'in progress', 'complete'], standaloneRestart: 'verified' };
+  if (localLifecycle) {
+    assert.match(await fileText('Projects/Deferred/Order stain.md'), /defer-until: 2000-01-01/);
+    await verifyPublishedCatalog(browser, importedDeferred.id);
+    await report({ ...evidence, localLifecycle: 'rendered and agent routes with Obsidian absent, stable IDs and restart',
+      priorCatalog: '035 Deferred without date held across offline restart', verifiedImportDate: importedDate });
+    break rehearsal;
+  }
 
   await cli('plugin', 'install', generated, '--yes', '--json');
   await sync();
@@ -453,16 +623,11 @@ export default bb => bb.rpc.register(defineRpcContract({ forward: { input: z.unk
   const logs = await cli('plugin', 'logs', 'gtd', '--lines', '30');
   assert.match(logs, /GTD standalone stage=move_delivery outcome=held/);
   assert.doesNotMatch(logs, /synthetic private|Send the updated plan/);
-  const evidence = { stockBB: (await cli('--version')).trim(), upgradedFrom: priorBuild, generatedProjects: 4,
-    taskIds: oldIds, projectId: id, receipt: pending.deliveries[0].planId,
-    oldBookmark: 'resolved', threadAssociation: 'preserved', historicalStatusReceipt: historicalPlan, widths: [1280, 390],
-    renderedTaskControls: ['add', 'edit', 'in progress', 'complete'],
-    standaloneRestart: 'verified', lateDoneReceipt: 'Active', manualStatus: 'Done once',
+  await report({
+    ...evidence, receipt: pending.deliveries[0].planId, lateDoneReceipt: 'Active', manualStatus: 'Done once',
     moveRecovery: { staleNotification: 'ignored', competingStatus: 'Active with TODO edit', matchingStatus: 'delivery cleared',
-      refusal: 'checked retry only', suppliedReceipt: 'exact plan and success required' }, saveGate: 'held rebind, then applied' };
-  await writeFile(join(artifacts, 'verified.json'), JSON.stringify(evidence, null, 2) + '\n');
-  console.log(JSON.stringify(evidence));
-  console.log('Evidence: ' + artifacts);
+      refusal: 'checked retry only', suppliedReceipt: 'exact plan and success required' }, saveGate: 'held rebind, then applied',
+  });
 } catch (error) {
   if (processes.has('server')) {
     await writeFile(join(artifacts, 'plugins.json'), await cli('plugin', 'list', '--json').catch(failure => failure.stdout ?? ''));

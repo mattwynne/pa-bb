@@ -3,6 +3,62 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { standaloneStore } from '../adapters/standalone-sqlite.ts';
+import { pacificCalendar } from '../core/project-changes.ts';
+
+test('local creation, rename, and deferral retain exact receipts, including across reopen', () => {
+  const db = new Database(':memory:');
+  try {
+    const store = standaloneStore(db);
+    const source = 'generated';
+    const areaId = 'Areas/Workshop.md';
+    const unknown = 'project-' + randomUUID();
+    store.importCatalog({ source, root: '', projectsFolder: 'Projects', areasFolder: 'Areas' }, 'reviewed', () => [{
+      project: { id: unknown, title: 'Find a Finish', status: 'deferred', areaId }, generation: randomUUID(),
+      path: 'Projects/Deferred/Find a Finish.md', companion: false,
+    }]);
+    db.exec('CREATE TABLE generated_action_owners (id TEXT PRIMARY KEY)');
+    const initialize = (_scope: unknown, id: string) =>
+      db.prepare('INSERT INTO generated_action_owners VALUES (?)').run(id);
+    const input = { source, id: areaId, name: 'Paint the bench', operationId: randomUUID() };
+    assert.throws(() => store.create(input, (scope, id) => {
+      initialize(scope, id);
+      throw new Error('Generated action-owner failure');
+    }), /Generated action-owner failure/);
+    assert.equal(db.prepare('SELECT 1 FROM generated_action_owners').get(), undefined);
+    assert.equal(store.hasProjectRequest(input.operationId), false);
+    const created = store.create(input, initialize);
+    assert.equal(created.state, 'created');
+    if (created.state !== 'created') return;
+    const ref = { source, id: created.id };
+    const original = store.resolve(ref)!;
+    assert.equal(original.project.areaId, areaId);
+    assert.equal(store.hasProjection(original), false);
+
+    const rename = { ...ref, name: 'Paint the bench / second coat', requestId: randomUUID() };
+    const renamed = store.rename(rename);
+    assert.equal(renamed.state, 'renamed');
+    assert.equal(store.resolve(ref)?.generation, original.generation);
+    const day = '2026-12-09';
+    const defer = { ...ref, deferUntil: day, requestId: randomUUID() };
+    const deferred = store.defer(defer);
+    assert.equal(deferred.state, 'deferred');
+
+    const reopened = standaloneStore(db);
+    reopened.reactivateDue(pacificCalendar.format(Date.parse('2026-12-09T06:59:59Z')));
+    assert.equal(reopened.resolve(ref)?.project.status, 'deferred');
+    reopened.reactivateDue(pacificCalendar.format(Date.parse('2026-12-09T07:00:00Z')));
+    assert.equal(reopened.resolve(ref)?.project.status, 'active');
+    assert.equal(reopened.resolve(ref)?.project.deferUntil, null);
+    assert.equal(reopened.byId(unknown)?.project.status, 'deferred');
+    assert.equal(reopened.byId(unknown)?.project.deferUntil, undefined);
+    assert.equal(reopened.deliveryFor(ref.id), undefined);
+    assert.deepEqual(reopened.create(input, initialize), created);
+    assert.deepEqual(reopened.rename(rename), renamed);
+    assert.deepEqual(reopened.defer(defer), deferred);
+    assert.equal(reopened.defer({ ...defer, deferUntil: '2026-12-10' }).state, 'blocked');
+    assert.equal(reopened.resolve(ref)?.project.status, 'active');
+  } finally { db.close(); }
+});
 
 test('status, receipt, and delivery commit together and late move settlement advances only the confirmed path', () => {
   const db = new Database(':memory:');

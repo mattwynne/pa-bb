@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const statuses = ['active', 'deferred', 'someday', 'done'] as const;
 export const statusSchema = z.enum(statuses);
+export const deferDate = z.iso.date().refine(date => !date.startsWith('0000-'), 'Use a real calendar date in YYYY-MM-DD form.');
 export type ProjectStatus = z.infer<typeof statusSchema>;
 export const areaIdsSchema = z.array(z.string().min(1).max(1024)).max(8);
 export const projectSchema = z.object({
@@ -9,6 +10,7 @@ export const projectSchema = z.object({
   id: z.string().min(1).max(1024),
   title: z.string().min(1).max(240),
   status: statusSchema,
+  deferUntil: deferDate.nullable().optional(),
   areaId: z.string().min(1).max(1024).optional(),
   areaIds: areaIdsSchema.optional(),
 }).strict();
@@ -71,7 +73,7 @@ export const pageSchema = z.object({
 }).strict();
 export type ProjectPage = z.infer<typeof pageSchema>;
 
-export const areaSchema = projectSchema.omit({ status: true, areaId: true, areaIds: true });
+export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true });
 export type Area = z.infer<typeof areaSchema>;
 export const areaSnapshotSchema = snapshotSchema.omit({ projects: true }).extend({ areas: z.array(areaSchema).max(5000) });
 export type AreaSnapshot = z.infer<typeof areaSnapshotSchema>;

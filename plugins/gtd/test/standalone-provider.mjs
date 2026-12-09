@@ -15,7 +15,8 @@ export default function fixture(bb) {
   const note = async path => {
     if (!await present(join(vault, path))) return null;
     const text = await readFile(join(vault, path), 'utf8');
-    const props = Object.fromEntries([...text.matchAll(/^(id|area): (.+)$/gm)].map(match => [match[1], match[2]]));
+    const frontmatter = /^---\n([^]*?)\n---(?:\n|$)/.exec(text)?.[1] ?? '';
+    const props = Object.fromEntries([...frontmatter.matchAll(/^(id|area|defer-until): (.+)$/gm)].map(match => [match[1], match[2]]));
     const section = /(?:^|\n)## TODO\n+([^]*?)(?=\n## |$)/.exec(text)?.[1]?.trimEnd();
     return { text, hash: hash(text), properties: props, section, sectionNewline: '\n', receipt: null };
   };
@@ -38,8 +39,10 @@ export default function fixture(bb) {
       }
     }
     if (input.folders?.length !== 0) await walk('');
+    const inScope = path => !input.folders || input.folders.some(folder => path === folder || path.startsWith(folder + '/'));
     return { source: { vaultId: source, name: 'Generated vault', cloudConnected: false, enabled: false,
-      phase: 'paused', lastSuccess: null, failure: null }, notes, folders, incomplete: false };
+      phase: 'paused', lastSuccess: null, failure: null }, notes: notes.filter(note => inScope(note.path)),
+      folders: folders.filter(inScope), incomplete: false };
   }
   async function move(input) {
     const { vaultId, path, destination, operationId, kind, expectedHash } = input;
