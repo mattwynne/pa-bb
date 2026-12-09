@@ -7,7 +7,7 @@ type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; fingerprint: string } &
   ({ kind?: 'project'; projectId: string } | { kind: 'area'; areaId: string });
 export const bindingId = (binding: Binding) => binding.kind === 'area' ? binding.areaId : binding.projectId;
-export type Attempt = { requestId: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
+export type Attempt = { requestId?: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
 export type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
   | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';

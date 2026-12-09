@@ -1,6 +1,6 @@
 # 035 — Run GTD independently of Obsidian
 
-**Status** · Proposed. [Plan 033's production TODO migration](033-gtd-owned-state-production-todo.md#production-rollout-status) is complete. This iteration changes who owns Project status and what GTD needs to run.
+**Status** · Implementation rehearsed in disposable BB. Live cutover requires separate authorization. [Plan 033's production TODO migration](033-gtd-owned-state-production-todo.md#production-rollout-status) is complete. This iteration changes who owns Project status and what GTD needs to run.
 
 ## Outcome
 
@@ -30,3 +30,80 @@ This iteration covers the Project lifecycle of Done and reopen and ordinary Proj
 - Commit Done, then reopen before the Done receipt arrives. A late or duplicate receipt records the matching delivery and leaves the Project Active. The adapter uses the confirmed physical location to plan the remaining update.
 - Move the same Project manually into a recognized status folder and verify that one normal GTD status command is recorded. A replay or a second note with the same ID cannot apply another change.
 - A Project imported from the previous version retains its IDs and references. A save-gated Inbox Zero approval still waits for the exact save and archives once.
+
+## Disposable upgrade rehearsal
+
+The rehearsal starts with the exact Plan 033 production source at
+`7017903189242bd1dd03a36f404abadfc7096a72`. It creates a generated vault and
+an owned Project, applies an Inbox Zero task request, and links a BB thread.
+It then copies the stopped BB data directory and starts the candidate on
+that copy. Before import, the candidate still serves the Plan 033 routes.
+
+On the disposable server, set `PA_GTD_STANDALONE_REHEARSAL=1` for the reviewed
+import. `bb gtd standalone import` checks the selected vault, declared IDs,
+exact landing-note and TODO evidence, scope, and unsettled writes. Pass the
+returned revision with `bb gtd standalone import --revision <revision>`.
+A changed revision holds import. Repeating the applied revision returns the
+recorded result. SQLite retains the Plan 033 task rows and mutation outcomes,
+and associates each imported path and task generation with the stable Project ID.
+The catalog reopens from its committed import on restart.
+
+After import, the existing BB panels and agent tools read the same SQLite
+Project state. Mark as done and Reopen project commit status in GTD. The
+Obsidian adapter tries the remaining delivery from the last confirmed path.
+It retains the original note and companion operation IDs during interruption.
+A matching late receipt updates delivery evidence. If the desired status
+has changed, the next delivery starts from the confirmed destination.
+`gtd_check_project_change` accepts the request ID or the adapter plan ID.
+`bb gtd standalone sync` checks pending delivery in a rehearsal.
+
+For a deliberate move in Obsidian, use its checked Desktop move tool with
+`gtdStatusChange: true`, an exact operation ID, and the note's complete
+pre-move hash. Use the same intent option for a companion folder move.
+Obsidian records the explicit origin and notifies GTD. GTD rechecks the live
+receipt, exact imported identity, source and destination, and any competing
+work before it enters the normal status command. Use
+`gtd_accept_obsidian_project_move` with the exact operation IDs to check an
+unsettled notification. A file-explorer move, sync observation, or an
+unmarked tool move has no verified user origin in this iteration. GTD holds
+that observation for inspection.
+
+Inbox Zero can resolve a previously recorded Project path to the imported ID.
+A save-gated approval waits for its confirmed Obsidian save even while the task
+is visible in GTD. The ordinary task controls can commit additional changes
+locally while the adapter has work to deliver.
+
+### Verification
+
+- Stock BB 0.50.1 upgraded a generated copy with four Projects covering Active,
+  Deferred, Someday and Done. It preserved the existing task IDs, BB bookmark,
+  linked thread and earlier applied request. After removing the Obsidian peer,
+  it exercised Project lists, Project detail, Next Actions, task add/edit and
+  completion, and Done/reopen through the rendered panels and actual BB agent
+  tools. The rendered checks ran at 1280 and 390 pixels and exercised keyboard
+  controls. A restart preserved the task list, IDs and status.
+- The same stock-BB fixture reattached a generated file-backed peer and held
+  the Done receipt after the note moved, with the companion still at its
+  original location. Reopen committed before the receipt arrived. Restart
+  resumed the original companion step and then returned both paths to Active.
+  A duplicate identity held manual intake and replay of the accepted move
+  produced one status command.
+- A separate managed Obsidian Desktop test used checked note and companion
+  moves, a delayed Done receipt, and actual Inbox Zero review execution with
+  synthetic mail. The approval used an old Project path, waited for its
+  original save operation, then archived once after the save was confirmed.
+
+Run the stock rehearsal from `plugins/gtd` with the plugin dependencies
+installed and `BB_REVIEW_APP_ROOT` and `BB_REVIEW_CHROME` pointing to stock BB
+and the Chromium executable.
+
+```sh
+node test/standalone-rehearsal.mjs
+PA_GTD_TEST_NATIVE=1 node --import tsx --test test/standalone-native.test.js
+```
+
+The native check also needs the Obsidian and Inbox Zero plugin dependencies
+and managed Desktop support. The import holds catalogs with ambiguous IDs,
+unsettled writes, or unsupported TODO sections. A live migration must first
+establish eligibility and review recovery for its actual data. Opening the
+upgraded store with the Plan 033 binary is outside the rehearsal.

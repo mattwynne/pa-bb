@@ -9,7 +9,7 @@ import { actionContexts, contextColor, contextName } from './core/contexts.ts';
 import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
 export const reference = z.object({
   source: z.string().min(1).max(1100),
-  id: z.string().min(1).max(1024).describe('Exact path ID returned by the GTD inventory.'),
+  id: z.string().min(1).max(1024).describe('Exact ID returned by the GTD inventory.'),
 }).strict();
 export const threadTarget = reference.extend({ kind: z.enum(['project', 'area']) });
 export const threadSuggestionInput = z.object({ threadId: z.string().min(1).max(128) }).strict();
@@ -30,6 +30,7 @@ export const projectName = z.string().trim().min(1).max(240).refine(value =>
 export const projectActionInput = reference.extend({
   change: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('done') }).strict(),
+    z.object({ kind: z.literal('reopen') }).strict(),
     z.object({ kind: z.literal('area'), areaPaths: areaIdsSchema }).strict(),
     z.object({ kind: z.literal('rename'), name: projectName }).strict(),
   ]),
@@ -111,7 +112,7 @@ export const areaActionInput = reference.extend({
   ]),
 });
 const actionChangeResult = z.discriminatedUnion('outcome', [
-  z.object({ outcome: z.enum(['saved_locally_pending_sync', 'unchanged', 'uncertain']) }).strict(),
+  z.object({ outcome: z.enum(['saved_locally_pending_sync', 'saved_in_gtd', 'unchanged', 'uncertain']) }).strict(),
   z.object({ outcome: z.literal('not_saved'), reason: z.enum(['changed', 'invalid_section', 'missing_action', 'unavailable']).optional() }).strict(),
 ]);
 const noteActionInput = areaActionInput.extend({
@@ -122,11 +123,11 @@ const noteActionInput = areaActionInput.extend({
   ]),
 });
 const noteActionResult = actionChangeResult.or(
-  z.object({ outcome: z.literal('saved_locally_pending_sync'), completionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
+  z.object({ outcome: z.enum(['saved_locally_pending_sync', 'saved_in_gtd']), completionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
 );
 const actionsSnapshot = z.object({
   version: noteHash,
-  actions: z.array(z.object({ line: actionLine, text: standardText, status: actionStatus, complete: z.boolean() }).strict()),
+  actions: z.array(z.object({ id: z.uuid().optional(), line: actionLine, text: standardText, status: actionStatus, complete: z.boolean() }).strict()),
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
@@ -195,6 +196,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({ includeAreas: z.boolean(), fresh: z.boolean().optional() }).strict(),
     output: z.object({ projects: snapshotSchema, areas: areaSnapshotSchema.nullable() }).strict(),
   },
+  resolveProjectReference: { input: reference, output: reference.shape.id.nullable() },
   readAreaMailStatus: { input: z.object({
     source: reference.shape.source, areaId: reference.shape.id.nullable(),
     status: z.union([z.literal('all'), statusSchema]),
@@ -224,11 +226,11 @@ export const rpcContract = defineRpcContract({
   mutationCommitState: { input: mutationRequest, output: z.enum(['committed', 'not_found']) },
   listActions: { input: actionTarget, output: z.array(z.strictObject({ text: standardText, status: actionStatus })) },
   browseActions: { input: z.null(), output: z.object({
-    source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(),
+    source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(), projectsOnly: z.literal(true).optional(),
     actions: z.array(z.object({
       kind: actionTarget.shape.kind, id: reference.shape.id, title: z.string(),
       areas: z.array(z.object({ id: reference.shape.id, title: z.string() }).strict()),
-      line: actionLine.nullable(), text: standardText, next: z.boolean(), status: openActionStatus.nullable(),
+      actionId: z.uuid().optional(), line: actionLine.nullable(), text: standardText, next: z.boolean(), status: openActionStatus.nullable(),
     }).strict()),
   }).strict() },
   readNoteActions: { input: actionTarget, output: actionsSnapshot },
@@ -275,7 +277,7 @@ export const rpcContract = defineRpcContract({
     tags: ({ threadId }) => [`thread-suggestion:${threadId}`] },
   decideThreadSuggestion: { input: decideThreadSuggestionInput, output: z.null() },
   changeProject: { input: projectActionInput, output: z.object({
-    state: z.enum(['done', 'assigned', 'partial', 'blocked', 'unconfirmed']),
+    state: z.enum(['done', 'reopened', 'assigned', 'partial', 'blocked', 'unconfirmed']),
     message: z.string(),
     movedToDone: z.boolean().optional(),
     moveRecovery: projectMoveRecovery.optional(),

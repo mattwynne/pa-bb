@@ -5,7 +5,7 @@ import { contextFilters, contextName, matchesActionContexts, splitActionContexts
 import { actionStatus, openActionStatus, type rpcContract, type sectionSaveResult } from '../contract.ts';
 
 type WriteResult = z.infer<typeof sectionSaveResult> | {
-  outcome: 'unchanged' | 'not_saved';
+  outcome: 'unchanged' | 'not_saved' | 'saved_in_gtd';
   operationId?: string;
   reason?: 'missing_action' | 'nested_actions' | 'invalid_section' | 'changed' | 'unavailable';
 };
@@ -46,7 +46,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
       colors: Object.fromEntries(items.filter(name => Object.hasOwn(colors, name)).map(name => [name, colors[name]])), nextOffset };
   };
   const actions = async (input: z.input<typeof browseInput>, signal: AbortSignal) => {
-    const { source, complete, nextComplete, actions: all } = await ports.browseActions(signal);
+    const { source, complete, nextComplete, projectsOnly, actions: all } = await ports.browseActions(signal);
     const mode = input.mode ?? (input.status ? 'all' : 'next');
     const selected = input.contexts ?? (input.context === undefined ? [] : [input.context]);
     const rows = all.flatMap(action => {
@@ -58,7 +58,7 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
     });
     const { items, nextOffset } = page(rows, input);
     const coverageComplete = mode === 'next' && input.status === undefined ? nextComplete : complete;
-    return { source, complete: coverageComplete, mode, actions: items, nextOffset };
+    return { source, complete: coverageComplete, mode, actions: items, nextOffset, ...(projectsOnly && { projectsOnly }) };
   };
   const failure = 'Could not read the GTD list. Check the configured Obsidian source and try again.';
   function register<T>(name: string, parameters: z.ZodType<T>, description: string,
@@ -153,9 +153,9 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (con
     }
   };
   const correlation = { operationId: z.uuidv7().optional().describe('Fresh UUIDv7 for this attempt. Retain it before calling so a lost tool reply can be investigated.') };
-  const target = 'Use the kind and exact source and note ID returned by GTD inventory.';
+  const target = 'Use the kind and exact source and ID returned by GTD inventory.';
   const version = 'Use the line and version from gtd_list_actions. List again after a confirmed change. Use gtd_inspect_action_save with the operation ID after uncertainty.';
-  register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) in a project or Area’s Obsidian TODO section. ${target}`, (input, context) => ports.list(input, context.signal), readError);
+  register(actionToolNames[0], actionInputs.list, `List checkbox actions and their states (todo, in_progress, done) for a Project or Area. ${target}`, (input, context) => ports.list(input, context.signal), readError);
   register(actionToolNames[1], actionInputs.add.safeExtend(correlation), `Add an explicitly requested unchecked action to a project or Area’s Obsidian TODO section, creating the section if needed. ${target} Supply exact Contexts note names without .md when tagging. Use gtd_inspect_action_save with the operation ID after uncertainty.`,
     ({ operationId, ...input }, context) => write({ ...input, operation: 'add' }, context, operationId), writeError);
   register(actionToolNames[2], actionInputs.edit.safeExtend(correlation), `On request, edit an action’s text, contexts or state (todo, in_progress, done). Supply exact Contexts note names without .md when tagging, or an empty array to clear contexts. ${target} ${version}`,
@@ -194,7 +194,8 @@ export function actionCommands(ports: Ports) {
     catch { throw new PluginCliError(writeError, { code: 'source_unavailable' }); }
     const { outcome, reason } = result;
     const operation = 'operationId' in result ? ` Operation ID: ${result.operationId}` : '';
-    const message = outcome === 'saved_locally_pending_sync' ? 'Action saved locally in Obsidian.'
+    const message = outcome === 'saved_in_gtd' ? 'Action saved in GTD.'
+      : outcome === 'saved_locally_pending_sync' ? 'Action saved locally in Obsidian.'
       : outcome === 'unchanged' ? 'Action already matches.'
         : outcome === 'uncertain' ? 'Save unconfirmed. Inspect its receipt before trying again.'
           : reason ? messages[reason] : 'Could not save the action.';

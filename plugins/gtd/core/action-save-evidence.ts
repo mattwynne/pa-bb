@@ -23,7 +23,7 @@ const receiptLookup = z.strictObject({
 });
 
 export function actionSaveEvidence(bb: BbPluginApi, cohort?: (id: string) =>
-  { state: 'applied' | 'unchanged' | 'pending' | 'needs_attention'; saveId: string | null } | undefined) {
+  { state: 'local' | 'applied' | 'unchanged' | 'pending' | 'needs_attention'; saveId: string | null } | undefined) {
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS action_save_evidence (
     operation_id TEXT PRIMARY KEY, stage TEXT NOT NULL, outcome TEXT, category TEXT, at TEXT NOT NULL
@@ -54,7 +54,7 @@ export function actionSaveEvidence(bb: BbPluginApi, cohort?: (id: string) =>
     const owned = cohort?.(operationId);
     if (owned) return {
       operationId, domainCommit: 'committed', localSaveOperationId: owned.saveId,
-      status: owned.state === 'applied' ? 'confirmed_local_save' : owned.state === 'unchanged' ? 'unchanged' : 'unresolved',
+      status: owned.state === 'local' ? 'saved_in_gtd' : owned.state === 'applied' ? 'confirmed_local_save' : owned.state === 'unchanged' ? 'unchanged' : 'unresolved',
       delivery: owned.state,
     };
     let gtd: z.infer<typeof entry> | null = null;

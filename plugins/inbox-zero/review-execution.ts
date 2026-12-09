@@ -24,7 +24,7 @@ const actions = z.array(z.object({ text: z.string(), status: z.enum(['todo', 'in
 const record = z.object({ id: z.string(), title: z.string(), areaId: z.string().optional(), areaIds: z.array(z.string()).optional() });
 const inventory = z.object({
   areas: z.object({ source: z.object({ id: z.string() }), areas: z.array(record) }).nullable(),
-  projects: z.object({ source: z.object({ id: z.string(), scope: z.string(),
+  projects: z.object({ source: z.object({ id: z.string(), scope: z.string(), backend: z.string().optional(),
     obsidian: z.object({ root: z.string() }).optional() }), projects: z.array(record), complete: z.boolean() }),
 });
 const gtdAcceptance = z.enum(['accepted', 'rejected']);
@@ -231,11 +231,21 @@ export function reviewExecution(mail: Call, gtd: Call, diagnose: (stage: string,
         item.type === 'custom' && item.operation.kind === 'add_action' ? [item.operation.target] : []);
     if (!targets.length) return;
     const listed = await read('browseInventory', { includeAreas: targets.some(target => target.kind === 'area'), fresh: true }, inventory);
+    const aliases = new Map<string, string>();
+    if (listed.projects.source.backend === 'gtd') {
+      const paths = [...new Set(targets.filter(target => target.kind === 'project' && target.source === listed.projects.source.id &&
+        !listed.projects.projects.some(row => row.id === target.id)).map(target => target.id))];
+      await Promise.all(paths.map(async id => {
+        const canonical = await read('resolveProjectReference', { source: listed.projects.source.id, id }, z.string().nullable());
+        if (canonical) aliases.set(id, canonical);
+      }));
+    }
     const valid = (target: Target) => {
       const group = target.kind === 'area' ? listed.areas : listed.projects;
       const records = target.kind === 'area' ? listed.areas?.areas : listed.projects.projects;
       const route = target.href.split('/').at(-1)!;
-      return group?.source.id === target.source && records?.some(row => row.id === target.id && row.title === target.title) &&
+      const id = target.kind === 'project' ? aliases.get(target.id) ?? target.id : target.id;
+      return group?.source.id === target.source && records?.some(row => row.id === id && row.title === target.title) &&
         route === Buffer.from(JSON.stringify([target.source, target.id])).toString('base64url') &&
         target.href.startsWith(target.kind === 'area' ? '/plugins/gtd/areas/' : '/plugins/gtd/projects/');
     };

@@ -21,7 +21,8 @@ const nextActionStatus: Record<ActionStatus, ActionStatus> = { todo: 'in_progres
 const actionStatusLabel: Record<ActionStatus, string> = { todo: 'Move to todo', in_progress: 'Mark in progress', done: 'Mark done' };
 type ActionFilter = keyof typeof actionFilters;
 
-export function NoteActions({ kind, source, id, revision, startingThread, startThread, refreshProjects }: z.input<typeof rpcContract.readNoteActions.input> & {
+export function NoteActions({ kind, source, id, standalone, revision, startingThread, startThread, refreshProjects }: z.input<typeof rpcContract.readNoteActions.input> & {
+  standalone?: boolean;
   revision: number;
   startingThread: boolean;
   startThread: (action: { line: number; version: string; refresh: () => void }) => void;
@@ -38,7 +39,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
-  const hasNote = id.endsWith('.md');
+  const hasNote = standalone || id.endsWith('.md');
   const contextState = useContexts(hasNote, revision);
   const contextCatalog = contextState.catalog;
   const addButton = useRef<HTMLButtonElement>(null);
@@ -123,7 +124,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
     const operationId = noteOperationId();
     try {
       const result = await client.current.call('changeNoteAction', { kind, source, id, change, operationId });
-      if (result.outcome === 'saved_locally_pending_sync' || result.outcome === 'unchanged') {
+      if (result.outcome === 'saved_locally_pending_sync' || result.outcome === 'saved_in_gtd' || result.outcome === 'unchanged') {
         if (change.operation === 'add') {
           closeForm();
           setNotice('Action added.');
@@ -383,7 +384,7 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
               const inProgress = state === 'in_progress';
               const label = `${heading}-action-${action.line}`;
               const { body, names } = splitActionContexts(action.text);
-              return <li key={action.line} className={leaving ? 'gtd-action-row gtd-action-exiting' : 'gtd-action-row'}
+              return <li key={action.id ?? action.line} className={leaving ? 'gtd-action-row gtd-action-exiting' : 'gtd-action-row'}
                 inert={leaving} data-complete={complete || undefined} data-clickable={canChangeRows || undefined} onClick={event => {
                   if (!canChangeRows || event.defaultPrevented || !(event.target instanceof Element)
                     || event.target.closest('a, button, input, label, details, [role="button"], [role="link"]')) return;
@@ -412,10 +413,10 @@ export function NoteActions({ kind, source, id, revision, startingThread, startT
                   <RowActions label={`Options for action ${body}`} actions={[{
                     label: 'Start a thread', icon: 'MessageSquarePlus', disabled: startingThread || pending || editing || !!exiting || readState !== 'ready',
                     run: () => startThread({ line: action.line, version: snapshot.version, refresh }),
-                  }, {
+                  }, ...(!standalone ? [{
                     label: 'Create project', icon: 'FolderPlus', disabled: !canWrite || editing,
-                    run: trigger => void suggestProject(action, snapshot.version, trigger),
-                  }, { label: 'Edit…', icon: 'Edit', disabled: !canWrite || editing, run: trigger => {
+                    run: (trigger: HTMLElement) => void suggestProject(action, snapshot.version, trigger),
+                  }] : []), { label: 'Edit…', icon: 'Edit', disabled: !canWrite || editing, run: trigger => {
                     setEditTarget({ line: action.line, version: snapshot.version, trigger });
                     setDraft(body);
                     setContexts(names);

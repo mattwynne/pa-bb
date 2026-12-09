@@ -15,12 +15,16 @@ type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
 export class ActionChangedError extends Error {}
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>,
   askActionThreadTitle?: typeof askGtdHelper,
-  cohort?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string } | undefined>) {
+  cohort?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string; status?: 'active' | 'deferred' | 'someday' | 'done' } | undefined>) {
   const db = bb.storage.database();
   db.exec('CREATE TABLE IF NOT EXISTS thread_requests (id TEXT PRIMARY KEY, reference TEXT NOT NULL, thread_id TEXT)');
   const resolve = async (ref: ProjectReference, signal: AbortSignal, activeOnly = false) => {
     const bound = await cohort?.({ ...ref, kind: 'project' }, signal);
-    if (bound) return { ...bound, status: 'active' as const };
+    if (bound) {
+      const status = bound.status ?? 'active';
+      if (activeOnly && status !== 'active') throw new Error('Project is no longer active.');
+      return { ...bound, status };
+    }
     const { backend, key } = await select();
     const snapshot = snapshotSchema.parse(await backend.readProjects(signal));
     const project = snapshot.projects.find(p => p.id === ref.id && (!activeOnly || p.status === 'active'));

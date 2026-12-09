@@ -116,6 +116,41 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     try { return await run(); }
     finally { sectionWritesAndMoves.delete(operationId); }
   }
+  type ExplicitMove = { vaultId: string; path: string; destination: string; operationId: string; kind: 'note' | 'folder'; expectedHash?: string };
+  const movesDb = bb.storage.database();
+  const explicitMoves = () => {
+    movesDb.exec(`CREATE TABLE IF NOT EXISTS gtd_explicit_moves (
+      operation_id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, path TEXT NOT NULL, proof TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS gtd_explicit_move_path ON gtd_explicit_moves(vault_id, path);`);
+    return movesDb;
+  };
+  async function moveFromTool(input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'> & { gtdStatusChange?: true },
+    kind: ExplicitMove['kind'], signal: AbortSignal) {
+    const { gtdStatusChange, ...move } = input;
+    if (!gtdStatusChange) return service.movePath({ ...move, kind }, signal);
+    if (!move.operationId || kind === 'note' && !move.expectedHash)
+      throw new VaultError('invalid_path', 'Supply a fresh operation ID and the complete pre-move note hash for a GTD status move.');
+    const db = explicitMoves();
+    return oneDelivery(move.operationId, async () => {
+      const operationId = move.operationId!;
+      if (db.prepare('SELECT 1 FROM gtd_explicit_moves WHERE operation_id = ?').get(operationId) ||
+          await service.moveReceipt({ vaultId: move.vaultId, operationId }))
+        throw new VaultError('operation_reused');
+      const result = await service.movePath({ ...move, operationId, kind }, signal);
+      if (result.outcome === 'moved_locally_pending_sync') {
+        const proof: ExplicitMove = { ...move, operationId, kind };
+        db.prepare('INSERT INTO gtd_explicit_moves VALUES (?, ?, ?, ?)').run(operationId, move.vaultId, move.path, JSON.stringify(proof));
+        // This is a wake-up hint. GTD independently checks the persisted
+        // origin, the current inventory and any competing delivery.
+        await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method: 'obsidianProjectMoveObserved',
+          input: { source: move.vaultId, path: move.path, kind, operationId }, outputSchema: z.null(),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+        }).catch(() => bb.log.warn('Obsidian gtd_move_notice outcome=unavailable'));
+      }
+      return result;
+    });
+  }
   bb.rpc.register(rpcContract, {
     applyNoteChange(input, context) {
       gtdOnly(context);
@@ -373,6 +408,22 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       }), context);
     },
+    gtdExplicitMove({ vaultId, path, operationId }, context) {
+      gtdOnly(context);
+      return evidence(async () => {
+        const rows = explicitMoves().prepare<[string, string, string | null], { proof: string }>(
+          'SELECT proof FROM gtd_explicit_moves WHERE vault_id = ? AND path = ? AND operation_id = coalesce(?, operation_id) ORDER BY rowid DESC LIMIT 2'
+        ).all(vaultId, path, operationId ?? null);
+        // Multiple possible origins require an exact operation from the user.
+        if (rows.length !== 1) return null;
+        const proof = JSON.parse(rows[0].proof) as ExplicitMove;
+        const receipt = await service.moveReceipt({ vaultId, operationId: proof.operationId, includeLocalExpectedHash: true });
+        if (!receipt || receipt.path !== path || receipt.destination !== proof.destination ||
+            receipt.outcome !== 'moved_locally_pending_sync' || 'legacy' in receipt ||
+            proof.kind === 'note' && (!('localExpectedHash' in receipt) || receipt.localExpectedHash !== proof.expectedHash)) return null;
+        return { ...proof, outcome: receipt.outcome };
+      }, context);
+    },
     moveReceipt(input, context) { return evidence(() => service.moveReceipt(input), context); },
     status() { return service.status(); },
     async retryDesktop(_, context) { clientOnly(context); icloud.retryDesktop(); return service.status(); },
@@ -453,8 +504,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
           scope.pending.some(row => row.operationId === result.operationId)) await service.finalizeReceiptMarker(result.operationId);
       return result;
     },
-    obsidian_move_note: (input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'>, signal: AbortSignal) => service.movePath({ ...input, kind: 'note' }, signal),
-    obsidian_move_folder: (input: Omit<Parameters<Obsidian['movePath']>[0], 'kind'>, signal: AbortSignal) => service.movePath({ ...input, kind: 'folder' }, signal),
+    obsidian_move_note: (input: Parameters<typeof moveFromTool>[0], signal: AbortSignal) => moveFromTool(input, 'note', signal),
+    obsidian_move_folder: (input: Parameters<typeof moveFromTool>[0], signal: AbortSignal) => moveFromTool(input, 'folder', signal),
     obsidian_move_status: service.moveReceipt.bind(service), obsidian_status: (input: Parameters<Obsidian['status']>[0]) => service.status(input, true),
     obsidian_list_vaults: () => service.vaultLocations(),
     obsidian_search_notes: service.search.bind(service),

@@ -51,7 +51,7 @@ const changeParameters = z.object({
 }).strict();
 const oneChange = (x: z.infer<typeof changeParameters>) => [x.areaPath, x.areaPaths, x.status].filter(value => value !== undefined).length === 1;
 export const prepareInput = changeParameters.extend({ expectedHash: hash }).refine(oneChange, 'Choose exactly one change.');
-export const changeInput = changeParameters.refine(oneChange, 'Choose exactly one change.');
+export const changeInput = changeParameters.extend({ requestId: z.uuid().optional() }).refine(oneChange, 'Choose exactly one change.');
 export const applyInput = z.object({ planId: z.string().uuid() }).strict();
 export const checkInput = z
   .object({
@@ -113,6 +113,8 @@ type Plan = {
   relativeAreaDeclaration?: unknown;
   areaOperation?: string;
   status?: string;
+  standalone?: true;
+  reviewProof?: string;
 };
 const assignmentPaths = (plan: Plan) => plan.areaPaths ?? (plan.areaPath ? [plan.areaPath] : []);
 const originalAreaPaths = (plan: Plan) => plan.originalAreas ?? (plan.originalArea ? [plan.originalArea] : []);
@@ -143,7 +145,8 @@ export function safeChangeError(e: unknown) {
 }
 export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>,
   reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean,
-  production?: Pick<ReturnType<typeof projectActionOwnership>, 'reviewMove' | 'runMove' | 'moveFence' | 'fence'>) {
+  production?: Pick<ReturnType<typeof projectActionOwnership>, 'reviewMove' | 'runMove' | 'moveFence' | 'fence'>,
+  catalog?: { ownsProject(source: string, path: string): boolean; ownsPlan(planId: string): boolean }) {
   const db = bb.storage.database();
   db.exec(
     `CREATE TABLE IF NOT EXISTS project_change_plans (id TEXT PRIMARY KEY, created INTEGER NOT NULL, plan TEXT NOT NULL, move_op TEXT, attempted TEXT NOT NULL DEFAULT '[]')`,
@@ -253,15 +256,18 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     };
   }
   async function prepare(input: z.infer<typeof prepareInput> | (z.infer<typeof reference> & { expectedHash: string; name: string }), signal: AbortSignal,
-    s?: Awaited<ReturnType<typeof scope>>, observed?: Awaited<ReturnType<typeof inventory>>, fromPanel = false, previewOnly = false) {
+    s?: Awaited<ReturnType<typeof scope>>, observed?: Awaited<ReturnType<typeof inventory>>, fromPanel = false, previewOnly = false, standalone?: { attach?: (planId: string, destination: string) => void }) {
     s ??= await scope();
     if (input.source !== s.source) refuse('Wrong project source.');
+    if (catalog?.ownsProject(input.source, input.id) && !standalone)
+      refuse('This Project uses GTD status. Use the Project status command.');
     if (cohortFence?.(input.source, input.id)) refuse('The disposable cohort owns this project note.');
     if (production?.moveFence(input.source, input.id)) refuse('Inspect the existing project move before starting another change.');
     const { e, rows } = observed ?? await inventory(s, signal);
     const item = rows.find((p) => p.id === input.id);
     if (!item) return refuse('Exact project not found. If already moved, inspect the original plan.');
     const owner = item.id;
+    if (standalone && 'status' in input && item.status === input.status) return { state: 'already_complete', owner };
     if (!owner.endsWith('.md') || !e.owners.has(owner)) refuse('A confirmed project landing note is required.');
     const p: Plan = {
       config: s.config,
@@ -271,6 +277,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       expectedHash: input.expectedHash,
       threads: [],
       direct: true,
+      ...(standalone && { standalone: true }),
     };
     // Legacy note moves also require time-ordered operation IDs.
     const now = Date.now();
@@ -325,6 +332,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     await unchanged(s.config);
     const reviewProof = localFieldHash([p.owner, p.destination, p.status, p.project,
       p.threads.sort(), originalAreaPaths(p), p.relativeAreaDeclaration ?? null]);
+    if (standalone) p.reviewProof = reviewProof;
     if (previewOnly) return { state: 'prepared', owner, destination: p.destination, linkedThreads: p.threads.length, reviewProof };
     db.prepare(`DELETE FROM project_change_plans WHERE created < ? AND (
       json_extract(plan, '$.settled') = 1 OR (move_op IS NULL AND attempted = '[]'
@@ -334,14 +342,17 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       SELECT 1 FROM project_deferrals WHERE move_plan = project_change_plans.id AND complete = 0
     ) AND NOT EXISTS (
       SELECT 1 FROM project_reactivations WHERE plan_id = project_change_plans.id
-    )`).run(now - planLifetime);
+    )${catalog ? ' AND NOT EXISTS (SELECT 1 FROM gtd_standalone_delivery WHERE plan_id = project_change_plans.id)' : ''}`).run(now - planLifetime);
     if ((db.prepare('SELECT COUNT(*) AS n FROM project_change_plans').get() as { n: number }).n >= 256)
       refuse('Plan capacity reached.');
-    db.prepare('INSERT INTO project_change_plans(id,created,plan) VALUES (?,?,?)').run(
-      id,
-      now,
-      JSON.stringify(p),
-    );
+    const insert = () => db.prepare('INSERT INTO project_change_plans(id,created,plan) VALUES (?,?,?)').run(id, now, JSON.stringify(p));
+    const attach = standalone?.attach;
+    if (attach) db.transaction(() => {
+      if (!p.destination) refuse('This Project status plan has no destination.');
+      attach(id, p.destination!);
+      insert();
+    }).immediate();
+    else insert();
     return {
       state: 'prepared',
       planId: id,
@@ -362,9 +373,11 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       .get(planId) as { plan: string; move_op: string | null; attempted: string; created: number } | undefined;
     if (!row) return refuse('Plan not found. Inspect any original operation receipt.');
     const plan = JSON.parse(row.plan) as Plan;
+    if (!plan.standalone && catalog?.ownsProject(plan.source, plan.owner))
+      refuse('This pre-import plan is fenced for the GTD-owned Project.');
     if (cohortFence?.(plan.source, plan.owner) || plan.destination && cohortFence?.(plan.source, plan.destination))
       refuse('The disposable cohort fences this plan. Inspect its original Obsidian receipts.');
-    const pending = !plan.settled && (plan.ownedGeneration || row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || !plan.direct);
+    const pending = !plan.settled && (catalog?.ownsPlan(planId) || plan.ownedGeneration || row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || !plan.direct);
     if (!recovering && !pending && row.created < Date.now() - planLifetime)
       return refuse('Plan expired. Inspect the original operation receipt.');
     return { ...row, plan };
@@ -486,6 +499,8 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     active.add(input.planId);
     try {
       const { plan: p, ...row } = storedPlan(input.planId, recovering);
+      if (p.standalone && p.settled) return { state: p.noteRefused ? 'move_not_verified' : 'links_verified',
+        operationId: input.planId, moveOutcome: p.noteRefused ? 'not_moved' as const : 'moved_locally_pending_sync' as const };
       await unchanged(p.config);
       const s = await scope();
       if (!p.destination) {
@@ -690,6 +705,21 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     } finally { active.delete(input.planId); }
     return check(input, signal);
   }
+  async function prepareStandaloneStatus(input: { source: string; id: string; status: 'active' | 'done' }, signal: AbortSignal,
+    options: { expectedHash?: string; preview?: boolean; attach?: (planId: string, destination: string) => void } = {}) {
+    const s = await scope();
+    if (s.source !== input.source || !catalog?.ownsProject(input.source, input.id)) return refuse('Wrong project source.');
+    const expectedHash = options.expectedHash ?? (await observeNote(s.source, input.id, signal)).hash;
+    return prepare({ ...input, expectedHash }, signal, s, undefined, false, options.preview, options);
+  }
+  function standalonePlan(planId: string) {
+    const row = db.prepare<[string], { plan: string }>('SELECT plan FROM project_change_plans WHERE id = ?').get(planId);
+    const p = row && JSON.parse(row.plan) as Plan;
+    if (p?.standalone && p.destination && (p.status === 'active' || p.status === 'done'))
+      return { source: p.source, from: p.owner, to: p.destination, status: p.status as 'active' | 'done', settled: !!p.settled,
+        refused: !!p.noteRefused, expectedHash: p.expectedHash, reviewProof: p.reviewProof };
+  }
+
   async function change(input: z.infer<typeof changeInput>, signal: AbortSignal) {
     const s = await scope();
     if (s.source !== input.source) refuse('Wrong project source.');
@@ -730,6 +760,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
 
   async function applyFromPanel(input: z.infer<typeof projectActionInput>, signal: AbortSignal,
     selectedScope?: Awaited<ReturnType<typeof scope>>) {
+    if (input.change.kind === 'reopen') return { state: 'blocked' as const, message: 'Use the Project status tool to reopen this project.' };
     const key = JSON.stringify([input.source, input.id]);
     if (panelChanges.has(key)) return { state: 'blocked' as const, message: 'A change for this project is already running.' };
     const lock = Symbol();
@@ -1110,5 +1141,5 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     for (const [stage, { count, operations }] of failures)
       bb.log.warn(`GTD reactivation ${stage} count=${count}${operations.length ? ` move_operations=${operations.join(',')}` : ''}`);
   }
-  return { browse, prepare, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate, archiveConversations };
+  return { browse, prepare, prepareStandaloneStatus, standalonePlan, check, apply, change, defer, applyFromPanel, prefixEmoji, reactivate, archiveConversations };
 }

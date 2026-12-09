@@ -208,8 +208,11 @@ test('settings validation rejects traversal and survives reload; plugin imports 
   });
   // The opt-in native fixture runs the sibling provider and archive gate from the disposable checkout.
   assert.deepEqual(scan.violations.filter(({ file, specifier, reason }) =>
-    !(file === 'test/project-action-ownership-native.test.js' && reason === 'outside-package' &&
-      ['../../obsidian/server.ts', '../../inbox-zero/review-execution.ts'].includes(specifier))), []);
+    !(reason === 'outside-package' &&
+      ((file === 'test/project-action-ownership-native.test.js' &&
+        ['../../obsidian/server.ts', '../../inbox-zero/review-execution.ts'].includes(specifier)) ||
+       (file === 'test/standalone-native.test.js' &&
+        ['../../obsidian/server.ts', '../../inbox-zero/review-execution.ts', '../../inbox-zero/deck-contract.ts'].includes(specifier))))), []);
   assert.deepEqual(scan.privateDependencies, []);
 });
 

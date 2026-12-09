@@ -33,7 +33,7 @@ function refreshInventory(fresh = false) {
   window.dispatchEvent(new CustomEvent('gtd:inventory', { detail: fresh }));
 }
 
-type InventoryState = { projects: Project[]; areas: Area[]; source: string; obsidian?: ProjectSnapshot['source']['obsidian']; revision: number; error: string; projectsPartial: boolean; areasPartial: boolean; malformedFrontmatter: string[] };
+type InventoryState = { projects: Project[]; areas: Area[]; source: string; standalone?: boolean; obsidian?: ProjectSnapshot['source']['obsidian']; revision: number; error: string; projectsPartial: boolean; areasPartial: boolean; malformedFrontmatter: string[] };
 const emptyInventory: InventoryState = { projects: [], areas: [], source: '', revision: -1, error: '', projectsPartial: false, areasPartial: false, malformedFrontmatter: [] };
 type InventoryRpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 type InventoryResponse = Awaited<ReturnType<typeof browseInventory>>;
@@ -78,7 +78,7 @@ function useInventory(includeAreas: boolean, enabled = true) {
       void promise.then(({ projects, areas }) => {
         if (alive) set({
           projects: projects.projects, areas: includeAreas ? areas?.areas ?? [] : [], source: projects.source.id, revision, error: '',
-          obsidian: projects.source.obsidian,
+          standalone: projects.source.backend === 'gtd', obsidian: projects.source.obsidian,
           projectsPartial: !projects.complete, areasPartial: includeAreas && !areas?.complete,
           malformedFrontmatter: [...new Set([...(projects.malformedFrontmatter ?? []), ...(includeAreas ? areas?.malformedFrontmatter ?? [] : [])])],
         });
@@ -272,8 +272,8 @@ function CreateProjectDialog({ area, source, onClose }: {
     </form>
   </dialog>;
 }
-function ProjectActionDialog({ action, project, areas, onClose }: {
-  action: ProjectChange['kind']; project: Project; areas: Area[]; onClose: (change?: ProjectChange) => void;
+function ProjectActionDialog({ action, project, areas, standalone, onClose }: {
+  action: ProjectChange['kind']; project: Project; areas: Area[]; standalone?: boolean; onClose: (change?: ProjectChange) => void;
 }) {
   const headingId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -283,7 +283,8 @@ function ProjectActionDialog({ action, project, areas, onClose }: {
   const validName = projectName.safeParse(name);
   useLayoutEffect(() => { dialog.current?.showModal(); }, []);
   const close = (change?: ProjectChange) => { dialog.current?.close(); onClose(change); };
-  const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Edit Areas' : project.status === 'done' ? 'Archive linked threads' : 'Mark as done';
+  const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Edit Areas' : action === 'reopen' ? 'Reopen project'
+    : project.status === 'done' ? 'Archive linked threads' : 'Mark as done';
   const options = [...areas, ...originalAreas.filter(id => !areas.some(area => area.id === id)).map(id => ({ id, title: id }))];
   const areasChanged = selected.length !== originalAreas.length || selected.some(id => !originalAreas.includes(id));
   const change: ProjectChange | undefined = action === 'rename' ? (validName.success ? { kind: action, name: validName.data } : undefined)
@@ -307,7 +308,10 @@ function ProjectActionDialog({ action, project, areas, onClose }: {
         {selected.length >= 8 && <p role="status">Up to eight Areas per project.</p>}
       </fieldset> : action === 'rename' ? <label>Project name
         <input value={name} onChange={event => setName(event.target.value)} maxLength={240} autoFocus />
-      </label> : <p>{project.status === 'done'
+      </label> : <p>{action === 'reopen'
+        ? `Move “${project.title}” to Active in GTD.`
+        : standalone ? `Mark “${project.title}” Done in GTD.`
+        : project.status === 'done'
         ? `Archive all BB threads linked to “${project.title}”.`
         : `Move “${project.title}” to Done and archive all its linked BB threads.`}</p>}
       {action === 'rename' && name.trim() && !validName.success && <p>Use a valid Obsidian filename.</p>}
@@ -386,15 +390,16 @@ function ActionsPanel() {
           </FilterControls>
         </div>
       </header>
-      {(contextError || (catalog && (!catalogMatches || !catalog.complete))) &&
+      {!data?.projectsOnly && (contextError || (catalog && (!catalogMatches || !catalog.complete))) &&
         <p role="status">Some contexts could not be loaded. Use Refresh to try again.</p>}
-      {data && !(mode === 'next' ? data.nextComplete : data.complete) &&
-        <p role="status">Some actions could not be loaded. Use Refresh to try again.</p>}
+      {data?.projectsOnly ? <p role="status">Showing Project actions. Area actions require Obsidian.</p>
+        : data && !(mode === 'next' ? data.nextComplete : data.complete) &&
+          <p role="status">Some actions could not be loaded. Use Refresh to try again.</p>}
       {loading ? <p role="status">Loading actions…</p>
         : error ? <p role="alert">Could not load actions. Check your GTD vault settings and try again.</p>
           : !rows.length ? <p className="gtd-empty" role="status">No matching actions.</p>
             : <ul className="gtd-action-list gtd-action-browser-list">
-              {rows.map(action => <li key={JSON.stringify([action.kind, action.id, action.line])}>
+              {rows.map(action => <li key={action.actionId ?? JSON.stringify([action.kind, action.id, action.line])}>
                 <ActionText className="gtd-note-actions-text" text={action.text} people={people} contextColors={colors}>
                   {action.status === 'in_progress' && <span className="gtd-row-status">In progress</span>}
                   <div className="gtd-action-owner">
@@ -704,12 +709,27 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   const ready = !!inventory.source;
   const record = 'record' in route ? route.record : undefined;
   const sameSource = record?.source === inventory.source;
-  const project = route.kind === 'project' && sameSource ? inventory.projects.find(item => item.id === record?.id) : undefined;
+  const exactProject = route.kind === 'project' && sameSource ? inventory.projects.find(item => item.id === record?.id) : undefined;
+  const [resolved, setResolved] = useState<{ ref: string; id: string | null }>();
+  const aliasRef = inventory.standalone && route.kind === 'project' && sameSource && !exactProject ? route.record : undefined;
+  const aliasKey = aliasRef && key(aliasRef.source, aliasRef.id);
+  const aliasClient = useRef(rpc);
+  aliasClient.current = rpc;
+  useEffect(() => {
+    if (!aliasRef || !aliasKey) return;
+    let current = true;
+    void aliasClient.current.call('resolveProjectReference', aliasRef).then(
+      id => { if (current) setResolved({ ref: aliasKey, id }); },
+      () => { if (current) setResolved({ ref: aliasKey, id: null }); });
+    return () => { current = false; };
+  }, [aliasKey, inventory.revision]);
+  const project = exactProject ?? (aliasKey && resolved?.ref === aliasKey
+    ? inventory.projects.find(item => item.id === resolved.id) : undefined);
   const area = route.kind === 'area' && sameSource ? inventory.areas.find(item => item.id === record?.id) : undefined;
   const assignedAreas = projectAreas(inventory.areas, project);
   const unassigned = route.kind === 'unassigned';
-  const partial = inventory.projectsPartial || inventory.areasPartial;
-  const missing = ready && !inventory.error && !!record && !area && !project;
+  const partial = inventory.projectsPartial || inventory.areasPartial && (!project || !inventory.standalone);
+  const missing = ready && !inventory.error && !!record && !area && !project && (!aliasKey || resolved?.ref === aliasKey);
   const missingIncomplete = sameSource && (route.kind === 'area' ? inventory.areasPartial : inventory.projectsPartial);
   const title = project?.title ?? area?.title ?? (unassigned ? 'Unassigned area' :
     route.kind === 'index' ? 'Areas' : route.kind === 'project' ? 'Project' : route.kind === 'area' ? 'Area' : 'Page unavailable');
@@ -752,7 +772,14 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
     { label: 'Update relationships', icon: 'UserRound', disabled: !!busy, run: () => newThread(area, 'area', 'relationship-review') },
   ] : [];
   const projectMenu = (project: Project) => {
-    const disabled = !!busy || !project.id.endsWith('.md');
+    const disabled = !!busy || !inventory.standalone && !project.id.endsWith('.md');
+    if (inventory.standalone) {
+      return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
+        project.status === 'done'
+          ? { label: 'Reopen project', icon: 'RotateCcw', disabled, run: trigger => setProjectAction({ kind: 'reopen', project, trigger }) }
+          : { label: 'Mark as done', icon: 'Check', disabled, run: trigger => setProjectAction({ kind: 'done', project, trigger }) },
+      ]} />;
+    }
     return <RowActions label={`Actions for project ${project.title}`} projectKey={key(inventory.source, project.id)} actions={[
       ...obsidianActions(project.id),
       { label: 'Rename…', icon: 'Edit', disabled, run: trigger => setProjectAction({ kind: 'rename', project, trigger }) },
@@ -795,7 +822,8 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       {(inventory.error || watchError || partial) && <div className="gtd-read-error">
         {inventory.error && <p role="alert">{inventory.error}</p>}
         {watchError && !inventory.error && <p role="status">GTD could not check for vault changes.</p>}
-        {partial && <p role="status">Some projects or Areas could not be loaded. Inventory totals are unconfirmed.</p>}
+        {partial && <p role="status">{inventory.standalone
+          ? 'Some Areas could not be loaded.' : 'Some projects or Areas could not be loaded. Inventory totals are unconfirmed.'}</p>}
         <button type="button" aria-label="Retry GTD inventory" aria-disabled={inventory.fetching} onClick={() => {
           if (inventory.fetching) return;
           heading.current?.focus({ preventScroll: true });
@@ -835,7 +863,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
         {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
         <FoldableSection key={`projects:${key(inventory.source, area?.id ?? '')}`} title="Projects" tools={
-          <FilterControls label="Project status" action={area && <button ref={addProject} type="button" className="gtd-row-action"
+          <FilterControls label="Project status" action={area && !inventory.standalone && <button ref={addProject} type="button" className="gtd-row-action"
             aria-label="Add project" title="Add project" disabled={!!busy || !!inventory.error}
             onClick={() => setCreateTarget(key(inventory.source, area.id))}><Icon name="Plus" aria-hidden="true" /></button>}>
             {(Object.keys(projectStatuses) as ProjectFilter[]).map(value => <FilterOption key={value} type="radio" name={statusGroup}
@@ -863,10 +891,10 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           action={newThreadAction(area, 'area')} />}
       </div>}
       {project && <div className="gtd-detail-sections" key={key(inventory.source, project.id)}>
-        <NoteActions kind="project" source={inventory.source} id={project.id} revision={inventory.revision}
+        <NoteActions standalone={inventory.standalone} kind="project" source={inventory.source} id={project.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(project, 'project', action)} refreshProjects={() => refreshInventory(true)} />
-        <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} />
-        <ProjectCorrespondence key={JSON.stringify([inventory.source, project.id])} source={inventory.source} id={project.id} revision={inventory.revision} />
+        {!inventory.standalone && <NoteRelationships kind="project" source={inventory.source} id={project.id} revision={inventory.revision} />}
+        {!inventory.standalone && <ProjectCorrespondence key={JSON.stringify([inventory.source, project.id])} source={inventory.source} id={project.id} revision={inventory.revision} />}
         <LinkedThreads kind="project" id={project.id} source={inventory.source} action={newThreadAction(project, 'project')} />
       </div>}
       {notice && <p role="status">{notice}</p>}
@@ -880,7 +908,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         refreshInventory(true);
       }
     }} />}
-    {projectAction && <ProjectActionDialog action={projectAction.kind} project={projectAction.project} areas={eligibleAreas} onClose={change => {
+    {projectAction && <ProjectActionDialog action={projectAction.kind} standalone={inventory.standalone} project={projectAction.project} areas={eligibleAreas} onClose={change => {
       const { project, trigger } = projectAction;
       setProjectAction(undefined);
       (trigger.isConnected ? trigger : heading.current)?.focus({ preventScroll: true });
