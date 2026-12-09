@@ -61,10 +61,6 @@ function startsOnTaskLine(section: string, { itemStart, markerStart }: ActionSpa
     /^(?:[-+*]|\d{1,9}[.)])[ \t]+$/u.test(section.slice(itemStart, markerStart));
 }
 
-export function actionLayout(section: string) {
-  return actionSpans(section).map(span => ({ ...span.action, topLevel: startsOnTaskLine(section, span) }));
-}
-
 export function openActions(section: string, kind: ActionTarget['kind']) {
   let foundNext = false;
   return actionSpans(section).flatMap(span => {

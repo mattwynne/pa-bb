@@ -4,9 +4,9 @@ import { setImmediate } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { plugin } from '../server.ts';
+import { Installation } from '../features/support/installation.ts';
 import { chooseSuggestion, earlyPrompts, type ProposeThreadLink } from '../core/thread-suggestions.ts';
 import { chooseProjectEmoji } from '../core/project-emoji.ts';
 import type { AreaSnapshot, ProjectSnapshot } from '../core/model.ts';
@@ -14,14 +14,16 @@ import type { AreaSnapshot, ProjectSnapshot } from '../core/model.ts';
 type Event = Parameters<typeof earlyPrompts>[0][number];
 type Request = Extract<Event, { type: 'client/turn/requested' }>;
 type Item = Extract<Event, { type: 'item/completed' }>['data']['item'];
-const source = { backend: 'fake', id: 'one', name: 'Synthetic vault', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null };
-const project = { id: 'Projects/Renew studio lease.md', title: 'Renew studio lease', status: 'active' as const };
+const source = { backend: 'fake', id: 'vault', name: 'Synthetic vault', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null };
+/** A Project's stable ID, as the imported catalog serves it. */
+const projectId = (n: number) => `project-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const project = { id: projectId(1), title: 'Renew studio lease', status: 'active' as const };
 const area = { id: 'Areas/Studio operations.md', title: 'Studio operations' };
-const ref = { kind: 'project', source: 'one', id: project.id };
-const areaRef = { kind: 'area', source: 'one', id: area.id };
+const ref = { kind: 'project', source: 'vault', id: project.id };
+const coaching = { id: projectId(2), title: 'Career coaching with Elena Vale', status: 'active' as const };
+const areaRef = { kind: 'area', source: 'vault', id: area.id };
 const threadId = 'thr_000test123';
 const personalId = 'personal';
-const sectionHash = 'a'.repeat(64);
 const text = (text: string) => ({ type: 'text' as const, text, mentions: [] });
 const request = (n: number, value: string, data?: Partial<Request['data']>): Request => ({
   id: `event-${n}`, seq: n, createdAt: n, type: 'client/turn/requested', threadId, scope: { kind: 'thread' },
@@ -51,33 +53,35 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
   let historyFailure = false;
   let replyHistoryFailure = false;
   let eligibilityFailure = false;
-  let uncertainSave = false;
   let uncertainLink = false;
   let linkWrites = 0;
-  let beforeProjectRead = async () => {};
+  let beforeLinkCheck = async () => {};
   let projectInventory: ProjectSnapshot = { source, projects: [project], complete: true, warnings: [] };
   const areaInventory: AreaSnapshot = { source, areas: [area], complete: true, warnings: [] };
   const requests = [request(1, 'I want to renew our studio lease.'), request(2, 'Help me plan the studio lease renewal.')];
   const replyEvents: Event[] = [];
   let replyReads = 0;
   const classifications: Parameters<ProposeThreadLink>[] = [];
-  const { harness, bb } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one' }, sdk: {
-    projects: { list: async () => [{ id: personalId, kind: 'personal' }] as Awaited<ReturnType<BbPluginApi['sdk']['projects']['list']>> },
-    plugins: { callRpc: async ({ method, input }) => {
-      if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'Synthetic' }], incomplete: false };
-      if (method === 'readNoteSection') return { hash: sectionHash, text: '- [ ] Review notes' };
-      assert.equal(method, 'writeNoteSection');
-      if (uncertainSave) throw new Error('PRIVATE-SAVE-FAILURE');
-      return { operationId: (input as { operationId: string }).operationId, outcome: 'saved_locally_pending_sync' };
+  // Suggestions read the Projects and Areas each test supplies; Actions save to the imported catalog and the synthetic vault.
+  const dependencies = {
+    select: async () => ({ key: 'test', backend: { readProjects: async () => projectInventory, checkAccess: async () => {} } }),
+    selectAreas: async () => ({ key: 'test', backend: { readAreas: async () => areaInventory, checkAccess: async () => {} } }),
+    proposeThreadLink: answer ? (...args: Parameters<ProposeThreadLink>) => { classifications.push(args); return answer(...args); } : undefined,
+  };
+  const installation = new Installation({ dependencies, sdk: {
+    projects: { list: async () => {
+      await beforeLinkCheck();
+      return [{ id: personalId, kind: 'personal' }] as Awaited<ReturnType<BbPluginApi['sdk']['projects']['list']>>;
     } },
     threads: {
       get: async () => {
         if (eligibilityFailure) throw new Error('PRIVATE-ELIGIBILITY-FAILURE');
         return thread;
       },
+      list: async () => [],
       getPluginMetadata: async () => metadata,
       experimental_listPluginMetadata: async () => ({ threads: [{ threadId, metadata }] }),
-      events: { list: async ({ types, order, limit, afterSeq }) => {
+      events: { list: async ({ types, order, limit, afterSeq }: { types?: string[]; order: string; limit: string; afterSeq?: string }) => {
         if (historyFailure) throw new Error('PRIVATE-HISTORY-FAILURE');
         assert.equal(order, 'asc');
         if (types?.includes('client/turn/requested')) {
@@ -89,9 +93,9 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
         assert.equal(limit, '100');
         replyReads++;
         if (replyHistoryFailure) throw new Error('PRIVATE-REPLY-HISTORY-FAILURE');
-        return replyEvents.filter(event => types.includes(event.type) && event.seq > Number(afterSeq)).slice(0, Number(limit));
+        return replyEvents.filter(event => types!.includes(event.type) && event.seq > Number(afterSeq)).slice(0, Number(limit));
       } },
-      updatePluginMetadata: async ({ set, remove }) => {
+      updatePluginMetadata: async ({ set, remove }: { set?: Record<string, unknown>; remove?: string[] }) => {
         linkWrites++;
         if (uncertainLink) throw new Error('PRIVATE-ASSOCIATION-FAILURE');
         metadata = { ...metadata, ...set };
@@ -100,14 +104,13 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
       },
     },
   } });
-  const dependencies = {
-    select: async () => ({ key: 'test', backend: { readProjects: async () => { await beforeProjectRead(); return projectInventory; }, checkAccess: async () => {} } }),
-    selectAreas: async () => ({ key: 'test', backend: { readAreas: async () => areaInventory, checkAccess: async () => {} } }),
-    proposeThreadLink: answer ? (...args: Parameters<ProposeThreadLink>) => { classifications.push(args); return answer(...args); } : undefined,
-  };
-  await plugin(bb, dependencies);
+  installation.notes.set(area.id, '## TODO\n\n- [ ] Review notes\n');
+  installation.project(`Projects/${project.title}.md`, '## TODO\n\n- [ ] Review notes\n', { id: project.id });
+  installation.project(`Projects/${coaching.title}.md`, '## TODO\n\n- [ ] Review notes\n', { id: coaching.id });
+  await installation.imported();
+  const { harness } = installation.host;
   return {
-    harness, dependencies, requests, classifications, replyEvents, replyReads: () => replyReads,
+    harness, installation, requests, classifications, replyEvents, replyReads: () => replyReads,
     created: () => harness.behavior.emitThreadEvent('thread.created', { thread }),
     active: () => {
       thread = { ...thread, status: 'active' };
@@ -125,16 +128,19 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
     metadata: () => metadata,
     link: (value: Record<string, unknown>) => { metadata = value; },
     projects: (changes: Partial<ProjectSnapshot>) => { projectInventory = { ...projectInventory, ...changes }; },
+    /** Mark a Project done in the catalog, which linking checks. */
+    done: async (id: string) => assert.equal((await installation.tool('gtd_change_project', { source: 'vault', id, status: 'done' })).state, 'applied'),
     failHistory: () => { historyFailure = true; },
     failReplyHistory: () => { replyHistoryFailure = true; },
     failEligibility: () => { eligibilityFailure = true; },
-    failSave: () => { uncertainSave = true; },
     failLink: () => { uncertainLink = true; },
     linkWrites: () => linkWrites,
-    beforeProjectRead: (callback: () => Promise<void>) => { beforeProjectRead = callback; },
+    /** Runs as an automatic link checks the thread's BB project, just before it writes the link. */
+    beforeLinkCheck: (callback: () => Promise<void>) => { beforeLinkCheck = callback; },
     action: async (target = ref, operation: 'add' | 'edit' | 'delete' = 'add') => {
       const tool = `gtd_${operation}_action`;
-      const input = { ...target, ...(operation === 'add' ? {} : { line: 1, version: sectionHash }),
+      const { version } = await harness.behavior.callRpc('readNoteActions', target) as { version: string };
+      const input = { ...target, ...(operation === 'add' ? {} : { line: 1, version }),
         ...(operation === 'delete' ? {} : { text: 'Draft the follow-up from the notes' }) };
       const value = await harness.behavior.callAgentTool(tool, input, { threadId, projectId: thread.projectId });
       assert.ok(typeof value !== 'string' && !value.isError, JSON.stringify(value));
@@ -187,13 +193,12 @@ test('new thread evaluates at two, deduplicates, and links only after explicit a
     assert.deepEqual(JSON.parse(get.content[0].text), { ...ref, title: project.title });
     const decision = await f.harness.behavior.callAgentTool('gtd_decide_thread_suggestion', { decision: 'accept', target: ref }, { threadId });
     assert.ok(typeof decision !== 'string' && !decision.isError);
-    assert.deepEqual(f.metadata(), { project: { source: 'one', id: project.id } });
+    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: project.id } });
     assert.equal(await f.read(), null);
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-const coaching = { id: 'Projects/Coaching.md', title: 'Career coaching with Elena Vale', status: 'active' as const };
 const coachingTarget = { ...ref, id: coaching.id };
 const coachingPrompts = ['Can you find my notes from the session with Elena?', 'Let’s turn the notes into actions for my GTD project.'];
 
@@ -218,7 +223,7 @@ test('Elena notes followed by confirmed native action saves link the exact proje
     assert.deepEqual(f.metadata(), {});
     f.replyEvents.push(...turn(second, [add, edit, assistant('Saved the requested actions.')]));
     await f.idle(); await f.idle();
-    assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: coaching.id } });
     assert.deepEqual(await f.harness.behavior.callRpc('readThreadLinks', { threadIds: [threadId] }), { [threadId]: f.metadata() });
     assert.equal(await f.read(), null);
     assert.equal(f.linkWrites(), 1);
@@ -229,14 +234,13 @@ test('Elena notes followed by confirmed native action saves link the exact proje
 });
 
 test('insufficient action evidence retains the suggestion and requires an explicit acceptance', async () => {
-  for (const scenario of ['private text only', 'uncertain save', 'multiple projects', 'project and Area', 'missing receipt',
+  for (const scenario of ['private text only', 'multiple projects', 'project and Area', 'missing receipt',
     'foreign tool', 'nested tool', 'failed turn', 'inactive project', 'delete only', 'standard thread'] as const) {
     const f = await fixture();
     try {
       if (scenario === 'standard thread') f.setThread({ projectId: 'standard' });
       const second = await startCoaching(f);
       const items = [assistant('Saved the actions in Career coaching with Elena Vale.')];
-      if (scenario === 'uncertain save') f.failSave();
       if (scenario !== 'private text only') {
         let action = await f.action(coachingTarget, scenario === 'delete only' ? 'delete' : 'add');
         if (scenario === 'missing receipt') action = { ...action, result: '{"outcome":"saved_locally_pending_sync"}' };
@@ -246,7 +250,10 @@ test('insufficient action evidence retains the suggestion and requires an explic
       }
       if (scenario === 'multiple projects') items.push(await f.action(ref));
       if (scenario === 'project and Area') items.push(await f.action(areaRef));
-      if (scenario === 'inactive project') f.projects({ projects: [{ ...coaching, status: 'done' }, project] });
+      if (scenario === 'inactive project') {
+        f.projects({ projects: [{ ...coaching, status: 'done' }, project] });
+        await f.done(coaching.id);
+      }
       f.replyEvents.push(...turn(second, items, { status: scenario === 'failed turn' ? 'failed' : 'completed' }));
       await f.idle();
       assert.deepEqual(f.metadata(), {}, scenario);
@@ -255,7 +262,7 @@ test('insufficient action evidence retains the suggestion and requires an explic
       else assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title }, scenario);
       if (scenario === 'private text only') {
         await f.decide('accept', coachingTarget);
-        assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+        assert.deepEqual(f.metadata(), { project: { source: 'vault', id: coaching.id } });
       }
       assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /PRIVATE|SECRET/);
     } finally { await f.harness.lifecycle.dispose(); }
@@ -276,7 +283,7 @@ test('a new confirmed action can link while an older fallback classifier is stil
     await f.active();
     f.replyEvents.push(...turn(third, [await f.action(coachingTarget)]));
     await f.idle();
-    assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: coaching.id } });
     finish(); await evaluating;
     assert.equal(await f.read(), null);
   } finally { finish(); await f.harness.lifecycle.dispose(); }
@@ -296,14 +303,14 @@ test('manual links, unlinks and dismissals win during automatic revalidation', a
       f.requests.push(third);
       await f.active();
       f.replyEvents.push(...turn(third, [await f.action(coachingTarget)]));
-      f.beforeProjectRead(async () => { began(); await wait; });
+      f.beforeLinkCheck(async () => { began(); await wait; });
       const linking = f.idle();
       await started;
       const manual = decision === 'dismiss' ? f.decide('dismiss', coachingTarget) :
-        f.harness.behavior.callRpc('associate', { threadId, project: decision === 'link' ? { source: 'one', id: project.id } : null });
+        f.harness.behavior.callRpc('associate', { threadId, project: decision === 'link' ? { source: 'vault', id: project.id } : null });
       await setImmediate();
       finish(); await Promise.all([linking, manual]);
-      assert.deepEqual(f.metadata(), decision === 'link' ? { project: { source: 'one', id: project.id } } : {});
+      assert.deepEqual(f.metadata(), decision === 'link' ? { project: { source: 'vault', id: project.id } } : {});
       assert.equal(f.linkWrites(), decision === 'dismiss' ? 0 : 1);
       assert.equal(await f.read(), null);
     } finally { finish(); await f.harness.lifecycle.dispose(); }
@@ -483,7 +490,7 @@ test('a unique name supports the selected project at two prompts and requires ac
     assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title });
     assert.deepEqual(f.metadata(), {});
     await f.decide('accept', coachingTarget);
-    assert.deepEqual(f.metadata(), { project: { source: 'one', id: coaching.id } });
+    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: coaching.id } });
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
 });
@@ -556,7 +563,7 @@ test('explicit association precedence and lifecycle races discard an in-flight m
         if (race === 'archive') await f.archive();
         else if (race === 'reparent') f.setThread({ parentThreadId: 'parent' });
         else await f.harness.behavior.callRpc('associate', {
-          threadId, project: race === 'manual' ? { source: 'one', id: project.id } : null,
+          threadId, project: race === 'manual' ? { source: 'vault', id: project.id } : null,
         });
       }
       finish(); await evaluating;
@@ -668,7 +675,8 @@ test('reload retains a reserved attempt and a changed or vanished candidate cann
   let active = f.harness;
   try {
     await f.created(); await f.idle();
-    active = (await f.harness.lifecycle.reload(bb => plugin(bb, f.dependencies))).harness;
+    await f.installation.restart();
+    active = f.installation.host.harness;
     const event = { thread: makeThreadResponse({ id: threadId, createdAt: Date.now() }), lastAssistantText: null };
     await active.behavior.emitThreadEvent('thread.idle', event);
     assert.equal(f.classifications.length, 1);
@@ -680,6 +688,7 @@ test('reload retains a reserved attempt and a changed or vanished candidate cann
   try {
     await stale.created(); await stale.idle(); assert.ok(await stale.read());
     stale.projects({ projects: [{ ...project, status: 'done' }] });
+    await stale.done(project.id);
     await assert.rejects(stale.decide('accept'));
     assert.deepEqual(stale.metadata(), {});
     assert.equal(await stale.read(), null);

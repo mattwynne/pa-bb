@@ -118,15 +118,29 @@ Then('no import runs and later GTD changes are kept', async function (this: Upgr
   const first = served.find(project => project.id === this.expected[0].id);
   assert.deepEqual([first?.status, first?.deferUntil], ['deferred', '2027-05-01']);
 });
-Then('GTD works the way it did before the update', async function (this: UpgradeWorld) {
-  this.installation.incomplete = false;
-  const served = await listed(this);
-  // Before the import, Projects are still listed from Obsidian by note path.
-  assert.deepEqual(served.map(project => project.id).sort(), this.expected.map(project => project.path).sort());
-});
-Then('it reports that the import is waiting and why', function (this: UpgradeWorld) {
+Then('GTD shows no Projects and says the import is waiting and why', async function (this: UpgradeWorld) {
   assert.equal(this.status.state, 'waiting');
   assert.equal(this.status.reason, 'vault_incomplete');
+  // Projects are never served from Obsidian. Agents learn why they must wait.
+  await assert.rejects(listed(this));
+  const result = await this.installation.host.harness.behavior.callAgentTool('gtd_list_projects', { status: 'all' }, { threadId: 'operator' });
+  assert.ok(typeof result !== 'string' && result.isError);
+  const refusal = JSON.parse((result.content as { text: string }[])[0].text);
+  assert.equal(refusal.code, 'import_waiting');
+  assert.match(refusal.nextAction, /changed nothing in the vault/);
+  assert.match(refusal.nextAction, /Reason: vault_incomplete/);
+});
+Then('the vault is unchanged', function (this: UpgradeWorld) {
+  assert.deepEqual(this.installation.writes, []);
+});
+When('the vault can be read completely and GTD starts again', async function (this: UpgradeWorld) {
+  this.installation.incomplete = false;
+  await this.installation.restart();
+  this.status = await this.installation.startImport();
+});
+Then('every Project is served from GTD', async function (this: UpgradeWorld) {
+  assert.equal(this.status.state, 'imported', JSON.stringify(this.status));
+  assert.deepEqual((await listed(this)).map(project => project.id).sort(), this.expected.map(project => project.id).sort());
 });
 Then('the import runs to completion with no partial catalog', async function (this: UpgradeWorld) {
   assert.equal(this.status.state, 'imported', JSON.stringify(this.status));
@@ -201,13 +215,10 @@ Then('the import waits listing the same Projects and nothing in the vault change
   assert.equal(JSON.stringify([...this.installation.notes].sort()), this.ids.get('vault'));
 });
 
-When('an agent prepares and then applies assigning {string} to only {string}', async function (this: UpgradeWorld, title: string, area: string) {
+When('an agent assigns {string} to only {string}', async function (this: UpgradeWorld, title: string, area: string) {
   const { id } = this.expected.find(project => project.title === title)!;
-  const prepared = await this.installation.tool('gtd_prepare_project_change',
-    { source: 'vault', id, areaPaths: [area], expectedHash: '0'.repeat(64) });
-  assert.equal(prepared.state, 'prepared', JSON.stringify(prepared));
-  const applied = await this.installation.tool('gtd_apply_project_change', { planId: prepared.planId });
-  assert.equal(applied.state, 'applied', JSON.stringify(applied));
+  const changed = await this.installation.tool('gtd_change_project', { source: 'vault', id, areaPaths: [area] });
+  assert.equal(changed.state, 'applied', JSON.stringify(changed));
 });
 Then('{string} belongs to only {string}', async function (this: UpgradeWorld, title: string, area: string) {
   assert.deepEqual((await listed(this)).find(project => project.title === title)?.areaIds, [area]);
@@ -237,7 +248,11 @@ const noteOf = (world: UpgradeWorld, title: string) => {
 };
 async function legacyPlan(world: UpgradeWorld, from: string, to: string) {
   await world.installation.ready;
-  world.installation.host.bb.storage.database().prepare('INSERT INTO project_change_plans (id, created, plan, move_op) VALUES (?, ?, ?, ?)')
+  const db = world.installation.host.bb.storage.database();
+  // The table the earlier Obsidian move workflow kept.
+  db.exec(`CREATE TABLE IF NOT EXISTS project_change_plans (id TEXT PRIMARY KEY, created INTEGER NOT NULL, plan TEXT NOT NULL,
+    move_op TEXT, attempted TEXT NOT NULL DEFAULT '[]')`);
+  db.prepare('INSERT INTO project_change_plans (id, created, plan, move_op) VALUES (?, ?, ?, ?)')
     .run(randomUUID(), Date.now(), JSON.stringify({ source: 'vault', id: from, owner: from, destination: to, status: 'active', threads: [] }), randomUUID());
 }
 

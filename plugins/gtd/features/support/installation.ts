@@ -1,9 +1,17 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../../server.ts';
 
-// The synthetic installation has no model, so the emoji helper is unavailable.
-const load = (bb: Parameters<typeof plugin>[0]) => plugin(bb, { chooseEmoji: async () => { throw new Error('No model'); } });
+type Call = { pluginId: string; method: string; input: any };
+export type InstallationOptions = {
+  /** Answers a plugin RPC before the synthetic vault does. Return `undefined` to let the vault answer. */
+  rpc?: (call: Call) => unknown;
+  /** Replaces parts of the fake BB SDK, such as `threads`. */
+  sdk?: Record<string, unknown>;
+  dependencies?: NonNullable<Parameters<typeof plugin>[1]>;
+  /** GTD's clock for local calendar days. */
+  clock?: () => number;
+};
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const props = (text: string) => {
   const front = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] ?? '';
@@ -31,17 +39,27 @@ const todo = (note: string, name = 'TODO') => {
  * over a synthetic vault answering the Obsidian plugin's RPCs.
  */
 export class Installation {
+  constructor(private options: InstallationOptions = {}) {
+    this.host = this.start();
+    this.ready = this.load(this.host.bb);
+  }
   notes = new Map<string, string>();
   folders = ['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas'];
   /** Thread ID → linked Project reference, as BB stores it in thread metadata. */
   links = new Map<string, string>();
   writes: string[] = [];
+  /** Section save receipts by operation ID, as Obsidian keeps them. */
+  receipts = new Map<string, { outcome: 'saved_locally_pending_sync'; hash: string; previousHash: string }>();
   incomplete = false;
   /** Runs before each note read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
-  host = this.start();
-  ready = load(this.host.bb);
+  host: ReturnType<Installation['start']>;
+  ready: Promise<unknown>;
 
+  // The synthetic installation has no model, so the emoji helper is unavailable.
+  private load(bb: Parameters<typeof plugin>[0]) {
+    return plugin(bb, { chooseEmoji: async () => { throw new Error('No model'); }, ...this.options.dependencies }, this.options.clock);
+  }
   private start() {
     const vault = this;
     return createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'vault' }, sdk: {
@@ -53,10 +71,18 @@ export class Installation {
         },
         async getPluginMetadata({ threadId }: { threadId: string }) { return { project: { source: 'vault', id: vault.links.get(threadId)! } }; },
       },
-      plugins: { callRpc: async ({ method, input }: { method: string; input: any }) => vault.rpc(method, input) },
+      plugins: { callRpc: async (call: Call) => await vault.options.rpc?.(call) ?? vault.rpc(call.method, call.input) },
+      ...vault.options.sdk,
     } as never });
   }
-  async restart() { this.host = await this.host.harness.lifecycle.reload(load); }
+  async restart() { this.host = await this.host.harness.lifecycle.reload(bb => this.load(bb)); }
+  /** Add a Project note with a stable ID, as an installation that has not yet imported has it. Returns the ID. */
+  project(path: string, body = '## TODO\n\n', properties: Record<string, unknown> = {}) {
+    const id = 'project-' + randomUUID();
+    const front = Object.entries({ id, ...properties }).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+    this.notes.set(path, `---\n${front.join('\n')}\n---\n\n${body}`);
+    return id;
+  }
 
   private async rpc(method: string, input: any): Promise<unknown> {
     const fingerprint = sha('synthetic vault');
@@ -64,7 +90,7 @@ export class Installation {
       case 'vaultLocations': return { vaults: [{ id: 'vault', root: '', name: 'Synthetic' }], incomplete: false };
       case 'vaultDirectoryEvidence': return { fingerprint, legacyPending: false };
       case 'gtdOwnershipScope': return { state: 'granted', fingerprint };
-      case 'gtdOwnershipEvidence': return { fingerprint, pending: false };
+      case 'gtdOwnershipEvidence': return { fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) };
       case 'inventoryRevision': return null;
       case 'vaultInventory': {
         const keep = (path: string) => !input.folders || input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
@@ -84,9 +110,15 @@ export class Installation {
       this.folders[index] = input.destination;
       return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
     }
+    if (method === 'createNote') {
+      if (this.notes.has(input.path)) return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
+      this.writes.push(method);
+      this.notes.set(input.path, input.text);
+      return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+    }
     if (method === 'noteEvidence') await this.gate?.();
     const note = this.notes.get(input.path);
-    if (method === 'noteSaveReceipt') return null;
+    if (method === 'noteSaveReceipt') return this.receipts.get(input.operationId) ?? null;
     if (note === undefined) {
       if (method === 'noteEvidence' && input.reportMissing) return null;
       throw new Error(`Synthetic vault has no note for ${method}`);
@@ -100,6 +132,8 @@ export class Installation {
         return { ...proof, section, ...(input.allowMissingSection && { sectionNewline: '\n', ...(!valid && { sectionMissing: true }) }) };
       }
       case 'readNoteSection': return { hash: sha(note), text: todo(note, input.heading).section };
+      // The section's first open task, as Obsidian reads it.
+      case 'readSectionTask': return { text: /^- \[[ /]\] (.+)$/m.exec(todo(note, input.heading).section)?.[1] ?? null };
       case 'readSectionLinks': {
         const links = [...todo(note, input.heading).section.matchAll(/^- \[(.+)\]\((\S+)\)$/gm)].map(([, title, url]) => ({ title, url }));
         return { hash: sha(note), links, incomplete: false };
@@ -108,6 +142,7 @@ export class Installation {
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
         this.writes.push(method);
         this.notes.set(input.path, todo(note).put(input.text));
+        this.receipts.set(input.operationId, { outcome: 'saved_locally_pending_sync', hash: sha(this.notes.get(input.path)!), previousHash: sha(note) });
         return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
       }
       case 'movePath': {
@@ -154,6 +189,13 @@ export class Installation {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Import did not settle');
+  }
+  /** Import the catalog and let the first projection settle, as an installation that has upgraded. */
+  async imported() {
+    const status = await this.startImport();
+    if (status.state !== 'imported') throw new Error('Import waited: ' + JSON.stringify(status));
+    await this.projected();
+    return this;
   }
   /** Wait for the projection to have nothing marked. */
   async projected() {

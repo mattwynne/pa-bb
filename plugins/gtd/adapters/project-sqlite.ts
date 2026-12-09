@@ -8,7 +8,6 @@ import { pathKey } from '../core/path-key.ts';
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[];
   obsidian?: { vault: string; root: string } };
-export type PreparedChange = { status: 'active' | 'someday' | 'done' } | { areaIds: string[] };
 /** `areasRead: false` when import could not read the note's Area declaration. GTD then leaves that field alone. */
 export type ImportedProject = { project: ProjectState; generation: string; path: string; areasRead?: boolean };
 /** An earlier move recorded by the legacy Obsidian workflow, newest first. */
@@ -203,14 +202,6 @@ export function sqliteProjectStore(db: Db) {
     setBody(id: string, body: string) { db.prepare('UPDATE gtd_projects SET body = ? WHERE id = ?').run(body, id); },
     aliases: (id: string) => db.prepare<[string], { path: string }>('SELECT path FROM gtd_project_aliases WHERE project_id = ?')
       .all(id).map(row => row.path),
-    /** A prepared change is only a request ID: applying it runs the normal command. */
-    prepare(planId: string, projectId: string, change: PreparedChange) {
-      db.prepare('INSERT INTO gtd_project_requests VALUES (?, ?, ?)').run('prepared:' + planId, 'prepared', JSON.stringify({ projectId, ...change }));
-    },
-    prepared(planId: string) {
-      const row = db.prepare<[string], { outcome: string }>('SELECT outcome FROM gtd_project_requests WHERE request_id = ?').get('prepared:' + planId);
-      return row && JSON.parse(row.outcome) as { projectId: string } & PreparedChange;
-    },
     revision() {
       const actions = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gtd_production_action_journal'").get()
         ? db.prepare<[], { value: number }>('SELECT coalesce(max(sequence), 0) AS value FROM gtd_production_action_journal').get()!.value : 0;

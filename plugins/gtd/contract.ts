@@ -160,7 +160,7 @@ export const correspondenceFailure = z.object({
   stage: z.enum(['project_read', 'obsidian_save']),
   code: z.enum(['forbidden', 'not_found', 'conflict', 'invalid', 'invalid_json', 'invalid_input', 'handler_error', 'invalid_output',
     'non_json_result', 'unknown_method', 'transport_error', 'invalid_response', 'unknown_error', 'receipt_mismatch', 'cancelled', 'source_unavailable', 'invalid_source',
-    'invalid_configuration', 'unconfigured', 'incompatible', 'cursor_expired', 'capacity']),
+    'invalid_configuration', 'unconfigured', 'incompatible', 'cursor_expired', 'capacity', 'import_waiting']),
 });
 export const correspondenceAddResult = z.union([
   z.object({ state: z.literal('already_linked'), status: savedConversationStatus, conversationId: savedConversationId }),

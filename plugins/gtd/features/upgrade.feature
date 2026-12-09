@@ -12,11 +12,13 @@ Feature: An existing installation upgrades itself
     When GTD starts again
     Then no import runs and later GTD changes are kept
 
-  Scenario: An import that cannot complete leaves things as they were
+  Scenario: An import that cannot complete waits and tries again at the next start
     Given the vault cannot be read completely
     When GTD starts on the new version
-    Then GTD works the way it did before the update
-    And it reports that the import is waiting and why
+    Then GTD shows no Projects and says the import is waiting and why
+    And the vault is unchanged
+    When the vault can be read completely and GTD starts again
+    Then every Project is served from GTD
 
   Scenario: An interrupted import starts cleanly next time
     Given GTD stopped during the import
@@ -36,9 +38,9 @@ Feature: An existing installation upgrades itself
     When GTD starts on the new version
     Then the import waits listing the same Projects and nothing in the vault changes
 
-  Scenario: An agent's prepared Area change works as before
+  Scenario: An agent assigns a Project's Areas
     Given an installation that has already imported
-    When an agent prepares and then applies assigning "Fix the gate" to only "Areas/Work.md"
+    When an agent assigns "Fix the gate" to only "Areas/Work.md"
     Then "Fix the gate" belongs to only "Areas/Work.md"
 
   Scenario: A Project created at a requested note path can be found by that path

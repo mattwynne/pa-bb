@@ -136,9 +136,6 @@ test('renames a path Area and its supporting tree, preserving plain, native-repa
   const f = await setup(true);
   t.after(() => f.handles.host.harness.lifecycle.dispose());
   (f.notes.get('Projects/Nested.md')!.area as string[]).splice(1, 0, '[[Elsewhere]]');
-  // Historical project-change rows play no role in the Area operation.
-  f.handles.host.bb.storage.database().prepare('INSERT INTO project_change_plans(id, created, plan) VALUES(?,?,?)')
-    .run(randomUUID(), Date.now(), '{}');
   const result = await f.rename();
   assert.equal(result.state, 'renamed');
   assert.equal(result.assignmentsVerified, 4);

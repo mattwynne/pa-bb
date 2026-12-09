@@ -7,6 +7,8 @@ import { newThreadInput } from '../contract.ts';
 import type { ProjectSnapshot } from '../core/model.ts';
 import { GtdHelperTimeout, type askGtdHelper } from '../core/project-emoji.ts';
 const ref = { source: 'one', id: 'Projects/Woodworking.md' };
+// Action threads start from an Area's TODO here; imported Projects use the same thread workflow.
+const areaRef = { source: 'one', id: 'Areas/Learning.md' };
 const snapshot = (): ProjectSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Synthetic', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null }, projects: [{ id: ref.id, title: 'Learn woodworking', status: 'active', areaId: 'Areas/Learning.md' }, { id: 'Projects/Workbench.md', title: 'Build workbench', status: 'deferred' }], complete: true, warnings: [] });
 async function setup(initial = snapshot(), actionSection?: { text: string; hash: string; onSpawn?: () => void },
   askActionThreadTitle: typeof askGtdHelper = async () => { throw Object.assign(new Error('sentinel-private'), { code: 'ENOENT' }); }) {
@@ -65,12 +67,12 @@ test('both action thread entry points use a concise title and preserve the origi
   });
   try {
     const start = (input: object) => f.harness.behavior.callRpc('startActionThread', input);
-    for (const [kind, id] of [['project', ref.id], ['area', 'Areas/Learning.md']] as const) {
-      section.text = `${unrelated}\n- [${kind === 'area' ? 'x' : ' '}] ${action}${contexts}`;
+    for (const [entry, kind, id] of [['rpc', 'area', areaRef.id], ['tool', 'area', areaRef.id]] as const) {
+      section.text = `${unrelated}\n- [${entry === 'tool' ? 'x' : ' '}] ${action}${contexts}`;
       const input = { kind, source: 'one', id, requestId: randomUUID(), line: 2, version: section.hash };
       assert.deepEqual(await start({ ...input, line: 3 }), { changed: true });
       assert.deepEqual(await start({ ...input, version: 'b'.repeat(64) }), { changed: true });
-      const result = kind === 'project' ? await start(input) : JSON.parse(
+      const result = entry === 'rpc' ? await start(input) : JSON.parse(
         (await f.harness.behavior.callAgentTool('gtd_start_action_thread', input) as any).content[0].text);
       assert.deepEqual(result, { threadId: 'created' });
       assert.equal(section.text, `${unrelated}\n- [/] ${action}${contexts}`);
@@ -90,7 +92,7 @@ test('both action thread entry points use a concise title and preserve the origi
     const writes = () => f.harness.inspection.sdk.callsTo('plugins.callRpc')
       .filter(([args]) => (args as { method: string }).method === 'writeNoteSection').length;
     assert.equal(writes(), 2);
-    assert.deepEqual(await start({ ...ref, kind: 'project', requestId: randomUUID(), line: 2, version: section.hash }), { threadId: 'created' });
+    assert.deepEqual(await start({ ...areaRef, kind: 'area', requestId: randomUUID(), line: 2, version: section.hash }), { threadId: 'created' });
     assert.equal(writes(), 2);
   } finally { await f.harness.lifecycle.dispose(); }
 });
@@ -110,7 +112,7 @@ test('unavailable, failed, timed out and unusable naming fall back to plain acti
     const section = { text: `- [ ] ${action}`, hash: 'a'.repeat(64) };
     const f = await setup(snapshot(), section, ask);
     try {
-      const input = { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash };
+      const input = { ...areaRef, kind: 'area', requestId: randomUUID(), line: 1, version: section.hash };
       assert.deepEqual(await f.harness.behavior.callRpc('startActionThread', input), { threadId: 'created' });
       const [call] = f.harness.inspection.sdk.callsTo('threads.spawn')[0] as any;
       assert.equal(call.title, '☑️ Complete the consent form before Friday');
@@ -135,7 +137,7 @@ test('fallback title and model input are bounded after flattening links', async 
   });
   try {
     await f.harness.behavior.callRpc('startActionThread',
-      { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash });
+      { ...areaRef, kind: 'area', requestId: randomUUID(), line: 1, version: section.hash });
     const [call] = f.harness.inspection.sdk.callsTo('threads.spawn')[0] as any;
     assert.ok(call.title.length <= 120);
     assert.match(call.title, /^☑️ Review the guide with Avery (?:😀)+…$/u);
@@ -152,7 +154,7 @@ test('a change during title generation prevents creating a thread for an outdate
   });
   try {
     const result = await f.harness.behavior.callRpc('startActionThread',
-      { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: 'a'.repeat(64) });
+      { ...areaRef, kind: 'area', requestId: randomUUID(), line: 1, version: 'a'.repeat(64) });
     assert.deepEqual(result, { changed: true });
     assert.equal(f.spawns(), 0);
     assert.equal(section.text, '- [ ] Measure the shelves');
@@ -162,7 +164,7 @@ test('a change during title generation prevents creating a thread for an outdate
 test('an action thread with a lost spawn reply marks the action when the agent confirms the thread', async () => {
   const section = { text: '- [ ] Measure the boards', hash: 'a'.repeat(64) };
   const f = await setup(snapshot(), section);
-  const input = { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash };
+  const input = { ...areaRef, kind: 'area', requestId: randomUUID(), line: 1, version: section.hash };
   try {
     f.loseReply();
     await assert.rejects(f.harness.behavior.callRpc('startActionThread', input), /Inspect threads/);
@@ -180,7 +182,7 @@ test('a confirmed thread remains available when the note changes during spawn', 
   const f = await setup(snapshot(), section);
   try {
     const result = await f.harness.behavior.callRpc('startActionThread',
-      { ...ref, kind: 'project', requestId: randomUUID(), line: 1, version: section.hash });
+      { ...areaRef, kind: 'area', requestId: randomUUID(), line: 1, version: section.hash });
     assert.deepEqual(result, { threadId: 'created', actionStatusWarning: 'Thread started. Refresh the action to check its status.' });
     assert.equal(section.text, '- [ ] Measure the shelves');
   } finally { await f.harness.lifecycle.dispose(); }

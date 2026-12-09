@@ -1,32 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
-import { plugin } from '../server.ts';
+import { Installation } from '../features/support/installation.ts';
 
-test('relationship tools share the UI read and apply checked batches without rewriting other rows', async () => {
-  const area = { kind: 'area', source: 'one', id: 'Life/Areas/Learning.md' };
-  const project = { kind: 'project', source: 'one', id: 'Life/Projects/Done/Workshop.md' };
-  const jo = 'Life/People/Jo Example.md';
-  const sam = 'Life/People/Sam Example.md';
-  const legacy = 'Life/People/Jo Example/Meeting notes.md';
+test('relationship tools share the UI read and apply checked batches without rewriting other rows', async t => {
+  const area = { kind: 'area', source: 'vault', id: 'Areas/Learning.md' };
+  const projectPath = 'Projects/Done/Workshop.md';
+  const jo = 'People/Jo Example.md';
+  const sam = 'People/Sam Example.md';
+  const legacy = 'People/Jo Example/Meeting notes.md';
   const legacyRow = '| [[People/Jo Example/Meeting notes]] | Host |';
-  const sections = new Map([[area.id, ''], [project.id, '| Person | Role |\n| --- | --- |\n| [[People/Jo Example\\|Jo]] | Trainer |\n' + legacyRow]]);
+  const sections = new Map([[area.id, ''], [projectPath, '| Person | Role |\n| --- | --- |\n| [[People/Jo Example\\|Jo]] | Trainer |\n' + legacyRow]]);
   const version = (id: string) => createHash('sha256').update(id + sections.get(id)).digest('hex');
-  const source = { vaultId: 'one', name: 'Vault', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null };
   let writes = 0;
   let lostReply = false;
   let readFailure = false;
-  const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Life' }, sdk: { plugins: {
-    async callRpc({ method, input }: any) {
-      if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: 'Life', name: 'Vault' }], incomplete: false };
-      if (method === 'vaultInventory') {
-        assert.deepEqual(input.folders, ['Life/People']);
-        return { source, folders: ['Life/People'], incomplete: false,
-          notes: [jo, sam, legacy].map(path => ({ path, properties: {}, malformed: false })) };
-      }
-      assert.equal(input.heading, 'relationships');
-      assert.equal(input.vaultId, 'one');
+  const installation = new Installation({ rpc: ({ method, input }) => {
+      if (input?.heading !== 'relationships' || !['readNoteSection', 'writeNoteSection'].includes(method)) return;
+      assert.equal(input.vaultId, 'vault');
       assert.ok(sections.has(input.path));
       if (method === 'readNoteSection') {
         if (readFailure) throw new Error('private-note-read-sentinel');
@@ -38,21 +29,26 @@ test('relationship tools share the UI read and apply checked batches without rew
       sections.set(input.path, input.text);
       if (lostReply) throw new Error('private-note-save-sentinel');
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
-    },
-  } } });
-  await plugin(host.bb);
+  } });
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  installation.folders.push('People', 'People/Jo Example');
+  for (const path of [jo, sam, legacy]) installation.notes.set(path, '# Person\n');
+  installation.notes.set(area.id, '## TODO\n\n');
+  const project = { kind: 'project', source: 'vault', id: installation.project(projectPath) };
+  await installation.imported();
+  const host = installation.host;
   const tool = async (name: string, input: object) => {
     const result = await host.harness.behavior.callAgentTool(`gtd_${name}`, input);
     assert.ok(typeof result !== 'string' && !result.isError);
     return JSON.parse((result.content[0] as { text: string }).text);
   };
-  const update = (target: typeof area, changes: object[], reviewed = version(target.id), operationId = randomUUID()) =>
+  const update = (target: { kind: string; source: string; id: string }, changes: object[], reviewed = version(target.kind === 'project' ? projectPath : target.id), operationId = randomUUID()) =>
     tool('update_relationships', { ...target, version: reviewed, changes, operationId });
   const set = (person: string, role: string) => ({ operation: 'set', person, role });
   const remove = (person: string) => ({ operation: 'remove', person });
-  try {
+  {
     const initial = await tool('list_relationships', area);
-    assert.deepEqual(initial, { state: 'ready', relationships: [], peopleFolder: 'Life/People', version: version(area.id) });
+    assert.deepEqual(initial, { state: 'ready', relationships: [], peopleFolder: 'People', version: version(area.id) });
     assert.deepEqual(await host.harness.behavior.callRpc('readRelationships', area), initial);
     const role = 'Ops | R&D *lead*';
     assert.equal((await update(area, [set(jo, role)])).outcome, 'saved_locally_pending_sync');
@@ -61,24 +57,24 @@ test('relationship tools share the UI read and apply checked batches without rew
     assert.deepEqual(await update(area, [remove(jo)], initial.version), { outcome: 'not_saved', reason: 'changed' });
     assert.deepEqual(await update(area, [set(jo, role)]), { outcome: 'unchanged' });
 
-    assert.deepEqual(await update(project, [set(sam, 'Host'), set('Life/People/Missing.md', 'Helper')]),
+    assert.deepEqual(await update(project, [set(sam, 'Host'), set('People/Missing.md', 'Helper')]),
       { outcome: 'not_saved', reason: 'person_missing' });
-    assert.deepEqual(await update(project, [set('Life/Areas/Other.md', 'Helper')]),
+    assert.deepEqual(await update(project, [set('Areas/Other.md', 'Helper')]),
       { outcome: 'not_saved', reason: 'outside_people_folder' });
     assert.deepEqual(await update(project, [set(legacy, 'Helper')]),
       { outcome: 'not_saved', reason: 'outside_people_folder' });
     assert.deepEqual((await tool('list_relationships', project)).relationships, [{ person: jo, name: 'Jo', role: 'Trainer' }]);
     assert.equal(writes, 1);
-    const original = sections.get(project.id)!;
+    const original = sections.get(projectPath)!;
     assert.equal((await update(project, [set(sam, 'Host')])).outcome, 'saved_locally_pending_sync');
-    assert.ok(sections.get(project.id)!.startsWith(original + '\n'));
+    assert.ok(sections.get(projectPath)!.startsWith(original + '\n'));
     assert.equal((await update(project, [set(jo, 'Mentor'), remove(sam), remove(legacy)])).outcome, 'saved_locally_pending_sync');
-    assert.ok(!sections.get(project.id)!.includes(legacyRow));
+    assert.ok(!sections.get(projectPath)!.includes(legacyRow));
     assert.deepEqual((await tool('list_relationships', project)).relationships, [{ person: jo, name: 'Jo', role: 'Mentor' }]);
 
     lostReply = true;
     const operationId = randomUUID();
-    assert.deepEqual(await update(project, [remove(jo)], version(project.id), operationId), { outcome: 'uncertain', operationId });
+    assert.deepEqual(await update(project, [remove(jo)], version(projectPath), operationId), { outcome: 'uncertain', operationId });
     assert.deepEqual((await tool('list_relationships', project)).relationships, []);
     assert.equal(writes, 4);
 
@@ -91,5 +87,5 @@ test('relationship tools share the UI read and apply checked batches without rew
     assert.match(logs, /GTD relationships_write uncertain/);
     assert.match(logs, /GTD relationships_read source_unavailable/);
     assert.doesNotMatch(logs, /sentinel|Workshop|Example/);
-  } finally { await host.harness.lifecycle.dispose(); }
+  }
 });

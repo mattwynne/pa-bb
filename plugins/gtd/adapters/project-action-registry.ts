@@ -23,13 +23,6 @@ const pilot = (db: Db) => exists(db, 'gtd_production_owner')
 const decode = ({ checkpoint }: { checkpoint: string }) => JSON.parse(checkpoint) as Registry;
 export const projectIdKey = (id: string) => id.toLowerCase();
 
-export function hasProductionActionOwners(db: Db) {
-  if (exists(db, 'gtd_production_owners'))
-    return !!db.prepare('SELECT 1 FROM gtd_production_owners WHERE active = 1 LIMIT 1').get();
-  const prior = pilot(db);
-  return !!prior && decode(prior).active;
-}
-
 export function productionActionRegistry(db: Db) {
   const write = (row: Registry) => db.prepare(`INSERT INTO gtd_production_owners
     (generation, source, path, path_key, project_key, active, checkpoint) VALUES (?, ?, ?, ?, ?, ?, ?)
