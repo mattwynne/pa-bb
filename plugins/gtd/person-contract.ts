@@ -35,9 +35,9 @@ export const peopleListInput = z.object({
 }).strict();
 export const peopleList = z.object({
   source: personReference.shape.source,
-  people: z.array(z.object({ id: personReference.shape.id, name: z.string(), notePath: z.string().max(1024), organization: z.string().optional() }).strict()).max(50),
+  people: z.array(z.object({ id: personReference.shape.id, name: z.string(), notePath: z.string().max(1024), organization: z.string().optional(),
+    noteMissing: z.literal(true).optional().describe('The People note has gone; GTD shows its last copy.') }).strict()).max(50),
   nextOffset: z.number().int().nullable(),
-  complete: z.boolean(),
 }).strict();
 export const peopleResolveInput = z.object({
   links: z.array(z.string().min(1).max(300)).max(100)
@@ -49,7 +49,6 @@ export const peopleResolved = z.object({
     link: z.string(), id: personReference.shape.id, name: z.string(),
     href: z.string().regex(/^\/plugins\/gtd\/people\/[A-Za-z0-9_-]{1,12000}$/),
   }).strict()).max(100),
-  complete: z.boolean(),
 }).strict();
 export const personRelationships = z.object({
   relationships: z.array(z.object({
@@ -59,7 +58,7 @@ export const personRelationships = z.object({
 export const personPage = z.object({
   name: z.string(), organization: z.string().optional(), initials: z.string(), version,
   bio: z.string().max(4096).optional(), photoContext: z.string().max(160).optional(),
-  avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(), href: z.string(),
+  avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(), noteMissing: z.literal(true).optional(), href: z.string(),
   obsidianHref: z.url({ protocol: /^obsidian$/, hostname: /^open$/ }).optional(),
 }).strict();
 export const avatarLookup = personReference.extend({

@@ -80,8 +80,10 @@ export function sqlitePeopleStore(db: Db) {
     contact(id, contact) {
       db.prepare('UPDATE gtd_people SET contact = ?, version = version + 1 WHERE id = ? AND contact IS NOT ?').run(contact, id, contact);
     },
-    everyone: () => db.prepare<[], PersonState & { version: string | null; copiedFrom: string | null }>(`SELECT p.id, p.name, p.path, p.contact,
-      c.version, c.note_path AS copiedFrom FROM gtd_people p LEFT JOIN gtd_person_profiles c ON c.person_id = p.id ORDER BY p.id`).all(),
+    everyone: () => db.prepare<[], PersonState & { version: string | null; copiedFrom: string | null; photoUnavailable: number | null }>(`SELECT p.id, p.name,
+      p.path, p.contact, c.version, c.note_path AS copiedFrom, c.photo_unavailable AS photoUnavailable
+      FROM gtd_people p LEFT JOIN gtd_person_profiles c ON c.person_id = p.id ORDER BY p.id`).all()
+      .map(row => ({ ...row, photoUnavailable: row.photoUnavailable === 1 })),
     profile(id, photo = true) {
       // The directory and pills never read the photo itself.
       const row = db.prepare<[string], ProfileRecord>(`SELECT note_path, version, copied_at, name, organization, bio, photo_path, photo_source,
@@ -136,8 +138,6 @@ export function sqlitePeopleStore(db: Db) {
     profileCounts: () => db.prepare<[], { profiles: number; bios: number; photos: number; photoBytes: number; photosUnavailable: number }>(
       `SELECT count(*) AS profiles, count(bio) AS bios, count(photo) AS photos, coalesce(sum(length(photo)), 0) AS photoBytes,
       coalesce(sum(photo_unavailable), 0) AS photosUnavailable FROM gtd_person_profiles`).get()!,
-    /** Every Person, by name. */
-    list: () => db.prepare<[], PersonState>('SELECT id, name, path, contact FROM gtd_people ORDER BY name, id').all(),
     /** The Person IDs with a role on any of these Projects or Areas. */
     involvedIn: (ownerIds: string[]) => new Set(db.prepare<[string], { person_id: string }>(
       'SELECT DISTINCT person_id FROM gtd_roles WHERE owner_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ownerIds))

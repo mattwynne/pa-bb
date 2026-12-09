@@ -38,7 +38,7 @@ export function memoryPeopleStore() {
     problem: id => problems.get(id) ?? null,
     contact(id, contact) { people.get(id)!.contact = contact; },
     everyone: () => [...people.values()].map(person => ({ ...person, version: profiles.get(person.id)?.version ?? null,
-      copiedFrom: profiles.get(person.id)?.notePath ?? null })),
+      copiedFrom: profiles.get(person.id)?.notePath ?? null, photoUnavailable: profiles.get(person.id)?.photoUnavailable ?? false })),
     profile(id, photo = true) {
       const copy = structuredClone(profiles.get(id));
       return copy && (photo ? copy : { ...copy, photo: null });

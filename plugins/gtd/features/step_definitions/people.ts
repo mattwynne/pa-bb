@@ -288,7 +288,7 @@ Then('{string} is still found only by the path {string}, and neither note is a P
   function (this: PeopleWorld, name: string, note: string) {
     const found = person(this, note)!;
     assert.deepEqual([found.name, found.path], [name, note]);
-    assert.equal(this.peopleCatalog!.list().length, 2);
+    assert.equal(this.peopleCatalog!.store.transaction(() => this.peopleCatalog!.store.everyone()).length, 2);
   });
 Then('one table was written to the vault and nothing waits', function (this: PeopleWorld) {
   assert.equal(this.vault!.writes, Number(this.ids.get('imported writes')) + 1);

@@ -107,10 +107,9 @@ function PeopleDirectory() {
         <p role="status">{importWaitingMessage(result.waiting)}</p>
         <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry</button>
       </div> : <>
-        {!result.complete && <p role="status">{area ? 'Some people or relationships could not be loaded.' : 'Some People notes could not be listed.'}</p>}
         {result.people.length ? <ul className="gtd-rows gtd-people-rows">
           {result.people.map(person => <li key={person.id}><PersonLink source={result.source} {...person} /></li>)}
-        </ul> : result.complete && <p className="gtd-empty">{area ? 'No people linked to this Area.' : 'No People notes found.'}</p>}
+        </ul> : <p className="gtd-empty">{area ? 'No people linked to this Area.' : 'No People notes found.'}</p>}
         {(offset > 0 || result.nextOffset !== null) && <div className="gtd-people-pagination">
           <button type="button" disabled={offset === 0} onClick={() => showPage(Math.max(0, offset - 50))}>Previous</button>
           <button type="button" disabled={result.nextOffset === null} onClick={() => {
@@ -320,6 +319,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
       {(drafting || bioStatus) && <p role="status">{drafting ? 'Researching public sources…' : bioStatus}</p>}
     </div>
     <PersonRelationships record={record} />
+    {page.noteMissing && <p role="status">This person's People note is missing. GTD shows the last copy it made.</p>}
     {page.avatarUnavailable && <p role="status">The saved photo could not be opened. Check the attachment in Obsidian.</p>}
     <form className="gtd-person-form" onSubmit={event => { event.preventDefault(); void search(); }}>
       <label>Public organization or context<input value={organization ?? page.photoContext ?? page.organization ?? ''} maxLength={160}

@@ -58,7 +58,7 @@ export interface PeopleStore {
   /** The contact the person's note stands for now. */
   contact(id: string, contact: string | null): void;
   /** Every Person, with the note path and version of their profile copy, if any. */
-  everyone(): (PersonState & { version: string | null; copiedFrom: string | null })[];
+  everyone(): (PersonState & { version: string | null; copiedFrom: string | null; photoUnavailable: boolean })[];
   /** A person's profile copy; without `photo`, its photo is left out. */
   profile(id: string, photo?: boolean): ProfileCopy | undefined;
   putProfile(id: string, copy: ProfileCopy): void;
@@ -150,9 +150,11 @@ export function peopleCommands(store: PeopleStore, paths: PeoplePaths, newId: ()
           }
         }
         // A person whose note is not in the complete listing has no note now. Their copy is kept.
+        // A person two notes still declare is left alone; once neither is listed, they have no note either.
         const listed = new Set(entries.map(entry => paths.key(entry.path)));
         for (const person of store.everyone())
-          if (!listed.has(paths.key(person.path)) && store.problem(person.id) !== 'duplicate_note') store.flag(person.id, 'note_missing');
+          if (!listed.has(paths.key(person.path)) && !(store.problem(person.id) === 'duplicate_note' && declaring.has(person.id)))
+            store.flag(person.id, 'note_missing');
       });
     },
     /**
@@ -227,10 +229,15 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
   /** The People whose note GTD follows now: a person whose note has gone or been replaced has none. */
   const followed = () => store.transaction(() => store.everyone().filter(person =>
     store.problem(person.id) !== 'note_missing' && store.byPath(person.path)?.id === person.id));
-  /** Copy what the person's note gives now. */
-  const put = (id: string, profile: Profile & { version: string }) => store.transaction(() => {
-    const person = store.person(id);
-    if (person) store.putProfile(id, { ...profile, notePath: person.path, copiedAt: now() });
+  /**
+   * Copy what the person's note at `path` gave. A background read started from the copy at version `from` writes only
+   * if the copy is still that version, so it never replaces a save that finished while it was reading.
+   */
+  const put = (id: string, path: string, profile: Profile & { version: string }, from?: string | null) => store.transaction(() => {
+    if (!store.person(id)) return false;
+    if (from !== undefined && (store.profile(id, false)?.version ?? null) !== from) return false;
+    store.putProfile(id, { ...profile, notePath: path, copiedAt: now() });
+    return true;
   });
   /** Follow a complete listing. An incomplete one, or a source that cannot be reached, changes nothing. */
   const follow = async (source: PeopleSource, signal: AbortSignal) => {
@@ -253,21 +260,22 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
      * cannot be read makes it wait; a photo that cannot be opened is copied as unavailable.
      */
     async fill(source: PeopleSource, signal: AbortSignal, filled: (write: () => void) => void):
-      Promise<{ state: 'filled'; profiles: number } | { state: 'waiting'; reason: string; problems?: { title: string; reason: string }[] }> {
+      Promise<{ state: 'filled' } | { state: 'waiting'; reason: string; problems?: { title: string; reason: string }[] }> {
       if (!await follow(source, signal)) return { state: 'waiting', reason: 'vault_incomplete' };
-      const copies: [string, Profile & { version: string }][] = [];
+      const copies: { id: string; path: string; from: string | null; profile: Profile & { version: string } }[] = [];
       const problems: { title: string; reason: string }[] = [];
       await eachLimited(followed(), async person => {
-        try { copies.push([person.id, await source.readProfile(person.path, signal)]); }
+        try { copies.push({ id: person.id, path: person.path, from: person.version, profile: await source.readProfile(person.path, signal) }); }
         catch { signal.throwIfAborted(); problems.push({ title: person.name, reason: 'note_unreadable' }); }
       });
       if (problems.length) return { state: 'waiting', reason: 'profiles', problems };
-      filled(() => { for (const [id, profile] of copies) put(id, profile); });
-      return { state: 'filled', profiles: copies.length };
+      filled(() => { for (const copy of copies) put(copy.id, copy.path, copy.profile, copy.from); });
+      return { state: 'filled' };
     },
     /**
      * Follow the listing, copy anyone who has no copy yet, and, when `checkVersions`, re-read each note whose version
-     * differs from its copy. A note that cannot be read keeps its copy. Returns how many copies changed.
+     * differs from its copy, and each copy whose photo could not be opened. A note that cannot be read keeps its copy.
+     * Returns how many copies changed.
      */
     async refresh(source: PeopleSource, signal: AbortSignal, checkVersions: boolean) {
       if (!await follow(source, signal)) return { complete: false, copied: 0, unread: 0 };
@@ -276,26 +284,35 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
         try {
           // A person with no copy, or whose note was renamed, is copied now; any other note only when its version changed.
           if (person.version !== null && person.copiedFrom === person.path) {
-            if (!checkVersions || await source.noteVersion(person.path, signal) === person.version) return;
+            if (!checkVersions) return;
+            // A photo that could not be opened may open now; the note's text does not say.
+            if (!person.photoUnavailable) {
+              // A note whose version cannot be checked on its own is read whole.
+              const version = await source.noteVersion(person.path, signal).catch(() => { signal.throwIfAborted(); return undefined; });
+              if (version === person.version) return;
+              if (version === null) { unread++; return; }
+            }
           }
-          put(person.id, await source.readProfile(person.path, signal));
-          copied++;
+          const profile = await source.readProfile(person.path, signal);
+          if (profile.version === person.version && person.copiedFrom === person.path && !(person.photoUnavailable && profile.photo)) return;
+          if (put(person.id, person.path, profile, person.version)) copied++;
         } catch { signal.throwIfAborted(); unread++; }
       });
       return { complete: true, copied, unread };
     },
-    /** A command read this person's note: bring their copy up to it, unless it is the version copied already. */
-    seen(id: string, profile: Profile & { version: string }) {
-      if (store.transaction(() => store.profile(id)?.version) !== profile.version) put(id, profile);
+    /** A command read the note at `path`: bring the person's copy up to it, unless it is the version copied already. */
+    seen(id: string, path: string, profile: Profile & { version: string }) {
+      const copy = store.transaction(() => store.profile(id, false));
+      if (copy?.version !== profile.version || copy.notePath !== path) put(id, path, profile);
     },
     /** A save the source confirmed: show the saved value at once, then copy the note as it is now. */
-    async saved(id: string, change: Partial<Profile>, read: () => Promise<Profile & { version: string }>) {
+    async saved(id: string, path: string, change: Partial<Profile>, read: () => Promise<Profile & { version: string }>) {
       store.transaction(() => {
         const copy = store.profile(id);
         if (copy) store.putProfile(id, { ...copy, ...change, copiedAt: now() });
       });
       // The note now differs from the version copied; if it cannot be read now, the next version check copies it.
-      try { put(id, await read()); } catch { /* The next refresh copies the note. */ }
+      try { put(id, path, await read()); } catch { /* The next refresh copies the note. */ }
     },
   };
 }

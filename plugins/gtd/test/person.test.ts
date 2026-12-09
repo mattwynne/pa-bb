@@ -60,7 +60,7 @@ test('People directory and reverse relationships share the configured vault, Per
   };
   const directory = await call('listPeople', {}) as { people: { id: string; notePath: string }[] };
   const personId = (path: string) => directory.people.find(row => row.notePath === path)!.id;
-  assert.deepEqual(directory, { source: 'vault', complete: true, nextOffset: null, people: [
+  assert.deepEqual(directory, { source: 'vault', nextOffset: null, people: [
     { id: personId(person.id), notePath: person.id, name: 'Avery Chen', organization: 'Workshop' },
     { id: personId(jo), notePath: jo, name: 'Jo Example' }, { id: personId(taylor), notePath: taylor, name: 'Taylor Example' }] });
   for (const row of directory.people) assert.match(row.id, /^person-[0-9a-f-]{36}$/);
@@ -76,7 +76,7 @@ test('People directory and reverse relationships share the configured vault, Per
   await assert.rejects(call('listPeople', { area: { source: 'another-vault', id: ids[area] } }));
   // Action text People links resolve only to notes directly in the People folder, to their Person.
   assert.deepEqual(await call('resolvePeople', { links: ['People/Avery Chen', 'People/jo example', 'People/Jo Example', 'People/Avery Chen/Meeting notes', 'People/Nobody', 'Areas/Learning'] }), {
-    source: 'vault', complete: true, people: [
+    source: 'vault', people: [
       { link: 'People/Avery Chen', id: personId(person.id), name: 'Avery Chen', href: panelHref(recordDestination('people', 'vault', personId(person.id))) },
       { link: 'People/Jo Example', id: personId(jo), name: 'Jo Example', href: panelHref(recordDestination('people', 'vault', personId(jo))) },
     ] });
@@ -104,6 +104,17 @@ test('People directory and reverse relationships share the configured vault, Per
   installation.offline = true;
   assert.deepEqual(await Promise.all([call('listPeople', {}), call('resolvePeople', { links: ['People/Avery Chen'] }), call('readPerson', person),
     call('readPersonPortrait', person), call('listPersonRelationships', person)]), shown);
+  // A person whose note has gone is still shown from their copy, marked in the panel and the tools.
+  installation.offline = false;
+  installation.notes.delete(taylor);
+  await host.harness.behavior.runSchedule('production-action-delivery');
+  await installation.projected();
+  const gone = { ...person, id: personId(taylor) };
+  assert.deepEqual((await call('listPeople', {}) as { people: unknown[] }).people[2],
+    { id: personId(taylor), notePath: taylor, name: 'Taylor Example', noteMissing: true });
+  const page = await call('readPerson', gone) as { noteMissing?: true; obsidianHref?: string };
+  assert.deepEqual([page.noteMissing, page.obsidianHref], [true, undefined]);
+  assert.equal((await tool('gtd_read_person', gone)).noteMissing, true);
   assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /Avery Chen|private@example/);
 });
 

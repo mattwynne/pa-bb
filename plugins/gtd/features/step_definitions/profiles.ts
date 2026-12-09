@@ -136,7 +136,7 @@ When('the People source confirms it saved a new {word} for {string}, and the not
     saved.unreadable = read === 'cannot';
     const change = field === 'bio' ? { bio: 'A new bio.' }
       : { photo: { mime: 'image/png' as const, base64: newPhoto, path: path(name).replace(/\.md$/, '.png'), source: null }, photoUnavailable: false };
-    await this.profiles.saved(personId(this, name), change, () => this.peopleSource.readProfile(path(name)));
+    await this.profiles.saved(personId(this, name), path(name), change, () => this.peopleSource.readProfile(path(name)));
   });
 Then('{string} is shown with the new {word}', function (this: GtdWorld, name: string, field: string) {
   const { profile } = shown(this, name);
@@ -218,3 +218,42 @@ Then('the directory lists {string} in the panel and the tools', async function (
   assert.deepEqual(listed.people.map(person => person.name), [name]);
   assert.deepEqual(await this.installation!.tool('gtd_list_people', {}), listed);
 });
+
+// What the copy keeps right when the note's text does not change, or changes while GTD reads it.
+When('the photo of {string} can be opened again', function (this: GtdWorld, name: string) {
+  note(this, name).photo = png;
+});
+Then('{string} is shown with a photo', function (this: GtdWorld, name: string) {
+  const { profile } = shown(this, name);
+  assert.deepEqual([profile?.photo?.base64, profile?.photoUnavailable], [png, false]);
+});
+Given('the version of the People note {string} cannot be checked on its own', function (this: GtdWorld, name: string) {
+  note(this, name).versionless = true;
+});
+When('a refresh that checks versions, run again, leaves no note unread', async function (this: GtdWorld) {
+  const { unread } = await this.profiles.refresh(this.peopleSource, AbortSignal.timeout(5000), true);
+  assert.equal(unread, 0);
+});
+When('someone duplicates the People note {string} as {string} in Obsidian', function (this: GtdWorld, name: string, copy: string) {
+  this.peopleSource.notes.set(path(copy), { ...note(this, name) });
+});
+When('someone deletes the People notes {string} and {string} in Obsidian', function (this: GtdWorld, one: string, other: string) {
+  this.peopleSource.notes.delete(path(one));
+  this.peopleSource.notes.delete(path(other));
+});
+Then('{string} is marked {word}', function (this: GtdWorld, name: string, problem: string) {
+  assert.equal(shown(this, name).problem, problem);
+});
+When('GTD saves the bio {string} for {string} while a refresh that checks versions is still reading their note',
+  async function (this: GtdWorld, bio: string, name: string) {
+    let release!: () => void;
+    this.peopleSource.hold = new Promise(resolve => { release = resolve; });
+    const reads = this.peopleSource.profileReads.length;
+    const refreshing = this.profiles.refresh(this.peopleSource, AbortSignal.timeout(5000), true);
+    while (this.peopleSource.profileReads.length === reads) await new Promise(resolve => setImmediate(resolve));
+    note(this, name).bio = bio;
+    this.peopleSource.hold = undefined;
+    await this.profiles.saved(personId(this, name), path(name), { bio }, () => this.peopleSource.readProfile(path(name)));
+    release();
+    await refreshing;
+  });

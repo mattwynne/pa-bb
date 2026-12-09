@@ -23,8 +23,9 @@ After a normal GTD update and reload, the owner sees the same People directory, 
 - **Ports.** `PeopleSource` gains `noteVersion` (the note's text hash) and `readProfile`. The Obsidian adapter implements both through the Obsidian plugin's existing `noteEvidence` and `readPerson` methods. `PeopleStore` gains the profile, contact and problem operations, with SQLite and in-memory adapters.
 - **Application.** `peopleProfiles` in [`application/people.ts`](../../plugins/gtd/application/people.ts) holds the fill, the refresh, what a page shows, and the save and command updates. Handlers in `server.ts` call it and format its result.
 - **Fill.** It needs a complete People listing and reads every followed person. Everything is written in one transaction that also records the fill. Before the fill, People reads answer with the same `waiting` shape the earlier imports use, at stage `profiles`; the panel names it and offers Retry.
-- **Refresh.** It runs in the existing scheduled pass. A person with no copy, or whose note path differs from the one copied, is read at once, so a rename shows the new name. Otherwise the version check decides. A refresh over unchanged notes reads no profile and changes nothing. Obsidian being unreachable changes nothing.
-- **Missing notes.** A complete listing without a person's note marks them `note_missing` unless they are a `duplicate_note`. Their copy is kept and shown. A note that comes back clears the mark.
+- **Refresh.** It runs in the existing scheduled pass. A person with no copy, or whose note path differs from the one copied, is read at once, so a rename shows the new name. Otherwise the version check decides. A refresh over unchanged notes reads no profile and changes nothing. Obsidian being unreachable changes nothing. The version check also re-reads a copy whose photo could not be opened, since the note's text does not show when the photo opens again. A note whose version cannot be checked on its own (Obsidian refuses evidence for frontmatter it cannot parse exactly, though it reads the profile) is read whole instead.
+- **Copies never go backwards.** A copy records the path it was read from. A background read writes only if the copy is still the version it started from, so a read that was in flight when a GTD save finished does not put the old bio or photo back.
+- **Missing notes.** A complete listing without a person's note marks them `note_missing`, unless two listed notes still declare their ID (`duplicate_note`). Their copy is kept and shown; the directory row, the person page and the read tools carry `noteMissing`, and the page says the note is missing instead of offering to open it in Obsidian. A note that comes back clears the mark.
 - **Names.** A note whose file name is stored decomposed (NFD) is found by the composed name the listing gives. The Obsidian plugin's file reader matches names in composed form; [`fixtures/gtd-people-profiles.test.mjs`](../../fixtures/gtd-people-profiles.test.mjs) covers it through the real reader.
 
 ## Not in this slice
@@ -42,6 +43,8 @@ After a normal GTD update and reload, the owner sees the same People directory, 
 - A photo replaced under the same file name is not noticed: the note's text, and so its version, is unchanged.
 - The next read-model slices will want a per-note change signal (size and modification time, or a content hash) from the Obsidian listing, so a refresh can skip unchanged notes without reading each one. Measured on the live vault of 148 People notes: one listing takes about 100 ms; one whole-profile read takes about 100 ms on the server; a sequential full pass takes about 15 s; the photos total about 0.6 MB, the largest 0.4 MB. Each 5-minute version check reads each note's text once.
 - A GTD bio or photo save while Obsidian is unreachable reports `uncertain`, as before this slice. The copy is unchanged until the source confirms.
+- `gtd_read_person` given the path of a People note GTD has not listed yet fails until the next listing, up to a minute.
+- After a bio save whose follow-up read fails, the page keeps the old version, so the next photo save is refused once as changed. Nothing is lost.
 - The first fill waits for every note. One unreadable People note holds the whole fill, and People pages wait, until it can be read.
 - These panel reads and read tools still call the vault when shown. Each belongs to a later read-model slice:
   - correspondence: `readCorrespondence`, `readCorrespondenceStatus`, `readAreaMailStatus`, `inspectReviewCorrespondence`, `gtd_list_correspondence` and `gtd_open_correspondence`, each with an identity check on the Project note;
@@ -54,7 +57,7 @@ After a normal GTD update and reload, the owner sees the same People directory, 
 
 ## Size
 
-Non-test GTD source was 12,255 lines before this slice and 12,545 after (+290). The growth is the profile copy: the application module's fill, refresh and save updates (+128), the profile tables and store methods in the SQLite and in-memory adapters (+55), the Obsidian adapter's version and profile reads (+33), the handlers in `server.ts` (+67 net), and the waiting message and Retry in the panel (+6). That figure includes about 100 lines of view-time note reading replaced.
+Non-test GTD source was 12,255 lines before this slice and 12,557 after (+302). The growth is the profile copy: the application module's fill, refresh, save updates and the review's fixes (+145), the profile tables and store methods in the SQLite and in-memory adapters (+55), the Obsidian adapter's version and profile reads (+33), the handlers in `server.ts` (+63 net, with about 100 lines of view-time note reading replaced), and the waiting message, Retry and missing-note line in the panel (+6). The People list's always-true `complete` flag, its partial-listing message and the unused People `list()` query were removed.
 
 ## Acceptance
 
@@ -66,9 +69,12 @@ Non-test GTD source was 12,255 lines before this slice and 12,545 after (+290). 
 - a change shown after the version check, re-reading only that note, and an unchanged refresh reading nothing;
 - a new note, a renamed note, and a contact reference that follows the note;
 - a saved bio or photo shown at once and after a restart, whether or not the note can be read straight after;
-- a person whose note has gone keeping their copy.
+- a person whose note has gone keeping their copy, including one whose two notes declaring one ID are both deleted;
+- a photo that could not be opened copied once it opens, with the note's text unchanged;
+- a note whose version cannot be checked on its own read whole;
+- a refresh read in flight when a bio is saved not putting the old bio back.
 
-Two `@installation` scenarios run the plugin with Obsidian disconnected. They check that the panel and the tools agree, that a photo save offline is `uncertain` with the page unchanged, and the waiting state before the fill. [`fixtures/gtd-people-profiles.test.mjs`](../../fixtures/gtd-people-profiles.test.mjs) fills the copy through the real Obsidian plugin and file reader from a decomposed file name, and checks that showing the person reads nothing from the vault.
+[`test/person.test.ts`](../../plugins/gtd/test/person.test.ts) checks that the panel and the tools mark a person whose note has gone. Two `@installation` scenarios run the plugin with Obsidian disconnected. They check that the panel and the tools agree, that a photo save offline is `uncertain` with the page unchanged, and the waiting state before the fill. [`fixtures/gtd-people-profiles.test.mjs`](../../fixtures/gtd-people-profiles.test.mjs) fills the copy through the real Obsidian plugin and file reader from a decomposed file name, and checks that showing the person reads nothing from the vault.
 
 ## Done
 

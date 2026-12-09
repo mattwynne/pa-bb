@@ -173,6 +173,38 @@ Feature: People and roles are saved in GTD, and People are shown from GTD's own 
     Then "Alex Example" is shown with the bio "Paints fences." and marked note_missing
     And the directory lists "Alex Example" and "Sam Example"
 
+  Scenario: A photo that could not be opened is copied at the next version check once it opens
+    Given the People note "Alex Example" has a photo that cannot be opened
+    And GTD has copied the People profiles
+    When the photo of "Alex Example" can be opened again
+    And a refresh runs that checks versions
+    Then "Alex Example" is shown with a photo
+
+  Scenario: A note whose version cannot be checked on its own is read whole at the version check
+    Given the People note "Alex Example" has the bio "Paints fences."
+    And the version of the People note "Alex Example" cannot be checked on its own
+    And GTD has copied the People profiles
+    When someone changes the bio of "Alex Example" to "Paints gates." in Obsidian
+    And a refresh that checks versions, run again, leaves no note unread
+    Then "Alex Example" is shown with the bio "Paints gates."
+
+  Scenario: A person whose two notes declare one ID has no note once both are deleted
+    Given the People note "Alex Example" declares its Person ID and has the bio "Paints fences."
+    And GTD has copied the People profiles
+    When someone duplicates the People note "Alex Example" as "Alex Copy" in Obsidian
+    And a refresh runs that does not check versions
+    Then "Alex Example" is marked duplicate_note
+    When someone deletes the People notes "Alex Example" and "Alex Copy" in Obsidian
+    And a refresh runs that does not check versions
+    Then "Alex Example" is shown with the bio "Paints fences." and marked note_missing
+
+  Scenario: A refresh read still running when GTD saves a bio does not put the old bio back
+    Given the People note "Alex Example" has the bio "Paints fences."
+    And GTD has copied the People profiles
+    When someone changes the bio of "Alex Example" to "Paints gates." in Obsidian
+    And GTD saves the bio "Paints walls." for "Alex Example" while a refresh that checks versions is still reading their note
+    Then "Alex Example" is shown with the bio "Paints walls."
+
   @installation
   Scenario: The panel and the tools show People the same with Obsidian offline
     Given an installation that has copied the profile of "Alex Example" with the bio "Paints fences."

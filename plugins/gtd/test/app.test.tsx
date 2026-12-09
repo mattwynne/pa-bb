@@ -331,7 +331,7 @@ test('actions render Markdown, person pills for known People links and coloured 
     listContexts: async () => ({ source: 'one', names: ['Errands'], colors: { Errands: '#336699' }, complete: true }),
     resolvePeople: async (input: unknown) => {
       resolved.push(input);
-      return { source: 'one', complete: true, people: [{ link: 'People/Alex Example', id: alex.id, name: 'Alex Example',
+      return { source: 'one', people: [{ link: 'People/Alex Example', id: alex.id, name: 'Alex Example',
         href: panelHref(recordDestination('people', alex.source, alex.id)) }] };
     },
     readPersonPortrait: async () => null,

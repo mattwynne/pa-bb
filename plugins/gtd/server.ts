@@ -295,7 +295,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const person = findPerson(id);
     const note = person?.path ?? id;
     if (person && (peopleCatalog.store.byPath(note)?.id !== person.id || profiles.view(person.id, false)?.problem === 'note_missing'))
-      throw new GtdError('invalid_source');
+      throw new GtdError('invalid_source', 'note_missing');
     if (source !== vaultId || !relativeFolder.safeParse(note).success ||
         !isPersonNotePath(note, posix.join(root, 'People'))) throw new GtdError('invalid_source');
     return { vaultId, root, path: note };
@@ -308,14 +308,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const target = personTarget(ref, config);
     const read = await new ObsidianBackend(bb.sdk, scopeFor(config)).readPerson(target.path, signal, true);
     const personId = findPerson(ref.id)?.id;
-    if (personId) profiles.seen(personId, read.profile);
+    if (personId) profiles.seen(personId, target.path, read.profile);
     const photoContext = bioAffiliation(read.profile.bio ?? undefined) ?? read.profile.organization ?? undefined;
     return { ...read, photoContext };
   };
   /** After a save, or a save refused because the note changed, copy the note as it is now. */
-  const recopy = (ref: z.infer<typeof personReference>, path: string, config: Config, change: Parameters<typeof profiles.saved>[1] = {}) => {
+  const recopy = (ref: z.infer<typeof personReference>, path: string, config: Config, change: Parameters<typeof profiles.saved>[2] = {}) => {
     const personId = findPerson(ref.id)?.id;
-    return personId ? profiles.saved(personId, change,
+    return personId ? profiles.saved(personId, path, change,
       () => new ObsidianBackend(bb.sdk, scopeFor(config)).readProfile(path, AbortSignal.timeout(15_000))) : Promise.resolve();
   };
   // A copy GTD has not made yet has no version, so a save against it is refused as changed and copies the note.
@@ -344,6 +344,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         initials, version: profile?.version ?? noVersion,
         avatar: photo ? { path: photo.path, mime: photo.mime, base64: photo.base64, ...(photo.source ? { source: photo.source } : {}) } : null,
         ...(profile?.photoUnavailable ? { avatarUnavailable: true as const } : {}),
+        ...(problem === 'note_missing' ? { noteMissing: true as const } : {}),
         href: panelHref(recordDestination('people', ref.source, found.id)), ...(obsidianHref ? { obsidianHref } : {}) };
     } catch {
       if (!signal.aborted) bb.log.warn('GTD person_read unavailable');
@@ -364,21 +365,16 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       .map(project => project.id)];
   };
   /** Every Person GTD has, from their copies, including a person whose note has gone. */
-  const listPeople = async ({ offset, area }: z.infer<typeof peopleListInput>, signal: AbortSignal) => {
-    try {
-      if (!profilesReady()) return { waiting: waitingState() };
-      const filter = area && peopleCatalog.involvedIn(areaOwners(area));
-      const listed = profiles.directory().filter(({ person }) => !filter || filter.has(person.id)).map(({ person, profile }) =>
-        ({ id: person.id, notePath: person.path, name: profile?.name ?? person.name,
-          ...(profile?.organization ? { organization: profile.organization } : {}) }));
-      listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
-      return { source: catalog.scope()!.source, people: listed.slice(offset, offset + 50),
-        nextOffset: offset + 50 < listed.length ? offset + 50 : null, complete: true };
-    } catch (error) {
-      const { code } = safeError(error, signal);
-      if (code !== 'cancelled') bb.log.warn(`GTD people_list ${code}`);
-      throw new Error('Could not load People.');
-    }
+  const listPeople = ({ offset, area }: z.infer<typeof peopleListInput>) => {
+    if (!profilesReady()) return { waiting: waitingState() };
+    const filter = area && peopleCatalog.involvedIn(areaOwners(area));
+    const listed = profiles.directory().filter(({ person }) => !filter || filter.has(person.id)).map(({ person, problem, profile }) =>
+      ({ id: person.id, notePath: person.path, name: profile?.name ?? person.name,
+        ...(profile?.organization ? { organization: profile.organization } : {}),
+        ...(problem === 'note_missing' ? { noteMissing: true as const } : {}) }));
+    listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
+    return { source: catalog.scope()!.source, people: listed.slice(offset, offset + 50),
+      nextOffset: offset + 50 < listed.length ? offset + 50 : null };
   };
   // Resolve People links from action text to People whose note is there now. Unmatched links stay unresolved.
   const resolvePeople = ({ links }: z.infer<typeof peopleResolveInput>) => {
@@ -392,7 +388,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       if (!view || view.problem === 'note_missing') return [];
       return [{ link, id: found.id, name: view.profile?.name ?? found.name, href: panelHref(recordDestination('people', source, found.id)) }];
     });
-    return { source, people: resolved, complete: true };
+    return { source, people: resolved };
   };
   /** The People folder now, for a role change that names a note GTD has not seen. */
   const readDirectory = async (signal: AbortSignal) => {
@@ -541,9 +537,9 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   });
   bb.agents.registerTool({
     name: personToolNames[4], parameters: peopleListInput,
-    description: 'List every Person GTD has, from its copy of their profiles, each with its Person ID and note path. Complete with Obsidian offline; includes a person whose note has gone. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue. Until GTD has copied the profiles, says the copy is waiting and why.',
-    async execute(input, context) {
-      try { return { content: [toolText(await listPeople(input, context.signal))] }; }
+    description: 'List every Person GTD has, from its copy of their profiles, each with its Person ID and note path. Complete with Obsidian offline; includes a person whose note has gone, marked noteMissing. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue. Until GTD has copied the profiles, says the copy is waiting and why.',
+    async execute(input) {
+      try { return { content: [toolText(listPeople(input))] }; }
       catch { return { isError: true, content: [toolText('Could not load People.')] }; }
     },
   });
@@ -1506,7 +1502,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   bb.rpc.register(rpcContract, {
     readPerson(input, context) { return readPerson(input, context.experimental_signal); },
     readPersonPortrait: async input => readPersonPortrait(input),
-    listPeople: (input, context) => listPeople(input, context.experimental_signal),
+    listPeople: async input => listPeople(input),
     resolvePeople: async input => resolvePeople(input),
     listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
     draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },

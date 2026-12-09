@@ -376,7 +376,7 @@ try {
           { id: avery.id, name: 'Avery Chen', organization: 'Example Robotics' },
           ...(input.area ? [] : [{ id: jo.id, name: 'Jo Example' }]),
         ];
-        return route.fulfill({ json: { ok: true, result: { source: 'one', complete: true, nextOffset: null, people } } });
+        return route.fulfill({ json: { ok: true, result: { source: 'one', nextOffset: null, people } } });
       }
       if (method === 'readPersonPortrait') return route.fulfill({ json: { ok: true, result: input.id === avery.id ? portrait : null } });
       if (method === 'readPerson' && mode === 'people-directory') {
@@ -385,6 +385,7 @@ try {
         return route.fulfill({ json: { ok: true, result: {
           name: isAvery ? 'Avery Chen' : 'Jo Example', initials: isAvery ? 'AC' : 'JE',
           avatar: isAvery ? { ...portrait, path: 'People/avery.gif' } : null, version: 'a'.repeat(64), href: '/fixture',
+          ...(isAvery ? {} : { noteMissing: true }),
         } } });
       }
       if (method === 'listPersonRelationships') {
@@ -1108,6 +1109,8 @@ try {
       await link('People').press('Enter');
       await link('Jo Example').press('Enter');
       await nav.getByText('No Area or project relationships recorded.').waitFor();
+      await nav.getByText("This person's People note is missing. GTD shows the last copy it made.").waitFor();
+      await page.screenshot({ path: join(artifacts, `person-note-missing-${width}.png`) });
     } else if (mode === 'people-relationships') {
       await openLearning();
       const section = people();
