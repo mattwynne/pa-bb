@@ -10,13 +10,15 @@ export interface InStepStore {
   holds(id?: string): Hold[];
   /** Everything GTD has still to write and that holds nothing, as `kind:id`. */
   pending(): string[];
-  /** The note paths GTD's Projects or People follow. */
-  followed(owner: 'project' | 'person'): Set<string>;
+  /** Every Project with a note, Area and person, with the note or folder each follows. */
+  entities(): { owner: HoldOwner; id: string; name: string; path: string }[];
 }
 export type InStepSources = {
   store: InStepStore;
   /** GTD's copies of the folder listings, absent before the first complete one; the Areas copy holds its folder's own entries. */
   copies: () => { projects?: ListingCopy<string>; people?: ListingCopy<string>; areas?: ListingCopy<AreaTarget> };
+  /** The owners whose actions the TODO audit has still to write, by generation. */
+  undelivered: () => string[];
   /** The note each Area follows. */
   areaNotes: () => Set<string>;
   jobs: Checks;
@@ -40,22 +42,35 @@ const noteName = (path: string) => path.slice(path.lastIndexOf('/') + 1).replace
 export function inStep(sources: InStepSources) {
   const firstSeen = new Map<string, number>();
   /** Note when each pending change was first seen, forgetting those written since. */
-  function observe(keys = sources.store.pending()) {
+  const pending = () => [...sources.store.pending(), ...sources.undelivered().map(generation => `todo:${generation}`)];
+  function observe(keys = pending()) {
     const now = sources.clock(), current = new Set(keys);
     for (const key of firstSeen.keys()) if (!current.has(key)) firstSeen.delete(key);
     for (const key of keys) if (!firstSeen.has(key)) firstSeen.set(key, now);
     return { count: keys.length, waiting: keys.filter(key => now - firstSeen.get(key)! > waitingMs).length };
   }
   const withWords = (hold: Hold) => ({ ...hold, words: holdWords(hold.owner, hold.part, hold.reason), href: sources.href(hold.owner, hold.id) });
-  function unfollowed(copies: ReturnType<InStepSources['copies']>, store: InStepStore) {
-    const notes = (folder: 'projects' | 'areas' | 'people', paths: string[], followed: Set<string>) => paths
-      .filter(path => !followed.has(path)).map(path => ({ folder, path, name: noteName(path) }));
-    return [
-      ...notes('projects', copies.projects?.items ?? [], store.followed('project')),
-      // The copy holds what is directly in the Areas folder; deeper notes are supporting material.
-      ...notes('areas', (copies.areas?.items ?? []).filter(item => item.kind === 'note').map(item => item.path), sources.areaNotes()),
-      ...notes('people', copies.people?.items ?? [], store.followed('person')),
-    ];
+  function compare(copies: ReturnType<InStepSources['copies']>, entities: ReturnType<InStepStore['entities']>, holds: Hold[]) {
+    const followed = (owner: HoldOwner) => new Set(entities.filter(entity => entity.owner === owner).map(entity => entity.path));
+    const notes = (folder: 'projects' | 'areas' | 'people', paths: string[], kept: Set<string>) => paths
+      .filter(path => !kept.has(path)).map(path => ({ folder, path, name: noteName(path) }));
+    const listed = {
+      project: copies.projects && new Set(copies.projects.items),
+      area: copies.areas && new Set(copies.areas.items.map(item => item.path)),
+      person: copies.people && new Set(copies.people.items),
+    };
+    // A note has gone when the projector found it missing, or when the latest complete listing of its folder lacks it.
+    const missing = new Set(holds.filter(hold => hold.reason === 'note_missing' && (hold.part === 'note' || hold.part === 'person'))
+      .map(hold => `${hold.owner}:${hold.id}`));
+    return {
+      gone: entities.filter(entity => missing.has(`${entity.owner}:${entity.id}`) || listed[entity.owner] && !listed[entity.owner]!.has(entity.path)),
+      unfollowed: [
+        ...notes('projects', copies.projects?.items ?? [], followed('project')),
+        // The copy holds what is directly in the Areas folder; deeper notes are supporting material.
+        ...notes('areas', (copies.areas?.items ?? []).filter(item => item.kind === 'note').map(item => item.path), sources.areaNotes()),
+        ...notes('people', copies.people?.items ?? [], followed('person')),
+      ],
+    };
   }
   return {
     observe: () => void observe(),
@@ -65,19 +80,19 @@ export function inStep(sources: InStepSources) {
       return found && { id, reason: found.reason };
     },
     read() {
-      const { holds, pending, unlisted, copies } = sources.store.transaction(() => {
-        const copies = sources.copies();
-        return { holds: sources.store.holds(), pending: sources.store.pending(), unlisted: unfollowed(copies, sources.store), copies };
+      const { holds, waiting, gone, unlisted, copies } = sources.store.transaction(() => {
+        const copies = sources.copies(), holds = sources.store.holds();
+        const { gone, unfollowed } = compare(copies, sources.store.entities(), holds);
+        return { holds, waiting: pending(), gone, unlisted: unfollowed, copies };
       });
       const status = sources.jobs.status(sources.imported());
-      const gone = holds.filter(hold => hold.reason === 'note_missing' && (hold.part === 'note' || hold.part === 'person'));
-      // A gone note's sections are gone with it.
-      const goneIds = new Set(gone.map(hold => hold.id));
+      // A gone note's sections, and whatever waits on them, are gone with it.
+      const goneIds = new Set(gone.map(entity => `${entity.owner}:${entity.id}`));
       const overdue = status.jobs.filter(job => job.overdue).map(job => ({ job: job.job, finishedAt: job.finishedAt, words: jobWords[job.job] }));
       const finished = comparing.map(job => status.jobs.find(run => run.job === job)!.finishedAt);
       const notListed = (['projects', 'areas', 'people'] as const).filter(folder => !copies[folder]);
-      const writing = observe(pending);
-      const entries = holds.filter(hold => !(hold.reason === 'note_missing' && goneIds.has(hold.id))).map(withWords);
+      const writing = observe(waiting);
+      const entries = holds.filter(hold => !goneIds.has(`${hold.owner}:${hold.id}`)).map(withWords);
       return {
         // Every comparison has run at least once since this time; null until each has.
         checkedAt: finished.includes(null) ? null : Math.min(...finished as number[]),
@@ -85,7 +100,8 @@ export function inStep(sources: InStepSources) {
         // What the tab counts: anything that waits for the owner or for longer than a few passes.
         attention: entries.length + gone.length + unlisted.length + writing.waiting + overdue.length,
         holds: entries,
-        gone: gone.map(({ owner, id, name, part }) => ({ owner, id, name, words: holdWords(owner, part, 'note_missing'), href: sources.href(owner, id) })),
+        gone: gone.map(({ owner, id, name }) => ({ owner, id, name, words: holdWords(owner, owner === 'person' ? 'person' : 'note', 'note_missing'),
+          href: sources.href(owner, id) })),
         unfollowed: unlisted,
         writing,
         notListed,

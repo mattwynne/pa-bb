@@ -46,8 +46,9 @@ export function holdWords(owner: HoldOwner, part: HoldPart, reason: string): str
   if (reason === 'uncertain' || reason === 'receipt') return `GTD could not confirm Obsidian saved the ${what}. GTD checks again shortly.`;
   if (reason === 'todo_pending') return `GTD is saving the actions in ${note} first. ${later}`;
   if (reason === 'move_pending') return `GTD is moving ${note}. ${later}`;
-  if (['changed', 'observation', 'move_refused', 'create_refused', 'save_refused'].includes(reason))
-    return `${Note} changed while GTD was updating it. ${later}`;
+  if (reason === 'changed' || reason === 'observation') return `${Note} changed while GTD was updating it. ${later}`;
+  const refused = { move_refused: 'move', create_refused: 'create', save_refused: 'save' }[reason];
+  if (refused) return `Obsidian did not ${refused} ${note}. ${later}`;
   return `Obsidian does not show this yet. ${later}`;
 }
 

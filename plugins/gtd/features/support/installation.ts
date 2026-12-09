@@ -63,6 +63,8 @@ export class Installation {
   mailbox = new Map<string, unknown>();
   /** Obsidian is not running: every call to it fails. */
   offline = false;
+  /** Every call GTD made to the Obsidian plugin, by method, whether it was refused or answered. */
+  vaultCalls: string[] = [];
   /** Runs before each note read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
   host: ReturnType<Installation['start']>;
@@ -84,6 +86,7 @@ export class Installation {
         async getPluginMetadata({ threadId }: { threadId: string }) { return { project: { source: 'vault', id: vault.links.get(threadId)! } }; },
       },
       plugins: { callRpc: async (call: Call) => {
+        if (call.pluginId === 'obsidian') vault.vaultCalls.push(call.method);
         if (vault.offline && call.pluginId === 'obsidian') throw new Error('Obsidian is not connected');
         // Fastmail answers from the synthetic mailbox: a conversation it does not have is not found.
         return await vault.options.rpc?.(call) ?? (call.pluginId === 'fastmail' ? vault.mailbox.get(call.input.url) ?? { status: 'not_found' }

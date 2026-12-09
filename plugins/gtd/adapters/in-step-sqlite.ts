@@ -27,21 +27,21 @@ export function sqliteInStepStore(db: Db): InStepStore {
           AND (json_extract(checkpoint, '$.hold') IS NOT NULL OR json_extract(checkpoint, '$.move') IS NOT NULL)
       ) t JOIN (${owners}) o ON o.id = t.id
     ) WHERE ? IS NULL OR id = ? ORDER BY owner, name, part`);
-  // An entry the projector still has to write and that holds nothing, as `kind:id`.
+  // An entry the projector still has to write and that holds nothing, as `kind:id`. TODO delivery is the audit's.
   const pending = db.prepare<[], { key: string }>(`
     SELECT 'project:' || id AS key FROM gtd_projects WHERE pending = 1 AND failure IS NULL
     UNION ALL SELECT 'area:' || id FROM gtd_areas WHERE pending = 1 AND failure IS NULL
     UNION ALL SELECT 'standard:' || area_id FROM gtd_area_standards WHERE pending = 1 AND failure IS NULL
     UNION ALL SELECT 'conversations:' || project_id FROM gtd_project_conversation_sync WHERE pending = 1 AND failure IS NULL
     UNION ALL SELECT 'relationships:' || owner_id FROM gtd_role_tables WHERE pending = 1 AND failure IS NULL
-    UNION ALL SELECT 'person:' || id FROM gtd_people WHERE declared = 0 AND failure IS NULL
-    UNION ALL SELECT 'todo:' || generation FROM gtd_production_requests WHERE state = 'pending'`);
-  const paths = db.prepare<[], { owner: 'project' | 'person'; path: string }>(`
-    SELECT 'project' AS owner, path FROM gtd_projects WHERE path IS NOT NULL UNION ALL SELECT 'person', path FROM gtd_people`);
+    UNION ALL SELECT 'person:' || id FROM gtd_people WHERE declared = 0 AND failure IS NULL`);
+  const entities = db.prepare<[], { owner: 'project' | 'area' | 'person'; id: string; name: string; path: string }>(`
+    SELECT 'project' AS owner, id, title AS name, path FROM gtd_projects WHERE path IS NOT NULL
+    UNION ALL SELECT 'area', id, title, path FROM gtd_areas UNION ALL SELECT 'person', id, name, path FROM gtd_people`);
   return {
     transaction: run => db.transaction(run).deferred(),
     holds: (id?: string) => holds.all(id ?? null, id ?? null) as ReturnType<InStepStore['holds']>,
     pending: () => pending.all().map(row => row.key),
-    followed(owner) { return new Set(paths.all().filter(row => row.owner === owner).map(row => row.path)); },
+    entities: () => entities.all(),
   };
 }

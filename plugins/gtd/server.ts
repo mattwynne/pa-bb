@@ -199,6 +199,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       return { projects: listings.notes('projects'), people: listings.notes('people'),
         areas: areas && { source: areas.source, folder: areas.root, items: areas.entries } };
     },
+    undelivered: () => production.undelivered(),
     areaNotes: () => new Set(areaCatalog.listed().flatMap(area => area.notePath ? [area.notePath] : [])),
     href: (owner, id) => panelHref(recordDestination(recordPanel[owner], catalog.scope()?.source ?? '', id)) });
   // The projection writes owned Project notes under the owner's lock, outside the guarded SDK.

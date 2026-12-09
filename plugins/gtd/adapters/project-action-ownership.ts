@@ -305,6 +305,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       ? renderTodo(row.baseline, items) : row.baseline.text;
     return { text, hash: digest([row.generation, row.kind === 'area' || ownsProject(row) ? text : row.baseline.hash, items]) };
   }
+  /** The owners whose actions GTD has still to write to their note, by generation. Reads GTD only. */
+  const undelivered = () => registry.page(-1, 0, true).filter(row => !row.localOnly &&
+    (row.attempt || pending(row.generation) || hasActionProjection(current(row), row.baseline.actions))).map(row => row.generation);
   const completionVersion = (row: Registry) => digest([row.generation, view(row).text]);
   async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
     if (note.sectionMissing && !row.baseline.missing) throw new Hold('section');
@@ -938,7 +941,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
   }
   let observationOffset = 0;
-  return { request: find, status, guardedSdk,
+  return { request: find, status, guardedSdk, undelivered,
     importCatalog, importAreas, holdOwner, rebind, follow, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
