@@ -12,7 +12,7 @@ const { createFakePluginHost } = await import(pathToFileURL(require.resolve('@ge
 
 // Scripted review decisions. The vault, inventory, link resolution, and write checks
 // run through the actual plugin handlers. Neither a model nor an external service runs.
-test('synthetic Area review carries distinct identities and evidence to reviewed, versioned writes', async () => {
+test('synthetic Area review carries distinct identities and evidence to role changes saved in GTD and shown in Obsidian', async () => {
   const source = 'one';
   const area = { kind: 'area', source, id: 'Areas/Community.md' };
   const project = { kind: 'project', source, id: 'Projects/Workshop.md' };
@@ -40,19 +40,28 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
   for (const id of aliases) put(id, '# Sam Example\n');
   put(area.id, '# Community\n');
   put('Areas/Other.md', '# Other\n');
-  put(project.id, '---\narea: [Areas/Community.md, Areas/Other.md]\n---\n\n' +
+  // Project notes carry the stable IDs GTD's one-time import requires.
+  put(project.id, '---\nid: project-00000000-0000-4000-8000-000000000001\narea: [Areas/Community.md, Areas/Other.md]\n---\n\n' +
     '## relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Avery Example.md]] | Venue coordinator |\n');
-  put(past.id, '---\narea: Areas/Community.md\n---\n\n# Exhibition\n');
-  put('Projects/Other.md', '---\narea: Areas/Other.md\n---\n');
+  put(past.id, '---\nid: project-00000000-0000-4000-8000-000000000002\narea: Areas/Community.md\n---\n\n# Exhibition\n');
+  put('Projects/Other.md', '---\nid: project-00000000-0000-4000-8000-000000000003\narea: Areas/Other.md\n---\n');
   const transcript = 'Projects/Workshop/2026-04-05.md';
   put(transcript, 'On April 5 the Workshop approved Robin Example as venue coordinator, succeeding Avery Example. Sam Example attended.\n');
   const contact = 'Projects/Workshop/Verified roster.md';
   put(contact, 'Avery Example uses avery@example.org and avery@studio.example.\n');
 
+  const fingerprint = 'f'.repeat(64);
+  const grant = {
+    vaultDirectoryEvidence: () => ({ fingerprint, legacyPending: false }),
+    gtdOwnershipScope: () => ({ state: 'granted', fingerprint }),
+    gtdOwnershipEvidence: input => ({ fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) }),
+  };
   const vault = createFakePluginHost({ pluginId: 'obsidian' });
   const host = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: source }, sdk: { plugins: {
     callRpc: async ({ pluginId, method, input }) => {
       assert.equal(pluginId, 'obsidian');
+      // The directory grant behind GTD's one-time import needs a desktop vault; these fakes have none.
+      if (grant[method]) return grant[method](input);
       return vault.harness.behavior.callRpc(method, input, { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } });
     },
   } } });
@@ -68,24 +77,36 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
     return reply.value;
   };
   const notes = async (name, input) => call(vault.harness, 'obsidian_' + name, { vaultId: source, ...input });
-  const update = (target, version, person, role) =>
-    review('update_relationships', { ...target, version, operationId: randomUUID(), changes: [{ operation: 'set', person, role }] });
+  const update = (target, person, role, requestId = randomUUID()) =>
+    review('update_relationships', { ...target, requestId, changes: [{ operation: 'set', person, role }] });
+  const cli = async (...argv) => JSON.parse((await host.harness.behavior.runCli(argv)).stdout);
+  /** Wait until the one-time import has settled, then until nothing awaits Obsidian. */
+  const settle = async (done) => {
+    for (let attempt = 0; attempt < 500; attempt++) {
+      const status = await cli('catalog', 'status');
+      if (done(status)) return status;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error('GTD did not settle: ' + JSON.stringify(await cli('catalog', 'status')));
+  };
 
   try {
     await obsidian(vault.bb, { catalog: new CatalogFake(), files, repository: new MemoryState() });
     await vault.harness.behavior.callRpc('connect', { vaultId: source });
     await gtd(host.bb);
+    host.harness.behavior.runService('project-catalog-import');
+    const imported = await settle(status => status.people?.state === 'imported' || status.people?.state === 'waiting' || status.areas?.state === 'waiting');
+    assert.equal(imported.people.state, 'imported', JSON.stringify(imported));
 
     const areas = await review('list_areas', {});
     assert.equal(areas.source.id, source);
-    assert.ok(areas.areas.some((entry) => entry.id === area.id));
+    const community = areas.areas.find((entry) => entry.notePath === area.id);
     const inventory = await review('list_projects', { status: 'all' });
-    const assigned = inventory.projects.filter((entry) =>
-      (entry.areaIds ?? [entry.areaId]).includes(area.id));
-    assert.deepEqual(assigned.map((entry) => entry.id).sort(), [past.id, project.id]);
+    const assigned = inventory.projects.filter((entry) => entry.areaIds?.includes(community.id));
+    assert.deepEqual(assigned.map((entry) => entry.notePath).sort(), [past.id, project.id]);
     const baselines = await Promise.all([area, project, past].map(target => review('list_relationships', target)));
     assert.equal(baselines[0].peopleFolder, 'People');
-    assert.deepEqual(baselines[1].relationships.map((row) => row.person), [avery]);
+    assert.deepEqual(baselines[1].relationships.map((row) => row.notePath), [avery]);
     assert.match((await notes('read_note', { path: transcript })).value.text, /approved Robin Example as venue coordinator, succeeding Avery Example/);
 
     // The scripted reviewer uses the exact archive/ID pairs as leads. Only
@@ -143,18 +164,22 @@ test('synthetic Area review carries distinct identities and evidence to reviewed
     assert.equal((await notes('edit_note', { path: avery, expectedHash: read.hash,
       append: '\n## Projects\n\n- [[Projects/Workshop.md]]\n' })).error, false);
 
-    assert.equal((await update(project, baselines[1].version, robin, 'Venue coordinator')).outcome, 'saved_locally_pending_sync');
-    assert.deepEqual(await update(project, baselines[1].version, avery, 'Former venue coordinator'),
-      { outcome: 'not_saved', reason: 'changed' });
-    const afterRobin = await review('list_relationships', project);
-    assert.equal((await update(project, afterRobin.version, avery, 'Former venue coordinator')).outcome, 'saved_locally_pending_sync');
+    // The new People note becomes a Person when given its role. Avery is named by Person ID.
+    const handover = randomUUID();
+    const applied = await update(project, robin, 'Venue coordinator', handover);
+    assert.equal(applied.outcome, 'applied');
+    assert.deepEqual(await update(project, robin, 'Venue coordinator', handover), applied);
+    assert.equal((await update(project, baselines[1].relationships[0].person, 'Former venue coordinator')).outcome, 'applied');
     assert.ok(get(avery)?.startsWith(oldAvery));
     assert.equal(get(robin), draft.text);
-    assert.deepEqual((await review('list_relationships', project)).relationships.map(({ person, role }) => [person, role]),
+    assert.deepEqual((await review('list_relationships', project)).relationships.map(({ notePath, role }) => [notePath, role]),
       [[avery, 'Former venue coordinator'], [robin, 'Venue coordinator']]);
+    // Obsidian shows what GTD decided, keeping Avery's link as written.
+    await host.harness.behavior.runSchedule('production-action-delivery');
+    await settle(status => status.people.awaitingObsidian === 0);
+    assert.match(get(project.id), /## relationships\n\n\| Person \| Role \|\n\| --- \| --- \|\n\| \[\[People\/Avery Example\.md\]\] \| Former venue coordinator \|\n\| \[\[People\/Robin Example\]\] \| Venue coordinator \|\n/);
     assert.equal(get(area.id)?.includes('relationships'), false);
     assert.equal(get(past.id)?.includes('relationships'), false);
-    assert.equal(files.saved.length, 4);
   } finally {
     await host.harness.lifecycle.dispose();
     await vault.harness.lifecycle.dispose();
