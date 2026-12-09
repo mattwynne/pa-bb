@@ -18,7 +18,7 @@ Pre-selector configurations are not silently migrated: a previous selection that
 
 A project requires a Markdown landing note directly under Projects or an immediate status folder. A same-name folder can hold supporting files. A folder by itself is not a project. Files inside a supporting folder, including `README.md`, supply no project metadata.
 
-The immediate status folders are `Active`, `Deferred`, `Someday`, `Done`, and `Completed` (case-insensitive). Both Done and Completed give the project Done status. A landing note directly under Projects is Active. The filename without `.md` supplies the project name. The project ID is its exact note path. Before upgrading an existing vault, follow the [project status migration](docs/project-status-migration.md) while the previous GTD reader is running.
+The immediate status folders are `Active`, `Deferred`, `Someday`, `Done`, and `Completed` (case-insensitive). Both Done and Completed give the project Done status. A landing note directly under Projects is Active. The filename without `.md` supplies the project name. GTD gives each project a stable ID that stays the same when its note moves or is renamed.
 
 Areas use immediate Markdown notes and folders. The filename without `.md`, or the folder name for a folder-only Area, supplies the display name. A note and folder with the same name form one Area whose ID is the note path. Empty and attachment-only folders remain eligible. Nested notes can be Area targets without appearing as separate Areas in the index. Project landing notes with invalid YAML make the project inventory partial.
 
@@ -42,13 +42,13 @@ Use `bb gtd ownership release-preview --area 'Areas/Workshop.md'` and `bb gtd ow
 
 Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of exact Area paths in `areaPaths`. Use an empty list to clear the assignments. `bb gtd area-targets --json` lists one level of Area note and folder paths. Pass `--folder` to descend and `--offset` for the next page.
 
-GTD tells Obsidian Desktop to move the landing note and any same-name support folder directly to the selected status folder. Obsidian performs native link updates. GTD uses the recorded file outcomes to reconcile the captured conversation links. Keep the returned plan ID. `gtd_check_project_change` checks an interrupted request and can finish unstarted companion and conversation updates after verifying the note move. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
+GTD saves the change at once and the project keeps its ID. Obsidian then catches up: GTD moves the landing note and any same-name support folder to the selected status folder, or updates its `area` property. Reuse a `requestId` to repeat a request safely. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 
 ## Accepted project and action commands
 
 Calling plugins can submit project creation, action creation and action status changes using a stable request ID. GTD records the command before acknowledging it and resumes pending work after restart. Dependent commands wait for the prerequisite to apply. Callers that need completion for an approved next step can ask GTD for the exact command's outcome.
 
-GTD handles the note change through Obsidian and considers it applied when Obsidian accepts the local save. The Obsidian and iCloud plugins handle sync and file recovery. Run `bb gtd mutations needing-attention` to see accepted GTD commands that need a decision.
+A Project command is applied when GTD commits it, and Obsidian catches up afterwards. An Area action is applied when Obsidian accepts the local save. The Obsidian and iCloud plugins handle sync and file recovery. Run `bb gtd mutations needing-attention` to see accepted GTD commands that need a decision.
 
 ## People and roles
 
@@ -66,11 +66,11 @@ The [GTD relationship review skill](skills/gtd-review-relationships/SKILL.md) st
 
 ## Dated project reactivation
 
-Use `gtd_defer_project` to move a project to Deferred and set its landing note's top-level `defer-until` date in `YYYY-MM-DD` form. Use the current Deferred project ID to reschedule it.
+Use `gtd_defer_project` to defer a project until a date in `YYYY-MM-DD` form. GTD saves the date at once. Obsidian then catches up: the landing note moves to Deferred with a top-level `defer-until` date. Defer the same project again to reschedule it.
 
-**Automatically reactivate deferred projects** is off by default in GTD settings. When enabled, GTD checks on the first scheduler tick at or after midnight in America/Vancouver and catches up on startup. A due project moves from Deferred to Active with its same-name support folder. GTD clears the date after Obsidian verifies the move and GTD verifies the linked conversations. Both status folders must exist under Projects.
+**Automatically reactivate deferred projects** is off by default in GTD settings. When enabled, GTD checks on the first scheduler tick at or after midnight in America/Vancouver and catches up on startup. A due project returns to Active in GTD and its date is cleared. Obsidian then catches up: the landing note and its same-name support folder move to Active.
 
-Missing, invalid, and future dates stay in place. For blockers, read `bb plugin logs gtd -n 30` and `bb plugin logs obsidian -n 30`. A blocked check can retry after fifteen minutes. Interrupted work resumes from recorded operations and current evidence. If a move or repair remains uncertain, inspect the Obsidian receipt and reconcile the affected project before making another change.
+Future dates stay in place. If Obsidian has not caught up, read `bb plugin logs gtd -n 30` and `bb plugin logs obsidian -n 30`.
 
 ## Usage
 
@@ -209,28 +209,6 @@ Choose **Snooze** on an active conversation and enter a future date. GTD checks 
 Snoozed links live in the note's `## Snoozed conversations` section. A bullet uses the same subject and URL, with the return date as its Markdown link title, for example `- [Supplier quote](<https://example.invalid/conversation> "2026-12-04")`. GTD uses the Vancouver calendar. On project refresh it saves due links and links with confirmed unread mail back to Active. A reply that has already been read by then leaves the snooze in place until its date. Snoozed links stay out of project unread indicators. Mailbox read state and placement are independent.
 
 Area project lists check active conversations for the selected Area and status. Each refresh reads up to 12 project notes, three at a time, and checks up to 16 distinct supported mailbox links. **Unread email** means a mailbox confirmed at least one unread message. **Mail status incomplete** means some evidence was unavailable or skipped and no unread mail was confirmed. An empty list or a complete zero count needs no badge.
-
-## Moving Projects with GTD TODO ownership
-
-`bb gtd ownership preview` and `bb gtd ownership activate` accept exact Project landing notes in any recognized status. Activation still requires the reviewed revision for each selected note.
-
-After import, edit owned TODOs through GTD. An independent edit in a Deferred, Someday or Done TODO causes GTD to hold delivery for that project.
-
-Use the ordinary Project status or rename controls. GTD checks that the current TODO is saved before it moves the note. The owner generation and action IDs follow the Project once GTD verifies the destination.
-
-If a move is interrupted, inspect its original plan with `gtd_check_project_change`. Set `finishLinks` to continue with the same plan. GTD holds TODO writes at both paths until the move and TODO view are confirmed. An attempted companion-folder move with an inconclusive receipt stays held. A native Obsidian link rewrite inside the moved note's `## TODO` also holds the move if it changes the section text. Link repairs elsewhere can proceed through the normal Obsidian move.
-
-## Production ownership inspection backup
-
-Run `bb gtd ownership backup` on the existing production GTD installation. It takes a consistent SQLite snapshot of GTD's plugin database while BB is running. It verifies that the snapshot matches the source's logical contents, writes the inspection receipt and compatibility marker into the copy, checks SQLite integrity, then syncs and publishes `inspection.db` in a private directory beside the database. The command prints the completed path and version 1 receipt. All GTD records are included, including retired owners, observations, saved outcomes, and pending attempts. The output reports retained attempts and unresolved admissions separately. BB settings, Obsidian files, the Obsidian receipt ledger, and Inbox Zero state live elsewhere.
-
-Open a completed copy only in a separate, disposable BB installation with provider credentials and vault access absent. Stop that installation before placing `inspection.db` at its GTD database path. Cold-start it with this GTD build and run `bb gtd ownership recovery-status`. Require `state: fenced`, `verification: verified`, and the original version 1 receipt, including its recovery ID and digest. The digest checks the logical contents against that receipt. Verification also requires the cohort handover schema to be absent. Keep the receipt with the protected copy. The GTD fence refuses supported Inbox Zero calls with a retryable conflict. Inbox Zero is responsible for retaining and retrying approved requests. An unreadable or mismatched receipt leaves the copy fenced. Keep the database private because it contains GTD records.
-
-An interrupted command may leave `staging.db`. Treat that file as incomplete and keep it outside BB's GTD database path. If the reply was lost after publication, verify the completed copy and its matching receipt in the disposable installation before taking another snapshot. If the source changed during verification, the command reports `source_changed` and withholds publication. Run a fresh explicit backup when the original is available. Use the inspected build to open marked files. The tested pilot and v2 builds refuse these copies, and the original v2 guard against opening production state in the pilot remains in effect.
-
-The existing original keeps its ordinary startup and checked activation. Raw unmarked copies, restores and in-place overwrites are unsupported. This build cannot distinguish them from the original. Leave marked copies in inspection mode. Receipt settlement, provider replay, home adoption, same-host promotion and disaster recovery require separate verification. If the original is lost or its identity is uncertain, keep admissions held operationally. Do not remove a marker or substitute an older build to recover write access.
-
-The next code change for same-host continuation is a checked adoption of the original, with the exact installation, physical file and selected vault scope bound to an in-file marker and an independent durable high-water record. Advance the epoch in the same transaction as every authoritative change, including owner and scope access changes, domain actions and observations, queued admissions and their preparations, provider attempts, receipt settlement and returned outcomes. Synchronize the external record before acknowledging an admission, dispatching a provider write or replay, or reporting a committed outcome. Test both crash orders and an in-place overwrite at the same inode, and keep missing, contradictory or uncertain evidence fenced. Then verify an exact sealed source and its successor separately, including a durable single claim and receipt-only settlement. A rollback of both local stores or host loss needs an independent authority record and a contract for unknown approval IDs before admitting fresh work.
 
 ## Development
 

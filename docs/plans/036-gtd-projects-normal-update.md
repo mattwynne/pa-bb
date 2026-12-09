@@ -39,6 +39,14 @@ Left for a later slice:
 - The panel does not yet show when Obsidian has not caught up with a Project. `gtd_list_projects` reports `obsidian: "not_updated"` and `gtd catalog status` gives counts.
 - The projector does not re-read a note just before each write, and does not check that an owned row still matches the note's `id`. Nothing observed depends on this; it is listed, not built.
 
+## Slice 2 — delete the migration scaffolding
+
+The migration code that never runs in production is gone: the disposable cohort, the shadow import, identity preview, cutover manifest and production-inspection fences, and the legacy Project path that read Projects from Obsidian and planned, applied and checked Project moves there. The `--project` ownership controls and move-readiness went with it, as did the prepare, apply and check Project change tools and Obsidian's `gtdStatusChange` move option. The owner notices nothing.
+
+- Before the import completes, GTD shows no Projects, says the import is waiting and why, changes nothing in the vault, and tries again at the next start.
+- Each catalog Project stays bound to its active ownership row; those rows are the catalog's binding and are never released. Area TODO ownership and its `--area` controls are unchanged.
+- Tables used only by the removed code are left in place, unread. Dropping them is a separate decision.
+
 ## Acceptance
 
 [`features/projects.feature`](../../plugins/gtd/features/projects.feature) runs against the application with the in-memory and SQLite stores. [`features/projection.feature`](../../plugins/gtd/features/projection.feature) runs the Obsidian projection over a fake vault boundary. [`features/upgrade.feature`](../../plugins/gtd/features/upgrade.feature) uses a real SQLite file.
