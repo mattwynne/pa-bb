@@ -40,15 +40,16 @@ Left for a later slice:
 - The projector does not re-read a note just before each write, and does not check that an owned row still matches the note's `id`. Nothing observed depends on this; it is listed, not built.
 - Inbox Zero cannot add an Action to a Project it has just asked GTD to create until Obsidian has that Project's note. This goes against the rule that a change is applied once GTD has saved it. The Areas slice takes it up.
 - While the import is waiting, the panel shows a generic load error. Only the tools and the CLI (`gtd catalog status`) give the reason.
-- Upgrading an installation that has not imported yet: run the slice 1 version until its import completes, then upgrade. Slice 2 no longer has the legacy path that settles state older versions left behind, so in these cases the import waits indefinitely:
+- Upgrading an installation that has not imported yet: run the slice 1 version until its import completes, then upgrade. Slice 2 no longer has the legacy path that settles state older versions left behind. In the first two cases below, the import waits indefinitely; in the third, it completes but loses the date:
   - an Inbox Zero Action change queued against a Project path that is still pending;
   - a Project ownership row left in the middle of a move;
-  - an unfinished legacy deferral or reactivation, which would import without its date.
+  - an unfinished legacy deferral or reactivation, which imports without its date.
 - Nothing in a default suite runs Inbox Zero against GTD and Obsidian end to end. Each side is covered against the other's contract. The opt-in Inbox Zero iCloud sync rehearsal exercises the removed Obsidian-backed Project path. It is skipped until it is ported to the catalog in the Areas slice.
 - Code with no remaining caller, left for a later change:
   - GTD's test-only paths: the browse inventory branch that runs before the catalog exists, and the SQLite action store's queue mode and its publications table.
-  - Obsidian's write and move paths: the owned Project fields write and its replay type, the note identity check that serves it, checked moves with their replay type and tree revision, the plain move replay type, and the owned-fields preview.
+  - Obsidian's write and move paths: the owned Project fields write and its replay type, the note identity check that serves it, checked moves with their replay type and tree revision, the plain move replay type, the owned-fields preview, and the vault directory evidence read.
   - The Project inventory correlation ID between GTD and Obsidian.
+  - The `unconfirmed` state in GTD's change-Project result, which nothing returns.
 
 ## Slice 2 — delete the migration scaffolding
 
