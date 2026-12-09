@@ -12,61 +12,8 @@ import { diagnosticLogger } from '../adapters/diagnostic-log.ts';
 import { InventoryTrace } from '../core/inventory-trace.ts';
 import { plugin } from '../server.ts';
 import { MarkdownNotes } from '../adapters/markdown-notes.ts';
-import { projectMoveEvidence } from '../adapters/project-move-evidence.ts';
 import { VaultError } from '../core/ports.ts';
 import { noteOperationId } from '../core/operation-id.ts';
-
-test('paired evidence correlates Desktop occurrences and checks nested mirror-prefixed targets', async () => {
-  const parser = new MarkdownNotes();
-  const path = 'Projects/Paint.md';
-  const source = 'Reference.md';
-  const original = '[[Projects/Paint|paint project]]';
-  const text = '🌲 ' + original;
-  const tree = { revision: 'tree', revisionAfterSave: () => 'tree',
-    rows: [{ path, kind: 'file' as const, identity: 'note', saveVersion: 'note', hash: 'note hash', text: '# Paint' },
-      { path: source, kind: 'file' as const, identity: 'referrer', text }] };
-  const resolve = async () => [{ status: 'resolved' as const, target: 'Life/' + path }];
-  const position = [text.indexOf(original), text.length];
-  const verify = (startEnd: number[], raw: string, name = 'Projects/Paint', copies = 1) =>
-    projectMoveEvidence(tree, path, [], parser, async () =>
-      Array.from({ length: copies }, () => [source, 'link', 'Projects/Paint', startEnd, raw, name, path]), 'Life', resolve);
-  await verify(position, original);
-  const conflict = (error: unknown) => error instanceof VaultError && error.category === 'conflict';
-  await assert.rejects(verify(position.map(offset => offset + 1), original), conflict);
-  await assert.rejects(verify(position, '[[Projects/Paint|other project]]'), conflict);
-  await assert.rejects(verify(position, original, 'Paint'), conflict);
-  await assert.rejects(verify(position, original, 'Projects/Paint', 2), conflict);
-  const prefixed = original.replace('Projects/', 'Life/Projects/');
-  tree.rows[1].text = prefixed;
-  await assert.rejects(projectMoveEvidence(tree, path, [], parser, async () =>
-    [[source, 'link', 'Life/Projects/Paint', [0, prefixed.length], prefixed, 'Life/Projects/Paint', null]],
-  'Life', resolve), error => error instanceof VaultError && error.category === 'ambiguous_link');
-});
-
-test('paired evidence bounds mirror-prefixed resolver arguments without dropping occurrences', async () => {
-  const parser = new MarkdownNotes();
-  const path = 'Project.md', source = 'Referrer.md';
-  const names = Array.from({ length: 54 }, (_, i) => 'Life/' + 'folder/'.repeat(140) + 'Target ' + i);
-  let text = '';
-  const indexed = [...names, names[0]].map(name => {
-    const original = '[[' + name + ']]';
-    const span = [text.length, text.length + original.length];
-    text += original + '\n';
-    return [source, 'link', name, span, original, name, null];
-  });
-  const tree = { revision: 'tree', revisionAfterSave: () => 'tree',
-    rows: [{ path, kind: 'file' as const, identity: 'note', saveVersion: 'note', hash: 'note hash', text: '# Project' },
-      { path: source, kind: 'file' as const, identity: 'referrer', text }] };
-  const batches: string[][] = [];
-  await projectMoveEvidence(tree, path, [], parser, async () => indexed, 'Life', async (from, batch) => {
-    assert.equal(from, source);
-    assert.ok(Buffer.byteLength(JSON.stringify(batch)) <= 40_000);
-    batches.push(batch);
-    return batch.map(() => ({ status: 'missing' }));
-  });
-  assert.equal(batches.length, 2);
-  assert.deepEqual(batches.flat(), names);
-});
 
 test('Desktop shares one private process, cleans it up, and redacts transport failures', async t => {
   const owner = await mkdtemp('/tmp/pa-desktop-test-');

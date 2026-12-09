@@ -100,7 +100,7 @@ test('both GTD directory evidence aliases retain authorization, cancellation and
     const input = { vaultId: 'one', root: '' };
     const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
     const result = { fingerprint: hash(JSON.stringify(['one', '', '10', '20'])), legacyPending: true };
-    for (const method of ['gtdCohortIdentity', 'vaultDirectoryEvidence']) {
+    for (const method of ['vaultDirectoryEvidence']) {
       await assert.rejects(call(method, input), { code: 'forbidden' });
       await assert.rejects(call(method, input, { experimental_caller: { kind: 'plugin', pluginId: 'icloud' } }), { code: 'forbidden' });
       await assert.rejects(call(method, { ...input, extra: 'forged' }, gtd));
@@ -110,7 +110,7 @@ test('both GTD directory evidence aliases retain authorization, cancellation and
       controller.abort();
       assert.equal(signals.at(-1)?.aborted, true);
     }
-    assert.equal(signals.length, 2);
+    assert.equal(signals.length, 1);
     assert.equal(pendingNoteChanges(db, 'one'), true);
     assert.equal(pendingNoteChanges(db, 'two'), true);
     assert.deepEqual(db.prepare('SELECT operation_id, outcome FROM note_change_requests').get(),

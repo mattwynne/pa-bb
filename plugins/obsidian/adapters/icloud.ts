@@ -15,7 +15,6 @@ import { MAX_NOTE_BYTES, VaultError, usesGuardedFiles } from '../core/ports.ts';
 import type { DesktopStatus, MirrorCatalog, VaultFiles, Diagnose, Catalog, Configuration, DesktopLinkOperation, InventoryInput, Inventory, NoteParser, PathMove, OrphanAction } from '../core/ports.ts';
 import { validateRelativePath, validateNotePath } from './local-notes.ts';
 import { MarkdownNotes } from './markdown-notes.ts';
-import { projectMoveEvidence, type MoveStep } from './project-move-evidence.ts';
 
 const local = z.object({ available: z.boolean(), writeAccess: z.enum(['ready', 'guarded', 'read_only', 'unavailable']).optional(), reason: z.enum(['ownership', 'recovery_required', 'source_changed']).nullable(), pendingAgeMs: z.number().int().nonnegative().nullable(), applicationBlocker: z.enum(['application_uncertain', 'native_recovery']).nullable() }).strict();
 const filesystemMode = z.enum(['ready', 'legacy_pending', 'legacy_conflict', 'read_only', 'guarded', 'unavailable']);
@@ -524,35 +523,6 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     if (Buffer.byteLength('code=' + operation.code) > 100_000)
       throw new VaultError('capacity', 'Use a smaller change for a Desktop task or single-property edit.');
     return filesystem.desktopCommit(input, before => run(operation, before), signal);
-  }
-
-  async projectMoveEvidence(input: Parameters<NonNullable<VaultFiles['projectMoveEvidence']>>[0], revision: number, signal?: AbortSignal) {
-    const { vaultId } = input;
-    const { relative, inMirror, root, run, filesystem } = await this.desktopAccess(vaultId, revision, signal);
-    const path = relative(input.path);
-    const steps = input.steps.map(step => ({ ...step, path: relative(step.path), destination: relative(step.destination) }));
-    const pair = input.pair && { path: relative(input.pair.path), destination: relative(input.pair.destination) };
-    const paths = [path, ...steps.flatMap(step => [step.path, step.destination]), ...(pair ? [pair.path, pair.destination] : [])];
-    if (paths.some(path => path !== path.normalize('NFC'))) throw new VaultError('unsupported');
-    if (pair && (!pair.path.endsWith('.md') || !pair.destination.endsWith('.md') || pair.path === pair.destination ||
-        (path !== pair.path && path !== pair.destination) || steps.some(step => step.kind === 'note'
-          ? step.path !== pair.path || step.destination !== pair.destination
-          : step.path !== pair.path.slice(0, -3) || step.destination !== pair.destination.slice(0, -3)))) throw new VaultError('invalid_path');
-    try {
-      const before = await filesystem.projectMoveTree(root, signal);
-      const proof = await projectMoveEvidence(before, path, steps, this.parser,
-        code => run({ kind: 'eval', code }), root.prefix,
-        (source, links) => this.desktopTargets(vaultId, revision, inMirror(source), links, signal), input.deferUntil, pair);
-      const savedRevision = input.saveOperationId && await filesystem.projectMoveSavedRevision(
-        vaultId, revision, input.path, input.saveOperationId, before, path, !!pair);
-      if ((await filesystem.projectMoveTree(root, signal)).revision !== before.revision) throw new VaultError('conflict');
-      return { ...proof, ...(savedRevision && { savedRevision }) };
-    } catch (error) {
-      // The filesystem checks run outside Desktop's binding check.
-      if (error instanceof VaultError && error.access === 'binding_changed' && this.roots.get(vaultId) === root)
-        this.forgetRoot(vaultId);
-      throw error;
-    }
   }
 
   async movePath(input: PathMove, revision: number, signal?: AbortSignal) {

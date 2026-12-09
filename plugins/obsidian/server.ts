@@ -224,7 +224,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       gtdOnly(context);
       return evidence(() => service.previewCorrespondencePatch(input, context.experimental_signal), context);
     },
-    gtdCohortIdentity: vaultDirectoryEvidence,
     vaultDirectoryEvidence,
     gtdOwnershipScope({ vaultId, root }, context) {
       gtdOnly(context);
@@ -332,10 +331,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       }), context);
     },
     writeProperties(input, context) { return writeEvidence(input, () => service.writeProperties(input, context.experimental_signal), context); },
-    projectMoveEvidence(input, context) {
-      gtdOnly(context);
-      return evidence(() => service.projectMoveEvidence(input, context.experimental_signal), context);
-    },
     movePath(input, context) {
       if (input.expectedTree) gtdOnly(context);
       return writeEvidence(input, () => oneDelivery(input.operationId, () => service.movePath(input, context.experimental_signal)), context);

@@ -86,17 +86,6 @@ export interface VaultFiles {
   desktop?(vaultId: string, revision: number, operation: DesktopLinkOperation, signal?: AbortSignal): Promise<unknown>;
   vaultInventory?(input: InventoryInput, revision: number, signal?: AbortSignal, trace?: InventoryTrace, catalog?: Promise<Catalog>): Promise<Inventory>;
   inventoryRevision?(vaultId: string, folders: string[], revision: number, signal?: AbortSignal): Promise<string | null>;
-  projectMoveEvidence?(input: Pick<PathMove, 'vaultId' | 'path'> & {
-    steps: Array<Pick<PathMove, 'path' | 'destination' | 'kind'>>;
-    pair?: Pick<PathMove, 'path' | 'destination'>;
-    deferUntil?: string | null;
-    saveOperationId?: string;
-  }, revision: number, signal?: AbortSignal): Promise<{
-    revision: string; noteHash: string; noteIdentity: string; current: string; projected: string[];
-    affected?: true;
-    afterSave?: { revision: string; noteHash: string; current: string; projected: string[] };
-    savedRevision?: string;
-  }>;
   movePath?(input: PathMove, revision: number, signal?: AbortSignal): Promise<PathMoveReceipt>;
   moveReceipt?(vaultId: string, revision: number, operationId: string): Promise<(PathMoveReceipt & {
     localExpectedHash?: string; localExpectedTree?: string;

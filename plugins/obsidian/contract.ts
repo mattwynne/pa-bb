@@ -192,7 +192,6 @@ export const rpcContract = defineRpcContract({
     input: correspondencePatch,
     output: z.object({ hash, sections: z.array(sectionLinks).length(correspondenceHeadings.length) }).strict(),
   },
-  gtdCohortIdentity: vaultDirectoryEvidence,
   vaultDirectoryEvidence,
   gtdOwnershipScope: {
     input: vaultDirectoryEvidence.input,
@@ -237,15 +236,6 @@ export const rpcContract = defineRpcContract({
   writeProperties: {
     input: noteInput.extend({ expectedHash: hash.optional(), operationId: operationId.optional(), set: z.record(z.string().min(1).max(128), property).optional(), remove: fields.optional() }),
     output: z.object({ operationId, outcome }).strict(),
-  },
-  projectMoveEvidence: {
-    input: noteInput.extend({ steps: z.array(moveStep).max(2), pair: moveStep.pick({ path: true, destination: true }).optional(),
-      deferUntil: z.iso.date().nullable().optional(),
-      saveOperationId: operationId.optional() }),
-    output: z.object({ revision: hash, noteHash: hash, noteIdentity: hash, current: hash, projected: z.array(hash).max(2),
-      affected: z.literal(true).optional(),
-      afterSave: z.object({ revision: hash, noteHash: hash, current: hash, projected: z.array(hash).max(2) }).strict().optional(),
-      savedRevision: hash.optional() }).strict(),
   },
   movePath: { input: checkedMoveInput, output: moveOutput },
   replayLocalMutation: {

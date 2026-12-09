@@ -103,23 +103,6 @@ export class FilesystemVault {
     return this.files.projectMoveTree(root, signal);
   }
 
-  async projectMoveSavedRevision(vaultId: string, revision: number, path: string, operationId: string,
-    tree: Awaited<ReturnType<LocalNotes['projectMoveTree']>>, subjectPath: string, affected = false) {
-    return this.ledger.run(async () => {
-      const row = this.ledger.get(operationId)?.row;
-      const subject = tree.rows.find(entry => entry.path === subjectPath);
-      if (row?.kind !== 'save' || row.outcome !== 'saved_locally_pending_sync' || row.mirrorId !== vaultId ||
-          row.path !== path || (row.physicalPath ?? path).normalize('NFC') !== path || !row.previousIdentity ||
-          row.hash !== subject?.hash || subject.saveVersion !== [row.inode.dev, row.inode.ino, row.birthtime].join(':'))
-        throw new VaultError('conflict');
-      const root = await this.directory(vaultId, revision);
-      if (!identity(row.root, await this.files.rootIdentity(root))) throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
-      const { dev, ino, birthtime } = row.previousIdentity;
-      const predecessor = [dev, ino, birthtime].join(':');
-      return affected ? digest(predecessor) : tree.revisionAfterSave({ path: subjectPath, hash: row.hash, identity: predecessor });
-    });
-  }
-
   async movePath(input: PathMove, revision: number, run: (before: () => Promise<void>) => Promise<unknown>, signal?: AbortSignal,
     checkedTree?: () => Promise<string>): Promise<PathMoveReceipt> {
     const { vaultId, path, destination, operationId, expectedHash, expectedTree, kind } = input;
