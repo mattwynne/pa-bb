@@ -1676,38 +1676,40 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
       return result ?? await changes.check(input, signal);
     } finally { if (input.finishLinks) invalidate(); }
   });
-  changeTool(changeNames[3], deferToolInput, 'Explicitly defer one project to a local calendar date (YYYY-MM-DD). In a GTD-owned catalog use the stable ID and source, and reuse any supplied requestId for the same save. This saves the date in GTD. For an Obsidian-owned project use its exact landing-note ID. After uncertainty, inspect the returned operation IDs and retry only the same request.', async (input, signal) => {
+  const deferParameters = deferToolInput.superRefine(({ id }, context) => {
+    if (standalone?.scope()) return;
+    const checked = deferInput.shape.id.safeParse(id);
+    if (!checked.success) for (const issue of checked.error.issues) context.addIssue({ ...issue, path: ['id'] });
+  });
+  changeTool(changeNames[3], deferParameters, 'Explicitly defer one project to a local calendar date (YYYY-MM-DD). In a GTD-owned catalog use the stable ID and source, and reuse any supplied requestId for the same save. This saves the date in GTD. For an Obsidian-owned project use its exact landing-note ID. After uncertainty, inspect the returned operation IDs and retry only the same request.', async (input, signal) => {
     invalidate();
     try {
       signal.throwIfAborted();
       const local = standalone?.scope();
-      if (local) return standalone!.defer({ ...input, source: input.source ?? local.source });
-      const legacy = deferInput.parse({ id: input.id, deferUntil: input.deferUntil });
+      if (local) return standalone!.defer({ ...input, source: input.source ?? local.source }, (planId, row) => {
+        const binding = production!.localRow({ kind: 'project', source: local.source, id: row.project.id });
+        // Bound plans retain their ownership fence and settle through delivery.
+        if (binding && !binding.move) return changes.retireUndispatchedStatus(planId, local.source, row.path);
+      });
       const source = (await settings.get()).vaultId?.split('/')[0];
       if (input.source !== undefined && input.source !== source) return { state: 'blocked' };
       const owned = source && await ownedProject(source, input.id);
-      if (!owned) return await changes.defer(legacy, signal);
+      if (!owned) return await changes.defer({ id: input.id, deferUntil: input.deferUntil }, signal);
       const result = await owned.updateProject(input.id, { kind: 'defer', date: input.deferUntil }, signal);
       return { ...result, state: result.state === 'applied' ? 'deferred' : result.state,
         deferUntil: input.deferUntil, dateVerified: result.state === 'applied' };
     }
     finally { invalidate(); }
   });
-  changeTool(changeNames[4], changeInput, 'Apply one requested project change directly. Use its exact source and ID. Use name to rename. In a GTD-owned catalog use status done or active, or gtd_defer_project to set a deferral date. Reuse any supplied requestId for the same local save. For an Obsidian-owned project you can also set areaPaths to the complete list of exact Area paths ([] clears), areaPath to one exact Area, or status to a status folder.', async (input, signal) => {
+  changeTool(changeNames[4], changeInput, 'Apply one requested project change directly. Use its exact source and ID. In a GTD-owned catalog use name to rename, status done or active, or gtd_defer_project to set a deferral date. Reuse any supplied requestId for the same local save. For an Obsidian-owned project set areaPaths to the complete list of exact Area paths ([] clears), areaPath to one exact Area, or status to a status folder.', async (input, signal) => {
     if (standalone?.scope()) {
       signal.throwIfAborted();
       if (input.name !== undefined) return standalone.rename({ ...input, name: input.name });
       if (input.status !== 'done' && input.status !== 'active') return { state: 'blocked' };
       return changeLocalStatus(input as typeof input & { status: LifecycleStatus }, signal);
     }
+    if (input.name !== undefined) return { state: 'blocked' };
     const owned = await ownedProject(input.source, input.id);
-    if (input.name !== undefined) {
-      if (!projectName.safeParse(input.name).success) return { state: 'blocked' };
-      try {
-        return owned ? await owned.updateProject(input.id, { kind: 'rename', title: input.name }, signal)
-          : await changes.applyFromPanel({ ...input, change: { kind: 'rename', name: input.name } }, signal);
-      } finally { invalidate(); }
-    }
     if (!owned) {
       try { return await changes.change(input, signal); }
       finally { invalidate(); }
@@ -2126,7 +2128,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: { select?: () => Pr
   const createProjectInAreaTool = 'gtd_create_project_in_area';
   bb.agents.registerTool({
     name: createProjectInAreaTool,
-    parameters: createLocalProjectInput.omit({ areaId: true }).extend({ id: reference.shape.id, operationId: z.uuidv7().optional() }),
+    parameters: createLocalProjectInput.omit({ areaId: true }).extend({ id: reference.shape.id, operationId: z.uuidv7().optional() })
+      .superRefine(({ name }, context) => {
+        if (standalone?.scope()) return;
+        const checked = projectName.safeParse(name);
+        if (!checked.success) for (const issue of checked.error.issues) context.addIssue({ ...issue, path: ['name'] });
+      }),
     description: 'On request, create a project with the given name in one exact Area from GTD inventory. Use the Area source and ID. If local delivery is uncertain, check the same operation before trying again.',
     async execute(input, context) {
       const operationId = input.operationId ?? noteOperationId();

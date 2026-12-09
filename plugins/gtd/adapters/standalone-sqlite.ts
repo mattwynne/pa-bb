@@ -216,14 +216,19 @@ export function standaloneStore(db: Db) {
       return { state: 'renamed', id, projection: 'not_attempted' } as const;
     });
   }).immediate;
-  const defer = db.transaction((input: ProjectRef & { deferUntil: string; requestId?: string }) => {
+  const defer = db.transaction((input: ProjectRef & { deferUntil: string; requestId?: string },
+    retireUndispatched?: (planId: string, row: ProjectRecord) => string | undefined) => {
     const row = resolve(input);
     if (!row) return blocked;
     const id = row.project.id;
     return withRequest(input.requestId, ['defer', input.source, id, input.deferUntil], () => {
       updateProject(row, { kind: 'defer', date: input.deferUntil });
-      const work = deliveryFor(id);
-      if (work && (!work.planId || moveEvidence(work.planId)?.state === 'move_not_verified'))
+      const planId = deliveryFor(id)?.planId;
+      if (planId && !moveEvidence(planId)) {
+        const destination = retireUndispatched?.(planId, row);
+        if (destination) recordMoveOutcome(row, planId, destination, false);
+      }
+      if (!planId || moveEvidence(planId)?.state === 'move_not_verified')
         db.prepare('DELETE FROM gtd_standalone_delivery WHERE project_id = ?').run(id);
       return { state: 'deferred', id, deferUntil: input.deferUntil, dateVerified: true, projection: 'not_attempted' } as const;
     });

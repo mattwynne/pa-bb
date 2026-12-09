@@ -745,6 +745,7 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
       planId: input.planId, expectedHash: plan.expectedHash, folderOperation: plan.folderOperation, generation: plan.ownedGeneration },
     signal, start, generation => {
       const { plan: original } = storedPlan(input.planId, recovering);
+      if (original.standalone && original.settled) refuse('This Project move is already settled.');
       if (original.noteAttempted || original.folderAttempted) refuse('Inspect the earlier move before binding TODO ownership.');
       original.ownedGeneration = generation;
       recordPlan(input.planId, original);
