@@ -10,13 +10,6 @@ type Row = {
   dependency: string | null; waiting_for_move: string | null; state: State; prepared: string | null; reason: MutationResult | null;
 };
 
-export function unsettledAdmissions(db: ReturnType<BbPluginApi['storage']['database']>,
-  schema: 'main' | 'gtd_recovery_copy' = 'main', cohortScope: string | null = null) {
-  return !!db.prepare(`SELECT 1 FROM ${schema}.gtd_mutations
-    WHERE state != 'applied' AND (state = 'pending' OR prepared IS NOT NULL)
-      AND (? IS NULL OR scope != ? OR prepared IS NOT NULL) LIMIT 1`).get(cohortScope, cohortScope);
-}
-
 export function mutations(bb: BbPluginApi, run: (command: Command, scope: string, caller: string,
   prepared: string | null, remember: (change: string) => void, signal: AbortSignal, waitingForMove: string | null) => Promise<MutationResult>) {
   const db = bb.storage.database();

@@ -148,7 +148,7 @@ export function safeChangeError(e: unknown) {
     : 'Evidence unavailable or changed. Inspect the plan, note and receipts before any further write.';
 }
 export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config & { automaticReactivation?: boolean }>,
-  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji, cohortFence?: (source: string, id: string) => boolean,
+  reactivationClock = Date.now, chooseEmoji = chooseProjectEmoji,
   production?: Pick<ReturnType<typeof projectActionOwnership>, 'reviewMove' | 'runMove' | 'moveFence' | 'fence'>,
   catalog?: { ownsProject(source: string, path: string): boolean }) {
   const db = bb.storage.database();
@@ -265,7 +265,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     if (input.source !== s.source) refuse('Wrong project source.');
     if (catalog?.ownsProject(input.source, input.id))
       refuse('This Project uses GTD status. Use the Project status command.');
-    if (cohortFence?.(input.source, input.id)) refuse('The disposable cohort owns this project note.');
     if (production?.moveFence(input.source, input.id)) refuse('Inspect the existing project move before starting another change.');
     const { e, rows } = observed ?? await inventory(s, signal);
     const item = rows.find((p) => p.id === input.id);
@@ -370,8 +369,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
     if ((catalog?.ownsProject(plan.source, plan.owner) ||
         plan.destination && catalog?.ownsProject(plan.source, plan.destination)))
       refuse('This pre-import plan is fenced for the GTD-owned Project.');
-    if (cohortFence?.(plan.source, plan.owner) || plan.destination && cohortFence?.(plan.source, plan.destination))
-      refuse('The disposable cohort fences this plan. Inspect its original Obsidian receipts.');
     const pending = !plan.settled && (plan.ownedGeneration || row.move_op || row.attempted !== '[]' || plan.noteAttempted || plan.folderAttempted || !plan.direct);
     if (!recovering && !pending && row.created < Date.now() - planLifetime)
       return refuse('Plan expired. Inspect the original operation receipt.');
@@ -854,7 +851,6 @@ export function projectChanges(bb: BbPluginApi, settings: () => Promise<Config &
   }
   async function defer(input: z.infer<typeof deferInput>, signal: AbortSignal) {
     const s = await scope();
-    if (cohortFence?.(s.source, input.id)) refuse('The disposable cohort owns this project note.');
     const key = JSON.stringify([s.config.vaultId, s.config.projectsFolder]);
     if (deferring.has(key)) refuse('A deferral is in progress in this Projects folder. Wait for its result before retrying.');
     deferring.add(key);

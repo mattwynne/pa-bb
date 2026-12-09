@@ -22,7 +22,7 @@ const receiptLookup = z.strictObject({
   receipt: receipt.nullable(), coverage: z.enum(['available', 'unavailable', 'no_connected_vault']),
 });
 
-export function actionSaveEvidence(bb: BbPluginApi, cohort?: (id: string) =>
+export function actionSaveEvidence(bb: BbPluginApi, ownedRequest?: (id: string) =>
   { state: 'local' | 'applied' | 'unchanged' | 'pending' | 'needs_attention'; saveId: string | null } | undefined) {
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS action_save_evidence (
@@ -51,7 +51,7 @@ export function actionSaveEvidence(bb: BbPluginApi, cohort?: (id: string) =>
     if (safe) bb.log.warn(`GTD actions_write ${safe} stage=${stage} operationId=${operationId}`);
   };
   const inspect = async (operationId: string, signal: AbortSignal) => {
-    const owned = cohort?.(operationId);
+    const owned = ownedRequest?.(operationId);
     if (owned) return {
       operationId, domainCommit: 'committed', localSaveOperationId: owned.saveId,
       status: owned.state === 'local' ? 'saved_in_gtd' : owned.state === 'applied' ? 'confirmed_local_save' : owned.state === 'unchanged' ? 'unchanged' : 'unresolved',

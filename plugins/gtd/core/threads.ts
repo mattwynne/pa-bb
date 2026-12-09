@@ -15,11 +15,11 @@ type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
 export class ActionChangedError extends Error {}
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>,
   askActionThreadTitle?: typeof askGtdHelper,
-  cohort?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string; status?: 'active' | 'deferred' | 'someday' | 'done' } | undefined>) {
+  catalogProject?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string; status?: 'active' | 'deferred' | 'someday' | 'done' } | undefined>) {
   const db = bb.storage.database();
   db.exec('CREATE TABLE IF NOT EXISTS thread_requests (id TEXT PRIMARY KEY, reference TEXT NOT NULL, thread_id TEXT)');
   const resolve = async (ref: ProjectReference, signal: AbortSignal, activeOnly = false) => {
-    const bound = await cohort?.({ ...ref, kind: 'project' }, signal);
+    const bound = await catalogProject?.({ ...ref, kind: 'project' }, signal);
     if (bound) {
       const status = bound.status ?? 'active';
       if (activeOnly && status !== 'active') throw new Error('Project is no longer active.');
@@ -34,7 +34,7 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
     return project;
   };
   const resolveArea = async (ref: ProjectReference, signal: AbortSignal) => {
-    const bound = await cohort?.({ ...ref, kind: 'area' }, signal);
+    const bound = await catalogProject?.({ ...ref, kind: 'area' }, signal);
     if (bound) return bound;
     const { backend, key } = await selectAreas();
     const snapshot = areaSnapshotSchema.parse(await backend.readAreas(signal));
@@ -71,7 +71,7 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
         const ref = { source: input.source, id: input.id };
         const encoded = JSON.stringify(action ? { ...ref, kind, line: action.line, version: action.version }
           : review ? { ...ref, kind, purpose } : kind === 'project' ? ref : { ...ref, kind });
-        const stableId = (await cohort?.({ ...ref, kind }, signal))?.stableId;
+        const stableId = (await catalogProject?.({ ...ref, kind }, signal))?.stableId;
         const prior = db.prepare('SELECT reference, thread_id FROM thread_requests WHERE id = ?').get(input.requestId) as { reference: string; thread_id: string | null } | undefined;
         if (prior) {
           if (prior.reference !== encoded) throw new Error('The request belongs to a different reference.');
