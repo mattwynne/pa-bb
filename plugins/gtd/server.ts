@@ -45,6 +45,8 @@ import { threadSuggestions, type ProposeThreadLink } from './core/thread-suggest
 import { areaListInput, areaPageSchema } from './core/model.ts';
 import type { AreaBackendSelection, AreaPage } from './core/model.ts';
 import { Projects, compareProjects } from './core/projects.ts';
+import { checks, recording } from './application/checks.ts';
+import { sqliteCheckStore } from './adapters/check-sqlite.ts';
 import { errorCodes, GtdError, listInput, pageSchema, safeError, statuses } from './core/model.ts';
 import type { BackendSelection, ProjectPage } from './core/model.ts';
 
@@ -86,6 +88,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
   askActionThreadTitle?: typeof askGtdHelper }, reactivationClock = Date.now) {
   const db = bb.storage.database();
+  // When each scheduled job last ran, for `catalog status` and the in-step view.
+  const jobs = checks(sqliteCheckStore(db), reactivationClock);
   let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
   try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
   // Keep the saved select value available during a discovery outage.
@@ -151,13 +155,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const areasReady = () => !!catalog.scope() && areaCatalog.imported();
   /** The Area a reference names, by its ID or by a path it has had. */
   const localArea = (ref: z.infer<typeof reference>) => ref.source === catalog.scope()?.source ? areaCatalog.resolve(ref.id) : undefined;
-  /** The Area's note, for the content that stays in Obsidian, such as correspondence. */
-  const areaNote = <T extends z.infer<typeof reference>>(ref: T): T => {
-    if (!areasReady()) throw importWaiting();
-    const record = localArea(ref);
-    if (!record) throw new GtdError('invalid_source');
-    return { ...ref, id: record.path };
-  };
   // GTD's People and roles, imported once after the Areas. Until then GTD shows no roles and refuses role changes.
   const peopleCatalog = sqlitePeopleStore(db);
   const peopleReady = () => areasReady() && peopleCatalog.imported();
@@ -221,7 +218,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   };
   const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
     createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
-  registerFlow(bb, async () => {
+  registerFlow(recording(bb, jobs, { 'flow-history': 'history' }), async () => {
     try {
       const selection = await configured('projectsFolder', true);
       return { scope: flowScope(selection.config), backend: {
@@ -704,12 +701,6 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       return { content: [{ type: 'text', text: JSON.stringify(saveStandard(input)) }] };
     },
   });
-  /** The note that stores a Project's Obsidian-backed content. A catalog Project's stable ID resolves to its current note. */
-  const notePath = async (target: ActionTarget, signal: AbortSignal) => {
-    if (target.kind === 'area') return areaNote(target).id;
-    if (!catalog.scope()) throw importWaiting();
-    return production.projectionPath(target, signal);
-  };
   const relationshipToolNames = ['gtd_list_relationships', 'gtd_update_relationships'] as const;
   const relationshipReadError = 'Could not load relationships. Try again shortly.';
   /** The Project or Area a relationships target names, by ID or by a path it has had. A folder Area has no roles. */
@@ -873,7 +864,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (addition?.command.kind !== 'add_action') return;
     return { target: addition.command.target, text: withActionContexts(addition.command.text, '', addition.command.contexts) };
   }
-  const mutationQueue: ReturnType<typeof mutations> = mutations(bb, (command, scope, caller, prepared, signal) =>
+  const mutationQueue: ReturnType<typeof mutations> = mutations(recording(bb, jobs, { 'deliver-mutations': 'plugin_requests' }), (command, scope, caller, prepared, signal) =>
     withWrite(async () => {
       const actionTarget = command.kind === 'add_action' ? command.target
         : command.kind === 'change_action' ? commandAction(caller, command.action)?.target : undefined;
@@ -1098,7 +1089,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       .finally(() => { reactivation = undefined; });
     return reactivation;
   };
-  bb.background.schedule('project-reactivation', '* * * * *', async () => { await tickReactivation(); });
+  bb.background.schedule('project-reactivation', '* * * * *', () => jobs.run('reactivation', async () => { await tickReactivation(); }));
   bb.background.service('project-reactivation-startup', { async start(signal) {
     if (!signal.aborted) void tickReactivation(true);
   } });
@@ -1721,7 +1712,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (projecting) return projecting;
     projectAgain = false;
     let more = false;
-    projecting = withWrite(async () => {
+    projecting = withWrite(async () => void await jobs.run('projection', async () => {
       // Before the Area import, a Project's Area references are still paths.
       const areas = areaCatalog.imported() ? areaCatalog : undefined;
       const project = obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
@@ -1746,10 +1737,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       const pass = await projectionPass(catalog, project, signal, 32, areas, roles, standardMarks, conversationsReady()
         ? { pending: conversationCatalog.pending, delivered: conversations.delivered, held: conversations.held } : undefined);
       more = pass.more;
-      if (!pass.projects && !pass.areas && !pass.roles && !pass.people && !pass.standards && !pass.conversations) return;
+      const covered = pass.projects + pass.areas + pass.roles + pass.people + pass.standards + pass.conversations;
+      if (!covered) return { covered, result: 'complete' };
       bb.log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} people=${pass.people} standards=${pass.standards} conversations=${pass.conversations} ` +
         `vault_changes=${pass.changed} failed=${pass.failed}${pass.reasons.length ? ' reasons=' + pass.reasons.join(',') : ''}`);
-    }).finally(() => {
+      return { covered, result: pass.failed ? 'held' : 'complete' };
+    })).finally(() => {
       projecting = undefined;
       if (projectAgain || more) wakeProjection();
     });
@@ -1784,19 +1777,25 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     // Every pass reads the notes of Areas GTD has not read yet; every note's version is checked every PROFILE_CHECK_MS.
     const due = Date.now() - standardsCheckedAt >= PROFILE_CHECK_MS;
     const notes = due ? standardNotes() : standards.unread(standardNotes());
-    if (!notes.length) return;
-    try {
-      const started = performance.now();
-      const { takenIn, unread, held, cleared } = await standards.refresh(notes, standardSource(scope), signal);
-      if (due) standardsCheckedAt = Date.now();
-      // A Standard that starts or stops waiting is logged once; a check that finds nothing new is logged only after a start.
-      if (!standardsLogged || takenIn || unread || held || cleared) {
-        standardsLogged = true;
-        bb.log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${notes.length} taken_in=${takenIn} held=${held} ` +
-          `cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
+    // The version check every PROFILE_CHECK_MS is the job; a pass that only reads unread notes is not.
+    if (!notes.length) return due ? jobs.run('standards', () => 0) : undefined;
+    return due ? jobs.run('standards', readStandards) : readStandards();
+    async function readStandards() {
+      try {
+        const started = performance.now();
+        const { takenIn, unread, held, cleared } = await standards.refresh(notes, standardSource(scope), signal);
+        if (due) standardsCheckedAt = Date.now();
+        // A Standard that starts or stops waiting is logged once; a check that finds nothing new is logged only after a start.
+        if (!standardsLogged || takenIn || unread || held || cleared) {
+          standardsLogged = true;
+          bb.log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${notes.length} taken_in=${takenIn} held=${held} ` +
+            `cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
+        }
+        return { covered: notes.length, result: unread ? 'unread' : held ? 'held' : 'complete' };
+      } catch {
+        if (!signal.aborted) bb.log.warn('GTD standard_refresh unavailable');
+        return { covered: 0, result: 'unavailable' };
       }
-    } catch {
-      if (!signal.aborted) bb.log.warn('GTD standard_refresh unavailable');
     }
   }
   /** Each Project note's three conversation sections, read exactly through the Obsidian plugin. */
@@ -1814,9 +1813,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   async function refreshConversations(seen: { generation: string; version: string }[], auditMs: number, signal: AbortSignal) {
     const scope = catalog.scope();
     if (!scope || !conversationsReady()) return;
-    const notes = seen.flatMap(({ generation, version }) => {
-      const project = conversationCatalog.byGeneration(generation);
-      return project?.path ? [{ id: project.id, path: project.path, version }] : [];
+    return jobs.run('conversations', async () => {
+      const notes = seen.flatMap(({ generation, version }) => {
+        const project = conversationCatalog.byGeneration(generation);
+        return project?.path ? [{ id: project.id, path: project.path, version }] : [];
     });
     try {
       const started = performance.now();
@@ -1827,40 +1827,53 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         bb.log[unread || held ? 'warn' : 'info'](`GTD conversation_refresh notes=${notes.length} audit_ms=${Math.round(auditMs)} ` +
           `taken_in=${takenIn} held=${held} cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
       }
+      return { covered: notes.length, result: unread ? 'unread' : held ? 'held' : 'complete' };
     } catch {
       if (!signal.aborted) bb.log.warn('GTD conversation_refresh unavailable');
+      return { covered: 0, result: 'unavailable' };
     }
+    });
   }
   /** One listing of the Contexts and Areas folders into GTD's copies. An incomplete listing changes nothing. */
-  async function refreshListings(signal: AbortSignal) {
+  const refreshListings = (signal: AbortSignal) => jobs.run('listings', async () => {
     try {
       const { config } = await configured('areasFolder');
       const changed = await listings.refresh(new ObsidianBackend(projectionSdk, scopeFor(config)), signal);
       if (changed.contexts || changed.targets) bb.log.info(`GTD listing_refresh contexts=${changed.contexts} area_targets=${changed.targets}`);
+      const { contexts, areaTargets } = listings.counts();
+      return { covered: (contexts ?? 0) + (areaTargets ?? 0), result: 'complete' };
     } catch {
       if (!signal.aborted) bb.log.warn('GTD listing_refresh unavailable');
+      return { covered: 0, result: 'unavailable' };
     }
-  }
+  });
   /**
    * Bring GTD's People up to date with a complete People folder listing, copy anyone who has no copy yet, and every
    * PROFILE_CHECK_MS re-read each note whose version changed. Obsidian being unavailable changes nothing.
    */
-  async function refreshPeople(scope: { source: string; root: string }, signal: AbortSignal) {
+  const refreshPeople = (scope: { source: string; root: string }, signal: AbortSignal) => jobs.run('people_follow', async () => {
     try {
       const { config } = await configured('projectsFolder');
       // The setting names the vault and its folder together; the catalog's scope keeps them apart.
       const selected = scopeFor(config);
-      if (selected.vaultId !== scope.source || selected.root !== scope.root) return;
+      if (selected.vaultId !== scope.source || selected.root !== scope.root) return { covered: 0, result: 'other_scope' };
       const source = new ObsidianBackend(projectionSdk, selected);
-      if (!peopleCatalog.filled()) return void await profiles.follow(source, signal);
+      const people = () => peopleCatalog.counts().people;
+      if (!peopleCatalog.filled()) return { covered: people(), result: await profiles.follow(source, signal) ? 'complete' : 'incomplete' };
       const check = Date.now() - profilesCheckedAt >= PROFILE_CHECK_MS;
-      const { complete, copied, unread } = await profiles.refresh(source, signal, check);
-      if (check && complete && !unread) profilesCheckedAt = Date.now();
-      if (copied || unread) bb.log[unread ? 'warn' : 'info'](`GTD people_refresh copied=${copied} unread=${unread}`);
+      const refresh = async () => {
+        const { complete, copied, unread } = await profiles.refresh(source, signal, check);
+        if (check && complete && !unread) profilesCheckedAt = Date.now();
+        if (copied || unread) bb.log[unread ? 'warn' : 'info'](`GTD people_refresh copied=${copied} unread=${unread}`);
+        return { covered: people(), result: !complete ? 'incomplete' : unread ? 'unread' : 'complete' };
+      };
+      // The version check every PROFILE_CHECK_MS is recorded as its own job.
+      return check ? await jobs.run('people_versions', refresh) : await refresh();
     } catch {
       if (!signal.aborted) bb.log.warn('GTD people_follow unavailable');
+      return { covered: 0, result: 'unavailable' };
     }
-  }
+  });
   // The first start of this version imports the Project catalog once.
   const checkCatalog = (signal: AbortSignal, dryRun = false) => production.importCatalog(async readSignal => {
     const { config } = await configured('projectsFolder', true);
@@ -2052,37 +2065,45 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       })
       .finally(() => { if (catalog.scope()) wakeProjection(); });
   } });
+  /** Which of GTD's six first imports have finished. */
+  const importsDone = () => [!!catalog.scope(), conversationCatalog.imported(), areaCatalog.imported(), areaCatalog.standardsImported(),
+    peopleCatalog.imported(), peopleCatalog.filled()].filter(Boolean).length;
   bb.background.schedule('production-action-delivery', '* * * * *', async () => {
-    // Obsidian can start after GTD. Until the import succeeds, try again, except while Projects need attention.
-    if (!catalog.scope() && catalogImport.state === 'waiting' && catalogImport.reason !== 'projects')
-      await importCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => undefined);
-    // A conversation import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix
-    // is tried again every PROFILE_CHECK_MS.
-    if (catalog.scope() && !conversationCatalog.imported() && conversationImport.state !== 'running' &&
-        (conversationImport.reason !== 'correspondence' || Date.now() - conversationsCheckedAt >= PROFILE_CHECK_MS))
-      await importConversations(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
-    // Areas that need attention wait for the next start; any other reason is tried again.
-    if (catalog.scope() && !areaCatalog.imported() && areaImport.state !== 'running' && areaImport.reason !== 'areas')
-      await importAreaCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => {
-        areaImport = { state: 'waiting', reason: 'unavailable' };
-      });
-    // A Standard import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix is
-    // tried again every PROFILE_CHECK_MS.
-    if (areasReady() && !areaCatalog.standardsImported() && standardImport.state !== 'running' &&
-        (standardImport.reason !== 'standards' || Date.now() - standardsCheckedAt >= PROFILE_CHECK_MS))
-      await importStandards(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
-    // People that need attention wait for the next start too.
-    if (areasReady() && !peopleCatalog.imported() && peopleImport.state !== 'running' && peopleImport.reason !== 'people')
-      await importPeopleCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
-    // A profile copy that waits is tried again each pass: a note that could not be read may read now.
-    if (peopleReady() && !peopleCatalog.filled() && profileFill.state !== 'running')
-      await fillProfiles(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+    // The imports are a job until all six have finished.
+    if (importsDone() < 6) await jobs.run('imports', async () => {
+      // Obsidian can start after GTD. Until the import succeeds, try again, except while Projects need attention.
+      if (!catalog.scope() && catalogImport.state === 'waiting' && catalogImport.reason !== 'projects')
+        await importCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => undefined);
+      // A conversation import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix
+      // is tried again every PROFILE_CHECK_MS.
+      if (catalog.scope() && !conversationCatalog.imported() && conversationImport.state !== 'running' &&
+          (conversationImport.reason !== 'correspondence' || Date.now() - conversationsCheckedAt >= PROFILE_CHECK_MS))
+        await importConversations(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+      // Areas that need attention wait for the next start; any other reason is tried again.
+      if (catalog.scope() && !areaCatalog.imported() && areaImport.state !== 'running' && areaImport.reason !== 'areas')
+        await importAreaCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => {
+          areaImport = { state: 'waiting', reason: 'unavailable' };
+        });
+      // A Standard import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix is
+      // tried again every PROFILE_CHECK_MS.
+      if (areasReady() && !areaCatalog.standardsImported() && standardImport.state !== 'running' &&
+          (standardImport.reason !== 'standards' || Date.now() - standardsCheckedAt >= PROFILE_CHECK_MS))
+        await importStandards(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+      // People that need attention wait for the next start too.
+      if (areasReady() && !peopleCatalog.imported() && peopleImport.state !== 'running' && peopleImport.reason !== 'people')
+        await importPeopleCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+      // A profile copy that waits is tried again each pass: a note that could not be read may read now.
+      if (peopleReady() && !peopleCatalog.filled() && profileFill.state !== 'running')
+        await fillProfiles(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+      return { covered: importsDone(), result: importsDone() < 6 ? 'waiting' : 'complete' };
+    });
     const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)]);
     await refreshListings(signal);
     await withWrite(async () => {
       await runProjection(signal);
       const started = performance.now();
-      const seen = await production.syncScheduledPage(signal);
+      let seen: Awaited<ReturnType<typeof production.syncScheduledPage>> = [];
+      await jobs.run('todo_audit', async () => (seen = await production.syncScheduledPage(signal)).length);
       await refreshConversations(seen, performance.now() - started, signal);
     });
   });
@@ -2092,7 +2113,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         const imported = !!catalog.scope();
         const areas = areaCatalog.imported();
         return { exitCode: 0, stdout: JSON.stringify({ ...catalogImport, state: imported ? 'imported' : catalogImport.state,
-          ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
+          checks: jobs.status(importsDone() === 6), ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
             notUpdated: catalog.failures(), conversations: conversationsReady() ? { state: 'imported', ...conversationCatalog.counts(),
               notUpdated: conversationCatalog.failures() } : conversationImport }),
           areas: areas ? { ...areaImport, state: 'imported', areas: areaCatalog.listed().length,
