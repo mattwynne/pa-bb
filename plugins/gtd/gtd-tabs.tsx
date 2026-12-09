@@ -1,37 +1,38 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import { actionsIndex, areasIndex, historyIndex, inStepIndex, peopleIndex } from './app-routes.ts';
-import type { rpcContract } from './contract.ts';
+import type { z } from 'zod';
+import type { inStepView, rpcContract } from './contract.ts';
 import { PanelLink } from './panel-link.tsx';
 
 const views = [[areasIndex, 'Areas'], [actionsIndex, 'Actions'], [peopleIndex, 'People'], [historyIndex, 'History'],
   [inStepIndex, 'Obsidian']] as const;
 
-/** How many things in the Obsidian view need a look, read every minute; nothing when all agree or it cannot be read. */
-function useAttention(enabled: boolean) {
+/** The Obsidian view, read every minute while the page is visible and again when `revision` changes. */
+export function useInStep(enabled = true, revision = 0) {
   const rpc = useRpc<typeof rpcContract>();
   const client = useRef(rpc);
   client.current = rpc;
-  const [attention, setAttention] = useState(0);
+  const [view, setView] = useState<z.output<typeof inStepView> | 'error'>();
   useEffect(() => {
     if (!enabled) return;
     let current = true;
     const load = () => {
-      if (document.hidden) return;
-      void Promise.resolve().then(() => client.current.call('readInStep', {}))
-        .then(view => { if (current) setAttention(view.attention); }).catch(() => undefined);
+      if (!document.hidden) void Promise.resolve().then(() => client.current.call('readInStep', {}))
+        .then(value => { if (current) setView(value); }, () => { if (current) setView('error'); });
     };
     load();
     const timer = window.setInterval(load, 60_000);
     document.addEventListener('visibilitychange', load);
     return () => { current = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', load); };
-  }, [enabled]);
-  return attention;
+  }, [enabled, revision]);
+  return view;
 }
 
 export function GtdTabs({ active, attention }: { active: 'areas' | 'actions' | 'people' | 'history' | 'obsidian'; attention?: number }) {
-  const read = useAttention(attention === undefined);
-  const count = attention ?? read;
+  const read = useInStep(attention === undefined);
+  // Nothing when all agree or the view cannot be read.
+  const count = attention ?? (typeof read === 'object' ? read.attention : 0);
   return <nav className="gtd-view-tabs" aria-label="GTD views">
     {views.map(([destination, label]) => <PanelLink key={label} destination={destination}
       aria-current={active === destination.panel ? 'page' : undefined}>{label}

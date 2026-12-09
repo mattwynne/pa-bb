@@ -1,9 +1,8 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useRpc } from '@get-bb/plugin-sdk/app';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
-import type { inStepView, rpcContract } from './contract.ts';
+import type { inStepView } from './contract.ts';
 import { hrefDestination } from './app-routes.ts';
-import { GtdTabs } from './gtd-tabs.tsx';
+import { GtdTabs, useInStep } from './gtd-tabs.tsx';
 import { PanelLink } from './panel-link.tsx';
 
 type View = z.output<typeof inStepView>;
@@ -22,24 +21,9 @@ function PageLink({ href, children }: { href: string; children: React.ReactNode 
 /** Whether GTD and Obsidian agree, read every minute from GTD's own records. It has no controls besides Refresh. */
 export function InStepPanel() {
   const heading = useRef<HTMLHeadingElement>(null);
-  const rpc = useRpc<typeof rpcContract>();
-  const client = useRef(rpc);
-  client.current = rpc;
   const [revision, setRevision] = useState(0);
-  const [view, setView] = useState<View | 'error'>();
+  const view = useInStep(true, revision);
   useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }); }, []);
-  useEffect(() => {
-    let current = true;
-    const load = () => {
-      if (document.hidden) return;
-      client.current.call('readInStep', {}).then(value => { if (current) setView(value); }, () => { if (current) setView('error'); });
-    };
-    load();
-    const timer = window.setInterval(load, 60_000);
-    document.addEventListener('visibilitychange', load);
-    return () => { current = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', load); };
-  }, [revision]);
-
   const ready = view && view !== 'error' ? view : undefined;
   return <section className="gtd-nav" aria-label="GTD and Obsidian">
     <div className="gtd-content">
