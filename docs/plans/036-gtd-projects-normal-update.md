@@ -33,7 +33,8 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 
 ## Known gaps
 
-Left for a later slice:
+Left for a later slice. [037](037-gtd-areas-saved-in-gtd.md) closes the gaps on adding an Action to a just-created Project and on the waiting panel, ports the Inbox Zero iCloud sync rehearsal, and removes GTD's test-only paths.
+
 
 - A Project note created directly in Obsidian after the import does not appear in GTD. Create Projects through GTD.
 - The panel does not yet show when Obsidian has not caught up with a Project. `gtd_list_projects` reports `obsidian: "not_updated"` and `gtd catalog status` gives counts.

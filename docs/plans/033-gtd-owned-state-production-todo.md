@@ -1,5 +1,7 @@
 # Plan 033 · Production TODO ownership for Projects and Areas
 
+> **Superseded for Areas by [037](037-gtd-areas-saved-in-gtd.md).** Areas have stable IDs and commit to SQLite; renaming an owned Area no longer needs a checked release, and checked activation and release (`ownership activate`, `release-preview`, `release`) are removed. The Project parts were superseded by [036](036-gtd-projects-normal-update.md). The text below is historical.
+
 ## Production rollout status
 
 The one-time migration of existing Project and Area TODOs is complete and deployed at `7017903189242bd1dd03a36f404abadfc7096a72`. Verification compared action lists before and after import and cold-opened a managed post-import inspection backup. The backup remained fenced. Candidates with unresolved move evidence stayed outside the import. The deployed revision passed 278 GTD tests, 27 UI tests and 19 native Inbox Zero sync checks.

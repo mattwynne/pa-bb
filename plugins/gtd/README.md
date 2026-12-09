@@ -22,25 +22,15 @@ The immediate status folders are `Active`, `Deferred`, `Someday`, `Done`, and `C
 
 Areas use immediate Markdown notes and folders. The filename without `.md`, or the folder name for a folder-only Area, supplies the display name. A note and folder with the same name form one Area whose ID is the note path. Empty and attachment-only folders remain eligible. Nested notes can be Area targets without appearing as separate Areas in the index. Project landing notes with invalid YAML make the project inventory partial.
 
-## Import existing Area TODOs
+## Areas saved in GTD
 
-Use the production TODO import for exact top-level Area landing notes with unique, existing `area-` or `area_` IDs. Area import requires an Obsidian plugin build that reports support for the checked Area ID exclusion. Before importing, verify the vault backup contains the notes and their IDs.
+GTD saves each Area in SQLite with a stable `area-<uuid>` ID, its title and, for a nested note, its parent. Area Actions share the Project Action store. On the first start after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. Each note path, including the `.md` form of a folder-only Area, remains an alias, so old links still open the Area. If any Area's TODO section cannot be read exactly, the whole Area import waits and retries. The panel and `bb gtd catalog check` name the category.
 
-```sh
-bb gtd ownership preview --area 'Areas/Workshop.md'
-bb gtd ownership activate --area 'Areas/Workshop.md' --revision '<reviewRevision>'
-bb gtd ownership status --area 'Areas/Workshop.md'
-```
-
-Repeat `--area` for up to 16 exact paths and pass one matching `--revision` per selected path, in the same order. Check each result in a batch. Import leaves the notes intact and records their TODOs in GTD. From then on, edit those TODOs in GTD. Obsidian shows the projected section after a checked local save. An independent change to the Obsidian TODO section holds projection. Use `bb gtd ownership sync --area <path>` to check identity and delivery.
-
-An imported Area must keep its landing-note path while GTD owns its TODOs. GTD refuses an owned Area rename before dispatch, including its companion folder. Area Standard, relationships, project assignments, and folder-only and nested Area targets continue through their ordinary paths. Area import supports action add, edit, delete, and undo completion. The existing action-to-project conversion workflow requires an unowned TODO. Keep an Area-capable GTD build on a database with imported Areas.
-
-Use `bb gtd ownership release-preview --area 'Areas/Workshop.md'` and `bb gtd ownership release --area 'Areas/Workshop.md' --revision '<reviewRevision>'` for a deliberate return to ordinary note-backed TODO editing. Release requires settled writes and exact agreement between the GTD checkpoint and the note. It retains the archived action generation and request history. The ordinary Area rename can run after release. A later import creates a new action generation.
+Obsidian is a one-way view of Areas, as it is of Projects. GTD never creates an Area note; one that has gone keeps its Actions and reports `note_missing`. A folder-only Area has no note, so Obsidian does not show its Actions. `bb gtd ownership status --area <path>` and `bb gtd ownership sync --area <path>` report and reconcile an Area's TODO delivery.
 
 ## Move one project or change its Areas
 
-Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of exact Area paths in `areaPaths`. Use an empty list to clear the assignments. `bb gtd area-targets --json` lists one level of Area note and folder paths. Pass `--folder` to descend and `--offset` for the next page.
+Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of Area IDs in `areaPaths`. A known Area path also works. A nested note GTD does not yet know becomes a child Area. Use an empty list to clear the assignments. `bb gtd area-targets --json` lists one level of Area note and folder paths. Pass `--folder` to descend and `--offset` for the next page.
 
 GTD saves the change at once and the project keeps its ID. Obsidian then catches up: GTD moves the landing note and any same-name support folder to the selected status folder, or updates its `area` property. Reuse a `requestId` to repeat a request safely. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 
@@ -160,21 +150,9 @@ Each project row shows a **New thread** button. It creates a conversation in BB'
 
 Creation uses a durable request receipt and a synchronous uniqueness claim before spawning. Replaying a completed request returns the same thread; pending/uncertain requests are not retried. The UI blocks repeated activation while pending and retains an uncertain request across browser reload in session storage. Inspect threads before explicitly starting another request after an uncertain outcome.
 
-### Rename a path-based Area
+### Rename an Area
 
-For an explicitly requested rename, pass the exact source and top-level Markdown Area ID from `gtd_list_areas` to `gtd_rename_area`, with the new filename including `.md`. For example, `{ "source": "vault-id", "id": "Areas/Club.md", "newFilename": "Community Club.md" }` renames the note in place. Use the full returned path ID when the selected vault has a root prefix. The tool refuses folder-only Areas, path changes, and occupied destinations.
-
-GTD uses Obsidian's Desktop move and receipt APIs for the note and its exact same-stem support folder. Obsidian handles its supported note links. GTD checks the existing project `area` declarations, keeps links already repaired by Desktop, and saves unresolved path declarations against the observed note version. Assignments to nested targets follow the supporting tree. GTD also relinks the captured active and archived direct Area conversations. `renamed` confirms the move receipts, captured assignments and direct thread references at verification time. The new path is the current Area ID. Other saved URLs or bookmarks may still use the previous path. Local verification gives no cloud or device delivery guarantee.
-
-- `refused` means the note move did not proceed. Check the reported stage and any returned receipt before making a fresh request.
-- `unconfirmed` means the note move was entered and GTD lacks confirmation. Inspect the original Obsidian receipt. Repeat the exact original arguments to check progress.
-- `partial` means GTD confirmed the note move and still needs to verify or finish a later step. Check the reported stage, move operation IDs and current references. A pending assignment includes its project path and save operation ID. Repeat the exact original arguments, including the old path. GTD checks attempted moves by receipt and can start an unentered step. A definitively refused folder move or property save can receive a fresh operation after new checks.
-
-Repeating a completed request reports its recorded outcome. `historical` means the completed rename no longer describes the current paths. If the user explicitly asks for another rename using the same pair, supply a fresh UUID as `requestId` and keep it on every retry. A different UUID cannot bypass an unfinished rename.
-
-After a lost reply, a move requires its original receipt. Assignment and thread updates can be confirmed by reading the intended reference back. Independent edits can require manual reconciliation. BB thread metadata has no conditional update API. GTD serializes its own writes to the affected thread during the metadata check and update, and verifies the resulting reference. Other clients do not share that lock.
-
-For project filename changes, use Obsidian and verify path-based references after the move.
+For an explicitly requested rename, pass the exact source and top-level Area ID from `gtd_list_areas` to `gtd_rename_area`, with the new filename including `.md`. For example, `{ "source": "vault-id", "id": "area-…", "newFilename": "Community Club.md" }`. GTD saves the new title at once (`applied`, or `unchanged` for the same name). The Area keeps its ID, Projects, Actions and linked threads. Obsidian then catches up: GTD moves the note and its same-name support folder, and updates the `area` links of the Projects filed in it. The tool refuses folder-only and nested Areas (`invalid`) and a name another top-level Area has (`exists`). Reuse the `requestId` to repeat a request safely.
 
 ## Bounds and diagnostics
 
