@@ -1,6 +1,6 @@
 # 038 — Save People and their roles in GTD
 
-**Status** · In delivery. Continues [037](037-gtd-areas-saved-in-gtd.md). The relationship parts of the GTD Obsidian adapter are replaced.
+**Status** · Delivered and running on local-path BB. Continues [037](037-gtd-areas-saved-in-gtd.md). The relationship parts of the GTD Obsidian adapter are replaced.
 
 ## Owner decisions
 
@@ -76,3 +76,5 @@ Non-test GTD source was 11,709 lines before this slice. After it, the count is 1
 ## Done
 
 The update is running in the owner's existing BB installation, after a backup of the GTD database and of the vault's Projects, Areas and People folders. A trial of the final build on fresh copies imports without waiting and writes nothing. Its first projection changes each People note by exactly one added `id` property, Projects and Areas files are unchanged, and a second pass changes nothing. The live check shows the same evidence against the backup, the same People count and roles per Project and Area, Project, Area and person pages showing the same people and roles, nothing awaiting Obsidian, and no held work. Record the running revision and the check in the iteration ledger.
+
+Live GTD runs `efba62e2`, after the slice 3 Area relationships fix `1d477edf`. Before the reload, a trial of the final build over fresh copies imported every Person and role, wrote nothing at import, and changed only each People note's `id` through the first projection and a second pass. The live import matched it: 148 People (79 with a contact reference) and 136 roles, 114 on Projects and 22 on Areas across 28 owners, the same roles per owner as before the update, nothing awaiting Obsidian and no held work. Five projection passes then wrote the People IDs with no failures. Against the backup, 147 People notes gained only the `id` line and one note without frontmatter gained a block holding only `id`; the other 380 files in the Projects, Areas and People folders were unchanged, and stayed unchanged by checksum through a scheduled pass. A Project page, an Area page and a person page showed the same rows in every section before and after, and the person page still shows its photo and bio. The five child Areas whose Relationships the old reader could not open now read.
