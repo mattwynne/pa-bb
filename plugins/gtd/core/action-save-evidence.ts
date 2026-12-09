@@ -6,9 +6,7 @@ import { errorCodes } from './model.ts';
 const id = z.uuid();
 export const actionSaveEvidenceTool = 'gtd_inspect_action_save';
 const stages = z.enum(['preparing', 'obsidian_request', 'obsidian_reply']);
-type Stage = z.infer<typeof stages>;
 const outcomes = z.enum(['saved_locally_pending_sync', 'not_saved', 'unchanged', 'uncertain']);
-type Outcome = z.infer<typeof outcomes>;
 const categories = z.enum([...errorCodes, 'changed', 'invalid_section', 'missing_action', 'nested_actions', 'busy',
   'not_saved', 'uncertain', 'unknown', 'reply_unavailable', 'receipt_mismatch', 'evidence_storage_unavailable']);
 const entry = z.object({ stage: stages, outcome: outcomes.nullable(), category: categories.nullable(), at: z.iso.datetime() });
@@ -28,28 +26,7 @@ export function actionSaveEvidence(bb: BbPluginApi, ownedRequest?: (id: string) 
   db.exec(`CREATE TABLE IF NOT EXISTS action_save_evidence (
     operation_id TEXT PRIMARY KEY, stage TEXT NOT NULL, outcome TEXT, category TEXT, at TEXT NOT NULL
   )`);
-  const storageWarning = (operationId: string) => bb.log.warn(`GTD actions_write evidence_storage_unavailable operationId=${operationId}`);
-  // Keep recent operation metadata only. This index owns neither saves nor their receipts.
-  const begin = (operationId: string) => {
-    try {
-      return db.transaction(() => {
-        const inserted = db.prepare(`INSERT OR IGNORE INTO action_save_evidence VALUES (?, 'preparing', NULL, NULL, ?)`)
-          .run(operationId, new Date().toISOString()).changes === 1;
-        db.exec(`DELETE FROM action_save_evidence WHERE rowid IN (
-          SELECT rowid FROM action_save_evidence ORDER BY rowid DESC LIMIT -1 OFFSET 2048
-        )`);
-        return inserted;
-      })();
-    } catch { storageWarning(operationId); return true; }
-  };
-  const record = (operationId: string, stage: Stage, outcome: Outcome | null, category?: string) => {
-    const safe = category ? categories.safeParse(category).data ?? 'unknown' : null;
-    try {
-      db.prepare('UPDATE action_save_evidence SET stage = ?, outcome = ?, category = ?, at = ? WHERE operation_id = ?')
-        .run(stage, outcome, safe, new Date().toISOString(), operationId);
-    } catch { storageWarning(operationId); }
-    if (safe) bb.log.warn(`GTD actions_write ${safe} stage=${stage} operationId=${operationId}`);
-  };
+  // Saves made before GTD kept Area Actions left this index. It is read, never written.
   const inspect = async (operationId: string, signal: AbortSignal) => {
     const owned = ownedRequest?.(operationId);
     if (owned) return {
@@ -101,5 +78,5 @@ export function actionSaveEvidence(bb: BbPluginApi, ownedRequest?: (id: string) 
     if (!parsed.success) throw new PluginCliError('Supply the exact operation UUID.', { code: 'invalid_input' });
     return { exitCode: 0, stdout: JSON.stringify(await inspect(parsed.data, context.signal ?? AbortSignal.timeout(10000))) };
   } });
-  return { begin, record, command };
+  return { command };
 }

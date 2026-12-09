@@ -15,10 +15,12 @@ import { ActionChangedError } from '../core/threads.ts';
 import type { ActionValues, BoundAction } from '../domain/action.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
-import { bindingId, productionActionRegistry, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
+import { bindingId, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
 import { pathKey } from '../core/path-key.ts';
 import { areaFromNote, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
+import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
+import type { AreaState } from '../application/areas.ts';
 import { ProjectionHold } from './project-obsidian.ts';
 import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
@@ -86,9 +88,6 @@ const overlap = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.
 function touches(ownerPath: string, path: string) {
   return [ownerPath, ownerPath.slice(0, -3)].some(value => overlap(pathKey(value), pathKey(path)));
 }
-function overlapsOwner(a: string, b: string) {
-  return touches(a, b) || touches(a, b.slice(0, -3));
-}
 function reason(error: unknown): HoldReason {
   if (error instanceof Hold) return error.reason;
   if (error instanceof TodoSectionError) return 'section';
@@ -107,7 +106,7 @@ function bindingOf(row: Registry): Binding {
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
   legacyEvidence: (binding: Binding) => LegacyEvidence,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
-  catalog?: SqliteProjects) {
+  catalog?: SqliteProjects, areas?: SqliteAreas) {
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);
   const { put } = registry;
@@ -132,7 +131,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     tails.set(generation, tail);
     return task.finally(() => { if (tails.get(generation) === tail) tails.delete(generation); });
   }
-  const ownsProject = (row: Registry) => catalog?.imported(row.generation) === true;
+  /** A Project or Area in GTD's catalog. Its Action list is GTD's, and its TODO section follows it. */
+  const ownsProject = (row: Registry) => catalog?.imported(row.generation) === true || areas?.owns(row.generation) === true;
   const owner = (row: Registry) => ({ kind: ownerKind(row), id: row.generation });
   const current = (row: Registry): BoundAction[] => actions.queries.list(owner(row))
     .map(({ id, title, status, contexts }) => ({ id, title, status, contexts }));
@@ -140,25 +140,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const moveFence = (source: string, path: string, ownPlan?: string) =>
     registry.activeBindings(source).some(row => row.move_destination && row.move_plan !== ownPlan &&
       (touches(row.path, path) || touches(row.move_destination, path)));
-  const ownerFence = (source: string, path: string) =>
-    registry.hasId(source, path) || registry.activeBindings(source).some(row => touches(row.path, path));
   const activeTarget = (target: ActionTarget) => {
     const row = activePath(target);
     return row?.path === target.id && target.kind === ownerKind(row) && !row.move ? row : undefined;
-  };
-  function dependentOwner(id: string, scope: string, original: ActionTarget): Registry | undefined {
-    const request = find(id);
-    if (!request || scope !== 'production:' + request.generation ||
-        request.state !== 'applied' && request.state !== 'unchanged') return;
-    const row = registry.generation(request.generation);
-    if (row?.active && row.source === original.source && original.kind === ownerKind(row) &&
-        (!row.move || current(row).some(action => action.id === request.action_id))) return row;
-  }
-  const route = (target: ActionTarget) => {
-    if (moveFence(target.source, target.id)) return 'fenced' as const;
-    const row = activePath(target);
-    if (row) return target.kind === ownerKind(row) && target.id === row.path ? 'owned' as const : 'fenced' as const;
-    return registry.hasId(target.source, target.id) ? 'fenced' as const : 'legacy' as const;
   };
   const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(bb.sdk, method, input, signal);
   async function selection() {
@@ -233,7 +217,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     await scope(binding);
     await directory(binding, signal);
     const note = await read();
-    if (note.properties.id !== bindingId(binding)) throw new Hold('binding');
+    if (!sameIdentity(binding, note.properties)) throw new Hold('binding');
     await scope(binding);
     return note;
   }
@@ -243,7 +227,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const evidence = await rpc('noteEvidence', noteInput(binding), signal);
     if (evidence === null) throw new Hold('binding');
     const note = noteEvidence.parse(evidence);
-    if (note.properties.id !== bindingId(binding)) throw new Hold('binding');
+    if (!sameIdentity(binding, note.properties)) throw new Hold('binding');
     return note;
   }
   const checkedIdentity = (binding: Registry, signal: AbortSignal) =>
@@ -259,13 +243,13 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const projectRoot = posix.join(selected.root, selected.projectsFolder);
     const folder = kind === 'area' ? posix.join(selected.root, selected.areasFolder) : projectRoot;
     const value = await readVaultInventory(bb.sdk, { vaultId: selected.source, root: selected.root,
-      folders: [folder], metadataFolders: [folder], metadataDepth: kind === 'area' ? 1 : 2, fields }, signal);
+      folders: [folder], metadataFolders: [folder], metadataDepth: kind === 'area' ? 16 : 2, fields }, signal);
     if (value.incomplete || value.notes.length > inventoryLimit || value.folders.length > inventoryLimit ||
         !value.folders.includes(folder)) throw new Hold('inventory');
     const paths = new Map<string, typeof value.notes>();
     const identities = new Map<string, typeof value.notes>();
     for (const entry of value.notes) {
-      if ((kind === 'area' ? areaFromNote(folder, entry.path) : projectFromNote(folder, entry.path)) === null) continue;
+      if (kind === 'project' && projectFromNote(folder, entry.path) === null) continue;
       const key = pathKey(entry.path);
       paths.set(key, [...paths.get(key) ?? [], entry]);
       const id = entry.properties.id;
@@ -281,19 +265,20 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     return { kind, paths, identities, folders, folder, projectRoot, notes: value.notes };
   }
   type Inventory = Awaited<ReturnType<typeof inventory>>;
-  function identity(evidence: Inventory, path: string, expectedId?: string) {
+  function identity(evidence: Inventory, path: string, expectedId?: string, undeclared = false) {
     const rows = evidence.paths.get(pathKey(path));
     const note = rows?.[0];
     const id = note?.properties.id;
     const valid = evidence.kind === 'area' ? isDeclaredAreaId(id) : stableProjectId.safeParse(id).success;
-    if (rows?.length !== 1 || note?.path !== path || note.malformed || typeof id !== 'string' || !valid ||
-        expectedId !== undefined && id !== expectedId ||
+    if (rows?.length !== 1 || note?.path !== path || note.malformed) throw new Hold('binding');
+    if (undeclared ? id !== undefined : typeof id !== 'string' || !valid || expectedId !== undefined && id !== expectedId ||
         evidence.identities.get(projectIdKey(id))?.length !== 1) throw new Hold('binding');
     const companion = path.slice(0, -3);
     const companions = evidence.folders.get(pathKey(companion));
     if (companions && (companions.length !== 1 || companions[0] !== companion) ||
         evidence.folders.has(pathKey(path))) throw new Hold('binding');
-    return { id, revision: digest([path, id, companions ?? []]) };
+    // An undeclared Area note has no id; its binding supplies the Area ID.
+    return { id: id as string, revision: digest([path, id, companions ?? []]) };
   }
   const guardEvidence = z.object({ fingerprint: hash, pending: z.boolean() });
   const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
@@ -323,14 +308,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);
     return { binding, note, values, legacyRevision: legacy.revision, identityRevision };
   }
-  async function recheck({ binding, note }: Review, signal: AbortSignal) {
-    const last = await guard(binding, signal, ownerKind(binding));
-    if (last.pending) throw new Hold('legacy_pending');
-    await verifyNext(binding, note, signal);
-    const repeated = await snapshot(binding, signal);
-    if (last.fingerprint !== binding.fingerprint || digest(repeated) !== digest(note) || repeated.properties.id !== bindingId(binding))
-      throw new Hold('revision_changed');
-  }
   function view(row: Registry) {
     const items = current(row);
     const text = hasActionProjection(items, row.baseline.actions)
@@ -341,20 +318,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
     if (note.sectionMissing && !row.baseline.missing) throw new Hold('section');
     const section = { text: note.section, newline: note.sectionNewline, missing: note.sectionMissing };
-    if (row.kind === 'area') {
-      const baseline = row.baseline.newline === undefined
-        ? normalizedTodo(row.baseline.text, section.newline ?? todoNewline(section.text)) : row.baseline.text;
-      if (section.missing !== row.baseline.missing || section.text !== baseline) throw new Hold('observation');
-      if (note.hash === row.baseline.hash) return row;
-      const updated = { ...row, baseline: { ...row.baseline, ...section, hash: note.hash } };
-      put(updated);
-      return updated;
-    }
-    const project = projectFromNote(posix.join(row.root, row.projectsFolder), row.path);
-    if (!ownsProject(row) && project && project !== 'invalid' && project.status !== 'active' &&
-        (section.missing !== row.baseline.missing ||
-          normalizedTodo(row.baseline.text, section.newline ?? todoNewline(section.text)) !== section.text))
-      throw new Hold('observation');
     const rows = observeTodo(note.section, note.sectionNewline);
     if (note.hash === row.baseline.hash) {
       if (section.text === row.baseline.text && section.newline === row.baseline.newline &&
@@ -469,7 +432,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const savedHash = result.hash;
     const identity = await checkedIdentity(row, signal);
     const readback = identity.hash === savedHash ? await snapshot(row, signal) : undefined;
-    if (readback && (readback.hash !== savedHash || readback.properties.id !== bindingId(row) || readback.sectionMissing ||
+    if (readback && (readback.hash !== savedHash || !sameIdentity(row, readback.properties) || readback.sectionMissing ||
         normalizedTodo(attempt.text, readback.sectionNewline ?? todoNewline(readback.section)) !== readback.section))
       throw new Hold('receipt');
     await scope(row);
@@ -477,10 +440,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   async function syncDelivery(row: Registry, signal: AbortSignal, evidence?: Inventory, areaReceipt?: ReceiptCheck | Hold) {
     if (row.identityHeld) throw new Hold('binding');
-    if (row.kind === 'area') {
-      await scope(row);
-      identity(evidence ?? await inventory(row, signal, 'area'), row.path, row.areaId);
-    }
     if (row.attempt) {
       if (areaReceipt instanceof Hold) throw areaReceipt;
       await scope(row);
@@ -604,16 +563,18 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }
   }
   function localRow(target: ActionTarget) {
-    const record = target.kind === 'project' ? catalog?.resolve(target) : undefined;
+    const record = target.kind === 'project' ? catalog?.resolve(target)
+      : target.source === catalog?.scope()?.source ? areas?.resolve(target.id) : undefined;
     const row = record && registry.generation(record.generation);
     if (row?.active && ownsProject(row)) return row;
   }
-  function initializeLocalActions(selected: CatalogScope, id: string, generation: string) {
+  /** An empty Action list for a Project or Area that Obsidian has no note for yet, or for an Area that has none. */
+  function initializeLocalActions(selected: Selected, id: string, generation: string, kind: OwnerKind = 'project', path = id) {
     const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:1`,
-      owner: { kind: 'project', id: generation }, actions: [] });
+      owner: { kind, id: generation }, actions: [] });
     if (!('baseline' in seeded) || !seeded.baseline) throw new Hold('section');
-    put({ ...scopeOf(selected), path: id, projectId: id, generation, active: true, localOnly: true,
-      fingerprint: digest(id), observation: 1, baseline: { hash: digest(''), actions: [], text: '', newline: '\n', missing: true } });
+    put({ ...scopeOf(selected), path, ...(kind === 'area' ? { kind, areaId: id } : { projectId: id }), generation, active: true,
+      localOnly: true, fingerprint: digest(id), observation: 1, baseline: { hash: digest(''), actions: [], text: '', newline: '\n', missing: true } });
   }
   async function projectionPath(target: ActionTarget, signal: AbortSignal) {
     if (!catalog?.scope() || target.kind !== 'project') return target.id;
@@ -647,60 +608,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     previous?.(result.previousStatus, completionVersion(row));
     return find(id)!.state;
   }
-  const change = (id: string, target: ActionTarget, input: Change, signal: AbortSignal,
-    previous?: (status: Status | undefined, completionVersion: string) => void) => {
-    const bound = activeTarget(target);
-    const prior = find(id);
-    // A request ID still belongs to its original command after release.
-    const fields = { ...input, source: undefined, id: undefined, kind: undefined };
-    const fingerprint = digest([target.source, target.kind, target.id, fields]);
-    if (prior && prior.fingerprint !== fingerprint) return Promise.resolve('changed' as const);
-    if (prior && prior.state !== 'pending') return Promise.resolve(prior.state);
-    const generation = prior?.generation ?? bound?.generation;
-    if (!generation) return Promise.resolve('unavailable' as const);
-    return serial(generation, async () => {
-      const row = registry.generation(generation);
-      const prior = find(id);
-      if (prior) {
-        if (prior.fingerprint !== fingerprint) return 'changed' as const;
-        if (prior.state === 'pending' && row?.active && !row.move && prior.generation === generation) await syncOrHold(row, signal);
-        return find(id)!.state;
-      }
-      if (!row?.active || row.move || row.path !== target.id || bound?.generation !== generation ||
-          !await syncOrHold(row, signal) || pending(generation)) return 'unavailable' as const;
-      const ready = registry.generation(generation)!;
-      // Legacy direct writers used the public request ID for the Obsidian save.
-      // Preserve it even when GTD's bounded legacy evidence index has pruned it.
-      if (id.startsWith('direct:') && await readReceipt(ready, id.slice('direct:'.length), signal))
-        return 'needs_attention' as const;
-      const later = find(id);
-      if (later) return later.fingerprint === fingerprint ? later.state : 'changed' as const;
-      const result = commitAction(ready, id, input, fingerprint, signal, 'pending');
-      if (typeof result === 'string') return result;
-      if (find(id)!.state === 'pending') await syncOrHold(ready, signal);
-      if (find(id)!.state === 'applied') previous?.(result.previousStatus, completionVersion(registry.generation(generation)!));
-      return find(id)!.state;
-    });
-  };
-  const read = async (target: ActionTarget, signal: AbortSignal): Promise<{ text: string; hash: string; ids?: string[] }> => {
-    const selected = await selection();
-    const before = activeTarget(target);
-    if (!before || digest(selected) !== digest(scopeOf(before))) throw new Hold('scope');
-    await refreshAccess(selected, false);
-    signal.throwIfAborted();
-    const after = await selection();
-    const row = activeTarget(target);
-    if (!row || row.generation !== before.generation) throw new Hold('binding');
-    if (digest(after) !== digest(scopeOf(row))) throw new Hold('scope');
-    assertAccess(row);
-    if (row.kind === 'area' && row.identityHeld) throw new Hold('binding');
-    return view(row);
-  };
-  const held = (stage: 'activate' | 'release' | 'sync', path: string, error: unknown) => {
-    const category = reason(error);
-    bb.log.warn(`GTD ownership stage=${stage} outcome=held reason=${category}`);
-    return { state: 'held', path, reason: category } as const;
-  };
   function statusRow(row: Registry) {
     const request = pending(row.generation);
     return { state: row.active ? row.hold || row.move ? 'held' as const : 'owned' as const : 'released' as const, ...bindingOf(row),
@@ -718,31 +625,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
   }
 
-  function checkRelease(row: Registry | undefined, path: string, kind: OwnerKind, result?: Review) {
-    if (row?.path !== path || ownerKind(row) !== kind) throw new Hold('binding');
-    if (row.move || row.attempt || pending(row.generation)) throw new Hold('pending');
-    if (result?.note.sectionMissing && !row.baseline.missing) throw new Hold('section');
-    if (result && (digest(bindingOf(row)) !== digest(result.binding) || result.note.hash !== row.baseline.hash ||
-        hasActionProjection(current(row), row.baseline.actions) ||
-        digest(result.values) !== digest(row.baseline.actions.map(({ title, status, contexts }) => ({ title, status, contexts })))))
-      throw new Hold('observation');
-    if (result && row.kind === 'area' && (result.note.section !== row.baseline.text || result.note.sectionMissing !== row.baseline.missing))
-      throw new Hold('observation');
-    return row;
-  }
-  function checkActivation(binding: Binding) {
-    const active = registry.activeBindings(binding.source);
-    if (moveFence(binding.source, binding.path) ||
-        active.some(row => overlapsOwner(row.path, binding.path) || row.project_key === projectIdKey(bindingId(binding))))
-      throw new Hold('active_owner_exists');
-    if (active.length >= inventoryLimit) throw new Hold('inventory');
-  }
-  function activate(result: Review) {
+  function activate(result: Review, generation = randomUUID()) {
     const { binding, note, values } = result;
     return db.transaction(() => {
-      checkActivation(binding);
       assertAccess(binding);
-      const generation = randomUUID();
       const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:1`,
         owner: { kind: ownerKind(binding), id: generation }, actions: values });
       if (!('baseline' in seeded) || !seeded.baseline) throw new Hold('section');
@@ -757,7 +643,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   function holdOwner<T>(generation: string, run: () => Promise<T>) {
     return serial(generation, async () => {
       const row = registry.generation(generation);
-      if (!row?.active || row.kind === 'area' || row.move) throw new ProjectionHold('binding');
+      if (!row?.active || row.move) throw new ProjectionHold('binding');
       if (row.attempt || pending(generation)) throw new ProjectionHold('todo_pending');
       return run();
     });
@@ -771,7 +657,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const bound = { ...row, ...scopeOf(selected), path, fingerprint, localOnly: undefined, hold: undefined, identityHeld: undefined };
     if (row.localOnly) {
       const note = await snapshot(bound, signal);
-      if (note.properties.id !== bindingId(bound)) throw new ProjectionHold('changed');
+      if (!sameIdentity(bound, note.properties)) throw new ProjectionHold('changed');
       put({ ...bound, baseline: { hash: note.hash, actions: [], text: note.section, newline: note.sectionNewline, missing: note.sectionMissing } });
     } else if (digest(bindingOf(row)) !== digest(bindingOf(bound)) || row.hold || row.identityHeld) put(bound);
     else return;
@@ -779,9 +665,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     lastInventory.delete('project');
     await syncOrHold(registry.generation(generation)!, signal);
   }
-  /** Remove one open Project Action for a conversion inside the caller's transaction. */
-  function takeAction(generation: string, actionId: string, requestId: string) {
-    const owner = { kind: 'project' as const, id: generation };
+  /** Remove one open Project or Area Action for a conversion inside the caller's transaction. */
+  function takeAction(generation: string, actionId: string, requestId: string, kind: OwnerKind = 'project') {
+    const owner = { kind, id: generation };
     const action = actions.queries.list(owner).find(row => row.id === actionId && row.status !== 'done');
     if (!action) return;
     const result = actions.commands.execute({ kind: 'delete', owner, actionId, requestId: 'production:request:' + requestId });
@@ -795,6 +681,80 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     return category === 'binding' ? 'note_layout' : category === 'legacy_pending' ? 'pending_change' : category;
   }
   /** Import the complete Project catalog in one transaction, or report why it must wait. A dry run only reports. */
+  /**
+   * Import every Area once, in one transaction, or report why it must wait. Reads the vault; writes nothing to it.
+   * An Area whose Actions GTD holds keeps them. Any other Area's TODO section is read exactly, or the import waits.
+   */
+  async function importAreas(readAreas: (signal: AbortSignal) => Promise<AreaSnapshot>, signal: AbortSignal) {
+    if (!catalog?.scope() || !areas) return { state: 'waiting' as const, reason: 'projects' };
+    if (areas.imported()) return { state: 'imported' as const };
+    try {
+      const selected = await selection();
+      const listed = await readAreas(signal);
+      if (!listed.complete || listed.source.id !== selected.source) return { state: 'waiting' as const, reason: 'vault_incomplete' };
+      const evidence = await inventory(selected, signal, 'area');
+      const stem = (path: string) => path.replace(/\/$|\.md$/u, '');
+      const problems: { title: string; reason: string }[] = [];
+      const candidates: { area: AreaState; path: string; aliases: string[]; owner?: Registry; undeclared: boolean;
+        note?: z.infer<typeof noteSnapshot>; values: ActionValues[] }[] = [];
+      const add = async (title: string, path: string, parentId: string | null, owner: Registry | undefined, aliases: string[]) => {
+        try {
+          const entries = evidence.paths.get(pathKey(path));
+          if (entries && entries.length > 1) throw new Hold('binding');
+          const declared = entries?.[0].properties.id;
+          if (declared !== undefined && !isDeclaredAreaId(declared)) return problems.push({ title, reason: 'id_not_an_area_id' });
+          if (declared !== undefined && evidence.identities.get(projectIdKey(declared))!.length > 1)
+            return problems.push({ title, reason: 'duplicate_id' });
+          if (owner?.kind === 'area' && declared !== undefined && owner.areaId !== declared) return problems.push({ title, reason: 'owner_mismatch' });
+          const id = declared ?? (owner?.kind === 'area' ? owner.areaId : 'area-' + randomUUID());
+          const note = !owner && entries ? await snapshot({ source: selected.source, path }, signal) : undefined;
+          const values = note ? observeTodo(note.section, note.sectionNewline).map(row => row.value) : [];
+          candidates.push({ area: { id, title, parentId, folder: path.endsWith('/') }, path, aliases, owner, undeclared: declared === undefined,
+            note, values });
+        } catch (error) {
+          signal.throwIfAborted();
+          const category = reason(error);
+          problems.push({ title, reason: category === 'section' ? 'todo_unreadable' : category === 'binding' ? 'note_layout' : category });
+        }
+      };
+      for (const area of listed.areas) {
+        // An Area that is only a folder keeps what GTD holds for its note's old path, which becomes an alias.
+        const landing = area.id.endsWith('/') ? stem(area.id) + '.md' : area.id;
+        const aliases = landing !== area.id && !evidence.paths.has(pathKey(landing)) ? [landing] : [];
+        const owner = [area.id, ...aliases].map(path => registry.activePath(selected.source, pathKey(path))).find(row => row?.kind === 'area');
+        await add(area.title, area.id, null, owner, aliases);
+      }
+      // A nested note a Project is filed in becomes a child Area of the Area it is in.
+      // A listed Area with a problem, or a note within one, already has its problem listed.
+      const within = (ref: string) => listed.areas.find(area => ref === area.id || ref === stem(area.id) + '.md' || ref.startsWith(stem(area.id) + '/'));
+      for (const ref of new Set(catalog.store.list().flatMap(project => project.areaIds))) {
+        if (candidates.some(({ path, aliases }) => path === ref || aliases.includes(ref))) continue;
+        const parent = candidates.find(({ area, path }) => area.parentId === null && ref.startsWith(stem(path) + '/'));
+        if (parent) await add(posix.basename(ref.replace(/\/$/u, ''), '.md'), ref, parent.area.id, undefined, []);
+        else if (!within(ref)) problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
+      }
+      if (problems.length) return { state: 'waiting' as const, reason: 'areas', problems };
+      const access = await refreshAccess(selected, true);
+      signal.throwIfAborted();
+      if (!access) throw new Hold(access === null ? 'scope' : 'unavailable');
+      const imported = areas.importAreas(() => candidates.map(({ area, path, aliases, owner, undeclared, note, values }): ImportedArea => {
+        if (owner) {
+          // A held owner whose note has gone keeps its Actions in GTD only.
+          if (path !== owner.path) put({ ...owner, path, localOnly: true, hold: undefined, identityHeld: undefined });
+          return { area, path, aliases, generation: owner.generation };
+        }
+        const generation = randomUUID();
+        if (!note) initializeLocalActions(selected, area.id, generation, 'area', path);
+        else activate({ binding: { ...scopeOf(selected), path, kind: 'area', areaId: area.id, ...(undeclared ? { undeclared: true as const } : {}),
+          fingerprint: access }, note, values, legacyRevision: '', identityRevision: '' }, generation);
+        return { area, path, aliases, generation };
+      }), toId => catalog.rewriteAreas(toId));
+      return { state: 'imported' as const, ...imported };
+    } catch (error) {
+      if (signal.aborted) return { state: 'waiting' as const, reason: 'cancelled' };
+      return { state: 'waiting' as const, reason: reason(error) };
+    }
+  }
   async function importCatalog(readCatalog: (signal: AbortSignal) => Promise<{ projects: ProjectSnapshot; areas: AreaSnapshot }>,
     check: (scope: CatalogScope, records: { project: ProjectState; path: string }[], signal: AbortSignal) => Promise<{ id: string; reason: string }[]>,
     history: (source: string) => MoveHistory, signal: AbortSignal, dryRun = false) {
@@ -847,73 +807,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       return { state: 'waiting' as const, reason: reason(error) };
     }
   }
-  async function control(mode: 'activate' | 'release', paths: string[], revisions: string[] | undefined, signal: AbortSignal,
-    kind: OwnerKind) {
-    const perPath = async <T>(run: (path: string, index: number) => Promise<T>) => {
-      const results: (T | ReturnType<typeof held>)[] = [];
-      // Cap simultaneous Desktop requests as well as the number of reviewed paths.
-      for (let i = 0; i < paths.length; i += 4)
-        results.push(...await Promise.all(paths.slice(i, i + 4).map(async (path, j) => {
-          try { return await run(path, i + j); }
-          catch (error) { return held(mode, path, error); }
-        })));
-      return results;
-    };
-    const summary = <T extends { state: string }>(results: T[]) => results.length === 1 ? results[0]
-      : { state: 'batch' as const, results };
-    try {
-      const selected = await selection();
-      const readInventory = () => inventory(selected, signal, kind);
-      const first = await readInventory();
-      const inspected = await perPath(async path => {
-        const row = activePath({ source: selected.source, id: path });
-        if (mode === 'release') checkRelease(row, path, kind);
-        else if (row) throw new Hold('active_owner_exists');
-        const result = await inspect(selected, first, path, signal);
-        if (mode === 'activate') checkActivation(result.binding);
-        return { state: 'candidate' as const, result };
-      });
-      if (!inspected.some(row => row.state === 'candidate'))
-        return summary(inspected.filter(row => row.state === 'held'));
-      const last = await readInventory();
-      if (digest(await selection()) !== digest(selected)) throw new Hold('revision_changed');
-      return summary(await perPath(async (path, index) => {
-        const candidate = inspected[index];
-        if (candidate.state === 'held') return candidate;
-        const result = candidate.result;
-        const { binding, note, identityRevision } = result;
-        if (identity(last, path, bindingId(binding)).revision !== identityRevision) throw new Hold('revision_changed');
-        // Another owner's review or activation leaves this revision valid.
-        const generation = registry.path(path, selected.source)[0]?.generation ?? null;
-        const reviewRevision = digest([mode, binding, note.hash, result.legacyRevision, identityRevision, generation]);
-        if (revisions) {
-          if (revisions[index] !== reviewRevision) throw new Hold('revision_changed');
-          if (mode === 'activate') await directory(binding, signal);
-        }
-        await recheck(result, signal);
-        await scope(binding);
-        const legacy = legacyEvidence(binding);
-        if (legacy.held) throw new Hold('legacy_pending');
-        if (mode === 'release' && catalog?.resolve({ source: binding.source, id: path })) throw new Hold('active_owner_exists');
-        const row = mode === 'release' ? checkRelease(activePath({ source: selected.source, id: path }), path, kind, result) : undefined;
-        if (legacy.revision !== result.legacyRevision) throw new Hold('revision_changed');
-        if (!revisions) return { state: 'reviewed' as const, ...binding, baselineHash: note.hash, reviewRevision };
-        signal.throwIfAborted();
-        if (!row) {
-          const activated = activate(result);
-          lastInventory.delete(kind);
-          return activated;
-        }
-        const released = { ...row, active: false, hold: undefined, identityHeld: undefined };
-        put(released);
-        identityHeldAt.delete(row.generation);
-        return statusRow(released);
-      }));
-    } catch (error) {
-      return summary(paths.map(path => held(mode, path, error)));
-    }
-  }
-
   function checkLegacyId(vaultId: string, properties: Record<string, unknown>) {
     if (typeof properties.id === 'string' && registry.hasId(vaultId, properties.id)) {
       bb.log.warn('GTD ownership stage=legacy_todo outcome=blocked reason=binding');
@@ -1034,9 +927,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       results.push(...await Promise.all(rows.slice(i, i + 4).map(async row => {
         if (row.localOnly) return statusRow(row);
         const evidence = audits.get(ownerKind(row))?.evidence;
-        // Obsidian is a view of GTD-owned Projects. A missing note is restored by the projection.
+        // Obsidian is a view of GTD's catalog. The projection restores a missing Project note, and records a missing Area note.
         if (ownsProject(row) && evidence && !evidence.paths.has(pathKey(row.path))) {
-          catalog!.reproject(row.generation);
+          (row.kind === 'area' ? areas : catalog)?.reproject(row.generation);
           return statusRow(row);
         }
         return serial(row.generation, async () => {
@@ -1048,8 +941,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
             const selected = inScope(latest);
             if (selected) {
               requireGrant(latest, access);
-              if (inventoryForScope) identity(inventoryForScope.evidence, latest.path, bindingId(latest));
-              else if (latest.kind === 'area') throw new Hold('inventory');
+              if (inventoryForScope) identity(inventoryForScope.evidence, latest.path, bindingId(latest),
+                latest.kind === 'area' && latest.undeclared);
               // A complete audit can clear a hold on a later page only if its
               // scan started after this process learned of the identity problem.
               if (latest.identityHeld && (!inventoryForScope ||
@@ -1079,13 +972,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
   }
   let observationOffset = 0;
-  return { route, read, change, request: find, status, control, guardedSdk, activeTarget, dependentOwner, checkLegacyTodo,
-    importCatalog, holdOwner, rebind, takeAction, localRow, localActions, changeLocal, initializeLocalActions, projectionPath,
-    blocksAreaRename: (source: string, path: string, destination: string, declaredId?: unknown) =>
-      registry.activeBindings(source).some(row => row.kind === 'area' &&
-        (overlapsOwner(row.path, path) || overlapsOwner(row.path, destination) ||
-          typeof declaredId === 'string' && projectIdKey(declaredId) === row.project_key)),
-    fence: (source: string, id: string) => moveFence(source, id) || ownerFence(source, id),
+  return { request: find, status, guardedSdk,
+    importCatalog, importAreas, holdOwner, rebind, takeAction, localRow, localActions, changeLocal, initializeLocalActions, projectionPath,
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);

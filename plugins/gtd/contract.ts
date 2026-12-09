@@ -140,6 +140,8 @@ export const relationshipUpdate = actionTarget.extend({
   changes: relationshipChanges,
 });
 export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
+export const importWaiting = z.object({ stage: z.enum(['projects', 'areas']), reason: z.string().max(64),
+  categories: z.array(z.string().max(64)).max(12) }).strict();
 export const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 export const correspondenceAdd = reference.extend({
   url: correspondenceLink.shape.url.regex(/^[^\s<>\\\x00-\x1f\x7f]+$/u).describe('Exact verified provider URL. Keep it unchanged.'),
@@ -192,9 +194,12 @@ export const rpcContract = defineRpcContract({
   inventoryRevision: { input: z.null(), output: inventoryRevision },
   browseInventory: {
     input: z.object({ includeAreas: z.boolean(), fresh: z.boolean().optional() }).strict(),
-    output: z.object({ projects: snapshotSchema, areas: areaSnapshotSchema.nullable() }).strict(),
+    output: z.union([z.object({ projects: snapshotSchema, areas: areaSnapshotSchema.nullable() }).strict(),
+      // Until the one-time import completes, which part is waiting and the categories of what holds it.
+      z.object({ waiting: importWaiting }).strict()]),
   },
   resolveProjectReference: { input: reference, output: reference.shape.id.nullable() },
+  resolveAreaReference: { input: reference, output: reference.shape.id.nullable() },
   readAreaMailStatus: { input: z.object({
     source: reference.shape.source, areaId: reference.shape.id.nullable(),
     status: z.union([z.literal('all'), statusSchema]),

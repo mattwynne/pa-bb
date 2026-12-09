@@ -7,7 +7,10 @@ import { After, setWorldConstructor, World, type IWorldOptions } from '@cucumber
 import { actionApplication } from '../../application/actions.ts';
 import { projectCommands, type ProjectActions, type ProjectCommands, type ProjectOutcome, type ProjectState,
   type ProjectStore } from '../../application/projects.ts';
+import { areaCommands, type AreaCommands, type AreaState, type AreaStore } from '../../application/areas.ts';
 import { memoryActionStore } from '../../adapters/action-memory.ts';
+import { memoryAreaStore } from '../../adapters/area-memory.ts';
+import { sqliteAreaStore, type SqliteAreas } from '../../adapters/area-sqlite.ts';
 import { sqliteProductionActionStore } from '../../adapters/action-sqlite.ts';
 import { memoryProjectStore } from '../../adapters/project-memory.ts';
 import { obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
@@ -99,6 +102,10 @@ export class GtdWorld extends World {
   actions!: ReturnType<typeof actionApplication>;
   projects!: ProjectCommands;
   memoryActions = memoryActionStore();
+  areaCatalog?: SqliteAreas;
+  memoryAreas?: ReturnType<typeof memoryAreaStore>;
+  areaStore!: AreaStore;
+  areas!: AreaCommands;
   threads = new Map<string, string>();
   ids = new Map<string, string>();
   outcome?: ProjectOutcome;
@@ -138,6 +145,34 @@ export class GtdWorld extends World {
       },
     };
     this.projects = projectCommands(this.store, port, projectRules, () => 'project-' + randomUUID());
+    if (kind === 'memory') {
+      this.memoryAreas ??= memoryAreaStore();
+      this.areaStore = this.memoryAreas.store;
+    } else {
+      this.areaCatalog = sqliteAreaStore(this.db as never);
+      this.areaStore = this.areaCatalog.store;
+    }
+    // A child Area's Action list starts empty, as a Project's does.
+    const areaActions = { create: (id: string) => { this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${id}`,
+      owner: { kind: 'area', id }, actions: [] }); } };
+    this.areas = areaCommands(this.areaStore, this.store, this.projects, areaActions, projectRules, () => 'area-' + randomUUID());
+  }
+  /** GTD's Areas, as the one-time import leaves them: top-level Areas with notes, each with an ID. */
+  importAreas(titles: string[]) {
+    const areas = titles.map(title => ({ area: { id: 'area-' + randomUUID(), title, parentId: null, folder: false }, path: areaId(title) }));
+    if (this.areaCatalog) this.areaCatalog.importAreas(() => areas.map(row => ({ ...row, generation: randomUUID(), aliases: [] })),
+      toId => this.catalog!.rewriteAreas(toId));
+    else this.areaStore.transaction(() => areas.forEach(({ area, path }) => this.areaStore.add(area, path)));
+    for (const { area } of areas) this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${area.id}`,
+      owner: { kind: 'area', id: area.id }, actions: [] });
+  }
+  area(title: string): AreaState {
+    const found = this.areaStore.transaction(() => this.areaStore.list()).filter(area => area.title === title);
+    if (found.length !== 1) throw new Error(`Expected one Area called ${title}, found ${found.length}`);
+    return found[0];
+  }
+  areaJournal() {
+    return this.areaCatalog ? this.areaCatalog.journal(100) : this.memoryAreas!.journal();
   }
   journal() {
     return this.catalog ? this.catalog.journal(100) : this.memory!.journal();
@@ -154,8 +189,8 @@ export class GtdWorld extends World {
     return outcome.project;
   }
   owner(title: string) { return { kind: 'project' as const, id: this.byTitle(title).id }; }
-  addAction(project: string, title: string) {
-    const outcome = this.actions.commands.execute({ kind: 'add', requestId: randomUUID(), owner: this.owner(project), title });
+  addAction(project: string, title: string, owner: { kind: 'project' | 'area'; id: string } = this.owner(project)) {
+    const outcome = this.actions.commands.execute({ kind: 'add', requestId: randomUUID(), owner, title });
     if (outcome.status !== 'committed') throw new Error('Action not added: ' + outcome.status);
     this.ids.set(title, outcome.actionId!);
     return outcome;
@@ -171,14 +206,15 @@ export class GtdWorld extends World {
   // The vault side. Projection features always use the SQLite catalog, which keeps the projection marks.
   async project() {
     const vault = this.vault!;
-    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {} }, this.catalog!.aliasOwner);
-    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000));
+    const areas = this.areaCatalog?.imported() ? this.areaCatalog : undefined;
+    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {} }, this.catalog!.aliasOwner, areas);
+    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas);
   }
   /** Run passes until nothing is marked or a pass fails. */
   async settle() {
     for (let pass = 0; pass < 5; pass++) {
       const result = await this.project();
-      if (!result.projects || result.failed) return result;
+      if (!result.projects && !result.areas || result.failed) return result;
     }
     throw new Error('Projection did not settle');
   }

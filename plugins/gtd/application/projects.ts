@@ -20,8 +20,8 @@ export interface ProjectStore {
 /** The Project's Action list, kept by the existing Action store. */
 export interface ProjectActions {
   create(projectId: string): void;
-  /** Remove one open Action and return its title. */
-  take(projectId: string, actionId: string, requestId: string): string | undefined;
+  /** Remove one open Action of a Project, or of an Area, and return its title. */
+  take(projectId: string, actionId: string, requestId: string, kind?: 'project' | 'area'): string | undefined;
 }
 
 const titleKey = (title: string) => title.normalize('NFC').toLocaleLowerCase('und');
@@ -82,14 +82,16 @@ export function projectCommands(store: ProjectStore, actions: ProjectActions, ru
         validAreas(areaIds) ? insert(requestId, 'create', name, areas(areaIds)) : { state: 'invalid' });
     },
     /** Create a Project from an open Project Action, in the same Areas, and remove the Action. */
-    convertAction({ requestId, projectId, actionId, title }: { requestId: string; projectId: string; actionId: string; title?: string }) {
+    convertAction({ requestId, projectId, areaId, actionId, title }: { requestId: string; projectId?: string; areaId?: string;
+      actionId: string; title?: string }) {
       try {
-        return run(requestId, ['convert', projectId, actionId, title], () => {
-          const source = store.get(projectId);
-          if (!source) return { state: 'not_found' };
-          const taken = actions.take(projectId, actionId, requestId);
+        return run(requestId, areaId ? ['convert_area', areaId, actionId, title] : ['convert', projectId, actionId, title], () => {
+          // An Area's Action becomes a Project in that Area; a Project's, a Project in the same Areas.
+          const areaIds = areaId ? [areaId] : store.get(projectId!)?.areaIds;
+          if (!areaIds) return { state: 'not_found' };
+          const taken = actions.take(areaId ?? projectId!, actionId, requestId, areaId ? 'area' : 'project');
           if (taken === undefined) return { state: 'not_found' };
-          const outcome = insert(requestId, 'convert', title?.trim() || taken.trim(), source.areaIds);
+          const outcome = insert(requestId, 'convert', title?.trim() || taken.trim(), areaIds);
           // Keep the Action when the new Project cannot be created.
           if (outcome.state !== 'applied') throw new ConversionRefused(outcome);
           return outcome;

@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { Areas } from '../core/areas.ts';
 import { areaFromNote } from '../adapters/obsidian.ts';
 import type { AreaSnapshot } from '../core/model.ts';
-import { plugin } from '../server.ts';
+import { Installation } from '../features/support/installation.ts';
 const signal = () => new AbortController().signal;
 const data = (): AreaSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Example', scope: 'Areas', observedAt: 'now', lastSuccessfulSync: null, sync: null }, areas: [{ id: 'Areas/Work.md', title: 'Work' }, { id: 'Areas/Family.md', title: 'Family' }], complete: true, warnings: [] });
 test('top-level Area names come from filenames and stay within the exact scope', () => {
@@ -40,19 +39,34 @@ test('partial and duplicate inventories never confirm totals; capacity and outpu
   await assert.rejects(service.list({}, signal(), 'a'), /capacity/);
   service.stop();
 });
-test('CLI, RPC and tool share area contracts and redact failing source diagnostics', async () => {
-  let fail = false, snapshot = data();
-  const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects'] });
-  await plugin(host.bb, { select: async () => { throw new Error('unused'); }, selectAreas: async () => ({ key: 'a', backend: { async readAreas() { if (fail) throw Object.assign(new Error('sentinel-token private@example.test'), { cause: 'sentinel-cause' }); return snapshot; }, async checkAccess() {} } }) });
-  try {
-    const cli = await host.harness.behavior.runCli(['areas', '--json']); assert.equal(cli.exitCode, 0); assert.equal(JSON.parse(cli.stdout!).totalAreas, 2);
-    assert.match((await host.harness.behavior.runCli(['areas'])).stdout!, /Family/);
-    assert.equal((await host.harness.behavior.runCli(['areas', '--help'])).exitCode, 0);
-    for (const args of [['areas', '--status', 'active'], ['areas', '--limit', '201'], ['areas', '--cursor', 'bad']]) assert.notEqual((await host.harness.behavior.runCli(args)).exitCode, 0);
-    assert.equal((await host.harness.behavior.callRpc('listAreas', {}) as any).totalAreas, 2);
-    snapshot.complete = false; snapshot.warnings = ['source_partial']; assert.equal((await host.harness.behavior.runCli(['areas'])).exitCode, 2);
-    fail = true; const tool = await host.harness.behavior.callAgentTool('gtd_list_areas', {}); assert.ok(typeof tool !== 'string'); assert.equal(tool.isError, true);
-    const logs = JSON.stringify(host.harness.inspection.logEntries); assert.match(logs, /GTD areas source_unavailable/); assert.match(logs, /GTD areas partial/); assert.doesNotMatch(logs + JSON.stringify(tool), /sentinel|example.test/);
-    await assert.rejects(host.harness.behavior.setSettings({ areasFolder: '../Areas' }));
-  } finally { await host.harness.lifecycle.dispose(); }
+test('CLI, RPC and tool share Area contracts, and before the import say why they wait', async t => {
+  let blocked = true;
+  const installation = new Installation({ rpc: ({ method }) => {
+    if (blocked && method === 'gtdOwnershipScope') throw Object.assign(new Error('sentinel-token private@example.test'), { cause: 'sentinel-cause' });
+  } });
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  for (const title of ['Work', 'Family']) installation.notes.set(`Areas/${title}.md`, '## TODO\n\n');
+  const { harness } = installation.host;
+  await installation.startImport();
+  // GTD serves no Areas until it has imported them, and the tools say so.
+  const waiting = await harness.behavior.callAgentTool('gtd_list_areas', {});
+  assert.ok(typeof waiting !== 'string' && waiting.isError);
+  assert.match(JSON.stringify(waiting), /import_waiting/);
+  // The minute schedule tries again.
+  blocked = false;
+  await harness.behavior.runSchedule('production-action-delivery');
+  await installation.imported();
+  const cli = await harness.behavior.runCli(['areas', '--json']); assert.equal(cli.exitCode, 0);
+  const listed = JSON.parse(cli.stdout!);
+  assert.equal(listed.totalAreas, 2);
+  for (const area of listed.areas) assert.match(area.id, /^area-[0-9a-f-]{36}$/);
+  assert.deepEqual(listed.areas.map((area: { notePath: string }) => area.notePath), ['Areas/Family.md', 'Areas/Work.md']);
+  assert.match((await harness.behavior.runCli(['areas'])).stdout!, /Family/);
+  assert.equal((await harness.behavior.runCli(['areas', '--help'])).exitCode, 0);
+  for (const args of [['areas', '--status', 'active'], ['areas', '--limit', '201'], ['areas', '--cursor', 'bad']]) assert.notEqual((await harness.behavior.runCli(args)).exitCode, 0);
+  assert.deepEqual((await harness.behavior.callRpc('listAreas', {}) as { areas: unknown[] }).areas, listed.areas);
+  const tool = await harness.behavior.callAgentTool('gtd_list_areas', {}); assert.ok(typeof tool !== 'string' && !tool.isError);
+  assert.deepEqual(JSON.parse((tool.content[0] as { text: string }).text).areas, listed.areas);
+  assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries) + JSON.stringify(waiting), /sentinel|example.test/);
+  await assert.rejects(harness.behavior.setSettings({ areasFolder: '../Areas' }));
 });

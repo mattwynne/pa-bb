@@ -189,6 +189,23 @@ export function sqliteProjectStore(db: Db) {
         addAlias.run(path, pathKey(path), id);
       }).immediate();
     },
+    /** Replace each Project's Area paths with the Area IDs they refer to. Called inside the Area import. */
+    rewriteAreas(toId: (path: string) => string | undefined) {
+      for (const row of allRows.all()) {
+        const ids = (JSON.parse(row.area_ids) as string[]).map(path => {
+          const id = toId(path);
+          if (!id) throw new Error('Project Area unresolved');
+          return id;
+        });
+        db.prepare('UPDATE gtd_projects SET area_ids = ? WHERE id = ?').run(JSON.stringify([...new Set(ids)]), row.id);
+      }
+    },
+    /** Mark every Project filed in any of these Areas for projection. */
+    markFiled(areaIds: string[]) {
+      if (!areaIds.length) return;
+      db.prepare(`UPDATE gtd_projects SET pending = 1 WHERE EXISTS
+        (SELECT 1 FROM json_each(area_ids) WHERE value IN (${areaIds.map(() => '?').join(', ')}))`).run(...areaIds);
+    },
     reproject(generation: string) {
       db.prepare('UPDATE gtd_projects SET pending = 1 WHERE generation = ?').run(generation);
     },

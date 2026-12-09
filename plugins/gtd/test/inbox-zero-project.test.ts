@@ -43,7 +43,9 @@ test('durable project and action commands preserve their dependency order and re
   const projects = (await rpc('listProjects', { status: 'all' }) as { projects: { id: string; title: string; areaIds?: string[] }[] }).projects
     .filter(project => project.title === title);
   assert.equal(projects.length, 1);
-  assert.deepEqual(projects[0].areaIds, [area.id]);
+  // The Project is filed by the Area's ID; the path Inbox Zero used names the same Area.
+  const areas = (await rpc('listAreas', {}) as { areas: { id: string; notePath?: string }[] }).areas;
+  assert.deepEqual(projects[0].areaIds, [areas.find(row => row.notePath === area.id)!.id]);
   assert.equal(await rpc('resolveProjectReference', { source: 'vault', id: path }), projects[0].id);
   assert.deepEqual(await rpc('listActions', owner), [{ text: 'Book the room [[Contexts/Email]]', status: 'in_progress' }]);
 });

@@ -51,6 +51,8 @@ export class Installation {
   /** Section save receipts by operation ID, as Obsidian keeps them. */
   receipts = new Map<string, { outcome: 'saved_locally_pending_sync'; hash: string; previousHash: string }>();
   incomplete = false;
+  /** Obsidian is not running: every call to it fails. */
+  offline = false;
   /** Runs before each note read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
   host: ReturnType<Installation['start']>;
@@ -71,7 +73,10 @@ export class Installation {
         },
         async getPluginMetadata({ threadId }: { threadId: string }) { return { project: { source: 'vault', id: vault.links.get(threadId)! } }; },
       },
-      plugins: { callRpc: async (call: Call) => await vault.options.rpc?.(call) ?? vault.rpc(call.method, call.input) },
+      plugins: { callRpc: async (call: Call) => {
+        if (vault.offline) throw new Error('Obsidian is not connected');
+        return await vault.options.rpc?.(call) ?? vault.rpc(call.method, call.input);
+      } },
       ...vault.options.sdk,
     } as never });
   }
@@ -185,7 +190,8 @@ export class Installation {
     this.host.harness.behavior.runService('project-catalog-import');
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
-      if (status.state === 'imported' || status.state === 'waiting') return status;
+      // Projects import first, then Areas.
+      if (status.state === 'waiting' || status.state === 'imported' && ['imported', 'waiting'].includes(status.areas?.state)) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Import did not settle');
@@ -193,7 +199,7 @@ export class Installation {
   /** Import the catalog and let the first projection settle, as an installation that has upgraded. */
   async imported() {
     const status = await this.startImport();
-    if (status.state !== 'imported') throw new Error('Import waited: ' + JSON.stringify(status));
+    if (status.state !== 'imported' || status.areas.state !== 'imported') throw new Error('Import waited: ' + JSON.stringify(status));
     await this.projected();
     return this;
   }

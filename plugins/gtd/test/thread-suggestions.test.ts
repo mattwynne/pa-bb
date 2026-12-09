@@ -9,18 +9,16 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { Installation } from '../features/support/installation.ts';
 import { chooseSuggestion, earlyPrompts, type ProposeThreadLink } from '../core/thread-suggestions.ts';
 import { chooseProjectEmoji } from '../core/project-emoji.ts';
-import type { AreaSnapshot, ProjectSnapshot } from '../core/model.ts';
 
 type Event = Parameters<typeof earlyPrompts>[0][number];
 type Request = Extract<Event, { type: 'client/turn/requested' }>;
 type Item = Extract<Event, { type: 'item/completed' }>['data']['item'];
-const source = { backend: 'fake', id: 'vault', name: 'Synthetic vault', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null };
 /** A Project's stable ID, as the imported catalog serves it. */
 const projectId = (n: number) => `project-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const project = { id: projectId(1), title: 'Renew studio lease', status: 'active' as const };
+const project = { id: projectId(2), title: 'Renew studio lease', status: 'active' as const };
 const area = { id: 'Areas/Studio operations.md', title: 'Studio operations' };
 const ref = { kind: 'project', source: 'vault', id: project.id };
-const coaching = { id: projectId(2), title: 'Career coaching with Elena Vale', status: 'active' as const };
+const coaching = { id: projectId(1), title: 'Career coaching with Elena Vale', status: 'active' as const };
 const areaRef = { kind: 'area', source: 'vault', id: area.id };
 const threadId = 'thr_000test123';
 const personalId = 'personal';
@@ -47,7 +45,9 @@ const turn = (prompt: Request, items: Item[], options: { status?: 'completed' | 
   ];
 };
 
-async function fixture(answer: ProposeThreadLink | null = async () => '1') {
+/** Projects beyond the two every fixture has; the catalog lists Projects in ID order. */
+type Extra = { title: string, status?: 'done' };
+async function fixture(answer: ProposeThreadLink | null = async () => '1', extra: Extra[] = []) {
   let thread = makeThreadResponse({ id: threadId, projectId: personalId, createdAt: Date.now() });
   let metadata: Record<string, unknown> = {};
   let historyFailure = false;
@@ -56,16 +56,12 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
   let uncertainLink = false;
   let linkWrites = 0;
   let beforeLinkCheck = async () => {};
-  let projectInventory: ProjectSnapshot = { source, projects: [project], complete: true, warnings: [] };
-  const areaInventory: AreaSnapshot = { source, areas: [area], complete: true, warnings: [] };
   const requests = [request(1, 'I want to renew our studio lease.'), request(2, 'Help me plan the studio lease renewal.')];
   const replyEvents: Event[] = [];
   let replyReads = 0;
   const classifications: Parameters<ProposeThreadLink>[] = [];
-  // Suggestions read the Projects and Areas each test supplies; Actions save to the imported catalog and the synthetic vault.
+  // Suggestions read the Projects and Areas imported from the synthetic vault.
   const dependencies = {
-    select: async () => ({ key: 'test', backend: { readProjects: async () => projectInventory, checkAccess: async () => {} } }),
-    selectAreas: async () => ({ key: 'test', backend: { readAreas: async () => areaInventory, checkAccess: async () => {} } }),
     proposeThreadLink: answer ? (...args: Parameters<ProposeThreadLink>) => { classifications.push(args); return answer(...args); } : undefined,
   };
   const installation = new Installation({ dependencies, sdk: {
@@ -107,10 +103,13 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
   installation.notes.set(area.id, '## TODO\n\n- [ ] Review notes\n');
   installation.project(`Projects/${project.title}.md`, '## TODO\n\n- [ ] Review notes\n', { id: project.id });
   installation.project(`Projects/${coaching.title}.md`, '## TODO\n\n- [ ] Review notes\n', { id: coaching.id });
+  extra.forEach(({ title, status }, i) => installation.project(`Projects/${status ? 'Done/' : ''}${title}.md`, '## TODO\n\n', { id: projectId(10 + i) }));
   await installation.imported();
+  const areas = await installation.tool('gtd_list_areas', {}) as { areas: { id: string, title: string }[] };
+  const areaRef = { kind: 'area', source: 'vault', id: areas.areas.find(listed => listed.title === area.title)!.id };
   const { harness } = installation.host;
   return {
-    harness, installation, requests, classifications, replyEvents, replyReads: () => replyReads,
+    harness, installation, areaRef, requests, classifications, replyEvents, replyReads: () => replyReads,
     created: () => harness.behavior.emitThreadEvent('thread.created', { thread }),
     active: () => {
       thread = { ...thread, status: 'active' };
@@ -127,7 +126,6 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1') {
     setThread: (changes: Partial<typeof thread>) => { thread = { ...thread, ...changes }; },
     metadata: () => metadata,
     link: (value: Record<string, unknown>) => { metadata = value; },
-    projects: (changes: Partial<ProjectSnapshot>) => { projectInventory = { ...projectInventory, ...changes }; },
     /** Mark a Project done in the catalog, which linking checks. */
     done: async (id: string) => assert.equal((await installation.tool('gtd_change_project', { source: 'vault', id, status: 'done' })).state, 'applied'),
     failHistory: () => { historyFailure = true; },
@@ -203,7 +201,6 @@ const coachingTarget = { ...ref, id: coaching.id };
 const coachingPrompts = ['Can you find my notes from the session with Elena?', 'Let’s turn the notes into actions for my GTD project.'];
 
 async function startCoaching(f: Awaited<ReturnType<typeof fixture>>) {
-  f.projects({ projects: [coaching, project] });
   const first = request(1, coachingPrompts[0]!);
   const second = request(20, coachingPrompts[1]!);
   f.requests.splice(0, 2, first);
@@ -249,9 +246,8 @@ test('insufficient action evidence retains the suggestion and requires an explic
         else items.push(action);
       }
       if (scenario === 'multiple projects') items.push(await f.action(ref));
-      if (scenario === 'project and Area') items.push(await f.action(areaRef));
+      if (scenario === 'project and Area') items.push(await f.action(f.areaRef));
       if (scenario === 'inactive project') {
-        f.projects({ projects: [{ ...coaching, status: 'done' }, project] });
         await f.done(coaching.id);
       }
       f.replyEvents.push(...turn(second, items, { status: scenario === 'failed turn' ? 'failed' : 'completed' }));
@@ -361,11 +357,10 @@ test('the first completed reply supports the second prompt and only sends a cand
   process.env.PATH = bin;
   t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
 
-  const f = await fixture(null);
+  // A second Elena project makes the existing single-name fallback ambiguous.
+  const competing = { title: 'Schedule a visit with Elena Chen' };
+  const f = await fixture(null, [competing]);
   try {
-    // A second Elena project makes the existing single-name fallback ambiguous.
-    const competing = { ...coaching, id: 'Projects/Other.md', title: 'Schedule a visit with Elena Chen' };
-    f.projects({ projects: [coaching, competing] });
     const [first, second] = [request(1, coachingPrompts[0]!), request(20, coachingPrompts[1]!)];
     f.requests.splice(0, 2, first);
     f.replyEvents.push(...turn(first, [assistant(`PRIVATE-BEFORE I found your notes under **${coaching.title}**. PRIVATE-AFTER`)]));
@@ -387,17 +382,15 @@ test('the first completed reply supports the second prompt and only sends a cand
 });
 
 test('only visible completed replies from accepted inputs in the current prompt window provide evidence', async () => {
-  const f = await fixture(async prompts => prompts.length === 2 ? '0' : '2');
+  const hidden = ['Command output', 'Suppressed text', 'Nested output', 'Nested response', 'Retry answer',
+    'Failed answer', 'Internal answer', 'Unaccepted input', 'Fourth prompt', 'Partial stream'].map(title => ({ title }));
+  const f = await fixture(async prompts => prompts.length === 2 ? '0' : '2', hidden);
   try {
     const [first, second, third, fourth] = [request(1, 'Find my session notes.'), request(20, 'Turn them into actions.'),
       request(100, 'Where should I put these?'), request(130, 'More follow-up.')];
     const retry = request(40, 'Retry the lookup', { retryAttempt: 2, retryOfRequestId: first.data.requestId });
     const internal = request(60, 'An internal turn', { initiator: 'system' });
     f.requests.splice(0, 2, first, second, retry, internal, third, fourth);
-    const hidden = ['Command output', 'Suppressed text', 'Nested output', 'Nested response', 'Retry answer',
-      'Failed answer', 'Internal answer', 'Unaccepted input', 'Fourth prompt', 'Partial stream']
-      .map(title => ({ ...project, title, id: `Projects/${title}.md` }));
-    f.projects({ projects: [coaching, project, ...hidden] });
     const early = turn(first, [assistant(coaching.title),
       { type: 'commandExecution', id: 'tool', command: 'synthetic', cwd: '/', status: 'completed', approvalStatus: null, aggregatedOutput: 'Command output' },
       assistant('Suppressed text', { presentation: { label: { pending: 'Hidden', completed: 'Hidden' }, icon: { glyph: 'EyeOff' }, suppress: true } }),
@@ -455,7 +448,6 @@ test('grouped and steered inputs cannot leak later replies into an earlier attem
     const grouped = request(20, '', { inputGroups: [[text('Draft some actions.')], [text('Check the wording.')]] });
     const later = request(40, 'Another question.', { target: { kind: 'steer', expectedTurnId: 'turn-20' } });
     f.requests.splice(0, 2, first, grouped, later);
-    f.projects({ projects: [coaching, project] });
     const [started, accepted, reply, completed] = turn(grouped, [assistant(coaching.title)]);
     const laterEvents = turn(later, [assistant(project.title)], { turnId: 'turn-20' });
     f.replyEvents.push(...turn(first, [assistant(coaching.title)], { status: 'open' }), started!, accepted!, reply!,
@@ -481,9 +473,9 @@ test('a reply-history failure keeps prompt-only matching and logs a bounded diag
 });
 
 test('a unique name supports the selected project at two prompts and requires acceptance', async () => {
-  const f = await fixture();
+  // A finished Project with the same name is not a candidate.
+  const f = await fixture(undefined, [{ title: `${coaching.title}!`, status: 'done' }]);
   try {
-    f.projects({ projects: [coaching, { ...coaching, id: 'Projects/Done.md', status: 'done' }] });
     f.requests.splice(0, 2, request(1, coachingPrompts[0]!), request(2, coachingPrompts[1]!));
     await f.created(); await f.idle();
     assert.deepEqual(f.classifications[0]?.[1], [{ number: 1, title: coaching.title, kind: 'project' }]);
@@ -539,8 +531,8 @@ test('Area suggestion after abstention at two and dismissal survives duplicate l
     f.requests.push(request(3, 'The topic is studio operations and managing this space.'));
     await f.idle();
     assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [2, 3]);
-    assert.deepEqual(await f.read(), { ...areaRef, title: area.title });
-    await f.decide('dismiss', areaRef);
+    assert.deepEqual(await f.read(), { ...f.areaRef, title: area.title });
+    await f.decide('dismiss', f.areaRef);
     await f.created(); await f.idle();
     assert.equal(await f.read(), null); assert.equal(f.classifications.length, 2);
     assert.deepEqual(f.metadata(), {});
@@ -555,7 +547,7 @@ test('explicit association precedence and lifecycle races discard an in-flight m
     const wait = new Promise<void>(resolve => { finish = resolve; });
     const f = await fixture(async () => { began(); await wait; return '1'; });
     try {
-      if (race === 'existing') f.link({ area: areaRef });
+      if (race === 'existing') f.link({ area: f.areaRef });
       await f.created();
       const evaluating = f.idle();
       if (race !== 'existing') {
@@ -598,9 +590,9 @@ test('rejects ineligible threads and duplicate titles and attributes invalid out
     try { f.setThread(changes); await f.created(); await f.idle(); assert.equal(f.classifications.length, 0); }
     finally { await f.harness.lifecycle.dispose(); }
   }
-  const f = await fixture(async prompts => prompts.length === 2 ? '1' : '99 PRIVATE MODEL OUTPUT');
+  // A title differing only in punctuation is a duplicate.
+  const f = await fixture(async prompts => prompts.length === 2 ? '1' : '99 PRIVATE MODEL OUTPUT', [{ title: `${project.title}!` }]);
   try {
-    f.projects({ projects: [project, { ...project, id: 'Projects/Other.md' }] });
     await f.created(); await f.idle(); assert.equal(await f.read(), null);
     f.requests.push(request(3, 'Continue the lease discussion.'));
     await f.idle(); await f.idle(); assert.equal(await f.read(), null);
@@ -609,7 +601,7 @@ test('rejects ineligible threads and duplicate titles and attributes invalid out
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-test('diagnostics redact history, unknown classifier errors, partial inventories and publish failures', async () => {
+test('diagnostics redact history, unknown classifier errors and publish failures', async () => {
   const failed = await fixture();
   try {
     failed.failHistory(); await failed.created(); await failed.idle();
@@ -621,22 +613,13 @@ test('diagnostics redact history, unknown classifier errors, partial inventories
     throw Object.assign(new Error('SECRET-MESSAGE', { cause: new Error('SECRET-CAUSE') }), {
       code: 'SECRET-CODE', signal: 'SIGKILL', cmd: 'SECRET-ARGS', stdout: 'PRIVATE-RESPONSE', stderr: 'SECRET-STDERR',
     });
-  });
+  }, [{ title: 'Studio lease PRIVATE-TITLE' }]);
   try {
     unknown.requests[0] = request(1, 'Renew the studio lease. PRIVATE-PROMPT');
-    unknown.projects({ projects: [{ ...project, title: 'Studio lease PRIVATE-TITLE' }] });
     await unknown.created(); await unknown.idle(); await unknown.idle();
     assert.equal(await unknown.read(), null);
     diagnostics(unknown, [`stage=classification category=unknown thread_id=${threadId} prompt_count=2`]);
   } finally { await unknown.harness.lifecycle.dispose(); }
-
-  const partial = await fixture();
-  try {
-    partial.projects({ complete: false, malformedFrontmatter: ['PRIVATE-NOTE'] });
-    await partial.created(); await partial.idle();
-    assert.equal(partial.classifications.length, 0);
-    diagnostics(partial, [`stage=inventory category=partial thread_id=${threadId} prompt_count=2`]);
-  } finally { await partial.harness.lifecycle.dispose(); }
 
   const publish: Awaited<ReturnType<typeof fixture>> = await fixture(async () => { publish.failEligibility(); return '1'; });
   try {
@@ -687,7 +670,6 @@ test('reload retains a reserved attempt and a changed or vanished candidate cann
   const stale = await fixture();
   try {
     await stale.created(); await stale.idle(); assert.ok(await stale.read());
-    stale.projects({ projects: [{ ...project, status: 'done' }] });
     await stale.done(project.id);
     await assert.rejects(stale.decide('accept'));
     assert.deepEqual(stale.metadata(), {});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { registerActionTools } from '../core/action-tools.ts';
@@ -13,10 +13,7 @@ test('the Actions view reads active projects and Areas and preserves context suf
     '- [X] Buy timber', '  - [/] Nested task', '- [/] Measure the boards [[Contexts/Deep Work]]',
     '- [ ] Pick up the tools [[Contexts/Errands]]',
   ].join('\n');
-  let failArea = false;
-  const installation = new Installation({ rpc: ({ method, input }) => {
-    if (failArea && method === 'readNoteSection' && input.path === area) throw new Error('private-note-sentinel');
-  } });
+  const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
   installation.folders.push('Areas/Folder', 'Contexts', 'Contexts/Nested');
   for (const [name, color] of [['Anna'], ['Deep Work', '#7C3AED'], ['Errands', 'red'], ['Nested/Other']])
@@ -42,8 +39,12 @@ test('the Actions view reads active projects and Areas and preserves context suf
   }>;
   const result = await browse();
   assert.equal(result.complete, true);
-  assert.deepEqual(result.actions[0]?.areas, [{ id: area, title: 'Home' }, { id: 'Areas/Folder/', title: 'Folder' }]);
-  assert.deepEqual(result.actions.at(-1)?.areas, [{ id: area, title: 'Home' }]);
+  // Areas are named by their GTD IDs.
+  const areaIds = Object.fromEntries((await harness.behavior.callRpc('listAreas', {}) as { areas: { id: string; notePath: string }[] })
+    .areas.map(row => [row.notePath, row.id]));
+  const home = { id: areaIds[area], title: 'Home' };
+  assert.deepEqual(result.actions[0]?.areas, [home, { id: areaIds['Areas/Folder/'], title: 'Folder' }]);
+  assert.deepEqual(result.actions.at(-1)?.areas, [home]);
   assert.deepEqual(result.actions.map(action => [body(action), action.next]), [
     ['Nested task', false], ['Measure the boards', true], ['Pick up the tools', false], ['Replace the filter', true],
   ]);
@@ -105,7 +106,12 @@ test('the Actions view reads active projects and Areas and preserves context suf
     await harness.behavior.callRpc('changeNoteAction', { ...project, operationId: randomUUID(),
       change: { operation: 'add', text, contexts: text === 'Inspect the bench' ? [] : ['Waiting For'] } });
   await edit('Get the finish sample', { status: 'in_progress' });
-  installation.notes.set(area, `## TODO\n\n- [ ] Receive the warranty ${waitingFor}\n`);
+  const areaRef = { kind: 'area' as const, source: 'vault', id: home.id };
+  const homeActions = await harness.behavior.callRpc('readNoteActions', areaRef) as { version: string };
+  await harness.behavior.callRpc('changeNoteAction', { ...areaRef, operationId: randomUUID(),
+    change: { operation: 'edit', line: 1, version: homeActions.version, complete: true } });
+  await harness.behavior.callRpc('changeNoteAction', { ...areaRef, operationId: randomUUID(),
+    change: { operation: 'add', text: 'Receive the warranty', contexts: ['Waiting For'] } });
   const waitFilter = { context: 'Waiting For', limit: 2 };
   const nextWaits = await agentRead('gtd_browse_actions', waitFilter);
   assert.deepEqual(nextWaits.actions.map(({ text }: { text: string }) => text), ['Receive the warranty']);
@@ -121,173 +127,101 @@ test('the Actions view reads active projects and Areas and preserves context suf
     .map(({ id, text, status }) => [id, text, status]), [
     [project.id, 'Get the finish sample', 'in_progress'],
     [project.id, 'Receive the delivery date', 'todo'],
-    [area, 'Receive the warranty', 'todo'],
+    [home.id, 'Receive the warranty', 'todo'],
   ]);
-
-  failArea = true;
-  assert.equal((await browse()).nextComplete, false);
-  assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /private-note-sentinel/);
 });
 
-test('action tools and CLI share the TODO section and check its note version before writing', async () => {
-  const area = { kind: 'area', source: 'one', id: 'Life/Areas/Home.md' };
-  // A second Area note exercises the same Obsidian TODO path that every Area uses. Imported Projects keep their Actions in GTD.
-  const workshop = { kind: 'area', source: 'one', id: 'Life/Areas/Workshop.md' };
-  const projectPath = 'Life/Projects/Active/Build a bench.md';
-  const original = ['```', '- [ ] Example', '```', '', '- [ ] Buy **paint**', '- [x] Call the shop'].join('\r\n');
-  const sections = new Map([[area.id, original], [workshop.id, '']]);
-  const version = (path: string) => createHash('sha256').update(path + sections.get(path)).digest('hex');
-  let writes = 0;
-  let fail = false;
-  const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one/Life' }, sdk: { plugins: {
-    async callRpc(args: any) {
-      if (args.method === 'vaultLocations') return { vaults: [{ id: 'one', root: 'Life', name: 'Vault' }], incomplete: false };
-      const { path, heading, vaultId, operationId, expectedHash, text } = args.input;
-      assert.equal(heading, 'TODO');
-      assert.equal(vaultId, 'one');
-      assert.ok(sections.has(path));
-      if (args.method === 'readNoteSection') return { text: sections.get(path), hash: version(path) };
-      assert.equal(args.method, 'writeNoteSection');
-      assert.equal(expectedHash, version(path));
-      writes++;
-      if (fail) throw new Error('synthetic-private-note-body');
-      sections.set(path, text.replace(/\s+$/u, ''));
-      return { operationId, outcome: 'saved_locally_pending_sync' };
-    },
-  } } });
-  await plugin(bb);
+test('Area Action tools, CLI and RPC share one list in GTD and check its version before saving', async t => {
+  const original = ['```', '- [ ] Example', '```', '', '- [ ] Buy **paint**', '- [x] Call the shop'].join('\n');
+  const installation = new Installation();
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  installation.notes.set('Areas/Home.md', `## TODO\n\n${original}\n`);
+  installation.notes.set('Areas/Workshop.md', '## TODO\n\n');
+  await installation.imported();
+  const { harness } = installation.host;
+  const ids = Object.fromEntries((await harness.behavior.callRpc('listAreas', {}) as { areas: { id: string; title: string }[] })
+    .areas.map(row => [row.title, row.id]));
+  const area = { kind: 'area', source: 'vault', id: ids.Home };
+  const workshop = { kind: 'area', source: 'vault', id: ids.Workshop };
+  const areaRef = { source: area.source, id: area.id };
+  const writes = installation.writes.length;
   const tool = async (name: string, input: unknown) => {
     const response = await harness.behavior.callAgentTool(`gtd_${name}`, input);
     assert.ok(typeof response !== 'string' && !response.isError);
     return JSON.parse((response.content[0] as { text: string }).text);
   };
-  try {
-    const list = await tool('list_actions', area);
-    const areaRef = { source: area.source, id: area.id };
-    assert.deepEqual(await harness.behavior.callRpc('readAreaActions', areaRef), list);
-    assert.deepEqual(await harness.behavior.callRpc('readNoteActions', area), list);
-    assert.deepEqual(list.actions, [
-      { line: 5, text: 'Buy **paint**', status: 'todo', complete: false },
-      { line: 6, text: 'Call the shop', status: 'done', complete: true },
-    ]);
-    const help = await harness.behavior.runCli(['actions', '--help']);
-    assert.equal(help.exitCode, 0);
-    for (const word of ['list', 'add', 'edit', 'delete']) assert.match(help.stdout!, new RegExp(word));
-    const add = await harness.behavior.runCli(['actions', 'add', '--kind', 'area', '--source', 'one', '--id', workshop.id,
-      '--text', 'Measure the boards', '--json']);
-    assert.equal(add.exitCode, 0);
-    assert.equal(sections.get(workshop.id), '- [ ] Measure the boards');
-    assert.equal((await tool('edit_action', { ...area, version: list.version, line: 5, text: 'Buy **primer**', complete: true })).outcome, 'saved_locally_pending_sync');
-    assert.equal(sections.get(area.id), original.replace('[ ] Buy **paint**', '[x] Buy **primer**'));
-    const { operationId: rejectedOperationId, ...rejected } = await tool('delete_action', { ...area, version: list.version, line: 6 });
-    assert.match(rejectedOperationId, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(rejected, { outcome: 'not_saved', reason: 'changed' });
-    assert.equal(writes, 2);
-    const latest = await tool('list_actions', area);
-    assert.equal((await tool('delete_action', { ...area, version: latest.version, line: 6 })).outcome, 'saved_locally_pending_sync');
-    assert.equal(sections.get(area.id), original.replace('[ ] Buy **paint**', '[x] Buy **primer**').split('\r\n').slice(0, -1).join('\r\n'));
-    await assert.rejects(() => harness.behavior.callRpc('readAreaActions', { source: 'one', id: projectPath }), /Could not load actions/);
-    const operationId = 'd3091c3e-00bb-4dc3-a52f-f1ba7f5069b6';
-    const edit = { operation: 'edit', line: 5, version: version(area.id), complete: false };
-    assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId, change: edit }), { outcome: 'saved_locally_pending_sync' });
-    assert.match(sections.get(area.id)!, /\[ \] Buy \*\*primer\*\*/);
-    assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId: randomUUID(), change: { ...edit, complete: true } }), {
-      outcome: 'not_saved', reason: 'changed',
-    });
-    const newAction = { operation: 'add', text: 'Check the supplies' };
-    assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef,
-      operationId: 'e66439a2-f72f-4c92-b007-99e244d689dd', change: newAction }), { outcome: 'saved_locally_pending_sync' });
-    assert.match(sections.get(area.id)!, /^- \[ \] Check the supplies\r\n/);
-    const projectList = await tool('list_actions', workshop);
-    assert.deepEqual(await harness.behavior.callRpc('readNoteActions', workshop), projectList);
-    const setProjectStatus = (status: 'todo' | 'in_progress' | 'done') => harness.behavior.callRpc('changeNoteAction', {
-      ...workshop, operationId: randomUUID(), change: { operation: 'edit', line: 1, version: version(workshop.id), status },
-    }) as Promise<{ outcome: string; completionVersion: string; previousStatus?: 'todo' | 'in_progress' }>;
-    const cliEdit = (status: string) => harness.behavior.runCli(['actions', 'edit', '--kind', 'area', '--source', 'one', '--id',
-      workshop.id, '--line', '1', '--version', version(workshop.id), '--status', status]);
-    assert.equal((await cliEdit('in_progress')).exitCode, 0);
-    assert.deepEqual((await tool('list_actions', workshop)).actions, [
-      { line: 1, text: 'Measure the boards', status: 'in_progress', complete: false },
-    ]);
-    assert.match((await harness.behavior.runCli(['actions', 'list', '--kind', 'area', '--source', 'one', '--id', workshop.id])).stdout!,
-      /\[\/\] Measure the boards/);
-    assert.equal((await tool('edit_action', { ...workshop, line: 1, version: version(workshop.id), complete: false })).outcome, 'saved_locally_pending_sync');
-    assert.equal(sections.get(workshop.id), '- [ ] Measure the boards');
-    assert.equal((await tool('edit_action', { ...workshop, line: 1, version: version(workshop.id), status: 'in_progress' })).outcome, 'saved_locally_pending_sync');
-    assert.equal(sections.get(workshop.id), '- [/] Measure the boards');
-    await assert.rejects(() => harness.behavior.callRpc('changeNoteAction', { ...workshop, operationId: randomUUID(),
-      change: { operation: 'edit', line: 1, version: version(workshop.id), status: 'in_progress', complete: true } }), /rpc input validation failed/);
-    const undo = (sectionVersion: string, previousStatus?: 'todo' | 'in_progress') => harness.behavior.callRpc('changeNoteAction', {
-      ...workshop, operationId: randomUUID(), change: { operation: 'undoCompletion', line: 1, sectionVersion, previousStatus },
-    });
-    const slashCompletion = await setProjectStatus('done');
-    assert.equal(slashCompletion.previousStatus, 'in_progress');
-    assert.equal(sections.get(workshop.id), '- [x] Measure the boards');
-    assert.deepEqual(await undo(slashCompletion.completionVersion, slashCompletion.previousStatus), { outcome: 'saved_locally_pending_sync' });
-    assert.equal(sections.get(workshop.id), '- [/] Measure the boards');
-    assert.equal((await cliEdit('complete')).exitCode, 0);
-    assert.equal(sections.get(workshop.id), '- [x] Measure the boards');
-    assert.equal((await cliEdit('open')).exitCode, 0);
-    assert.equal(sections.get(workshop.id), '- [ ] Measure the boards');
-    const complete = () => setProjectStatus('done');
-    const completion = await complete();
-    assert.equal(completion.outcome, 'saved_locally_pending_sync');
-    assert.match(completion.completionVersion, /^[0-9a-f]{64}$/);
-    assert.equal(sections.get(workshop.id), '- [x] Measure the boards');
-    assert.deepEqual(await undo(completion.completionVersion), { outcome: 'saved_locally_pending_sync' });
-    assert.equal(sections.get(workshop.id), '- [ ] Measure the boards');
-    const secondCompletion = await complete();
-    const rename = { operation: 'edit', line: 1, text: 'Measure the oak boards', version: projectList.version };
-    const renameAction = { ...workshop, operationId: '001a5b25-0998-4965-9ca5-a225ce1b4a10', change: rename };
-    assert.deepEqual(await harness.behavior.callRpc('changeNoteAction', renameAction), { outcome: 'not_saved', reason: 'changed' });
-    assert.deepEqual(await harness.behavior.callRpc('changeNoteAction', {
-      ...renameAction, operationId: '07ecac7f-138c-4963-9178-8eb139ec9b90', change: { ...rename, version: version(workshop.id) },
-    }), { outcome: 'saved_locally_pending_sync' });
-    assert.equal(sections.get(workshop.id), '- [x] Measure the oak boards');
-    const writesBeforeStaleUndo = writes;
-    assert.deepEqual(await undo(secondCompletion.completionVersion), { outcome: 'not_saved', reason: 'changed' });
-    assert.equal(writes, writesBeforeStaleUndo);
-    assert.equal(sections.get(workshop.id), '- [x] Measure the oak boards');
-    await assert.rejects(() => harness.behavior.callRpc('readNoteActions', { kind: 'project', source: 'one', id: area.id }), /Could not load/);
-    fail = true;
-    assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef,
-      operationId: '8ea8d229-b352-4d4d-b001-c74167104724', change: newAction }), { outcome: 'uncertain' });
-    const failed = await tool('add_action', { ...area, text: 'Check the supplies' });
-    assert.equal(failed.outcome, 'uncertain');
-    assert.match(failed.operationId, /^[0-9a-f-]{36}$/);
-    const logs = JSON.stringify(harness.inspection.logEntries);
-    assert.match(logs, /GTD actions_write reply_unavailable/);
-    assert.doesNotMatch(logs, /synthetic-private-note-body|Check the supplies/);
-  } finally { await harness.lifecycle.dispose(); }
+  const list = await tool('list_actions', area);
+  assert.deepEqual(await harness.behavior.callRpc('readAreaActions', areaRef), list);
+  assert.deepEqual(await harness.behavior.callRpc('readNoteActions', area), list);
+  assert.deepEqual(list.actions.map(({ text, status }: { text: string; status: string }) => [text, status]),
+    [['Buy **paint**', 'todo'], ['Call the shop', 'done']]);
+  const [paint, shop] = list.actions.map((action: { line: number }) => action.line);
+  const help = await harness.behavior.runCli(['actions', '--help']);
+  for (const word of ['list', 'add', 'edit', 'delete']) assert.match(help.stdout!, new RegExp(word));
+  const add = await harness.behavior.runCli(['actions', 'add', '--kind', 'area', '--source', 'vault', '--id', workshop.id,
+    '--text', 'Measure the boards', '--json']);
+  assert.equal(add.exitCode, 0);
+  const texts = async (target: object) => (await tool('list_actions', target)).actions
+    .map(({ text, status }: { text: string; status: string }) => `${status}:${text}`);
+  assert.deepEqual(await texts(workshop), ['todo:Measure the boards']);
+  assert.equal((await tool('edit_action', { ...area, version: list.version, line: paint, text: 'Buy **primer**', complete: true })).outcome, 'saved_in_gtd');
+  const { operationId: rejectedOperationId, ...rejected } = await tool('delete_action', { ...area, version: list.version, line: shop });
+  assert.match(rejectedOperationId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(rejected, { outcome: 'not_saved', reason: 'changed' });
+  const latest = await tool('list_actions', area);
+  assert.equal((await tool('delete_action', { ...area, version: latest.version, line: latest.actions.at(-1).line })).outcome, 'saved_in_gtd');
+  assert.deepEqual(await texts(area), ['done:Buy **primer**']);
+  await assert.rejects(() => harness.behavior.callRpc('readNoteActions', { kind: 'project', ...areaRef }), /Could not load/);
+  const operationId = 'd3091c3e-00bb-4dc3-a52f-f1ba7f5069b6';
+  const current = await tool('list_actions', area);
+  const edit = { operation: 'edit', line: current.actions[0].line, version: current.version, complete: false };
+  assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId, change: edit }), { outcome: 'saved_in_gtd' });
+  assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId: randomUUID(), change: { ...edit, complete: true } }), {
+    outcome: 'not_saved', reason: 'changed',
+  });
+  assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId: randomUUID(),
+    change: { operation: 'add', text: 'Check the supplies' } }), { outcome: 'saved_in_gtd' });
+  assert.deepEqual(await texts(area), ['todo:Check the supplies', 'todo:Buy **primer**']);
+  // Completion offers an undo while the list is unchanged.
+  const version = async () => (await tool('list_actions', workshop)).version as string;
+  const setStatus = async (status: 'todo' | 'in_progress' | 'done') => harness.behavior.callRpc('changeNoteAction', {
+    ...workshop, operationId: randomUUID(), change: { operation: 'edit', line: 1, version: await version(), status },
+  }) as Promise<{ outcome: string; completionVersion: string; previousStatus?: 'todo' | 'in_progress' }>;
+  const cliEdit = async (status: string) => harness.behavior.runCli(['actions', 'edit', '--kind', 'area', '--source', 'vault', '--id',
+    workshop.id, '--line', '1', '--version', await version(), '--status', status]);
+  assert.equal((await cliEdit('in_progress')).exitCode, 0);
+  assert.match((await harness.behavior.runCli(['actions', 'list', '--kind', 'area', '--source', 'vault', '--id', workshop.id])).stdout!,
+    /\[\/\] Measure the boards/);
+  const undo = (sectionVersion: string, previousStatus?: 'todo' | 'in_progress') => harness.behavior.callRpc('changeNoteAction', {
+    ...workshop, operationId: randomUUID(), change: { operation: 'undoCompletion', line: 1, sectionVersion, previousStatus },
+  });
+  const completion = await setStatus('done');
+  assert.equal(completion.previousStatus, 'in_progress');
+  assert.match(completion.completionVersion, /^[0-9a-f]{64}$/);
+  assert.deepEqual(await undo(completion.completionVersion, completion.previousStatus), { outcome: 'saved_in_gtd' });
+  assert.deepEqual(await texts(workshop), ['in_progress:Measure the boards']);
+  const second = await setStatus('done');
+  assert.equal((await tool('edit_action', { ...workshop, line: 1, version: await version(), text: 'Measure the oak boards' })).outcome, 'saved_in_gtd');
+  assert.deepEqual(await undo(second.completionVersion), { outcome: 'not_saved', reason: 'changed' });
+  assert.deepEqual(await texts(workshop), ['done:Measure the oak boards']);
+  const latestVersion = await version();
+  await assert.rejects(() => harness.behavior.callRpc('changeNoteAction', { ...workshop, operationId: randomUUID(),
+    change: { operation: 'edit', line: 1, version: latestVersion, status: 'in_progress', complete: true } }), /rpc input validation failed/);
+  // Every save stayed in GTD.
+  assert.equal(installation.writes.length, writes);
 });
 
-test('an agent can inspect successful, rejected and interrupted action saves by retained ID', async () => {
-  // Obsidian save receipts exist for Obsidian-backed TODO sections, which are Area notes.
-  const area = { kind: 'area', source: 'one', id: 'Areas/sentinel-private-path.md' };
-  const hash = 'a'.repeat(64);
-  const at = '2026-01-01T00:00:00.000Z';
-  const receipts = new Map<string, { stage: string; outcome: string }>();
-  let mode = 'normal';
-  let writes = 0;
-  const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'one' }, sdk: { plugins: {
-    async callRpc({ method, input }: any) {
-      if (method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'Vault' }], incomplete: false };
-      if (method === 'readNoteSection') return { hash, text: '- [ ] sentinel-private-text' };
-      if (method === 'actionSaveReceipt') {
-        const receipt = receipts.get(input.operationId);
-        return { receipt: receipt ? { source: 'obsidian_ledger', ...receipt, at } : null, coverage: 'available' };
-      }
-      assert.equal(method, 'writeNoteSection');
-      writes++;
-      const { operationId } = input;
-      if (mode === 'busy') return { operationId, outcome: 'not_saved', reason: 'busy' };
-      receipts.set(operationId, mode === 'interrupted' ? { stage: 'publication_dispatched', outcome: 'uncertain' }
-        : { stage: 'terminal_receipt', outcome: 'saved_locally_pending_sync' });
-      if (mode !== 'normal') throw new Error('sentinel-private-rpc-failure');
-      return { operationId, outcome: 'saved_locally_pending_sync' };
-    },
-  } } });
-  await plugin(bb);
+test('an agent can inspect an Action save by its retained ID, including one Obsidian recorded before the upgrade', async t => {
+  const legacy = '019b76da-a800-7000-8000-000000000009';
+  const installation = new Installation({ rpc: ({ method, input }) => method === 'actionSaveReceipt' ? {
+    receipt: input.operationId === legacy ? { source: 'obsidian_ledger', stage: 'terminal_receipt', outcome: 'saved_locally_pending_sync',
+      at: '2026-01-01T00:00:00.000Z' } : null, coverage: 'available' } : undefined });
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  installation.notes.set('Areas/Home.md', '## TODO\n\n- [ ] sentinel-private-text\n');
+  await installation.imported();
+  const { harness } = installation.host;
+  const [home] = (await harness.behavior.callRpc('listAreas', {}) as { areas: { id: string }[] }).areas;
+  const area = { kind: 'area', source: 'vault', id: home.id };
   const send = async (name: string, input: unknown) => {
     const result = await harness.behavior.callAgentTool(name, input, { threadId: 'reader' });
     assert.ok(typeof result !== 'string' && !result.isError);
@@ -295,54 +229,17 @@ test('an agent can inspect successful, rejected and interrupted action saves by 
   };
   const inspect = (operationId: string) => send('gtd_inspect_action_save', { operationId });
   const operationId = (index: number) => `019b76da-a800-7000-8000-00000000000${index}`;
-  const edit = (index: number, version = hash) => send('gtd_edit_action',
-    { ...area, operationId: operationId(index), line: 1, version, status: 'in_progress' });
-  try {
-    assert.equal((await edit(1)).operationId, operationId(1));
-    const normal = await inspect(operationId(1));
-    assert.equal(normal.status, 'confirmed_local_save');
-    assert.equal(normal.gtd.stage, 'obsidian_reply');
-    assert.equal(normal.obsidian.receipt.stage, 'terminal_receipt');
-
-    assert.equal((await edit(2, 'b'.repeat(64))).outcome, 'not_saved');
-    const stale = await inspect(operationId(2));
-    assert.equal(stale.status, 'rejected_before_publication');
-    assert.equal(stale.lastKnownStage, 'preparing');
-    assert.equal(stale.gtd.category, 'changed');
-    assert.equal(stale.obsidian, null);
-    assert.equal(writes, 1);
-
-    mode = 'busy';
-    assert.equal((await edit(3)).outcome, 'not_saved');
-    const busy = await inspect(operationId(3));
-    assert.equal(busy.status, 'rejected_before_publication');
-    assert.equal(busy.gtd.category, 'busy');
-
-    mode = 'lost_reply';
-    const lost = await harness.behavior.callRpc('changeNoteAction', {
-      ...area, operationId: operationId(4), change: { operation: 'edit', line: 1, version: hash, status: 'in_progress' },
-    });
-    assert.deepEqual(lost, { outcome: 'uncertain' });
-    const recovered = await inspect(operationId(4));
-    assert.equal(recovered.status, 'confirmed_local_save');
-    assert.equal(recovered.gtd.category, 'reply_unavailable');
-    assert.equal(recovered.obsidian.receipt.stage, 'terminal_receipt');
-
-    mode = 'interrupted';
-    assert.equal((await edit(5)).outcome, 'uncertain');
-    const interrupted = await inspect(operationId(5));
-    assert.equal(interrupted.status, 'unresolved');
-    assert.equal(interrupted.lastKnownStage, 'publication_dispatched');
-    assert.equal(interrupted.missingEvidence, 'terminal_publication_or_rejection_evidence');
-    const cli = await harness.behavior.runCli(['actions', 'inspect-save', '--operation-id', operationId(5)]);
-    assert.deepEqual(JSON.parse(cli.stdout!), interrupted);
-    assert.equal((await inspect(operationId(6))).missingEvidence, 'operation_record');
-    assert.equal((await edit(5)).outcome, 'uncertain');
-    assert.equal(writes, 4);
-    const logs = JSON.stringify(harness.inspection.logEntries);
-    assert.match(logs, new RegExp(`reply_unavailable stage=obsidian_request operationId=${operationId(5)}`));
-    assert.doesNotMatch(JSON.stringify([normal, stale, busy, recovered, interrupted, logs]), /sentinel-private/);
-  } finally { await harness.lifecycle.dispose(); }
+  const { version } = await send('gtd_list_actions', area);
+  assert.equal((await send('gtd_edit_action', { ...area, operationId: operationId(1), line: 1, version, status: 'in_progress' })).outcome, 'saved_in_gtd');
+  const saved = await inspect(operationId(1));
+  assert.deepEqual([saved.domainCommit, saved.status], ['committed', 'saved_in_gtd']);
+  assert.equal((await send('gtd_edit_action', { ...area, operationId: operationId(2), line: 1, version: 'b'.repeat(64), status: 'done' })).outcome, 'not_saved');
+  assert.equal((await inspect(operationId(3))).missingEvidence, 'operation_record');
+  const before = await inspect(legacy);
+  assert.equal(before.status, 'confirmed_local_save');
+  const cli = await harness.behavior.runCli(['actions', 'inspect-save', '--operation-id', legacy]);
+  assert.deepEqual(JSON.parse(cli.stdout!), before);
+  assert.doesNotMatch(JSON.stringify([saved, before, harness.inspection.logEntries]), /sentinel-private/);
 });
 
 test('a Project Action saved in GTD is confirmed thread-link evidence, as an Obsidian save is', async t => {

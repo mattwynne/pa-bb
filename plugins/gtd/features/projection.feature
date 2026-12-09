@@ -64,3 +64,31 @@ Feature: Obsidian shows what GTD decided
   Scenario: Changing only letter case renames the note
     When I rename "Paint the fence" to "Paint The Fence"
     Then its note and companion folder are called "Paint The Fence"
+
+  Scenario: Renaming an Area renames its note and companion folder, and its Projects link to the new name
+    Given GTD has imported the Areas and "Home" has a companion folder
+    When I rename the Area "Home" to "House"
+    Then the Area note and companion folder are called "House"
+    And the note for "Paint the fence" links to "Areas/House.md"
+
+  Scenario: A child Area follows its parent's companion folder
+    Given GTD has imported the Areas and "Home" has a companion folder
+    And the nested note "Areas/Home/Garden.md"
+    And I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
+    When I rename the Area "Home" to "House"
+    Then the note for "Paint the fence" links to "Areas/House/Garden.md"
+    And "Areas/Home/Garden.md" still refers to the Area "Garden"
+
+  Scenario: Filing a Project in a nested note links it there and creates no note
+    Given GTD has imported the Areas and "Home" has a companion folder
+    And the nested note "Areas/Home/Garden.md"
+    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
+    Then the note for "Paint the fence" links to "Areas/Home/Garden.md"
+    And no note was created
+
+  Scenario: An Area note that has gone missing is not recreated
+    Given GTD has imported the Areas and "Home" has a companion folder
+    And someone deletes the note for the Area "Home" in Obsidian
+    When I rename the Area "Home" to "House"
+    Then no note is created for it
+    And GTD shows that Obsidian is not yet updated for the Area "House" because its note is missing

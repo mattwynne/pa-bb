@@ -7,8 +7,9 @@ import { areaId, type GtdWorld } from '../support/world.ts';
 Given('a GTD catalog with the Areas {string} and {string}', function (this: GtdWorld, _first: string, _second: string) {
   this.open();
 });
-Given('Obsidian is not connected', function (this: GtdWorld) {
+Given('Obsidian is not connected', function (this: GtdWorld & { installation?: { offline: boolean } }) {
   if (this.vault) this.vault.connected = false;
+  if (this.installation) this.installation.offline = true;
 });
 
 Given('the Project {string}', function (this: GtdWorld, title: string) {

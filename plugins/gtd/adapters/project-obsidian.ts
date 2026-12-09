@@ -1,10 +1,12 @@
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import type { AreaState } from '../application/areas.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading } from '../core/relationships.ts';
 import { pathKey } from '../core/path-key.ts';
+import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import { areaLookup, noteEvidence, projectFromNote, readVaultInventory, vaultRpc } from './obsidian.ts';
 
@@ -25,6 +27,7 @@ export interface ProjectOwners {
 }
 export type Layout = { root: string; projectsFolder: string; areasFolder: string };
 export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
+export type AreaProjectionItem = { area: AreaState; generation: string; path: string };
 export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string };
 
 type Scan = Awaited<ReturnType<ProjectVault['inventory']>>;
@@ -36,9 +39,12 @@ const stem = (path: string) => path.slice(0, -3);
 const areaValue = (paths: string[]) => paths.length === 1 ? paths[0] : paths;
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every(id => b.includes(id));
 
-/** Make the vault match GTD's Projects. Writes only what differs, so a second pass changes nothing. */
+/**
+ * Make the vault match GTD's Projects and Areas. Writes only what differs, so a second pass changes nothing.
+ * `areaPath` gives the note path a Project's Area reference is written as.
+ */
 export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: ProjectOwners,
-  aliasOwner: (path: string) => string | undefined) {
+  aliasOwner: (path: string) => string | undefined, areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner'>) {
   const projectRoot = posix.join(layout.root, layout.projectsFolder);
   const areaRoot = posix.join(layout.root, layout.areasFolder);
   return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
@@ -58,7 +64,54 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }, { check });
+  }, { check, areas: projectAreas });
+
+  /** Move each renamed Area's note and companion folder. GTD never creates an Area note. */
+  async function projectAreas(items: AreaProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
+    const results: ProjectionResult[] = [];
+    for (const item of items) {
+      if (signal.aborted) break;
+      try {
+        results.push({ id: item.area.id, ...await owners.hold(item.generation, () => projectArea(item, signal)) });
+      } catch (error) {
+        results.push({ id: item.area.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
+      }
+    }
+    return results;
+  }
+  async function projectArea({ area, generation, path: lastPath }: AreaProjectionItem, signal: AbortSignal) {
+    // Only an Area with its own note directly in the Areas folder can be renamed.
+    if (area.folder || area.parentId) return { path: lastPath, changed: 0 };
+    const scan = await vault.inventory([areaRoot], signal);
+    const notes = new Map(scan.notes.map(note => [note.path, note]));
+    const keys = new Set([...scan.folders, ...scan.notes.map(note => note.path)].map(pathKey));
+    const recorded = notes.get(lastPath);
+    const moved = scan.notes.filter(note => note.properties.id === area.id && posix.dirname(note.path) === areaRoot);
+    if (moved.length > 1) throw new ProjectionHold('duplicate_id');
+    const current = recorded && (recorded.properties.id ?? area.id) === area.id ? lastPath : moved[0]?.path;
+    if (!current) throw new ProjectionHold('note_missing');
+    const destination = `${areaRoot}/${area.title}.md`;
+    const own = new Set([current, lastPath].flatMap(path => [pathKey(path), pathKey(stem(path))]));
+    const occupied = (path: string) => keys.has(pathKey(path)) && !own.has(pathKey(path)) ||
+      (areas?.aliasOwner(path) ?? area.id) !== area.id;
+    let changed = 0;
+    if (current !== destination) {
+      if (occupied(destination) || occupied(stem(destination))) throw new ProjectionHold('destination_occupied');
+      const note = await vault.note(current, signal);
+      if (!note || note.properties.id !== notes.get(current)!.properties.id) throw new ProjectionHold('changed');
+      await vault.move(current, destination, 'note', note.hash, signal);
+      changed++;
+    }
+    const folders = new Set(scan.folders);
+    const companion = [current, lastPath].find(path => folders.has(stem(path)));
+    if (companion && stem(companion) !== stem(destination)) {
+      if (occupied(stem(destination)) && pathKey(stem(companion)) !== pathKey(stem(destination))) throw new ProjectionHold('destination_occupied');
+      await vault.move(stem(companion), stem(destination), 'folder', undefined, signal);
+      changed++;
+    }
+    if (changed) await owners.rebind(generation, destination, signal);
+    return { path: destination, changed };
+  }
 
   async function projectOne({ project, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scan, signal: AbortSignal) {
     let changed = 0;
@@ -121,7 +174,9 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     throw new ProjectionHold('status_folder_missing');
   }
   function noteText(project: ProjectState, body?: string | null) {
-    const area = project.areaIds.length ? `area: ${JSON.stringify(areaValue(project.areaIds))}\n` : '';
+    const paths = project.areaIds.map(id => areas ? areas.pathOf(id) : id);
+    if (paths.some(path => path === undefined)) throw new ProjectionHold('area_unresolved');
+    const area = paths.length ? `area: ${JSON.stringify(areaValue(paths as string[]))}\n` : '';
     const defer = project.deferUntil ? `defer-until: ${project.deferUntil}\n` : '';
     // Supplied Markdown keeps its content. GTD owns the frontmatter fields it writes.
     const content = body?.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
@@ -130,11 +185,14 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   // A field GTD did not read is never written: Areas it could not read stay as they are until assigned in GTD.
   function differences(project: ProjectState, path: string, properties: Record<string, unknown>,
     resolve: (ref: unknown, from: string) => string | undefined, areasRead = true) {
-    const areas = [properties.area ?? []].flat().map(ref => resolve(ref, path));
+    const written = [properties.area ?? []].flat().map(ref => resolve(ref, path));
+    // Before Areas are imported, a Project's Area references are their paths.
+    const wanted = project.areaIds.map(id => areas ? areas.pathOf(id) : id);
+    if (areasRead && wanted.some(target => target === undefined)) throw new ProjectionHold('area_unresolved');
     const set: Record<string, unknown> = {};
     const remove: string[] = [];
-    if (areasRead && (areas.some(id => id === undefined) || !sameSet(areas as string[], project.areaIds))) {
-      if (project.areaIds.length) set.area = areaValue(project.areaIds);
+    if (areasRead && (written.some(id => id === undefined) || !sameSet(written as string[], wanted as string[]))) {
+      if (wanted.length) set.area = areaValue(wanted as string[]);
       else remove.push('area');
     }
     const deferred = properties['defer-until'];
@@ -192,8 +250,26 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   }
 }
 
-/** Project one page of marked Projects and record each result. A failure keeps the mark. */
-export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'projected' | 'failed'>, project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32) {
+type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
+/**
+ * Project one page of marked Areas, then of marked Projects, and record each result. A failure keeps the mark.
+ * An Area that moved marks the Projects filed in it, so their Area field follows in this pass.
+ */
+export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'projected' | 'failed' | 'markFiled'>,
+  project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks) {
+  const areaItems = areaMarks?.pending(limit) ?? [];
+  const areaReasons = new Set<string>();
+  let areasFailed = 0, areasChanged = 0;
+  for (const result of areaItems.length ? await project.areas(areaItems, signal) : []) {
+    if ('path' in result) {
+      areaMarks!.projected(result.id, areaItems.find(row => row.area.id === result.id)!.revision, result.path, marks.markFiled);
+      areasChanged += result.changed;
+    } else {
+      areaMarks!.failed(result.id, result.failure);
+      areaReasons.add(result.failure);
+      areasFailed++;
+    }
+  }
   const items = marks.pending(limit);
   const results = items.length ? await project(items, signal) : [];
   const reasons = new Set<string>();
@@ -208,7 +284,9 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       failed++;
     }
   }
-  return { projects: results.length, changed, failed, reasons: [...reasons].sort(), more: items.length === limit && failed === 0 };
+  for (const reason of areaReasons) reasons.add(reason);
+  return { areas: areaItems.length, projects: results.length, changed: changed + areasChanged, failed: failed + areasFailed,
+    reasons: [...reasons].sort(), more: (items.length === limit || areaItems.length === limit) && failed + areasFailed === 0 };
 }
 
 const moveReply = z.object({ outcome: z.string() });

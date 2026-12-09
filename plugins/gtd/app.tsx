@@ -2,7 +2,7 @@ import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
-import { rpcContract, reference, projectName, type projectActionInput } from './contract.ts';
+import { rpcContract, reference, projectName, type projectActionInput, type importWaiting } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
@@ -50,8 +50,25 @@ function subscribe<T>(pending: Map<string, Pending<T>>, key: string, load: () =>
   return { promise: current.promise, release: () => { if (--current.users === 0) clear(); } };
 }
 const pendingInventory = new Map<string, Pending<InventoryResponse>>();
+const categoryWords: Record<string, string> = {
+  id_not_an_area_id: 'an id that is not an Area ID', duplicate_id: 'a duplicate ID', owner_mismatch: 'Actions held for another Area',
+  todo_unreadable: 'a TODO section GTD cannot read exactly', note_layout: 'a note apart from its folder',
+  area_outside_areas: 'a Project filed in a note outside Areas', duplicate_title: 'a duplicate title',
+};
+/** Why the one-time import is waiting, in the owner's words. */
+export function importWaitingMessage({ stage, reason, categories }: z.infer<typeof importWaiting>) {
+  const what = stage === 'areas' ? 'Areas' : 'Projects';
+  const why = reason === 'vault_incomplete' ? 'Obsidian could not list the whole vault.'
+    : reason === 'unavailable' ? 'Obsidian is not available.'
+    : categories.length ? `Some ${what} need attention: ${categories.map(category => categoryWords[category] ?? category.replaceAll('_', ' ')).join(', ')}.`
+    : 'The import has not finished yet.';
+  return `GTD is waiting to import your ${what} from Obsidian. ${why} Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog check for the details.`;
+}
+class ImportWaiting extends Error {}
 async function browseInventory(rpc: InventoryRpc, includeAreas: boolean, fresh: boolean) {
-  return rpc.call('browseInventory', { includeAreas, ...(fresh ? { fresh } : {}) });
+  const result = await rpc.call('browseInventory', { includeAreas, ...(fresh ? { fresh } : {}) });
+  if ('waiting' in result) throw new ImportWaiting(importWaitingMessage(result.waiting));
+  return result;
 }
 
 function useInventory(includeAreas: boolean, enabled = true) {
@@ -82,9 +99,10 @@ function useInventory(includeAreas: boolean, enabled = true) {
           projectsPartial: !projects.complete, areasPartial: includeAreas && !areas?.complete,
           malformedFrontmatter: [...new Set([...(projects.malformedFrontmatter ?? []), ...(includeAreas ? areas?.malformedFrontmatter ?? [] : [])])],
         });
-      }, () => {
+      }, error => {
         if (alive) set(previous => ({
-          ...previous, revision, error: previous.source ? 'GTD could not refresh. Showing the last loaded inventory.'
+          ...previous, revision, error: error instanceof ImportWaiting ? error.message
+            : previous.source ? 'GTD could not refresh. Showing the last loaded inventory.'
             : 'GTD could not load. Check its vault settings and try again.',
         }));
       });
@@ -728,16 +746,32 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   }, [aliasKey, inventory.revision]);
   const project = exactProject ?? (aliasKey && resolved?.ref === aliasKey
     ? inventory.projects.find(item => item.id === resolved.id) : undefined);
-  const area = route.kind === 'area' && sameSource ? inventory.areas.find(item => item.id === record?.id) : undefined;
+  const exactArea = route.kind === 'area' && sameSource ? inventory.areas.find(item => item.id === record?.id) : undefined;
+  // A link to a path an Area had, from before Areas had IDs or from before a rename, opens that Area.
+  const areaAliasRef = inventory.standalone && route.kind === 'area' && sameSource && !exactArea ? route.record : undefined;
+  const areaAliasKey = areaAliasRef && key(areaAliasRef.source, areaAliasRef.id);
+  const [resolvedArea, setResolvedArea] = useState<{ ref: string; id: string | null }>();
+  useEffect(() => {
+    if (!areaAliasRef || !areaAliasKey) return;
+    let current = true;
+    void aliasClient.current.call('resolveAreaReference', areaAliasRef).then(
+      id => { if (current) setResolvedArea({ ref: areaAliasKey, id }); },
+      () => { if (current) setResolvedArea({ ref: areaAliasKey, id: null }); });
+    return () => { current = false; };
+  }, [areaAliasKey, inventory.revision]);
+  const area = exactArea ?? (areaAliasKey && resolvedArea?.ref === areaAliasKey
+    ? inventory.areas.find(item => item.id === resolvedArea.id) : undefined);
   const assignedAreas = projectAreas(inventory.areas, project);
   const unassigned = route.kind === 'unassigned';
   const partial = inventory.projectsPartial || inventory.areasPartial && (!project || !inventory.standalone);
-  const missing = ready && !inventory.error && !!record && !area && !project && (!aliasKey || resolved?.ref === aliasKey);
+  const missing = ready && !inventory.error && !!record && !area && !project && (!aliasKey || resolved?.ref === aliasKey)
+    && (!areaAliasKey || resolvedArea?.ref === areaAliasKey);
   const missingIncomplete = sameSource && (route.kind === 'area' ? inventory.areasPartial : inventory.projectsPartial);
   const title = project?.title ?? area?.title ?? (unassigned ? 'Unassigned area' :
     route.kind === 'index' ? 'Areas' : route.kind === 'project' ? 'Project' : route.kind === 'area' ? 'Area' : 'Page unavailable');
   const areaDestination = (item: Area) => recordDestination('areas', inventory.source, item.id);
-  const entries = inventory.areas.map(area => ({ title: area.title, destination: areaDestination(area), area }));
+  // The index lists top-level Areas; a child Area's Projects appear under its parent.
+  const entries = inventory.areas.filter(area => !area.parentId).map(area => ({ title: area.title, destination: areaDestination(area), area }));
   const projectsByArea = useMemo(() => {
     const groups = new Map<string | undefined, Project[]>();
     for (const item of inventory.projects) {
@@ -772,7 +806,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
       disabled={!!busy} onClick={() => newThread(item, kind)}><Icon name="MessageSquarePlus" aria-hidden="true" /></button>;
   const obsidianActions = (id: string) => obsidianNoteActions(obsidianNoteHref(id, inventory.obsidian), url => navigate.openUrl(url), setNotice);
   const areaActions: RowAction[] = area ? [
-    ...obsidianActions(area.id),
+    ...obsidianActions(area.notePath ?? area.id),
     { label: 'Update relationships', icon: 'UserRound', disabled: !!busy, run: () => newThread(area, 'area', 'relationship-review') },
   ] : [];
   const projectMenu = (project: Project) => {
@@ -861,8 +895,8 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         </details>
       </>}
       {ready && (area || unassigned) && <div className="gtd-detail-sections">
-        {area && <AreaStandard key={`standard:${key(inventory.source, area.id)}`} source={inventory.source} id={area.id} hasNote={area.id.endsWith('.md')} />}
-        {area && <NoteActions key={`actions:${key(inventory.source, area.id)}`} kind="area" source={inventory.source} id={area.id} revision={inventory.revision}
+        {area && <AreaStandard key={`standard:${key(inventory.source, area.id)}`} source={inventory.source} id={area.id} hasNote={!!area.notePath || area.id.endsWith('.md')} />}
+        {area && <NoteActions key={`actions:${key(inventory.source, area.id)}`} standalone={inventory.standalone} kind="area" source={inventory.source} id={area.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
         {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
         <FoldableSection key={`projects:${key(inventory.source, area?.id ?? '')}`} title="Projects" tools={

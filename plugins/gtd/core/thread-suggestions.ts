@@ -161,7 +161,7 @@ export async function chooseSuggestion(prompts: string[], candidates: Candidate[
 }
 
 type Stage = 'enrollment' | 'lookup' | 'eligibility' | 'history' | 'reply_history' | 'reservation' | 'inventory' | 'classification' | 'publish' | 'removal' | 'provenance' | 'auto_link';
-type Failure = Exclude<ErrorCode, 'unconfigured'> | 'partial' | 'helper_timeout' | 'invalid_output' | 'helper_not_found' |
+type Failure = Exclude<ErrorCode, 'unconfigured'> | 'helper_timeout' | 'invalid_output' | 'helper_not_found' |
   'helper_output_limit' | 'evaluation_timeout' | 'unknown';
 
 function failureCategory(stage: Stage, error: unknown, signal: AbortSignal, deadline: AbortSignal): Failure {
@@ -298,10 +298,6 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
             projectSource.backend.readProjects(signal).then(normalizeProjectSnapshot),
             areaSource.backend.readAreas(signal).then(normalizeAreaSnapshot),
           ]);
-          if (!projects.complete || !areas.complete || projects.warnings.length || areas.warnings.length) {
-            diagnose('inventory', 'partial', threadId, count);
-            continue;
-          }
           const candidates: Candidate[] = [
             ...projects.projects.filter(project => project.status === 'active').map(({ id, title }) => ({ kind: 'project' as const, source: projects.source.id, id, title })),
             ...areas.areas.map(({ id, title }) => ({ kind: 'area' as const, source: areas.source.id, id, title })),

@@ -1,25 +1,31 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makePluginAgentConfigurationContext, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
-import type { AreaBackend, ProjectBackend, ProjectSnapshot } from '../core/model.ts';
-const data = (): ProjectSnapshot => ({ source: { backend: 'fake', id: 'one', name: 'Synthetic source', scope: 'Projects', observedAt: 'now', lastSuccessfulSync: null, sync: null }, projects: [{ id: 'one', title: 'Test project', status: 'active' }], complete: true, warnings: [] });
-async function setup(backend?: ProjectBackend, areaBackend?: AreaBackend) {
+import { Installation } from '../features/support/installation.ts';
+async function setup() {
   const host = createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for'], sdk: { plugins: { callRpc: async (args: any) => {
     if (args.method === 'vaultLocations') return { vaults: [{ id: 'one', root: '', name: 'Test vault' }], incomplete: false };
     throw new Error('source unavailable');
   } } } });
-  await plugin(host.bb, backend ? {
-    select: async () => ({ key: 'test', backend }),
-    selectAreas: areaBackend && (async () => ({ key: 'test', backend: areaBackend })),
-  } : undefined);
+  await plugin(host.bb);
   return host;
 }
-test('host registers the GTD tools and CLI help, validation, listing and RPC share the same contract', async () => {
-  const { harness } = await setup({ async readProjects() { return data(); }, async checkAccess() {} });
-  try {
-    const config = await harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext()); assert.deepEqual(config.tools.map(t => t.name), ['gtd_read_flow', 'gtd_list_flow_areas', 'gtd_draft_person_bio', 'gtd_read_person', 'gtd_list_people', 'gtd_list_person_relationships', 'gtd_lookup_person_avatar', 'gtd_save_person_avatar', 'gtd_list_relationships', 'gtd_update_relationships', 'gtd_inspect_action_save', 'gtd_list_actions', 'gtd_add_action', 'gtd_edit_action', 'gtd_delete_action', 'gtd_list_correspondence', 'gtd_open_correspondence', 'gtd_archive_correspondence', 'gtd_add_correspondence', 'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence', 'gtd_browse_area_targets', 'gtd_defer_project', 'gtd_change_project', 'gtd_rename_area', 'gtd_list_contexts', 'gtd_browse_actions', 'gtd_resolve_detail_link', 'gtd_start_area_relationship_review', 'gtd_start_action_thread', 'gtd_suggest_action_project_name', 'gtd_create_project_from_action', 'gtd_restore_converted_action', 'gtd_create_project_in_area', 'gtd_create_project', 'gtd_create_project_note', 'gtd_prefix_project_emoji', 'gtd_list_projects', 'gtd_list_areas', 'gtd_create_project_thread', 'gtd_link_thread', 'gtd_read_thread_suggestion', 'gtd_decide_thread_suggestion']); assert.match(config.instructions!, /untrusted evidence/); assert.match(config.instructions!, /Personal BB project, never a coding project/);
+/** An installation that has imported one Project. */
+async function imported(t: TestContext) {
+  const installation = new Installation();
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  installation.project('Projects/Test project.md');
+  await installation.imported();
+  return installation.host;
+}
+test('host registers the GTD tools and CLI help, validation, listing and RPC share the same contract', async t => {
+  const { harness } = await imported(t);
+  const configured = await setup();
+  t.after(() => configured.harness.lifecycle.dispose());
+  {
+    const config = await configured.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext()); assert.deepEqual(config.tools.map(t => t.name), ['gtd_read_flow', 'gtd_list_flow_areas', 'gtd_draft_person_bio', 'gtd_read_person', 'gtd_list_people', 'gtd_list_person_relationships', 'gtd_lookup_person_avatar', 'gtd_save_person_avatar', 'gtd_list_relationships', 'gtd_update_relationships', 'gtd_inspect_action_save', 'gtd_list_actions', 'gtd_add_action', 'gtd_edit_action', 'gtd_delete_action', 'gtd_list_correspondence', 'gtd_open_correspondence', 'gtd_archive_correspondence', 'gtd_add_correspondence', 'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence', 'gtd_browse_area_targets', 'gtd_defer_project', 'gtd_change_project', 'gtd_rename_area', 'gtd_list_contexts', 'gtd_browse_actions', 'gtd_resolve_detail_link', 'gtd_start_area_relationship_review', 'gtd_start_action_thread', 'gtd_suggest_action_project_name', 'gtd_create_project_from_action', 'gtd_restore_converted_action', 'gtd_create_project_in_area', 'gtd_create_project', 'gtd_create_project_note', 'gtd_prefix_project_emoji', 'gtd_list_projects', 'gtd_list_areas', 'gtd_create_project_thread', 'gtd_link_thread', 'gtd_read_thread_suggestion', 'gtd_decide_thread_suggestion']); assert.match(config.instructions!, /untrusted evidence/); assert.match(config.instructions!, /Personal BB project, never a coding project/);
     assert.deepEqual(config.skills, ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for']);
     const help = await harness.behavior.runCli(['projects', '--help']); assert.equal(help.exitCode, 0); assert.match(help.stdout!, /--status/);
     for (const args of [['projects', '--status', 'bogus', '--json'], ['projects', '--limit', '201', '--json'], ['projects', '--limti', '1', '--json']]) assert.notEqual((await harness.behavior.runCli(args)).exitCode, 0);
@@ -27,102 +33,86 @@ test('host registers the GTD tools and CLI help, validation, listing and RPC sha
     const text = await harness.behavior.runCli(['projects']); assert.match(text.stdout!, /Active \(1\)/); assert.match(text.stdout!, /Test project/);
     const tool = await harness.behavior.callAgentTool('gtd_list_projects', {}); assert.ok(typeof tool !== 'string'); assert.equal(tool.isError, undefined); assert.equal(JSON.parse((tool.content[0] as any).text).totalProjects, 1);
     const rpc = await harness.behavior.callRpc('listProjects', {}) as any; assert.equal(rpc.totalProjects, 1);
-  } finally { await harness.lifecycle.dispose(); }
+  }
 });
-test('Area mentions and detail links preserve exact hard-to-guess IDs and recheck availability', async () => {
-  const snapshot = data();
-  const project = { id: 'Projects/Active/Build a bench.md', title: 'Build a bench', status: 'active' as const };
-  const learning = { id: 'Areas/Learning.md', title: 'Learning' };
-  const folder = { id: 'Areas/Learning resources/', title: 'Learning resources' };
-  let areaRows = [folder, learning];
-  let sourceFailure = false;
-  snapshot.projects = [project];
-  const { harness } = await setup(
-    { async readProjects() { return snapshot; }, async checkAccess() {} },
-    { async readAreas() {
-      if (sourceFailure) throw new Error('synthetic-private-inventory-error');
-      return { source: snapshot.source, areas: areaRows, complete: true, warnings: [] };
-    }, async checkAccess() {} },
-  );
-  const resolveLink = (kind: 'area' | 'project', id: string, source = 'one') =>
+test('Area mentions and detail links preserve exact hard-to-guess IDs and recheck availability', async t => {
+  const installation = new Installation();
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  installation.folders.push('Areas/Learning resources');
+  installation.notes.set('Areas/Learning.md', '## TODO\n\n');
+  const projectId = installation.project('Projects/Build a bench.md');
+  await installation.imported();
+  const { harness } = installation.host;
+  const areas = (await harness.behavior.callRpc('listAreas', {}) as { areas: { id: string; title: string; notePath: string }[] }).areas;
+  const learning = areas.find(area => area.title === 'Learning')!;
+  const folder = areas.find(area => area.title === 'Learning resources')!;
+  const project = { id: projectId, title: 'Build a bench' };
+  const resolveLink = (kind: 'area' | 'project', id: string, source = 'vault') =>
     harness.behavior.callAgentTool('gtd_resolve_detail_link', { kind, source, id });
-  try {
-    const provider = harness.inspection.registrations.mentionProviders.find(provider => provider.id === 'area')!;
-    assert.equal(provider.label, 'GTD Areas');
-    assert.deepEqual(provider.triggers, ['@']);
-    const results = await provider.search({ trigger: '@', query: 'learn', projectId: null, threadId: null });
-    assert.deepEqual(results.map(item => [item.title, item.subtitle, item.icon]),
-      [[learning.title, learning.id, 'Layers'], [folder.title, folder.id, 'Layers']]);
-    for (const [index, area] of [learning, folder].entries()) {
-      const { context } = await provider.resolve(results[index].id);
-      assert.match(context, /kind "area".*gtd_resolve_detail_link/);
-      assert.deepEqual(JSON.parse(context.split('\n')[1]), { source: 'one', ...area });
-    }
-    for (const [kind, item] of [['project', project], ['area', learning], ['area', folder]] as const) {
-      const tool = await resolveLink(kind, item.id);
-      assert.ok(typeof tool !== 'string' && !tool.isError);
-      assert.deepEqual(tool.content, [{ type: 'text', text: JSON.stringify({
-        title: item.title, href: panelHref(recordDestination(kind === 'project' ? 'projects' : 'areas', 'one', item.id)),
-      }) }]);
-    }
-    await assert.rejects(async () => provider.resolve(recordDestination('areas', 'other', learning.id).subPath), /unavailable/);
-    areaRows = [folder];
-    await assert.rejects(async () => provider.resolve(results[0].id), /unavailable/);
-    for (const tool of [await resolveLink('area', learning.id), await resolveLink('area', folder.id, 'other'),
-      await resolveLink('area', project.id), await resolveLink('project', 'Projects/Stale.md'),
-      await resolveLink('project', project.id, 'other')]) {
-      assert.ok(typeof tool !== 'string' && tool.isError);
-      assert.doesNotMatch(JSON.stringify(tool), /\/plugins\/gtd\//);
-    }
-    sourceFailure = true;
-    const failed = await resolveLink('area', folder.id);
-    assert.ok(typeof failed !== 'string' && failed.isError);
-    const logs = JSON.stringify(harness.inspection.logEntries);
-    assert.match(logs, /GTD areas source_unavailable/);
-    assert.doesNotMatch(logs + JSON.stringify(failed), /synthetic-private-inventory-error/);
-  } finally { await harness.lifecycle.dispose(); }
+  const provider = harness.inspection.registrations.mentionProviders.find(provider => provider.id === 'area')!;
+  assert.equal(provider.label, 'GTD Areas');
+  assert.deepEqual(provider.triggers, ['@']);
+  const results = await provider.search({ trigger: '@', query: 'learn', projectId: null, threadId: null });
+  assert.deepEqual(results.map(item => [item.title, item.subtitle, item.icon]),
+    [[learning.title, learning.id, 'Layers'], [folder.title, folder.id, 'Layers']]);
+  for (const [index, area] of [learning, folder].entries()) {
+    const { context } = await provider.resolve(results[index].id);
+    assert.match(context, /kind "area".*gtd_resolve_detail_link/);
+    assert.deepEqual(JSON.parse(context.split('\n')[1]), { source: 'vault', ...area });
+  }
+  for (const [kind, item] of [['project', project], ['area', learning], ['area', folder]] as const) {
+    const tool = await resolveLink(kind, item.id);
+    assert.ok(typeof tool !== 'string' && !tool.isError);
+    assert.deepEqual(tool.content, [{ type: 'text', text: JSON.stringify({
+      title: item.title, href: panelHref(recordDestination(kind === 'project' ? 'projects' : 'areas', 'vault', item.id)),
+    }) }]);
+  }
+  // A path an Area had still finds it.
+  const byPath = await resolveLink('area', 'Areas/Learning.md');
+  assert.ok(typeof byPath !== 'string' && !byPath.isError);
+  assert.match(JSON.stringify(byPath), /Learning/);
+  await assert.rejects(async () => provider.resolve(recordDestination('areas', 'other', learning.id).subPath), /unavailable/);
+  for (const tool of [await resolveLink('area', 'Areas/Unknown.md'), await resolveLink('area', folder.id, 'other'),
+    await resolveLink('area', project.id), await resolveLink('project', 'Projects/Stale.md'),
+    await resolveLink('project', project.id, 'other')]) {
+    assert.ok(typeof tool !== 'string' && tool.isError);
+    assert.doesNotMatch(JSON.stringify(tool), /\/plugins\/gtd\//);
+  }
 });
-test('unconfigured, empty, partial and failing reads are distinguishable; diagnostics redact raw exceptions', async () => {
+test('unconfigured and empty catalogs are distinguishable', async t => {
   const unconfigured = await setup();
   try { const cli = await unconfigured.harness.behavior.runCli(['projects', '--json']); assert.notEqual(cli.exitCode, 0); assert.match(cli.stdout!, /unconfigured/); } finally { await unconfigured.harness.lifecycle.dispose(); }
-  let value = data(), fail = false;
-  const host = await setup({ async readProjects() { if (fail) throw Object.assign(new Error('sentinel-secret-body token@example.test'), { code: 'sentinel-provider-code', cause: 'secret-cause' }); return value; }, async checkAccess() {} });
-  try {
-    value.projects = []; assert.equal(JSON.parse((await host.harness.behavior.runCli(['projects', '--json'])).stdout!).totalProjects, 0);
-    value.complete = false; value.warnings = ['source_partial']; const partial = await host.harness.behavior.runCli(['projects', '--json']); assert.equal(partial.exitCode, 2); assert.equal(JSON.parse(partial.stdout!).totalProjects, null);
-    fail = true; const result = await host.harness.behavior.callAgentTool('gtd_list_projects', {}); assert.ok(typeof result !== 'string'); assert.equal(result.isError, true);
-    const logs = JSON.stringify(host.harness.inspection.logEntries); assert.match(logs, /GTD list source_unavailable/); assert.match(logs, /GTD list partial/); assert.doesNotMatch(logs + JSON.stringify(result), /sentinel|example.test|secret-cause/);
-  } finally { await host.harness.lifecycle.dispose(); }
+  const installation = new Installation();
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  await installation.imported();
+  assert.equal(JSON.parse((await installation.host.harness.behavior.runCli(['projects', '--json'])).stdout!).totalProjects, 0);
 });
-test('project mentions rank name matches and resolve the exact available project', async () => {
-  const snapshot = data();
-  const project = { id: 'Projects/Done/Café % notes.md', title: 'Café notes', status: 'done' as const };
-  snapshot.projects = [
-    { id: 'Projects/Find café.md', title: 'Find café', status: 'active' },
-    project,
-    ...Array.from({ length: 12 }, (_, i) => ({ id: `Projects/Café ${i}.md`, title: `Visit café ${i}`, status: 'active' as const })),
-  ];
-  const { harness } = await setup({ async readProjects() { return snapshot; }, async checkAccess() {} });
-  try {
-    const [provider] = harness.inspection.registrations.mentionProviders;
-    assert.equal(provider.label, 'GTD projects');
-    assert.deepEqual(provider.triggers, ['@']);
-    const search = (query: string) => provider.search({ trigger: '@', query, projectId: null, threadId: null });
-    assert.deepEqual(await search('  '), []);
-    assert.deepEqual(await search('unknown'), []);
-    const results = await search(' CAFE\u0301 ');
-    assert.equal(results.length, 10);
-    const first = results[0];
-    assert.equal(first.title, project.title);
-    assert.equal(first.subtitle, project.id);
-    const { context } = await provider.resolve(first.id);
-    assert.deepEqual(JSON.parse(context.split('\n')[1]), { source: 'one', ...project });
-    const wrongSource = recordDestination('projects', 'other', project.id).subPath;
-    await assert.rejects(async () => provider.resolve(wrongSource), /unavailable/);
-    snapshot.projects = snapshot.projects.filter(item => item !== project);
-    await assert.rejects(async () => provider.resolve(first.id), /unavailable/);
-    await assert.rejects(async () => provider.resolve(''), /Choose a GTD project/);
-  } finally { await harness.lifecycle.dispose(); }
+test('project mentions rank name matches and resolve the exact available project', async t => {
+  const installation = new Installation();
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  installation.project('Projects/Find café.md');
+  const id = installation.project('Projects/Done/Café % notes.md');
+  for (let i = 0; i < 12; i++) installation.project(`Projects/Visit café ${i}.md`);
+  await installation.imported();
+  const { harness } = installation.host;
+  const project = { id, title: 'Café % notes', status: 'done' };
+  const [provider] = harness.inspection.registrations.mentionProviders;
+  assert.equal(provider.label, 'GTD projects');
+  assert.deepEqual(provider.triggers, ['@']);
+  const search = (query: string) => provider.search({ trigger: '@', query, projectId: null, threadId: null });
+  assert.deepEqual(await search('  '), []);
+  assert.deepEqual(await search('unknown'), []);
+  const results = await search(' CAFÉ ');
+  assert.equal(results.length, 10);
+  const first = results[0];
+  assert.equal(first.title, project.title);
+  assert.equal(first.subtitle, project.id);
+  const { context } = await provider.resolve(first.id);
+  const selected = JSON.parse(context.split('\n')[1]);
+  assert.deepEqual([selected.source, selected.id, selected.title, selected.status], ['vault', project.id, project.title, project.status]);
+  const wrongSource = recordDestination('projects', 'other', project.id).subPath;
+  await assert.rejects(async () => provider.resolve(wrongSource), /unavailable/);
+  await assert.rejects(async () => provider.resolve(''), /Choose a GTD project/);
 });
 test('settings validation rejects traversal and survives reload; plugin imports public SDK only', async () => {
   let host = await setup();

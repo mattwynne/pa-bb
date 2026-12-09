@@ -1,0 +1,57 @@
+Feature: Areas are saved in GTD
+  Every Area has an ID that GTD gives it once. Projects are filed by that ID, and an Area's Actions are kept in the
+  same Action store as a Project's. Each Area command is one transaction. Obsidian is optional.
+
+  Background:
+    Given a GTD catalog with the top-level Areas "Home" and "Work"
+
+  Scenario: Renaming an Area keeps its identity
+    Given the Project "Paint the fence" filed in "Home"
+    And the Area Action "Sweep the porch" in "Home"
+    When I rename the Area "Home" to "House"
+    Then the Area "House" is the Area that was "Home", with "Paint the fence" filed in it and the Action "Sweep the porch"
+    And the journal records the rename once
+
+  Scenario: Two top-level Areas cannot share a name
+    When I rename the Area "Home" to "work"
+    Then I am told that Area already exists
+    And the Area "Home" keeps its name
+
+  Scenario: A repeated rename changes nothing and a reused request is refused
+    When I rename the Area "Home" to "House" twice with the same request
+    Then the journal records the rename once
+    When I reuse that request to rename "House" to "Garden"
+    Then I am told the request conflicts
+
+  Scenario: Filing a Project in a nested note records a child Area
+    Given the Project "Paint the fence"
+    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
+    Then "Garden" is a child Area of "Home"
+    And "Paint the fence" is filed in "Garden"
+    And the child Area was recorded with the filing, under the same request
+
+  Scenario: A refused filing records no child Area
+    When I file a Project that does not exist in the nested note "Areas/Home/Garden.md"
+    Then there is no Area "Garden"
+
+  Scenario: An Action can be added to a new Area as soon as GTD saved it
+    Given the Project "Paint the fence"
+    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
+    And I add the Action "Water the beds" to the Area "Garden"
+    Then "Water the beds" is in the Next Actions of the Area "Garden"
+
+  @installation
+  Scenario: An Action can be added to a Project GTD has just created, before Obsidian has its note
+    Given an installation that has imported its Areas
+    And Obsidian is not connected
+    When Inbox Zero asks GTD to create the Project "Open the reading club" in "Areas/School.md" with the Action "Book the room"
+    And an agent creates the Project "Plan the fair" in "Areas/School.md" and adds the Action "Call the hall" to it
+    Then "Book the room" is listed for "Open the reading club"
+    And "Call the hall" is listed for "Plan the fair"
+
+  @installation
+  Scenario: An edit to an Area's TODO section in Obsidian is taken in, as for a Project
+    Given an installation that has imported its Areas
+    When someone changes the Action "Review the term" to "Review the whole term" in the note "Areas/School.md"
+    And GTD checks Obsidian for changes
+    Then the Area "Areas/School.md" lists "Review the whole term" and not "Review the term"

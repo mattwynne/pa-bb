@@ -4,7 +4,7 @@ import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { registerFlow, flowStorage } from '../core/flow.ts';
 import { flowDay, flowDayMs, flowRpc, type FlowResponse } from '../flow-contract.ts';
 import type { Area, AreaSnapshot, Project, ProjectSnapshot } from '../core/model.ts';
-import { plugin } from '../server.ts';
+import { Installation } from '../features/support/installation.ts';
 
 const today = Date.parse('2026-12-01T16:00:00Z');
 const home = { id: 'Areas/Home.md', title: 'Home' };
@@ -161,47 +161,25 @@ test('flow keeps 365 Vancouver days and scopes historical catalog paging', async
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test('installed GTD flow selects the vault root and folders and reuses the Obsidian TODO read', async () => {
-  let inventoryReads = 0;
-  const calls: string[] = [];
-  const { bb, harness } = createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'sample' }, sdk: { plugins: {
-    async callRpc({ method, input }: any) {
-      calls.push(method);
-      if (method === 'vaultLocations') return { vaults: [
-        { id: 'sample', root: '', name: 'Synthetic' }, { id: 'sample', root: 'Library', name: 'Synthetic nested vault' },
-      ], incomplete: false };
-      if (method === 'vaultInventory') {
-        inventoryReads++;
-        return { source: { vaultId: 'sample', name: 'Synthetic', cloudConnected: false, enabled: false,
-          phase: 'paused', lastSuccess: null, failure: null }, incomplete: false,
-        notes: [{ path: shared.id, properties: { area: shared.areaIds }, malformed: false },
-          { path: home.id, properties: {}, malformed: false }, { path: work.id, properties: {}, malformed: false }],
-        folders: ['Projects', 'Areas'] };
-      }
-      if (method === 'readNoteSection') {
-        assert.equal(input.heading, 'TODO');
-        return { hash: 'a'.repeat(64), text: input.path === shared.id ? section : '' };
-      }
-      throw new Error('Unexpected synthetic RPC');
-    },
-  } } });
-  await plugin(bb);
-  try {
-    assert.equal(inventoryReads, 0);
-    await harness.behavior.runSchedule('flow-history');
-    assert.equal(inventoryReads, 2);
-    assert.equal(calls.filter(method => method === 'readNoteSection').length, 3);
-    const response = await harness.behavior.callRpc('readFlow', { areaId: work.id }) as FlowResponse;
-    assert.deepEqual(response.samples[0].counts, { todo: 0, in_progress: 1, done: 1 });
-    for (const setting of [{ areasFolder: 'Other Areas' }, { projectsFolder: 'Other Projects' }, { vaultId: 'sample/Library' }]) {
-      await harness.behavior.setSettings({ areasFolder: 'Areas', projectsFolder: 'Projects', vaultId: 'sample', ...setting });
-      const changed = await harness.behavior.callRpc('readFlow', { areaId: work.id }) as FlowResponse;
-      assert.equal(changed.state, 'awaiting');
-      assert.notEqual(changed.scope, response.scope);
-      assert.deepEqual(changed.samples, []);
-    }
-    await harness.behavior.setSettings({ areasFolder: 'Areas', projectsFolder: 'Projects', vaultId: 'sample' });
-    const restored = await harness.behavior.callRpc('readFlow', { areaId: work.id }) as FlowResponse;
-    assert.deepEqual(restored.samples, response.samples);
-  } finally { await harness.lifecycle.dispose(); }
+test('installed GTD flow counts GTD Projects and Areas and scopes history to the vault and folders', async t => {
+  const installation = new Installation({ clock: () => today });
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  for (const area of [home, work]) installation.notes.set(area.id, '## TODO\n\n');
+  installation.project(shared.id, `## TODO\n\n${section}\n`, { area: [home.id, work.id] });
+  await installation.imported();
+  const { harness } = installation.host;
+  await harness.behavior.runSchedule('flow-history');
+  // Flow history keeps each Area by its note path.
+  const response = await harness.behavior.callRpc('readFlow', { areaId: work.id }) as FlowResponse;
+  assert.deepEqual(response.samples.at(-1)?.counts, { todo: 0, in_progress: 1, done: 1 });
+  for (const setting of [{ areasFolder: 'Other Areas' }, { projectsFolder: 'Other Projects' }]) {
+    await harness.behavior.setSettings({ areasFolder: 'Areas', projectsFolder: 'Projects', vaultId: 'vault', ...setting });
+    const changed = await harness.behavior.callRpc('readFlow', { areaId: work.id }) as FlowResponse;
+    assert.equal(changed.state, 'awaiting');
+    assert.notEqual(changed.scope, response.scope);
+    assert.deepEqual(changed.samples, []);
+  }
+  await harness.behavior.setSettings({ areasFolder: 'Areas', projectsFolder: 'Projects', vaultId: 'vault' });
+  const restored = await harness.behavior.callRpc('readFlow', { areaId: work.id }) as FlowResponse;
+  assert.deepEqual(restored.samples, response.samples);
 });

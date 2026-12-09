@@ -54,7 +54,7 @@ const hints: Record<ErrorCode, string> = {
   cancelled: 'The listing was cancelled. Start a new listing when ready.',
   cursor_expired: 'The listing expired or the source/settings/filter changed. Start a new listing without a cursor.',
   capacity: 'Too many listings are open. Finish a listing or wait five minutes before starting another.',
-  import_waiting: 'GTD has not yet imported your Projects from Obsidian and changed nothing in the vault. It tries again shortly and at the next start. Run bb gtd catalog status for the details.',
+  import_waiting: 'GTD has not yet imported your Projects and Areas from Obsidian and changed nothing in the vault. It tries again shortly and at the next start. Run bb gtd catalog status for the details.',
 };
 export class GtdError extends Error {
   readonly hint: string;
@@ -81,7 +81,9 @@ export const pageSchema = z.object({
 }).strict();
 export type ProjectPage = z.infer<typeof pageSchema>;
 
-export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true, obsidian: true, notePath: true });
+/** An Area of focus. A child Area, a nested note a Project is filed in, names its parent. */
+export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true })
+  .extend({ parentId: z.string().min(1).max(1024).optional() });
 export type Area = z.infer<typeof areaSchema>;
 export const areaSnapshotSchema = snapshotSchema.omit({ projects: true }).extend({ areas: z.array(areaSchema).max(5000) });
 export type AreaSnapshot = z.infer<typeof areaSnapshotSchema>;

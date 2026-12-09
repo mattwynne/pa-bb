@@ -160,3 +160,43 @@ Then('its note and companion folder are called {string}', function (this: GtdWor
   assert.ok(this.vault!.entries.has(`Projects/Active/${title}/sketch.png`));
   assert.ok(!this.vault!.folders.has(active));
 });
+
+// Areas in the vault. GTD writes a Project's Area field from where Obsidian has the Area; it never creates an Area note.
+Given('GTD has imported the Areas and {string} has a companion folder', async function (this: GtdWorld, title: string) {
+  this.importAreas(['Home', 'Work']);
+  this.vault!.folders.add(`Areas/${title}`);
+  this.vault!.entries.set(`Areas/${title}/plan.png`, { file: 'image' });
+  const first = await this.settle();
+  assert.deepEqual([first.failed, first.changed], [0, 0]);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('the nested note {string}', function (this: GtdWorld, path: string) {
+  this.vault!.entries.set(path, { properties: {}, body: '' });
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('the Area note and companion folder are called {string}', function (this: GtdWorld, title: string) {
+  assert.ok(this.vault!.entries.has(`Areas/${title}.md`));
+  assert.ok(this.vault!.entries.has(`Areas/${title}/plan.png`));
+  assert.ok(!this.vault!.entries.has('Areas/Home.md') && !this.vault!.folders.has('Areas/Home'));
+  assert.equal(this.areaCatalog!.pathOf(this.area(title).id), `Areas/${title}.md`);
+});
+Then('the note for {string} links to {string}', function (this: GtdWorld, title: string, area: string) {
+  assert.equal(note(this, this.pathOf(title)!)?.properties.area, area);
+  assert.equal(this.catalog!.pendingCount(), 0);
+});
+Then('{string} still refers to the Area {string}', function (this: GtdWorld, path: string, title: string) {
+  assert.equal(this.areaCatalog!.resolve(path)?.area.id, this.area(title).id);
+});
+Then('no note was created', function (this: GtdWorld) {
+  const before = new Set((JSON.parse(this.vaultBefore!) as [string, unknown][][])[0].map(([path]) => path));
+  assert.deepEqual([...this.vault!.entries.keys()].filter(path => !before.has(path)), []);
+});
+Given('someone deletes the note for the Area {string} in Obsidian', function (this: GtdWorld, title: string) {
+  this.vault!.entries.delete(`Areas/${title}.md`);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('GTD shows that Obsidian is not yet updated for the Area {string} because its note is missing', function (this: GtdWorld, title: string) {
+  const listed = this.areaCatalog!.listed().find(area => area.title === title);
+  assert.equal(listed?.obsidian, 'not_updated');
+  assert.deepEqual(this.areaCatalog!.failures(), [{ reason: 'note_missing', count: 1 }]);
+});

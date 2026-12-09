@@ -39,13 +39,13 @@ test('vault selector offers discovered roots, scopes folders relative to the vau
   try {
     await assert.rejects(host.harness.behavior.setSettings({ vaultId: 'unoffered' }));
     await host.harness.behavior.setSettings({ vaultId: 'one/Life', areasFolder: 'Areas' });
-    const result = JSON.parse((await host.harness.behavior.runCli(['areas', '--json'])).stdout!);
-    assert.equal(result.source.name, 'Life'); assert.equal(result.source.scope, 'Areas');
+    // Area targets are read from the chosen vault root, relative to its Areas folder.
+    const result = JSON.parse((await host.harness.behavior.runCli(['area-targets', '--json'])).stdout!);
     assert.deepEqual(folders, ['Life']);
-    assert.equal(result.areas[0].id, 'Life/Areas/Launch.md');
+    assert.ok(result.entries.some((entry: { path: string }) => entry.path === 'Life/Areas/Launch.md'), JSON.stringify(result));
     present = false;
-    const missing = await host.harness.behavior.runCli(['areas', '--json']);
-    assert.notEqual(missing.exitCode, 0); assert.match(missing.stdout!, /source_unavailable/);
+    const missing = await host.harness.behavior.runCli(['area-targets', '--json']);
+    assert.notEqual(missing.exitCode, 0);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 
@@ -142,8 +142,6 @@ test('Area mail filters by status and includes projects in each assigned Area', 
     { id: matches, state: 'unread' }, { id: other, state: 'clear' },
   ]);
   await assert.rejects(rpc('readAreaMailStatus', { ...area, source: 'wrong' }));
-  installation.incomplete = true;
-  assert.deepEqual(await rpc('readAreaMailStatus', area), []);
   assert.equal(paths.filter(path => path === 'Projects/Active/Matches.md').length, 8);
   assert.equal(paths.filter(path => path === 'Projects/Active/Other.md').length, 4);
   assert.equal(paths.filter(path => path === 'Projects/Active/Unassigned.md').length, 4);
@@ -280,19 +278,14 @@ test('adding correspondence verifies the provider and files an exact link once u
   }
 });
 
-test('action conversion creates in the owning Areas before removing the versioned action', async () => {
+test('action conversion creates in the owning Area before removing the versioned action', async () => {
   const area = 'Areas/Learning.md';
   const other = 'Areas/Family.md';
-  const version = 'a'.repeat(64);
   const action = 'Pack the [workshop tools](https://example.com/tools)';
-  const original = `- [ ] ${action}\n- [x] Book the room\n`;
-  // Converting a Project's own Action is covered by the Projects feature; here the Action lives in an Area note.
-  for (const scenario of ['area', 'stale', 'concurrent_edit', 'exists', 'remove_conflict', 'remove_uncertain', 'details', 'bad_name', 'agent_failed', 'undo_changed'] as const) {
-    const writes: string[] = [];
+  // Converting a Project's own Action is covered by the Projects feature; here the Action belongs to an Area.
+  for (const scenario of ['area', 'stale', 'exists', 'details', 'bad_name', 'agent_failed'] as const) {
     const workerCalls: string[] = [];
     const worker = makeThreadResponse({ id: 'naming-worker', status: 'idle', visibility: 'hidden' });
-    let reads = 0;
-    let section = original;
     const installation = new Installation({
       dependencies: { chooseEmoji: async () => '' },
       sdk: {
@@ -318,38 +311,24 @@ test('action conversion creates in the owning Areas before removing the versione
           stop: async () => { workerCalls.push('stop'); return { ok: true }; },
         },
       },
-      rpc: (args: any) => {
-        if (args.input?.path !== area || !['readNoteSection', 'writeNoteSection', 'noteEvidence'].includes(args.method)) return;
-        const hash = () => scenario === 'stale' || (scenario === 'concurrent_edit' && reads === 3) || section !== original ? 'b'.repeat(64) : version;
-        // The note's identity check sees the same version as its TODO read.
-        if (args.method === 'noteEvidence') return { hash: hash(), properties: {}, receipt: null };
-        if (args.method === 'readNoteSection') {
-          reads++;
-          return { text: scenario === 'details' ? '- [ ] Pack the tools\n  - Check the kit\n' : section, hash: hash() };
-        }
-        writes.push(args.method);
-        const { operationId } = args.input;
-        const restoring = section !== original;
-        assert.equal(args.input.expectedHash, restoring ? 'b'.repeat(64) : version);
-        assert.equal(args.input.text, restoring ? original : '- [x] Book the room\n');
-        if (scenario === 'remove_conflict') return { operationId, outcome: 'not_saved', reason: 'changed' };
-        if (scenario === 'remove_uncertain') throw new Error('private provider content');
-        section = scenario === 'undo_changed' ? '- [ ] An intervening edit' : restoring ? original : '- [x] Book the room';
-        return { operationId, outcome: 'saved_locally_pending_sync' };
-      },
     });
-    for (const path of [area, other]) installation.notes.set(path, '## TODO\n\n');
+    const details = scenario === 'details' ? '  - Check the kit\n' : '';
+    installation.notes.set(area, `## TODO\n\n- [ ] ${action}\n${details}- [x] Book the room\n`);
+    installation.notes.set(other, '## TODO\n\n');
     if (scenario === 'exists') installation.project('Projects/Pack workshop tools.md');
     try {
       await installation.imported();
       const host = installation.host;
       const rpc = host.harness.behavior.callRpc;
-      const actionRef = { kind: 'area', source: 'vault', id: area, line: 1, version };
+      const areaId = (await rpc('listAreas', {}) as { areas: { id: string; notePath?: string }[] }).areas.find(row => row.notePath === area)!.id;
+      const listed = await rpc('readNoteActions', { kind: 'area', source: 'vault', id: areaId }) as { version: string };
+      const version = scenario === 'stale' ? 'b'.repeat(64) : listed.version;
+      const writes = installation.writes.length;
+      const actionRef = { kind: 'area', source: 'vault', id: areaId, line: 1, version };
       const suggestion = await rpc('suggestActionProjectName', actionRef);
       const nameUnavailable = scenario === 'bad_name' || scenario === 'agent_failed';
       assert.deepEqual(suggestion, scenario === 'stale' ? { state: 'changed' } : scenario === 'details' ? { state: 'has_details' }
         : nameUnavailable ? { state: 'name_unavailable' } : { state: 'suggested', name: 'Pack the workshop tools' });
-      assert.deepEqual(writes, []);
       assert.deepEqual(workerCalls, scenario === 'details' || scenario === 'stale' ? [] : ['spawn', 'output', 'archive', 'stop']);
       if (nameUnavailable) {
         const logs = JSON.stringify(host.harness.inspection.logEntries);
@@ -359,34 +338,25 @@ test('action conversion creates in the owning Areas before removing the versione
       }
       const result = await rpc('createProjectFromAction', {
         ...actionRef, name: 'Pack workshop tools', operationId: randomUUID(),
-      }) as { state: string; id?: string; operationId?: string; undoToken?: string };
-      const expected = {
-        area: 'converted', stale: 'changed', concurrent_edit: 'changed',
-        exists: 'exists', remove_conflict: 'action_kept', remove_uncertain: 'removal_unconfirmed',
-        details: 'has_details', undo_changed: 'converted',
-      }[scenario];
+      }) as { state: string; id?: string; undoToken?: string };
+      const expected = { area: 'converted', stale: 'changed', exists: 'exists', details: 'has_details' }[scenario];
       assert.equal(result.state, expected, scenario);
-      if (['converted', 'action_kept', 'removal_unconfirmed'].includes(expected)) {
-        assert.match(result.id ?? '', /^project-/);
+      // The conversion is saved in GTD; the vault is not written.
+      assert.equal(installation.writes.length, writes);
+      const open = async () => (await rpc('listActions', { kind: 'area', source: 'vault', id: areaId }) as { text: string; status: string }[])
+        .filter(row => row.status !== 'done').map(row => row.text);
+      if (expected === 'converted') {
         const created = (await rpc('listProjects', { status: 'all' }) as { projects: { id: string; title: string; areaIds?: string[] }[] })
           .projects.find(project => project.id === result.id);
         assert.equal(created?.title, 'Pack workshop tools');
-        assert.equal(created?.areaIds?.[0] ?? (created as { areaId?: string })?.areaId, area);
-        assert.deepEqual(writes, ['writeNoteSection']);
-      } else assert.deepEqual(writes, []);
-      if (expected === 'converted') {
+        assert.deepEqual(created?.areaIds, [areaId]);
+        assert.deepEqual(await open(), []);
         const undo = { undoToken: result.undoToken, operationId: randomUUID() };
-        assert.deepEqual(await rpc('undoActionProjectRemoval', undo), { state: scenario === 'undo_changed' ? 'changed' : 'restored' });
+        assert.deepEqual(await rpc('undoActionProjectRemoval', undo), { state: 'restored' });
         assert.deepEqual(await rpc('undoActionProjectRemoval', undo), { state: 'unavailable' });
-        assert.equal(section, scenario === 'undo_changed' ? '- [ ] An intervening edit' : original);
-        assert.deepEqual(writes, scenario === 'undo_changed' ? ['writeNoteSection'] : ['writeNoteSection', 'writeNoteSection']);
-      }
-      const logs = JSON.stringify(host.harness.inspection.logEntries);
-      if (scenario === 'remove_uncertain') {
-        assert.match(result.operationId ?? '', /^[\da-f-]{36}$/);
-        assert.match(logs, new RegExp(`GTD actions_write reply_unavailable stage=obsidian_request operationId=${result.operationId}`));
-      }
-      assert.doesNotMatch(logs, /private provider content|Pack the tools/);
+        assert.deepEqual(await open(), [action]);
+      } else assert.deepEqual(await open(), [action]);
+      assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /private provider content|Pack the tools/);
     } finally { await installation.host.harness.lifecycle.dispose(); }
   }
 });
@@ -500,6 +470,9 @@ test('a saved vault stays configured when Obsidian is unavailable at a later sta
   await restarted.bb.storage.kv.set('vault-options-v1', remembered);
   await plugin(restarted.bb);
   try {
+    // The import tries the saved vault rather than reporting it unset.
+    restarted.harness.behavior.runService('project-catalog-import');
+    for (let attempt = 0; attempt < 100 && !inventoryRoots.includes('Life'); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
     const result = JSON.parse((await restarted.harness.behavior.runCli(['areas', '--json'])).stdout!);
     assert.notEqual(result.error?.code, 'unconfigured');
     assert.ok(inventoryRoots.includes('Life'), 'GTD reads the saved vault instead of reporting it unset');

@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { After, Given, Then, When } from '@cucumber/cucumber';
+import type { AreaOutcome } from '../../application/areas.ts';
+import type { ProjectOutcome } from '../../application/projects.ts';
+import { Installation } from '../support/installation.ts';
+import type { GtdWorld } from '../support/world.ts';
+
+type AreaWorld = GtdWorld & { areaOutcome?: AreaOutcome | ProjectOutcome; request?: string; before?: string; installation?: Installation };
+const areaOwner = (world: GtdWorld, title: string) => ({ kind: 'area' as const, id: world.area(title).id });
+const titles = (world: GtdWorld, owner: { kind: 'project' | 'area'; id: string }) =>
+  world.actions.queries.list(owner).map(action => action.title);
+
+Given('a GTD catalog with the top-level Areas {string} and {string}', function (this: AreaWorld, first: string, second: string) {
+  this.open();
+  this.importAreas([first, second]);
+});
+Given('the Project {string} filed in {string}', function (this: AreaWorld, title: string, area: string) {
+  const created = this.projects.create({ requestId: randomUUID(), title, areaIds: [this.area(area).id] });
+  assert.equal(created.state, 'applied');
+});
+Given('the Area Action {string} in {string}', function (this: AreaWorld, title: string, area: string) {
+  this.addAction(area, title, areaOwner(this, area));
+});
+When('I rename the Area {string} to {string}', async function (this: AreaWorld, from: string, to: string) {
+  this.before = this.area(from).id;
+  this.areaOutcome = this.areas.rename({ requestId: randomUUID(), id: this.before, title: to });
+  await this.catchUp();
+});
+Then('the Area {string} is the Area that was {string}, with {string} filed in it and the Action {string}',
+  function (this: AreaWorld, title: string, _was: string, project: string, action: string) {
+    const area = this.area(title);
+    assert.equal(area.id, this.before);
+    assert.deepEqual(this.byTitle(project).areaIds, [area.id]);
+    assert.deepEqual(titles(this, areaOwner(this, title)), [action]);
+  });
+Then('the journal records the rename once', function (this: AreaWorld) {
+  assert.deepEqual(this.areaJournal().filter(entry => entry.command === 'rename').map(entry => entry.areaId), [this.before]);
+});
+Then('I am told that Area already exists', function (this: AreaWorld) {
+  assert.equal(this.areaOutcome?.state, 'exists');
+});
+Then('the Area {string} keeps its name', function (this: AreaWorld, title: string) {
+  assert.equal(this.area(title).id, this.before);
+});
+When('I rename the Area {string} to {string} twice with the same request', function (this: AreaWorld, from: string, to: string) {
+  this.before = this.area(from).id;
+  this.request = randomUUID();
+  const first = this.areas.rename({ requestId: this.request, id: this.before, title: to });
+  assert.equal(first.state, 'applied');
+  assert.deepEqual(this.areas.rename({ requestId: this.request, id: this.before, title: to }), first);
+});
+When('I reuse that request to rename {string} to {string}', function (this: AreaWorld, from: string, to: string) {
+  this.areaOutcome = this.areas.rename({ requestId: this.request!, id: this.area(from).id, title: to });
+});
+Then('I am told the request conflicts', function (this: AreaWorld) {
+  assert.equal(this.areaOutcome?.state, 'conflict');
+});
+When('I file {string} in the nested note {string}', async function (this: AreaWorld, title: string, path: string) {
+  const parent = this.area(path.split('/')[1]);
+  this.request = randomUUID();
+  this.areaOutcome = this.areas.fileProject({ requestId: this.request, projectId: this.byTitle(title).id, areaIds: [],
+    children: [{ parentId: parent.id, title: path.split('/').at(-1)!.replace(/\.md$/u, ''), path }] });
+  assert.equal(this.areaOutcome.state, 'applied');
+  await this.catchUp();
+});
+When('I file a Project that does not exist in the nested note {string}', function (this: AreaWorld, path: string) {
+  this.areaOutcome = this.areas.fileProject({ requestId: randomUUID(), projectId: 'project-' + randomUUID(), areaIds: [],
+    children: [{ parentId: this.area('Home').id, title: 'Garden', path }] });
+  assert.equal(this.areaOutcome.state, 'not_found');
+});
+Then('{string} is a child Area of {string}', function (this: AreaWorld, child: string, parent: string) {
+  assert.equal(this.area(child).parentId, this.area(parent).id);
+});
+Then('{string} is filed in {string}', function (this: AreaWorld, project: string, area: string) {
+  assert.deepEqual(this.byTitle(project).areaIds, [this.area(area).id]);
+});
+Then('the child Area was recorded with the filing, under the same request', function (this: AreaWorld) {
+  const [entry] = this.areaJournal().filter(row => row.command === 'file_child');
+  assert.equal(entry.requestId, this.request);
+  assert.ok(this.journal().some(row => row.requestId === this.request));
+});
+Then('there is no Area {string}', function (this: AreaWorld, title: string) {
+  assert.equal(this.areaStore.transaction(() => this.areaStore.list()).filter(area => area.title === title).length, 0);
+});
+When('I add the Action {string} to the Area {string}', function (this: AreaWorld, title: string, area: string) {
+  this.addAction(area, title, areaOwner(this, area));
+});
+Then('{string} is in the Next Actions of the Area {string}', function (this: AreaWorld, title: string, area: string) {
+  assert.deepEqual(this.actions.queries.next(areaOwner(this, area)).map(action => action.title), [title]);
+});
+
+// The installed plugin over a synthetic vault.
+After(async function (this: AreaWorld) {
+  await this.installation?.host.harness.lifecycle.dispose();
+});
+Given('an installation that has imported its Areas', async function (this: AreaWorld) {
+  const installation = this.installation = new Installation();
+  installation.notes.set('Areas/School.md', '---\nid: area-' + randomUUID() + '\n---\n\n## TODO\n\n- [ ] Review the term\n');
+  await installation.imported();
+});
+When('Inbox Zero asks GTD to create the Project {string} in {string} with the Action {string}',
+  async function (this: AreaWorld, title: string, area: string, action: string) {
+    const installation = this.installation!;
+    const project = { area: { source: 'vault', id: area }, name: title, projectId: `Projects/${title}.md`, requestId: randomUUID() };
+    assert.equal(await installation.rpcCall('requestProjectCreation', project), 'accepted');
+    const add = { requestId: randomUUID(), target: { source: 'vault', id: project.projectId, kind: 'project' }, text: action, contexts: [],
+      afterProject: project.requestId };
+    assert.equal(await installation.rpcCall('addAction', add), 'accepted');
+    await installation.host.harness.behavior.runSchedule('deliver-mutations');
+    for (const { requestId } of [project, add]) assert.equal(await installation.rpcCall('mutationOutcome', { requestId }), 'applied');
+  });
+When('an agent creates the Project {string} in {string} and adds the Action {string} to it',
+  async function (this: AreaWorld, title: string, area: string, action: string) {
+    const installation = this.installation!;
+    const { areas } = await installation.tool('gtd_list_areas', {}) as { areas: { id: string; notePath: string }[] };
+    const created = await installation.tool('gtd_create_project_in_area', { source: 'vault', id: areas.find(row => row.notePath === area)!.id,
+      name: title });
+    assert.equal(created.state, 'created', JSON.stringify(created));
+    const added = await installation.tool('gtd_add_action', { source: 'vault', id: created.id, kind: 'project', text: action });
+    assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+  });
+Then('{string} is listed for {string}', async function (this: AreaWorld, action: string, title: string) {
+  const { projects } = await this.installation!.rpcCall('listProjects', { status: 'all' }) as { projects: { id: string; title: string }[] };
+  const { id } = projects.find(project => project.title === title)!;
+  const { actions } = await this.installation!.tool('gtd_list_actions', { source: 'vault', id, kind: 'project' });
+  assert.deepEqual(actions.map((row: { text: string }) => row.text), [action]);
+});
+When('someone changes the Action {string} to {string} in the note {string}',
+  function (this: AreaWorld, from: string, to: string, path: string) {
+    const notes = this.installation!.notes;
+    notes.set(path, notes.get(path)!.replace(`- [ ] ${from}\n`, `- [ ] ${to}\n`));
+  });
+When('GTD checks Obsidian for changes', async function (this: AreaWorld) {
+  await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+});
+Then('the Area {string} lists {string} and not {string}', async function (this: AreaWorld, path: string, now: string, before: string) {
+  const { actions } = await this.installation!.tool('gtd_list_actions', { source: 'vault', id: path, kind: 'area' });
+  const texts = actions.map((row: { text: string }) => row.text);
+  assert.deepEqual(texts, [now], JSON.stringify(texts));
+  assert.ok(!texts.includes(before));
+});

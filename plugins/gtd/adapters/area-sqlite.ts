@@ -1,0 +1,152 @@
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import type { AreaJournalEntry, AreaOutcome, AreaState, AreaStore } from '../application/areas.ts';
+import type { Area } from '../core/model.ts';
+import { pathKey } from '../core/path-key.ts';
+
+type Db = ReturnType<BbPluginApi['storage']['database']>;
+/** One Area as the import found it. `paths` are the earlier paths that refer to it. */
+export type ImportedArea = { area: AreaState; generation: string; path: string; aliases: string[] };
+type Row = { id: string; generation: string; title: string; parent_id: string | null; folder: number; path: string;
+  revision: number; pending: number; failure: string | null };
+
+const state = (row: Row): AreaState => ({ id: row.id, title: row.title, parentId: row.parent_id, folder: row.folder === 1 });
+/** The listing shape. `notePath` is where Obsidian has the Area. */
+export const listedArea = (row: Row): Area => ({ id: row.id, title: row.title, notePath: row.path,
+  ...(row.parent_id && { parentId: row.parent_id }), ...(row.failure && { obsidian: 'not_updated' as const }) });
+
+export function sqliteAreaStore(db: Db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gtd_area_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_areas (
+      id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE, title TEXT NOT NULL, parent_id TEXT, folder INTEGER NOT NULL,
+      path TEXT NOT NULL, revision INTEGER NOT NULL, pending INTEGER NOT NULL, failure TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_area_aliases (path TEXT PRIMARY KEY, path_key TEXT NOT NULL UNIQUE, area_id TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_area_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, outcome TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_area_journal (
+      sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, area_id TEXT NOT NULL, command TEXT NOT NULL,
+      before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
+  `);
+  const record = (id: string) => db.prepare<[string], Row>('SELECT * FROM gtd_areas WHERE id = ?').get(id);
+  const rows = () => db.prepare<[], Row>('SELECT * FROM gtd_areas ORDER BY id').all();
+  const ownerOf = (path: string) => db.prepare<[string], { area_id: string }>(
+    'SELECT area_id FROM gtd_area_aliases WHERE path_key = ?').get(pathKey(path))?.area_id;
+  const alias = (path: string, id: string) => {
+    db.prepare('INSERT OR IGNORE INTO gtd_area_aliases VALUES (?, ?, ?)').run(path, pathKey(path), id);
+    return ownerOf(path) === id;
+  };
+  const insert = (area: AreaState, generation: string, path: string, pending: number) => db.prepare(`INSERT INTO gtd_areas
+    (id, generation, title, parent_id, folder, path, revision, pending) VALUES (?, ?, ?, ?, ?, ?, 1, ?)`)
+    .run(area.id, generation, area.title, area.parentId, Number(area.folder), path, pending);
+  const imported = () => !!db.prepare('SELECT 1 FROM gtd_area_catalog WHERE slot = 1').get();
+  /** Every Area ID within this Area, itself included. */
+  function family(id: string) {
+    const all = rows();
+    const ids = new Set([id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const row of all) if (row.parent_id && ids.has(row.parent_id) && !ids.has(row.id)) { ids.add(row.id); grew = true; }
+    }
+    return [...ids];
+  }
+  /** A stable ID, then any path an Area has held. */
+  const find = (id: string) => record(id) ?? record(ownerOf(id) ?? '');
+
+  const store: AreaStore = {
+    transaction: run => db.transaction(run).immediate(),
+    list: () => rows().map(state),
+    get(id) { const row = record(id); return row && state(row); },
+    byPath(path) { const row = record(ownerOf(path) ?? ''); return row && state(row); },
+    add(area, path) {
+      // A child Area's Action owner is created with it; its generation is the Area's own.
+      insert(area, area.id, path, 0);
+      if (!alias(path, area.id)) throw new Error('Area path in use');
+    },
+    save(area) {
+      db.prepare('UPDATE gtd_areas SET title = ?, parent_id = ?, revision = revision + 1, pending = 1 WHERE id = ?')
+        .run(area.title, area.parentId, area.id);
+    },
+    request(id) {
+      const row = db.prepare<[string], { fingerprint: string; outcome: string }>(
+        'SELECT fingerprint, outcome FROM gtd_area_requests WHERE request_id = ?').get(id);
+      return row && { fingerprint: row.fingerprint, outcome: JSON.parse(row.outcome) as AreaOutcome };
+    },
+    recordRequest(id, fingerprint, outcome) {
+      db.prepare('INSERT INTO gtd_area_requests VALUES (?, ?, ?)').run(id, fingerprint, JSON.stringify(outcome));
+    },
+    journal({ requestId, areaId, command, before, after }: AreaJournalEntry) {
+      db.prepare(`INSERT INTO gtd_area_journal (request_id, area_id, command, before_value, after_value, at) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(requestId, areaId, command, before && JSON.stringify(before), JSON.stringify(after), Date.now());
+    },
+  };
+
+  return {
+    store, imported,
+    /** The Area a reference names, by ID or by a path it has held. */
+    resolve(id: string) { const row = find(id); return row && { area: state(row), generation: row.generation, path: row.path }; },
+    generation: (id: string) => record(id)?.generation,
+    owns: (generation: string) => !!db.prepare('SELECT 1 FROM gtd_areas WHERE generation = ?').get(generation),
+    /** Every Area, as listed, with where Obsidian has it. */
+    listed: () => rows().map(listedArea),
+    /** The path Obsidian last had the Area at, for writing links to it. */
+    pathOf: (id: string) => record(id)?.path,
+    /** The Area a path refers to, if any. */
+    idOf: (path: string) => ownerOf(path),
+    aliasOwner: ownerOf,
+    /** One transaction, all or nothing: every Area, its aliases, and Project Area references rewritten from paths to IDs. */
+    importAreas: (prepare: () => ImportedArea[], projectAreas: (toId: (path: string) => string | undefined) => void) =>
+      db.transaction(() => {
+        if (imported()) return false;
+        let aliased = 0, skipped = 0;
+        const areas = prepare();
+        for (const { area, generation, path } of areas) {
+          insert(area, generation, path, 0);
+          if (!alias(path, area.id)) throw new Error('Duplicate Area path');
+        }
+        // An earlier path refers to its Area unless a current one or another alias already claims it.
+        for (const { area, aliases } of areas) for (const path of aliases) {
+          if (ownerOf(path)) skipped++;
+          else { alias(path, area.id); aliased++; }
+        }
+        projectAreas(path => ownerOf(path));
+        db.prepare('INSERT INTO gtd_area_catalog VALUES (1, ?)').run(Date.now());
+        return { areas: areas.length, aliased, skipped };
+      }).immediate(),
+    journal: (limit = 20) => db.prepare<[number], { request_id: string; area_id: string; command: string; before_value: string | null;
+      after_value: string }>('SELECT * FROM gtd_area_journal ORDER BY sequence DESC LIMIT ?').all(limit)
+      .map(row => ({ requestId: row.request_id, areaId: row.area_id, command: row.command,
+        before: row.before_value === null ? null : JSON.parse(row.before_value) as AreaState, after: JSON.parse(row.after_value) as AreaState })),
+    // Projection bookkeeping, as for Projects. A revision guards against clearing a mark for a later change.
+    pending: (limit: number) => db.prepare<[number], Row>(
+      'SELECT * FROM gtd_areas WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
+      .map(row => ({ area: state(row), generation: row.generation, path: row.path, revision: row.revision })),
+    /** Changes whenever an Area changes or its projection fails, so the panel refreshes. */
+    revision: () => db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) + count(*) + count(failure) AS value FROM gtd_areas').get()!.value,
+    pendingCount: () => db.prepare<[], { count: number }>('SELECT count(*) AS count FROM gtd_areas WHERE pending = 1').get()!.count,
+    /** Record where the Area's note now is. A moved companion folder takes its children's notes with it. */
+    projected(id: string, revision: number, path: string, moved: (areaIds: string[]) => void = () => {}) {
+      db.transaction(() => {
+        const before = record(id)!.path;
+        if (before !== path) moved(family(id));
+        db.prepare(`UPDATE gtd_areas SET path = ?, failure = NULL, pending = CASE WHEN revision = ? THEN 0 ELSE 1 END WHERE id = ?`)
+          .run(path, revision, id);
+        alias(path, id);
+        const from = before.replace(/\/$|\.md$/, '') + '/', to = path.replace(/\/$|\.md$/, '') + '/';
+        if (from === to) return;
+        for (const child of rows().filter(row => row.path.startsWith(from))) {
+          const moved = to + child.path.slice(from.length);
+          db.prepare('UPDATE gtd_areas SET path = ? WHERE id = ?').run(moved, child.id);
+          alias(moved, child.id);
+        }
+      }).immediate();
+    },
+    reproject(generation: string) { db.prepare('UPDATE gtd_areas SET pending = 1 WHERE generation = ?').run(generation); },
+    failed(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET failure = ? WHERE id = ?').run(reason, id); },
+    failures: () => db.prepare<[], { reason: string; count: number }>(
+      'SELECT failure AS reason, count(*) AS count FROM gtd_areas WHERE failure IS NOT NULL GROUP BY failure').all(),
+    /** Every Area ID within this Area, itself included. */
+    family,
+  };
+}
+export type SqliteAreas = ReturnType<typeof sqliteAreaStore>;

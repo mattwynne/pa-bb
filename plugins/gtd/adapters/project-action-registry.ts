@@ -5,8 +5,11 @@ import type { TodoNewline } from './todo-section.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; fingerprint: string } &
-  ({ kind?: 'project'; projectId: string } | { kind: 'area'; areaId: string });
+  ({ kind?: 'project'; projectId: string } | { kind: 'area'; areaId: string; undeclared?: true });
 export const bindingId = (binding: Binding) => binding.kind === 'area' ? binding.areaId : binding.projectId;
+/** Whether a note's properties carry this binding's identity. An Area GTD identified without an `id` in its note has none. */
+export const sameIdentity = (binding: Binding, properties: Record<string, unknown>) =>
+  binding.kind === 'area' && binding.undeclared ? properties.id === undefined : properties.id === bindingId(binding);
 export type Attempt = { requestId?: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
 type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'

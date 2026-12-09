@@ -350,3 +350,52 @@ test('actions render Markdown, person pills for known People links and coloured 
   const context = within(slot.getByRole('list', { name: 'Contexts' })).getByText('Errands');
   expect(context.style.getPropertyValue('--gtd-context-color')).toBe('#336699');
 });
+
+/** The panel over GTD's catalog: Areas have IDs, a child Area names its parent, and Projects are filed by Area ID. */
+function catalogSetup(destination: Destination, waiting?: object) {
+  const panel = app.navPanels.find(panel => panel.path === destination.panel)!;
+  const gtd = { ...source, backend: 'gtd' };
+  return renderSlot(panel, { subPath: destination.subPath ?? '' }, { rpc: {
+    inventoryRevision: async () => null,
+    browseInventory: async () => waiting ? { waiting } : {
+      projects: { source: gtd, complete: true, warnings: [], projects: [
+        { id: 'project-1', title: 'Learn woodworking', status: 'active', areaIds: ['area-2'], notePath: 'Projects/Learn woodworking.md' }] },
+      areas: { source: gtd, complete: true, warnings: [], areas: [
+        { id: 'area-1', title: 'Learning', notePath: 'Areas/Learning.md' },
+        { id: 'area-2', title: 'Committee', notePath: 'Areas/Learning/Committee.md', parentId: 'area-1' }] },
+    },
+    resolveAreaReference: async (input: unknown) => (input as { id: string }).id === 'Areas/Learning.md' ? 'area-1' : null,
+    readAreaMailStatus: async () => [],
+    readAreaStandard: async () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
+    readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, text: 'Check the supplies', status: 'todo', complete: false }] }),
+    readThreadLinks: async () => ({}),
+  }, sidebarThreads: { status: 'ready', threads: [] } as any });
+}
+
+test('the index lists top-level Areas, with a child Area’s Projects under its parent', async () => {
+  const slot = catalogSetup(areasIndex);
+  expect((await slot.findByRole('link', { name: 'Learning', description: '1 project' })).getAttribute('href'))
+    .toBe(panelHref(recordDestination('areas', 'one', 'area-1')));
+  expect(slot.queryByRole('link', { name: 'Committee' })).toBeNull();
+  slot.lifecycle.unmount();
+});
+
+test('a link to a path an Area had opens that Area with its Actions', async () => {
+  const slot = catalogSetup(recordDestination('areas', 'one', 'Areas/Learning.md'));
+  expect(await slot.findByRole('heading', { name: 'Learning', level: 1 })).toBeTruthy();
+  expect(await within(slot.getByRole('region', { name: 'Actions' })).findByText(/Check the supplies/)).toBeTruthy();
+  expect(slot.getByRole('link', { name: 'Learn woodworking' })).toBeTruthy();
+  slot.lifecycle.unmount();
+  const unknown = catalogSetup(recordDestination('areas', 'one', 'Areas/Gone.md'));
+  expect(await unknown.findByText(/This Area is unavailable/)).toBeTruthy();
+  unknown.lifecycle.unmount();
+});
+
+test('while the import waits, the panel says which part waits and why instead of a load error', async () => {
+  const slot = catalogSetup(areasIndex, { stage: 'areas', reason: 'areas', categories: ['duplicate_id', 'todo_unreadable'] });
+  const alert = await slot.findByRole('alert');
+  expect(alert.textContent).toBe('GTD is waiting to import your Areas from Obsidian. Some Areas need attention: a duplicate ID, '
+    + 'a TODO section GTD cannot read exactly. Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog check for the details.');
+  expect(slot.queryByText(/could not load/)).toBeNull();
+  slot.lifecycle.unmount();
+});

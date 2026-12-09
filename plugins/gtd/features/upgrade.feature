@@ -77,3 +77,41 @@ Feature: An existing installation upgrades itself
     And GTD starts on the new version
     When the vault can be read completely again
     Then the import completes without another restart
+
+  Scenario: The first start gives every Area an ID and keeps its Actions
+    Given an installation whose Areas are notes with and without an id, a folder, and a nested note a Project is filed in
+    When GTD starts on the new version
+    Then every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area's Actions
+    And Projects are filed by Area ID
+    And the first projection changes nothing in the vault
+
+  Scenario: An Area whose Actions GTD held keeps them
+    Given an installation where GTD holds Actions for "Areas/Garden.md" and Obsidian now has "Garden" only as a folder
+    When GTD starts on the new version
+    Then the Area "Garden" lists the Actions GTD held
+    And "Areas/Garden.md" refers to the Area "Garden"
+    And the first projection changes nothing in the vault
+
+  Scenario: An old Area link opens the Area; an unknown one stays unavailable
+    Given an installation that has already imported
+    Then "Areas/Home.md" refers to the Area "Home" for links and tools
+    And "Areas/Gone.md" refers to no Area
+
+  Scenario Outline: An Area GTD cannot import exactly makes the Area import wait
+    Given an installation where <case>
+    When GTD starts on the new version
+    Then the Projects are imported, the Area import waits naming "<category>", and the vault is unchanged
+    And the panel and the Area tools say the Area import is waiting for "<category>"
+
+    Examples:
+      | case                                                    | category          |
+      | two Area notes declare the same id                      | duplicate_id      |
+      | an Area note's id is not an Area ID                     | id_not_an_area_id |
+      | an Area's TODO section cannot be read exactly           | todo_unreadable   |
+      | GTD holds an Area's Actions under another Area's ID     | owner_mismatch    |
+
+  Scenario: An unfinished Area rename is history
+    Given an installation with an unfinished legacy rename of "Areas/Home.md" to "Areas/House.md"
+    When GTD starts on the new version
+    Then the Area "Home" is imported with the name its note has
+    And the first projection changes nothing in the vault

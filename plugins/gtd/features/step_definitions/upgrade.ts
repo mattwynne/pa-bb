@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { After, Given, Then, When } from '@cucumber/cucumber';
-import { obsidianNoteHref } from '../../app-routes.ts';
+import { obsidianNoteHref, panelHref, recordDestination } from '../../app-routes.ts';
 import { Installation } from '../support/installation.ts';
 import type { GtdWorld } from '../support/world.ts';
 
@@ -36,7 +36,10 @@ function installation(world: UpgradeWorld) {
 }
 async function listed(world: UpgradeWorld): Promise<Listed[]> {
   const result = await world.installation.rpcCall('listProjects', { status: 'all' }) as { projects: Listed[] };
-  return result.projects;
+  // GTD files Projects by Area ID; these scenarios name each Area by its note.
+  const { areas } = await world.installation.rpcCall('listAreas', {}) as { areas: { id: string; notePath: string }[] };
+  const path = new Map(areas.map(area => [area.id, area.notePath]));
+  return result.projects.map(project => project.areaIds ? { ...project, areaIds: project.areaIds.map(id => path.get(id) ?? id) } : project);
 }
 async function imported(world: UpgradeWorld) {
   world.status = await world.installation.startImport();
@@ -106,6 +109,8 @@ Then('every Project is served from GTD with its previous ID, status, deferral da
   assert.deepEqual(links['thread-1'].project, { source: 'vault', id: this.expected[0].id });
 });
 Then('the first projection changes nothing in the vault', async function (this: UpgradeWorld) {
+  // The first scheduled pass projects the catalog and checks every Action list against its note.
+  await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
   const status = await this.installation.projected();
   assert.deepEqual(status.notUpdated, []);
   assert.deepEqual(this.installation.writes, []);
@@ -336,4 +341,146 @@ Then('the catalog check lists {string} as information and nothing else', async f
   assert.equal(check.projects, this.expected.length);
   assert.deepEqual(check.problems, []);
   assert.deepEqual(check.information, [{ title, reason: 'area_unresolved' }]);
+});
+
+// Areas at the upgrade.
+type ListedArea = { id: string; title: string; notePath: string; parentId?: string };
+const areaIdPattern = /^area-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+async function areasOf(world: UpgradeWorld) {
+  return (await world.installation.rpcCall('listAreas', {}) as { areas: ListedArea[] }).areas;
+}
+async function areaActions(world: UpgradeWorld, id: string) {
+  const { actions } = await world.installation.tool('gtd_list_actions', { source: 'vault', id, kind: 'area' });
+  return actions.map((row: { text: string }) => row.text);
+}
+/** An Action owner GTD kept for an Area before this version, with its Actions. */
+async function heldOwner(world: UpgradeWorld, path: string, areaId: string, titles: string[], hold?: 'binding') {
+  await world.installation.ready;
+  const db = world.installation.host.bb.storage.database();
+  const { productionActionRegistry } = await import('../../adapters/project-action-registry.ts');
+  const { sqliteProductionActionStore } = await import('../../adapters/action-sqlite.ts');
+  const { actionApplication } = await import('../../application/actions.ts');
+  const generation = randomUUID(), owner = { kind: 'area' as const, id: generation };
+  const actions = actionApplication(sqliteProductionActionStore(db), randomUUID);
+  actions.commands.execute({ kind: 'reconcile', requestId: `seed:${generation}`, owner, actions: [] });
+  for (const title of titles) actions.commands.execute({ kind: 'add', requestId: randomUUID(), owner, title });
+  productionActionRegistry(db).put({ source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas', path, kind: 'area', areaId,
+    generation, active: true, fingerprint: 'synthetic', observation: 1, baseline: { hash: '', text: '', actions: [] }, ...hold && { hold } });
+}
+
+Given('an installation whose Areas are notes with and without an id, a folder, and a nested note a Project is filed in',
+  function (this: UpgradeWorld) {
+    installation(this);
+    const notes = this.installation.notes;
+    notes.set('Areas/Home.md', `---\nid: area-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Review the Area\n- [ ] Sweep the porch\n`);
+    this.installation.folders.push('Areas/Hobbies', 'Areas/Home');
+    notes.set('Areas/Home/Garden.md', '## TODO\n\n- [ ] Water the beds\n');
+    const fence = 'Projects/Active/Paint the fence.md';
+    notes.set(fence, notes.get(fence)!.replace('area: "Areas/Home.md"', 'area: "Areas/Home/Garden.md"'));
+    this.expected.find(project => project.title === 'Paint the fence')!.areaIds = ['Areas/Home/Garden.md'];
+  });
+Then('every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area\'s Actions',
+  async function (this: UpgradeWorld) {
+    assert.equal(this.status.areas.state, 'imported', JSON.stringify(this.status));
+    const areas = await areasOf(this);
+    assert.deepEqual(areas.map(({ title, notePath }) => [title, notePath]).sort(), [
+      ['Garden', 'Areas/Home/Garden.md'], ['Hobbies', 'Areas/Hobbies/'], ['Home', 'Areas/Home.md'], ['Work', 'Areas/Work.md']]);
+    for (const area of areas) assert.match(area.id, areaIdPattern);
+    const byTitle = new Map(areas.map(area => [area.title, area]));
+    assert.match(this.installation.notes.get('Areas/Home.md')!, new RegExp(`id: ${byTitle.get('Home')!.id}`));
+    assert.equal(byTitle.get('Garden')!.parentId, byTitle.get('Home')!.id);
+    assert.deepEqual(await areaActions(this, byTitle.get('Home')!.id), ['Review the Area', 'Sweep the porch']);
+    assert.deepEqual(await areaActions(this, byTitle.get('Garden')!.id), ['Water the beds']);
+    assert.deepEqual(await areaActions(this, byTitle.get('Hobbies')!.id), []);
+  });
+Then('Projects are filed by Area ID', async function (this: UpgradeWorld) {
+  const ids = new Set((await areasOf(this)).map(area => area.id));
+  const { projects } = await this.installation.rpcCall('listProjects', { status: 'all' }) as { projects: Listed[] };
+  for (const project of projects) for (const id of project.areaIds ?? []) assert.ok(ids.has(id), id);
+  assert.deepEqual((await listed(this)).find(project => project.title === 'Paint the fence')?.areaIds, ['Areas/Home/Garden.md']);
+});
+
+Given('an installation where GTD holds Actions for {string} and Obsidian now has {string} only as a folder',
+  async function (this: UpgradeWorld, path: string, title: string) {
+    installation(this);
+    this.installation.folders.push(`Areas/${title}`);
+    this.installation.notes.set(`Areas/${title}/Plan.md`, '# Plan\n');
+    this.ids.set('held', 'area-' + randomUUID());
+    await heldOwner(this, path, this.ids.get('held')!, ['Prune the roses', 'Order seeds'], 'binding');
+  });
+Then('the Area {string} lists the Actions GTD held', async function (this: UpgradeWorld, title: string) {
+  assert.equal(this.status.areas.state, 'imported', JSON.stringify(this.status));
+  const area = (await areasOf(this)).find(row => row.title === title)!;
+  assert.equal(area.id, this.ids.get('held'));
+  assert.equal(area.notePath, `Areas/${title}/`);
+  assert.deepEqual((await areaActions(this, area.id)).sort(), ['Order seeds', 'Prune the roses']);
+});
+Then('{string} refers to the Area {string}', async function (this: UpgradeWorld, path: string, title: string) {
+  const area = (await areasOf(this)).find(row => row.title === title)!;
+  assert.equal(await this.installation.rpcCall('resolveAreaReference', { source: 'vault', id: path }), area.id);
+  assert.deepEqual(await areaActions(this, path), await areaActions(this, area.id));
+});
+Then('{string} refers to the Area {string} for links and tools', async function (this: UpgradeWorld, path: string, title: string) {
+  const area = (await areasOf(this)).find(row => row.title === title)!;
+  assert.equal(await this.installation.rpcCall('resolveAreaReference', { source: 'vault', id: path }), area.id);
+  const detail = await this.installation.tool('gtd_resolve_detail_link', { kind: 'area', source: 'vault', id: path });
+  assert.equal(detail.href, panelHref(recordDestination('areas', 'vault', area.id)), JSON.stringify(detail));
+});
+Then('{string} refers to no Area', async function (this: UpgradeWorld, path: string) {
+  assert.equal(await this.installation.rpcCall('resolveAreaReference', { source: 'vault', id: path }), null);
+  const result = await this.installation.host.harness.behavior.callAgentTool('gtd_list_actions', { source: 'vault', id: path, kind: 'area' });
+  assert.ok(typeof result !== 'string' && result.isError, JSON.stringify(result));
+});
+
+Given('an installation where two Area notes declare the same id', function (this: UpgradeWorld) {
+  installation(this);
+  const id = 'area-' + randomUUID();
+  for (const path of ['Areas/Home.md', 'Areas/Work.md']) this.installation.notes.set(path, `---\nid: ${id}\n---\n\n## TODO\n\n`);
+});
+Given('an installation where an Area note\'s id is not an Area ID', function (this: UpgradeWorld) {
+  installation(this);
+  this.installation.notes.set('Areas/Home.md', `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n`);
+});
+Given('an installation where an Area\'s TODO section cannot be read exactly', function (this: UpgradeWorld) {
+  installation(this);
+  this.installation.notes.set('Areas/Home.md', '## TODO\n\n- [ ] Sweep the porch\n- [ ] Sweep the porch\n');
+});
+Given('an installation where GTD holds an Area\'s Actions under another Area\'s ID', async function (this: UpgradeWorld) {
+  installation(this);
+  this.installation.notes.set('Areas/Home.md', `---\nid: area-${randomUUID()}\n---\n\n## TODO\n\n`);
+  await heldOwner(this, 'Areas/Home.md', 'area-' + randomUUID(), ['Sweep the porch']);
+});
+Then('the Projects are imported, the Area import waits naming {string}, and the vault is unchanged',
+  async function (this: UpgradeWorld, category: string) {
+    assert.equal(this.status.state, 'imported', JSON.stringify(this.status));
+    assert.equal(this.status.areas.state, 'waiting', JSON.stringify(this.status));
+    assert.deepEqual([...new Set(this.status.areas.problems.map((problem: { reason: string }) => problem.reason))], [category]);
+    assert.deepEqual(this.installation.writes, []);
+  });
+Then('the panel and the Area tools say the Area import is waiting for {string}', async function (this: UpgradeWorld, category: string) {
+  assert.deepEqual(await this.installation.rpcCall('browseInventory', { includeAreas: true }),
+    { waiting: { stage: 'areas', reason: 'areas', categories: [category] } });
+  const result = await this.installation.host.harness.behavior.callAgentTool('gtd_list_areas', {}, { threadId: 'operator' });
+  assert.ok(typeof result !== 'string' && result.isError);
+  const refusal = JSON.parse((result.content as { text: string }[])[0].text);
+  assert.equal(refusal.code, 'import_waiting');
+  assert.match(refusal.nextAction, new RegExp(`Reason: areas ${category}`));
+});
+
+Given('an installation with an unfinished legacy rename of {string} to {string}', async function (this: UpgradeWorld, from: string, to: string) {
+  installation(this);
+  await this.installation.ready;
+  // The table the retired Area rename workflow kept. A rename it never finished is history.
+  const db = this.installation.host.bb.storage.database();
+  db.exec(`CREATE TABLE IF NOT EXISTS area_renames (
+    vault TEXT NOT NULL, source TEXT NOT NULL, destination TEXT NOT NULL, request_id TEXT NOT NULL, scope TEXT NOT NULL,
+    plan TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (vault,source,destination,request_id))`);
+  db.prepare('INSERT INTO area_renames (vault, source, destination, request_id, scope, plan) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('vault', from, to, randomUUID(), '{}', '{}');
+});
+Then('the Area {string} is imported with the name its note has', async function (this: UpgradeWorld, title: string) {
+  assert.equal(this.status.areas.state, 'imported', JSON.stringify(this.status));
+  const areas = await areasOf(this);
+  assert.deepEqual(areas.filter(area => area.title === title).map(area => area.notePath), [`Areas/${title}.md`]);
+  assert.equal(await this.installation.rpcCall('resolveAreaReference', { source: 'vault', id: 'Areas/House.md' }), null);
 });
