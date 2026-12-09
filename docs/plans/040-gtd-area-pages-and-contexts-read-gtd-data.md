@@ -1,6 +1,6 @@
 # 040 — Area pages and Contexts read only GTD's own data
 
-**Status** · Implemented; going live. Continues [039](039-gtd-people-pages-read-gtd-copy.md) under [ADR 0011](../adrs/0011-show-gtd-from-its-own-copy.md).
+**Status** · Delivered and running on local-path BB. Continues [039](039-gtd-people-pages-read-gtd-copy.md) under [ADR 0011](../adrs/0011-show-gtd-from-its-own-copy.md).
 
 ## Owner decisions
 
@@ -102,4 +102,20 @@ The action-contexts mode no longer needs Obsidian Desktop, which cannot start in
 
 ## Done
 
-_Filled in at go-live._
+The update is running in the owner's existing BB installation. Before the reload:
+
+- the GTD database was backed up;
+- the vault's Areas, Projects, People and Contexts folders (542 files) were checksummed;
+- the Area pages, Context controls and Area picker were captured twice, as counts and states.
+
+A trial of the final build on fresh copies imported every Standard without waiting and wrote nothing. Its 16 Area notes (11 Standards, plus 5 child Areas whose notes have no Standard section) all equal an exact read of the note. Showing every Area, the Contexts and the picker made no vault call.
+
+After the reload, the import ran once at startup over 16 notes and took in 11 Standards. The only change across the 17 Area pages was the intended one: the five child Area pages now show an empty Standard that can be edited, where before they said the standard could not be read. Everything else matched the captures:
+
+- the 11 Standards (by private hash);
+- the folder-only Area;
+- every Area's Actions, Relationships and Area mail;
+- the 11 Contexts and their colours (the colour map is now in name order);
+- the picker's 48 notes and 17 folders.
+
+Catalog status shows Standards imported, 11 Contexts and 65 picker entries copied, nothing awaiting Obsidian, nothing held and no warnings. Reading a Standard or the Contexts through the CLI takes as long as a bare CLI call, about 280 ms, and Obsidian logged nothing while they were read. The first 5-minute version check read 16 notes in 390 ms and took in nothing. The vault was unchanged by checksum after the scheduled passes and two version checks.
