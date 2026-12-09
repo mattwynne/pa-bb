@@ -6,12 +6,9 @@ import { replayActionReceipt, type ActionDecision, type ActionState, type Action
 type ActionDb = Pick<Database.Database, 'exec' | 'prepare' | 'transaction'>;
 
 // The caller owns the connection.
-export const sqliteActionStore = (db: ActionDb, publication: 'queue' | 'baseline-projection' = 'queue') =>
-  createStore(db, publication);
+export const sqliteProductionActionStore = (db: ActionDb) => createStore(db, 'gtd_production_action');
 
-export const sqliteProductionActionStore = (db: ActionDb) => createStore(db, 'baseline-projection', 'gtd_production_action');
-
-function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection', table = 'gtd_action'): ActionStore {
+function createStore(db: ActionDb, table: string): ActionStore {
   db.transaction(() => db.exec(`
     CREATE TABLE IF NOT EXISTS ${table}_owners (
       kind TEXT NOT NULL CHECK (kind IN ('project', 'area')),
@@ -47,9 +44,6 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection', table 
       sequence INTEGER PRIMARY KEY REFERENCES ${table}_requests(sequence),
       effects TEXT NOT NULL
     ) STRICT;
-    ${table === 'gtd_action' ? `CREATE TABLE IF NOT EXISTS gtd_action_publications (
-      sequence INTEGER PRIMARY KEY REFERENCES gtd_action_journal(sequence)
-    ) STRICT;` : ''}
   `)).immediate();
 
   const readOwner = db.prepare<[string, string], { action_order: string }>(
@@ -67,7 +61,6 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection', table 
   const insertReceipt = db.prepare(`
     INSERT INTO ${table}_requests(request_id, input_digest, owner_kind, owner_id, command, source, decision) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const insertJournal = db.prepare(`INSERT INTO ${table}_journal VALUES (?, ?)`);
-  const insertPublication = mode === 'queue' ? db.prepare('INSERT INTO gtd_action_publications VALUES (?)') : null;
 
   function read({ kind, id }: ActionOwner): ActionState | null {
     const owner = readOwner.get(kind, id);
@@ -106,7 +99,6 @@ function createStore(db: ActionDb, mode: 'queue' | 'baseline-projection', table 
     const sequence = Number(insertReceipt.run(request.id, digest, kind, id, request.kind, request.source,
       JSON.stringify(commit.decision)).lastInsertRowid);
     if (commit.journal) insertJournal.run(sequence, JSON.stringify(commit.journal));
-    if (commit.publish && mode === 'queue') insertPublication!.run(sequence);
     return { ...commit.decision, sequence, owner: { kind, id } };
   });
 

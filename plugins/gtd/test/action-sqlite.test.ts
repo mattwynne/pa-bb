@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
-import { sqliteActionStore } from '../adapters/action-sqlite.ts';
+import { sqliteProductionActionStore } from '../adapters/action-sqlite.ts';
 
-test('WAL backup and reopen preserve rows, effects, request IDs and publication intent in one transaction', async t => {
+test('WAL backup and reopen preserve rows, effects and request IDs in one transaction', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'gtd-actions-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'data.db');
@@ -18,7 +18,7 @@ test('WAL backup and reopen preserve rows, effects, request IDs and publication 
   db.pragma('foreign_keys = ON');
   const owner = { kind: 'project', id: 'paint' } as const;
   let id = 0;
-  const application = () => actionApplication(sqliteActionStore(db), () => 'action-' + ++id);
+  const application = () => actionApplication(sqliteProductionActionStore(db), () => 'action-' + ++id);
   let app = application();
   const seed: ActionCommand = { kind: 'reconcile', requestId: 'seed', owner,
     actions: [{ title: 'Buy paint', status: 'todo', contexts: [] }] };
@@ -27,14 +27,15 @@ test('WAL backup and reopen preserve rows, effects, request IDs and publication 
   const actionId = initial.baseline[0].id;
   const rename: ActionCommand = { kind: 'edit', requestId: 'rename', owner, actionId, expectedVersion: 1,
     patch: { title: 'Buy a roller', status: 'done' } };
-  db.exec(`CREATE TEMP TRIGGER fail_intent BEFORE INSERT ON gtd_action_publications
-    BEGIN SELECT RAISE(ABORT, 'synthetic_intent_failure'); END;`);
-  assert.throws(() => app.commands.execute(rename), /synthetic_intent_failure/);
+  // A failure writing the journal leaves no row change and no request behind.
+  db.exec(`CREATE TEMP TRIGGER fail_journal BEFORE INSERT ON gtd_production_action_journal
+    BEGIN SELECT RAISE(ABORT, 'synthetic_journal_failure'); END;`);
+  assert.throws(() => app.commands.execute(rename), /synthetic_journal_failure/);
   assert.equal(app.queries.list(owner)[0].title, 'Buy paint');
-  for (const table of ['requests', 'journal', 'publications']) {
-    assert.equal(db.prepare(`SELECT count(*) FROM gtd_action_${table}`).pluck().get(), table === 'publications' ? 0 : 1);
+  for (const table of ['requests', 'journal']) {
+    assert.equal(db.prepare(`SELECT count(*) FROM gtd_production_action_${table}`).pluck().get(), 1);
   }
-  db.exec('DROP TRIGGER fail_intent');
+  db.exec('DROP TRIGGER fail_journal');
   const applied = app.commands.execute(rename);
   assert.equal(applied.sequence, initial.sequence + 1);
   const echo = app.queries.list(owner);
@@ -45,14 +46,13 @@ test('WAL backup and reopen preserve rows, effects, request IDs and publication 
     assert.deepEqual(app.commands.execute(rename), applied);
     assert.deepEqual(app.queries.list(owner), echo);
     const entries = db.prepare(`SELECT j.effects, r.request_id, r.source, r.sequence
-      FROM gtd_action_journal j JOIN gtd_action_requests r USING(sequence) ORDER BY r.sequence`).all() as
+      FROM gtd_production_action_journal j JOIN gtd_production_action_requests r USING(sequence) ORDER BY r.sequence`).all() as
       { effects: string; request_id: string; source: string; sequence: number }[];
     assert.deepEqual(entries.map(({ request_id, source }) => [request_id, source]), [['seed', 'observation'], ['rename', 'direct']]);
     assert.deepEqual(JSON.parse(entries[1].effects).changes, [{
       before: { id: actionId, title: 'Buy paint', status: 'todo', contexts: [], version: 1, present: true },
       after: { id: actionId, title: 'Buy a roller', status: 'done', contexts: [], version: 2, present: true },
     }]);
-    assert.deepEqual(db.prepare('SELECT sequence FROM gtd_action_publications').pluck().all(), [applied.sequence]);
     assert.equal(id, 1);
   };
 
@@ -68,7 +68,7 @@ test('WAL backup and reopen preserve rows, effects, request IDs and publication 
   db = new Database(backup);
   app = application();
   verify();
-  assert.equal(db.prepare('SELECT request_id FROM gtd_action_requests WHERE request_id = ?').get('after-backup'), undefined);
+  assert.equal(db.prepare('SELECT request_id FROM gtd_production_action_requests WHERE request_id = ?').get('after-backup'), undefined);
   assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
   assert.deepEqual(db.pragma('foreign_key_check'), []);
 });

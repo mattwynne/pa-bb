@@ -239,6 +239,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     try { return await task; }
     finally { admission.active = false; enteredWrites.delete(task); }
   }
+  /** The one-time imports run alone: earlier writes finish first and later ones wait. */
   async function withOwnershipTransition<T>(action: () => Promise<T>): Promise<T | { state: 'held'; reason: string }> {
     if (closing || transition) return { state: 'held', reason: 'transition_busy' };
     const earlier = [...enteredWrites];
@@ -246,9 +247,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     transition = task;
     try { return await task; } finally { transition = undefined; invalidate(); }
   }
+  /** Accepted plugin commands and undo windows that touch a note, which make the one-time import wait. */
   function legacyOwnershipEvidence({ source, path }: { source: string; path: string }) {
-    // Called once by preview and again inside the drained transition. The
-    // original admission rows survive activation and release.
     const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
     const touches = (value: unknown) => typeof value === 'string' && [path, path.slice(0, -3)].some(candidate =>
       key(value) === key(candidate) || key(value).startsWith(key(candidate) + '/') || key(candidate).startsWith(key(value) + '/'));
@@ -790,7 +790,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (addition?.command.kind !== 'add_action') return;
     return { target: addition.command.target, text: withActionContexts(addition.command.text, '', addition.command.contexts) };
   }
-  const mutationQueue: ReturnType<typeof mutations> = mutations(bb, (command, scope, caller, prepared, remember, signal) =>
+  const mutationQueue: ReturnType<typeof mutations> = mutations(bb, (command, scope, caller, prepared, signal) =>
     withWrite(async () => {
       const actionTarget = command.kind === 'add_action' ? command.target
         : command.kind === 'change_action' ? commandAction(caller, command.action)?.target : undefined;

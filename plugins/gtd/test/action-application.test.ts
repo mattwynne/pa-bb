@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import Database from 'better-sqlite3';
 import { memoryActionStore } from '../adapters/action-memory.ts';
-import { sqliteActionStore } from '../adapters/action-sqlite.ts';
+import { sqliteProductionActionStore } from '../adapters/action-sqlite.ts';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
 import type { ActionStore } from '../application/action-store.ts';
 import type { ActionOwner, ActionStatus, BoundAction } from '../domain/action.ts';
@@ -31,7 +31,7 @@ const stores: Record<string, (t: TestContext) => ActionStore> = {
   SQLite(t) {
     const db = new Database(':memory:');
     t.after(() => db.close());
-    return sqliteActionStore(db);
+    return sqliteProductionActionStore(db);
   },
 };
 

@@ -438,7 +438,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     await scope(row);
     confirmAttempt(row, attempt, request, savedHash, readback?.section ?? attempt.text, readback?.sectionNewline);
   }
-  async function syncDelivery(row: Registry, signal: AbortSignal, evidence?: Inventory, areaReceipt?: ReceiptCheck | Hold) {
+  async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold) {
     if (row.identityHeld) throw new Hold('binding');
     if (row.attempt) {
       if (areaReceipt instanceof Hold) throw areaReceipt;
@@ -493,7 +493,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const areaReceipt = row.kind === 'area' && row.attempt
         ? await recoverAreaReceipt(row, row.attempt, signal).catch(error => new Hold(reason(error))) : undefined;
       const audit = checkInventory?.(registry.generation(row.generation)!);
-      await syncDelivery(registry.generation(row.generation)!, signal, audit?.evidence, areaReceipt);
+      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt);
       const next = registry.generation(row.generation)!;
       if (audit?.incomplete) recordHold(next, 'inventory');
       else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });

@@ -11,7 +11,7 @@ type Row = {
 };
 
 export function mutations(bb: BbPluginApi, run: (command: Command, scope: string, caller: string,
-  prepared: string | null, remember: (change: string) => void, signal: AbortSignal) => Promise<MutationResult>) {
+  prepared: string | null, signal: AbortSignal) => Promise<MutationResult>) {
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS gtd_mutations (
     sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, caller TEXT NOT NULL, command TEXT NOT NULL,
@@ -31,7 +31,6 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
         AND (earlier.dependency IS NULL OR earlier.dependency = work.dependency
           OR EXISTS (SELECT 1 FROM gtd_mutations dep WHERE dep.request_id = earlier.dependency AND dep.state = 'applied')))
     ORDER BY work.sequence LIMIT 1`);
-  const savePreparation = db.prepare('UPDATE gtd_mutations SET prepared = ? WHERE request_id = ?');
   const update = db.prepare('UPDATE gtd_mutations SET state = ?, reason = ?, retry_at = ?, prepared = ? WHERE request_id = ?');
   const controller = new AbortController();
   let task: Promise<void> | undefined;
@@ -48,12 +47,11 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
       const row = next.get(Date.now()) as Row | undefined;
       if (!row) return;
       let result: MutationResult;
-      let prepared = row.prepared;
+      // A change an earlier version prepared in Obsidian is kept for inspection.
+      const prepared = row.prepared;
       try {
-        result = await run(mutationCommand.parse(JSON.parse(row.command)), row.scope, row.caller, prepared, change => {
-          savePreparation.run(change, row.request_id);
-          prepared = change;
-        }, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]));
+        result = await run(mutationCommand.parse(JSON.parse(row.command)), row.scope, row.caller, prepared,
+          AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]));
       } catch { result = 'retry'; }
       if (controller.signal.aborted) return;
       const pending = result === 'retry' || result === 'unresolved';

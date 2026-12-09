@@ -130,11 +130,9 @@ function decide(command: ActionCommand, current: ActionState | null, newId: () =
     return { decision: { ...details, status: 'unchanged' }, initializeOwner: current === null ? true : undefined };
   }
 
-  const publish = command.kind !== 'reconcile'
-    || final.length !== command.actions.length || final.some((row, i) => !sameValues(row, command.actions[i]));
   return {
     decision: { ...details, status: 'committed' }, initializeOwner: current === null ? true : undefined,
-    journal: { changes, ...(orderChange && { order: orderChange }) }, publish: publish ? true : undefined,
+    journal: { changes, ...(orderChange && { order: orderChange }) },
   };
 }
 

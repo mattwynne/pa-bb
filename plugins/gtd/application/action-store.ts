@@ -21,7 +21,6 @@ export type ActionCommit = {
   decision: ActionDecision;
   initializeOwner?: true;
   journal?: ActionJournal;
-  publish?: true;
 };
 
 export type ActionRequest = {
