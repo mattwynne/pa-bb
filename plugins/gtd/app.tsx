@@ -214,11 +214,10 @@ function CreateProjectDialog({ area, source, standalone, onClose }: {
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
   const [unconfirmed, setUnconfirmed] = useState(false);
-  const [created, setCreated] = useState(false);
   const name = projectName.safeParse(draft);
   useLayoutEffect(() => { dialog.current?.showModal(); input.current?.focus(); }, []);
   useLayoutEffect(() => { if (unconfirmed) closeButton.current?.focus(); }, [unconfirmed]);
-  const close = (refresh = created) => {
+  const close = (refresh = false) => {
     if (saving.current) return;
     dialog.current?.close();
     onClose(refresh);
