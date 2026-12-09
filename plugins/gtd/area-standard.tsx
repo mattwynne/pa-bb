@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import { rpcContract, standardTextLimit } from './contract.ts';
+import { importWaitingMessage } from './app.tsx';
 
 type Version = { text: string; hash: string };
 
@@ -16,6 +17,7 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
   const [load, reload] = useState(0);
   const [version, setVersion] = useState<Version>();
   const [readError, setReadError] = useState(false);
+  const [waiting, setWaiting] = useState<string>();
   const [draft, setDraft] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
@@ -26,7 +28,9 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
     if (!hasNote) return;
     let current = true;
     void client.current.call('readAreaStandard', { source, id }).then(value => {
-      if (current) setVersion({ ...value, text: value.text.replace(/\r\n/g, '\n') });
+      if (!current) return;
+      if ('waiting' in value) setWaiting(importWaitingMessage(value.waiting));
+      else setVersion(value);
     }, () => { if (current) setReadError(true); });
     return () => { current = false; };
   }, [source, id, hasNote, load]);
@@ -42,6 +46,7 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
 
   const readAgain = () => {
     setReadError(false);
+    setWaiting(undefined);
     setVersion(undefined);
     reload(value => value + 1);
   };
@@ -62,15 +67,12 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
     setFailure(undefined);
     try {
       const result = await client.current.call('saveAreaStandard', { source, id, text: draft, expectedHash: version.hash, operationId });
-      if (result.outcome === 'saved_locally_pending_sync') {
+      if (result.outcome === 'saved_in_gtd') {
         closeEditor();
-        setNotice('Standard saved locally in Obsidian.');
+        setNotice('Standard saved.');
         readAgain();
-      } else if (result.outcome === 'not_saved') {
-        setFailure(result.reason ?? 'not_saved');
       } else {
-        setReceipt(operationId);
-        setFailure('uncertain');
+        setFailure(result.reason === 'changed' || result.reason === 'invalid_section' ? result.reason : 'not_saved');
       }
     } catch {
       setReceipt(operationId);
@@ -91,19 +93,22 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
     </div>
     {!hasNote ? <p className="gtd-standard-hint">Add an Area note in Obsidian to set a standard.</p>
       : readError ? <div>
-        <p role="alert">Could not read the standard. Check the Area note in Obsidian.</p>
+        <p role="alert">Could not load the standard.</p>
         <button type="button" onClick={readAgain}>Try again</button>
+      </div> : waiting ? <div>
+        <p role="status">{waiting}</p>
+        <button type="button" onClick={readAgain}>Retry</button>
       </div> : !version ? <p role="status" className="gtd-standard-hint">Loading standard…</p>
         : editing ? <form onSubmit={event => { event.preventDefault(); void save(); }}>
           <textarea aria-labelledby={label} ref={editor} value={draft} rows={5} maxLength={standardTextLimit} readOnly={saving}
             onChange={event => setDraft(event.target.value)} />
-          {failure === 'changed' && <p role="alert">The Area note changed in Obsidian. Copy your draft if needed, then load the current standard.</p>}
-          {failure === 'invalid_section' && <p role="alert">Obsidian could not save this section. Check for duplicate Standard headings or headings in the draft that start a new section.</p>}
-          {failure === 'not_saved' && <p role="alert">The standard was not saved. Check that the Area note is available in Obsidian.</p>}
-          {failure === 'uncertain' && <p role="alert">The save is unconfirmed. Check the Obsidian receipt before trying again. Operation ID <code>{receipt}</code></p>}
+          {failure === 'changed' && <p role="alert">The standard changed since you opened it. Copy your draft if needed, then load the current standard.</p>}
+          {failure === 'invalid_section' && <p role="alert">This standard cannot be saved. Use lower-level headings inside it, close any code blocks, HTML blocks and comments, and leave out Standard, TODO and Relationships headings.</p>}
+          {failure === 'not_saved' && <p role="alert">The standard was not saved. Try again shortly.</p>}
+          {failure === 'uncertain' && <p role="alert">The save is unconfirmed. Load the current standard to see whether it was saved. Operation ID <code>{receipt}</code></p>}
           <div className="gtd-edit-actions">
-            {failure === 'changed' ? <button type="button" onClick={() => { closeEditor(); readAgain(); }}>Load current standard</button>
-              : <button type="button" disabled={saving || failure === 'uncertain'} onClick={closeEditor}>Cancel</button>}
+            {failure === 'changed' || failure === 'uncertain' ? <button type="button" onClick={() => { closeEditor(); readAgain(); }}>Load current standard</button>
+              : <button type="button" disabled={saving} onClick={closeEditor}>Cancel</button>}
             <button type="submit" disabled={saving || draft === version.text || failure === 'changed' || failure === 'uncertain'}>
               {saving ? 'Saving…' : 'Save'}
             </button>

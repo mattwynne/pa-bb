@@ -6,6 +6,7 @@ import type { ProjectState } from '../application/projects.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
 import { pathKey } from '../core/path-key.ts';
+import { standardText } from '../core/standard-section.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import { noteSection } from '../contract.ts';
@@ -22,7 +23,12 @@ export interface ProjectVault {
   setProperties(path: string, expectedHash: string, set: Record<string, unknown>, remove: string[], signal: AbortSignal): Promise<void>;
   /** A section's text and the note's version, or `null` when the note is missing. */
   section(path: string, heading: string, signal: AbortSignal): Promise<{ hash: string; text: string } | null>;
-  /** Throws unless the section was saved. A missing section is added. */
+  /**
+   * A level-two section read as the section writer sees it, with the note's version, or `null` when the note is missing.
+   * Throws `ProjectionHold('section_unreadable')` when the note's sections cannot be read exactly.
+   */
+  checkedSection(path: string, heading: string, signal: AbortSignal): Promise<{ hash: string; text: string } | null>;
+  /** Throws unless the section was saved. A missing section is added. A section the writer refuses holds as `section_refused`. */
   writeSection(path: string, heading: string, text: string, expectedHash: string, signal: AbortSignal): Promise<void>;
 }
 /** The Plan 033 Action owner of each Project, whose TODO section must follow the note. */
@@ -40,6 +46,8 @@ export type ProjectionResult = { id: string; path: string; changed: number } | {
 export type RoleProjectionItem = { ownerId: string; generation: string; path: string | null; baseline: string; revision: number;
   rows: { path: string; role: string; cell: string | null; line: string | null }[] };
 
+/** An Area whose Standard the note does not show yet: GTD's Standard and the section as GTD last wrote or read it. */
+export type StandardProjectionItem = { areaId: string; generation: string; path: string; text: string; baseline: string; revision: number };
 /** A Person whose People note does not yet declare their ID. */
 export type PersonProjectionItem = { personId: string; path: string };
 
@@ -77,7 +85,32 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }, { check, areas: projectAreas, roles: projectRoles, people: projectPeople });
+  }, { check, areas: projectAreas, roles: projectRoles, people: projectPeople, standards: projectStandards });
+
+  /**
+   * Write each pending Standard to its Area note's Standard section, and nothing else in the note. A section that is
+   * neither what GTD last wrote or read nor what it would write now was edited in Obsidian: it waits, and is left alone.
+   */
+  async function projectStandards(items: StandardProjectionItem[], signal: AbortSignal) {
+    const out: ({ id: string; written: string; version: string | null; changed: number } | { id: string; failure: string })[] = [];
+    for (const item of items) {
+      if (signal.aborted) break;
+      try {
+        out.push({ id: item.areaId, ...await owners.hold(item.generation, async () => {
+          const current = await vault.checkedSection(item.path, 'Standard', signal);
+          if (!current) throw new ProjectionHold('note_missing');
+          const section = standardText(current.text);
+          if (section === item.text) return { written: section, version: current.hash, changed: 0 };
+          if (section !== item.baseline) throw new ProjectionHold('standard_edited');
+          await vault.writeSection(item.path, 'Standard', item.text, current.hash, signal);
+          return { written: item.text, version: null, changed: 1 };
+        }) });
+      } catch (error) {
+        out.push({ id: item.areaId, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
+      }
+    }
+    return out;
+  }
 
   /**
    * Make each People note declare its Person ID, writing that one property and nothing else. A note that declares
@@ -325,6 +358,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
 }
 
 type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
+export type StandardMarks = { pending(limit: number): StandardProjectionItem[];
+  delivered(id: string, revision: number, written: string, version: string | null): void; held(id: string, reason: string): void };
 export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projected(ownerId: string, revision: number, baseline: string): void;
   failed(ownerId: string, reason: string): void;
   /** The Person a People note path names, so a link to a renamed note still counts as theirs. */
@@ -336,7 +371,8 @@ export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projecte
  * An Area that moved marks the Projects filed in it, so their Area field follows in this pass.
  */
 export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'projected' | 'failed' | 'markFiled'>,
-  project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks, roleMarks?: RoleMarks) {
+  project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks, roleMarks?: RoleMarks,
+  standardMarks?: StandardMarks) {
   const areaItems = areaMarks?.pending(limit) ?? [];
   const areaReasons = new Set<string>();
   let areasFailed = 0, areasChanged = 0;
@@ -389,10 +425,22 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       failed++;
     }
   }
+  // Each Standard is written to its note's Standard section. A held Standard holds only that section.
+  const standardItems = standardMarks?.pending(limit) ?? [];
+  for (const result of standardItems.length ? await project.standards(standardItems, signal) : []) {
+    if ('written' in result) {
+      standardMarks!.delivered(result.id, standardItems.find(row => row.areaId === result.id)!.revision, result.written, result.version);
+      changed += result.changed;
+    } else {
+      standardMarks!.held(result.id, result.failure);
+      reasons.add(result.failure);
+      failed++;
+    }
+  }
   return { areas: areaItems.length, projects: results.length, roles: roleItems.length, people: peopleItems.length,
-    changed: changed + areasChanged, failed: failed + areasFailed, reasons: [...reasons].sort(),
-    more: (items.length === limit || areaItems.length === limit || roleItems.length === limit || peopleItems.length === limit) &&
-      failed + areasFailed === 0 };
+    standards: standardItems.length, changed: changed + areasChanged, failed: failed + areasFailed, reasons: [...reasons].sort(),
+    more: (items.length === limit || areaItems.length === limit || roleItems.length === limit || peopleItems.length === limit ||
+      standardItems.length === limit) && failed + areasFailed === 0 };
 }
 
 const moveReply = z.object({ outcome: z.string() });
@@ -428,11 +476,26 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
       if (!await this.note(path, signal)) return null;
       return noteSection.parse(await rpc('readNoteSection', { vaultId: source, path, heading }, signal));
     },
+    async checkedSection(path, heading, signal) {
+      try {
+        const evidence = await rpc('noteEvidence', { vaultId: source, path, requireUnconflicted: true, reportMissing: true,
+          requiredSection: heading, allowMissingSection: true }, signal);
+        if (evidence === null) return null;
+        const note = noteEvidence.extend({ section: z.string().max(16000) }).parse(evidence);
+        return { hash: note.hash, text: note.section };
+      } catch (error) {
+        // Obsidian names no category for a refused read. A note it still reads whole has sections it cannot read exactly.
+        signal.throwIfAborted();
+        if (await this.note(path, signal).then(note => !!note, () => false)) throw new ProjectionHold('section_unreadable');
+        throw error;
+      }
+    },
     async writeSection(path, heading, text, expectedHash, signal) {
       // The TODO section must come through any other section's write unchanged.
-      const reply = moveReply.parse(await rpc('writeNoteSection', { vaultId: source, path, heading, text, expectedHash,
-        operationId: noteOperationId(), preserveTodo: true }, signal));
-      if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold(reply.outcome === 'not_saved' ? 'save_refused' : 'uncertain');
+      const reply = moveReply.extend({ reason: z.string().optional() }).parse(await rpc('writeNoteSection', { vaultId: source, path,
+        heading, text, expectedHash, operationId: noteOperationId(), preserveTodo: true }, signal));
+      if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold(reply.outcome !== 'not_saved' ? 'uncertain'
+        : reply.reason === 'invalid_section' ? 'section_refused' : 'save_refused');
     },
   };
 }

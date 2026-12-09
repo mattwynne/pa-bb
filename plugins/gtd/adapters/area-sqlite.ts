@@ -1,5 +1,5 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { AreaJournalEntry, AreaOutcome, AreaState, AreaStore } from '../application/areas.ts';
+import type { AreaJournalEntry, AreaJournalValue, AreaOutcome, AreaStandard, AreaState, AreaStore } from '../application/areas.ts';
 import type { Area } from '../core/model.ts';
 import { pathKey } from '../core/path-key.ts';
 
@@ -27,7 +27,16 @@ export function sqliteAreaStore(db: Db) {
       sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, area_id TEXT NOT NULL, command TEXT NOT NULL,
       before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_area_standards (
+      area_id TEXT PRIMARY KEY, text TEXT NOT NULL, revision INTEGER NOT NULL, baseline TEXT NOT NULL, version TEXT,
+      pending INTEGER NOT NULL, failure TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_area_standards_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
   `);
+  type StandardRow = { area_id: string; text: string; revision: number; baseline: string; version: string | null; pending: number; failure: string | null };
+  const standardOf = (row: StandardRow): AreaStandard => ({ text: row.text, revision: row.revision, baseline: row.baseline,
+    version: row.version, pending: row.pending === 1, failure: row.failure });
+  const standardsImported = () => !!db.prepare('SELECT 1 FROM gtd_area_standards_catalog WHERE slot = 1').get();
   const record = (id: string) => db.prepare<[string], Row>('SELECT * FROM gtd_areas WHERE id = ?').get(id);
   const rows = () => db.prepare<[], Row>('SELECT * FROM gtd_areas ORDER BY id').all();
   const ownerOf = (path: string) => db.prepare<[string], { area_id: string }>(
@@ -79,6 +88,14 @@ export function sqliteAreaStore(db: Db) {
       db.prepare(`INSERT INTO gtd_area_journal (request_id, area_id, command, before_value, after_value, at) VALUES (?, ?, ?, ?, ?, ?)`)
         .run(requestId, areaId, command, before && JSON.stringify(before), JSON.stringify(after), Date.now());
     },
+    standard(id) {
+      const row = db.prepare<[string], StandardRow>('SELECT * FROM gtd_area_standards WHERE area_id = ?').get(id);
+      return row && standardOf(row);
+    },
+    putStandard(id, value) {
+      db.prepare('INSERT OR REPLACE INTO gtd_area_standards VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(id, value.text, value.revision, value.baseline, value.version, Number(value.pending), value.failure);
+    },
   };
 
   return {
@@ -117,7 +134,7 @@ export function sqliteAreaStore(db: Db) {
     journal: (limit = 20) => db.prepare<[number], { request_id: string; area_id: string; command: string; before_value: string | null;
       after_value: string }>('SELECT * FROM gtd_area_journal ORDER BY sequence DESC LIMIT ?').all(limit)
       .map(row => ({ requestId: row.request_id, areaId: row.area_id, command: row.command,
-        before: row.before_value === null ? null : JSON.parse(row.before_value) as AreaState, after: JSON.parse(row.after_value) as AreaState })),
+        before: row.before_value === null ? null : JSON.parse(row.before_value) as AreaJournalValue, after: JSON.parse(row.after_value) as AreaJournalValue })),
     // Projection bookkeeping, as for Projects. A revision guards against clearing a mark for a later change.
     pending: (limit: number) => db.prepare<[number], Row>(
       'SELECT * FROM gtd_areas WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
@@ -147,6 +164,25 @@ export function sqliteAreaStore(db: Db) {
     failed(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET failure = ? WHERE id = ?').run(reason, id); },
     failures: () => db.prepare<[], { reason: string; count: number }>(
       'SELECT failure AS reason, count(*) AS count FROM gtd_areas WHERE failure IS NOT NULL GROUP BY failure').all(),
+    /** Whether the first start has imported every Area's Standard. */
+    standardsImported,
+    /** Store every imported Standard and record the import, in one transaction, once. */
+    importStandards: (write: () => void) => db.transaction(() => {
+      if (standardsImported()) return false;
+      write();
+      db.prepare('INSERT INTO gtd_area_standards_catalog VALUES (1, ?)').run(Date.now());
+      return true;
+    }).immediate(),
+    /** Standards the note does not show yet, with where the Area's note is. A refusal by the writer waits for a change. */
+    pendingStandards: (limit: number) => db.prepare<[number], StandardRow & { generation: string; path: string }>(`
+      SELECT s.*, a.generation, a.path FROM gtd_area_standards s JOIN gtd_areas a ON a.id = s.area_id
+      WHERE s.pending = 1 AND a.folder = 0 AND s.failure IS NOT 'section_refused' ORDER BY s.failure IS NOT NULL, s.revision LIMIT ?`).all(limit)
+      .map(row => ({ areaId: row.area_id, generation: row.generation, path: row.path, text: row.text, baseline: row.baseline,
+        revision: row.revision })),
+    standardCounts: () => db.prepare<[], { standards: number; awaitingObsidian: number }>(
+      "SELECT count(CASE WHEN text != '' THEN 1 END) AS standards, count(CASE WHEN pending = 1 THEN 1 END) AS awaitingObsidian FROM gtd_area_standards").get()!,
+    standardFailures: () => db.prepare<[], { reason: string; count: number }>(
+      'SELECT failure AS reason, count(*) AS count FROM gtd_area_standards WHERE failure IS NOT NULL GROUP BY failure').all(),
   };
 }
 export type SqliteAreas = ReturnType<typeof sqliteAreaStore>;

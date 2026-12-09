@@ -6,7 +6,7 @@ import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { correspondenceReceipt, noteSection, noteSaveReceipt, sectionSaveResult, type areaStandardInput } from '../contract.ts';
+import { correspondenceReceipt, noteSection, noteSaveReceipt, sectionSaveResult } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 import type { PeopleSource, Profile } from '../application/people.ts';
@@ -319,17 +319,6 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
     const method = { add_link: 'addSectionLink', move_link: 'moveSectionLink', edit_dated_links: 'editDatedSectionLinks' }[type];
     return correspondenceReceipt.parse(await vaultRpc(this.sdk, replay ? 'replayLocalMutation' : method,
       replay ? { ...patch, type } : patch, signal));
-  }
-
-  async readAreaStandard({ source, id }: { source: string; id: string }, signal: AbortSignal) {
-    return noteSection.parse(await vaultRpc(this.sdk, 'readNoteSection', this.areaSection(source, id, 'Standard'), signal));
-  }
-
-  async saveAreaStandard({ source, id, ...change }: z.infer<typeof areaStandardInput>, signal: AbortSignal) {
-    const result = sectionSaveResult.parse(await vaultRpc(this.sdk, 'writeNoteSection', { ...this.areaSection(source, id, 'Standard'), ...change }, signal));
-    if (result.operationId !== change.operationId) throw new Error('Obsidian returned a different operation receipt.');
-    const { reason, ...receipt } = result;
-    return reason === undefined || reason === 'busy' ? receipt : { ...receipt, reason };
   }
 
   private scope(folder: string) { return [this.config.root, folder].filter(Boolean).join('/'); }

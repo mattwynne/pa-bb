@@ -254,7 +254,7 @@ try {
     const standardSaves = [];
     let standardText = 'Practice weekly.', standardHash = 'a'.repeat(64);
     const standardReads = [];
-    let homeStandard = '', firstHomeRead = true;
+    let homeStandard = '', homeReads = 0;
     let actionState = 'loading', releaseActions;
     let actionVersion = 'a'.repeat(64);
     let actionBrowseFailure = false, actionBrowseEmpty = false, contextPickerEmpty = false;
@@ -645,21 +645,24 @@ try {
       }
       if (method === 'readAreaStandard') {
         standardReads.push(input.id);
-        if (input.id === 'Areas/Home.md' && firstHomeRead) {
-          firstHomeRead = false;
-          return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
+        if (input.id === 'Areas/Home.md' && homeReads < 2) {
+          homeReads++;
+          if (homeReads === 1) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic read failure' } } });
+          return route.fulfill({ json: { ok: true, result: { waiting: { stage: 'standards', reason: 'categories', categories: ['standard_unreadable'] } } } });
         }
         result = { text: input.id === 'Areas/Learning.md' ? standardText : homeStandard, hash: standardHash };
       }
       if (method === 'saveAreaStandard') {
         standardSaves.push(input);
-        result = { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
+        result = { operationId: input.operationId, outcome: 'saved_in_gtd' };
         if (input.text === 'Conflicting draft') {
           standardText = 'Edit made in Obsidian.';
           standardHash = 'c'.repeat(64);
           result = { ...result, outcome: 'not_saved', reason: 'changed' };
+        } else if (input.text === '## TODO') {
+          result = { ...result, outcome: 'not_saved', reason: 'invalid_section' };
         } else if (input.text === 'Unconfirmed draft') {
-          result = { ...result, outcome: 'uncertain' };
+          return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic lost reply' } } });
         } else if (input.id === 'Areas/Home.md') {
           homeStandard = input.text;
         } else {
@@ -1820,28 +1823,35 @@ try {
       await editor.fill('Practice daily.\n\nKeep notes.');
       await page.screenshot({ path: join(artifacts, `standard-edit-${width}.png`) });
       await save.click();
-      await standard.getByText('Standard saved locally in Obsidian.').waitFor();
+      await standard.getByText('Standard saved.').waitFor();
       assert.equal(standardSaves[0].id, 'Areas/Learning.md');
       assert.equal(standardSaves[0].expectedHash, 'a'.repeat(64));
       await edit.click();
       await editor.fill('Conflicting draft');
       await save.click();
-      await standard.getByRole('alert').getByText(/note changed in Obsidian/).waitFor();
+      await standard.getByRole('alert').getByText(/standard changed since you opened it/).waitFor();
       assert.equal(await editor.inputValue(), 'Conflicting draft');
       assert.ok(await save.isDisabled());
       await standard.getByRole('button', { name: 'Load current standard' }).click();
       await standard.getByText('Edit made in Obsidian.', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, `standard-view-${width}.png`) });
       await edit.click();
+      await editor.fill('## TODO');
+      await save.click();
+      await standard.getByRole('alert').getByText(/This standard cannot be saved/).waitFor();
+      assert.equal(await editor.inputValue(), '## TODO');
       await editor.fill('Unconfirmed draft');
       await save.click();
       await standard.getByRole('alert').getByText(/save is unconfirmed/).waitFor();
       await standard.getByText(standardSaves.at(-1).operationId, { exact: true }).waitFor();
       assert.ok(await save.isDisabled());
       await switchArea('Home');
-      await standard.getByRole('alert').getByText(/Could not read the standard/).waitFor();
+      await standard.getByRole('alert').getByText(/Could not load the standard/).waitFor();
       assert.equal(await standard.count(), 1, 'Switching Areas must replace the previous Standard section');
       await standard.getByRole('button', { name: 'Try again' }).click();
+      await standard.getByRole('status').getByText(/waiting to import your Area standards/).waitFor();
+      await page.screenshot({ path: join(artifacts, `standard-waiting-${width}.png`) });
+      await standard.getByRole('button', { name: 'Retry' }).click();
       await standard.getByRole('button', { name: 'Add standard' }).click();
       assert.equal(await editor.inputValue(), '');
       assert.ok(await save.isDisabled());
@@ -1856,7 +1866,7 @@ try {
       await switchArea();
       assert.equal(await standard.count(), 0);
       assert.ok(!standardReads.includes('Areas/Folder/'));
-      assert.equal(standardSaves.length, 4);
+      assert.equal(standardSaves.length, 5);
     } else if (mode === 'area-mail') {
       await openLearning();
       const row = name => nav.getByRole('link', { name, exact: true }).locator('..');

@@ -57,6 +57,8 @@ export class Installation {
   incomplete = false;
   /** Obsidian refuses the next folder move once. */
   refuseFolderMove = false;
+  /** Obsidian's section writer refuses every section save, as it does a section it cannot store exactly. */
+  refuseSections = false;
   /** Obsidian is not running: every call to it fails. */
   offline = false;
   /** Runs before each note read, to stop GTD part-way through an import. */
@@ -142,8 +144,11 @@ export class Installation {
       case 'noteEvidence': {
         const proof = { hash: sha(note), properties: props(note), receipt: null };
         if (!input.requiredSection) return proof;
-        const { section, valid } = todo(note);
-        if (!valid && !input.allowMissingSection) throw new Error('Synthetic note has no TODO section');
+        // Obsidian cannot read a section exactly when the note has two headings with its name.
+        if ((note.match(new RegExp(`^#+ ${input.requiredSection}[ \\t]*$`, 'gmi')) ?? []).length > 1)
+          throw new Error(`Synthetic note has two ${input.requiredSection} sections`);
+        const { section, valid } = todo(note, input.requiredSection);
+        if (!valid && !input.allowMissingSection) throw new Error(`Synthetic note has no ${input.requiredSection} section`);
         return { ...proof, section, ...(input.allowMissingSection && { sectionNewline: '\n', ...(!valid && { sectionMissing: true }) }) };
       }
       case 'readNoteSection': return { hash: sha(note), text: todo(note, input.heading).section };
@@ -161,6 +166,7 @@ export class Installation {
         return { hash: sha(note), links, incomplete: false };
       }
       case 'writeNoteSection': {
+        if (this.refuseSections) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
         this.writes.push(method);
         this.notes.set(input.path, todo(note, input.heading).put(input.text));
@@ -235,7 +241,10 @@ export class Installation {
   async projected() {
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
-      if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian) return status;
+      // A held Standard waits for the owner, not for the projection.
+      const standards = status.areas?.standards;
+      const held = (standards?.notUpdated ?? []).reduce((sum: number, row: { count: number }) => sum + row.count, 0);
+      if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian && (standards?.awaitingObsidian ?? 0) <= held) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     throw new Error('Projection did not settle');

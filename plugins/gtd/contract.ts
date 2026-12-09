@@ -129,14 +129,18 @@ const actionsSnapshot = z.object({
   actions: z.array(z.object({ id: z.uuid().optional(), line: actionLine, text: standardText, status: actionStatus, complete: z.boolean() }).strict()),
 }).strict();
 export const areaStandardInput = reference.extend({ text: standardText, expectedHash: noteHash, operationId: z.string().uuid() });
+/** An Area's Standard as GTD keeps it, and the version a save names. */
+export const areaStandard = z.object({ text: standardText, hash: noteHash }).strict();
 export const noteSection = z.object({ text: standardText, hash: noteHash }).strict();
 const relationshipRow = z.object({ person: z.string().max(1024), name: z.string(), notePath: z.string().max(1024), role: z.string().max(512) }).strict();
 export const relationshipUpdate = actionTarget.extend({
   requestId: z.uuid().describe('Fresh UUID for this request. Repeating it returns the first outcome; never mint another to retry an uncertain request.'),
   changes: relationshipChanges,
 });
-export const standardSaveResult = noteSaveReceipt.extend({ reason: z.enum(['changed', 'invalid_section']).optional() });
-export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles']), reason: z.string().max(64),
+/** A Standard is saved in GTD; Obsidian's note follows. */
+export const standardSaveResult = z.object({ operationId: z.string().uuid(), outcome: z.enum(['saved_in_gtd', 'not_saved']),
+  reason: z.enum(['changed', 'invalid_section', 'import_waiting']).optional() }).strict();
+export const importWaiting = z.object({ stage: z.enum(['projects', 'areas', 'people', 'profiles', 'standards']), reason: z.string().max(64),
   categories: z.array(z.string().max(64)).max(12) }).strict();
 const relationshipSnapshot = z.discriminatedUnion('state', [
   z.object({ state: z.literal('ready'), peopleFolder: z.string(), relationships: z.array(relationshipRow) }).strict(),
@@ -265,7 +269,8 @@ export const rpcContract = defineRpcContract({
   },
   readAreaActions: { input: reference, output: actionsSnapshot },
   changeAreaAction: { input: areaActionInput, output: actionChangeResult },
-  readAreaStandard: { input: reference, output: noteSection },
+  // Until GTD has imported the Standards, which part of the one-time import is waiting.
+  readAreaStandard: { input: reference, output: z.union([areaStandard, z.object({ waiting: importWaiting }).strict()]) },
   saveAreaStandard: { input: areaStandardInput, output: standardSaveResult },
   listProjects: { input: listInput, output: pageSchema },
   listAreas: { input: areaListInput, output: areaPageSchema },

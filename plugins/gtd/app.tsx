@@ -57,15 +57,17 @@ const categoryWords: Record<string, string> = {
   pending_change: 'a change still being saved', owner_unmatched: 'Actions held for an Area GTD cannot find',
   table_unreadable: 'a Relationships table GTD cannot read exactly', person_missing: 'a Relationships row with no People note',
   note_missing: 'a missing note', note_unreadable: 'a People note GTD cannot read',
+  standard_unreadable: 'a Standard section GTD cannot read exactly',
 };
 /** Why the one-time import is waiting, in the owner's words. */
 export function importWaitingMessage({ stage, reason, categories }: z.infer<typeof importWaiting>) {
-  const what = stage === 'areas' ? 'Areas' : stage === 'people' ? 'People and their roles' : stage === 'profiles' ? 'People profiles' : 'Projects';
+  const what = stage === 'areas' ? 'Areas' : stage === 'people' ? 'People and their roles' : stage === 'profiles' ? 'People profiles'
+    : stage === 'standards' ? 'Area standards' : 'Projects';
   const why = reason === 'vault_incomplete' ? 'Obsidian could not list the whole vault.'
     : reason === 'unavailable' ? 'Obsidian is not available.'
-    : categories.length ? `Some ${stage === 'people' || stage === 'profiles' ? 'notes' : what} need attention: ${categories.map(category => categoryWords[category] ?? category.replaceAll('_', ' ')).join(', ')}.`
+    : categories.length ? `Some ${stage === 'people' || stage === 'profiles' || stage === 'standards' ? 'notes' : what} need attention: ${categories.map(category => categoryWords[category] ?? category.replaceAll('_', ' ')).join(', ')}.`
     : 'The import has not finished yet.';
-  return `GTD is waiting to ${stage === 'profiles' ? 'copy' : 'import'} your ${what} from Obsidian. ${why} Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog ${stage === 'people' || stage === 'profiles' ? 'status' : 'check'} for the details.`;
+  return `GTD is waiting to ${stage === 'profiles' ? 'copy' : 'import'} your ${what} from Obsidian. ${why} Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog ${stage === 'people' || stage === 'profiles' || stage === 'standards' ? 'status' : 'check'} for the details.`;
 }
 class ImportWaiting extends Error {}
 async function browseInventory(rpc: InventoryRpc, includeAreas: boolean, fresh: boolean) {

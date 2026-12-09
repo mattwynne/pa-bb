@@ -5,7 +5,18 @@ export type AreaState = { id: string; title: string; parentId: string | null; fo
 export type AreaOutcome =
   | { state: 'applied' | 'unchanged'; area: AreaState }
   | { state: 'exists' | 'not_found' | 'invalid' | 'conflict' };
-export type AreaJournalEntry = { requestId: string; areaId: string; command: string; before: AreaState | null; after: AreaState };
+/** What a journal entry records: an Area, or its Standard. */
+export type AreaJournalValue = AreaState | { standard: string };
+export type AreaJournalEntry = { requestId: string; areaId: string; command: string; before: AreaJournalValue | null; after: AreaJournalValue };
+/**
+ * An Area's Standard. `baseline` is the note's Standard section as GTD last wrote or read it, and `version` the version of
+ * the note it was read from (`null` until the next read). `pending` marks a Standard the note does not show yet;
+ * `failure` says why the projection holds it.
+ */
+export type AreaStandard = { text: string; revision: number; baseline: string; version: string | null; pending: boolean; failure: string | null };
+export type StandardOutcome =
+  | { state: 'applied' | 'unchanged'; text: string; version: string }
+  | { state: 'changed' | 'invalid_section' | 'not_found' | 'invalid' | 'conflict' };
 /** A nested note to record as a child Area when a Project is filed in it. */
 export type ChildArea = { parentId: string; title: string; path: string };
 
@@ -23,6 +34,8 @@ export interface AreaStore {
   request(id: string): { fingerprint: string; outcome: AreaOutcome } | undefined;
   recordRequest(id: string, fingerprint: string, outcome: AreaOutcome): void;
   journal(entry: AreaJournalEntry): void;
+  standard(id: string): AreaStandard | undefined;
+  putStandard(id: string, standard: AreaStandard): void;
 }
 
 /** The Area's Action list, kept by the existing Action store. */
@@ -95,3 +108,155 @@ class FilingRefused extends Error {
   constructor(readonly outcome: ProjectOutcome) { super('Project filing refused'); }
 }
 export type AreaCommands = ReturnType<typeof areaCommands>;
+
+/** Where an Area's Standard is read from: the Standard section of its note. */
+export interface StandardSource {
+  /** The note's version now, or `null` when there is no note. */
+  noteVersion(path: string, signal: AbortSignal): Promise<string | null>;
+  /** The note's Standard section, read exactly, and the version it was read from; `null` when there is no note. */
+  readStandard(path: string, signal: AbortSignal): Promise<{ text: string; version: string } | null>;
+}
+const empty: AreaStandard = { text: '', revision: 0, baseline: '', version: null, pending: false, failure: null };
+const READS = 8;
+
+/**
+ * Each Area's Standard is GTD's. A save is one transaction; the projection writes it to the Area note's Standard section.
+ * An edit made to that section in Obsidian is taken in while GTD's Standard has not changed since GTD last wrote or read it.
+ */
+export function areaStandards(store: AreaStore, rules: { standard(text: string): 'invalid_section' | null; normalize(text: string): string;
+  digest(value: string): string },
+  committed: (areaId: string) => void = () => {}) {
+  const current = (id: string) => store.standard(id) ?? empty;
+  /** The version a reader saw: a save that names an older one is refused as changed. */
+  const versionOf = (id: string, standard: AreaStandard) =>
+    rules.digest(JSON.stringify([id, standard.revision, standard.text]));
+  /** An Area with a note has a Standard. An Area that is only a folder has none. */
+  const area = (id: string) => { const found = store.get(id); return found && !found.folder ? found : undefined; };
+  /**
+   * The note's Standard section as read at `version`, by a read that started from `seen`. Taken in when GTD's Standard
+   * has not changed since GTD last wrote or read the section; when both changed, GTD's stays and the note waits.
+   */
+function observe(id: string, read: { text: string; version: string }, seen: AreaStandard) {
+    const section = rules.normalize(read.text);
+    return store.transaction(() => {
+      const before = current(id);
+      // A read that started before a save or a delivery describes a Standard GTD no longer has.
+      if (!area(id) || JSON.stringify(before) !== JSON.stringify(seen)) return 'stale' as const;
+      // A note that reads clears its hold, except a refusal by the writer, which is retried once the note has changed.
+      const failure = before.failure === 'section_refused' && before.version === read.version ? before.failure : null;
+      if (section === before.baseline) {
+        store.putStandard(id, { ...before, version: read.version, failure });
+        return 'unchanged' as const;
+      }
+      if (!before.pending) {
+        store.putStandard(id, { ...before, text: section, baseline: section, version: read.version, revision: before.revision + 1, failure: null });
+        store.journal({ requestId: `observe:${id}:${read.version}`, areaId: id, command: 'standard_observed',
+          before: { standard: before.text }, after: { standard: section } });
+        return 'taken_in' as const;
+      }
+      if (section === before.text) {
+        store.putStandard(id, { ...before, baseline: section, version: read.version, pending: false, failure: null });
+        return 'unchanged' as const;
+      }
+      store.putStandard(id, { ...before, version: read.version, failure: 'standard_edited' });
+      return 'held' as const;
+    });
+  }
+  return {
+    observe,
+    /** The Standard as GTD shows it, with the version a save must name. */
+    view(id: string) {
+      return store.transaction(() => {
+        if (!area(id)) return undefined;
+        const standard = current(id);
+        return { text: standard.text, version: versionOf(id, standard) };
+      });
+    },
+    save({ requestId, id, text, expectedVersion }: { requestId: string; id: string; text: string; expectedVersion: string }): StandardOutcome {
+      const draft = rules.normalize(text);
+      const key = JSON.stringify(['standard', id, draft, expectedVersion]);
+      const outcome = store.transaction(() => {
+        const prior = store.request(requestId);
+        if (prior) return prior.fingerprint === key ? prior.outcome as unknown as StandardOutcome : { state: 'conflict' } as const;
+        const result = ((): StandardOutcome => {
+          if (!store.get(id)) return { state: 'not_found' };
+          if (!area(id)) return { state: 'invalid' };
+          const before = current(id);
+          if (versionOf(id, before) !== expectedVersion) return { state: 'changed' };
+          if (rules.standard(draft)) return { state: 'invalid_section' };
+          if (draft === before.text) return { state: 'unchanged', text: draft, version: expectedVersion };
+          const after = { ...before, text: draft, revision: before.revision + 1, pending: true, failure: null };
+          store.putStandard(id, after);
+          store.journal({ requestId, areaId: id, command: 'standard', before: { standard: before.text }, after: { standard: draft } });
+          return { state: 'applied', text: draft, version: versionOf(id, after) };
+        })();
+        store.recordRequest(requestId, key, result as never);
+        return result;
+      });
+      if (outcome.state === 'applied') committed(id);
+      return outcome;
+    },
+    /**
+     * Check each Area note's version and take in each Standard section whose note changed. A note that cannot be read
+     * keeps GTD's Standard. Returns how many were taken in and how many could not be read.
+     */
+    async refresh(notes: { id: string; path: string }[], source: StandardSource, signal: AbortSignal) {
+      let takenIn = 0, unread = 0, held = 0, next = 0;
+      const check = async ({ id, path }: { id: string; path: string }) => {
+        const seen = store.transaction(() => current(id));
+        try {
+          if (seen.version !== null && await source.noteVersion(path, signal) === seen.version) return;
+          const read = await source.readStandard(path, signal);
+          if (!read) return;
+          const result = observe(id, read, seen);
+          if (result === 'taken_in') takenIn++;
+          if (result === 'held') held++;
+        } catch { signal.throwIfAborted(); unread++; }
+      };
+      await Promise.all(Array.from({ length: Math.min(READS, notes.length) }, async () => {
+        while (next < notes.length) await check(notes[next++]!);
+      }));
+      return { takenIn, unread, held };
+    },
+    /**
+     * The first import: read every Area note's Standard section exactly, or name what it waits for. Writes nothing to
+     * the vault; `write` stores every Standard in one transaction.
+     */
+    async importAll(notes: { id: string; title: string; path: string }[], source: StandardSource, signal: AbortSignal,
+      write: (store: () => void) => void): Promise<{ state: 'imported'; standards: number } | { state: 'waiting'; reason: string;
+        problems?: { title: string; reason: string }[] }> {
+      const read: { id: string; text: string; version: string | null }[] = [], problems: { title: string; reason: string }[] = [];
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(READS, notes.length) }, async () => {
+        while (next < notes.length) {
+          const { id, title, path } = notes[next++]!;
+          try {
+            // An Area whose note has gone has no Standard to import. Its Standard starts empty, and the take-in reads the
+            // note if it returns.
+            const found = await source.readStandard(path, signal);
+            read.push(found ? { id, text: rules.normalize(found.text), version: found.version } : { id, text: '', version: null });
+          } catch (error) {
+            signal.throwIfAborted();
+            problems.push({ title, reason: error instanceof StandardUnreadable ? 'standard_unreadable' : 'unavailable' });
+          }
+        }
+      }));
+      if (problems.length) return { state: 'waiting', reason: 'standards', problems };
+      write(() => { for (const { id, text, version } of read) store.putStandard(id, { ...empty, text, baseline: text, version }); });
+      return { state: 'imported', standards: read.filter(row => row.text).length };
+    },
+    /** The projection wrote, or found, `written` in the note for this revision. A later save stays pending. */
+    delivered(id: string, revision: number, written: string, version: string | null) {
+      store.transaction(() => {
+        const before = current(id);
+        store.putStandard(id, { ...before, baseline: written, version, pending: before.revision !== revision, failure: null });
+      });
+    },
+    held(id: string, reason: string) {
+      store.transaction(() => { const before = store.standard(id); if (before) store.putStandard(id, { ...before, failure: reason }); });
+    },
+  };
+}
+/** The note's Standard section cannot be read exactly: two Standard headings, one not at level two, or unreadable frontmatter. */
+export class StandardUnreadable extends Error { constructor() { super('standard_unreadable'); } }
+export type AreaStandards = ReturnType<typeof areaStandards>;

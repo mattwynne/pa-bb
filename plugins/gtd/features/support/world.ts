@@ -7,7 +7,8 @@ import { After, setWorldConstructor, World, type IWorldOptions } from '@cucumber
 import { actionApplication } from '../../application/actions.ts';
 import { projectCommands, type ProjectActions, type ProjectCommands, type ProjectOutcome, type ProjectState,
   type ProjectStore } from '../../application/projects.ts';
-import { areaCommands, type AreaCommands, type AreaState, type AreaStore } from '../../application/areas.ts';
+import { areaCommands, areaStandards, type AreaCommands, type AreaStandards, type AreaState, type AreaStore, type StandardSource } from '../../application/areas.ts';
+import { standardRules } from '../../core/standard-section.ts';
 import { memoryActionStore } from '../../adapters/action-memory.ts';
 import { memoryAreaStore } from '../../adapters/area-memory.ts';
 import { sqliteAreaStore, type SqliteAreas } from '../../adapters/area-sqlite.ts';
@@ -48,6 +49,8 @@ export class FakeVault implements ProjectVault {
   folders = new Set(['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas']);
   connected = true;
   refuseMoves = false;
+  /** The section writer refuses every section save, as Obsidian does a section it cannot store exactly. */
+  refuseSections = false;
   writes = 0;
 
   async note(path: string) {
@@ -104,8 +107,17 @@ export class FakeVault implements ProjectVault {
     if (!entry || !('properties' in entry)) return null;
     return { hash: digest(entry), text: bodySection(entry.body, heading).text };
   }
+  async checkedSection(path: string, heading: string) {
+    this.reachable();
+    const entry = this.entries.get(path);
+    if (!entry || !('properties' in entry)) return null;
+    // Obsidian refuses to read a section exactly when the note has two headings with its name.
+    if ((entry.body.match(new RegExp(`^#+ ${heading}[ \\t]*$`, 'gmi')) ?? []).length > 1) throw new ProjectionHold('section_unreadable');
+    return { hash: digest(entry), text: bodySection(entry.body, heading).text };
+  }
   async writeSection(path: string, heading: string, text: string, expectedHash: string) {
     this.reachable();
+    if (this.refuseSections) throw new ProjectionHold('section_refused');
     const entry = this.entries.get(path);
     if (!entry || !('properties' in entry) || digest(entry) !== expectedHash) throw new ProjectionHold('save_refused');
     this.writes++;
@@ -151,6 +163,8 @@ export class GtdWorld extends World {
   /** Notes directly in the vault's People folder. */
   peopleNotes = new Set<string>();
   profiles!: PeopleProfiles;
+  standards!: AreaStandards;
+  private memoryStandardsImported = false;
   /** The People source the profile copies come from. */
   peopleSource = new FakePeopleSource();
   private memoryFilled = false;
@@ -198,6 +212,7 @@ export class GtdWorld extends World {
     const areaActions = { create: (id: string) => { this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${id}`,
       owner: { kind: 'area', id }, actions: [] }); } };
     this.areas = areaCommands(this.areaStore, this.store, this.projects, areaActions, projectRules, () => 'area-' + randomUUID());
+    this.standards = areaStandards(this.areaStore, standardRules);
     if (kind === 'memory') this.peopleStore = (this.memoryPeople ??= memoryPeopleStore()).store;
     else this.peopleStore = (this.peopleCatalog = sqlitePeopleStore(this.db as never)).store;
     const paths = { isPerson: (path: string) => isPersonNotePath(path, 'People'), key: pathKey };
@@ -225,6 +240,27 @@ export class GtdWorld extends World {
     else this.areaStore.transaction(() => areas.forEach(({ area, path }) => this.areaStore.add(area, path)));
     for (const { area } of areas) this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${area.id}`,
       owner: { kind: 'area', id: area.id }, actions: [] });
+  }
+  /** The vault as the Standards' source: each Area note's Standard section and version. */
+  get standardSource(): StandardSource {
+    const vault = this.vault!;
+    return {
+      noteVersion: async path => (await vault.note(path))?.hash ?? null,
+      readStandard: async path => {
+        const found = await vault.checkedSection(path, 'Standard');
+        return found && { text: found.text, version: found.hash };
+      },
+    };
+  }
+  /** Whether the first start has imported the Standards. */
+  get standardsImported() { return this.areaCatalog ? this.areaCatalog.standardsImported() : this.memoryStandardsImported; }
+  /** The first import of every Area's Standard, as a start runs it. */
+  importStandards(notes: { id: string; title: string; path: string }[]) {
+    if (this.standardsImported) return Promise.resolve({ state: 'imported' as const, standards: 0 });
+    return this.standards.importAll(notes, this.standardSource, AbortSignal.timeout(5000), write => {
+      if (this.areaCatalog) this.areaCatalog.importStandards(write);
+      else this.areaStore.transaction(() => { write(); this.memoryStandardsImported = true; });
+    });
   }
   area(title: string): AreaState {
     const found = this.areaStore.transaction(() => this.areaStore.list()).filter(area => area.title === title);
@@ -278,13 +314,15 @@ export class GtdWorld extends World {
     // As GTD does, follow the People folder by the IDs its notes declare before projecting.
     if (people.imported() && vault.connected) this.people.reconcile((await vault.inventory(['People'])).notes
       .filter(note => isPersonNotePath(note.path, 'People')).map(note => ({ path: note.path, ...personEntry(note) })));
-    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas, roles);
+    const standards = this.areaCatalog?.standardsImported() ? { pending: this.areaCatalog.pendingStandards,
+      delivered: this.standards.delivered, held: this.standards.held } : undefined;
+    return projectionPass(this.catalog!, run, AbortSignal.timeout(5_000), 32, areas, roles, standards);
   }
   /** Run passes until nothing is marked or a pass fails. */
   async settle() {
     for (let pass = 0; pass < 5; pass++) {
       const result = await this.project();
-      if (!result.projects && !result.areas && !result.roles && !result.people || result.failed) return result;
+      if (!result.projects && !result.areas && !result.roles && !result.people && !result.standards || result.failed) return result;
     }
     throw new Error('Projection did not settle');
   }

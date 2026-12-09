@@ -68,8 +68,6 @@ const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevis
   'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
 const linkWrites = new Set(['addSectionLink', 'moveSectionLink', 'editDatedSectionLinks']);
 const linkHeading = z.enum(Object.values(correspondenceSections));
-// GTD writes an Area's Standard through this SDK. Relationships tables are written by the projection.
-const areaSectionWriter = z.object({ expectedHash: hash, operationId: z.uuid(), heading: z.literal('Standard') });
 const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
   set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
 const deferDateWriter = z.object({ expectedHash: hash, operationId: z.uuid() }).and(z.union([
@@ -852,10 +850,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           : options.method === 'addSectionLink' ? linkAdd
             : linkWrites.has(options.method) ? linkMove : undefined;
       const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;
-      const input = options.input;
-      if (row?.kind === 'area' && row.path === path && options.method === 'writeNoteSection' &&
-          input && typeof input === 'object' && !Array.isArray(input) && areaSectionWriter.safeParse(input).success)
-        return serial(row.generation, () => bb.sdk.plugins.callRpc({ ...options, input: { ...input, preserveTodo: true } }));
       const allowed = format?.safeParse(raw).success ||
         options.method === 'writeProperties' && deferDateWriter.safeParse(raw).success;
       if (!row || row.kind === 'area' || path !== row.path || !allowed) throw new GtdError('invalid_source');
