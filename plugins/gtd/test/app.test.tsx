@@ -362,7 +362,8 @@ function catalogSetup(destination: Destination, waiting?: object) {
         { id: 'project-1', title: 'Learn woodworking', status: 'active', areaIds: ['area-2'], notePath: 'Projects/Learn woodworking.md' }] },
       areas: { source: gtd, complete: true, warnings: [], areas: [
         { id: 'area-1', title: 'Learning', notePath: 'Areas/Learning.md' },
-        { id: 'area-2', title: 'Committee', notePath: 'Areas/Learning/Committee.md', parentId: 'area-1' }] },
+        { id: 'area-2', title: 'Committee', notePath: 'Areas/Learning/Committee.md', parentId: 'area-1' },
+        { id: 'area-3', title: 'Workshop', notePath: 'Areas/Workshop/' }] },
     },
     resolveAreaReference: async (input: unknown) => (input as { id: string }).id === 'Areas/Learning.md' ? 'area-1' : null,
     readAreaMailStatus: async () => [],
@@ -389,6 +390,15 @@ test('a link to a path an Area had opens that Area with its Actions', async () =
   const unknown = catalogSetup(recordDestination('areas', 'one', 'Areas/Gone.md'));
   expect(await unknown.findByText(/This Area is unavailable/)).toBeTruthy();
   unknown.lifecycle.unmount();
+});
+
+test('an Area that is only a folder offers to add a note for its standard and shows its Actions', async () => {
+  const slot = catalogSetup(recordDestination('areas', 'one', 'area-3'));
+  expect(await slot.findByRole('heading', { name: 'Workshop', level: 1 })).toBeTruthy();
+  expect(await slot.findByText('Add an Area note in Obsidian to set a standard.')).toBeTruthy();
+  expect(slot.queryByText(/Could not read the standard/)).toBeNull();
+  expect(await within(slot.getByRole('region', { name: 'Actions' })).findByText(/Check the supplies/)).toBeTruthy();
+  slot.lifecycle.unmount();
 });
 
 test('while the import waits, the panel says which part waits and why instead of a load error', async () => {

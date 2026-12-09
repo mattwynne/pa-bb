@@ -896,7 +896,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
         </details>
       </>}
       {ready && (area || unassigned) && <div className="gtd-detail-sections">
-        {area && <AreaStandard key={`standard:${key(inventory.source, area.id)}`} source={inventory.source} id={area.id} hasNote={!!area.notePath || area.id.endsWith('.md')} />}
+        {area && <AreaStandard key={`standard:${key(inventory.source, area.id)}`} source={inventory.source} id={area.id} hasNote={!!area.notePath?.endsWith('.md')} />}
         {area && <NoteActions key={`actions:${key(inventory.source, area.id)}`} standalone={inventory.standalone} kind="area" source={inventory.source} id={area.id} revision={inventory.revision}
           startingThread={!!busy} startThread={action => newThread(area, 'area', action)} refreshProjects={() => refreshInventory(true)} />}
         {area && <NoteRelationships key={key(inventory.source, area.id)} kind="area" source={inventory.source} id={area.id} revision={inventory.revision} />}
