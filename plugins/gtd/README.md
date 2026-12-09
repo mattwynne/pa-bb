@@ -206,13 +206,15 @@ Use BB's supported local-path build/reload lifecycle, preserving settings, ident
 
 Run `node test/mention-rendered-review.mjs` with the same BB and Chrome paths after building GTD. It uses a disposable BB server and host daemon, synthetic inventory and a local test agent to exercise native composer selection, send-time context, the real detail-link tool, and link activation at desktop and narrow widths.
 
-Use `BB_REVIEW_MODE=area-relationship-review` for the Area menu, keyboard recovery and thread navigation. From the GTD package, run `node --import tsx --test ../../fixtures/gtd-relationship-review.test.mjs` after installing the GTD and Obsidian package dependencies. The synthetic review scripts the research findings and approval decisions, then exercises both plugins' inventory, link and write handlers without provider accounts.
+Use `BB_REVIEW_MODE=area-relationship-review` for the Area menu, keyboard recovery and thread navigation. From the GTD package, run `node --import tsx --test ../../fixtures/gtd-relationship-review.test.mjs` after installing the GTD and Obsidian package dependencies. `../../fixtures/gtd-people-profiles.test.mjs` runs the same way and fills the People copy through the real Obsidian file reader. The synthetic review scripts the research findings and approval decisions, then exercises both plugins' inventory, link and write handlers without provider accounts.
 
 Run the same script with `BB_REVIEW_MODE=native-refresh`, `PA_OBSIDIAN_TEST_DESKTOP` and `PA_OBSIDIAN_TEST_CLI` to verify external edits, creates, moves and deletes through native Obsidian Desktop and both BB plugins. A fixture supplies local directory grants for a disposable vault.
 
 ## People, bios and photos
 
 Open the **People** tab to browse profile notes stored directly in the People folder, or select a name in an Area's or project's **Relationships** section. Use subfolders under People for supporting notes and reference material. Both lists show round portraits and use initials for people without an available photo. Each profile links to the Areas and projects that record a role for that person.
+
+People pages, pills and the People read tools show GTD's own copy of each profile: name, organisation, bio and photo, with the version of the note it came from. They look the same with Obsidian offline. GTD lists the People folder every minute, which finds new, renamed and removed notes, and checks each note's version every 5 minutes, copying only notes that changed. So an edit made in Obsidian shows within about 5 minutes, and a bio or photo saved through GTD shows at once. A person whose note has gone is still shown from their copy, marked as missing. The first start of this version fills the copy once and writes nothing; until then People pages say what GTD is waiting for, and `gtd catalog status` gives the counts. The copy is not ownership: the profile still belongs to the note.
 
 Use **Filter by Area of Focus** in the People tab to show people with a role recorded in the selected Area or one of its assigned projects.
 
