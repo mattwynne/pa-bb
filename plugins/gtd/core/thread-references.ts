@@ -32,3 +32,11 @@ export async function readThreadReferences(sdk: BbPluginApi['sdk'], source: stri
   }
   return { refs, warnings: [...warnings] };
 }
+
+/** Each thread's plugin metadata, for the threads that have any, read 200 threads at a time. */
+export async function readThreadMetadata(sdk: BbPluginApi['sdk'], threadIds: string[], signal: AbortSignal) {
+  const threads = [];
+  for (let i = 0; i < threadIds.length; i += 200)
+    threads.push(...(await sdk.threads.experimental_listPluginMetadata({ threadIds: threadIds.slice(i, i + 200), signal })).threads);
+  return threads;
+}

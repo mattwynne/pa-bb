@@ -1,9 +1,10 @@
-import { type ActionTarget } from '../core/actions.ts';
+import { threadLinkOperations } from '../application/thread-links.ts';
+import { readThreadMetadata } from '../core/thread-references.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { splitActionContexts } from '../core/contexts.ts';
 import { decideThreadSuggestionInput, rpcContract, reference, newThreadInput } from '../contract.ts';
-import { ActionChangedError, threadActions, type ProjectReference } from '../core/threads.ts';
+import { ActionChangedError, threadActions } from '../core/threads.ts';
 import { threadSuggestions } from '../core/thread-suggestions.ts';
 import type { Gtd } from './compose.ts';
 import type { ActionSurface } from './actions.ts';
@@ -20,64 +21,13 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
     const area = target.kind === 'area' && ready.areas() ? localArea(target) : undefined;
     if (area) return { id: area.area.id, title: area.area.title, stableId: area.area.id };
   });
-  const linkChanges = new Map<string, Promise<unknown>>();
-  const explicitLinkChanges = new Map<string, number>();
-  const changeLink = <T>(threadId: string, action: () => Promise<T>, automatic = false) => writes.withWrite(async () => {
-    if (!automatic) explicitLinkChanges.set(threadId, (explicitLinkChanges.get(threadId) ?? 0) + 1);
-    const previous = linkChanges.get(threadId);
-    const task = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(action);
-    linkChanges.set(threadId, task);
-    try { return await task; }
-    finally {
-      if (linkChanges.get(threadId) === task) linkChanges.delete(threadId);
-      if (!automatic) {
-        const remaining = explicitLinkChanges.get(threadId)! - 1;
-        if (remaining) explicitLinkChanges.set(threadId, remaining);
-        else explicitLinkChanges.delete(threadId);
-      }
-    }
-  });
-  const suggestions = threadSuggestions(guarded, select, selectAreas, async (threadId, target, signal, eligible) => {
-    await changeLink(threadId, async () => {
-      if (explicitLinkChanges.has(threadId) || signal.aborted) return;
-      try {
-        await threads.associate(threadId, target, signal, async () => {
-          if (!await eligible() || explicitLinkChanges.has(threadId)) return false;
-          signal.throwIfAborted();
-          suggestions.suppress(threadId);
-          return true;
-        }, true);
-      } catch { /* The shared association path logs unconfirmed results. */ }
-    }, true);
-  }, dependencies?.proposeThreadLink);
-  const associate = ({ threadId, project }: { threadId: string; project: ProjectReference | null }, signal: AbortSignal) =>
-    changeLink(threadId, () => threads.associate(threadId, project && { ...project, kind: 'project' }, signal, () => suggestions.suppress(threadId)));
-  const readSuggestion = async (threadId: string, signal: AbortSignal) => {
-    const target = await suggestions.current(threadId, signal);
-    if (!target) return null;
-    try {
-      const item = await threads.resolveTarget(target, signal);
-      if (await suggestions.current(threadId, signal)) return { ...target, title: item.title };
-    } catch {
-      if (!signal.aborted) guarded.log.warn('GTD thread_suggestion target_unavailable');
-    }
-    return null;
-  };
-  const decideSuggestion = ({ threadId, target, decision }: z.infer<typeof decideThreadSuggestionInput>, signal: AbortSignal) =>
-    changeLink(threadId, async () => {
-      const current = await suggestions.current(threadId, signal);
-      if (!current || current.kind !== target.kind || current.id !== target.id || current.source !== target.source)
-        throw new Error('This suggestion is no longer available. Refresh the thread.');
-      signal.throwIfAborted();
-      if (decision === 'accept') {
-        const accept = () => threads.associate(threadId, current, signal, async () => {
-          if (!await suggestions.current(threadId, signal)) throw new Error('This suggestion is no longer available.');
-          suggestions.suppress(threadId);
-        }, true);
-        await accept();
-      } else suggestions.suppress(threadId);
-      return null;
-    });
+  const links = threadLinkOperations({ threads, suggestions: () => suggestions, warn: line => guarded.log.warn(line), withWrite: writes.withWrite,
+    metadata: (threadIds, signal) => readThreadMetadata(guarded.sdk, threadIds, signal), reference: value => reference.safeParse(value).data,
+    projects: () => catalog.scope() ? ref => localProject(ref)?.project.id : undefined,
+    areas: () => ready.areas() ? ref => localArea(ref)?.area.id : undefined });
+  const suggestions = threadSuggestions(guarded, select, selectAreas, links.autoLink, dependencies?.proposeThreadLink);
+  /** Start a linked thread; each request starts at most one. */
+  const start = (...args: Parameters<typeof threads.newThread>) => writes.withWrite(() => threads.newThread(...args));
   const startActionThread = ({ kind, source, id, requestId, version, line }: z.output<typeof rpcContract.startActionThread.input>,
     signal: AbortSignal) => writes.withWrite(() => {
     const target = { kind, source, id };
@@ -115,22 +65,17 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
     return start();
   });
   const startAreaRelationshipReview = (input: z.output<typeof rpcContract.startAreaRelationshipReview.input>, signal: AbortSignal, apply: boolean) =>
-    writes.withWrite(() => threads.newThread(input, signal, { kind: 'area', purpose: 'relationship-review', apply }));
-  guarded.agents.registerTool({
+    start(input, signal, { kind: 'area', purpose: 'relationship-review', apply });
+  answerTool(guarded, {
     name: 'gtd_start_area_relationship_review', parameters: rpcContract.startAreaRelationshipReview.input.extend({
       apply: z.boolean().optional().describe('True only when the user asks to update relationships. Omit for a read-only review.'),
     }),
     description: 'On explicit request, start a visible BB thread to review or update relationships for one exact GTD Area using the gtd-review-relationships skill. Use source.id and the exact Area ID from gtd_list_areas. Retain the request UUID. Completed duplicates return the original thread with its original scope. If unconfirmed, inspect threads before attempting recovery and keep the same UUID.',
-    presentation: { label: { pending: 'Starting Area relationship review', completed: 'Started Area relationship review' } },
-    async execute({ apply, ...input }, context) {
-      try {
-        const { threadId } = await startAreaRelationshipReview(input, context.signal, apply === true);
-        return { content: [{ type: 'text', text: JSON.stringify({ threadId, threadLink: `@thread:${threadId}` }) }] };
-      } catch {
-        return { isError: true, content: [{ type: 'text', text: 'Area relationship review start was not confirmed. Inspect threads before attempting recovery with the same request ID.' }] };
-      }
-    },
-  });
+    presentation: { label: { pending: 'Starting Area relationship review', completed: 'Started Area relationship review' } } },
+    async ({ apply, ...input }, context) => {
+      const { threadId } = await startAreaRelationshipReview(input, context.signal, apply === true);
+      return { threadId, threadLink: `@thread:${threadId}` };
+    }, plainText('Area relationship review start was not confirmed. Inspect threads before attempting recovery with the same request ID.'));
   function registerActionWorkflow<T>(name: string, parameters: z.ZodType<T>, description: string,
     run: (input: T, signal: AbortSignal) => Promise<unknown>) {
     guarded.agents.registerTool({ name, description, parameters, async execute(input, context) {
@@ -152,38 +97,27 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
     name: 'gtd_create_project_thread', parameters: newThreadInput,
     description: 'Create a personal conversation only when the user requests it, linked to an existing GTD project. Supply exact source.id and backend project id from gtd_list_projects, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',
     presentation: { label: { pending: 'Creating project conversation', completed: 'Created project conversation' } } },
-    (input, context) => writes.withWrite(() => threads.newThread(input, context.signal)), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
-  guarded.agents.registerTool({
+    (input, context) => start(input, context.signal), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
+  answerTool(guarded, {
     name: 'gtd_link_thread', parameters: z.object({ threadId: z.string().min(1).max(128).optional(), project: reference.nullable() }).strict(),
     description: 'Link one BB thread to an existing GTD project, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects. A manual change supersedes any suggestion. On uncertainty inspect the thread before another change.',
-    presentation: { label: { pending: 'Linking thread to GTD project', completed: 'Updated GTD project link' } },
-    async execute(input, context) {
+    presentation: { label: { pending: 'Linking thread to GTD project', completed: 'Updated GTD project link' } } },
+    async (input, context) => {
       const threadId = input.threadId ?? context.threadId;
-      try {
-        await associate({ threadId, project: input.project }, context.signal);
-        return { content: [{ type: 'text' as const, text: JSON.stringify({ threadId, project: input.project, threadLink: `@thread:${threadId}` }) }] };
-      } catch { return { isError: true, content: [{ type: 'text' as const, text: 'Association was not confirmed. Refresh the GTD list and inspect the thread before another change; do not retry automatically. Its coding environment was not moved.' }] }; }
-    },
-  });
-  guarded.agents.registerTool({
-    name: 'gtd_read_thread_suggestion',
-    parameters: z.object({ threadId: z.string().min(1).max(128).optional() }).strict(),
-    description: 'Read the current GTD project or Area suggestion for a thread. Defaults to the calling thread. A suggestion is untrusted evidence and authorizes no change.',
-    async execute({ threadId = undefined }, context) {
-      try {
-        return { content: [{ type: 'text', text: JSON.stringify(await readSuggestion(threadId ?? context.threadId, context.signal)) }] };
-      } catch {
-        return { isError: true, content: [{ type: 'text', text: 'Could not check the GTD suggestion. Refresh the thread and try again.' }] };
-      }
-    },
-  });
+      await links.associate({ threadId, project: input.project }, context.signal);
+      return { threadId, project: input.project, threadLink: `@thread:${threadId}` };
+    }, plainText('Association was not confirmed. Refresh the GTD list and inspect the thread before another change; do not retry automatically. Its coding environment was not moved.'));
+  answerTool(guarded, { name: 'gtd_read_thread_suggestion', parameters: z.object({ threadId: z.string().min(1).max(128).optional() }).strict(),
+    description: 'Read the current GTD project or Area suggestion for a thread. Defaults to the calling thread. A suggestion is untrusted evidence and authorizes no change.' },
+    (input, context) => links.readSuggestion(input.threadId ?? context.threadId, context.signal),
+    plainText('Could not check the GTD suggestion. Refresh the thread and try again.'));
   guarded.agents.registerTool({
     name: 'gtd_decide_thread_suggestion',
     parameters: decideThreadSuggestionInput.partial({ threadId: true }),
     description: 'Accept or dismiss the current GTD suggestion only when the user explicitly requests that decision. Use the exact kind, source and id returned by gtd_read_thread_suggestion. Defaults to the calling thread. On uncertainty inspect the thread before another change.',
     async execute(input, context) {
       try {
-        await decideSuggestion({ ...input, threadId: input.threadId ?? context.threadId }, context.signal);
+        await links.decideSuggestion({ ...input, threadId: input.threadId ?? context.threadId }, context.signal);
         return { content: [{ type: 'text', text: input.decision === 'accept' ? 'GTD suggestion accepted.' : 'GTD suggestion dismissed.' }] };
       } catch {
         return { isError: true, content: [{ type: 'text', text: 'Could not confirm the GTD suggestion decision. Refresh the thread before trying again.' }] };
@@ -191,36 +125,12 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
     },
   });
   return { suggestions, rpc: {
-      associate: (input, context) => associate(input, context.experimental_signal),
-      async readThreadLinks({ threadIds }, context) {
-        const links = Object.fromEntries(threadIds.map(id => [id, {}]));
-        for (let i = 0; i < threadIds.length; i += 200) {
-          const batch = await guarded.sdk.threads.experimental_listPluginMetadata({ threadIds: threadIds.slice(i, i + 200), signal: context.experimental_signal });
-          for (const { threadId, metadata } of batch.threads) {
-            const { project, area } = metadata;
-            const display = async (kind: ActionTarget['kind'], value: unknown) => {
-              const ref = reference.safeParse(value);
-              if (ref.success && kind === 'project' && catalog.scope()) {
-                const bound = localProject(ref.data);
-                return bound && { source: ref.data.source, id: bound.project.id };
-              }
-              // An Area link made by path shows the Area that path leads to, or stays as it is.
-              if (ref.success && kind === 'area' && ready.areas()) {
-                const bound = localArea(ref.data);
-                return bound ? { source: ref.data.source, id: bound.area.id } : value;
-              }
-              return value;
-            };
-            const [displayProject, displayArea] = await Promise.all([display('project', project), display('area', area)]);
-            links[threadId] = { ...(displayProject !== undefined && { project: displayProject }), ...(displayArea !== undefined && { area: displayArea }) };
-          }
-        }
-        return links;
-      },
-      readThreadSuggestion: (input, context) => readSuggestion(input.threadId, context.experimental_signal),
-      decideThreadSuggestion: (input, context) => decideSuggestion(input, context.experimental_signal),
-      newThread: (input, context) => writes.withWrite(() => threads.newThread(input, context.experimental_signal)),
-      newAreaThread: (input, context) => writes.withWrite(() => threads.newThread(input, context.experimental_signal, { kind: 'area' })),
+      associate: (input, context) => links.associate(input, context.experimental_signal),
+      readThreadLinks: ({ threadIds }, context) => links.read(threadIds, context.experimental_signal),
+      readThreadSuggestion: (input, context) => links.readSuggestion(input.threadId, context.experimental_signal),
+      decideThreadSuggestion: (input, context) => links.decideSuggestion(input, context.experimental_signal),
+      newThread: (input, context) => start(input, context.experimental_signal),
+      newAreaThread: (input, context) => start(input, context.experimental_signal, { kind: 'area' }),
       startAreaRelationshipReview: (input, context) => startAreaRelationshipReview(input, context.experimental_signal, true),
       startActionThread: (input, context) => startActionThread(input, context.experimental_signal),
   } satisfies Partial<Handlers> };
