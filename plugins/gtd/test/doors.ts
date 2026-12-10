@@ -8,7 +8,10 @@ type Ref = { source: string; id: string };
 /** A BB thread as the synthetic host lists it, with GTD's links in its plugin metadata. */
 export type Thread = {
   id: string; status?: 'active' | 'idle' | 'error' | 'pending' | 'starting' | 'stopping'; parentThreadId?: string; lifecycleOwnerThreadId?: string; sourceThreadId?: string;
-  visibility?: 'visible' | 'hidden'; archived?: boolean; project?: Ref | Record<string, unknown>; area?: Ref | Record<string, unknown>;
+  visibility?: 'visible' | 'hidden'; archived?: boolean;
+  /** BB deleted the thread: its listing and archive no longer have it, but its plugin metadata stays readable, as BB keeps it. */
+  deleted?: boolean;
+  project?: Ref | Record<string, unknown>; area?: Ref | Record<string, unknown>;
   /** The request GTD started the thread for, as it records it in the thread's metadata. */
   creationRequest?: string;
 };
@@ -34,10 +37,16 @@ export class ThreadHost {
   onLink?: (threadId: string, change: { set?: Record<string, unknown>; remove?: string[] }) => Promise<void>;
   /** Runs inside each spawn before the thread exists, to change something while GTD starts it. */
   onSpawn?: () => Promise<void>;
+  /** Runs as GTD reads one thread's metadata, before BB answers, to change something between GTD's reads. */
+  onMetadataRead?: (threadId: string) => void;
+  /** Replaces a listing page before BB answers it. */
+  onList?: (page: Thread[], args: { archived: boolean; offset: number }) => Thread[];
+  /** Every thread call GTD made, in order, as `method` and its arguments (thread IDs, flags, offsets). */
+  calls: string[] = [];
   add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
   /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */
   tree(id: string): string[] {
-    const under = [...this.threads.values()].filter(t => t.parentThreadId === id || t.lifecycleOwnerThreadId === id
+    const under = [...this.threads.values()].filter(t => !t.deleted).filter(t => t.parentThreadId === id || t.lifecycleOwnerThreadId === id
       || t.visibility === 'hidden' && t.sourceThreadId === id);
     return [id, ...under.flatMap(t => this.tree(t.id))];
   }
@@ -48,18 +57,23 @@ export class ThreadHost {
     return {
       projects: { list: async () => [{ id: 'personal', kind: 'personal' }] },
       threads: {
-        async list({ archived = false, offset = 0 }: { archived?: boolean; offset?: number } = {}) {
-          return [...host.threads.values()].filter(t => !!t.archived === archived).slice(offset, offset + 100).map(t => ({
+        async list({ archived = false, offset = 0, ...rest }: { archived?: boolean; offset?: number; includeHidden?: boolean; limit?: number; signal?: AbortSignal } = {}) {
+          host.calls.push(`list archived=${archived} offset=${offset} includeHidden=${rest.includeHidden} limit=${rest.limit}`);
+          const page = [...host.threads.values()].filter(t => !t.deleted && !!t.archived === archived).slice(offset, offset + 100);
+          return (host.onList ? host.onList(page, { archived, offset }) : page).map(t => ({
             id: t.id, status: t.status ?? 'idle', parentThreadId: t.parentThreadId ?? null, lifecycleOwnerThreadId: t.lifecycleOwnerThreadId ?? null,
             sourceThreadId: t.sourceThreadId ?? null, visibility: t.visibility ?? 'visible', archivedAt: t.archived ? 1 : null }));
         },
         async experimental_listPluginMetadata({ threadIds }: { threadIds: string[] }) {
+          host.calls.push(`listPluginMetadata ${threadIds.join(',')}`);
           return { threads: threadIds.flatMap(id => {
             const t = host.threads.get(id);
             return t && (t.project || t.area) ? [{ threadId: id, metadata: metadata(t) }] : [];
           }) };
         },
         async getPluginMetadata({ threadId }: { threadId: string }) {
+          host.calls.push(`getPluginMetadata ${threadId}`);
+          host.onMetadataRead?.(threadId);
           const t = host.threads.get(threadId);
           return t ? { ...metadata(t), ...(t.creationRequest && { creationRequest: t.creationRequest }) } : {};
         },
@@ -74,12 +88,15 @@ export class ThreadHost {
         },
         async archive({ threadId }: { threadId: string }) {
           host.archiveCalls.push(threadId);
+          host.calls.push(`archive ${threadId}`);
           if (host.failArchive) throw new Error('PRIVATE_ARCHIVE_SENTINEL');
+          if (host.threads.get(threadId)?.deleted) throw new Error('PRIVATE_NOT_FOUND_SENTINEL');
           const archivedThreadIds = host.tree(threadId).filter(id => host.repeatArchived || !host.threads.get(id)!.archived);
           for (const id of archivedThreadIds) host.threads.get(id)!.archived = true;
           return { ok: true, archivedThreadIds };
         },
         async get({ threadId }: { threadId: string }) {
+          host.calls.push(`get ${threadId}`);
           const t = host.threads.get(threadId);
           return { id: threadId, archivedAt: t?.archived ? 1 : null, deletedAt: null, visibility: t?.visibility ?? 'visible',
             parentThreadId: t?.parentThreadId ?? null, lifecycleOwnerThreadId: t?.lifecycleOwnerThreadId ?? null,
