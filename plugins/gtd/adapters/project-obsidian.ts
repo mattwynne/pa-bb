@@ -169,9 +169,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       const shown = shownInNote(item.conversations);
       const [found, wanted, base] = [note.conversations, shown, item.baseline].map(list => sections(list).map(rows => JSON.stringify(rows)));
       if (found.some((section, i) => section !== wanted[i] && section !== base[i])) throw new ProjectionHold('conversations_edited');
-      // A section that gains a conversation is written last, so an interrupted move never lists one twice.
+      // A section that gains a conversation the note lists elsewhere is written last, so an interrupted move never lists
+      // one twice. An archived one coming into view from GTD alone is not listed anywhere yet.
       const gains = (state: ConversationState) => shown.some(row => row.state === state &&
-        !note.conversations!.some(old => old.url === row.url && old.state === state));
+        note.conversations!.some(old => old.url === row.url && old.state !== state));
       const writes = conversationStates.filter((_, i) => found[i] !== wanted[i]).sort((a, b) => +gains(a) - +gains(b));
       const moved = conversationStates.flatMap((state, i) => sectionEntries(note.texts[i]!, state === 'snoozed') ?? []);
       for (const [n, state] of writes.entries()) {

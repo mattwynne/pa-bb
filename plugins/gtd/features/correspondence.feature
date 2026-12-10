@@ -55,11 +55,11 @@ Feature: A Project's saved conversations are GTD's
       Then the change is refused as conflict
       And the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
 
-    Scenario: Archiving is never refused for room
-      Given "Paint the fence" has 1 active, 0 snoozed and 40 archived conversations
-      When I archive the first active conversation
-      And I add the archived conversation "One more" to "Paint the fence"
-      Then the conversations of "Paint the fence" are "archived: archived 0..39, active 0, One more"
+    Scenario: Archiving is never refused for room, even while Active is full
+      Given "Paint the fence" has 39 active, 1 snoozed and 40 archived conversations
+      When I add the archived conversation "One more" to "Paint the fence"
+      And I archive the first active conversation
+      Then the conversations of "Paint the fence" are "active: active 1..38; archived: archived 0..39, One more, active 0; snoozed: snoozed 0 until 2027-01-10"
 
     Scenario Outline: Active keeps at most 40 conversations with the snoozed ones counted
       Given "Paint the fence" has <active> active, <snoozed> snoozed and <archived> archived conversations
@@ -285,6 +285,37 @@ Feature: A Project's saved conversations are GTD's
       Then the note for "Paint the fence" has the conversations "active: Invoice; archived: Old 2..40, Quote"
       And the conversations of "Paint the fence" are "active: Invoice; archived: Old 1..40, Quote"
       And GTD shows nothing waiting for conversations
+
+    Scenario: Returning a conversation the note shows, cut short between its two section saves, never lists it twice
+      Given I archive "Quote" in "Paint the fence"
+      And Obsidian goes away after the next section save
+      When I unsnooze "Old 30" in "Paint the fence"
+      And the projection runs
+      Then the note for "Paint the fence" lists no conversation twice
+      When the projection runs
+      Then the note for "Paint the fence" has the conversations "active: Invoice, Old 30; archived: Old 1..29, Old 31..40, Quote"
+      And GTD shows nothing waiting for conversations
+
+    Scenario: A second edit made before an older conversation comes into view is taken in too
+      Given I archive "Quote" in "Paint the fence"
+      When someone changes the conversations in the note for "Paint the fence" to "active: Invoice; archived: Old 2..19, Old 21..40, Quote" in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      And someone changes the conversations in the note for "Paint the fence" to "active: Invoice, Estimate; archived: Old 2..19, Old 21..40, Quote" in Obsidian
+      And the projection runs
+      And GTD checks the Project notes the TODO audit read
+      Then the conversations of "Paint the fence" are "active: Invoice, Estimate; archived: Old 1..19, Old 21..40, Quote"
+      When the projection runs
+      Then the note for "Paint the fence" has the conversations "active: Invoice, Estimate; archived: Old 1..19, Old 21..40, Quote"
+      And GTD shows nothing waiting for conversations
+
+    Scenario: A note that comes to show GTD's change, newest archived only, is GTD's own and not an edit
+      Given Obsidian's section writer refuses every save
+      When I archive "Quote" in "Paint the fence"
+      And someone changes the conversations in the note for "Paint the fence" to "active: Invoice; archived: Old 2..40, Quote" in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      Then the conversations of "Paint the fence" are "active: Invoice; archived: Old 1..40, Quote"
+      And GTD shows nothing waiting for conversations
+      And the journal records the conversation changes "archive"
 
     Scenario: A restart between a take-in and its write keeps the conversations the note did not show
       Given I archive "Quote" in "Paint the fence"

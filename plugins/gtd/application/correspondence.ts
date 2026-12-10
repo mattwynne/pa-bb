@@ -100,7 +100,10 @@ export function projectConversations(store: ConversationStore, digest: (value: s
         put({ baseline: read.conversations, failure: null });
         return was ? 'cleared' as const : 'unchanged' as const;
       }
-      if (before.pending) {
+      // GTD's own change is one the note never showed. Showing an older archived one after a take-in is not.
+      const known = new Set(before.baseline.map(row => row.url));
+      const own = JSON.stringify(sections([...list.filter(row => !known.has(row.url)), ...before.baseline])) !== JSON.stringify(sections(list));
+      if (before.pending && own) {
         put({ failure: 'conversations_edited' });
         return was === 'conversations_edited' ? 'still_held' as const : 'held' as const;
       }
@@ -166,7 +169,8 @@ export function projectConversations(store: ConversationStore, digest: (value: s
           const read = await source.read(path, signal);
           if (!read) return;
           const result = observe(id, read, seen);
-          if (result === 'taken_in') counts.takenIn++;
+          // A take-in can leave an older archived conversation to show: the projection writes it at once.
+          if (result === 'taken_in') { counts.takenIn++; committed(id); }
           if (result === 'held') counts.held++;
           if (result === 'cleared') counts.cleared++;
         } catch (error) {

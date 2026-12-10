@@ -492,3 +492,8 @@ When('an agent adds the conversation {string} to {string}', async function (this
 Then('the agent is told {string}', function (this: ConversationWorld, words: string) {
   assert.ok((this.added as unknown as { nextAction: string }).nextAction.startsWith(words), JSON.stringify(this.added));
 });
+Then('the note for {string} lists no conversation twice', function (this: GtdWorld, title: string) {
+  const urls = states.flatMap(state => bodySection(entry(this, title).body, correspondenceSections[state]).text
+    .match(/https:\/\/app\.fastmail\.com\/mail\/Inbox\/T-[^\s)>]*/g) ?? []);
+  assert.equal(new Set(urls).size, urls.length);
+});
