@@ -67,7 +67,7 @@ The rules that decide what leaves GTD or which answer is given are in the operat
 
 `bioAffiliation`, a pure rule without imports, moved from `core/person-profile.ts` to `domain/people.ts`.
 
-**How the handlers were checked.** Each of the 10 RPC handlers and 8 tool handlers in `server/people.ts` and `server/areas.ts` was read against the rule, and the review read them again. The typecheck with unused locals reported, shows no helper closure left in either module besides the photo lookup's construction and the ports object. What remains at the doors is formatting:
+**How the handlers were checked.** Each of the 10 RPC handlers and 8 tool handlers in `server/people.ts` and `server/areas.ts` was read against the rule, and the review read them again. A typecheck that reports unused locals shows no helper closure left in either module besides the photo lookup's construction and the ports object. What remains at the doors is formatting:
 
 - `gtd_read_person` splits the photo into its path and source and an image part;
 - `gtd_lookup_person_avatar` gives each thumbnail as a URL or an image part;
@@ -106,6 +106,8 @@ Non-test GTD source is 14,868 lines, against 14,642 at the slice's base (+226), 
 - **New behaviour: 0.**
 - **Port declarations and wiring: +107.** `PeoplePorts` and the types it carries take 61 lines, since `application/` may not import the contract's zod types and declares the answers it needs. The adapters' imports, signatures and closing lines take 39, and the ports object and imports in `server/people.ts` 8, less one import in `server/areas.ts`.
 - **Everything else: +119** (72 comment lines, 47 code lines). These are the named signatures and doc comments of 17 operations and helpers that were inline in handlers or closures, and the adapter bodies that were one-line expressions in the registration modules.
+
+Across the four handler slices, [046](046-gtd-projects-and-thread-links-one-operation.md#size) (+71), [048](048-gtd-actions-and-plugin-requests-one-operation.md#size) (+148), [051](051-gtd-mail-one-operation.md#size) (+105) and this one (+226), non-test GTD source grew by 550 lines: 25 of new behaviour (046's agent Done), 329 of port declarations and wiring, and 196 of everything else.
 
 `server/people.ts` went from 311 to 97 lines and `server/areas.ts` from 105 to 62. The logic that left them is in `application/people-operations.ts` (371 lines), where the layering test covers it.
 
@@ -168,7 +170,7 @@ The screenshots that differ between builds were compared pixel by pixel, and eve
 
 `person-avatar` and the default run answer several GTD methods in the browser, as [047](047-gtd-rendered-modes-and-area-thread-tool.md) records. This leaves unchecked on the page: the People lists, the Relationships tables and the Area page as GTD answers them, the photo search, the first bio draft, and saving a photo chosen from search results. The answer tests cover each of these through the doors. `flow-history` shows no People screen and was not run. `native-refresh` needs Obsidian Desktop and cannot run here.
 
-No rendered run reached a real outside service. In the default run nothing asks for a photo search or a bio draft; the only clicks on those buttons are in `person-avatar`. There, the browser answers the photo search and the first draft. The second draft reaches GTD's real research, which starts a thread on the disposable BB's default provider: the harness sets that to a local synthetic agent (`test/mention-review-agent.mjs`) that answers a fixed draft. The synthetic note has no web links, so no public page is read. The disposable BB has its own home and data folders, with no account and no provider credentials. Its result records `providerRuns: "synthetic only"`. The scratch wrapper does not allow a network namespace, so this rests on what the harness configures, not on a network block.
+No rendered run reached a real outside service. In the default run nothing asks for a photo search or a bio draft; the only clicks on those buttons are in `person-avatar`. There, the browser answers the photo search and the first draft. The second draft reaches GTD's real research, which starts a thread on the disposable BB's default provider: the harness sets that to a local synthetic agent (`test/mention-review-agent.mjs`) that answers a fixed draft. The synthetic note has no web links, so no public page is read. The disposable BB has its own home and data folders, with no account and no provider credentials. Its result records `providerRuns: "synthetic only"`. The scratch wrapper cannot block the network (it refuses the namespace that would), so the absence of real outside calls rests on what the harness configures and, in the tests, on the fakes' records of every call, not on a network block.
 
 ## Go-live
 
