@@ -47,7 +47,11 @@ Each handler in `server/projects.ts`, `server/threads.ts` and `server/inventory.
 
 Each was pinned by a test before it was made:
 
-1. **`gtd_change_project` refuses before write admission, as the panel does.** During shutdown or before the import, the tool now refuses at once instead of waiting for write admission. Pinned in "while the first import runs, the panel and the tools are refused at once".
+1. **No door waits for the first import: each answers blocked.** This is one rule, in two parts:
+   - `gtd_change_project` refuses before write admission, as the panel does. During shutdown or before the import, the tool now refuses at once instead of waiting for write admission.
+   - Every create door refuses at once before the import. This was already true of the panel's form without an Area ID. The panel's form with an Area ID and the two create tools used to wait for write admission. During the first import that meant waiting for it to finish and then creating the Project; otherwise they refused afterwards. All create doors now share one path, which checks before write admission. After the import nothing changes.
+
+   Both are pinned in "while the first import runs, the panel and the tools are refused at once".
 2. **An agent's Done archives the Project's linked threads.** `gtd_change_project` with status done passes the calling thread to `projects.change`. The operation archives the threads linked to the Project under its ID or an earlier path, as the panel's Done does, but leaves these open:
    - the calling thread, and any linked thread whose archive would reach it: its parent, lifecycle owner or hidden-fork source, at any depth;
    - any linked thread whose archive would reach a thread whose turn is running, queued, starting or stopping: any status but idle or error.
@@ -73,8 +77,7 @@ Each was pinned by a test before it was made:
    - a linked thread under another linked thread is counted once.
 
    This replaced the earlier test "an agent's Done archives no thread", the only step-3 edit to the answer tests.
-3. **The tool description gains one sentence:** "Status done also archives the Project's linked threads, except the calling thread and any thread running a turn."
-4. **Before the import, creating a Project is refused at once from every door.** This was already true of the panel's form without an Area ID. The panel's form with an Area ID and the two create tools used to wait for write admission. During the first import that meant waiting for it to finish and then creating the Project; otherwise they refused afterwards. All create doors now share one path, which checks before write admission. After the import nothing changes. Pinned in "while the first import runs, the panel and the tools are refused at once".
+3. **The tool description gains one sentence:** "Status done also archives the Project's linked threads, except any whose archive would stop the calling thread or another running turn."
 
 The other differences between doors that [045](045-gtd-server-taken-apart.md#front-doors-that-differ-today) listed for these subjects are format only, and are kept:
 
@@ -98,7 +101,7 @@ Non-test GTD source is 14,412 lines, against the 14,341 at the slice's base (+71
 
 - **New behaviour, the agent's Done: +25.** This is the keep rule in `archiveConversations`, the open threads the listing returns, the check that a replayed Done is still Done, and the tool's answer.
 - **Port declarations and wiring: +43.** `ProjectPorts` and `ThreadLinkPorts` take 29 lines, and the objects in `server/` that supply them take 14.
-- **Everything else: +3.** These are the review fixes outside the Done: the shared check that refuses creation before the import (change 4), with its comment, and a comment on when the thread-link read checks the import. The lines that left the handlers and the shared change helper equal the lines of the operations that replaced them.
+- **Everything else: +3.** These are the review fixes outside the Done: the shared check that refuses creation before the import (change 1), with its comment, and a comment on when the thread-link read checks the import. The lines that left the handlers and the shared change helper equal the lines of the operations that replaced them.
 
 The handler modules went from 283 to 146 lines (`server/projects.ts`), from 228 to 138 (`server/threads.ts`) and from 208 to 197 (`server/inventory.ts`). The logic that left them is in `application/` (`project-operations.ts` 163 lines, `thread-links.ts` 100), where the layering test covers it. The slice's 14,341 budget assumed more duplication between the doors than there was. It was withdrawn rather than met by packing lines.
 
@@ -119,11 +122,10 @@ Handlers holding logic other than parse, call one operation, format. This update
 ## Known gaps
 
 - **Both Done doors archive everything under a linked thread.** Archiving a thread in BB archives what is under it, even threads linked to another Project. This is BB's rule. The agent's Done keeps it too, apart from its two keep rules.
-- **The description sentence is narrower than the rule.** It names the calling thread and threads running a turn. The tool also leaves open a linked thread with the caller or a running turn anywhere under it. The answer's fields report both.
 - **A nested linked thread is asked for again.** When a linked thread sits under another linked thread, both doors ask BB to archive it after its parent's archive has already taken it. The panel always did this. The count is per thread, so the answer is right either way.
 - **A turn that starts between the read and the archive is stopped.** The agent's Done decides what is running from the thread listing it reads before archiving. A turn that starts in between is stopped by BB's archive, after its 30-second undo grace.
 - **`newAreaThread` has no agent tool.** It is on the list as its own task.
-- **Shutdown is not exercised.** Changes 1 and 4 also apply while GTD shuts down. The tests reach the same refusal with an aborted call, but no door is called after shutdown begins.
+- **Shutdown is not exercised.** Change 1 also applies while GTD shuts down. The tests reach the same refusal with an aborted call, but no door is called after shutdown begins. This and the next gap go to the Actions slice, which touches the same admission code.
 - **The order of link changes on one thread is not pinned.** This includes an explicit change overtaking an automatic one. It moved unchanged into `threadLinkOperations`.
 - **Browsing Area targets is admitted differently by its tool and the CLI.** The tool refuses during shutdown; the CLI's `area-targets` command does not. It was so before, and the CLI is a later slice.
 
@@ -132,7 +134,7 @@ Handlers holding logic other than parse, call one operation, format. This update
 An independent read-only review covered every changed answer, refusal, log line, transaction boundary and order of effects against the code before. It found:
 
 - **Defect, fixed:** a replayed Done, with the `requestId` of a Done the Project has since been reopened from, answered the stored outcome and archived newly linked threads. The operation now archives only when the Project is Done when it checks. The panel sends no `requestId`.
-- **Unlisted change, fixed:** the panel's create form without an Area ID came to wait for write admission before the import, and during the first import it created the Project once the import finished. Every create door now refuses at once before the import (change 4). The review also corrected the plan's earlier description of change 4, which named the wrong form.
+- **Unlisted change, fixed:** the panel's create form without an Area ID came to wait for write admission before the import, and during the first import it created the Project once the import finished. Every create door now refuses at once before the import (change 1). The review also corrected the plan's earlier description of change 4, which named the wrong form. The parent accepted it as part of change 1.
 - **Unlisted for the agent door, now listed:** the agent's Done archives threads linked to another Project when they sit under a linked thread.
 - **Count, fixed:** a linked thread under another linked thread could be counted twice if BB answered it again; it is counted once.
 - **Timing nit, fixed:** the link read checked whether GTD had imported before the links arrived instead of after; it checks after, as before the move.
