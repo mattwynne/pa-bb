@@ -42,8 +42,8 @@ export function formatAreas(page: AreaPage): string {
   return out.join('\n') + '\n';
 }
 export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, browseAreaTargets }: ProjectSurface,
-  { actionPorts, mutationQueue }: ActionSurface, { actionBrowseCommands }: InventorySurface) {
-  const { jobs, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, production, sync, imports } = gtd;
+  { actionPorts, mutationQueue }: ActionSurface, { actionBrowseCommands, catalogOps }: InventorySurface) {
+  const { writes, diagnose, production } = gtd;
   const ownershipSelection = {
     project: { type: 'string', description: 'Exact Project note path' },
     area: { type: 'string', description: 'Exact Area landing note path' },
@@ -52,39 +52,10 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
   } as const;
   return defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     'catalog status': cliCommand({ summary: 'Show whether GTD serves Projects from its own catalog and what Obsidian has not yet caught up on',
-      async run() {
-        const { catalogImport, conversationImport, areaImport, standardImport, peopleImport, profileFill } = imports.states();
-        const imported = !!catalog.scope();
-        const areas = areaCatalog.imported();
-        return { exitCode: 0, stdout: JSON.stringify({ ...catalogImport, state: imported ? 'imported' : catalogImport.state,
-          checks: jobs.status(ready.imports() === 6), ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
-            notUpdated: catalog.failures(), conversations: ready.conversations() ? { state: 'imported', ...conversationCatalog.counts(),
-              notUpdated: conversationCatalog.failures() } : conversationImport }),
-          areas: areas ? { ...areaImport, state: 'imported', areas: areaCatalog.listed().length,
-            awaitingObsidian: areaCatalog.pendingCount(), notUpdated: areaCatalog.failures(),
-            standards: ready.standards() ? { state: 'imported', ...areaCatalog.standardCounts(), notUpdated: areaCatalog.standardFailures() }
-              : standardImport } : areaImport,
-          listings: listings.counts(),
-          people: ready.people() ? { ...peopleImport, state: 'imported', ...peopleCatalog.counts(),
-            awaitingObsidian: peopleCatalog.pendingCount(), notUpdated: peopleCatalog.failures(),
-            profiles: ready.profiles() ? { state: 'filled', ...peopleCatalog.profileCounts() } : profileFill } : peopleImport }) };
-      },
+      async run() { return { exitCode: 0, stdout: JSON.stringify(catalogOps.status()) }; },
     }),
     'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
-      async run() {
-        const signal = AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]);
-        const scope = catalog.scope();
-        if (!scope) return { exitCode: 0, stdout: JSON.stringify(await imports.checkCatalog(signal, true)) };
-        // After the import, compare each projected Project with its note. Areas GTD never read are information.
-        const records = catalog.projectedNotes();
-        const byId = new Map(records.map(record => [record.project.id, record]));
-        const found = (await sync.projector(scope, ready.areas() ? areaCatalog : undefined).check(records, signal))
-          .map(({ id, reason }) => ({ title: byId.get(id)!.project.title, reason, unread: !byId.get(id)!.areasRead }));
-        const information = found.filter(row => row.unread && row.reason.startsWith('area_'));
-        return { exitCode: 0, stdout: JSON.stringify({ state: 'checked', projects: records.length,
-          problems: found.filter(row => !information.includes(row)).map(({ title, reason }) => ({ title, reason })),
-          information: information.map(({ title, reason }) => ({ title, reason })) }) };
-      },
+      async run() { return { exitCode: 0, stdout: JSON.stringify(await catalogOps.check()) }; },
     }),
     'ownership status': cliCommand({ summary: 'Read durable TODO ownership and delivery status',
       options: ownershipSelection, async run({ options: { project, area, source, offset } }) {
