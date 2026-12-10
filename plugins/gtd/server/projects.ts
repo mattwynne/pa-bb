@@ -22,7 +22,8 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     blocked: imports.blockedUntilImport, waiting: () => imports.importWaiting().message, invalidate, newId: randomUUID,
     emoji: { leading: leadingEmoji, choose: async (title, signal) => parseProjectEmoji(await (dependencies?.chooseEmoji ?? chooseProjectEmoji)(title, signal)) },
     archiveThreads: (source, ids, signal, keep) => archiveConversations(guarded, source, ids, signal, keep),
-    warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code) };
+    warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code),
+    list: (input, signal, owner) => list(input, signal, owner) };
   const operations = projectOperations(ports), areaOps = areaOperations(ports);
   /** A bounded inventory read, with a diagnostic for a partial page or a failure. */
   const listing = <I, S extends z.ZodType<{ coverage: string }>>(stage: 'list' | 'areas', schema: S, read: (input: I, signal: AbortSignal, owner: string) => Promise<unknown>) =>
@@ -123,7 +124,7 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     });
   };
   const changes = { rename: 'renamed', area: 'assigned', reopen: 'reopened' } as const;
-  return { prefixCatalogEmoji: operations.prefixEmoji, list, listAreas, runPrefix: operations.prefix, browseAreaTargets, startReactivation, rpc: {
+  return { prefixCatalogEmoji: operations.prefixEmoji, list, listAreas, runPrefix: operations.prefix, prefixActive: operations.prefixActive, browseAreaTargets, startReactivation, rpc: {
       async changeProject(input, context) {
         const { change } = input;
         const result = await operations.change(input, change.kind === 'rename' ? { name: change.name } : change.kind === 'area'

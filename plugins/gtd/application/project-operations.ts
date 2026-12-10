@@ -1,3 +1,4 @@
+import { safeError } from '../domain/errors.ts';
 import type { ChildArea, AreaCommands } from './areas.ts';
 import type { ProjectCommands, ProjectOutcome, ProjectState, ProjectStore } from './projects.ts';
 
@@ -24,6 +25,9 @@ export type ProjectPorts = {
   /** Archive the unarchived threads linked to any of these IDs, leaving open what would reach the `keep` thread or a running turn. */
   archiveThreads(source: string, ids: string[], signal: AbortSignal, keep?: string): Promise<ThreadsArchived>;
   warn(line: string): void; diagnose(stage: 'project_create', error: unknown, signal: AbortSignal): void;
+  /** One page of the Project listing, as every listing door reads it. */
+  list(input: { status: 'active'; cursor?: string }, signal: AbortSignal, owner: string):
+    Promise<{ coverage: string; source: { id: string }; projects: { id: string; title: string }[]; nextCursor?: string | null }>;
 };
 
 /** Each user operation on a Project, for every front door that offers it. */
@@ -91,15 +95,43 @@ export function projectOperations(ports: ProjectPorts) {
     }
     return areaCommands.fileProject({ requestId, projectId: id, areaIds, children });
   }
+  /** Prefix the title of the Project a reference names, as the tool and the CLI do. */
+  const prefix = (ref: Ref, signal: AbortSignal) => writes.withWrite(async () => {
+    try {
+      if (!catalog.scope()) return { state: 'blocked' as const, id: ref.id, message: ports.waiting() };
+      return await prefixEmoji(catalog.resolve(ref)?.project.id ?? ref.id, signal);
+    } finally { ports.invalidate(); }
+  });
   return {
     prefixEmoji,
-    /** Prefix the title of the Project a reference names, as the tool and the CLI do. */
-    prefix: (ref: Ref, signal: AbortSignal) => writes.withWrite(async () => {
+    prefix,
+    /**
+     * Prefix up to `limit` active Projects whose titles have no emoji, chosen from complete listing pages before any rename,
+     * stopping at the first that is neither renamed nor skipped. A listing that fails or is partial renames nothing.
+     */
+    async prefixActive(limit: number, owner: string, caller?: AbortSignal) {
+      const signal = AbortSignal.any([caller ?? writes.lifetime, AbortSignal.timeout(120_000)]);
+      const targets: Ref[] = [];
+      let cursor: string | undefined;
       try {
-        if (!catalog.scope()) return { state: 'blocked' as const, id: ref.id, message: ports.waiting() };
-        return await prefixEmoji(catalog.resolve(ref)?.project.id ?? ref.id, signal);
-      } finally { ports.invalidate(); }
-    }),
+        do {
+          const page = await ports.list({ status: 'active', cursor }, signal, owner);
+          if (page.coverage !== 'complete') return { state: 'incomplete' as const };
+          for (const project of page.projects) {
+            if (!ports.emoji.leading(project.title)) targets.push({ source: page.source.id, id: project.id });
+            if (targets.length >= limit) break;
+          }
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor && targets.length < limit);
+      } catch (error) { return { state: 'unlisted' as const, error: safeError(error, signal) }; }
+      const results: Awaited<ReturnType<typeof prefix>>[] = [];
+      for (const target of targets) {
+        const result = await prefix(target, signal);
+        results.push(result);
+        if (result.state !== 'renamed' && result.state !== 'skipped') return { state: 'stopped' as const, results };
+      }
+      return { state: 'prefixed' as const, results };
+    },
     /** Create an active Project, in one Area or none. */
     create: (input: { source: string; areaId?: string; name: string; operationId: string }, signal: AbortSignal) =>
       // Before the import there is nowhere to create it: refuse at once rather than wait for write admission.

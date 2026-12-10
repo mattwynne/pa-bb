@@ -1,7 +1,5 @@
-import { leadingEmoji } from '../core/project-emoji.ts';
 import { actionCommands } from '../core/action-tools.ts';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
-import { z } from 'zod';
 import { connectedVaults } from '../adapters/obsidian.ts';
 import { browseInput, safeChangeError } from '../core/project-changes.ts';
 import { reference } from '../contract.ts';
@@ -41,7 +39,7 @@ export function formatAreas(page: AreaPage): string {
   out.push(page.consistency);
   return out.join('\n') + '\n';
 }
-export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, browseAreaTargets }: ProjectSurface,
+export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets }: ProjectSurface,
   { actionPorts, mutationQueue }: ActionSurface, { actionBrowseCommands, catalogOps }: InventorySurface) {
   const { writes, diagnose, production } = gtd;
   const ownershipSelection = {
@@ -101,36 +99,13 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
         json: { type: 'boolean', description: 'Emit structured outcomes and recovery plans' },
       },
       async run({ options }, context) {
-        const signal = AbortSignal.any([context.signal ?? writes.lifetime, AbortSignal.timeout(120_000)]);
-        const targets: z.infer<typeof reference>[] = [];
-        const owner = context.threadId ?? 'cli';
-        // Collect a bounded selection before starting any moves.
-        let cursor: string | undefined;
-        try {
-          do {
-            const page = await list({ status: 'active', cursor }, signal, owner);
-            if (page.coverage !== 'complete') throw new PluginCliError('Active inventory is incomplete.', { code: 'partial_inventory' });
-            for (const project of page.projects) {
-              if (!leadingEmoji(project.title)) targets.push({ source: page.source.id, id: project.id });
-              if (targets.length >= options.limit) break;
-            }
-            cursor = page.nextCursor ?? undefined;
-          } while (cursor && targets.length < options.limit);
-        } catch (error) {
-          if (error instanceof PluginCliError) throw error;
-          const safe = safeError(error, signal);
-          throw new PluginCliError(safe.message, { code: safe.code, hint: safe.hint });
-        }
-        const results: Awaited<ReturnType<typeof runPrefix>>[] = [];
-        let exitCode = 0;
-        for (const target of targets) {
-          const result = await runPrefix(target, signal);
-          results.push(result);
-          if (result.state !== 'renamed' && result.state !== 'skipped') { exitCode = 2; break; }
-        }
+        const outcome = await prefixActive(options.limit, context.threadId ?? 'cli', context.signal);
+        if (outcome.state === 'incomplete') throw new PluginCliError('Active inventory is incomplete.', { code: 'partial_inventory' });
+        if (outcome.state === 'unlisted') throw new PluginCliError(outcome.error.message, { code: outcome.error.code, hint: outcome.error.hint });
+        const { results } = outcome;
         const stdout = options.json ? JSON.stringify({ results })
           : results.map(result => `${result.state}: ${JSON.stringify(result.id)}${'message' in result ? `\n${result.message}` : ''}`).join('\n');
-        return { exitCode, stdout: stdout || 'No active projects without an emoji prefix.' };
+        return { exitCode: outcome.state === 'stopped' ? 2 : 0, stdout: stdout || 'No active projects without an emoji prefix.' };
       },
     }),
     'area-targets': cliCommand({summary:'Browse exact Area note targets, including nested notes',options:{folder:{type:'string',description:'Full folder path returned by a previous browse'},offset:{type:'integer',min:0,max:5000,description:'Continue at returned nextOffset'},json:{type:'boolean',description:'Emit structured target paths'}},async run(input,context){try{const {json,...args}=input.options;const result=await browseAreaTargets(browseInput.parse(args));return {exitCode:0,stdout:json?JSON.stringify(result):[...result.entries.map(e=>`${e.kind}: ${e.path}`),...(result.nextOffset===null?[]:[`Continue with --offset ${result.nextOffset}`])].join('\n')};}catch(e){throw new PluginCliError(safeChangeError(e),{code:'source_unavailable'});}}}),
