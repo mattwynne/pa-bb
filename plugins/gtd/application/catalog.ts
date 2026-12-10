@@ -19,6 +19,8 @@ export type CatalogPorts<Scope, Areas, Note extends Projected> = {
   listings: { counts(): unknown };
   /** Why projecting each Project would change its note, read from Obsidian; with the Areas once GTD has imported them. */
   projector(scope: Scope, areas?: Areas): { check(records: NoInfer<Note>[], signal: AbortSignal): Promise<{ id: string; reason: string }[]> };
+  /** The Area a reference names in GTD's catalog, by its ID or a path it has had. */
+  area(ref: { source: string; id: string }): { area: { id: string } } | undefined;
   lifetime: AbortSignal;
 };
 
@@ -62,6 +64,8 @@ export function catalogOperations<Scope, Areas, Note extends Projected>(ports: C
         information: information.map(({ title, reason }) => ({ title, reason })) };
     },
     /** One number that changes whenever any subject the panel shows changes; null before the one-time import. */
+    /** The ID of the Area a panel link names; none before GTD has imported the Areas. */
+    areaReference: (ref: { source: string; id: string }) => ready.areas() ? ports.area(ref)?.area.id ?? null : null,
     revision() {
       if (!catalog.scope()) return null;
       const [epoch, value] = catalog.revision().split(':');
