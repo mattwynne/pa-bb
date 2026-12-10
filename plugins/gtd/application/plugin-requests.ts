@@ -74,8 +74,11 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
       if (command.kind !== 'project' && !bound && !afterProject) return 'rejected' as const;
       return queue().accept(caller, command, 'gtd-catalog', JSON.stringify([originalTarget.source, bound ?? originalTarget.id]), dependency);
     }),
-    /** Deliver one accepted request; the queue calls this and records what it answers. */
-    deliver: (command: PluginRequest, scope: string, caller: string, prepared: string | null, signal: AbortSignal) =>
+    /**
+     * Deliver one accepted request; the queue calls this and records what it answers. Every request still pending was
+     * accepted for GTD's catalog, unprepared, so the scope and an earlier version's prepared change no longer matter.
+     */
+    deliver: (command: PluginRequest, _scope: string, caller: string, _prepared: string | null, signal: AbortSignal) =>
       ports.withWrite(async (): Promise<Delivery> => {
         const actionTarget = command.kind === 'add_action' ? command.target
           : command.kind === 'change_action' ? namedAction(caller, command.action)?.target : undefined;
@@ -83,7 +86,6 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
         if (!ports.scope() || actionTarget?.kind === 'area' && !ports.areasImported()) return 'retry';
         if (command.kind === 'project') {
           // A Project request from Inbox Zero is applied once GTD commits it. Its proposed path stays a reference.
-          if (prepared || scope !== 'gtd-catalog') return 'needs_attention';
           if (!ports.areasImported()) return 'retry';
           const area = ports.area(command.area);
           if (!area) return 'needs_attention';
@@ -93,7 +95,7 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
         }
         if (!actionTarget) return 'needs_attention';
         const row = lists.owner(actionTarget);
-        if (!row || prepared || scope !== 'gtd-catalog' && scope !== 'production:' + row.generation) return 'needs_attention';
+        if (!row) return 'needs_attention';
         const action = command.kind === 'change_action' ? namedAction(caller, command.action) : undefined;
         const prerequisite = command.kind === 'change_action' && 'addedBy' in command.action
           ? lists.request('plugin:' + command.action.addedBy) : undefined;
@@ -105,9 +107,8 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
           : lists.change(requestId, actionTarget,
             prerequisite ? { operation: 'editById', actionId: prerequisite.action_id, status: command.status }
               : { operation: 'editByText', text: action!.text, status: command.status }, signal);
-        // ADR 0010: a GTD-owned Action is applied at commit. Requests recorded earlier keep their outcome.
-        if (state === 'pending') return 'retry';
-        return state === 'local' || state === 'applied' || state === 'unchanged' ? 'applied' : 'needs_attention';
+        // ADR 0010: a GTD-owned Action is applied at commit.
+        return state === 'local' || state === 'unchanged' ? 'applied' : 'needs_attention';
       }),
     /** Where a caller's request is: pending, applied, needing attention (its own or a request it waits on), or not found. */
     outcome: (caller: string, requestId: string) => queue().outcome(caller, requestId),

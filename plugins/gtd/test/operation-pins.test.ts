@@ -80,19 +80,14 @@ function requests(options: { listState?: string; addedGeneration?: string } = {}
   return { operations: pluginRequestOperations(ports), changes };
 }
 
-test('a delivery prepared while Obsidian owned the list, or for another generation of it, needs attention and changes nothing', async () => {
+test('a delivery whose adding request belongs to another generation of the list needs attention and changes nothing', async () => {
   const add: PluginRequest = { requestId: 'r1', kind: 'add_action', target, text: 'Wash the brushes' };
   const byAddition: PluginRequest = { requestId: 'r2', kind: 'change_action', action: { addedBy: 'add-1' }, status: 'done' };
   for (const [command, scope, prepared, options, expected, changed] of [
     [add, 'gtd-catalog', null, {}, 'applied', 1],
-    [add, 'production:g1', null, {}, 'applied', 1],
-    [add, 'gtd-catalog', 'plan', {}, 'needs_attention', 0],
-    [add, 'production:g0', null, {}, 'needs_attention', 0],
     [byAddition, 'gtd-catalog', null, {}, 'applied', 1],
     [byAddition, 'gtd-catalog', null, { addedGeneration: 'g0' }, 'needs_attention', 0],
-    [add, 'gtd-catalog', null, { listState: 'applied' }, 'applied', 1],
     [add, 'gtd-catalog', null, { listState: 'unchanged' }, 'applied', 1],
-    [add, 'gtd-catalog', null, { listState: 'pending' }, 'retry', 1],
     [add, 'gtd-catalog', null, { listState: 'needs_attention' }, 'needs_attention', 1],
     [add, 'gtd-catalog', null, { listState: 'changed' }, 'needs_attention', 1],
   ] as const) {
