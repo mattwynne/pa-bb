@@ -14,7 +14,9 @@ import { researchPersonBio } from '../core/person-bio.ts';
 import { publicReferences, safeCitation } from '../core/person-profile.ts';
 import { bioAffiliation } from '../domain/people.ts';
 import { reference } from '../contract.ts';
-import { obsidianNoteHref, panelHref, recordDestination } from '../app-routes.ts';
+import { panelHref, recordDestination } from '../app-routes.ts';
+import { peopleOperations } from '../application/people-operations.ts';
+import { obsidianNoteLink } from '../adapters/person-notes.ts';
 import { GtdError, safeError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, toolText, type Handlers } from './answers.ts';
@@ -23,8 +25,12 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, choices, writes, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => guarded.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
-  /** A Person by ID or by any path their note has had, or a People note GTD has not seen yet. */
-  const findPerson = (id: string) => ready.people() ? people.find(id) : undefined;
+  const operations = peopleOperations({ ready, waiting: imports.waitingState, people, profiles, scope: () => catalog.scope(),
+    settings: () => settings.get(),
+    links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
+      note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
+    warn: line => guarded.log.warn(line) });
+  const { findPerson } = operations;
   /** The note a command reads or writes. A person whose note has gone, or another person's note replaced, has none. */
   const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
     const [vaultId, ...path] = (config.vaultId ?? '').split('/');
@@ -54,44 +60,6 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     const personId = findPerson(ref.id)?.id;
     return personId ? profiles.saved(personId, path, change,
       () => new ObsidianBackend(guarded.sdk, scopeFor(config)).readProfile(path, AbortSignal.timeout(15_000))) : Promise.resolve();
-  };
-  // A copy GTD has not made yet has no version, so a save against it is refused as changed and copies the note.
-  const noVersion = '0'.repeat(64);
-  const person = (ref: z.infer<typeof personReference>, photo: boolean) => {
-    const found = ref.source === catalog.scope()?.source ? findPerson(ref.id) : undefined;
-    const view = found && profiles.view(found.id, photo);
-    if (!view) throw new GtdError('invalid_source');
-    return view;
-  };
-  /** A person's page, from GTD's copy of their profile only. */
-  const readPerson = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
-    try {
-      if (!ready.profiles()) return { waiting: imports.waitingState() };
-      const config = await settings.get();
-      const { person: found, problem, profile } = person(ref, true);
-      const name = profile?.name ?? found.name;
-      const organization = profile?.organization ?? undefined;
-      const bio = profile?.bio ?? undefined;
-      const photoContext = bioAffiliation(bio) ?? organization;
-      const initials = name.trim().split(/\s+/u).slice(0, 2).map(word => [...word][0]).join('').toLocaleUpperCase();
-      const photo = profile?.photo;
-      const location = problem !== 'note_missing' && choices.vaults.find(vault => vault.selection === config.vaultId);
-      const obsidianHref = location && obsidianNoteHref(found.path, { vault: location.name, root: location.root });
-      return { name, ...(organization ? { organization } : {}), ...(bio ? { bio } : {}), ...(photoContext ? { photoContext } : {}),
-        initials, version: profile?.version ?? noVersion,
-        avatar: photo ? { path: photo.path, mime: photo.mime, base64: photo.base64, ...(photo.source ? { source: photo.source } : {}) } : null,
-        ...(profile?.photoUnavailable ? { avatarUnavailable: true as const } : {}),
-        ...(problem === 'note_missing' ? { noteMissing: true as const } : {}),
-        href: panelHref(recordDestination('people', ref.source, found.id)), ...(obsidianHref ? { obsidianHref } : {}) };
-    } catch {
-      if (!signal.aborted) guarded.log.warn('GTD person_read unavailable');
-      throw new Error('Could not open this person.');
-    }
-  };
-  const readPersonPortrait = (ref: z.infer<typeof personReference>) => {
-    if (!ready.profiles()) return null;
-    const photo = person(ref, true).profile?.photo;
-    return photo ? { mime: photo.mime, base64: photo.base64 } : null;
   };
   /** The Projects and Areas whose roles count as an Area's: the Area and every Project filed in it or its child Areas. */
   const areaOwners = (ref: z.infer<typeof reference>) => {
@@ -263,7 +231,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     name: 'gtd_read_person', description: 'Open a person by exact source and Person ID (or People note path) from the People directory or GTD relationships. Shows GTD\'s copy of their profile, with Obsidian offline: the page link, the Obsidian link when their note is there, the photo if any, and the version of the note it was copied from. Until GTD has copied the profiles, says the copy is waiting and why.',
     parameters: personReference, async execute(input, context) {
       try {
-        const page = await readPerson(input, context.signal);
+        const page = await operations.read(input, context.signal);
         if ('waiting' in page) return { content: [toolText(page)] };
         const { avatar, ...shown } = page;
         return { content: [toolText({ ...shown, avatar: avatar && { path: avatar.path, source: avatar.source } }),
@@ -298,8 +266,8 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     },
   });
   return { readDirectory, rpc: {
-      readPerson(input, context) { return readPerson(input, context.experimental_signal); },
-      readPersonPortrait: async input => readPersonPortrait(input),
+      readPerson: (input, context) => operations.read(input, context.experimental_signal),
+      readPersonPortrait: async input => operations.portrait(input),
       listPeople: async input => listPeople(input),
       resolvePeople: async input => resolvePeople(input),
       listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
