@@ -65,6 +65,9 @@ export class Installation {
   offline = false;
   /** Every call GTD made to the Obsidian plugin, by method, whether it was refused or answered. */
   vaultCalls: string[] = [];
+  /** When set and true at the time of a call, the call goes to `wokenCalls` instead: one made after a change committed. */
+  committed?: () => boolean;
+  wokenCalls: string[] = [];
   /** Runs before each note read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
   host: ReturnType<Installation['start']>;
@@ -88,7 +91,7 @@ export class Installation {
         async spawn() { return { id: 'thread-' + randomUUID() }; },
       },
       plugins: { callRpc: async (call: Call) => {
-        if (call.pluginId === 'obsidian') vault.vaultCalls.push(call.method);
+        if (call.pluginId === 'obsidian') (vault.committed?.() ? vault.wokenCalls : vault.vaultCalls).push(call.method);
         if (vault.offline && call.pluginId === 'obsidian') throw new Error('Obsidian is not connected');
         // Fastmail answers from the synthetic mailbox: a conversation it does not have is not found.
         return await vault.options.rpc?.(call) ?? (call.pluginId === 'fastmail' ? vault.mailbox.get(call.input.url) ?? { status: 'not_found' }

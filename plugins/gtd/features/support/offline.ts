@@ -211,7 +211,9 @@ export function offlineNotes() {
 }
 /** An installation over these notes, imported and settled, whose mailbox knows every conversation the table names. */
 export async function offlineInstallation(notes: Map<string, string>, options?: ConstructorParameters<typeof Installation>[0]) {
-  const installation = new Installation(options);
+  // A personal BB project receives threads GTD starts. The synthetic installation has no model to name them.
+  const installation = new Installation({ sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } },
+    dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, ...options });
   // Every folder a note is in, as the vault lists it.
   for (const path of notes.keys()) for (let at = path.indexOf('/'); at > 0; at = path.indexOf('/', at + 1))
     if (!installation.folders.includes(path.slice(0, at))) installation.folders.push(path.slice(0, at));
@@ -235,6 +237,19 @@ export async function fixture(installation: Installation, earlier: Record<string
   const standard = await call('readAreaStandard', { source, id: area });
   return { source, project, area, person: people.people[0].id, line: actions.actions[0].line, version: actions.version,
     areaVersion: areaActions.version, url: mail('quote'), standard: standard.hash, earlier };
+}
+
+/** How many Action changes GTD has committed: a commit is a request row in GTD's own Action store. */
+export const actionCommits = (installation: Installation) => (installation.host.bb.storage.database()
+  .prepare('SELECT count(*) AS n FROM gtd_production_action_requests').get() as { n: number }).n;
+/** Wait until a projection that started at or after `since` has finished. */
+export async function projectionAfter(installation: Installation, since: number) {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const run = (await installation.cli('catalog', 'status')).checks.jobs.find((job: { job: string }) => job.job === 'projection');
+    if (run.startedAt >= since && run.finishedAt >= run.startedAt) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error('The projection did not run');
 }
 
 /** Run one entry: an RPC as the panel calls it, a tool as an agent does, a mention search and resolve as the composer does. */

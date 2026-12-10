@@ -32,6 +32,7 @@ Feature: GTD works with Obsidian offline
     Given Obsidian refuses every call
     When each entry that needs a source other than Obsidian runs
     Then those entries made no call to Obsidian
+    And starting a thread from an action committed it in progress, and the delivery it woke called Obsidian only afterwards
 
   Scenario: CLI commands that show or change GTD never call Obsidian
     Given Obsidian refuses every call

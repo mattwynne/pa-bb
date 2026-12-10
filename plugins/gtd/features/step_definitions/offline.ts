@@ -3,11 +3,12 @@ import { After, Given, Then, When } from '@cucumber/cucumber';
 import { makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import type { GtdWorld } from '../support/world.ts';
 import type { Installation } from '../support/installation.ts';
-import { classification, cliClassification, cliGroup, fixture, offlineInstallation, offlineNotes, registered, registeredCli, run }
+import { actionCommits, classification, cliClassification, cliGroup, fixture, offlineInstallation, offlineNotes, projectionAfter, registered,
+  registeredCli, run }
   from '../support/offline.ts';
 
 type OfflineWorld = GtdWorld & { installation?: Installation; twin?: Installation; notes?: Map<string, string>;
-  results?: { key: string; online?: unknown; offline: unknown; calls: string[]; requestId?: string }[]; extra?: string; relationships?: unknown };
+  results?: { key: string; online?: unknown; offline: unknown; calls: string[]; requestId?: string; woken?: string[]; committed?: boolean }[]; extra?: string; relationships?: unknown };
 const keys = (group: string) => Object.entries(classification).filter(([, entry]) =>
   (entry.group === 'source' ? `source:${entry.source}` : entry.group) === group).map(([key]) => key);
 const otherSources = () => Object.entries(classification).filter(([, entry]) => entry.group === 'source' && entry.source !== 'obsidian')
@@ -128,9 +129,21 @@ When('each entry that needs a source other than Obsidian runs', async function (
   this.results = [];
   for (const key of otherSources()) {
     installation.vaultCalls = [];
+    installation.wokenCalls = [];
+    // A call to Obsidian before the entry commits a change counts against it; the delivery a commit wakes afterwards does not.
+    const before = actionCommits(installation), started = Date.now();
+    installation.committed = () => actionCommits(installation) > before;
     const offline = await run(installation, key, classification[key]!.input(fx));
-    this.results.push({ key, offline, calls: [...installation.vaultCalls] });
+    const committed = installation.committed();
+    // The projection a commit wakes runs within this entry, so a later entry is not charged with its calls.
+    if (committed) await projectionAfter(installation, started);
+    installation.committed = undefined;
+    this.results.push({ key, offline, calls: [...installation.vaultCalls], woken: [...installation.wokenCalls], committed });
   }
+});
+Then('starting a thread from an action committed it in progress, and the delivery it woke called Obsidian only afterwards', function (this: OfflineWorld) {
+  const start = this.results!.find(row => row.key === 'rpc:startActionThread')!;
+  assert.deepEqual({ committed: start.committed, called: start.woken!.length > 0, before: start.calls }, { committed: true, called: true, before: [] });
 });
 Then('those entries made no call to Obsidian', function (this: OfflineWorld) {
   assert.ok(this.results!.length > 0);
