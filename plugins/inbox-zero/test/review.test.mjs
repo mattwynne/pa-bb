@@ -1966,6 +1966,8 @@ async function syncCorrespondence(t, mode) {
         await vault.writeReplica(ownerEdit);
         await vault.scanAgain();
         assert.equal(await vault.canonical(), ownerEdit);
+        // The mirror stays writable, so the only reason Obsidian can refuse is the changed note.
+        assert.equal((await vault.status()).mirrors[0].filesystem, 'ready');
       }
     };
     const saveFinished = Promise.withResolvers();
@@ -2073,6 +2075,13 @@ async function syncCorrespondence(t, mode) {
       assert.equal(view().conversations[0].status, 'done', JSON.stringify(view().conversations[0].result));
       assert.deepEqual(operationNames(f), ['archive']);
       assert.deepEqual(inspections, []);
+      assert.deepEqual(gtdCalls, ['readCorrespondence', 'addCorrespondence', 'readCorrespondence']);
+      // GTD recorded the outcome under the review's operation ID: a repeated delivery gets the first answer, not a new add.
+      assert.deepEqual(await vault.gtd('addCorrespondence', request), saveResult);
+      // A later scheduled pass finds the note up to date and writes nothing more.
+      await vault.catchUp();
+      assert.equal(writes.length, edited ? 2 : 1);
+      assert.deepEqual(await conversations(), { state: 'imported', conversations: 1, awaitingObsidian: 0, notUpdated: [] });
       if (scanning) assert.equal((await vault.status()).mirrors[0].filesystem, vault.scanningFilesystem);
       // Nothing private reaches GTD's, Obsidian's or iCloud's logs, or the review's diagnostics.
       const logged = [vault.logs(), JSON.stringify([diagnostics, f.diagnostics])].join('\n');

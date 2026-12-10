@@ -18,13 +18,16 @@ It runs the real GTD, Obsidian and iCloud plugins over a disposable mirror and a
 - GTD writes the note's "Active conversations" section through `writeNoteSection`, against the version it read. Obsidian's receipt for that write matches the note, and its previous hash is the note GTD wrote over.
 - The note is what it was plus the new section.
 - GTD's catalog shows nothing awaiting Obsidian and nothing held.
-- The review finishes Done and the mail is archived once. Inbox Zero makes no receipt inspection.
+- The review finishes Done and the mail is archived once. Inbox Zero's GTD calls are exactly a read, the add and the read-back, with no receipt inspection.
+- A repeated delivery under the review's operation ID gets GTD's first answer, so GTD recorded the outcome under that ID.
+- A later scheduled pass writes nothing more: one write, or two after a refusal.
 - Neither GTD's, Obsidian's and iCloud's logs nor the review's diagnostics contain the subject, the link, the message ID or the Project's name.
 
 **Ordinary scan and idle:** the note is written by the projection the change itself wakes, before Inbox Zero's read-back is released, with no scheduled pass. During a held ordinary scan the mirror stays writable throughout.
 
 **Changed before write:** the case makes the owner's edit in the window between GTD's read of the note and Obsidian's receipt of GTD's write. The edit is a line added to the note body, outside the conversation sections. It arrives as it does in use, from another device through iCloud: it is written to the iCloud copy and brought down by an ordinary scan. The case asserts that:
 - GTD's first write was made against the unedited note;
+- the mirror is writable at that moment, so the note's change is the only reason Obsidian can refuse;
 - Obsidian refuses it, and GTD holds the list as `save_refused`;
 - the note is exactly the owner's edit;
 - GTD still holds the conversation;
@@ -50,6 +53,7 @@ Each fault below was injected into a disposable copy and was not committed. Each
 | The owner's edit is not made | waiting for the `save_refused` hold |
 | The scheduled pass is not run | waiting for the hold to clear |
 | The owner's edit is lost before the pass | GTD's second write not being made against the owner's version |
+| GTD records the add under another operation ID but answers with the review's | the repeated delivery's answer, in all three cases |
 
 Neither GTD nor Obsidian has a write that replaces a whole note: GTD writes sections and Obsidian checks the version first. The last fault was therefore made by restoring the unedited note before the pass.
 
