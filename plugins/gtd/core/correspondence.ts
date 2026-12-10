@@ -1,5 +1,6 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { z } from 'zod';
+import { bullet } from '../domain/conversation-note.ts';
 
 export const correspondenceLink = z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048) }).strict();
 export const linkLimit = 40;
@@ -8,8 +9,8 @@ export const returnDate = z.iso.date().refine(date => !date.startsWith('0000-'))
 export const snoozedLinks = correspondenceLinks.extend({
   links: z.array(correspondenceLink.extend({ returnDate })).max(linkLimit),
 });
-/** A Project's conversations, and why its note does not show them, if it waits. */
-export const projectCorrespondence = z.object({ active: correspondenceLinks, archived: correspondenceLinks, snoozed: snoozedLinks,
+/** A Project's conversations, and why its note does not show them, if it waits. Archived has no limit. */
+export const projectCorrespondence = z.object({ active: correspondenceLinks, archived: z.object({ links: z.array(correspondenceLink) }).strict(), snoozed: snoozedLinks,
   notUpdated: z.object({ id: z.string(), reason: z.string().max(64) }).strict().optional() }).strict();
 export const correspondenceSections = { active: 'Active conversations', archived: 'Archived conversations',
   snoozed: 'Snoozed conversations' } as const;
@@ -44,7 +45,7 @@ const supportsMailLookup = (url: string) => mailProvider(url) !== null;
 type Entry = { title: string; url: string; returnDate?: string; line: string };
 /**
  * A conversation section's entries, as Obsidian's link reader reads them: unordered bullets of one inline link each,
- * with the line each takes. `null` when the section holds anything else, a duplicate link or more than the limit.
+ * with the line each takes. `null` when the section holds anything else or a duplicate link.
  */
 export function sectionEntries(text: string, dated: boolean): Entry[] | null {
   const entries: Entry[] = [];
@@ -58,7 +59,7 @@ export function sectionEntries(text: string, dated: boolean): Entry[] | null {
       const date = dated ? returnDate.safeParse(link.title).data : undefined;
       const start = item.position?.start.offset, end = item.position?.end.offset;
       if (!correspondenceLink.safeParse({ title, url: link.url }).success || (dated && !date) || start === undefined || end === undefined ||
-          entries.length >= linkLimit || entries.some(entry => entry.url === link.url)) return null;
+          entries.some(entry => entry.url === link.url)) return null;
       const newline = text.indexOf('\n', end);
       entries.push({ title, url: link.url, ...(date && { returnDate: date }),
         line: text.slice(text.lastIndexOf('\n', start - 1) + 1, newline < 0 ? text.length : newline).replace(/\r$/, '') });
@@ -67,8 +68,6 @@ export function sectionEntries(text: string, dated: boolean): Entry[] | null {
   return entries;
 }
 
-const bullet = ({ title, url, returnDate }: Omit<Entry, 'line'>) => '- [' + title.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '\\$&') +
-  '](<' + url.replaceAll('&', '\\&') + '>' + (returnDate ? ' "' + returnDate + '"' : '') + ')';
 /** The section with these entries, in this order. An entry the note already has, here or in `moved`, keeps its line as written. */
 export function renderSection(current: string, wanted: Omit<Entry, 'line'>[], dated: boolean, moved: Entry[] = []) {
   const lines = new Map([...moved, ...sectionEntries(current, dated) ?? []].map(entry => [entry.url, entry]));

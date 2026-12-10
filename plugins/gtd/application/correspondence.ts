@@ -1,3 +1,5 @@
+import { shownInNote } from '../domain/conversation-note.ts';
+
 /** A saved email conversation of a Project, in the order GTD keeps it. A snoozed one has the date it returns. */
 export type ConversationState = 'active' | 'archived' | 'snoozed';
 export type Conversation = { url: string; title: string; state: ConversationState; returnDate?: string };
@@ -74,9 +76,8 @@ export function projectConversations(store: ConversationStore, digest: (value: s
   }
   /** Move a conversation to the end of another list, as Obsidian's link writers did. */
   const move = (list: Conversation[], row: Conversation) => [...list.filter(other => other.url !== row.url), row];
-  /** A list that would pass the limit. Active keeps room for the snoozed ones, which return to it. */
-  const full = (list: Conversation[], state: ConversationState) =>
-    count(list, state) + (state === 'active' ? count(list, 'snoozed') : 0) >= LIMIT;
+  /** Active is full: it keeps room for the snoozed ones, which return to it. Archived has no limit. */
+  const full = (list: Conversation[]) => count(list, 'active') + count(list, 'snoozed') >= LIMIT;
 
   /**
    * The sections as read by a read that started from `seen`. A section showing GTD's last write or read, or its list, is
@@ -90,7 +91,7 @@ export function projectConversations(store: ConversationStore, digest: (value: s
       const was = before.failure;
       const put = (sync: Partial<ConversationSync>, conversations = list) =>
         store.save(id, conversations, { ...before, version: read.version, ...sync });
-      const note = sections(read.conversations), base = sections(before.baseline), ours = sections(list);
+      const note = sections(read.conversations), base = sections(before.baseline), ours = sections(shownInNote(list));
       if (note.every((section, i) => JSON.stringify(section) === JSON.stringify(ours[i]))) {
         put({ baseline: read.conversations, pending: false, failure: null });
         return was ? 'cleared' as const : 'unchanged' as const;
@@ -103,9 +104,12 @@ export function projectConversations(store: ConversationStore, digest: (value: s
         put({ failure: 'conversations_edited' });
         return was === 'conversations_edited' ? 'still_held' as const : 'held' as const;
       }
-      put({ baseline: read.conversations, revision: before.revision + 1, failure: null }, read.conversations);
-      store.journal({ requestId: `observe:${id}:${read.version}`, projectId: id, command: 'conversations_observed',
-        before: list, after: read.conversations });
+      // Only what the note showed can be taken out by it: the rest stays, oldest, and the note's lines follow.
+      const shown = new Set([...before.baseline, ...read.conversations].map(row => row.url));
+      const after = [...list.filter(row => !shown.has(row.url)), ...read.conversations];
+      const same = JSON.stringify(sections(shownInNote(after))) === JSON.stringify(note);
+      put({ baseline: read.conversations, revision: before.revision + 1, pending: !same, failure: null }, after);
+      store.journal({ requestId: `observe:${id}:${read.version}`, projectId: id, command: 'conversations_observed', before: list, after });
       return 'taken_in' as const;
     });
   }
@@ -126,13 +130,12 @@ export function projectConversations(store: ConversationStore, digest: (value: s
       state: 'active' | 'archived' }) {
       const title = given.replace(/\s+/g, ' ').trim(); // As a note reads it back.
       return run(requestId, ['add', projectId, url, title, state], projectId, url, 'add', (list, row) =>
-        row ? { state: 'unchanged', conversation: row } : full(list, state) ? { state: 'full' } : [...list, { url, title, state }]);
+        row ? { state: 'unchanged', conversation: row } : state === 'active' && full(list) ? { state: 'full' } : [...list, { url, title, state }]);
     },
     archive({ requestId, projectId, url }: { requestId: string; projectId: string; url: string }) {
       return run(requestId, ['archive', projectId, url], projectId, url, 'archive', (list, row) =>
         !row ? { state: 'not_listed' } : row.state === 'archived' ? { state: 'unchanged', conversation: row }
-          : row.state === 'snoozed' ? { state: 'snoozed' } : full(list, 'archived') ? { state: 'full' }
-            : move(list, { url, title: row.title, state: 'archived' }));
+          : row.state === 'snoozed' ? { state: 'snoozed' } : move(list, { url, title: row.title, state: 'archived' }));
     },
     /** Snooze an active conversation, or change the date a snoozed one returns. */
     snooze({ requestId, projectId, url, returnDate }: { requestId: string; projectId: string; url: string; returnDate: string }) {
@@ -145,7 +148,7 @@ export function projectConversations(store: ConversationStore, digest: (value: s
     unsnooze: ({ requestId, projectId, url }: { requestId: string; projectId: string; url: string }) =>
       run(requestId, ['unsnooze', projectId, url], projectId, url, 'unsnooze', (list, row) => !row ? { state: 'not_listed' }
         : row.state === 'active' ? { state: 'unchanged', conversation: row }
-          : row.state === 'archived' && full(list, 'active') ? { state: 'full' } : move(list, { url, title: row.title, state: 'active' })),
+          : row.state === 'archived' && full(list) ? { state: 'full' } : move(list, { url, title: row.title, state: 'active' })),
     /** Return each conversation still snoozed until the date that was due to Active, in one transaction. */
     returnDue(projectId: string, rows: { url: string; returnDate: string }[]) {
       return store.transaction(() => rows.filter(({ url, returnDate }) =>

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AreaState } from '../application/areas.ts';
 import { ConversationsUnreadable, LIMIT, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
+import { shownInNote } from '../domain/conversation-note.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
@@ -157,17 +158,19 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
 
   /**
    * Write each pending list to the Project note's conversation sections, and nothing else in the note. A section is
-   * written only while it shows what GTD last wrote or read; otherwise the sections wait and are left alone.
+   * written only while it shows what GTD last wrote or read; otherwise the sections wait and are left alone. Archived
+   * shows only the newest conversations that fit; what the note shows is recorded as written.
    */
   function projectConversations(items: ConversationProjectionItem[], signal: AbortSignal) {
     return eachHeld(items, item => item.projectId, signal, async item => {
       const note = await readConversations(vault, item.path, signal);
       if (!note) throw new ProjectionHold('note_missing');
       if (!note.conversations) throw new ProjectionHold('conversations_invalid');
-      const [found, wanted, base] = [note.conversations, item.conversations, item.baseline].map(list => sections(list).map(rows => JSON.stringify(rows)));
+      const shown = shownInNote(item.conversations);
+      const [found, wanted, base] = [note.conversations, shown, item.baseline].map(list => sections(list).map(rows => JSON.stringify(rows)));
       if (found.some((section, i) => section !== wanted[i] && section !== base[i])) throw new ProjectionHold('conversations_edited');
       // A section that gains a conversation is written last, so an interrupted move never lists one twice.
-      const gains = (state: ConversationState) => item.conversations.some(row => row.state === state &&
+      const gains = (state: ConversationState) => shown.some(row => row.state === state &&
         !note.conversations!.some(old => old.url === row.url && old.state === state));
       const writes = conversationStates.filter((_, i) => found[i] !== wanted[i]).sort((a, b) => +gains(a) - +gains(b));
       const moved = conversationStates.flatMap((state, i) => sectionEntries(note.texts[i]!, state === 'snoozed') ?? []);
@@ -177,9 +180,9 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
         const current = n === 0 ? { hash: note.hash, text: note.texts[i]! } : await vault.checkedSection(item.path, heading, signal);
         if (!current || current.text !== note.texts[i]) throw new ProjectionHold('unavailable');
         await vault.writeSection(item.path, heading, renderSection(current.text,
-          item.conversations.filter(row => row.state === state), state === 'snoozed', moved), current.hash, signal);
+          shown.filter(row => row.state === state), state === 'snoozed', moved), current.hash, signal);
       }
-      return { written: item.conversations, version: writes.length ? null : note.hash, changed: writes.length };
+      return { written: shown, version: writes.length ? null : note.hash, changed: writes.length };
     });
   }
 

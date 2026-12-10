@@ -10,6 +10,8 @@ import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { holdWords } from './domain/hold-words.ts';
 
 const refreshInterval = 5 * 60_000;
+/** Archived conversations shown at a time, newest first. */
+const pageSize = 40;
 const statuses = {
   unsupported: 'Unread status unavailable for this link',
   account_missing: 'Mailbox unavailable',
@@ -29,7 +31,7 @@ const blocked = {
   archived: 'Archived conversations cannot be snoozed.',
   unread: 'Read the unread messages before snoozing this conversation.',
   mail_unavailable: 'The mailbox could not confirm zero unread messages. Refresh email and try again.',
-  full: 'Nothing changed: each list keeps at most 40 conversations.',
+  full: 'Nothing changed: Active is full. Archive a conversation to make room.',
   date_due: 'Choose a return date after today.',
   conflict: 'The change could not be saved. Refresh email and try again.',
   import_waiting: 'GTD has not finished importing the saved conversations. Try again shortly.',
@@ -83,6 +85,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   rpc.current = client;
   const filterGroup = useId();
   const [filter, setFilter] = useState<ConversationFilter>('active');
+  const [older, setOlder] = useState(pageSize);
   const [conversations, setConversations] = useState<z.infer<typeof projectCorrespondence>>();
   const [mail, setMail] = useState<Map<string, MailStatus>>(new Map());
   const [readError, setReadError] = useState(false);
@@ -206,9 +209,11 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
     {!conversations && !readError && !waiting && <p role="status">Loading correspondence…</p>}
     {conversations && selected && <>
       {selected.links.length
-        ? <ConversationRows key={filter} links={selected.links} mail={filter === 'active' ? mail : undefined}
+        ? <ConversationRows key={filter} links={filter === 'archived' ? selected.links.slice(0, older) : selected.links} mail={filter === 'active' ? mail : undefined}
           busy={busy} saving={saving} onChange={filter === 'active' ? change : undefined} />
         : <p className="gtd-empty" role="status">No {filter} conversations.</p>}
+      {filter === 'archived' && selected.links.length > older && <button className="gtd-load-more" type="button"
+        onClick={() => setOlder(shown => shown + pageSize)}>Show older conversations ({selected.links.length - older} more)</button>}
       {!!conversations.snoozed.links.length && <details className="gtd-correspondence-snoozed">
         <summary>Snoozed conversations ({conversations.snoozed.links.length})</summary>
         {snoozedMailIncomplete && <p role="status">Unread status is unavailable for some snoozed conversations. Their return dates still apply.</p>}

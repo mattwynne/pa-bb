@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { After, Given, Then, When } from '@cucumber/cucumber';
+import { After, AfterStep, Given, Then, When } from '@cucumber/cucumber';
 import type { Conversation, ConversationOutcome, ConversationSource, ConversationState } from '../../application/correspondence.ts';
 import { correspondenceSections, renderSection } from '../../core/correspondence.ts';
 import { conversationId } from '../../core/correspondence-tools.ts';
+import { bullet } from '../../domain/conversation-note.ts';
 import { Installation } from '../support/installation.ts';
 import { bodySection, type GtdWorld } from '../support/world.ts';
 
 type ConversationWorld = GtdWorld & {
   installation?: Installation; refused?: string; repeat?: () => unknown; returned?: string[];
   linked?: { url: string; operationId: string }; edited?: string; added?: { state: string; status?: string };
+  /** Each Project's conversations and baseline after the last step, by URL. */
+  seen?: Map<string, { list: Set<string>; baseline: Set<string> }>;
 };
 type Note = { properties: Record<string, unknown>; body: string };
 const states = Object.keys(correspondenceSections) as ConversationState[];
@@ -17,7 +20,11 @@ const url = (title: string) => `https://app.fastmail.com/mail/Inbox/T-${title.to
 /** `active: Quote, Invoice; snoozed: Booking until 2027-01-10` as conversations, in order. */
 const parse = (spec: string): Conversation[] => spec.split(';').filter(part => part.trim()).flatMap(part => {
   const [state, entries] = part.split(':').map(text => text.trim()) as [ConversationState, string];
-  return entries.split(',').map(entry => {
+  // `Old 1..40` is Old 1, Old 2, … Old 40.
+  return entries.split(',').flatMap(entry => {
+    const range = /^(.*) (\d+)\.\.(\d+)$/.exec(entry.trim());
+    return range ? Array.from({ length: +range[3]! - +range[2]! + 1 }, (_, n) => `${range[1]} ${+range[2]! + n}`) : [entry];
+  }).map(entry => {
     const [title, returnDate] = entry.trim().split(' until ');
     return { url: url(title!), title: title!, state, ...(returnDate && { returnDate }) };
   });
@@ -81,7 +88,7 @@ When('I unsnooze {string} in {string}', async function (this: ConversationWorld,
   assert.equal(outcome.state, 'unsnoozed');
 });
 Then('the conversations of {string} are {string}', function (this: GtdWorld, title: string, spec: string) {
-  assert.equal(describe(this.conversations.view(id(this, title))!.conversations), spec);
+  assert.equal(describe(this.conversations.view(id(this, title))!.conversations), describe(parse(spec)));
 });
 Then('the conversations of {string} wait for the import', function (this: GtdWorld, title: string) {
   assert.equal(this.conversations.view(id(this, title)), null);
@@ -289,9 +296,17 @@ When('Inbox Zero links {string} to {string}', async function (this: Conversation
 Then('the panel, the agent and Inbox Zero show {string} for {string}', async function (this: ConversationWorld, spec: string, title: string) {
   const panel = await this.installation!.host.harness.behavior.callRpc('readCorrespondence', projectRef(title)) as Record<string, { links: Conversation[] }>;
   assert.deepEqual(await this.installation!.rpcCall('readCorrespondence', projectRef(title)), panel);
-  assert.equal(describe(states.flatMap(state => panel[state]!.links.map(link => ({ ...link, state })))), spec);
-  const listed = await this.installation!.tool('gtd_list_correspondence', projectRef(title)) as { conversations: { title: string; status: string }[] };
-  assert.equal(describe(listed.conversations.map(row => ({ ...row, state: row.status }))), spec);
+  // Pages and tools show Archived newest first; the spec names each list in GTD's order.
+  const inOrder = <T extends { state: string }>(rows: T[]) => [...rows.filter(row => row.state !== 'archived'),
+    ...rows.filter(row => row.state === 'archived').reverse()];
+  assert.equal(describe(inOrder(states.flatMap(state => panel[state]!.links.map(link => ({ ...link, state }))))), describe(parse(spec)));
+  const listed: { title: string; state: string }[] = [];
+  for (let page: { conversations: { title: string; status: string }[]; version: string; nextOffset: number | null } | undefined;
+    !page || page.nextOffset !== null;) {
+    page = await this.installation!.tool('gtd_list_correspondence', { ...projectRef(title), ...(page && { offset: page.nextOffset, version: page.version }) });
+    listed.push(...page!.conversations.map(row => ({ ...row, state: row.status })));
+  }
+  assert.equal(describe(inOrder(listed)), describe(parse(spec)));
 });
 Then('Inbox Zero\'s check of that link finds it linked', async function (this: ConversationWorld) {
   assert.equal(await this.installation!.rpcCall('inspectReviewCorrespondence', { ...projectRef('Paint the fence'), ...this.linked }), 'linked');
@@ -376,4 +391,104 @@ Then('the conversation import waits with the category {word}, and the panel and 
 When('the Project page refreshes email for {string}', async function (this: ConversationWorld, title: string) {
   const result = await this.installation!.host.harness.behavior.callRpc('refreshCorrespondence', projectRef(title)) as { returned: { title: string }[] };
   this.returned = result.returned.map(row => row.title);
+});
+
+// The note shows the newest archived conversations; GTD keeps them all.
+/** The conversation URLs in each of the note's three sections, however they are written. */
+const noteUrls = (world: GtdWorld, path: string | undefined) => {
+  const note = path && world.vault!.entries.get(path) as Note | undefined;
+  return new Set(note ? states.flatMap(state => bodySection(note.body, correspondenceSections[state]).text
+    .match(/https:\/\/app\.fastmail\.com\/mail\/Inbox\/T-[^\s)>]*/g) ?? []) : []);
+};
+/**
+ * After every step over a vault: GTD lists each conversation once, and a conversation leaves GTD only because a line the
+ * baseline showed is no longer in the note. GTD has no command that removes a conversation.
+ */
+AfterStep({ tags: '@vault' }, function (this: ConversationWorld) {
+  if (!this.vault || !this.conversationCatalog?.imported()) return;
+  const conversations = this.conversationCatalog.store, now = new Map<string, { list: Set<string>; baseline: Set<string> }>();
+  for (const project of this.store.transaction(() => this.store.list())) {
+    const [list, sync] = conversations.transaction(() => [conversations.list(project.id).map(row => row.url), conversations.sync(project.id)] as const);
+    assert.equal(new Set(list).size, list.length, 'GTD lists a conversation twice');
+    const before = this.seen?.get(project.id), note = noteUrls(this, this.pathOf(project.title));
+    for (const gone of [...before?.list ?? []].filter(url => !list.includes(url)))
+      assert.ok(before!.baseline.has(gone) && !note.has(gone), `A conversation left GTD that the note did not drop: ${gone}`);
+    now.set(project.id, { list: new Set(list), baseline: new Set(sync?.baseline.map(row => row.url)) });
+  }
+  this.seen = now;
+});
+Given('{string} also has the archived conversations {string}, and the projection has written them',
+  async function (this: GtdWorld, title: string, spec: string) {
+    const projectId = id(this, title), conversations = store(this);
+    conversations.transaction(() => {
+      const sync = conversations.sync(projectId)!;
+      conversations.save(projectId, [...conversations.list(projectId), ...parse('archived: ' + spec)],
+        { ...sync, revision: sync.revision + 1, pending: true });
+    });
+    await this.settle();
+    this.vaultBefore = this.vault!.snapshot();
+  });
+Given('{string} also has {int} archived conversations with titles of {int} characters, and the projection has written them',
+  async function (this: GtdWorld, title: string, count: number, length: number) {
+    const titles = Array.from({ length: count }, (_, n) => `Long ${n + 1} ${'x'.repeat(length)}`);
+    const projectId = id(this, title), conversations = store(this);
+    conversations.transaction(() => {
+      const sync = conversations.sync(projectId)!;
+      conversations.save(projectId, [...conversations.list(projectId), ...titles.map(title => ({ url: url(title), title, state: 'archived' as const }))],
+        { ...sync, revision: sync.revision + 1, pending: true });
+    });
+    await this.settle();
+  });
+Then('the note for {string} shows only the newest archived conversations that fit in 15,000 characters, fewer than 40',
+  function (this: GtdWorld, title: string) {
+    const archived = this.conversations.view(id(this, title))!.conversations.filter(row => row.state === 'archived');
+    const text = bodySection(entry(this, title).body, correspondenceSections.archived).text.trim();
+    const shown = text.split('\n'), older = archived[archived.length - shown.length - 1]!;
+    assert.ok(shown.length < 40 && text.length <= 15_000 && text.length + bullet(older).length + 1 > 15_000, `${shown.length} lines, ${text.length} characters`);
+    assert.equal(text, archived.slice(-shown.length).map(row => bullet(row)).join('\n'));
+  });
+Then('GTD holds all {int} archived conversations of {string}', function (this: GtdWorld, count: number, title: string) {
+  assert.equal(this.conversations.view(id(this, title))!.conversations.filter(row => row.state === 'archived').length, count);
+});
+When('I add the archived conversation {string} to {string}', function (this: ConversationWorld, conversation: string, title: string) {
+  assert.equal(record(this, () => this.conversations.add({ ...request(this, title, conversation), title: conversation, state: 'archived' })).state, 'applied');
+});
+When('an agent adds {int} archived conversations to {string}', async function (this: ConversationWorld, count: number, title: string) {
+  for (let n = 1; n <= count; n++) {
+    const conversation = `Old ${n}`;
+    this.installation!.mailbox.set(url(conversation), mail('no unread messages'));
+    const added = await this.installation!.tool('gtd_add_correspondence', { ...projectRef(title), url: url(conversation), title: conversation,
+      status: 'archived', operationId: randomUUID() });
+    assert.equal(added.state, 'added', JSON.stringify(added));
+  }
+});
+Then('the panel, Inbox Zero and the agent list all {int} archived conversations of {string}, newest first',
+  async function (this: ConversationWorld, count: number, title: string) {
+    const newest = Array.from({ length: count }, (_, n) => `Old ${count - n}`);
+    const panel = await this.installation!.host.harness.behavior.callRpc('readCorrespondence', projectRef(title)) as Record<string, { links: Conversation[] }>;
+    assert.deepEqual(panel.archived!.links.map(link => link.title), newest);
+    assert.deepEqual(await this.installation!.rpcCall('readCorrespondence', projectRef(title)), panel);
+    const listed: string[] = [];
+    for (let page: { conversations: { title: string }[]; version: string; nextOffset: number | null } | undefined; !page || page.nextOffset !== null;) {
+      page = await this.installation!.tool('gtd_list_correspondence', { ...projectRef(title), status: 'archived',
+        ...(page && { offset: page.nextOffset, version: page.version }) });
+      listed.push(...page!.conversations.map(row => row.title));
+    }
+    assert.deepEqual(listed, newest);
+  });
+Then('Inbox Zero\'s check of {string} in {string} finds it linked', async function (this: ConversationWorld, conversation: string, title: string) {
+  assert.equal(await this.installation!.rpcCall('inspectReviewCorrespondence', { ...projectRef(title), url: url(conversation) }), 'linked');
+});
+Then('the note for {string} shows the archived conversations {string}', function (this: ConversationWorld, title: string, spec: string) {
+  const text = this.installation!.notes.get(`Projects/${title}.md`)!;
+  const section = /## Archived conversations\n\n([\s\S]*?)(?:\n\n|\n?$)/.exec(text)?.[1] ?? '';
+  assert.equal(section, renderSection('', parse('archived: ' + spec), false));
+});
+When('an agent adds the conversation {string} to {string}', async function (this: ConversationWorld, conversation: string, title: string) {
+  this.installation!.mailbox.set(url(conversation), mail('no unread messages'));
+  this.added = await this.installation!.tool('gtd_add_correspondence', { ...projectRef(title), url: url(conversation), title: conversation,
+    operationId: randomUUID() });
+});
+Then('the agent is told {string}', function (this: ConversationWorld, words: string) {
+  assert.ok((this.added as unknown as { nextAction: string }).nextAction.startsWith(words), JSON.stringify(this.added));
 });

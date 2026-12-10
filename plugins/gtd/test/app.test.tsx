@@ -499,3 +499,31 @@ test('while email refreshes in the background the conversation controls stay usa
   await vi.waitFor(() => { release?.(); expect(slot.getByText('Feb 1, 2027')).toBeTruthy(); });
   slot.lifecycle.unmount();
 });
+
+test('a long Archived list shows its newest 40 first and reveals older ones 40 at a time, with no mail lookups', async () => {
+  const gmail = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzS';
+  const archived = Array.from({ length: 90 }, (_, n) => ({ title: `Old ${90 - n}`, url: `${gmail}${90 - n}` }));
+  const links = { active: { links: [] }, archived: { links: archived }, snoozed: { links: [] } };
+  let lookups = 0;
+  const panel = app.navPanels.find(panel => panel.path === woodwork.panel)!;
+  const slot = renderSlot(panel, { subPath: woodwork.subPath ?? '' }, { rpc: {
+    inventoryRevision: async () => null,
+    browseInventory: async () => ({ projects: { source, projects: [project], complete: true, warnings: [] },
+      areas: { source, areas: [{ id: 'Areas/Learning.md', title: 'Learning' }], complete: true, warnings: [] } }),
+    readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
+    readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
+    readThreadLinks: async () => ({}),
+    readCorrespondence: async () => links,
+    refreshCorrespondence: async () => { lookups++; return { correspondence: links, returned: [], snoozedMailIncomplete: false, mail: [] }; },
+  }, sidebarThreads: { status: 'ready', threads: [] } } as never);
+  fireEvent.click(await slot.findByRole('radio', { name: 'Archived' }));
+  const rows = () => slot.getAllByRole('link').filter(link => link.textContent?.startsWith('Old ')).map(link => link.textContent);
+  expect(rows()).toEqual(archived.slice(0, 40).map(row => row.title));
+  fireEvent.click(slot.getByRole('button', { name: 'Show older conversations (50 more)' }));
+  expect(rows()).toHaveLength(80);
+  fireEvent.click(slot.getByRole('button', { name: 'Show older conversations (10 more)' }));
+  expect(rows()).toEqual(archived.map(row => row.title));
+  expect(slot.queryByRole('button', { name: /Show older/ })).toBeNull();
+  expect(lookups).toBe(0);
+  slot.lifecycle.unmount();
+});

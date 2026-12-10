@@ -122,11 +122,14 @@ export class FakeVault implements ProjectVault {
     if (!entry || !('properties' in entry)) return null;
     // Obsidian refuses to read a section exactly when the note has two headings with its name.
     if ((entry.body.match(new RegExp(`^#+ ${heading}[ \\t]*$`, 'gmi')) ?? []).length > 1) throw new ProjectionHold('section_unreadable');
-    return { hash: digest(entry), text: bodySection(entry.body, heading).text };
+    // Nor one over 16,000 characters.
+    const { text } = bodySection(entry.body, heading);
+    if (text.length > 16000) throw new ProjectionHold('section_unreadable');
+    return { hash: digest(entry), text };
   }
   async writeSection(path: string, heading: string, text: string, expectedHash: string) {
     this.reachable();
-    if (this.refuseSections) throw new ProjectionHold('section_refused');
+    if (this.refuseSections || text.length > 16000) throw new ProjectionHold('section_refused');
     if (this.failAfter !== undefined && this.failAfter-- === 0) { this.failAfter = undefined; throw new ProjectionHold('unavailable'); }
     const entry = this.entries.get(path);
     if (!entry || !('properties' in entry) || digest(entry) !== expectedHash) throw new ProjectionHold('save_refused');
