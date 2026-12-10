@@ -102,7 +102,7 @@ const actionEdit = z.strictObject({
   .refine(change => change.status !== undefined || change.complete !== undefined || change.text !== undefined || change.contexts !== undefined,
     'Supply text, contexts or action state.');
 export const editActionInput = actionEdit.safeExtend(actionTarget.shape);
-export const areaActionInput = reference.extend({
+const areaActionInput = reference.extend({
   operationId: z.uuid(),
   change: z.discriminatedUnion('operation', [
     z.object({ operation: z.literal('add'), text: actionText, contexts: actionContexts.optional(), version: noteHash.optional() }).strict(),

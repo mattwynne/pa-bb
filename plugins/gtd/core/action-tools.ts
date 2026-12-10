@@ -119,7 +119,6 @@ export function actionBrowseSurfaces(bb: BbPluginApi, ports: BrowsePorts) {
 
 const messages = {
   unavailable: 'Could not prepare the action change. Check the GTD source and TODO section.',
-  busy: 'The iCloud mirror is still busy. Try again once the current operation finishes.',
   changed: 'The note changed. List its actions again before editing or deleting.',
   missing_action: 'That line does not identify an action. List the actions again.',
   nested_actions: 'Remove or move the actions nested under this one before deleting it.',
