@@ -45,12 +45,12 @@ export default definePluginApp(app => {
   app.contentScripts.register({
     id: 'window-mode',
     mount({ pluginId, signal }) {
-      const stopState = state.start(window, pluginId, signal);
-      const stopHiding = mountHiding(document, {
+      const hiding = mountHiding(document, {
         isSimple: () => state.get() === 'simple',
         subscribe: state.subscribe,
       }, signal);
-      return () => { stopHiding(); stopState(); };
+      const stopState = state.start(window, pluginId, signal, hiding.report);
+      return () => { hiding.stop(); stopState(); };
     },
   });
 });

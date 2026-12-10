@@ -8,3 +8,7 @@ Use `pa_mode_set_device_mode` when the user requests a change for a specific
 device. If multiple devices have the same name, ask which ID to use.
 A saved change is applied the next time that device checks in.
 A BB thread has no associated device or current mode.
+
+Pass `diagnostics: true` to list each window’s latest control report, or use
+`bb pa-mode list-devices --diagnostics`. Check its observation time and applied
+mode. Null means the window has yet to send a report since the plugin loaded.

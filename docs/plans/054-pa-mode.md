@@ -16,7 +16,7 @@ BB's Keyboard settings and command palette offer **PA Mode: switch Simple/Builde
 
 The window remembers a generated device ID and its last applied mode. The registry tracks the device's readable browser and OS label, mode and last seen time. Local and remote changes use the same registry operation, and an open window picks up changes without a reload. The CLI and agent tools list devices and select one by ID or a unique name. Thread sessions have no device association.
 
-The content script uses one selector module and only hides controls after it has recognized the controls expected on that surface. Missing selectors restore all controls owned by the script. Builder, reload and disable also restore those controls. Composer selection must succeed before hiding its project picker.
+The content script uses one selector module and hides each recognized control independently. An unsuccessful check leaves its own control visible. Builder, reload and disable restore the controls owned by the script. Composer selection must succeed before hiding its project picker.
 
 ## Candidate BB SDK requests
 
@@ -40,3 +40,18 @@ and fail-open restoration. A synthetic Git thread exercised branch details,
 Changes, Diff and Terminal. The CLI and a synthetic ACP agent changed the open
 window while BB was running. Keyboard settings showed the rebindable command,
 and disabling the plugin restored the composer controls.
+
+## Follow-up after the live report
+
+The original scanner returned no targets whenever any check failed. On the
+live BB web client, adding one synthetic unknown control beside the project
+picker reproduced the symptom. An environment-control check returned early
+and both recognized pickers became visible. The fixture changed only the
+test browser’s DOM. The triggering check in the owner’s original window was
+not captured by the first version.
+
+The CLI and list tool can now include the latest control report from each
+window. It carries fixed control names, fixed check names, the applied mode
+and the report time. A missing report means the window has yet to report
+since the plugin loaded. The per-control tests cover a pending project
+selection and unrecognized project, environment, branch and diff controls.

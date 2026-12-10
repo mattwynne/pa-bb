@@ -39,3 +39,13 @@ review, set `BB_REVIEW_APP_ROOT` to an installed BB app package and
 `BB_REVIEW_CHROME` to a Chromium executable, then run `npm run review`. It
 starts a disposable BB instance with a synthetic Git project and agent.
 `BB_REVIEW_ARTIFACTS` selects where to save the screenshots.
+
+A failed check leaves its control visible while the other recognized controls
+still hide. The project picker stays visible until the personal selection is
+confirmed. Use `bb pa-mode list-devices --diagnostics` or call
+`pa_mode_list_devices` with `diagnostics: true` to see each window’s latest
+report. It contains fixed control names, fixed failure codes, the window’s
+applied mode, and the observation time. Reports live in memory until BB
+reloads PA Mode. A null report means the window has yet to check in with
+diagnostics. If a control is absent from the screen, it can be absent from
+both report lists.

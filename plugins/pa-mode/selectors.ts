@@ -1,3 +1,5 @@
+import { checkNames, controlNames, type Check, type Control, type HidingReport } from './diagnostics.ts';
+
 // Private DOM in BB 0.50. Keep selectors scoped to the composer and panel chrome.
 export const selectors = {
   composer: '[data-app-composer-role="primary"][data-promptbox-shell]',
@@ -19,7 +21,8 @@ export const selectors = {
   activeTab: 'button[aria-pressed="true"]',
   rightPanelToolbar: '[role="toolbar"][aria-label="Right panel views"]',
   contents: '[data-file-preview-scroll-container]',
-  tabIcon: '[data-icon="Terminal"], [data-icon="ComputerTerminal01"], [data-icon="FileDiff"]',
+  terminalTabIcon: '[data-icon="Terminal"], [data-icon="ComputerTerminal01"]',
+  diffTabIcon: '[data-icon="FileDiff"]',
   panelTab: '[data-tab-pill]',
   panelChrome: '[data-testid="thread-secondary-panel-top-chrome"]',
   diffTabLabel: 'button[aria-label^="Show diff panel"]',
@@ -28,109 +31,150 @@ export const selectors = {
   changesHeading: '[data-info-section] h3',
   changesSection: '[data-info-section]',
   panelLauncher: '[data-testid="new-tab-actions"]',
+  terminalActionAnchor: '[id="file-search-result-start-terminal"], button[title="Start terminal"]',
   terminalAction: 'button[data-panel-new-tab-item][id="file-search-result-start-terminal"]',
 } as const;
 
 export const hiddenAttribute = 'data-pa-mode-hidden';
 
-export function hidingTargets(doc: Document): Set<Element> | null {
-  const targets = new Set<Element>();
-  for (const marker of doc.querySelectorAll(`${selectors.newThread}, ${selectors.routing}`)) {
-    if (!marker.closest(selectors.composer)) return null;
+export function hidingTargets(doc: Document) {
+  const targets = new Map<Element, Control>();
+  const failed = new Set<Check>();
+  const add = (control: Control, elements: Iterable<Element>) => {
+    for (const element of elements) targets.set(element, control);
+  };
+
+  for (const marker of doc.querySelectorAll(selectors.routing)) {
+    if (!marker.closest(selectors.composer)) failed.add('composer_shell_missing');
+    else if (!marker.closest(selectors.composer)?.querySelector(selectors.newThread)) failed.add('footer_missing');
   }
-  for (const composer of doc.querySelectorAll(selectors.composer)) {
-    const footer = composer.querySelector(selectors.newThread);
-    const routing = composer.querySelector(selectors.routing);
-    if (footer || routing) {
-      // A missing footer, changed selector or unsettled project means the user needs the controls.
-      if (!footer || routing?.getAttribute('data-pa-mode-routing') !== 'ready') return null;
-      const project = footer.querySelectorAll(selectors.project);
-      if (project.length !== 1) return null;
-      targets.add(project[0]);
-      const environmentControls = project[0].parentElement;
-      if (!environmentControls) return null;
-      for (const anchor of environmentControls.querySelectorAll(selectors.environmentAnchor)) {
-        if (!anchor.matches(`${selectors.environment}, ${selectors.project}`)) return null;
-      }
-      for (const item of environmentControls.querySelectorAll(selectors.environment)) targets.add(item);
+
+  for (const footer of doc.querySelectorAll(selectors.newThread)) {
+    const composer = footer.closest(selectors.composer);
+    const project = footer.querySelectorAll(selectors.project);
+    if (!composer) failed.add('composer_shell_missing');
+    else if (project.length !== 1) failed.add('project_picker_unrecognized');
+    else if (composer.querySelector(selectors.routing)?.getAttribute('data-pa-mode-routing') !== 'ready') {
+      failed.add('personal_project_pending');
+    } else add('project', project);
+
+    const environment = footer.querySelectorAll(selectors.environment);
+    add('environment', environment);
+    const environmentRow = environment[0]?.parentElement ?? project[0]?.parentElement;
+    for (const anchor of environmentRow?.querySelectorAll(selectors.environmentAnchor) ?? []) {
+      if (!anchor.matches(`${selectors.environment}, ${selectors.project}`)) failed.add('environment_picker_unrecognized');
     }
-    if (composer.querySelector(selectors.branchAnchor) && !composer.querySelector(selectors.branch)) return null;
-    for (const item of composer.querySelectorAll(selectors.branch)) targets.add(item);
   }
+
+  for (const composer of doc.querySelectorAll(selectors.composer)) {
+    for (const icon of composer.querySelectorAll(selectors.branchAnchor)) {
+      if (!icon.closest(selectors.branch)) failed.add('branch_unrecognized');
+    }
+    add('branch', composer.querySelectorAll(selectors.branch));
+  }
+
   for (const context of doc.querySelectorAll(selectors.changesContext)) {
     const toggle = context.querySelector(selectors.changesToggle);
     const body = context.querySelector(selectors.changesBody);
-    if (!toggle && (body || context.querySelector(selectors.changesLabel))) return null;
-    if (toggle) targets.add(toggle);
-    if (body) targets.add(body);
+    if (!toggle && (body || context.querySelector(selectors.changesLabel))) {
+      failed.add('changes_toggle_unrecognized');
+    } else if (toggle) {
+      add('changes', body ? [toggle, body] : [toggle]);
+    }
     for (const action of context.querySelectorAll(selectors.changesAction)) {
-      if (!action.parentElement?.querySelector(selectors.branch)) return null;
-      targets.add(action.parentElement);
+      if (!action.parentElement?.querySelector(selectors.branch)) failed.add('changes_action_unrecognized');
+      else add('branch', [action.parentElement]);
     }
     const row = toggle?.parentElement;
     if (row?.parentElement === context &&
       [...row.children].every(child => targets.has(child)) &&
       [...context.children].every(child => child === row || targets.has(child))) {
-      targets.add(context);
+      add('changes', [context]);
     }
   }
+
   for (const chrome of doc.querySelectorAll(selectors.panelChrome)) {
     const toolbar = chrome.querySelector(selectors.rightPanelToolbar);
-    if (!toolbar) continue;
-    const tabs = new Set<Element>();
-    for (const evidence of toolbar.querySelectorAll(`${selectors.tabIcon}, ${selectors.diffTabLabel}`)) {
-      const tab = evidence.closest(selectors.panelTab);
-      if (!tab) return null;
-      tabs.add(tab);
-      targets.add(tab);
+    if (!toolbar) {
+      failed.add('panel_toolbar_missing');
+      continue;
     }
-    const hideContent = [...tabs].some(tab => tab.querySelector(selectors.activeTab));
+    const codingTabs = [
+      { control: 'diff', evidence: `${selectors.diffTabIcon}, ${selectors.diffTabLabel}`, check: 'diff_tab_unrecognized' },
+      { control: 'terminal', evidence: selectors.terminalTabIcon, check: 'terminal_tab_unrecognized' },
+    ] as const;
+    let activeCodingTab: Control | undefined;
+    for (const { control, evidence, check } of codingTabs) {
+      for (const marker of toolbar.querySelectorAll(evidence)) {
+        const tab = marker.closest(selectors.panelTab);
+        if (!tab) {
+          failed.add(check);
+          continue;
+        }
+        add(control, [tab]);
+        if (tab.querySelector(selectors.activeTab)) activeCodingTab = control;
+      }
+    }
     const infoActive = toolbar.querySelector(selectors.infoTabLabel);
-    if (hideContent || infoActive) {
-      // The active view follows the BB chrome stack.
+    if (activeCodingTab || infoActive) {
       const content = chrome.parentElement?.nextElementSibling;
-      if (!content || content.tagName !== 'DIV') return null;
-      if (hideContent) {
-        targets.add(content);
-      } else {
+      if (!content || content.tagName !== 'DIV') failed.add('panel_content_unrecognized');
+      else if (activeCodingTab) add(activeCodingTab, [content]);
+      else {
         for (const icon of content.querySelectorAll(selectors.gitInfoIcon)) {
           const term = icon.closest('dt');
-          if (!term?.parentElement?.querySelector('dd')) return null;
-          targets.add(term.parentElement);
+          if (!term?.parentElement?.querySelector('dd')) failed.add('git_info_row_unrecognized');
+          else add(icon.matches(selectors.diffTabIcon) ? 'changes' : 'branch', [term.parentElement]);
         }
         for (const heading of content.querySelectorAll(selectors.changesHeading)) {
-          if (heading.textContent?.startsWith('Uncommitted files')) {
-            targets.add(heading.closest(selectors.changesSection)!);
-          }
+          const section = heading.closest(selectors.changesSection);
+          if (section && heading.textContent?.startsWith('Uncommitted files')) add('changes', [section]);
         }
       }
     }
   }
+
   for (const launcher of doc.querySelectorAll(selectors.panelLauncher)) {
-    for (const item of launcher.querySelectorAll(selectors.terminalAction)) {
-      if (!item.parentElement) return null;
-      targets.add(item.parentElement);
+    for (const item of launcher.querySelectorAll(selectors.terminalActionAnchor)) {
+      if (!item.matches(selectors.terminalAction) || !item.parentElement) failed.add('terminal_launcher_unrecognized');
+      else add('terminal', [item.parentElement]);
     }
   }
-  for (const content of doc.querySelectorAll([selectors.terminalBody, selectors.terminalLoading, selectors.diffBody].join(', '))) {
-    targets.add(content.closest(selectors.contents) ?? content);
+  for (const content of doc.querySelectorAll(`${selectors.terminalBody}, ${selectors.terminalLoading}`)) {
+    add('terminal', [content.closest(selectors.contents) ?? content]);
   }
-  return targets;
+  for (const content of doc.querySelectorAll(selectors.diffBody)) {
+    add('diff', [content.closest(selectors.contents) ?? content]);
+  }
+  return { targets, failed };
 }
 
 export function mountHiding(doc: Document, state: {
   isSimple(): boolean;
   subscribe(listener: () => void): () => void;
 }, signal: AbortSignal) {
-  if (signal.aborted) return () => {};
-  let owned = new Set<Element>();
+  if (signal.aborted) return { stop: () => {}, report: (): HidingReport => ({ hidden: [], failed: [] }) };
+  let owned = new Map<Element, Control>();
+  let failures = new Set<Check>();
+  const window = doc.defaultView!;
   function reconcile() {
-    const next = state.isSimple() ? hidingTargets(doc) ?? new Set<Element>() : new Set<Element>();
-    for (const item of owned) if (!next.has(item)) item.removeAttribute(hiddenAttribute);
-    for (const item of next) if (!owned.has(item)) item.setAttribute(hiddenAttribute, '');
-    owned = next;
+    const { targets, failed } = state.isSimple() ? hidingTargets(doc) : { targets: new Map<Element, Control>(), failed: new Set<Check>() };
+    for (const item of owned.keys()) if (!targets.has(item)) item.removeAttribute(hiddenAttribute);
+    for (const item of targets.keys()) if (!owned.has(item)) item.setAttribute(hiddenAttribute, '');
+    owned = targets;
+    failures = failed;
   }
-  const observer = new doc.defaultView!.MutationObserver(records => {
+  function report(): HidingReport {
+    const hidden = new Set<Control>();
+    const failed = new Set(failures);
+    for (const [target, control] of owned) {
+      if (!target.isConnected) continue;
+      if (window.getComputedStyle(target).display === 'none') hidden.add(control);
+      else failed.add('hidden_style_missing');
+    }
+    return { hidden: controlNames.filter(control => hidden.has(control)), failed: checkNames.filter(check => failed.has(check)) };
+  }
+  const observer = new window.MutationObserver(records => {
     if (state.isSimple() && records.some(record => record.type === 'attributes' ||
       [...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1))) reconcile();
   });
@@ -141,18 +185,18 @@ export function mountHiding(doc: Document, state: {
       'aria-label', 'aria-controls', 'aria-pressed', 'data-app-terminal',
       'data-app-composer-role', 'data-promptbox-shell', 'data-icon', 'data-testid', 'id', 'role',
       'data-promptbox-shrinkable-control', 'data-promptbox-icon-only-control',
-      'data-promptbox-hide-branch-compact', 'data-tab-pill', 'data-panel-new-tab-item',
+      'data-promptbox-hide-branch-compact', 'data-tab-pill', 'data-panel-new-tab-item', 'title',
     ],
   });
   const unsubscribe = state.subscribe(reconcile);
   const stop = () => {
     observer.disconnect();
     unsubscribe();
-    for (const item of owned) item.removeAttribute(hiddenAttribute);
+    for (const item of owned.keys()) item.removeAttribute(hiddenAttribute);
     owned.clear();
     signal.removeEventListener('abort', stop);
   };
   signal.addEventListener('abort', stop, { once: true });
   reconcile();
-  return stop;
+  return { stop, report };
 }

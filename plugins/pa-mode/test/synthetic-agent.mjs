@@ -28,9 +28,9 @@ async function setMode(device) {
       clientInfo: { name: 'pa-mode-review', version: '1' } }, 1);
     await receive(1);
     send('notifications/initialized');
-    send('tools/call', { name: 'pa_mode_list_devices', arguments: {} }, 2);
+    send('tools/call', { name: 'pa_mode_list_devices', arguments: { diagnostics: true } }, 2);
     const listing = JSON.parse((await receive(2)).content[0].text);
-    if (!listing.some(item => item.id === device && item.mode === 'builder')) throw new Error('Synthetic device missing');
+    if (!listing.some(item => item.id === device && item.mode === 'builder' && Array.isArray(item.diagnostics?.failed))) throw new Error('Synthetic device missing');
     send('tools/call', { name: 'pa_mode_set_device_mode', arguments: { device, mode: 'simple' } }, 3);
     const change = JSON.parse((await receive(3)).content[0].text);
     if (change.status !== 'saved' || change.device.id !== device) throw new Error('Synthetic change failed');

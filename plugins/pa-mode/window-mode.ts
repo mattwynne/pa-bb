@@ -1,3 +1,4 @@
+import type { HidingReport } from './diagnostics.ts';
 import { deviceLabel, isMode, openPreference, type Mode } from './mode.ts';
 
 export function createWindowMode() {
@@ -20,7 +21,7 @@ export function createWindowMode() {
       return () => { listeners.delete(listener); };
     },
     set: (next: Mode) => setDeviceMode(next),
-    start(win: Window, pluginId: string, signal: AbortSignal) {
+    start(win: Window, pluginId: string, signal: AbortSignal, report: () => HidingReport) {
       if (signal.aborted) return () => {};
       const lifetime = new AbortController();
       const active = AbortSignal.any([signal, lifetime.signal]);
@@ -50,6 +51,7 @@ export function createWindowMode() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               id: preference.id, name, mode: requested ?? preference.get(),
+              diagnostics: report(),
               ...(requested === undefined ? {} : { set: true }),
             }),
             signal: AbortSignal.any([active, AbortSignal.timeout(8_000)]),

@@ -6,8 +6,12 @@ const listTool = 'pa_mode_list_devices';
 const setTool = 'pa_mode_set_device_mode';
 
 export default function activate(bb: BbPluginApi) {
-  const devices = deviceOperations(bb.storage.kv, (stage, category) =>
-    bb.log.warn(`PA Mode ${stage} failed (${category})`));
+  const devices = deviceOperations(
+    bb.storage.kv,
+    (stage, category) => bb.log.warn(`PA Mode ${stage} failed (${category})`),
+    Date.now,
+    check => bb.log.warn(`PA Mode inspect_controls failed (${check})`),
+  );
 
   // Content scripts run in all windows, even with the sidebar closed.
   bb.http.route('POST', '/device', async context => {
@@ -27,7 +31,8 @@ export default function activate(bb: BbPluginApi) {
     commands: {
       'list-devices': cliCommand({
         summary: 'List BB devices with their modes and last seen times',
-        async run() { return { exitCode: 0, stdout: JSON.stringify(await devices.list(), null, 2) }; },
+        options: { diagnostics: { type: 'boolean', description: 'Include the latest control check reported by each device' } },
+        async run({ options }) { return { exitCode: 0, stdout: JSON.stringify(await devices.list(options.diagnostics), null, 2) }; },
       }),
       'set-mode': cliCommand({
         summary: 'Set Simple or Builder for a device ID or unique name',
@@ -47,10 +52,10 @@ export default function activate(bb: BbPluginApi) {
   }));
   bb.agents.registerTool({
     name: listTool,
-    description: 'List BB devices registered with PA Mode, with their mode and last seen. A thread has no current device.',
-    parameters: z.object({}).strict(),
-    execute: async () => ({
-      content: [{ type: 'text', text: JSON.stringify(await devices.list()) }],
+    description: 'List BB devices registered with PA Mode, with their mode and last seen. Request diagnostics to include the latest fixed control names and failed checks for each device. A thread has no current device.',
+    parameters: z.object({ diagnostics: z.boolean().optional() }).strict(),
+    execute: async ({ diagnostics }) => ({
+      content: [{ type: 'text', text: JSON.stringify(await devices.list(diagnostics)) }],
     }),
   });
   bb.agents.registerTool({

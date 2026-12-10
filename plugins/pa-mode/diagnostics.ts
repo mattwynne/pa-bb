@@ -1,0 +1,13 @@
+export const controlNames = ['project', 'environment', 'branch', 'changes', 'diff', 'terminal'] as const;
+export type Control = typeof controlNames[number];
+
+export const checkNames = [
+  'composer_shell_missing', 'footer_missing', 'personal_project_pending',
+  'project_picker_unrecognized', 'environment_picker_unrecognized', 'branch_unrecognized',
+  'changes_toggle_unrecognized', 'changes_action_unrecognized', 'panel_toolbar_missing',
+  'diff_tab_unrecognized', 'terminal_tab_unrecognized', 'panel_content_unrecognized',
+  'git_info_row_unrecognized', 'terminal_launcher_unrecognized', 'hidden_style_missing',
+] as const;
+export type Check = typeof checkNames[number];
+
+export type HidingReport = { hidden: Control[]; failed: Check[] };

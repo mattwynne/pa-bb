@@ -100,3 +100,29 @@ test('read, write and corrupt data failures return a safe diagnostic', async () 
     'PA Mode observe_device failed (invalid_registry)',
   ]);
 });
+
+test('CLI and agent show the same bounded and read-only control report', async () => {
+  const app = host();
+  const input = { id, name, mode: 'simple' };
+  await app.observe(input);
+  const read = async () => JSON.parse((await app.cli('list-devices', '--diagnostics')).stdout!);
+  assert.equal((await read())[0].diagnostics, null);
+
+  const diagnostics = { hidden: ['project', 'branch'], failed: ['environment_picker_unrecognized'] };
+  assert.equal((await app.observe({ ...input, diagnostics })).status, 200);
+  const stored = structuredClone(app.data);
+  const rows = await read();
+  assert.deepEqual(rows, (await app.tool('list_devices', { diagnostics: true })).value);
+  assert.deepEqual(app.data, stored);
+  assert.equal(JSON.parse((await app.cli('list-devices')).stdout!)[0].diagnostics, undefined);
+  const { observedAt, ...report } = rows[0].diagnostics;
+  assert.ok(Date.parse(observedAt) >= Date.parse(rows[0].lastSeen));
+  assert.deepEqual(report, { ...diagnostics, mode: 'simple' });
+  await app.observe({ ...input, diagnostics });
+  assert.deepEqual(app.logs, ['PA Mode inspect_controls failed (environment_picker_unrecognized)']);
+
+  const secret = 'synthetic account content';
+  assert.equal((await app.observe({ ...input, diagnostics: { ...diagnostics, page: secret } })).status, 400);
+  assert.equal((await app.observe({ ...input, diagnostics: { ...diagnostics, failed: [secret] } })).status, 400);
+  assert.ok(!JSON.stringify([await read(), app.logs, [...app.data]]).includes(secret));
+});
