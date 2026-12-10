@@ -100,3 +100,55 @@ test('pending personal selection affects only the project picker', () => {
     expected.filter(id => id !== 'project'));
   dom.window.close();
 });
+
+test('Simple hides existing workspace summaries and permission without selecting a value', () => {
+  const dom = new JSDOM(`
+    <div data-promptbox-shell data-app-composer-role="primary">
+      <div data-follow-up-composer-footer>
+        <div>
+          <div data-option-display title="Project: synthetic" id="project"></div>
+          <span id="machine"><svg data-icon-root data-icon="Laptop"></svg><span>Device</span></span>
+          <button aria-label="New thread in this environment" id="action"></button>
+          <button aria-label="Thread details: synthetic" id="branch"><svg data-icon="GitBranch"></svg></button>
+        </div>
+        <button aria-label="Permission mode" id="permission"><span title="Permission mode: Full">Full</span></button>
+        <button aria-label="Provider, model and reasoning" id="model"></button>
+      </div>
+    </div>
+  `);
+  const doc = dom.window.document;
+  const result = hidingTargets(doc);
+  assert.deepEqual([...result.targets].map(([el, key]) => [el.id, key]).sort(), [
+    ['action', 'environment'], ['branch', 'branch'], ['machine', 'environment'],
+    ['permission', 'permission'], ['project', 'project'],
+  ]);
+  const permission = doc.querySelector('#permission')!;
+  permission.setAttribute('aria-label', 'Unknown');
+  const changed = hidingTargets(doc);
+  assert.ok(!changed.targets.has(permission));
+  assert.ok(changed.targets.has(doc.querySelector('#project')!));
+  assert.deepEqual([...changed.failed], ['permission_picker_unrecognized']);
+  assert.equal(permission.textContent, 'Full');
+  dom.window.close();
+});
+
+test('new-thread permission hides only after Auto is confirmed', () => {
+  const dom = fixture();
+  const doc = dom.window.document;
+  const marker = doc.querySelector('[data-pa-mode-routing]')!;
+  const permission = doc.createElement('button');
+  permission.setAttribute('aria-label', 'Permission mode');
+  doc.querySelector('[data-new-thread-footer]')!.append(permission);
+
+  for (const [state, failure] of [
+    ['waiting', 'permission_auto_pending'],
+    ['unavailable', 'permission_auto_unavailable'],
+    ['ready', null],
+  ] as const) {
+    marker.setAttribute('data-pa-mode-permission', state);
+    const result = hidingTargets(doc);
+    assert.equal(result.targets.has(permission), !failure);
+    assert.deepEqual([...result.failed], failure ? [failure] : []);
+  }
+  dom.window.close();
+});

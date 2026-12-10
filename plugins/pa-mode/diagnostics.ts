@@ -1,4 +1,4 @@
-export const controlNames = ['project', 'environment', 'branch', 'changes', 'diff', 'terminal'] as const;
+export const controlNames = ['project', 'environment', 'branch', 'changes', 'diff', 'terminal', 'permission'] as const;
 export type Control = typeof controlNames[number];
 
 export const checkNames = [
@@ -7,7 +7,15 @@ export const checkNames = [
   'changes_toggle_unrecognized', 'changes_action_unrecognized', 'panel_toolbar_missing',
   'diff_tab_unrecognized', 'terminal_tab_unrecognized', 'panel_content_unrecognized',
   'git_info_row_unrecognized', 'terminal_launcher_unrecognized', 'hidden_style_missing',
+  'permission_picker_unrecognized', 'permission_auto_pending', 'permission_auto_unavailable',
 ] as const;
 export type Check = typeof checkNames[number];
 
-export type HidingReport = { hidden: Control[]; failed: Check[] };
+export const surfaces = ['new_thread', 'existing_thread', 'mixed', 'no_composer'] as const;
+export const visibilityStates = ['visible', 'hidden'] as const;
+export type HidingReport = {
+  hidden: Control[];
+  failed: Check[];
+  surface: typeof surfaces[number];
+  visibility: typeof visibilityStates[number];
+};

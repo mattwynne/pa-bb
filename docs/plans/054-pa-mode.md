@@ -55,3 +55,28 @@ window. It carries fixed control names, fixed check names, the applied mode
 and the report time. A missing report means the window has yet to report
 since the plugin loaded. The per-control tests cover a pending project
 selection and unrecognized project, environment, branch and diff controls.
+
+## Composer permissions and current-screen reports
+
+Simple selects the personal project for a new thread. Once that selection is
+confirmed, it uses the composer API to select Auto when the selected provider
+supports it. The permission picker hides only after Auto is confirmed. When
+Auto is unavailable, the picker stays visible and the report includes
+`permission_auto_unavailable`. Existing-thread composers hide the picker
+with the current permission setting intact.
+
+An existing coding thread can show a project label, machine or environment
+label, checkout chip, or a compact details shortcut in its composer footer.
+Simple hides each recognized control independently, including the action to
+start another thread in the same environment.
+
+An empty report used to say nothing about what screen it described. The latest
+report now includes the composer surface and whether the document is visible.
+A changed report is sent after the visible controls settle, with the regular
+heartbeat as a fallback. It contains no route, title, or page content.
+
+The CLI and agent can forget a device by ID or unique label. BB drops the
+device and its report and rejects later check-ins from that ID. The most recent
+1,000 forgotten IDs are retained. The automated review uses a disposable BB
+registry. When checking the live UI, forget the test window by its exact ID
+after closing it.

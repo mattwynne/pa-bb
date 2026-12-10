@@ -126,3 +126,22 @@ test('CLI and agent show the same bounded and read-only control report', async (
   assert.equal((await app.observe({ ...input, diagnostics: { ...diagnostics, failed: [secret] } })).status, 400);
   assert.ok(!JSON.stringify([await read(), app.logs, [...app.data]]).includes(secret));
 });
+
+test('forget removes the exact device and its report, including after restart and check-in', async () => {
+  const app = host();
+  const simple = { name, mode: 'simple', diagnostics: { hidden: ['permission'], failed: [], surface: 'existing_thread', visibility: 'visible' } };
+  await app.observe({ id, ...simple });
+  await app.observe({ id: other, ...simple });
+  assert.equal((await app.cli('forget-device', name)).exitCode, 2);
+  assert.equal((await app.cli('forget-device', id)).exitCode, 0);
+  assert.equal((await app.observe({ id, ...simple })).status, 410);
+  assert.equal((await app.tool('set_device_mode', { device: id, mode: 'builder' })).value.status, 'unknown_device');
+  const report = (await app.tool('list_devices', { diagnostics: true })).value;
+  assert.deepEqual(report.map((device: { id: string }) => device.id), [other]);
+  assert.deepEqual(report[0].diagnostics.surface, 'existing_thread');
+  assert.equal((await app.tool('forget_device', { device: other })).value.status, 'forgotten');
+  assert.deepEqual((await app.tool('list_devices', { diagnostics: true })).value, []);
+  const restarted = host();
+  for (const [key, val] of app.data) restarted.data.set(key, val);
+  assert.equal((await restarted.observe({ id, ...simple })).status, 410);
+});

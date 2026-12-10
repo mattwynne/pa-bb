@@ -76,6 +76,9 @@ await withPreview(async setup => {
       await page.locator('[data-pa-mode-hidden][data-promptbox-project-control][aria-label="Project: No project"]').waitFor({ state: 'attached' });
       const label = await projectPicker.getAttribute('aria-label');
       assert.match(label, /No project/);
+      await page.locator('[data-pa-mode-permission="unavailable"]').waitFor({ state: 'attached' });
+      await page.locator('[data-new-thread-footer] button[aria-label="Permission mode"]').waitFor();
+
 
       await projectPicker.evaluate(element => element.removeAttribute('data-promptbox-project-control'));
       await projectPicker.waitFor();
@@ -96,6 +99,13 @@ await withPreview(async setup => {
       await builder.waitFor();
       await closeSidebar();
       await page.goto(`${base}/projects/${thread.projectId}/threads/${thread.id}`);
+      const existingPermission = page.locator('[data-follow-up-composer-footer] button[aria-label="Permission mode"]');
+      const existingProject = page.locator('[data-follow-up-composer-footer] [data-option-display][title^="Project: "]');
+      if (width >= 500) {
+        await existingPermission.waitFor();
+        await existingProject.waitFor();
+      }
+      const initialPermission = width >= 500 ? await existingPermission.textContent() : null;
       const branch = page.locator('[data-promptbox-hide-branch-compact]').first();
       if (width >= 500) await branch.waitFor({ state: 'attached' });
       const changes = page.getByRole('button', { name: /Changed files:/ });
@@ -125,6 +135,10 @@ await withPreview(async setup => {
       if (width >= 500) {
         await page.locator('[data-promptbox-hide-branch-compact][data-pa-mode-hidden]').first().waitFor({ state: 'attached' });
       }
+      if (width >= 500) {
+        await existingPermission.waitFor({ state: 'hidden' });
+        await existingProject.waitFor({ state: 'hidden' });
+      }
       await page.locator('[id="thread-prompt-banner-git-toggle"][data-pa-mode-hidden]').waitFor({ state: 'attached' });
       await changes.waitFor({ state: 'hidden' });
       await diff.waitFor({ state: 'hidden' });
@@ -134,6 +148,10 @@ await withPreview(async setup => {
       await cli('pa-mode', 'set-mode', id, 'builder');
       await diff.waitFor();
       await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor();
+      if (width >= 500) {
+        await existingPermission.waitFor();
+        assert.equal(await existingPermission.textContent(), initialPermission);
+      }
       await page.screenshot({ path: join(artifacts, `coding-builder-${width}.png`) });
       console.log(`${width}px: branch, Changes and Diff verified`);
       await page.getByRole('button', { name: /Open new tab/ }).first().click();

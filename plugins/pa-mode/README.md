@@ -49,3 +49,17 @@ applied mode, and the observation time. Reports live in memory until BB
 reloads PA Mode. A null report means the window has yet to check in with
 diagnostics. If a control is absent from the screen, it can be absent from
 both report lists.
+
+In Simple, a new-thread composer selects Auto before hiding the permission
+picker. The picker stays available when the provider cannot use Auto.
+Existing-thread composers hide it with their current selection intact.
+
+The diagnostics include the composer surface and document visibility. A
+report from a screen with no composer can legitimately have empty lists.
+Observation times show when the window last sent the report.
+
+`bb pa-mode forget-device <device>` and `pa_mode_forget_device` remove an
+exact device by ID or unique name. A forgotten window retains its local
+choice and stops reporting to BB. BB retains up to 1,000 forgotten IDs.
+The rendered review uses a disposable registry. Close and forget live
+verification windows using their exact IDs when finished.

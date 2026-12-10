@@ -1,5 +1,5 @@
-import { definePluginApp, useComposer } from '@get-bb/plugin-sdk/app';
-import { useEffect, useSyncExternalStore } from 'react';
+import { definePluginApp, experimental_useProviders, useComposer } from '@get-bb/plugin-sdk/app';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Header, Rail } from './navigation.tsx';
 import { mountHiding } from './selectors.ts';
 import { createWindowMode } from './window-mode.ts';
@@ -13,14 +13,36 @@ export default definePluginApp(app => {
   function PersonalSelection() {
     const composer = useComposer();
     const mode = useSyncExternalStore(state.subscribe, state.get);
-    const projectId = composer.selection?.projectId;
+    const { projectId, providerId, permissionMode } = composer.selection ?? {};
+    const { status, providers } = experimental_useProviders();
+    const provider = providers.find(candidate => candidate.id === providerId);
+    const supportsAuto = provider?.capabilities.permissionModes.includes('auto');
+    const [autoRefused, setAutoRefused] = useState(false);
+
     useEffect(() => {
       if (mode !== 'simple' || !projectId || projectId === personalProject) return;
       void composer.setSelection({ projectId: personalProject }).catch(() => {
-        // Leave the picker visible if BB could not select the personal project.
+        // The visible project picker is the fallback.
       });
     }, [mode, projectId, composer.key]);
-    return mode === 'builder' ? null : <span hidden data-pa-mode-routing={projectId === personalProject ? 'ready' : 'waiting'} />;
+
+    useEffect(() => {
+      setAutoRefused(false);
+      if (mode !== 'simple' || projectId !== personalProject || !supportsAuto || permissionMode === 'auto') return;
+      let current = true;
+      void composer.setSelection({ permissionMode: 'auto' }).then(
+        settled => { if (current && settled.permissionMode !== 'auto') setAutoRefused(true); },
+        () => { if (current) setAutoRefused(true); },
+      );
+      return () => { current = false; };
+    }, [mode, projectId, providerId, supportsAuto, permissionMode, composer.key]);
+
+    const permission = supportsAuto && permissionMode === 'auto' ? 'ready'
+      : status === 'error' || supportsAuto === false || autoRefused ? 'unavailable'
+      : 'waiting';
+    return mode === 'builder' ? null : <span hidden
+      data-pa-mode-routing={projectId === personalProject ? 'ready' : 'waiting'}
+      data-pa-mode-permission={permission} />;
   }
 
   app.composer.customize({
@@ -45,12 +67,14 @@ export default definePluginApp(app => {
   app.contentScripts.register({
     id: 'window-mode',
     mount({ pluginId, signal }) {
+      let onReportChange = () => {};
       const hiding = mountHiding(document, {
         isSimple: () => state.get() === 'simple',
         subscribe: state.subscribe,
-      }, signal);
-      const stopState = state.start(window, pluginId, signal, hiding.report);
-      return () => { hiding.stop(); stopState(); };
+      }, signal, () => onReportChange());
+      const sync = state.start(window, pluginId, signal, hiding.report);
+      onReportChange = sync.refreshReport;
+      return () => { sync.stop(); hiding.stop(); };
     },
   });
 });

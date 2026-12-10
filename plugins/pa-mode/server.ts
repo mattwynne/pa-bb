@@ -1,9 +1,10 @@
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { deviceInput, deviceOperations, setInput } from './devices.ts';
+import { deviceInput, deviceOperations, forgetInput, setInput } from './devices.ts';
 
 const listTool = 'pa_mode_list_devices';
 const setTool = 'pa_mode_set_device_mode';
+const forgetTool = 'pa_mode_forget_device';
 
 export default function activate(bb: BbPluginApi) {
   const devices = deviceOperations(
@@ -19,7 +20,7 @@ export default function activate(bb: BbPluginApi) {
     if (!result.success) return context.json({ error: 'invalid_device' }, 400);
     try {
       const device = await devices.observe(result.data);
-      return context.json({ mode: device.mode });
+      return device ? context.json({ mode: device.mode }) : context.json({ error: 'device_forgotten' }, 410);
     } catch {
       return context.json({ error: 'registry_unavailable' }, 503);
     }
@@ -33,6 +34,17 @@ export default function activate(bb: BbPluginApi) {
         summary: 'List BB devices with their modes and last seen times',
         options: { diagnostics: { type: 'boolean', description: 'Include the latest control check reported by each device' } },
         async run({ options }) { return { exitCode: 0, stdout: JSON.stringify(await devices.list(options.diagnostics), null, 2) }; },
+      }),
+      'forget-device': cliCommand({
+        summary: 'Remove a BB device from the PA Mode registry',
+        positionals: [{ name: 'device', description: 'Device ID or unique name', required: true }],
+        async run({ positionals }) {
+          const parsed = forgetInput.safeParse(positionals);
+          if (!parsed.success) return { exitCode: 2, stderr: 'Usage: bb pa-mode forget-device <device>' };
+          const result = await devices.forget(parsed.data);
+          return result.status === 'forgotten' ? { exitCode: 0, stdout: JSON.stringify(result) }
+            : { exitCode: 2, stderr: result.message };
+        },
       }),
       'set-mode': cliCommand({
         summary: 'Set Simple or Builder for a device ID or unique name',
@@ -70,5 +82,17 @@ export default function activate(bb: BbPluginApi) {
       };
     },
   });
-  bb.agents.configure(() => ({ tools: [listTool, setTool], skills: ['pa-mode'] }));
+  bb.agents.registerTool({
+    name: forgetTool,
+    description: 'Forget an explicitly requested device by ID or unique name. Its registration and current diagnostics are removed.',
+    parameters: forgetInput,
+    execute: async input => {
+      const result = await devices.forget(input);
+      return {
+        isError: result.status !== 'forgotten',
+        content: [{ type: 'text', text: JSON.stringify(result) }],
+      };
+    },
+  });
+  bb.agents.configure(() => ({ tools: [listTool, setTool, forgetTool], skills: ['pa-mode'] }));
 }

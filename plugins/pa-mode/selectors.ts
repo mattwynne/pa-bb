@@ -5,6 +5,15 @@ export const selectors = {
   composer: '[data-app-composer-role="primary"][data-promptbox-shell]',
   newThread: '[data-new-thread-footer]',
   routing: '[data-pa-mode-routing]',
+  followUp: '[data-follow-up-composer-footer]',
+  permission: 'button[aria-label="Permission mode"]',
+  permissionAnchor: 'button:has([title^="Permission mode: "])',
+  projectSummary: '[data-option-display][title^="Project: "]',
+  environmentSummary: '[data-option-display][title^="Environment: "]',
+  environmentAction: 'button[aria-label="New thread in this environment"]',
+  compactDetails: 'button[aria-label^="Thread details: "]',
+  machineSummary: 'span:has(> [data-icon="Laptop"], > [data-icon="ComputerCloud"], > [data-plugin-icon-asset])',
+  unknownMachineSummary: ':scope > span:has(> [data-icon-root])',
   project: 'button[data-promptbox-project-control][aria-label^="Project: "]',
   environmentAnchor: 'button[data-promptbox-shrinkable-control], button[data-promptbox-icon-only-control]',
   branchAnchor: '[data-icon="GitBranch"]',
@@ -66,9 +75,48 @@ export function hidingTargets(doc: Document) {
     }
   }
 
+  for (const footer of doc.querySelectorAll(`${selectors.newThread}, ${selectors.followUp}`)) {
+    const composer = footer.closest(selectors.composer);
+    if (!composer) continue;
+    const permission = footer.querySelectorAll(selectors.permission);
+    const followUp = footer.matches(selectors.followUp);
+    const permissionState = composer.querySelector(selectors.routing)?.getAttribute('data-pa-mode-permission');
+
+    if (!followUp && permissionState === 'unavailable') failed.add('permission_auto_unavailable');
+    else if (!followUp && permissionState !== 'ready' && permission.length) failed.add('permission_auto_pending');
+    else add('permission', permission);
+    for (const anchor of footer.querySelectorAll(selectors.permissionAnchor)) {
+      if (!anchor.matches(selectors.permission)) failed.add('permission_picker_unrecognized');
+    }
+
+    if (!followUp) continue;
+    const projects = footer.querySelectorAll(selectors.projectSummary);
+    const environments = footer.querySelectorAll(selectors.environmentSummary);
+    const actions = footer.querySelectorAll(selectors.environmentAction);
+    add('project', projects);
+    add('environment', actions);
+    for (const environment of environments) {
+      // BB puts a provider icon beside the label in the same wrapper.
+      const wrapper = environment.parentElement;
+      const icon = wrapper?.querySelector(':scope > [data-icon-root], :scope > [role="img"]');
+      add('environment', wrapper && icon && wrapper.children.length === 2 ? [wrapper] : [environment]);
+    }
+    const groups = new Set([...projects, ...actions].map(item => item.parentElement));
+    for (const group of groups) {
+      if (!group) continue;
+      add('environment', group.querySelectorAll(`:scope > ${selectors.machineSummary}`));
+      for (const candidate of group.querySelectorAll(selectors.unknownMachineSummary)) {
+        if (!candidate.matches(selectors.machineSummary)) failed.add('environment_picker_unrecognized');
+      }
+    }
+    for (const detail of footer.querySelectorAll(selectors.compactDetails)) {
+      add(detail.querySelector(selectors.branchAnchor) ? 'branch' : 'environment', [detail]);
+    }
+  }
+
   for (const composer of doc.querySelectorAll(selectors.composer)) {
     for (const icon of composer.querySelectorAll(selectors.branchAnchor)) {
-      if (!icon.closest(selectors.branch)) failed.add('branch_unrecognized');
+      if (!icon.closest(selectors.branch) && !targets.has(icon.closest(selectors.compactDetails)!)) failed.add('branch_unrecognized');
     }
     add('branch', composer.querySelectorAll(selectors.branch));
   }
@@ -152,8 +200,11 @@ export function hidingTargets(doc: Document) {
 export function mountHiding(doc: Document, state: {
   isSimple(): boolean;
   subscribe(listener: () => void): () => void;
-}, signal: AbortSignal) {
-  if (signal.aborted) return { stop: () => {}, report: (): HidingReport => ({ hidden: [], failed: [] }) };
+}, signal: AbortSignal, onReportChange: () => void = () => {}) {
+  if (signal.aborted) return {
+    stop: () => {},
+    report: (): HidingReport => ({ hidden: [], failed: [], surface: 'no_composer', visibility: 'hidden' }),
+  };
   let owned = new Map<Element, Control>();
   let failures = new Set<Check>();
   const window = doc.defaultView!;
@@ -163,25 +214,36 @@ export function mountHiding(doc: Document, state: {
     for (const item of targets.keys()) if (!owned.has(item)) item.setAttribute(hiddenAttribute, '');
     owned = targets;
     failures = failed;
+    onReportChange();
   }
   function report(): HidingReport {
     const hidden = new Set<Control>();
     const failed = new Set(failures);
+    const composers = [...doc.querySelectorAll(selectors.composer)].filter(
+      composer => !composer.closest('[inert]') && composer.getClientRects().length,
+    );
+    const hasNew = composers.some(composer => composer.querySelector(`${selectors.newThread}, ${selectors.routing}`));
+    const hasExisting = composers.some(composer => !composer.querySelector(`${selectors.newThread}, ${selectors.routing}`));
     for (const [target, control] of owned) {
       if (!target.isConnected) continue;
       if (window.getComputedStyle(target).display === 'none') hidden.add(control);
       else failed.add('hidden_style_missing');
     }
-    return { hidden: controlNames.filter(control => hidden.has(control)), failed: checkNames.filter(check => failed.has(check)) };
+    return {
+      hidden: controlNames.filter(control => hidden.has(control)),
+      failed: checkNames.filter(check => failed.has(check)),
+      surface: hasNew ? hasExisting ? 'mixed' : 'new_thread' : hasExisting ? 'existing_thread' : 'no_composer',
+      visibility: doc.visibilityState === 'visible' ? 'visible' : 'hidden',
+    };
   }
   const observer = new window.MutationObserver(records => {
-    if (state.isSimple() && records.some(record => record.type === 'attributes' ||
+    if (records.some(record => record.type === 'attributes' ||
       [...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1))) reconcile();
   });
   observer.observe(doc.body, {
     subtree: true, childList: true, attributes: true,
     attributeFilter: [
-      'data-pa-mode-routing', 'data-new-thread-footer', 'data-promptbox-project-control',
+      'data-pa-mode-routing', 'data-pa-mode-permission', 'data-new-thread-footer', 'data-follow-up-composer-footer', 'inert', 'data-promptbox-project-control',
       'aria-label', 'aria-controls', 'aria-pressed', 'data-app-terminal',
       'data-app-composer-role', 'data-promptbox-shell', 'data-icon', 'data-testid', 'id', 'role',
       'data-promptbox-shrinkable-control', 'data-promptbox-icon-only-control',

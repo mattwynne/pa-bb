@@ -10,5 +10,8 @@ A saved change is applied the next time that device checks in.
 A BB thread has no associated device or current mode.
 
 Pass `diagnostics: true` to list each window’s latest control report, or use
-`bb pa-mode list-devices --diagnostics`. Check its observation time and applied
-mode. Null means the window has yet to send a report since the plugin loaded.
+`bb pa-mode list-devices --diagnostics`. Check its observation time, applied mode, composer surface and visibility. Null means the window has yet to send a report since the plugin loaded.
+
+Use `pa_mode_forget_device` when the user asks to forget a specific device.
+Pass an exact listed ID or unique name. Its diagnostics and remote mode choice
+are removed. Confirm the match if the name is ambiguous.

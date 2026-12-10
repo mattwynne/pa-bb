@@ -22,7 +22,7 @@ export function createWindowMode() {
     },
     set: (next: Mode) => setDeviceMode(next),
     start(win: Window, pluginId: string, signal: AbortSignal, report: () => HidingReport) {
-      if (signal.aborted) return () => {};
+      if (signal.aborted) return { stop: () => {}, refreshReport: () => {} };
       const lifetime = new AbortController();
       const active = AbortSignal.any([signal, lifetime.signal]);
       let storage: Storage | undefined;
@@ -37,11 +37,23 @@ export function createWindowMode() {
       });
       const name = deviceLabel(win.navigator.userAgent);
       let running = false;
+      let forgotten = false;
+      let observationPending = false;
+      let reportTimer: number | undefined;
+      let lastReport: string | undefined;
       let queued: Mode | undefined;
       update(preference.get(), false);
 
-      async function sync() {
-        if (running || active.aborted) return;
+      async function sync(onlyIfChanged = false) {
+        if (active.aborted || forgotten) return;
+        if (running) {
+          if (onlyIfChanged) observationPending = true;
+          return;
+        }
+        const diagnostics = report();
+        const observedMode = queued ?? preference.get();
+        const fingerprint = JSON.stringify([observedMode, diagnostics]);
+        if (onlyIfChanged && queued === undefined && fingerprint === lastReport) return;
         running = true;
         const requested = queued;
         queued = undefined;
@@ -50,16 +62,21 @@ export function createWindowMode() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              id: preference.id, name, mode: requested ?? preference.get(),
-              diagnostics: report(),
+              id: preference.id, name, mode: observedMode, diagnostics,
               ...(requested === undefined ? {} : { set: true }),
             }),
             signal: AbortSignal.any([active, AbortSignal.timeout(8_000)]),
           });
+          if (response.status === 410) {
+            forgotten = true;
+            queued = undefined;
+            return;
+          }
           if (!response.ok) throw new Error();
           const result: unknown = await response.json();
           const confirmed = (result as { mode?: unknown } | null)?.mode;
           if (!isMode(confirmed)) throw new Error();
+          lastReport = fingerprint;
           if (!active.aborted && queued === undefined) {
             preference.save(confirmed);
             update(confirmed, false);
@@ -69,6 +86,8 @@ export function createWindowMode() {
         } finally {
           running = false;
           if (queued !== undefined) void sync();
+          else if (observationPending) refreshReport();
+          observationPending = false;
         }
       }
 
@@ -76,24 +95,36 @@ export function createWindowMode() {
         if (next === preference.get() || active.aborted) return;
         preference.save(next);
         update(next, disconnected);
-        queued = next;
-        void sync();
+        if (!forgotten) {
+          queued = next;
+          void sync();
+        }
       };
+      function refreshReport() {
+        if (reportTimer !== undefined || forgotten || active.aborted) return;
+        reportTimer = win.setTimeout(() => {
+          reportTimer = undefined;
+          void sync(true);
+        }, 150);
+      }
       const retry = () => { void sync(); };
       const timer = win.setInterval(retry, 5_000);
       win.addEventListener('online', retry);
+      win.addEventListener('resize', refreshReport);
       win.document.addEventListener('visibilitychange', retry);
       void sync();
       const stop = () => {
         lifetime.abort();
         win.clearInterval(timer);
+        win.clearTimeout(reportTimer);
         win.removeEventListener('online', retry);
+        win.removeEventListener('resize', refreshReport);
         win.document.removeEventListener('visibilitychange', retry);
         signal.removeEventListener('abort', stop);
         setDeviceMode = () => {};
       };
       signal.addEventListener('abort', stop, { once: true });
-      return stop;
+      return { stop, refreshReport };
     },
   };
 }
