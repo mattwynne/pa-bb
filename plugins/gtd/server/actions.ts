@@ -25,7 +25,7 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
   const threads = late<ThreadStarts>('action thread start');
   const actions = actionOperations<ActionChange | (ActionTarget & UndoCompletion)>({
     view: (target, signal) => production.localActions(target, signal), change: production.changeLocal,
-    imported: kind => !!catalog.scope() && (kind !== 'area' || areaCatalog.imported()), waiting: imports.importWaiting,
+    imported: kind => kind === 'area' ? ready.areas() : !!catalog.scope(), waiting: imports.importWaiting,
     owner: target => target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id,
     hold: id => inStepView.hold(id, 'todo'), convert: projects.convertAction, prefixEmoji: prefixCatalogEmoji,
     nameProject: (action, signal) => nameActionProject(guarded, action, signal),
