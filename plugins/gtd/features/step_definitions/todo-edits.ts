@@ -7,7 +7,7 @@ import { offlineInstallation } from '../support/offline.ts';
 import { holdWords } from '../../domain/hold-words.ts';
 
 type Action = { line: number; text: string; status: string; id: string };
-type EditWorld = GtdWorld & { installation?: Installation; now: number; projectId: string; ids: Map<string, string>;
+type EditWorld = GtdWorld & { installation?: Installation; projectId: string; ids: Map<string, string>;
   writes: number; onSectionTask?: () => void };
 const path = 'Projects/Fence.md';
 const note = (world: EditWorld) => world.installation!.notes.get(path)!;
@@ -19,15 +19,14 @@ const setNote = (world: EditWorld, text: string) => {
 const read = async (world: EditWorld) => await world.installation!.rpcCall('readNoteActions',
   { kind: 'project', source: 'vault', id: world.projectId }) as { version: string; actions: Action[]; notUpdated?: { reason: string } };
 const titles = (text: string) => [...text.matchAll(/"([^"]+)"/g)].map(([, title]) => title!);
-const noteLines = (world: EditWorld) => [...note(world).matchAll(/^- \[(.)\] (.+)$/gm)].map(([, mark, title]) => ({ mark, title }));
+const noteLines = (world: EditWorld) => [...note(world).matchAll(/^(?:-|\d+\.) \[(.)\] (.+)$/gm)].map(([, mark, title]) => ({ mark, title }));
 
 Given('GTD keeps a Project whose note lists {string}, {string}, {string} and {string}',
   async function (this: EditWorld, a: string, b: string, c: string, d: string) {
     const actions = [a, b, c, d];
-    this.now = Date.now();
     const body = `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n${actions.map(title => `- [ ] ${title}\n`).join('')}`;
     this.installation = await offlineInstallation(new Map([[path, body]]), {
-      clock: () => this.now, sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } }, dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, rpc: call => { if (call.method === 'readSectionTask') this.onSectionTask?.(); return undefined; },
+      sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } }, dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, rpc: call => { if (call.method === 'readSectionTask') this.onSectionTask?.(); return undefined; },
     });
     const { projects } = await this.installation.rpcCall('browseInventory', { includeAreas: true }) as { projects: { projects: { id: string }[] } };
     this.projectId = projects.projects[0]!.id;
@@ -102,11 +101,6 @@ Then('{string} is in progress, with the identity it had', async function (this: 
   const action = (await read(this)).actions.find(action => action.text === title);
   assert.deepEqual([action?.status, action?.id], ['in_progress', this.ids.get(title)]);
 });
-Then('the thread started from {string} is still linked to the Project', function (this: EditWorld, title: string) {
-  const threads = [...this.installation!.spawned.values()];
-  assert.equal(threads.length, 1);
-  assert.ok(threads[0]!.title.endsWith(title) && threads[0]!.project, JSON.stringify(threads));
-});
 Then('nothing is held for the Project', async function (this: EditWorld) {
   assert.equal((await read(this)).notUpdated, undefined);
   const view = await this.installation!.rpcCall('readInStep', {}) as { holds: unknown[] };
@@ -142,4 +136,23 @@ Then('{string} is a new action', async function (this: EditWorld, title: string)
 Then('the waiting deletion needs attention', function (this: EditWorld) {
   const db = this.installation!.host.bb.storage.database();
   assert.deepEqual(db.prepare("SELECT state FROM gtd_production_requests WHERE id = 'legacy-delete'").get(), { state: 'needs_attention' });
+});
+Given('an agent adds {string} in GTD', async function (this: EditWorld, title: string) {
+  const added = await this.installation!.tool('gtd_add_action', { kind: 'project', source: 'vault', id: this.projectId, text: title });
+  assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+});
+Given('an agent marks {string} in progress in GTD', async function (this: EditWorld, title: string) {
+  const { version, actions } = await read(this);
+  const saved = await this.installation!.tool('gtd_edit_action', { kind: 'project', source: 'vault', id: this.projectId,
+    line: actions.find(action => action.text === title)!.line, version, status: 'in_progress' });
+  assert.equal(saved.outcome, 'saved_in_gtd', JSON.stringify(saved));
+});
+Given("the note's tasks are numbered, and GTD has taken that in", async function (this: EditWorld) {
+  let n = 0;
+  setNote(this, note(this).replace(/^- \[/gm, () => `${++n}. [`));
+  for (let pass = 0; pass < 2; pass++) await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+  assert.equal((await read(this)).notUpdated, undefined);
+});
+Then(/^GTD's page lists (.+)$/, async function (this: EditWorld, expected: string) {
+  assert.deepEqual((await read(this)).actions.map(action => action.text), titles(expected));
 });

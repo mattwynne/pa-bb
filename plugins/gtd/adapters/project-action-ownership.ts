@@ -19,7 +19,7 @@ import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from 
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
 import { ProjectionHold } from './project-obsidian.ts';
-import { normalizedTodo, observeTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
+import { normalizedTodo, observeTodo, plainTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
 const declaredAreaId = /^area[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
@@ -85,6 +85,9 @@ function reason(error: unknown): HoldReason {
   if (refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
       refusal.message === 'Inspect and resolve the note conflict before retrying.') return 'conflict';
   return 'unavailable';
+}
+function tryRender(base: Registry['baseline'], items: BoundAction[]) {
+  try { return renderTodo(base, items); } catch { return plainTodo(items, base.newline); }
 }
 function bindingOf(row: Registry): Binding {
   const { source, root, projectsFolder, areasFolder, path, fingerprint } = row;
@@ -301,8 +304,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   function view(row: Registry) {
     const items = current(row);
-    const text = hasActionProjection(items, row.baseline.actions)
-      ? renderTodo(row.baseline, items) : row.baseline.text;
+    // Where GTD cannot place its actions in the note's text, the page lists them as GTD would write them anew.
+    const text = !hasActionProjection(items, row.baseline.actions) ? row.baseline.text : tryRender(row.baseline, items);
     return { text, hash: digest([row.generation, row.kind === 'area' || ownsProject(row) ? text : row.baseline.hash, items]) };
   }
   /** The owners whose actions GTD has still to write to their note, by generation. Reads GTD only. */
@@ -339,10 +342,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const target = effect?.values === null ? baseline.actions.find(action => action.id === effect.actionId) : undefined;
       if (request && target) {
         const observed = rows.find(({ value }) => value.title === target.title);
-        // A missing title with a new title could be a rename. A pending deletion never follows an inferred binding to
-        // different text: it needs attention, and the reconcile cannot bind the deleted action to a new line.
-        if (!observed && rows.some(({ value }) => !baseline.actions.some(action => action.title === value.title)))
-          settle(request.id, 'needs_attention');
         const before = observed && observeTodo(baseline.text, baseline.newline).find(({ value }) => value.title === target.title);
         if (observed && !before) throw new Hold('gtd_fault');
         if (observed && before && actionItemSource(baseline.text, before.span) !== actionItemSource(section.text, observed.span)) {

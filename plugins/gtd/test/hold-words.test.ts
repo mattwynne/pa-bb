@@ -45,6 +45,6 @@ test('every TODO hold says that GTD tries again, what the owner does, or that th
   for (const owner of ['project', 'area'] as const) {
     for (const reason of clears) assert.match(holdWords(owner, 'todo', reason), /GTD (?:tries|checks) again [^.]+\.$/, reason);
     for (const reason of waits) assert.match(holdWords(owner, 'todo', reason), /^(?!.*(?:shortly|tries again)).* until .+\.$/, reason);
-    assert.match(holdWords(owner, 'todo', 'gtd_fault'), /GTD's to fix\. GTD is showing the actions as it last read them\.$/);
+    assert.match(holdWords(owner, 'todo', 'gtd_fault'), /GTD's to fix\. GTD shows its own actions and leaves the note alone\.$/);
   }
 });

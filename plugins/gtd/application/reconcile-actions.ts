@@ -10,14 +10,17 @@ export function reconcileActions(
   const added = incoming.filter(action => !beforeByTitle.has(action.title));
   const rename = removed.length === 1 && added.length === 1 && incoming.length === baseline.length && rows.get(removed[0].id)!.present
     && incoming.every((action, index) => sameValues(action === added[0] ? { ...action, title: removed[0].title } : action, baseline[index]));
-  // Where GTD cannot tell which old action became which new line, it does not guess: an old action GTD has changed since the
-  // note showed it is kept, to be written back, and any other is deleted as its line was. The new lines are new actions.
-  const kept = new Set(added.length && !rename ? removed.filter(action => rows.get(action.id)!.present && !sameValues(rows.get(action.id)!, action))
-    .map(({ id }) => id) : []);
+  const addedTitles = new Set(added.map(({ title }) => title));
   if (rename) beforeByTitle.set(added[0].title, removed[0]);
-  else for (const { id } of removed) if (!kept.has(id)) rows.set(id, { ...rows.get(id)!, present: false });
+  else for (const action of removed) {
+    const row = rows.get(action.id)!;
+    // Where GTD cannot tell which old action became which new line, it does not guess. An old action GTD has changed since
+    // the note showed it is kept, to be written back, and is the new line with its words; any other goes as deleted lines do.
+    if (!added.length || sameValues(row, action)) rows.set(row.id, { ...row, present: false });
+    else if (row.present && addedTitles.has(row.title)) beforeByTitle.set(row.title, action);
+  }
 
-  const boundIds = new Set(baseline.filter(({ id }) => !kept.has(id)).map(({ id }) => id));
+  const boundIds = new Set(baseline.map(({ id }) => id));
   const unboundByTitle = new Map<string, Action>();
   for (const row of rows.values()) {
     // Live titles are unique. A baseline binding takes precedence even when
@@ -44,12 +47,11 @@ export function reconcileActions(
       const current = unboundByTitle.get(title);
       const id = current?.id ?? allocate();
       observed.push({ ...action, id });
-      // The match establishes identity. Only a baseline can establish an
-      // observed field or order change for a row GTD already knows.
-      if (!current) {
-        rows.set(id, { ...action, id, present: true, version: 1 });
-        additions.add(id);
-      }
+      // The match establishes identity, and the note's place for an action GTD has not yet written there. Only a
+      // baseline can establish an observed field change for a row GTD already knows.
+      if (current) order.splice(order.indexOf(id), 1);
+      else rows.set(id, { ...action, id, present: true, version: 1 });
+      additions.add(id);
     }
   }
 

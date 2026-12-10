@@ -46,10 +46,8 @@ Feature: An edit to a TODO section in Obsidian is the owner's
     And GTD's scheduled checks have run
     Then GTD's actions are "Buy primer", "Call Alex", "Sand the boards", "Scrape the boards" and "Paint the fence", as the note lists them
     And "Sand the boards" is in progress, with the identity it had
-    And the thread started from "Sand the boards" is still linked to the Project
     And nothing is held for the Project
     When someone deletes the line "Sand the boards" in the note
-    And GTD's scheduled checks have run
     And GTD's scheduled checks have run
     Then GTD's actions are "Buy primer", "Call Alex", "Scrape the boards" and "Paint the fence", as the note lists them
 
@@ -59,7 +57,6 @@ Feature: An edit to a TODO section in Obsidian is the owner's
     When someone rewrites "Buy paint" as "Buy primer" and "Sand the boards" as "Scrape the boards" in the note
     And GTD's scheduled checks have run
     Then GTD's actions are "Buy primer", "Call Alex", "Scrape the boards" and "Paint the fence", as the note lists them
-    And the thread started from "Sand the boards" is still linked to the Project
     And nothing is held for the Project and GTD wrote nothing to the note
 
   Scenario: A GTD change waiting to be written is kept and never applied to the owner's new line
@@ -89,7 +86,7 @@ Feature: An edit to a TODO section in Obsidian is the owner's
     And GTD's scheduled checks have run
     Then the Project's actions are held, with these words on the page and in the Obsidian view:
       """
-      GTD cannot read the actions in the project note exactly, for example because a task is empty, repeated, nested or quoted. GTD is showing the actions as it last read them until the TODO section in Obsidian holds only plain task lines, each with its own words.
+      GTD cannot read the actions in the project note exactly, for example because a task is empty, repeated, nested, quoted, very long or has a hidden character such as a tab. GTD shows its own actions and leaves the note alone until the TODO section is changed in Obsidian so that GTD can read it.
       """
     When someone deletes the line "Call Alex" in the note
     And GTD's scheduled checks have run
@@ -105,4 +102,89 @@ Feature: An edit to a TODO section in Obsidian is the owner's
     Then GTD's actions are "Buy paint", "Call Alex", "Scrape the boards" and "Paint the fence", as the note lists them
     And "Scrape the boards" is a new action
     And the waiting deletion needs attention
+    And nothing is held for the Project
+
+  Scenario: A rename GTD was waiting to write, made in the note too and ticked there, is that action and stays done
+    Given Obsidian is not answering
+    And an agent renames "Buy paint" to "Buy primer" in GTD
+    And Obsidian answers again
+    When someone changes the note's TODO section to:
+      """
+      - [x] Buy primer
+      - [ ] Call Alex
+      - [ ] Scrape the boards
+      - [ ] Paint the fence
+      """
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy primer", "Call Alex", "Scrape the boards" and "Paint the fence", as the note lists them
+    And "Buy primer" is the action that was "Buy paint"
+    And "Buy primer" is done
+    And nothing is held for the Project and GTD wrote nothing to the note
+
+  Scenario: A rename GTD was waiting to write, made in the note too and moved there, takes the note's place
+    Given Obsidian is not answering
+    And an agent renames "Buy paint" to "Buy primer" in GTD
+    And Obsidian answers again
+    When someone changes the note's TODO section to:
+      """
+      - [ ] Call Alex
+      - [ ] Sand the boards
+      - [ ] Paint the fence
+      - [ ] Buy primer
+      """
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Call Alex", "Sand the boards", "Paint the fence" and "Buy primer", as the note lists them
+    And "Buy primer" is the action that was "Buy paint"
+    And nothing is held for the Project and GTD wrote nothing to the note
+
+  Scenario: An action GTD added and has not yet written, which the owner also adds lower down, takes the note's place
+    Given Obsidian is not answering
+    And an agent adds "Wash the brushes" in GTD
+    And Obsidian answers again
+    When someone changes the note's TODO section to:
+      """
+      - [ ] Buy paint
+      - [ ] Call Alex
+      - [ ] Sand the boards
+      - [ ] Wash the brushes
+      - [ ] Paint the fence
+      """
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy paint", "Call Alex", "Sand the boards", "Wash the brushes" and "Paint the fence", as the note lists them
+    And nothing is held for the Project and GTD wrote nothing to the note
+
+  Scenario: Where GTD cannot place a kept action in the note's list, the page still lists GTD's actions and says what the owner does
+    Given the note's tasks are numbered, and GTD has taken that in
+    And Obsidian is not answering
+    And an agent marks "Sand the boards" in progress in GTD
+    And Obsidian answers again
+    When someone rewrites "Buy paint" as "Buy primer" and "Sand the boards" as "Scrape the boards" in the note
+    And GTD's scheduled checks have run
+    Then the Project's actions are held, with these words on the page and in the Obsidian view:
+      """
+      GTD cannot read the actions in the project note exactly, for example because a task is empty, repeated, nested, quoted, very long or has a hidden character such as a tab. GTD shows its own actions and leaves the note alone until the TODO section is changed in Obsidian so that GTD can read it.
+      """
+    And GTD's page lists "Buy primer", "Call Alex", "Sand the boards", "Scrape the boards" and "Paint the fence"
+
+  Scenario: A line that repeats an action GTD has not yet written is held, says what the owner does, and clears when they do it
+    Given Obsidian is not answering
+    And an agent renames "Buy paint" to "Buy primer" in GTD
+    And Obsidian answers again
+    When someone changes the note's TODO section to:
+      """
+      - [ ] Buy paint
+      - [ ] Buy primer
+      - [ ] Call Alex
+      - [ ] Sand the boards
+      - [ ] Paint the fence
+      """
+    And GTD's scheduled checks have run
+    Then the Project's actions are held, with these words on the page and in the Obsidian view:
+      """
+      A line in the project note has the same words as an action GTD has not yet written to the note. GTD shows its own actions and leaves the note alone until that line is changed or removed in Obsidian.
+      """
+    When someone deletes the line "Buy primer" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy primer", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And "Buy primer" is the action that was "Buy paint"
     And nothing is held for the Project

@@ -128,6 +128,16 @@ for (const [name, store] of Object.entries(stores)) {
     assert.notEqual(f.list()[0].id, baseline[0].id);
   });
 
+  test(name + ' never binds a new line to an action GTD renamed and then deleted, even a completed one', t => {
+    const f = fixture(store(t));
+    const baseline = f.seed(todo('A'), todo('B'));
+    f.execute({ kind: 'edit', actionId: baseline[0].id, patch: { title: 'E' } });
+    f.execute({ kind: 'delete', actionId: baseline[0].id });
+    f.execute({ kind: 'reconcile', baseline, actions: [todo('E', 'done'), todo('F')] });
+    assert.deepEqual(f.list().map(({ title }) => title), ['E', 'F']);
+    assert.ok(!f.list().some(({ id }) => id === baseline[0].id));
+  });
+
   test(name + ' reuses the unbound live addition and accepts a completion from the same scan', t => {
     const f = fixture(store(t));
     const baseline = f.seed(todo('A'));

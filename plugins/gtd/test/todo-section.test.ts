@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizedTodo, observeTodo, renderTodo, TodoSectionError } from '../adapters/todo-section.ts';
+import { normalizedTodo, observeTodo, plainTodo, renderTodo, TodoSectionError } from '../adapters/todo-section.ts';
 import { changeActions, openActions } from '../core/actions.ts';
 
 const bind = (text: string) => ({ text, actions: observeTodo(text).map(({ value }, i) => ({ ...value, id: String(i) })) });
@@ -40,9 +40,16 @@ test('the checked renderer produces the legacy span edits in sectioned and order
     assert.equal(renderTodo(base, [{ id: 'new', title: 'Add', status: 'todo', contexts: ['Out'] }, ...base.actions]),
       changeActions(base.text, { operation: 'add', text: 'Add', contexts: ['Out'] }).text);
     assert.throws(() => renderTodo(base, [child, ordered, marked]), { reason: 'nested_actions' });
-    assert.throws(() => renderTodo(base, [ordered, group, child, marked]), TodoSectionError);
-    assert.throws(() => renderTodo(base, [group, child, { ...ordered, title: '%%Hidden%%' }, marked]), TodoSectionError);
+    // GTD's own order or text that does not read back is GTD's fault, not the note's.
+    assert.throws(() => renderTodo(base, [ordered, group, child, marked]), { reason: 'gtd_fault' });
+    assert.throws(() => renderTodo(base, [group, child, { ...ordered, title: '%%Hidden%%' }, marked]), { reason: 'gtd_fault' });
   }
+});
+
+test('the page fallback lists every GTD action as one plain line, even one GTD cannot write', () => {
+  const rows = [{ id: 'a', title: '%%Hidden%%', status: 'todo', contexts: [] }, { id: 'b', title: 'Done', status: 'done', contexts: ['Out'] }] as const;
+  assert.equal(plainTodo(rows, '\r\n').split('\r\n').length, 2);
+  assert.match(plainTodo(rows), /^- \[ \] %%Hidden%%\n- \[x\] Done/);
 });
 
 test('restoration uses proven list boundaries and keeps source markers and indentation', () => {

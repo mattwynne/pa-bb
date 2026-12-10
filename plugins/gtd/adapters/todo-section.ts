@@ -29,6 +29,10 @@ export function observeTodo(text: string, newline = todoNewline(text)) {
   return rows;
 }
 
+/** GTD's actions as plain task lines, for a page where GTD cannot place them in the note's own text. */
+export const plainTodo = (target: readonly BoundAction[], newline: TodoNewline = '\n') => target
+  .map(row => `- [${actionMarkers[row.status]}] ${withActionContexts(row.title, '', [...row.contexts])}`).join(newline);
+
 export function renderTodo(base: TodoBase, target: readonly BoundAction[]) {
   const newline = base.newline ?? todoNewline(base.text);
   const byId = new Map(target.map(row => [row.id, row]));
@@ -37,7 +41,8 @@ export function renderTodo(base: TodoBase, target: readonly BoundAction[]) {
   let bound = base.actions.slice();
   let text = base.text;
   const verify = () => {
-    const rows = observeTodo(text, newline);
+    // The section read before GTD changed it; text GTD wrote that does not read back is GTD's fault.
+    const rows = (() => { try { return observeTodo(text, newline); } catch { throw new TodoSectionError('gtd_fault'); } })();
     if (rows.length !== bound.length || rows.some(({ value }, index) => !sameValues(value, bound[index])))
       throw new TodoSectionError('gtd_fault');
     return rows;

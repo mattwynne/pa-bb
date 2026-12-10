@@ -6,7 +6,7 @@ const notes: Record<HoldOwner, string> = { project: 'the project note', area: 't
 const parts: Record<HoldPart, string> = { note: 'note', todo: 'actions', relationships: 'Relationships table', standard: 'standard',
   conversations: 'conversations', person: 'note' };
 // The second half of each sentence: what clears a hold that waits for the owner, or that GTD tries again by itself.
-const later = 'GTD tries again shortly.', lastRead = 'GTD is showing the actions as it last read them', onChange = 'GTD tries again when the note changes.', stays = 'GTD leaves the note where it is until';
+const later = 'GTD tries again shortly.', ownShown = 'GTD shows its own actions and leaves the note alone', onChange = 'GTD tries again when the note changes.', stays = 'GTD leaves the note where it is until';
 const edited = '{Note} in Obsidian has {a}different {what}. GTD shows its own and leaves the note alone until one of them is changed to match the other.';
 const invalid = '{Note} in Obsidian has {a}{what} GTD cannot keep. GTD shows its own and leaves the note alone until the note is changed.';
 const refused = (verb: string) => `Obsidian did not ${verb} {note}. ${later}`;
@@ -14,11 +14,11 @@ const words: Record<string, string> = {
   standard_edited: edited, conversations_edited: edited, relationships_edited: edited, standard_invalid: invalid, conversations_invalid: invalid,
   section_unreadable: `GTD cannot read the {what} in {note} exactly, for example because it has two headings. ${onChange}`,
   section_refused: `Obsidian could not save the {what} in {note}. ${onChange}`,
-  section: `GTD cannot read the actions in {note} exactly, for example because a task is empty, repeated, nested or quoted. ${lastRead} until the TODO section in Obsidian holds only plain task lines, each with its own words.`,
-  heading_missing: `{Note} in Obsidian has no TODO heading. ${lastRead} until the heading is put back.`,
-  first_task: `Obsidian reads the first action in {note} differently from GTD. ${lastRead} until that task is edited in Obsidian to be one plain task line.`,
-  duplicate_action: `A line in {note} has the same words as an action GTD has not yet written to the note. ${lastRead} until that line is changed or removed in Obsidian.`,
-  gtd_fault: `GTD cannot read the actions in {note} because of a fault in GTD, which is GTD's to fix. ${lastRead}.`,
+  section: `GTD cannot read the actions in {note} exactly, for example because a task is empty, repeated, nested, quoted, very long or has a hidden character such as a tab. ${ownShown} until the TODO section is changed in Obsidian so that GTD can read it.`,
+  heading_missing: `{Note} in Obsidian has no TODO heading. ${ownShown} until the heading is put back.`,
+  first_task: `Obsidian reads the first action in {note} differently from GTD. ${ownShown} until that task is edited in Obsidian to be one plain task line.`,
+  duplicate_action: `A line in {note} has the same words as an action GTD has not yet written to the note. ${ownShown} until that line is changed or removed in Obsidian.`,
+  gtd_fault: `GTD cannot read the actions in {note} because of a fault in GTD, which is GTD's to fix. ${ownShown}.`,
   different_id: '{Note} in Obsidian names another person\'s ID. GTD leaves it alone until that ID is removed from the note.',
   duplicate_note: 'Two People notes in Obsidian name this person. GTD follows neither until one of them is changed.',
   duplicate_id: 'Two notes in Obsidian have this ID. GTD leaves both alone until one of them is removed or its ID changed.',

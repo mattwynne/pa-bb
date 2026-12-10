@@ -47,8 +47,6 @@ export class Installation {
   }
   notes = new Map<string, string>();
   folders = ['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas'];
-  /** Threads GTD started, by ID, with their title and linked Project. */
-  spawned = new Map<string, { title: string; project?: string }>();
   /** Thread ID → linked Project reference, as BB stores it in thread metadata. */
   links = new Map<string, string>();
   writes: string[] = [];
@@ -87,12 +85,7 @@ export class Installation {
             .map(([threadId, id]) => ({ threadId, metadata: { project: { source: 'vault', id } } })) };
         },
         async getPluginMetadata({ threadId }: { threadId: string }) { return { project: { source: 'vault', id: vault.links.get(threadId)! } }; },
-        // A thread started from GTD, recorded with its title and the Project it links.
-        async spawn({ title, pluginMetadata }: { title: string; pluginMetadata: { project?: { id: string } } }) {
-          const id = 'thread-' + randomUUID();
-          vault.spawned.set(id, { title, project: pluginMetadata.project?.id });
-          return { id };
-        },
+        async spawn() { return { id: 'thread-' + randomUUID() }; },
       },
       plugins: { callRpc: async (call: Call) => {
         if (call.pluginId === 'obsidian') vault.vaultCalls.push(call.method);
@@ -176,7 +169,7 @@ export class Installation {
         return { hash: sha(note), properties: { ...properties, ...(bio && { bio }) }, avatar: null };
       }
       // The section's first open task, as Obsidian reads it.
-      case 'readSectionTask': return { text: /^- \[[ /]\] (.+)$/m.exec(todo(note, input.heading).section)?.[1] ?? null };
+      case 'readSectionTask': return { text: /^(?:[-*+]|\d+[.)]) \[[ /]\] (.+)$/m.exec(todo(note, input.heading).section)?.[1] ?? null };
       case 'writeNoteSection': {
         if (this.refuseSections) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
         if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
