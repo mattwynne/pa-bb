@@ -146,4 +146,14 @@ export function projectOperations(ports: ProjectPorts) {
     },
   };
 }
-export type ProjectOperations = ReturnType<typeof projectOperations>;
+
+/** Each user operation on an Area that GTD's Project front doors offer: an Area keeps its ID, Projects and links through a rename. */
+export const areaOperations = ({ areaCommands, area, areasReady, blocked, writes, newId }: ProjectPorts) => ({
+  async rename(input: Ref & { newFilename: string; requestId?: string }, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!areasReady()) return blocked();
+    const found = area(input);
+    return !found ? { state: 'not_found' as const } : writes.withWrite(async () =>
+      areaCommands.rename({ requestId: input.requestId ?? newId(), id: found.area.id, title: input.newFilename.slice(0, -3) }));
+  },
+});

@@ -1,4 +1,4 @@
-import { projectOperations, type ProjectChange } from '../application/project-operations.ts';
+import { areaOperations, projectOperations, type ProjectChange, type ProjectPorts } from '../application/project-operations.ts';
 import { randomUUID } from 'node:crypto';
 import { noteOperationId } from '../core/operation-id.ts';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from '../core/project-emoji.ts';
@@ -8,14 +8,13 @@ import { scopeFor } from '../adapters/settings.ts';
 import { archiveConversations, areaTargets, browseInput, changeInput, changeNames, childAreas, deferToolInput, noteTitle,
   pacificCalendar, safeChangeError } from '../core/project-changes.ts';
 import { createLocalProjectInput, createProjectNoteInput, reference } from '../contract.ts';
-import { areaListInput, areaPageSchema } from '../core/model.ts';
-import { GtdError, listInput, pageSchema, safeError } from '../core/model.ts';
+import { areaListInput, areaPageSchema, listInput, pageSchema, safeError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
-import { answerTool, plainText, safeRefusal, toolText, type Handlers } from './answers.ts';
+import { answerTool, plainText, safeRefusal, type Handlers } from './answers.ts';
 
 export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, writes, diagnose, catalog, areaCatalog, listings, ready, localArea, projects, areaCmds, configured, invalidate, schedule, imports, projectList, areas, dependencies, reactivationClock } = gtd;
-  const operations = projectOperations({ catalog, projects, areaCommands: areaCmds, area: localArea, areasReady: ready.areas, noteTitle, writes,
+  const ports: ProjectPorts = { catalog, projects, areaCommands: areaCmds, area: localArea, areasReady: ready.areas, noteTitle, writes,
     async childAreas() {
       const { vaultId, root, areasFolder } = scopeFor((await configured('areasFolder')).config);
       return childAreas(path => listings.hasNote(vaultId, [root, areasFolder].filter(Boolean).join('/'), path), areaCatalog.listed());
@@ -23,23 +22,19 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     blocked: imports.blockedUntilImport, waiting: () => imports.importWaiting().message, invalidate, newId: randomUUID,
     emoji: { leading: leadingEmoji, choose: async (title, signal) => parseProjectEmoji(await (dependencies?.chooseEmoji ?? chooseProjectEmoji)(title, signal)) },
     archiveThreads: (source, ids, signal, keep) => archiveConversations(guarded, source, ids, signal, keep),
-    warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code) });
-  const listAreas = async (input: z.infer<typeof areaListInput>, signal: AbortSignal, owner: string) => {
-    try {
-      const result = areaPageSchema.parse(await areas.list(input, signal, owner));
-      if (result.coverage === 'partial') diagnose('areas', 'partial');
-      return result;
-    } catch (error) { const safe = safeError(error, signal); diagnose('areas', safe.code); throw safe; }
-  };
-  const list = async (input: z.infer<typeof listInput>, signal: AbortSignal, owner: string) => {
-    try {
-      const result = pageSchema.parse(await projectList.list(input, signal, owner));
-      if (result.coverage === 'partial') diagnose('list', 'partial');
-      return result;
-    } catch (error) { const safe = safeError(error, signal); diagnose('list', safe.code); throw safe; }
-  };
+    warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code) };
+  const operations = projectOperations(ports), areaOps = areaOperations(ports);
+  /** A bounded inventory read, with a diagnostic for a partial page or a failure. */
+  const listing = <I, S extends z.ZodType<{ coverage: string }>>(stage: 'list' | 'areas', schema: S, read: (input: I, signal: AbortSignal, owner: string) => Promise<unknown>) =>
+    async (input: I, signal: AbortSignal, owner: string): Promise<z.output<S>> => {
+      try {
+        const result = schema.parse(await read(input, signal, owner));
+        if (result.coverage === 'partial') diagnose(stage, 'partial');
+        return result;
+      } catch (error) { const safe = safeError(error, signal); diagnose(stage, safe.code); throw safe; }
+    };
+  const listAreas = listing('areas', areaPageSchema, areas.list.bind(areas)), list = listing('list', pageSchema, projectList.list.bind(projectList));
   const browseAreaTargets = areaTargets(() => settings.get(), listings);
-  const requestId = (id?: string) => id ?? randomUUID();
   let reactivation: Promise<void> | undefined;
   let localReactivationDay: string | undefined;
   const tickReactivation = (startup = false) => {
@@ -60,19 +55,10 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
       .finally(() => { reactivation = undefined; });
     return reactivation;
   };
-  function changeTool<T>(name: string, parameters: z.ZodType<T>, description: string, action: (input:T,signal:AbortSignal)=>Promise<unknown>) {
-    guarded.agents.registerTool({name, parameters, description, async execute(input,context){
-      try {
-        if (writes.closing() || context.signal.aborted) throw new GtdError('cancelled');
-        const result = await action(input,context.signal);
-        return {content:[{type:'text' as const,text:JSON.stringify(result)}]};
-      }
-      catch(error){guarded.log.warn('GTD project_change not_confirmed');return {isError:true,content:[{type:'text' as const,text:safeChangeError(error)}]};}
-    }});
-  }
-  changeTool(changeNames[0],browseInput,'Browse the selected Areas folder one level at a time. Pass an exact returned folder path to discover nested Area note targets. Distinguish identical names by full path. Read only.',browseAreaTargets);
   /** A change tool's refusal: its log line and the words for what failed. */
   const changeRefusal = (line: string) => (error: unknown) => { guarded.log.warn(line); return plainText(safeChangeError(error)); };
+  answerTool(guarded, { name: changeNames[0], parameters: browseInput, description: 'Browse the selected Areas folder one level at a time. Pass an exact returned folder path to discover nested Area note targets. Distinguish identical names by full path. Read only.' },
+    (input, context) => { writes.admit(context.signal); return browseAreaTargets(input); }, changeRefusal('GTD project_change not_confirmed'));
   answerTool(guarded, { name: changeNames[1], parameters: deferToolInput, description: 'Explicitly defer one project to a local calendar date (YYYY-MM-DD). Use the stable ID and source, and reuse any supplied requestId for the same save. This saves the date in GTD.' },
     async (input, context) => {
       const result = await operations.defer(input, context.signal);
@@ -93,43 +79,24 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     newFilename: z.string().min(4).max(243).endsWith('.md').describe('New Markdown filename including .md, for the Area\'s new name.'),
     requestId: z.string().uuid().optional().describe('Keep the same UUID when retrying the same rename.'),
   }).strict();
-  guarded.agents.registerTool({
-    name: 'gtd_rename_area', parameters: renameAreaInput,
-    description: 'Rename one explicitly requested top-level Area in GTD. Use the exact source and Area ID from gtd_list_areas and the new Markdown filename. The Area keeps its ID, Projects, Actions and linked threads; Obsidian catches up with its note and folder.',
-    async execute(input, context) {
-      try {
-        context.signal.throwIfAborted();
-        if (!ready.areas()) return { content: [toolText(imports.blockedUntilImport())] };
-        const area = localArea(input);
-        const outcome = !area ? { state: 'not_found' as const }
-          : await writes.withWrite(async () => areaCmds.rename({ requestId: requestId(input.requestId), id: area.area.id, title: input.newFilename.slice(0, -3) }));
-        return { content: [toolText(outcome)] };
-      } catch {
-        guarded.log.warn('GTD area_rename write_boundary refused');
-        return { isError: true, content: [{ type: 'text', text: 'The Area rename was not confirmed. List Areas before trying again with the same request ID.' }] };
-      }
-    },
-  });
-  guarded.agents.registerTool({
-    name: 'gtd_create_project_in_area',
+  answerTool(guarded, { name: 'gtd_rename_area', parameters: renameAreaInput,
+    description: 'Rename one explicitly requested top-level Area in GTD. Use the exact source and Area ID from gtd_list_areas and the new Markdown filename. The Area keeps its ID, Projects, Actions and linked threads; Obsidian catches up with its note and folder.' },
+    (input, context) => areaOps.rename(input, context.signal), () => {
+      guarded.log.warn('GTD area_rename write_boundary refused');
+      return plainText('The Area rename was not confirmed. List Areas before trying again with the same request ID.');
+    });
+  /** The create tools answer the operation ID they used, generating one when the caller gives none. */
+  const created = async (operationId: string | undefined, create: (operationId: string) => Promise<object>) => {
+    operationId ??= noteOperationId();
+    return { ...await create(operationId), operationId };
+  };
+  answerTool(guarded, { name: 'gtd_create_project_in_area',
     parameters: createLocalProjectInput.omit({ areaId: true }).extend({ id: reference.shape.id, operationId: z.uuidv7().optional() }),
-    description: 'On request, create a project with the given name in one exact Area from GTD inventory. Use the Area source and ID. If local delivery is uncertain, check the same operation before trying again.',
-    async execute(input, context) {
-      const operationId = input.operationId ?? noteOperationId();
-      const result = await operations.create({ ...input, areaId: input.id, operationId }, context.signal);
-      return { content: [toolText({ ...result, operationId })] };
-    },
-  });
-  guarded.agents.registerTool({
-    name: 'gtd_create_project',
-    parameters: createLocalProjectInput.omit({ areaId: true }).extend({ operationId: z.uuidv7().optional() }),
-    description: 'On request, create an active unassigned Project in the local GTD catalog. Use the exact source from gtd_list_projects. Retain the operation ID for an identical retry. The Project is ready for tasks in GTD.',
-    async execute(input, context) {
-      const operationId = input.operationId ?? noteOperationId();
-      const result = await operations.create({ ...input, operationId }, context.signal);
-      return { content: [toolText({ ...result, operationId })] };
-    },
-  });
+    description: 'On request, create a project with the given name in one exact Area from GTD inventory. Use the Area source and ID. If local delivery is uncertain, check the same operation before trying again.' },
+    (input, context) => created(input.operationId, operationId => operations.create({ ...input, areaId: input.id, operationId }, context.signal)));
+  answerTool(guarded, { name: 'gtd_create_project', parameters: createLocalProjectInput.omit({ areaId: true }).extend({ operationId: z.uuidv7().optional() }),
+    description: 'On request, create an active unassigned Project in the local GTD catalog. Use the exact source from gtd_list_projects. Retain the operation ID for an identical retry. The Project is ready for tasks in GTD.' },
+    (input, context) => created(input.operationId, operationId => operations.create({ ...input, operationId }, context.signal)));
   answerTool(guarded, {
     name: 'gtd_create_project_note', parameters: createProjectNoteInput,
     description: 'When requested, create a GTD project landing note via Obsidian and automatically prefix its title with an emoji after a confirmed save. Supply the configured vault source, proposed project path, initial Markdown and fresh save UUID. Return the final project ID. Inspect the save or move receipt after uncertainty.' },
