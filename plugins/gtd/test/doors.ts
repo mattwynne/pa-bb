@@ -1,0 +1,136 @@
+// Calls GTD's registered front doors in the fake host and returns each answer as the caller sees it, for tests that pin
+// every answer a door can give: its value, its refusal words and the log lines it wrote.
+import { randomUUID } from 'node:crypto';
+import { Installation } from '../features/support/installation.ts';
+
+export const source = 'vault';
+type Ref = { source: string; id: string };
+/** A BB thread as the synthetic host lists it, with GTD's links in its plugin metadata. */
+export type Thread = {
+  id: string; status?: 'active' | 'idle'; parentThreadId?: string; lifecycleOwnerThreadId?: string; sourceThreadId?: string;
+  visibility?: 'visible' | 'hidden'; archived?: boolean; project?: Ref | Record<string, unknown>; area?: Ref | Record<string, unknown>;
+};
+
+/** A synthetic BB thread host: it lists, links, archives (with everything under a thread, as BB does) and spawns threads. */
+export class ThreadHost {
+  threads = new Map<string, Thread>();
+  /** The next archive call throws. */
+  failArchive = false;
+  /** Link writes throw. */
+  failLink = false;
+  /** Spawning throws. */
+  failSpawn = false;
+  archiveCalls: string[] = [];
+  spawned: { title: string; pluginMetadata: Record<string, unknown> }[] = [];
+  add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
+  /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */
+  tree(id: string): string[] {
+    const under = [...this.threads.values()].filter(t => t.parentThreadId === id || t.lifecycleOwnerThreadId === id
+      || t.visibility === 'hidden' && t.sourceThreadId === id);
+    return [id, ...under.flatMap(t => this.tree(t.id))];
+  }
+  archived() { return [...this.threads.values()].filter(t => t.archived).map(t => t.id).sort(); }
+  sdk() {
+    const host = this;
+    const metadata = (t: Thread) => ({ ...(t.project && { project: t.project }), ...(t.area && { area: t.area }) });
+    return {
+      projects: { list: async () => [{ id: 'personal', kind: 'personal' }] },
+      threads: {
+        async list({ archived = false, offset = 0 }: { archived?: boolean; offset?: number } = {}) {
+          return [...host.threads.values()].filter(t => !!t.archived === archived).slice(offset, offset + 100).map(t => ({
+            id: t.id, status: t.status ?? 'idle', parentThreadId: t.parentThreadId ?? null, lifecycleOwnerThreadId: t.lifecycleOwnerThreadId ?? null,
+            sourceThreadId: t.sourceThreadId ?? null, visibility: t.visibility ?? 'visible', archivedAt: t.archived ? 1 : null }));
+        },
+        async experimental_listPluginMetadata({ threadIds }: { threadIds: string[] }) {
+          return { threads: threadIds.flatMap(id => {
+            const t = host.threads.get(id);
+            return t && (t.project || t.area) ? [{ threadId: id, metadata: metadata(t) }] : [];
+          }) };
+        },
+        async getPluginMetadata({ threadId }: { threadId: string }) {
+          const t = host.threads.get(threadId);
+          return t ? metadata(t) : {};
+        },
+        async updatePluginMetadata({ threadId, set = {}, remove = [] }: { threadId: string; set?: Record<string, Ref>; remove?: string[] }) {
+          if (host.failLink) throw new Error('PRIVATE_LINK_SENTINEL');
+          const t = host.threads.get(threadId) ?? { id: threadId };
+          for (const key of remove) delete (t as Record<string, unknown>)[key];
+          Object.assign(t, set);
+          host.threads.set(threadId, t);
+          return metadata(t);
+        },
+        async archive({ threadId }: { threadId: string }) {
+          host.archiveCalls.push(threadId);
+          if (host.failArchive) throw new Error('PRIVATE_ARCHIVE_SENTINEL');
+          const archivedThreadIds = host.tree(threadId).filter(id => !host.threads.get(id)!.archived);
+          for (const id of archivedThreadIds) host.threads.get(id)!.archived = true;
+          return { ok: true, archivedThreadIds };
+        },
+        async get({ threadId }: { threadId: string }) {
+          const t = host.threads.get(threadId);
+          return { id: threadId, archivedAt: t?.archived ? 1 : null, deletedAt: null, visibility: t?.visibility ?? 'visible',
+            parentThreadId: t?.parentThreadId ?? null, lifecycleOwnerThreadId: t?.lifecycleOwnerThreadId ?? null,
+            sourceThreadId: t?.sourceThreadId ?? null, originKind: null, originPluginId: null };
+        },
+        async spawn(input: { title: string; pluginMetadata: Record<string, unknown> }) {
+          if (host.failSpawn) throw new Error('PRIVATE_SPAWN_SENTINEL');
+          host.spawned.push({ title: input.title, pluginMetadata: input.pluginMetadata });
+          const id = 'thread-' + randomUUID();
+          host.add({ id, ...input.pluginMetadata as Partial<Thread> });
+          return { id };
+        },
+        events: { list: async () => [] },
+      },
+    };
+  }
+}
+
+/** One installation with front doors that answer as the caller sees them. */
+export class Doors {
+  constructor(readonly installation: Installation, readonly threads: ThreadHost) {}
+  private logged = 0;
+  /** An RPC method's answer, or `{ thrown }` with the message the caller receives. */
+  async rpc(method: string, input: unknown, signal?: AbortSignal): Promise<any> {
+    try { return await this.installation.host.harness.behavior.callRpc(method, input, signal ? { signal } : {}); }
+    catch (error) { return { thrown: (error as Error).message }; }
+  }
+  /** A tool's answer: its JSON value, or its words when it answers text; `isError` when it refused. */
+  async tool(name: string, input: unknown, threadId = 'thr_caller', signal?: AbortSignal): Promise<any> {
+    try {
+      const result = await this.installation.host.harness.behavior.callAgentTool(name, input, { threadId, ...(signal && { signal }) });
+      if (typeof result === 'string') return { text: result };
+      const text = (result.content[0] as { text: string }).text;
+      let value: unknown = text;
+      try { value = JSON.parse(text); } catch { /* words */ }
+      return result.isError ? { isError: true, answer: value } : value;
+    } catch (error) { return { thrown: (error as Error).message }; }
+  }
+  /** GTD has suggested this target for the thread, as its classifier records it. */
+  suggest(threadId: string, target: { kind: 'project' | 'area' } & Ref) {
+    this.installation.host.bb.storage.database().prepare('INSERT OR REPLACE INTO thread_suggestions (thread_id, attempted, target) VALUES (?, 2, ?)')
+      .run(threadId, JSON.stringify(target));
+  }
+  /** The log lines written since the last call. */
+  logs() {
+    const entries = this.installation.host.harness.inspection.logEntries;
+    const lines = entries.slice(this.logged).map(entry => `${entry.level} ${entry.message}`);
+    this.logged = entries.length;
+    return lines;
+  }
+  dispose() { return this.installation.host.harness.lifecycle.dispose(); }
+}
+
+/** An installation over a synthetic vault and thread host. `imported` runs the one-time import first. */
+export async function doors(setup: (installation: Installation) => void = () => {}, options: ConstructorParameters<typeof Installation>[0] = {},
+  imported = true) {
+  const threads = new ThreadHost();
+  const installation = new Installation({ ...options, sdk: { ...threads.sdk(), ...options.sdk } });
+  setup(installation);
+  if (imported) await installation.imported(); else await installation.ready;
+  const result = new Doors(installation, threads);
+  result.logs();
+  return result;
+}
+
+/** An aborted signal. */
+export const aborted = () => { const controller = new AbortController(); controller.abort(); return controller.signal; };
