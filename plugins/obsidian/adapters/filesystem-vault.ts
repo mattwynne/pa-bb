@@ -325,7 +325,66 @@ export class FilesystemVault {
       throw new VaultError('conflict', 'The canonical note and BB copy differ without a confirmed predecessor relationship. Inspect the preserved copies in the vault directory.');
     const incoming = remote[0].observation;
     const matchingSave = confirmed && saves.find(entry => entry.sequence < confirmed.sequence && entry.row.hash === incoming.hash);
-    return { canonical, copies, logical, incoming, logicalSaveAt: confirmed?.row.at, incomingSaveAt: matchingSave?.row.at };
+    return { canonical, copies, logical, incoming, logicalSaveAt: confirmed?.row.at, incomingSaveAt: matchingSave?.row.at, receipts, confirmed };
+  }
+
+  // An incoming copy that is exactly one of our own earlier saves is an echo
+  // when the logical version descends from it through an unbroken chain of
+  // our own later saves: it already holds everything in that copy. Returns
+  // the earlier save's operation ID, or null when any link is unproven.
+  private echo({ copies, incoming, receipts, confirmed }: Awaited<ReturnType<FilesystemVault['conflict']>> & {}) {
+    if (!confirmed || confirmed.row.kind !== 'save') return null;
+    const newest = confirmed.row;
+    const ordered = [...receipts].sort((a, b) => b.sequence - a.sequence);
+    // A later applied or unsettled operation means the logical copy is not our latest version.
+    if (ordered.some(({ sequence, row }) => sequence > confirmed.sequence && row.outcome !== 'not_saved')) return null;
+    const chain: Save[] = [];
+    let expected: string | null | undefined;
+    for (const { sequence, row } of ordered) {
+      if (sequence > confirmed.sequence || row.outcome === 'not_saved') continue;
+      if (expected !== undefined && row.hash !== expected) return null;
+      // keep_local republishes the text of the save before it.
+      if (chain.length && row.kind === 'resolution' && row.choice === 'keep_local' && row.outcome === 'saved_locally_pending_sync') {
+        expected = row.hash;
+        continue;
+      }
+      if (row.kind !== 'save' || row.outcome !== 'saved_locally_pending_sync' || row.physicalPath || !identity(row.root, newest.root)) return null;
+      chain.push(row);
+      if (row.hash === incoming.hash) break;
+      expected = row.previousHash;
+    }
+    const origin = chain.at(-1);
+    if (!origin || origin.hash !== incoming.hash) return null;
+    const ours = new Set(chain.map(row => row.hash));
+    return copies.every(copy => ours.has(copy.observation.hash)) ? origin.operationId : null;
+  }
+
+  // Resolve an echo conflict as keep_local. Anything else is left for the
+  // usual review and returns null without changing the vault.
+  async resolveEcho(mirrorId: string, revision: number, path: string, operationId: string, signal?: AbortSignal) {
+    const target = { mirrorId, revision, path };
+    const found = await this.ledger.run(() => this.access(mirrorId, revision, async root => {
+      let conflict;
+      try { conflict = await this.conflict(root, target, true); }
+      catch (error) { if (error instanceof VaultError) return null; throw error; }
+      const origin = conflict && this.echo(conflict);
+      if (!conflict || !origin) return null;
+      return { origin, token: await this.issueToken(root, target, conflict, true), logical: conflict.logical.hash, incoming: conflict.incoming.hash };
+    }), signal);
+    if (!found) return null;
+    const automatic = { reason: 'own_earlier_save' as const, incomingOperationId: found.origin };
+    const receipt = await this.resolve({ ...target, operationId, token: found.token, choice: 'keep_local',
+      expectedLogicalHash: found.logical, expectedIncomingHash: found.incoming, automatic }, signal);
+    return { ...receipt, automatic };
+  }
+
+  // Whether numbered sync copies sit beside a path, whatever their state.
+  hasConflictCopies(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
+    return this.access(mirrorId, revision, async root => {
+      validateNotePath(path);
+      try { return (await this.files.binaryConflictCopies(root, path)).length > 0; }
+      catch (error) { if (error instanceof VaultError && error.category === 'conflict') return true; throw error; }
+    }, signal);
   }
 
   private conflictVersion(conflict: Conflict) {
@@ -600,7 +659,8 @@ export class FilesystemVault {
       if (input.expectedLogicalHash !== conflict.logical.hash || input.expectedIncomingHash !== conflict.incoming.hash) throw new VaultError('conflict');
       const text = input.choice === 'accept_incoming' ? conflict.incoming.text : input.choice === 'keep_local' ? conflict.logical.text : input.text;
       if (text === undefined) throw new VaultError('invalid_query');
-      const base = { kind: 'resolution' as const, publication: 'atomic' as const, mirrorId, path, operationId, choice: input.choice, hash: digest(text), root: rootIdentity, at: new Date().toISOString() };
+      const base = { kind: 'resolution' as const, publication: 'atomic' as const, mirrorId, path, operationId, choice: input.choice, hash: digest(text), root: rootIdentity, at: new Date().toISOString(),
+        ...(input.automatic && { automatic: input.automatic }) };
       let inode!: FileIdentity;
       let birthtime!: number;
       await this.files.publish(root, path, text, conflict.canonical, async stage => {
@@ -777,7 +837,8 @@ export class FilesystemVault {
         const r = input.operationId ? await this.reconcile(row, input.revision) : row.row;
         if (r.kind === 'save') receipts.push({ kind: 'save', ...this.saveReceipt(r) });
         if (r.kind === 'resolution' && (r.outcome === 'adopted_content' || r.outcome === 'saved_locally_pending_sync')) {
-          receipts.push({ kind: 'resolution', mirrorId: r.mirrorId, path: r.path, operationId: r.operationId, at: r.at, outcome: r.outcome, hash: r.hash });
+          receipts.push({ kind: 'resolution', mirrorId: r.mirrorId, path: r.path, operationId: r.operationId, at: r.at, outcome: r.outcome, hash: r.hash,
+            ...(r.automatic && { automatic: r.automatic }) });
         }
       }
       return { known: rows.length > 0, receipts };

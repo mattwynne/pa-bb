@@ -441,14 +441,15 @@ for (const choice of ['keep_local', 'replace'] as const) {
       f.tool('read_note', { ...note, selector: { version, token }, ...(cursor ? { cursor } : {}) });
     assert.equal((await readVersion('logical', earlier.token)).text, second);
     assert.equal((await readVersion('incoming', earlier.token)).text, first);
-    await f.harness.behavior.runSchedule('conflict-sweep');
-    assert.equal(await readFile(canonical, 'utf8'), second);
-    assert.equal(await readFile(icloudCopy, 'utf8'), first);
 
     const resolve = (inspection: { token: string; logicalHash: string; incomingHash: string }, error?: string) =>
       f.tool('edit_note', { ...note, resolution: { token: inspection.token, expectedLogicalHash: inspection.logicalHash,
         expectedIncomingHash: inspection.incomingHash, choice, ...(choice === 'replace' ? { text: 'Merged version.\n' } : {}) } }, error);
     await writeFile(icloudCopy, remote);
+    // An independent incoming edit is not an echo of our saves; the sweep leaves it for review.
+    await f.harness.behavior.runSchedule('conflict-sweep');
+    assert.equal(await readFile(canonical, 'utf8'), second);
+    assert.equal(await readFile(icloudCopy, 'utf8'), remote);
     await resolve(earlier, 'conflict');
     const current = await inspect();
     assert.equal(current.incomingVersion.matchingSaveAt, undefined);
@@ -489,6 +490,134 @@ test('inspection refuses a differing BB copy with no confirmed predecessor relat
   assert.equal(status.conflictFailure, 'conflict');
   assert.match(status.conflictNextAction, /confirmed predecessor/);
   assert.equal(await readFile(canonical + '.bb-conflict1', 'utf8'), 'Other local');
+});
+
+// Ordinary reads need the vault's settings folder to find its root.
+const vaultMarker = (root: string) => mkdir(join(root, '.obsidian'));
+const notes = async (directory: string) => (await readdir(directory)).filter(name => name !== '.obsidian');
+// Three saves on one note: create, then two GTD section writes that each
+// replace a line, so the incoming copy is never a plain subset of a later one.
+async function savedChain(f: Awaited<ReturnType<typeof fixture>>, note: { vaultId: string; path: string }, between?: () => Promise<void>) {
+  const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const canonical = join(f.directory, note.path);
+  const created = await f.tool('create_note', { ...note, text: '# Synthetic\n\n## Section\n\nFirst save.\n' });
+  assert.equal(created.receipt.outcome, 'saved_locally_pending_sync');
+  const texts = [await readFile(canonical, 'utf8')];
+  await between?.();
+  for (const line of ['Second save.', 'Third save.']) {
+    const reply = await f.harness.behavior.callRpc('writeNoteSection', { ...note, heading: 'Section', text: line,
+      expectedHash: hash(await readFile(canonical, 'utf8')), operationId: randomUUID() }, caller) as { outcome: string };
+    assert.equal(reply.outcome, 'saved_locally_pending_sync');
+    texts.push(await readFile(canonical, 'utf8'));
+  }
+  return { canonical, texts, firstOperationId: created.receipt.operationId as string, caller };
+}
+
+test('an incoming copy of our own earlier save is resolved as keep_local by the sweep', async t => {
+  const f = await fixture(t, 'ready', vaultMarker);
+  const note = { vaultId: 'one', path: 'Echo.md' };
+  const { canonical, texts, firstOperationId, caller } = await savedChain(f, note);
+  // iCloud moves our latest save aside and brings back the first one.
+  await rename(canonical, canonical + '.bb-conflict1');
+  await writeFile(canonical + '.icloud-conflict1', texts[0]);
+  const inspection = (await f.tool('status', note)).conflict.inspection;
+  assert.equal(inspection.logicalVersion.source, 'bb_conflict_copy');
+  assert.ok(inspection.logicalVersion.matchingSaveAt);
+  assert.ok(inspection.incomingVersion.matchingSaveAt);
+
+  await f.harness.behavior.runSchedule('conflict-sweep');
+  assert.equal(await readFile(canonical, 'utf8'), texts[2]);
+  assert.deepEqual(await notes(f.directory), [note.path]);
+  const status = await f.tool('status', note);
+  assert.equal(status.conflict.inspection, null);
+  const resolution = status.receipts.find((row: { kind: string }) => row.kind === 'resolution');
+  assert.equal(resolution.outcome, 'saved_locally_pending_sync');
+  assert.equal(resolution.hash, hash(texts[2]));
+  assert.deepEqual(resolution.automatic, { reason: 'own_earlier_save', incomingOperationId: firstOperationId });
+  const read = await f.tool('read_note', note);
+  assert.equal(read.text, texts[2]);
+  assert.equal(read.editReady, true);
+  // GTD's next projection write goes through.
+  const next = await f.harness.behavior.callRpc('writeNoteSection', { ...note, heading: 'Section', text: 'Fourth save.',
+    expectedHash: hash(texts[2]), operationId: randomUUID() }, caller) as { outcome: string };
+  assert.equal(next.outcome, 'saved_locally_pending_sync');
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /Obsidian conflict_sweep echo_kept_local kind=note/);
+  assert.doesNotMatch(logs, /Echo\.md|First save|Third save/);
+});
+
+test('GTD meeting an echo conflict sees a conflict, then reads the note once it settles', async t => {
+  const f = await fixture(t, 'ready', vaultMarker);
+  const note = { vaultId: 'one', path: 'Echo.md' };
+  const { canonical, texts, caller } = await savedChain(f, note);
+  await rename(canonical, canonical + '.bb-conflict1');
+  await writeFile(canonical + '.icloud-conflict1', texts[1]);
+  const evidence = () => f.harness.behavior.callRpc('noteEvidence', { ...note, requireUnconflicted: true, reportMissing: true }, caller) as Promise<any>;
+  await assert.rejects(evidence, { code: 'conflict' });
+  let settled: any;
+  for (let attempt = 0; attempt < 100 && !settled; attempt++) {
+    await delay(20);
+    settled = await evidence().catch(() => undefined);
+  }
+  assert.equal(settled?.hash, hash(texts[2]));
+  assert.deepEqual(await notes(f.directory), [note.path]);
+  assert.match(JSON.stringify(f.harness.inspection.logEntries), /Obsidian conflict_echo echo_kept_local kind=note/);
+});
+
+for (const scenario of ['an unrelated incoming edit', 'an external edit between our saves'] as const) {
+  test(`a conflict with ${scenario} stays for review`, async t => {
+    const f = await fixture(t, 'ready', vaultMarker);
+    const note = { vaultId: 'one', path: 'Review.md' };
+    const external = scenario === 'an external edit between our saves';
+    const { canonical, texts } = await savedChain(f, note, external ? async () => {
+      await writeFile(join(f.directory, note.path), '# Synthetic\n\n## Section\n\nFirst save, edited elsewhere.\n');
+    } : undefined);
+    const incoming = external ? texts[0] : '# Synthetic\n\nIndependent incoming edit.\n';
+    await writeFile(canonical + '.bb-conflict1', texts[1]);
+    await writeFile(canonical + '.icloud-conflict1', incoming);
+    const inspection = (await f.tool('status', note)).conflict.inspection;
+    assert.equal(!!inspection.incomingVersion.matchingSaveAt, external);
+    await f.harness.behavior.runSchedule('conflict-sweep');
+    const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+    await assert.rejects(f.harness.behavior.callRpc('noteEvidence', { ...note, requireUnconflicted: true, reportMissing: true }, gtd), { code: 'conflict' });
+    await delay(50);
+    assert.equal(await readFile(canonical, 'utf8'), texts[2]);
+    assert.equal(await readFile(canonical + '.bb-conflict1', 'utf8'), texts[1]);
+    assert.equal(await readFile(canonical + '.icloud-conflict1', 'utf8'), incoming);
+    assert.ok(!(await f.tool('status', note)).receipts.some((row: { kind: string }) => row.kind === 'resolution'));
+  });
+}
+
+test('reads, GTD evidence and search report a moved-aside conflicted note as a conflict, not missing', async t => {
+  const f = await fixture(t, 'ready', vaultMarker);
+  const note = { vaultId: 'one', path: 'Folder/Conflicted.md' };
+  await mkdir(join(f.directory, 'Folder'));
+  await writeFile(join(f.directory, 'Folder/Other.md'), '# Other\n');
+  const canonical = join(f.directory, note.path);
+  await writeFile(canonical + '.bb-conflict1', 'Sentinel local');
+  await writeFile(canonical + '.icloud-conflict1', 'Sentinel incoming');
+  const failure = await f.tool('read_note', note, 'sync_conflict');
+  assert.match(failure.nextAction, /obsidian_status/);
+  await f.tool('read_note', { vaultId: 'one', path: 'Folder/Absent.md' }, 'missing');
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  await assert.rejects(f.harness.behavior.callRpc('noteEvidence', { ...note, requireUnconflicted: true, reportMissing: true }, gtd), { code: 'conflict' });
+  await assert.rejects(f.harness.behavior.callRpc('noteEvidence', { ...note, reportMissing: true }, gtd), /sync conflict/);
+  assert.equal(await f.harness.behavior.callRpc('noteEvidence', { vaultId: 'one', path: 'Folder/Absent.md', reportMissing: true }, gtd), null);
+  const search = await f.tool('search_notes', { vaultId: 'one', pathGlob: 'Folder/*.md' });
+  assert.deepEqual(search.results.map((row: { path: string }) => row.path), ['Folder/Other.md']);
+  assert.deepEqual(search.syncConflicts, [{ vaultId: 'one', path: note.path }]);
+  assert.match(search.syncConflictNextAction, /obsidian_status/);
+  assert.equal(search.coverage.state, 'partial');
+  assert.equal((await f.tool('search_notes', { vaultId: 'one', pathGlob: 'Elsewhere/*.md' })).syncConflicts, undefined);
+  // The logical version stays readable through exact-path status, without edit proof.
+  const { token } = (await f.tool('status', note)).conflict.inspection;
+  const logical = await f.tool('read_note', { ...note, selector: { version: 'logical', token } });
+  assert.equal(logical.text, 'Sentinel local');
+  assert.equal(logical.editReady, false);
+  await delay(50);
+  assert.equal(await readFile(canonical + '.bb-conflict1', 'utf8'), 'Sentinel local');
+  assert.ok(!f.calls.some(call => call.method === 'mirrorWriteCheck'));
+  assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /Conflicted\.md|Sentinel/);
 });
 
 test('no-follow paths, exclusive create and commit-time authorization protect surrounding files', async t => {

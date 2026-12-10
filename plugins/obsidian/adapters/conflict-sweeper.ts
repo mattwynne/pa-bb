@@ -6,6 +6,7 @@ type Version = { text: string; modifiedMs: number };
 export type Merge = (input: { path: string; local: Version; icloud: Version }, signal: AbortSignal) => Promise<string>;
 type Vault = Pick<FilesystemVault, 'conflictPaths' | 'conflictVersions' | 'keepNewest'> & {
   resolve(input: Parameters<FilesystemVault['resolve']>[0]): Promise<unknown>;
+  resolveEcho?(mirrorId: string, revision: number, path: string, operationId: string, signal?: AbortSignal): Promise<unknown>;
 };
 type Target = { mirrorId: string; revision: number };
 
@@ -34,9 +35,12 @@ export function keepsSharedLines(local: string, icloud: string, merged: string) 
   return merged.trim().length > 0 || (!local.trim() && !icloud.trim());
 }
 
-export async function resolveNoteConflict(vault: Pick<Vault, 'conflictVersions' | 'resolve'>, target: Target,
+export async function resolveNoteConflict(vault: Pick<Vault, 'conflictVersions' | 'resolve' | 'resolveEcho'>, target: Target,
   path: string, merge: Merge, signal: AbortSignal, operationId: string, manual = false) {
   if (signal.aborted) throw new VaultError('cancelled');
+  // An incoming copy that is our own earlier save needs neither a line comparison
+  // nor a merge, which could bring back text a later save removed.
+  if (await vault.resolveEcho?.(target.mirrorId, target.revision, path, operationId, signal)) return 'echo_kept_local';
   const versions = await vault.conflictVersions(target.mirrorId, target.revision, path, manual);
   if (!versions) return 'gone';
   const { local, icloud } = versions;
@@ -72,7 +76,7 @@ export class ConflictSweeper {
           ? await resolveNoteConflict(this.vault, target, path, this.merge, signal, noteOperationId())
           : await this.vault.keepNewest(target.mirrorId, target.revision, path); }
         catch (error) { outcome = error instanceof VaultError ? error.category : 'unavailable'; }
-        if (!['merged', 'kept_local', 'kept_icloud', 'kept_newest', 'gone'].includes(outcome)) this.deferred.set(key, this.clock() + 60 * 60_000);
+        if (!['merged', 'kept_local', 'echo_kept_local', 'kept_icloud', 'kept_newest', 'gone'].includes(outcome)) this.deferred.set(key, this.clock() + 60 * 60_000);
         else this.deferred.delete(key);
         this.report(outcome, kind);
       }

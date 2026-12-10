@@ -64,16 +64,45 @@ export class ICloud implements MirrorCatalog, VaultFiles {
       void this.desktopRunner.reset().catch(() => this.diagnose('desktop_cleanup', 'unavailable'));
   }
   cloudWriteReady(mirrorId: string) { return this.filesystem?.cloudWriteReady(mirrorId) ?? false; }
+  // Paths the sweeper may settle. A source that preserves conflicts keeps them for review.
   async conflictPaths(mirrorId: string, revision: number, signal?: AbortSignal) {
     const catalog = await this.snapshot();
     const source = catalog.sources.find(source => source.id === mirrorId);
     if (!source?.local.available || source.preserveConflicts) return [];
+    return this.listConflicts(catalog, mirrorId, revision, signal);
+  }
+
+  // Every conflicted path, including those a source preserves for review.
+  async conflictedPaths(mirrorId: string, revision: number, signal?: AbortSignal) {
+    const catalog = await this.snapshot();
+    if (!catalog.sources.find(source => source.id === mirrorId)?.local.available) return [];
+    return this.listConflicts(catalog, mirrorId, revision, signal);
+  }
+
+  private async listConflicts(catalog: Catalog, mirrorId: string, revision: number, signal?: AbortSignal) {
     const mode = catalog.filesystem?.[mirrorId];
     if (mode === 'legacy_conflict') {
       const conflicts = await this.request('fileScanConflicts', { mirrorId, revision }, false, signal);
       return conflicts.map(c => c.path);
     }
     return mode === 'ready' && this.filesystem ? this.filesystem.conflictPaths(mirrorId, revision, signal) : [];
+  }
+
+  async conflicted(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
+    validateNotePath(path);
+    const catalog = await this.snapshot();
+    if (!catalog.sources.find(source => source.id === mirrorId)?.local.available) return false;
+    const mode = catalog.filesystem?.[mirrorId];
+    if (mode === 'legacy_conflict') return (await this.request('fileScanConflicts', { mirrorId, revision, path }, false, signal)).length > 0;
+    return mode === 'ready' && this.filesystem ? this.filesystem.hasConflictCopies(mirrorId, revision, path, signal) : false;
+  }
+
+  // Only the direct route holds the save receipts that prove an echo.
+  async resolveEcho(mirrorId: string, revision: number, path: string, operationId: string, signal?: AbortSignal) {
+    const catalog = await this.snapshot();
+    const source = catalog.sources.find(source => source.id === mirrorId);
+    if (!source?.local.available || source.preserveConflicts || catalog.filesystem?.[mirrorId] !== 'ready') return null;
+    return this.route(mirrorId, files => files.resolveEcho(mirrorId, revision, path, operationId, signal), async () => null, true);
   }
 
   async conflictVersions(mirrorId: string, revision: number, path: string) {
@@ -868,7 +897,8 @@ export class ICloud implements MirrorCatalog, VaultFiles {
   async resolve(input: Parameters<VaultFiles['resolve']>[0], signal?: AbortSignal) {
     validateNotePath(input.path);
     const { local, ...request } = input;
-    return this.route(input.mirrorId, files => files.resolve(request, signal), () => this.legacyWrite(request, () => this.request('fileResolveConflict', this.encodeFile(request), true)), local);
+    const { automatic: _automatic, ...legacy } = request;
+    return this.route(input.mirrorId, files => files.resolve(request, signal), () => this.legacyWrite(legacy, () => this.request('fileResolveConflict', this.encodeFile(legacy), true)), local);
   }
   async statusPending(vaultIds: string[], filter: Parameters<NonNullable<VaultFiles['statusPending']>>[1], markers: PendingOperation[]): Promise<PendingStatus> {
     const result = await this.filesystem?.statusPending(vaultIds, filter, markers);

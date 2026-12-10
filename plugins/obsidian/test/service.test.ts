@@ -318,3 +318,25 @@ test('warm inventory shares its fresh catalog and withholds rows on refusal, rem
     }
   }
 });
+
+test('a note moved aside by a sync conflict is reported as a conflict by reads, metadata and search', async () => {
+  const { service, files } = await setup();
+  const seen: string[] = [];
+  service.onSyncConflict((vaultId, path) => seen.push(`${vaultId}/${path}`));
+  files.movedAside.add('one/Moved.md');
+  for (const read of [() => service.read({ vaultId: 'one', path: 'Moved.md' }), () => service.metadata({ vaultId: 'one', path: 'Moved.md' })])
+    await assert.rejects(read, (e: any) => e.category === 'sync_conflict' && /obsidian_status/.test(e.nextAction));
+  await assert.rejects(service.read({ vaultId: 'one', path: 'Absent.md' }), (e: any) => e.category === 'unavailable');
+  assert.deepEqual(seen, ['one/Moved.md', 'one/Moved.md']);
+  const search = await service.search({ vaultId: 'one', pathGlob: '*.md' });
+  assert.deepEqual(search.results.map((row: any) => row.path).sort(), ['Launch.md', 'Other.md']);
+  assert.deepEqual(search.syncConflicts, [{ vaultId: 'one', path: 'Moved.md' }]);
+  assert.equal(search.coverage.state, 'partial');
+  assert.equal(search.totalMatches, null);
+  const counted = await service.search({ vaultId: 'one', text: 'launch', excludeFolders: ['Elsewhere'] });
+  assert.deepEqual(counted.syncConflicts, [{ vaultId: 'one', path: 'Moved.md' }]);
+  files.movedAside.clear();
+  const clean = await service.search({ vaultId: 'one', pathGlob: '*.md' });
+  assert.equal(clean.syncConflicts, undefined);
+  assert.equal(clean.coverage.state, 'complete');
+});

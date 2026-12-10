@@ -25,6 +25,8 @@ const validPath = (path: string, directory?: true) => { if (!path || (!directory
 const overlaps = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 const lines = (text: string) => Math.max(1, text.replace(/\r?\n$/, '').split('\n').length);
 type PersonTarget = { vaultId: string; root: string; path: string };
+type SyncConflict = { vaultId: string; path: string };
+export const SYNC_CONFLICT_NEXT_ACTION = 'This note has an unresolved sync conflict, so it is not missing. Run obsidian_status with this vaultId and path to inspect it. Read either version with selector and the status token, or resolve the conflict.';
 type AvatarWrite = PersonTarget & { expectedHash: string; operationId: string; attachmentOperationId: string; base64: string; source?: string };
 function personPath({ root, path }: PersonTarget) {
   if (root) validPath(root, true);
@@ -34,13 +36,25 @@ export class Obsidian {
   private state: Configuration = { revision: 0, vaultIds: [], pending: [] };
   private proofs = new Map<string, { hash: string; revision: number; reader: string }>();
   private reads = new Map<string, ReadSession>();
-  private cursors = new Map<string, { rows: any[]; offset: number; at: number; revision: number; source: string; incomplete: boolean; failures: any[]; warnings: string[]; inUse?: boolean }>();
+  private cursors = new Map<string, { rows: any[]; offset: number; at: number; revision: number; source: string; incomplete: boolean; failures: any[]; warnings: string[]; syncConflicts?: SyncConflict[]; inUse?: boolean }>();
+  private syncConflictSeen: (vaultId: string, path: string) => void = () => {};
   private stopped = false;
   private stateQueue: Promise<void> = Promise.resolve();
   private configurationQueue: Promise<void> = Promise.resolve();
   private confirmedRevision?: number;
   constructor(private catalog: MirrorCatalog, private files: VaultFiles, private parser: NoteParser,
     private repository: StateRepository, private id: () => string, private clock: () => number, private diagnose: Diagnose) {}
+  // Called when a read finds a sync conflict, so it can be settled soon if it is safe.
+  onSyncConflict(seen: (vaultId: string, path: string) => void) { this.syncConflictSeen = seen; }
+  // iCloud moves a conflicted note aside into numbered copies. Report that, not a missing note.
+  private async conflictOr(error: unknown, vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<never> {
+    if (error instanceof VaultError && (error.category === 'missing' || error.category === 'unavailable') && this.files.conflicted &&
+        await this.files.conflicted(vaultId, revision, path, signal).catch(() => false)) {
+      this.syncConflictSeen(vaultId, path);
+      throw new VaultError('sync_conflict', SYNC_CONFLICT_NEXT_ACTION);
+    }
+    throw error;
+  }
   async start() {
     this.state = await this.repository.load() ?? this.state;
     this.files.desktopConfiguration?.(this.state);
@@ -153,7 +167,9 @@ export class Obsidian {
   finalizeReceiptMarker(operationId: string) { return this.clearPending(operationId); }
   private provenance = provenance;
   private async note(vaultId: string, path: string, reportMissing = false) {
-    validPath(path); const context = await this.source(vaultId); const note = await this.files.read(vaultId, context.revision, path, reportMissing); this.check(vaultId, context.revision);
+    validPath(path); const context = await this.source(vaultId);
+    const note = await this.files.read(vaultId, context.revision, path, reportMissing).catch(error => this.conflictOr(error, vaultId, context.revision, path));
+    this.check(vaultId, context.revision);
     return { ...context, note };
   }
   async status(input: { vaultId?: string; operationId?: string; path?: string; since?: string; limit?: number } = {}, agent = false) {
@@ -405,7 +421,8 @@ export class Obsidian {
     const guarded = usesGuardedFiles(context.catalog, input.vaultId);
     const note = selected ?? await (guarded
       ? this.files.read(input.vaultId, context.revision, input.path)
-      : this.desktopRead(input.vaultId, context.revision, input.path, signal));
+      : this.desktopRead(input.vaultId, context.revision, input.path, signal)
+    ).catch(error => this.conflictOr(error, input.vaultId, context.revision, input.path, signal));
     const { source, revision } = context;
     this.check(input.vaultId, revision); cancelled();
     const totalBytes = Buffer.byteLength(note.text);
@@ -487,7 +504,8 @@ export class Obsidian {
   async metadata(input: { vaultId: string; path: string; backlinks?: boolean }, signal?: AbortSignal) {
     validPath(input.path);
     const { source, revision } = await this.source(input.vaultId);
-    const note = await this.desktopRead(input.vaultId, revision, input.path, signal);
+    const note = await this.desktopRead(input.vaultId, revision, input.path, signal)
+      .catch(error => this.conflictOr(error, input.vaultId, revision, input.path, signal));
     const parsed = this.parser.parse(note.text);
     const links = parsed.links.slice(0, 100);
     const refs = links.map(link => linkReference(link.target));
@@ -507,7 +525,7 @@ export class Obsidian {
         backlinksIncomplete: true, backlinkCoverage: 'partial' } : {}), evidenceOnly: true };
   }
 
-  private async pageRows(input: { vaultId?: string; cursor?: string; limit?: number }, kind: 'search' | 'tasks', create: () => Promise<{ rows: any[]; incomplete: boolean; failures: any[]; warnings: string[] }>) {
+  private async pageRows(input: { vaultId?: string; cursor?: string; limit?: number }, kind: 'search' | 'tasks', create: () => Promise<{ rows: any[]; incomplete: boolean; failures: any[]; warnings: string[]; syncConflicts?: SyncConflict[] }>) {
     const revision = this.state.revision;
     const { cursor: _cursor, limit: _limit, ...filters } = input;
     const source = JSON.stringify({kind, ...filters});
@@ -553,11 +571,12 @@ export class Obsidian {
       this.cursors.set(cursor, state);
     }
     return { results, nextCursor, incomplete: state.incomplete, failures: state.failures, warnings: state.warnings,
+      ...(state.syncConflicts?.length ? { syncConflicts: state.syncConflicts, syncConflictNextAction: SYNC_CONFLICT_NEXT_ACTION } : {}),
       matchedNotesSoFar: state.rows.length, startedAt: new Date(state.at).toISOString(), evidenceOnly: true as const };
   }
 
-  private async selected(input: { vaultId?: string }, read: (id: string, context: SourceContext) => Promise<{ rows: any[]; incomplete: boolean }>) {
-    const rows: any[] = [], failures: Array<{ vaultId: string; category: string }> = [];
+  private async selected(input: { vaultId?: string }, read: (id: string, context: SourceContext) => Promise<{ rows: any[]; incomplete: boolean; syncConflicts?: SyncConflict[] }>) {
+    const rows: any[] = [], failures: Array<{ vaultId: string; category: string }> = [], syncConflicts: SyncConflict[] = [];
     let incomplete = false;
     const ids = input.vaultId ? [input.vaultId] : [...this.state.vaultIds];
     if (!ids.length) return { rows, failures, incomplete: false, warnings: [] };
@@ -567,6 +586,7 @@ export class Obsidian {
         const result = await read(vaultId, context);
         this.check(vaultId, context.revision);
         rows.push(...result.rows);
+        syncConflicts.push(...result.syncConflicts ?? []);
         incomplete ||= result.incomplete;
       } catch (error) {
         const category = error instanceof VaultError ? error.category : 'unavailable';
@@ -576,7 +596,7 @@ export class Obsidian {
         incomplete = true;
       }
     }
-    return { rows, failures, incomplete, warnings: ['desktop_visible_notes'] };
+    return { rows, failures, incomplete, warnings: ['desktop_visible_notes'], syncConflicts: syncConflicts.slice(0, 50) };
   }
 
   async search(input: SearchQuery, signal?: AbortSignal) {
@@ -591,6 +611,12 @@ export class Obsidian {
         const searched = input.text && !guarded ? await this.desktop(vaultId, revision, { kind: 'search', query: JSON.stringify(input.text) }, signal) as Array<{ file: string; matches: { line: number; text: string }[] }> : undefined;
         const matches = input.text ? new Map(guarded ? files.notes.flatMap(row => row.match ? [[row.path, row.match] as const] : []) : searched!.map(row => [row.file, row.matches[0]] as const)) : undefined;
         const tag = input.tag?.replace(/^#/, '').toLocaleLowerCase('und');
+        const inScope = (path: string) => !input.excludeFolders?.some(folder => within(path, folder)) && (!matcher || matcher(path)) &&
+          (!input.folders || input.folders.some(folder => within(path, folder)));
+        // Notes iCloud moved aside into conflict copies are absent from the inventory, not missing.
+        const listed = new Set(files.notes.map(row => row.path));
+        const conflicted = this.files.conflictedPaths ? await this.files.conflictedPaths(vaultId, revision, signal).catch(() => null) : [];
+        const syncConflicts = (conflicted ?? []).filter(path => path.endsWith('.md') && !listed.has(path) && inScope(path)).map(path => ({ vaultId, path }));
         const scoped = files.notes.filter(row => (!input.excludeFolders?.some(folder => within(row.path, folder))) && (!matcher || matcher(row.path)) &&
           (!matches || matches.has(row.path)) && (!tag || row.tags?.some(t => {
             const name = t.replace(/^#/, '').toLocaleLowerCase('und');
@@ -603,7 +629,8 @@ export class Obsidian {
               ...(match ? { lineStart: match.line, lineEnd: match.line, snippet: match.text.slice(0, 240) } : {}),
               ...(input.properties ? { properties: row.properties } : {}) };
           });
-        return { rows, incomplete: files.incomplete || !!searched && searched.length >= 10001 || scoped.some(row => row.malformed) };
+        return { rows, syncConflicts, incomplete: files.incomplete || !!searched && searched.length >= 10001 || scoped.some(row => row.malformed) ||
+          conflicted === null || syncConflicts.length > 0 };
       }));
     return { ...result, ...(input.mode === 'count' ? { results: [], nextCursor: null } : {}),
       coverage: {
@@ -682,6 +709,7 @@ export class Obsidian {
     if (input.requireUnconflicted) {
       if (!note.complete) throw new VaultError('output_limit');
       if (await this.files.inspect(input.vaultId, revision, input.path)) {
+        this.syncConflictSeen(input.vaultId, input.path);
         throw new VaultError('conflict', 'Inspect and resolve the note conflict before retrying.');
       }
       if (signal?.aborted) throw new VaultError('cancelled');

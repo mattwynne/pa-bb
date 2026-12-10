@@ -145,8 +145,15 @@ If a version changes, run exact-path status again before choosing a resolution.
 
 A confirmed newer canonical save can be inspected alongside an incoming copy
 when the preserved BB copy matches its predecessor. This case requires an
-explicit resolution. When evidence is incomplete, use `conflictFailure` and
-`conflictNextAction` to identify the problem and the available follow-up.
+explicit resolution, unless it is an echo of our own save (below). When evidence
+is incomplete, use `conflictFailure` and `conflictNextAction` to identify the
+problem and the available follow-up.
+
+While a note has an unresolved conflict and iCloud has moved it aside into
+numbered copies, reads and metadata return the `sync_conflict` category instead
+of reporting the note missing. Search lists such notes in scope under
+`syncConflicts` and reports partial coverage, because their text was not
+searched. GTD's checked note evidence refuses them as a conflict.
 
 ### Merge one note from files
 
@@ -220,6 +227,13 @@ an iCloud listing at the time of the check. A synced client can update later.
 - Conflicts resolve themselves. When iCloud finishes a scan of a connected
   vault, and every five minutes as a fallback, Obsidian looks for sync
   conflict copies and settles up to 20 per vault:
+  - A note whose incoming copy is exactly one of BB's own earlier saves keeps
+    the local version, when the local version descends from that save through
+    an unbroken chain of BB's own later save receipts. Its resolution receipt
+    has `automatic: { reason: "own_earlier_save", incomingOperationId }`. A
+    missing receipt, broken chain, external edit or any other copy leaves the
+    conflict to the steps below. A read that meets the conflict settles such an
+    echo straight away.
   - A note where one copy only adds lines keeps that copy, without a model.
   - Any other note pair is merged by a hidden, short-lived BB agent thread. The
     merge is applied only if it keeps every line both copies share. It goes

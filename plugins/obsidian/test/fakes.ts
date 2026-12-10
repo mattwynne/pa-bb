@@ -64,6 +64,10 @@ export class FilesFake implements VaultFiles {
   async vaultRoots(id: string, revision: number) { this.admit(id, revision); return { roots: [''], incomplete: false }; }
   async list(id: string, revision: number) { this.admit(id, revision); return { paths: [...this.notes.keys()].filter(k => k.startsWith(id + '/')).map(k => k.slice(id.length + 1)), incomplete: false, warnings: [] }; }
   async read(id: string, revision: number, path: string) { this.admit(id, revision); const text = this.notes.get(`${id}/${path}`); if (text === undefined) throw new VaultError('unavailable'); return { text, hash: hash(text), readAt: '2026-01-01T00:00:01Z', complete: true as const }; }
+  // Notes moved aside into sync conflict copies, keyed like notes.
+  movedAside = new Set<string>();
+  async conflicted(id: string, revision: number, path: string) { this.admit(id, revision); return this.movedAside.has(`${id}/${path}`); }
+  async conflictedPaths(id: string, revision: number) { this.admit(id, revision); return [...this.movedAside].filter(k => k.startsWith(id + '/')).map(k => k.slice(id.length + 1)); }
   async inspect(id: string, revision: number, path: string) { this.admit(id, revision); return this.conflicts.get(`${id}/${path}`)?.inspection ?? null; }
   async readIncoming(id: string, revision: number, path: string, token: string) { this.admit(id, revision); const record = this.conflicts.get(`${id}/${path}`); if (!record || record.inspection.token !== token) throw new VaultError('conflict'); return record.incoming === null ? { absent: true as const } : { absent: false as const, text: record.incoming, hash: hash(record.incoming), readAt: '2026-01-01T00:00:01Z', complete: true as const }; }
   async resolve(input: Resolution) { this.admit(input.mirrorId, input.revision); const key = `${input.mirrorId}/${input.path}`; const record = this.conflicts.get(key); if (!record || record.inspection.token !== input.token || record.inspection.logicalHash !== input.expectedLogicalHash || record.inspection.incomingHash !== input.expectedIncomingHash) throw new VaultError('conflict');

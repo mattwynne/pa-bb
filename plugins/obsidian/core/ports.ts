@@ -40,9 +40,11 @@ export type AvatarDeliveryEvidence = {
   note: { text: string; hash: string; identity: string; physicalPath: string; receipt: AvatarSaveEvidence };
   attachment: { file: { hash: string; byteLength: number; identity: string } | null; receipt: AvatarSaveEvidence };
 };
-export type ResolutionReceipt = { kind: 'resolution'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'adopted_content' | 'adopted_absence'; hash: string | null };
+// Set when Obsidian kept the local version because the incoming copy was its own earlier save.
+export type AutomaticResolution = { reason: 'own_earlier_save'; incomingOperationId: string };
+export type ResolutionReceipt = { kind: 'resolution'; operationId: string; mirrorId: string; path: string; at: string; outcome: 'saved_locally_pending_sync' | 'adopted_content' | 'adopted_absence'; hash: string | null; automatic?: AutomaticResolution };
 export type Receipt = SaveReceipt | ResolutionReceipt;
-export type Resolution = { local?: boolean; mirrorId: string; revision: number; path: string; operationId: string; token: string; expectedLogicalHash: string; expectedIncomingHash: string | null; choice: 'keep_local' | 'accept_incoming' | 'replace'; text?: string };
+export type Resolution = { local?: boolean; mirrorId: string; revision: number; path: string; operationId: string; token: string; expectedLogicalHash: string; expectedIncomingHash: string | null; choice: 'keep_local' | 'accept_incoming' | 'replace'; text?: string; automatic?: AutomaticResolution };
 export type DesktopLinkOperation =
   | { kind: 'start' }
   | { kind: 'eval' | 'write'; code: string }
@@ -100,6 +102,9 @@ export interface VaultFiles {
   inspectOrphan?(vaultId: string, revision: number, path: string): Promise<OrphanInspection | null>;
   orphanAction?(input: OrphanAction, signal?: AbortSignal): Promise<unknown>;
   inspect(vaultId: string, revision: number, path: string): Promise<ConflictInspection | null>;
+  // Cheap checks for sync conflict copies, so a moved-aside note is not reported missing.
+  conflicted?(vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<boolean>;
+  conflictedPaths?(vaultId: string, revision: number, signal?: AbortSignal): Promise<string[]>;
   commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean;
     expectedHash: string | null; expectedNoteIdentity?: string; text: string }, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   resolve(input: Resolution, signal?: AbortSignal): Promise<Pick<ResolutionReceipt, 'outcome' | 'hash'>>;

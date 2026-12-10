@@ -28,7 +28,8 @@ const record = z.discriminatedUnion('kind', [
     // Written by the retired managed-worker folder delivery; kept readable, never written.
     folderDelivery: z.unknown().optional(),
     tree: z.object({ from: base.path, to: base.path, inode: identity, fingerprint: hash }).strict().optional(), outcome: z.enum(['moved_locally_pending_sync', 'not_moved', 'uncertain']) }).strict(),
-  z.object({ ...base, kind: z.literal('resolution'), choice: z.enum(['keep_local', 'accept_incoming', 'replace']), outcome: z.enum(['saved_locally_pending_sync', 'adopted_content', 'not_saved', 'uncertain']) }).strict(),
+  z.object({ ...base, kind: z.literal('resolution'), choice: z.enum(['keep_local', 'accept_incoming', 'replace']),
+    automatic: z.object({ reason: z.literal('own_earlier_save'), incomingOperationId: z.string().uuid() }).strict().optional(), outcome: z.enum(['saved_locally_pending_sync', 'adopted_content', 'not_saved', 'uncertain']) }).strict(),
 ]);
 export type LocalReceipt = z.infer<typeof record>;
 export type FileIdentity = z.infer<typeof identity>;
