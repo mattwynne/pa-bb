@@ -144,9 +144,11 @@ await withPreview(async setup => {
       await cli('thread', 'tell', thread.id, `PA_MODE_REVIEW_DEVICE=${id}`);
       await cli('thread', 'wait', thread.id, '--status', 'idle', '--timeout', '20s');
       await terminal.waitFor({ state: 'hidden' });
-      await page.locator('[data-tab-pill][data-pa-mode-hidden]').filter({
-        has: page.locator('[data-icon="Terminal"]'),
-      }).waitFor({ state: 'attached' });
+      const terminalIcon = page.locator('[data-icon="Terminal"]');
+      await page.locator('[data-tab-pill][data-pa-mode-hidden]').filter({ has: terminalIcon })
+        .first().waitFor({ state: 'attached' });
+      await page.locator('[data-tab-pill]:not([data-pa-mode-hidden])').filter({ has: terminalIcon })
+        .first().waitFor({ state: 'detached' });
 
       console.log(`${width}px: agent changed the open window and Terminal was hidden`);
       await page.goto(`${base}/settings/keyboard`);
