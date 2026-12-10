@@ -108,6 +108,12 @@ test('an agent\'s Done leaves open the calling thread, what its archive would re
       { id: 'thr_idle', project: true }, { id: 'thr_busy', status: 'active', parentThreadId: 'thr_idle' },
       { id: 'thr_done', project: true }, { id: 'thr_done_child', parentThreadId: 'thr_done' }, { id: 'thr_error', status: 'error', project: true }],
     [3, 5, false], ['thr_done', 'thr_done_child', 'thr_error']],
+    // Workflow workers are hidden and have no parent: a linked thread that owns one queued or stopping a turn stays open.
+    ['linked threads own hidden workers queued or stopping a turn', [caller,
+      { id: 'thr_owner', project: true }, { id: 'thr_worker', status: 'pending', visibility: 'hidden', lifecycleOwnerThreadId: 'thr_owner' },
+      { id: 'thr_owner2', project: true }, { id: 'thr_worker2', status: 'stopping', visibility: 'hidden', lifecycleOwnerThreadId: 'thr_owner2' },
+      { id: 'thr_quiet', project: true }, { id: 'thr_worker3', visibility: 'hidden', lifecycleOwnerThreadId: 'thr_quiet' }],
+    [2, 2, false], ['thr_quiet', 'thr_worker3']],
   ];
   for (const [name, threads, [threadsArchived, threadsLeftRunning, callerThreadLeftOpen], archived] of cases) {
     const { d, fence, gate } = await linked();
