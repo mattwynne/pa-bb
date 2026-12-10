@@ -230,3 +230,27 @@ test('readThreadLinks answers a linked thread\'s link and nothing for an unlinke
   assert.deepEqual(await d.rpc('readThreadLinks', { threadIds: ['thr_project', 'thr_area', 'thr_none', 'thr_archived', 'thr_unknown'] }), {
     thr_project: { project: fence }, thr_area: { area: home }, thr_none: {}, thr_archived: { project: fence }, thr_unknown: {} });
 });
+
+test('the Area creation retry finds a lost thread linked by the Area\'s ID, or by the exact reference it was asked for', async t => {
+  const { d, home } = await linked();
+  t.after(() => d.dispose());
+  const pending = { thrown: 'Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically.' };
+  const start = (id: string, requestId: string) => d.rpc('newAreaThread', { source, id, requestId });
+  // By the Area's ID, its note path, and a spelling of that path that differs only in case.
+  for (const id of [home.id, 'Areas/Home.md', 'areas/HOME.md']) {
+    const requestId = randomUUID();
+    d.threads.loseReply = true;
+    assert.deepEqual(await start(id, requestId), pending);
+    d.threads.loseReply = false;
+    const lost = [...d.threads.threads.values()].find(thread => thread.creationRequest === requestId)!;
+    assert.deepEqual(lost.area, home);
+    // As GTD links a thread it starts before it has the Area: by the reference it was asked for.
+    lost.area = { source, id };
+    d.threads.calls.length = 0;
+    assert.deepEqual(await start(id, requestId), { threadId: lost.id }, id);
+    // It reads the metadata of each thread linked by either, in the order BB lists them, and of no other.
+    const candidates = [...d.threads.threads.values()].filter(thread => [id, home.id].includes((thread.area as { id?: string } | undefined)?.id ?? ''));
+    assert.deepEqual(d.threads.calls.filter(call => call.startsWith('getPluginMetadata')), candidates.map(thread => `getPluginMetadata ${thread.id}`), id);
+  }
+  assert.ok(d.logs().every(line => line === 'warn GTD thread_create unconfirmed'));
+});

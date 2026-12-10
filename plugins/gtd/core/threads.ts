@@ -78,7 +78,8 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
           if (prior.reference !== encoded) throw new Error('The request belongs to a different reference.');
           if (prior.thread_id) return { threadId: prior.thread_id };
           if (!linked) throw new Error('Thread evidence is unavailable.');
-          const scan = await linked({ kind, source: ref.source, id: stableId ?? ref.id }, signal, true);
+          // By the reference as asked for: GTD links a thread it starts by its ID, or by that exact reference before it has one.
+          const scan = await linked({ kind, ...ref }, signal, true);
           if (scan.warnings.length) throw new Error('Thread evidence is incomplete.');
           const matches = [];
           for (const candidate of scan.threads) {
