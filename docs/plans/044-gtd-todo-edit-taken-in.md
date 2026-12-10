@@ -91,7 +91,7 @@ What the owner sees after an edit GTD cannot match one for one:
 - **An owner outside GTD's catalog** (left as it is, by the owner's decision) with a GTD change and no waiting request is still held as *observation*, which never clears. No owner on the installation is outside the catalog.
 - **An action rewritten with others loses its identity.** References kept elsewhere by identity, so far only Inbox Zero's follow-up, need attention.
 - **A change GTD has not yet written comes back to the note** when the owner rewrites that line with others. The owner deletes it there if it is no longer wanted.
-- **Starting a thread from an action wakes the projection.** After GTD commits *in progress*, the background projection calls Obsidian. With Obsidian away the thread starts and the start reports success; the projection's failure stays in its own job. The offline test's synthetic host has no personal Project, so the start stops before it commits and the test never sees the call.
+- **Starting a thread from an action wakes the projection.** After GTD commits *in progress*, the background projection calls Obsidian. With Obsidian away the thread starts and the start reports success; the projection's failure stays in its own job. The offline test's synthetic host had no personal Project, so the start stopped before it committed and the test never saw the call. [045](045-gtd-server-taken-apart.md#the-offline-test) closed the test gap.
 
 ## Size
 
