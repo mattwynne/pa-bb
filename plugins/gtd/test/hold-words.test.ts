@@ -30,9 +30,9 @@ test('every hold category GTD can record has its own words, in every place it ca
 });
 test('every category with words is one GTD can record', () => {
   const source = read('domain/hold-words.ts').split('export const jobWords')[0]!;
-  const named = new Set([...source.matchAll(/^\s+([a-z_]+): [`'"]/gm), ...source.matchAll(/reason === '([a-z_]+)'/g),
-    ...source.matchAll(/\b([a-z]+_refused): '/g)].map(([, name]) => name!).filter(name => category.test(name) && name.includes('_') ||
-      ['binding', 'unavailable', 'inventory', 'uncertain', 'receipt', 'changed', 'observation', 'section', 'conflict', 'scope'].includes(name)));
+  const table = source.slice(source.indexOf('const words'), source.indexOf('export function holdWords'));
+  const named = new Set([...table.matchAll(/\b([a-z_]+)(?:: (?:edited|invalid|refused\(|[`'"])| = words)/g), ...source.matchAll(/reason === '([a-z_]+)'/g)]
+    .map(([, name]) => name!));
   const all = produced();
   assert.deepEqual([...named].filter(name => !all.has(name)), []);
 });

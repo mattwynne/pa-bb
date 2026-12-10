@@ -5,54 +5,50 @@ export type HoldOwner = 'project' | 'area' | 'person';
 const notes: Record<HoldOwner, string> = { project: 'the project note', area: 'the Area note', person: 'the People note' };
 const parts: Record<HoldPart, string> = { note: 'note', todo: 'actions', relationships: 'Relationships table', standard: 'standard',
   conversations: 'conversations', person: 'note' };
-const later = 'GTD tries again shortly.';
-const upper = (text: string) => text[0]!.toUpperCase() + text.slice(1);
+// The second half of each sentence: what clears a hold that waits for the owner, or that GTD tries again by itself.
+const later = 'GTD tries again shortly.', onChange = 'GTD tries again when the note changes.', stays = 'GTD leaves the note where it is until';
+const edited = '{Note} in Obsidian has a different {what}. GTD shows its own and leaves the note alone until one of them is changed to match the other.';
+const invalid = '{Note} in Obsidian has a {what} GTD cannot keep. GTD shows its own and leaves the note alone until the note is changed.';
+const refused = (verb: string) => `Obsidian did not ${verb} {note}. ${later}`;
+const words: Record<string, string> = {
+  standard_edited: edited, conversations_edited: edited, relationships_edited: edited, standard_invalid: invalid, conversations_invalid: invalid,
+  section_unreadable: `GTD cannot read the {what} in {note} exactly, for example because it has two headings. ${onChange}`,
+  section_refused: `Obsidian could not save the {what} in {note}. ${onChange}`,
+  section: `GTD cannot read the actions in {note} exactly. ${onChange}`,
+  different_id: '{Note} in Obsidian names another person\'s ID. GTD leaves it alone until that ID is removed from the note.',
+  duplicate_note: 'Two People notes in Obsidian name this person. GTD follows neither until one of them is changed.',
+  duplicate_id: 'Two notes in Obsidian have this ID. GTD leaves both alone until one of them is removed or its ID changed.',
+  destination_occupied: `Another note or folder in Obsidian already has the name GTD would give {note}. ${stays} that name is free.`,
+  status_folder_missing: `The Projects folder in Obsidian has no folder for this status. ${stays} the folder is added.`,
+  status_folder_ambiguous: `The Projects folder in Obsidian has more than one folder for this status. ${stays} only one remains.`,
+  area_unresolved: 'An Area this project is filed in has no note in Obsidian. GTD leaves the note\'s Areas as they are until that Area has a note or the project is filed elsewhere.',
+  conflict: 'Obsidian has a sync conflict on {note}. GTD leaves the actions alone until the conflict is resolved in Obsidian.',
+  legacy_pending: 'A change from before GTD kept its own projects is still being saved. GTD tries again once it is saved.',
+  scope: 'GTD\'s access to this part of the vault has changed. GTD leaves the note alone until access is granted again.',
+  unavailable: `Obsidian is not available. ${later}`, inventory: `Obsidian could not list the whole folder. ${later}`,
+  uncertain: 'GTD could not confirm Obsidian saved the {what}. GTD checks again shortly.',
+  todo_pending: `GTD is saving the actions in {note} first. ${later}`, move_pending: `GTD is moving {note}. ${later}`,
+  changed: `{Note} changed while GTD was updating it. ${later}`,
+  move_refused: refused('move'), create_refused: refused('create'), save_refused: refused('save'),
+};
+words.receipt = words.uncertain!;
+words.observation = words.changed!;
 
 /**
  * Why Obsidian does not show what GTD holds, in the owner's words, for every category the projector, the take-ins and
- * the TODO audit produce. A hold that waits for the owner says what clears it; any other is tried again each pass.
+ * the TODO audit record. A hold that waits for the owner says what clears it; any other is tried again each pass.
  */
 export function holdWords(owner: HoldOwner, part: HoldPart, reason: string): string {
-  const note = notes[owner], Note = upper(note), what = parts[part];
-  const waiting: Record<string, string> = {
-    standard_edited: `${Note} in Obsidian has a different ${what}. GTD shows its own and leaves the note alone until one of them is changed to match the other.`,
-    standard_invalid: `${Note} in Obsidian has a ${what} GTD cannot keep. GTD shows its own and leaves the note alone until the note is changed.`,
-    section_unreadable: `GTD cannot read the ${what} in ${note} exactly, for example because it has two headings. GTD tries again when the note changes.`,
-    section_refused: `Obsidian could not save the ${what} in ${note}. GTD tries again when the note changes.`,
-    note_missing: owner === 'person' ? `${Note} is missing in Obsidian. GTD keeps this person and their roles until the note returns.`
-      : part === 'note' ? `${Note} is missing in Obsidian. GTD keeps the ${owner === 'area' ? 'Area' : 'project'} and updates the note if it returns.`
-        : `${Note} is missing in Obsidian. GTD keeps the ${what} and adds them to the note if the note returns.`,
-    different_id: `${Note} in Obsidian names another person's ID. GTD leaves it alone until that ID is removed from the note.`,
-    duplicate_note: `Two People notes in Obsidian name this person. GTD follows neither until one of them is changed.`,
-    duplicate_id: `Two notes in Obsidian have this ID. GTD leaves both alone until one of them is removed or its ID changed.`,
-    destination_occupied: `Another note or folder in Obsidian already has the name GTD would give ${note}. GTD leaves the note where it is until that name is free.`,
-    status_folder_missing: `The Projects folder in Obsidian has no folder for this status. GTD leaves the note where it is until the folder is added.`,
-    status_folder_ambiguous: `The Projects folder in Obsidian has more than one folder for this status. GTD leaves the note where it is until only one remains.`,
-    area_unresolved: `An Area this project is filed in has no note in Obsidian. GTD leaves the note's Areas as they are until that Area has a note or the project is filed elsewhere.`,
-    section: `GTD cannot read the actions in ${note} exactly. GTD tries again when the note changes.`,
-    conflict: `Obsidian has a sync conflict on ${note}. GTD leaves the actions alone until the conflict is resolved in Obsidian.`,
-    legacy_pending: `A change from before GTD kept its own projects is still being saved. GTD tries again once it is saved.`,
-    scope: `GTD's access to this part of the vault has changed. GTD leaves the note alone until access is granted again.`,
-  };
-  waiting.conversations_edited = waiting.relationships_edited = waiting.standard_edited!;
-  waiting.conversations_invalid = waiting.standard_invalid!;
-  // The TODO audit holds the actions until the note's ID and place match again; any other part waits for a move to finish.
-  if (reason === 'binding') return part === 'todo'
-    ? `${Note}'s ID or place in Obsidian does not match what GTD expects. GTD leaves the actions alone until they match again.`
-    : `GTD is moving ${note} first. ${later}`;
-  if (waiting[reason]) return waiting[reason]!;
-  if (reason === 'unavailable') return `Obsidian is not available. ${later}`;
-  if (reason === 'inventory') return `Obsidian could not list the whole folder. ${later}`;
-  if (reason === 'uncertain' || reason === 'receipt') return `GTD could not confirm Obsidian saved the ${what}. GTD checks again shortly.`;
-  if (reason === 'todo_pending') return `GTD is saving the actions in ${note} first. ${later}`;
-  if (reason === 'move_pending') return `GTD is moving ${note}. ${later}`;
-  if (reason === 'changed' || reason === 'observation') return `${Note} changed while GTD was updating it. ${later}`;
-  const refused = { move_refused: 'move', create_refused: 'create', save_refused: 'save' }[reason];
-  if (refused) return `Obsidian did not ${refused} ${note}. ${later}`;
-  return `Obsidian does not show this yet. ${later}`;
+  const note = notes[owner];
+  // A missing note keeps what GTD holds; the TODO audit's binding hold waits for the note's ID and place, or for a move.
+  const sentence = reason === 'note_missing' ? `{Note} is missing in Obsidian. ${owner === 'person' ? 'GTD keeps this person and their roles until the note returns.'
+    : part === 'note' ? `GTD keeps the ${owner === 'area' ? 'Area' : 'project'} and updates the note if it returns.` : 'GTD keeps the {what} and adds them to the note if the note returns.'}`
+    : reason === 'binding' ? part === 'todo' ? '{Note}\'s ID or place in Obsidian does not match what GTD expects. GTD leaves the actions alone until they match again.'
+      : `GTD is moving {note} first. ${later}` : words[reason] ?? `Obsidian does not show this yet. ${later}`;
+  return sentence.replaceAll('{Note}', note[0]!.toUpperCase() + note.slice(1)).replaceAll('{note}', note).replaceAll('{what}', parts[part]);
 }
 
-/** Each scheduled check, in the owner's words, for when it is overdue. */
+/** Each scheduled check, in the owner's words. */
 export const jobWords: Record<string, string> = {
   listings: 'listing the Contexts and Areas folders', projection: 'writing GTD\'s changes to Obsidian',
   people_follow: 'listing the People folder', people_versions: 'reading changed People notes',
@@ -60,4 +56,10 @@ export const jobWords: Record<string, string> = {
   conversations: 'reading changed conversations', imports: 'the first import from Obsidian',
   plugin_requests: 'saving requests from other plugins', reactivation: 'reactivating deferred projects',
   history: 'recording the hourly flow history',
+};
+/** How a check's last run ended, in the owner's words. */
+export const resultWords: Record<string, string> = {
+  complete: 'finished', held: 'finished; some entries are held', unread: 'finished; some notes could not be read',
+  incomplete: 'Obsidian\'s listing was incomplete', unavailable: 'Obsidian was not available', waiting: 'still waiting',
+  other_scope: 'the vault setting changed', failed: 'failed', not_recorded: 'ran; GTD does not record how it ended',
 };
