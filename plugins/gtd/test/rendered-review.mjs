@@ -617,7 +617,7 @@ try {
               ...areaActions.map(action => ({ ...action, line: action.line + 2 }))];
           }
           actionVersion = actionVersion === 'a'.repeat(64) ? 'b'.repeat(64) : 'a'.repeat(64);
-          result = { outcome: 'saved_locally_pending_sync',
+          result = { outcome: 'saved_in_gtd',
             ...(change.operation === 'edit' && change.status === 'done' ? { completionVersion: actionVersion, previousStatus } : {}) };
         }
       }

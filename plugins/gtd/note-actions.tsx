@@ -125,7 +125,7 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
     const operationId = noteOperationId();
     try {
       const result = await client.current.call('changeNoteAction', { kind, source, id, change, operationId });
-      if (result.outcome === 'saved_locally_pending_sync' || result.outcome === 'saved_in_gtd' || result.outcome === 'unchanged') {
+      if (result.outcome === 'saved_in_gtd' || result.outcome === 'unchanged') {
         if (change.operation === 'add') {
           closeForm();
           setNotice('Action added.');
@@ -162,10 +162,6 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
             action: { label: 'Undo', onClick: event => runUndo.current?.(reverse, event) },
           });
         }
-      } else if (result.outcome === 'uncertain') {
-        if (undo) toast.error('Could not confirm whether the action reopened.');
-        else if (editTarget) closeForm();
-        setUncertainId(operationId);
       } else if (result.outcome === 'not_saved') {
         setLastSaveId(operationId);
         if (result.reason === 'changed' || result.reason === 'missing_action') {
