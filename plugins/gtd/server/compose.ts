@@ -127,7 +127,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     const id = target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id;
     return id ? [id, ...(target.kind === 'project' ? catalog.aliases(id) : areaCatalog.aliases(id))] : [];
   } });
-  const threadRecord = threadLinkRecord({ record: threadLinks, bb: threadBb, clock: Date.now, starts: threadStarts, changed: changedLinks,
+  const threadRecord = threadLinkRecord({ record: threadLinks, bb: threadBb, clock: Date.now, starts: threadStarts, changed: changedLinks, lock: threadLock,
     log: bb.log, known: link => !!(link.kind === 'project' ? localProject(link) : ready.areas() && localArea(link)) });
   const listening = writes.lifetime;
   const observe = (event: 'thread.archived' | 'thread.unarchived' | 'thread.idle') => bb.events.on(event, ({ thread }) => {

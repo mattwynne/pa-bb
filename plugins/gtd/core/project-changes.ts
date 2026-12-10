@@ -82,18 +82,27 @@ export type ArchivePorts = {
   stillLinked(threadId: string): boolean;
   lock: PerThread;
 };
-/** BB's open threads, hidden ones included, for what archiving a linked thread would reach. */
+/**
+ * BB's open threads, hidden ones included, for what archiving a linked thread would reach. BB lists them by offset, so a thread
+ * that leaves the open threads while the listing runs can move a later thread onto a page already read. The listing is
+ * complete only if every thread it listed is still open once it ends; otherwise it is read again, up to three times.
+ */
 async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
-  const open: Awaited<ReturnType<typeof bb.sdk.threads.list>> = [];
-  for (let offset = 0; ; ) {
-    signal.throwIfAborted();
-    if (offset >= 20000) throw new Error('Incomplete thread listing.');
-    const page = await bb.sdk.threads.list({ archived: false, includeHidden: true, offset, limit: 100, signal });
-    if (!page.length) return open;
-    if (page.some(t => open.some(seen => seen.id === t.id))) throw new Error('Incomplete thread listing.');
-    open.push(...page);
-    offset += page.length;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const open: Awaited<ReturnType<typeof bb.sdk.threads.list>> = [];
+    for (let offset = 0; ; ) {
+      signal.throwIfAborted();
+      if (offset >= 20000) throw new Error('Incomplete thread listing.');
+      const page = await bb.sdk.threads.list({ archived: false, includeHidden: true, offset, limit: 100, signal });
+      if (!page.length) break;
+      if (page.some(t => open.some(seen => seen.id === t.id))) throw new Error('Incomplete thread listing.');
+      open.push(...page);
+      offset += page.length;
+    }
+    const still = await threadsById(bb.sdk, open.map(t => t.id), signal);
+    if (open.every(t => still.get(t.id)?.archivedAt == null && still.has(t.id))) return open;
   }
+  throw new Error('Incomplete thread listing.');
 }
 /**
  * Archive the unarchived threads GTD's record links to a Project; BB archives each with everything under it. Each archive
@@ -104,6 +113,8 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
   const ids = [...new Set(ports.linked().threads.map(ref => ref.threadId))];
   const current = await threadsById(bb.sdk, ids, signal);
   const left = new Map<string, 'caller' | 'running'>();
+  /** For an agent's Done, the threads each linked thread's archive would reach, as BB's open threads showed them. */
+  const reach = new Map<string, string[]>();
   if (keep !== undefined) {
     // What archiving a thread reaches is read from BB's open threads, as BB archives them: no BB call lists a thread's
     // hidden lifecycle dependents by ID.
@@ -111,8 +122,13 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
     const under = (id: string): typeof open => [open.find(t => t.id === id)!, ...open.filter(t => t.parentThreadId === id
       || t.lifecycleOwnerThreadId === id || t.visibility === 'hidden' && t.sourceThreadId === id).flatMap(t => under(t.id))];
     for (const id of ids) {
-      if (!open.some(t => t.id === id)) continue;
+      if (!open.some(t => t.id === id)) {
+        // Opened since the listing: what its archive would reach is not known, so it is left open.
+        if (current.get(id) && current.get(id)!.archivedAt == null) left.set(id, 'running');
+        continue;
+      }
       const reached = under(id);
+      reach.set(id, reached.map(t => t.id));
       if (reached.some(t => t.id === keep)) left.set(id, 'caller');
       else if (reached.some(t => !['idle', 'error'].includes(t.status))) left.set(id, 'running');
     }
@@ -123,8 +139,13 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
     signal.throwIfAborted();
     await ports.lock(threadId, async () => {
       if (!ports.stillLinked(threadId)) return;
-      const now = (await threadsById(bb.sdk, [threadId], signal)).get(threadId);
-      if (!now || now.archivedAt != null) return;
+      // An agent's Done reads again, by ID, every thread the archive would reach: a turn that started since the listing keeps it open.
+      const now = await threadsById(bb.sdk, reach.get(threadId) ?? [threadId], signal);
+      if (!now.get(threadId) || now.get(threadId)!.archivedAt != null) return;
+      if (keep !== undefined && [...now.values()].some(t => t.archivedAt == null && !['idle', 'error'].includes(t.status))) {
+        left.set(threadId, 'running');
+        return;
+      }
       const result = await bb.sdk.threads.archive({ threadId, signal });
       for (const id of result.archivedThreadIds) archived.add(id);
       if (!result.archivedThreadIds.includes(threadId) &&

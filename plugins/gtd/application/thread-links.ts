@@ -27,6 +27,9 @@ export interface ThreadLinkStore {
   linkedTo(kind: LinkKind, source: string, ids: string[]): RecordedLink[];
   /** Refresh the copy of a recorded thread: whether its title or archived state changed, or that GTD records no link for it. */
   refresh(threadId: string, copy: ThreadCopy, at: number): 'changed' | 'unchanged' | 'unrecorded';
+  /** Add one link to a thread's links. */
+  add(threadId: string, link: ThreadLink, copy: ThreadCopy, at: number): void;
+  /** Forget a thread's links, and that its copy failed. */
   remove(threadId: string): boolean;
   /** Recorded threads, least recently refreshed first. */
   stalest(limit: number): string[];
@@ -222,7 +225,9 @@ type ImportState = { state: 'not_started' | 'running' | 'waiting' | 'imported'; 
 export type ThreadRecordPorts = {
   record: ThreadLinkStore; bb: ThreadBb; clock(): number;
   /** GTD's thread starts that BB has not confirmed and GTD has not yet recorded a thread for, requested since `since`. */
-  starts: { pending(since: number): { requestId: string; requestedAt: number | null }[]; found(requestId: string, threadId: string): void };
+  starts: { pending(since: number): { requestId: string; requestedAt: number | null }[]; found(requestId: string, threadId: string): boolean };
+  /** The per-thread lock link commands and Done take. */
+  lock: PerThread;
   /** Whether GTD has the Project or Area a link names. */
   known(link: ThreadLink): boolean;
   changed(threadIds: string[]): void;
@@ -237,18 +242,22 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
   const { record, bb, starts } = ports;
   let importState: ImportState = { state: 'not_started' };
   let lastPass: { finishedAt: number; refreshed: number; changed: number; gone: number; startsFound: number } | undefined;
-  /** Record the thread GTD started for a request, as BB holds its links. */
-  const recordStart = (requestId: string, threadId: string, links: ThreadLink[], copy: ThreadCopy) => record.transaction(() => {
-    if (!record.links([threadId]).length) for (const link of links) record.set(threadId, link, copy, ports.clock());
-    starts.found(requestId, threadId);
+  /**
+   * Record the thread GTD started for a request, as BB holds its links, under the thread's lock. Only once per request, and only
+   * while GTD records no link for the thread, so a change made since is never undone.
+   */
+  const recordStart = (requestId: string, threadId: string, links: ThreadLink[], copy: ThreadCopy) => ports.lock(threadId, async () => {
+    const recorded = record.transaction(() => {
+      if (!starts.found(requestId, threadId)) return false;
+      if (!record.links([threadId]).length) for (const link of links) record.add(threadId, link, copy, ports.clock());
+      return true;
+    });
+    if (recorded) ports.changed([threadId]);
   });
   /** The thread GTD started for a request, found among the threads GTD started since it asked; recorded when there is one. */
   async function findStart(requestId: string, requestedAt: number | null, signal: AbortSignal) {
     const found = await bb.started(requestId, requestedAt, signal);
-    if (found.length === 1) {
-      recordStart(requestId, found[0]!.threadId, found[0]!.links, found[0]!.copy);
-      ports.changed([found[0]!.threadId]);
-    }
+    if (found.length === 1) await recordStart(requestId, found[0]!.threadId, found[0]!.links, found[0]!.copy);
     return found.map(thread => thread.threadId);
   }
   return {
@@ -268,8 +277,7 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
       if (!creationRequest || !waiting.some(start => start.requestId === creationRequest)) return;
       const copy = (await bb.threads([threadId], signal)).get(threadId);
       if (!copy) return;
-      recordStart(creationRequest, threadId, links, copy);
-      ports.changed([threadId]);
+      await recordStart(creationRequest, threadId, links, copy);
     },
     findStart,
     /**
@@ -287,8 +295,10 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
       record.transaction(() => {
         for (const id of ids) {
           const copy = found.get(id);
-          if (gone.has(id) && record.remove(id)) touched.push(id);
-          else if (copy && record.refresh(id, copy, at) === 'changed') touched.push(id);
+          if (gone.has(id)) { if (record.remove(id)) touched.push(id); continue; }
+          // A thread BB does not list but has not deleted keeps its copy, and waits its turn again.
+          const kept = copy ?? record.links([id])[0];
+          if (kept && record.refresh(id, kept, at) === 'changed') touched.push(id);
         }
       });
       let startsFound = 0;
@@ -318,7 +328,8 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
         return;
       }
       const keep = new Set(record.copyFailures());
-      record.transaction(() => record.import(scanned.links, keep, ports.clock()));
+      try { record.transaction(() => record.import(scanned.links, keep, ports.clock())); }
+      catch (error) { importState = { state: 'waiting', reason: 'unavailable' }; throw error; }
       importState = { state: 'imported' };
       const unknown = scanned.links.filter(link => !ports.known(link)).length;
       ports.log.info(`GTD catalog stage=thread_link_import outcome=imported links=${scanned.links.length} ` +

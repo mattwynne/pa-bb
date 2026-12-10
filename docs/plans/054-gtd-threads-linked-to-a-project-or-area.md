@@ -34,13 +34,13 @@ The operations are in `application/thread-links.ts`; BB is reached through one p
 
 The seventh import, after the six from Obsidian and the Areas. In one transaction it records every GTD link BB holds, exactly as BB holds it (by path or ID, to a target GTD has or not), with each thread's title and archived state. Unknown targets are kept and counted; on the owner's data five are expected. A thread whose last link change GTD could not copy to BB keeps GTD's record. A walk with a warning (the listing changing, the size limit, a link GTD cannot read) leaves the import unmarked, and the next scheduled pass tries again. This is the last use of the full walk.
 
-Until the import is done, a read of a thread's links refuses with "GTD has not recorded its thread links yet.", Done answers that the archive is unconfirmed and archives nothing, the retry answers unconfirmed, and suggestions wait. None of these walk BB instead.
+Until the import is done, a read of a thread's links refuses with "GTD has not recorded its thread links yet.", Done answers that the archive is unconfirmed and archives nothing, and suggestions wait. None of these walk BB instead. The creation retry does not depend on the import: it answers from GTD's request row or the bounded lookup below.
 
 ### Following BB
 
 - **Events.** `thread.archived`, `thread.unarchived` and `thread.idle` refresh a recorded thread's copy; `thread.deleted` removes its rows. BB has no rename event: a title set by BB's naming shows at idle, and any other change at the next pass. An event for a thread GTD does not record writes nothing and asks BB nothing.
-- **The scheduled pass** (job `thread_links`, every minute) reads at most 200 recorded threads by ID, least recently refreshed first. A thread BB no longer lists is removed only if BB says it was deleted. The pass writes only GTD's database and never lists BB's threads in full.
-- **Thread starts.** The request row is written before spawning. The link and the display copy are recorded in the transaction that confirms the request. If BB's reply is lost, BB's `thread.created` event for a thread GTD started is matched by the request ID in its metadata, while a request from the last day is unconfirmed. If GTD missed that event too, the next pass looks among the threads GTD itself started since the request (BB's `originPluginId` filter, from a minute before the request, at most 2,000 threads), not the full walk. The caller's retry then answers the thread.
+- **The scheduled pass** (job `thread_links`, every minute) reads at most 200 recorded threads by ID, least recently refreshed first. A thread BB no longer lists is removed only if BB says it was deleted; otherwise it keeps its copy and goes to the back of the queue. The pass writes only GTD's database and never lists BB's threads in full.
+- **Thread starts.** The request row is written before spawning. The link and the display copy are recorded in the transaction that confirms the request. If BB's reply is lost, BB's `thread.created` event for a thread GTD started is matched by the request ID in its metadata, while a request from the last day is unconfirmed. If GTD missed that event too, the next pass looks among the threads GTD itself started since the request (BB's `originPluginId` filter, from a minute before the request, at most 2,000 threads), not the full walk. A start is recorded once per request, under the thread's lock, and only while GTD records no link for the thread, so a change made since is never undone. The caller's retry then answers the thread from GTD's request row, without asking BB.
 
 ### Link commands
 
@@ -51,7 +51,10 @@ Manual link, unlink, the automatic link and accepting a suggestion commit to GTD
 ### Readers
 
 - **Done** takes its candidates from the record and reads their current state from BB by ID. Before each archive, inside a per-thread lock shared with link commands, it checks the thread is still linked in the record and reads its state from BB by ID. The final check re-reads the record's threads by ID.
-- **The keep rule** is unchanged: an agent's Done never archives its own thread, or a linked thread whose archive would reach a thread mid-turn (running, queued, starting or stopping), including hidden workflow workers owned by it. To see what an archive would reach it keeps today's listing of BB's open threads, hidden included. That listing is the one remaining `threads.list` without `threadIds` outside the import and the lost-start lookup.
+- **The keep rule** is unchanged: an agent's Done never archives its own thread, or a linked thread whose archive would reach a thread mid-turn (running, queued, starting or stopping), including hidden workflow workers owned by it. To see what an archive would reach it keeps today's listing of BB's open threads, hidden included. That listing is the one remaining `threads.list` without `threadIds` outside the import and the lost-start lookup. The review found two gaps in it, now closed:
+  - BB lists by offset, so a thread leaving the open threads during the listing can move a later thread onto a page already read. The listing now reads every thread it listed by ID once it ends, and lists again (up to three times) if any left. A linked thread that is open but not in the listing is left open.
+  - Inside the per-thread lock, just before archiving, Done reads again by ID every thread the archive would reach, and leaves the thread open if a turn has started in any of them since the listing.
+- **The panel's Done** keeps nothing open, as before; it archives a thread mid-turn if the owner marks its Project Done in the panel. Unchanged by this slice.
 - **The creation retry** reads GTD's request row; failing that, the lost-start lookup above.
 - **`readThreadLinks`** and the suggestion's "already linked?" check read the record.
 
@@ -72,23 +75,41 @@ The tests written first ([`test/linked-threads.test.ts`](../../plugins/gtd/test/
 7. Done archives newest first, as BB lists open threads.
 8. `catalog status` and the in-step read gain the job, `threadLinkImport` and `threadLinks`.
 9. Suggestions wait for the import.
+10. An agent's Done makes one or two more reads by ID: after its open listing, and of what each archive would reach just before it. It leaves open a linked thread whose turn started after the listing.
 
 ## The tests
 
 - [`test/thread-record.test.ts`](../../plugins/gtd/test/thread-record.test.ts): what the import records, its counts and log line, threads with failed copies kept, a link change before the import kept by it; each event; the pass refreshing title, archived and deleted by ID, a thread missing from the listing but not deleted kept, the 200 bound and its order; a start recorded on confirmation, from BB's creation event, and by the pass after a missed event, with the retry answering it.
 - [`test/linked-threads.test.ts`](../../plugins/gtd/test/linked-threads.test.ts): Done and the retry from the record, with every BB thread call pinned, and none listing BB's threads without `threadIds` other than the agent's open listing and the lost-start lookup.
 - [`test/project-done.test.ts`](../../plugins/gtd/test/project-done.test.ts): the keep rule, including hidden workers queued or stopping under a linked thread.
+- The review's gaps: a listing shifted by an archive mid-listing, and a turn started after the listing, in a linked thread and in its child. Both tests fail on the code before the fix. A start recorded by the pass, then unlinked with its copy failing, is not brought back by the caller's retry.
 
-Unit tests 297, specs 238 and 73 scenarios, UI tests 35, typecheck clean.
+Unit tests 299, specs 238 and 73 scenarios, UI tests 35, typecheck clean.
 
 ## Verification
 
-To be completed before go-live: rendered review, Inbox Zero's tests and sync rehearsal against the build before and after, the registration capture comparison, and after the reload the import's log line and status counts on the owner's data.
+- **Registrations.** Captured in a fake host, the agent tools, RPC methods, CLI and its help, schedules, services, mention providers, settings and the offline classification are the same as the build before. The only difference is five thread event handlers, for `thread.created`, `thread.idle`, `thread.archived`, `thread.deleted` and `thread.unarchived`.
+- **Rendered review.** The review script, run in a disposable BB with synthetic data, renders and checks every page at desktop and phone widths and by keyboard, on the build before and this one, with the same 211 evidence files. No page changed.
+- **Inbox Zero.** Its typecheck, tests (158, 152 passing, 6 skipped) and iCloud sync rehearsal (12, 9 passing, 3 skipped) give the same counts against the build before and this one. The rehearsal ran in a disposable job with a short temporary folder, because the sync socket path is too long under the job's own folder.
+- **Live.** To be added after the reload: the import's log line and the status counts on the owner's data.
 
 ## Review
 
-To be completed.
+An independent read-only review checked the code against the requirements and ran the tests. It confirmed that reads never ask BB, that link commands commit first and copy to BB best effort, that starts, the pass and the import follow the plan, that nothing logs titles or names, and that `application/` keeps its layering. It found:
+
+- **The keep rule's two gaps, fixed** (see [Readers](#readers)). The skipped-page gap was new in this slice: before, a thread the walk skipped was not a candidate either.
+- **A start could bring back a link removed since, fixed.** The retry asked BB again even after GTD recorded the start, and recording did not check whether the request was already answered.
+- **An import whose transaction failed stayed "running" until a restart, fixed:** it now waits and is retried by the next pass.
+- **A thread BB stopped listing without deleting it stayed first in the refresh queue, fixed.**
+- **A deleted thread stayed counted in `copyFailures`, fixed.**
+- **A start's metadata holding links of both kinds kept only the last, fixed;** GTD starts threads with one kind.
+- **Test wording.** A comment credited the refresh with what a second import did, and the "import keeps it" test passed through the BB copy rather than `keep`. Both corrected.
+- **Left as known gaps:**
+  - An event that arrives while the import walks BB can be overwritten by the walk's older copy. The next pass corrects it.
+  - A link command racing the pass's lookup of a lost start, before GTD has recorded that start, can still see the start recorded from BB's metadata. It needs a caller to change a thread GTD has not yet recorded, within the lookup's round trip.
+  - The per-thread lock is exercised in tests by changing GTD's record directly, not by a competing link command.
+  - The tests' synthetic BB includes archived threads in a by-ID listing; that BB does so rests on the live measurement above.
 
 ## Size
 
-Non-test GTD source is 15,440 lines, against 14,957 at the slice's base (+483), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`. Most of it is the record's operations and the BB port (`application/thread-links.ts`, `core/thread-references.ts`) and the store (`adapters/thread-link-sqlite.ts`, 88 lines).
+Non-test GTD source is 15,482 lines, against 14,957 at the slice's base (+525), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`. Most of it is the record's operations and the BB port (`application/thread-links.ts`, `core/thread-references.ts`) and the store (`adapters/thread-link-sqlite.ts`, 88 lines).

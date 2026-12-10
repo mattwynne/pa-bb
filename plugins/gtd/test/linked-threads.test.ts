@@ -35,9 +35,12 @@ const panelDone = (d: Linked['d'], fence: Linked['fence']) => effects(d, d.rpc('
 const agentDoneCall = (d: Linked['d'], fence: Linked['fence']) => effects(d, d.tool('gtd_change_project', { ...fence, status: 'done' }, 'thr_caller'));
 /** One read of threads by ID, as GTD makes it: hidden and archived ones included. */
 const byId = (...ids: string[]) => `list threadIds=${ids.join(',')} archived=undefined offset=0 includeHidden=true limit=${ids.length}`;
-/** The agent's Done reads BB's open threads once, for what archiving a linked thread would reach. */
-const openListing = (count: number) => [`list archived=false offset=0 includeHidden=true limit=100`,
-  ...(count ? [`list archived=false offset=${count} includeHidden=true limit=100`] : [])];
+/**
+ * The agent's Done reads BB's open threads once, for what archiving a linked thread would reach, then reads the threads it
+ * listed by ID, to know none left the open threads while it listed them.
+ */
+const openListing = (...ids: string[]) => [`list archived=false offset=0 includeHidden=true limit=100`,
+  ...(ids.length ? [`list archived=false offset=${ids.length} includeHidden=true limit=100`, byId(...ids)] : [])];
 /** The lookup of a lost start: the threads GTD started, open then archived, and the metadata of those created since it asked. */
 const lookup = (candidates: string[]) => ['list originPluginId=gtd archived=false offset=0 includeHidden=true limit=100',
   'list originPluginId=gtd archived=true offset=0 includeHidden=true limit=100', ...(candidates.length ? [`listPluginMetadata ${candidates.join(',')}`] : [])];
@@ -68,7 +71,7 @@ test('Done archives an open linked thread, skips an archived one, and leaves Are
   d.threads.threads.get('thr_open')!.archived = false;
   const agent = await agentDoneCall(d, fence);
   assert.deepEqual(agent, { answer: agentDone(fence.id, { threadsArchived: 1, threadsLeftRunning: 0, callerThreadLeftOpen: false }),
-    logs: [], archived: ['thr_archived', 'thr_open'], calls: [calls[0], ...openListing(4), ...calls.slice(1)] });
+    logs: [], archived: ['thr_archived', 'thr_open'], calls: [calls[0], ...openListing('thr_open', 'thr_area', 'thr_area_by_path', 'thr_gate'), ...calls.slice(1)] });
   noWalk(agent.calls);
 });
 
@@ -80,13 +83,54 @@ test('Done leaves the caller\'s own thread and a thread mid-turn open, and reads
   assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 1, threadsLeftRunning: 1, callerThreadLeftOpen: true }),
     logs: [], archived: ['thr_idle'],
     // The check after archiving reads only the threads Done did not leave open.
-    calls: [byId('thr_caller', 'thr_idle', 'thr_running'), ...openListing(3), byId('thr_idle'), 'archive thr_idle', byId('thr_idle')] });
+    calls: [byId('thr_caller', 'thr_idle', 'thr_running'), ...openListing('thr_caller', 'thr_running', 'thr_idle'), byId('thr_idle'), 'archive thr_idle', byId('thr_idle')] });
   // The panel's Done keeps nothing open, and lists BB's threads only by ID.
   d.threads.threads.get('thr_idle')!.archived = false;
   await d.rpc('changeProject', { ...fence, change: { kind: 'reopen' } });
   const panel = await panelDone(d, fence);
   assert.deepEqual(panel.archived, ['thr_caller', 'thr_idle', 'thr_running']);
   assert.ok(panel.calls.every(call => !call.startsWith('list ') || call.startsWith('list threadIds=')), JSON.stringify(panel.calls));
+});
+
+test('an agent\'s Done reads BB\'s open threads again when one left them while it listed, so a shifted page hides no running turn', async t => {
+  const { d, fence } = await linked();
+  t.after(() => d.dispose());
+  // A linked thread exactly at the second page, with a child mid-turn: archiving a thread from the first page while Done lists
+  // moves the linked thread onto the first page, already read.
+  const fillers = Array.from({ length: 99 }, (_, i) => ({ id: `thr_f${String(i).padStart(3, '0')}` }));
+  d.threads.add({ id: 'thr_caller', status: 'active' }, ...fillers, { id: 'thr_late', project: fence },
+    { id: 'thr_late_child', status: 'active', parentThreadId: 'thr_late' });
+  await d.importLinks();
+  let shifted = false;
+  d.threads.onList = page => {
+    if (!shifted && d.threads.calls.at(-1) === 'list archived=false offset=0 includeHidden=true limit=100') {
+      shifted = true;
+      d.threads.threads.get('thr_f000')!.archived = true;
+    }
+    return page;
+  };
+  const agent = await agentDoneCall(d, fence);
+  assert.deepEqual([agent.answer, agent.archived], [agentDone(fence.id, { threadsArchived: 0, threadsLeftRunning: 1, callerThreadLeftOpen: false }), ['thr_f000']]);
+  assert.equal(agent.calls.filter(call => call === 'list archived=false offset=0 includeHidden=true limit=100').length, 2);
+});
+
+test('an agent\'s Done leaves open a linked thread whose turn, or whose child\'s, started after it listed BB\'s open threads', async t => {
+  const { d, fence } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_caller', status: 'active' }, { id: 'thr_one', project: fence }, { id: 'thr_two', project: fence },
+    { id: 'thr_two_child', parentThreadId: 'thr_two' }, { id: 'thr_three', project: fence });
+  await d.importLinks();
+  // Once the listing is checked, a turn starts in thr_one and in thr_two's child.
+  d.threads.onList = page => {
+    if (d.threads.calls.at(-1)?.startsWith('list threadIds=thr_caller,')) {
+      d.threads.threads.get('thr_one')!.status = 'active';
+      d.threads.threads.get('thr_two_child')!.status = 'starting';
+    }
+    return page;
+  };
+  const agent = await agentDoneCall(d, fence);
+  assert.deepEqual([agent.answer, agent.archived], [agentDone(fence.id, { threadsArchived: 1, threadsLeftRunning: 2, callerThreadLeftOpen: false }), ['thr_three']]);
+  assert.ok(agent.calls.includes(byId('thr_two', 'thr_two_child')), JSON.stringify(agent.calls));
 });
 
 test('a thread whose link changed to another Project while Done runs is not archived, and Done still succeeds', async t => {
@@ -120,7 +164,7 @@ test('a thread BB no longer has is not archived; one deleted between the check a
     calls: [byId('thr_deleted', 'thr_open'), byId('thr_open'), 'archive thr_open', byId('thr_deleted', 'thr_open')] });
   await d.rpc('changeProject', { ...fence, change: { kind: 'reopen' } });
   d.threads.add({ id: 'thr_going', project: fence });
-  // GTD's scheduled refresh has since forgotten the deleted thread's link.
+  // Imported again, for the thread added to BB: the deleted thread is not in BB's listing, so its link is gone. (The pass's removal by ID is pinned in thread-record.test.ts.)
   await d.importLinks();
   assert.deepEqual(d.recorded('thr_deleted'), []);
   // Deleted after Done checked it, before it is archived.
@@ -137,12 +181,12 @@ test('a thread archived elsewhere while Done runs is answered as archived', asyn
   await d.importLinks();
   // Archived after Done checked it, before it is archived: BB's archive answers nothing new, and GTD asks again.
   d.threads.onList = (page, _) => {
-    if (d.threads.calls.filter(call => call === byId('thr_elsewhere')).length === 2) queueMicrotask(() => { d.threads.threads.get('thr_elsewhere')!.archived = true; });
+    if (d.threads.calls.filter(call => call === byId('thr_elsewhere')).length === 3) queueMicrotask(() => { d.threads.threads.get('thr_elsewhere')!.archived = true; });
     return page;
   };
   assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 0, threadsLeftRunning: 0, callerThreadLeftOpen: false }),
     logs: [], archived: ['thr_elsewhere'],
-    calls: [byId('thr_elsewhere'), ...openListing(1), byId('thr_elsewhere'), 'archive thr_elsewhere', 'get thr_elsewhere', byId('thr_elsewhere')] });
+    calls: [byId('thr_elsewhere'), ...openListing('thr_elsewhere'), byId('thr_elsewhere'), 'archive thr_elsewhere', 'get thr_elsewhere', byId('thr_elsewhere')] });
   // Archived before Done reached it: nothing to archive.
   d.threads.onList = undefined;
   await d.rpc('changeProject', { ...fence, change: { kind: 'reopen' } });

@@ -45,7 +45,11 @@ export function sqliteThreadLinkStore(db: Db): ThreadLinkStore {
         .run(copy.title, copy.archived ? 1 : 0, copy.createdAt, at, threadId);
       return before.title !== copy.title || !!before.archived !== copy.archived ? 'changed' : 'unchanged';
     },
-    remove: threadId => db.prepare('DELETE FROM gtd_thread_links WHERE thread_id = ?').run(threadId).changes > 0,
+    add: insert,
+    remove(threadId) {
+      db.prepare('DELETE FROM gtd_thread_link_copy_failures WHERE thread_id = ?').run(threadId);
+      return db.prepare('DELETE FROM gtd_thread_links WHERE thread_id = ?').run(threadId).changes > 0;
+    },
     stalest: limit => db.prepare<[number], { thread_id: string }>(
       'SELECT thread_id FROM gtd_thread_links GROUP BY thread_id ORDER BY min(refreshed_at), thread_id LIMIT ?').all(limit).map(row => row.thread_id),
     copyFailed(threadId, failed, at) {
@@ -74,8 +78,9 @@ export function sqliteThreadStarts(db: Db) {
     pending: (since: number) => db.prepare<[number], { id: string; requested_at: number | null }>(`SELECT id, requested_at FROM thread_requests
       WHERE thread_id IS NULL AND recorded_thread_id IS NULL AND requested_at >= ? ORDER BY requested_at`).all(since)
       .map(row => ({ requestId: row.id, requestedAt: row.requested_at })),
-    found: (requestId: string, threadId: string) =>
-      void db.prepare('UPDATE thread_requests SET recorded_thread_id = ? WHERE id = ? AND recorded_thread_id IS NULL').run(threadId, requestId),
+    /** Mark the thread found for a start: false when the request was already answered or found. */
+    found: (requestId: string, threadId: string) => db.prepare(
+      'UPDATE thread_requests SET recorded_thread_id = ? WHERE id = ? AND thread_id IS NULL AND recorded_thread_id IS NULL').run(threadId, requestId).changes > 0,
   };
 }
 

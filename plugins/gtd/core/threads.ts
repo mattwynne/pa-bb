@@ -78,11 +78,16 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
         const encoded = JSON.stringify(action ? { ...ref, kind, line: action.line, version: action.version }
           : review ? { ...ref, kind, purpose } : kind === 'project' ? ref : { ...ref, kind });
         const stableId = (await catalogProject?.({ ...ref, kind }, signal))?.stableId;
-        const prior = db.prepare('SELECT reference, thread_id, requested_at FROM thread_requests WHERE id = ?').get(input.requestId) as
-          { reference: string; thread_id: string | null; requested_at: number | null } | undefined;
+        const prior = db.prepare('SELECT reference, thread_id, requested_at, recorded_thread_id FROM thread_requests WHERE id = ?').get(input.requestId) as
+          { reference: string; thread_id: string | null; requested_at: number | null; recorded_thread_id: string | null } | undefined;
         if (prior) {
           if (prior.reference !== encoded) throw new Error('The request belongs to a different reference.');
           if (prior.thread_id) return { threadId: prior.thread_id };
+          // GTD recorded the thread from BB's announcement or its scheduled lookup: the retry answers it from GTD's record.
+          if (prior.recorded_thread_id) {
+            if (confirm(input.requestId, prior.recorded_thread_id)) await action?.onCreated();
+            return { threadId: prior.recorded_thread_id };
+          }
           if (!starts) throw new Error('Thread evidence is unavailable.');
           // Among the threads GTD started since it asked, the one whose metadata names this request.
           const matches = await starts.find(input.requestId, prior.requested_at, signal);

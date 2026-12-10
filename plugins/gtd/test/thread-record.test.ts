@@ -185,7 +185,13 @@ test('a thread GTD starts is recorded with its copy when BB confirms it; a lost 
   d.threads.calls = [];
   await pass(d);
   assert.ok(!d.threads.calls.some(call => call.startsWith('list originPluginId=')));
+  // Unlinked since, with its copy to BB failing: the retry answers from GTD's record and does not bring the link back.
+  d.threads.failLink = true;
+  assert.equal(await d.rpc('associate', { threadId: unseen.id, project: null }), null);
+  d.threads.failLink = false;
+  d.threads.calls = [];
   assert.deepEqual(await d.rpc('newThread', { ...gate, requestId: missed }), { threadId: unseen.id });
+  assert.deepEqual([d.recorded(unseen.id), d.threads.calls], [[], []]);
   assert.deepEqual(await d.rpc('newThread', { ...fence, requestId: announced }), { threadId: lost.id });
 });
 
@@ -195,8 +201,11 @@ test('until GTD has imported the links BB held, a link change is still GTD\'s, a
   d.threads.add({ id: 'thr_one', project: fence });
   d.installation.host.bb.storage.database().prepare('DELETE FROM gtd_thread_link_catalog').run();
   d.installation.host.bb.storage.database().prepare('DELETE FROM gtd_thread_links').run();
+  // Its copy to BB fails, so BB still holds the old link when the import reads it.
+  d.threads.failLink = true;
   assert.equal(await d.rpc('associate', { threadId: 'thr_one', project: gate }), null);
-  assert.deepEqual(d.threads.threads.get('thr_one')!.project, gate);
+  d.threads.failLink = false;
+  assert.deepEqual(d.threads.threads.get('thr_one')!.project, fence);
   await d.importLinks();
   assert.deepEqual(await d.rpc('readThreadLinks', { threadIds: ['thr_one'] }), { thr_one: { project: gate } });
 });
