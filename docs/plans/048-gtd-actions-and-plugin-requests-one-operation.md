@@ -1,6 +1,6 @@
 # 048 — Actions and plugin requests: one operation, every front door
 
-**Status** · Implemented and reviewed; go-live pending. Follows [046](046-gtd-projects-and-thread-links-one-operation.md).
+**Status** · Delivered and running on local-path BB. Follows [046](046-gtd-projects-and-thread-links-one-operation.md).
 
 Every user operation on an Action now has one operation function, and so does every request another BB plugin makes of GTD. Its RPC method, its agent tool and the panel each parse, call that function and format the answer. `server/actions.ts` only builds the operations and registers their doors. Nothing a person or an agent sees changed. The rule is set out in [ADR 0014](../adrs/0014-one-operation-every-front-door.md).
 
@@ -167,4 +167,18 @@ The panel's source did not change. Its bundle differs from the build before only
 
 ## Go-live
 
-To be completed.
+The slice went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data.
+
+**Before the reload:**
+- A database backup and checksums of the Areas, Projects, People and Contexts folders were taken.
+- No Inbox Zero review was in progress, no request was queued or in delivery, and GTD had written nothing for over an hour.
+- The build before and the final build were tried on fresh copies of the live database and vault through one full audit rotation. Both kept the same owners, lists, counts, holds and conversations, and neither changed a vault file or attempted a write. They differed in one timing figure and, in one run, in one extra startup pass of the people check, which earlier slices also saw vary with timing. A first pair of trials was set aside because the trial's access fingerprint no longer matched the test installation, which had moved in 047; the trial now fails if that happens.
+- Every Project, Area and person page, 321 in all, was captured as counts and section states.
+- The loaded build is byte for byte the build that was compared and tried.
+
+**After the reload, reads only:**
+- All 321 pages were identical, and so were the in-step read, the job checks and the audit rotation.
+- Every minute and five-minute job ran after the reload with the same coverage, and none was overdue. The hourly history job ran at its next hour. The one-time imports job does not run once the imports are done, as before.
+- A session started after the reload received the same 47 GTD tools in the same order.
+- No vault file changed, and no warning appeared.
+- No Action was added or changed through GTD between the reload and the last check, so there is no delivery to report.
