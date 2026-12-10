@@ -38,7 +38,7 @@ GTD saves the change at once and the project keeps its ID. Obsidian then catches
 
 Calling plugins can submit project creation, action creation and action status changes using a stable request ID. GTD records the command before acknowledging it and resumes pending work after restart. Dependent commands wait for the prerequisite to apply. Callers that need completion for an approved next step can ask GTD for the exact command's outcome.
 
-A Project command is applied when GTD commits it, and Obsidian catches up afterwards. An Area action is applied when Obsidian accepts the local save. The Obsidian and iCloud plugins handle sync and file recovery. Run `bb gtd mutations needing-attention` to see accepted GTD commands that need a decision.
+A Project or Action command is applied when GTD commits it, and Obsidian catches up afterwards. The Obsidian and iCloud plugins handle sync and file recovery. Run `bb gtd mutations needing-attention` to see accepted GTD commands that need a decision.
 
 ## People and roles
 
