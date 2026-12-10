@@ -1,31 +1,16 @@
-import { mailProvider, mailStatus, type MailStatus } from '../core/correspondence.ts';
 import { conversationId, registerCorrespondenceTools } from '../core/correspondence-tools.ts';
 import { correspondenceOf, correspondenceOperations } from '../application/correspondence-operations.ts';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { msgvaultArchive } from '../adapters/mail-archive.ts';
+import { mailStatusLookup } from '../adapters/mail-status.ts';
 import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { type Handlers } from './answers.ts';
 
 export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { writes, diagnose, localProject, conversations, imports, reactivationClock } = gtd;
-  const pendingMail = new Map<string, Promise<MailStatus>>();
-  const lookupMail = (url: string) => {
-    const existing = pendingMail.get(url);
-    if (existing) return existing;
-    if (writes.closing() || pendingMail.size >= 4) return Promise.resolve({ status: 'unavailable' } as const);
-    const fastmail = mailProvider(url) === 'fastmail';
-    const lookup = guarded.sdk.plugins.callRpc<MailStatus>({
-      pluginId: fastmail ? 'fastmail' : 'google-workspace',
-      method: fastmail ? 'fastmailConversationStatus' : 'gmailConversationStatus', input: { url },
-      outputSchema: mailStatus, signal: AbortSignal.timeout(20_000),
-    }).catch(() => {
-      diagnose('correspondence_mail', 'source_unavailable');
-      return { status: 'unavailable' } as const;
-    }).finally(() => pendingMail.delete(url));
-    pendingMail.set(url, lookup);
-    return lookup;
-  };
+  // One lookup for the Project and the Area doors.
+  const lookupMail = mailStatusLookup(guarded.sdk, writes.closing, diagnose);
   const mailActions = correspondenceOperations({ conversations, project: ref => localProject(ref)?.project.id, mail: lookupMail,
     waiting: imports.conversationWaiting, archive: msgvaultArchive(guarded.sdk), warn: stage => guarded.log.warn(`GTD ${stage} unavailable`),
     conversationId, clock: reactivationClock });
