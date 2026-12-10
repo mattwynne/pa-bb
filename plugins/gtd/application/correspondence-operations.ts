@@ -10,6 +10,10 @@ export type MailStatus = { status: 'ok'; unread: number; sender: string | null; 
 /** A Project's conversations as the panel and Inbox Zero read them, and why its note does not show them, if it waits. */
 export type ProjectCorrespondence = { active: { links: Link[] }; archived: { links: Link[] };
   snoozed: { links: (Link & { returnDate: string })[] }; notUpdated?: { id: string; reason: string } };
+type ArchiveMatches = { status: 'ok'; partial: boolean; hasMore: boolean;
+  matches: { account: string; id: number; email: string; subject: string; from: string | null; sentAt: string | null }[] }
+  | { status: 'unconfigured' | 'unavailable' };
+type ArchiveVerification = { status: 'verified'; url: string; title: string } | { status: 'ambiguous' | 'unresolved' | 'unavailable' };
 type Refused = Exclude<ConversationOutcome['state'], 'applied' | 'unchanged'>;
 type ChangeResult = { state: 'snoozed' | 'unsnoozed' | 'unchanged' }
   | { state: 'blocked'; reason: 'not_listed' | 'archived' | 'unread' | 'mail_unavailable' | 'full' | 'date_due' | 'conflict' | 'import_waiting' };
@@ -23,6 +27,11 @@ export type CorrespondencePorts = {
   mail(url: string): Promise<MailStatus>;
   /** Which part of the one-time import GTD waits for. */
   waiting(): { stage: 'projects' | 'areas' | 'people' | 'profiles' | 'standards' | 'correspondence'; reason: string; categories: string[] };
+  /** The mail archive: a search, and the conversation link of one of its results. Each throws when the archive cannot answer. */
+  archive: { search(input: { query: string; limit: number }, signal: AbortSignal): Promise<ArchiveMatches>;
+    resolve(input: { account: string; id: number }, signal: AbortSignal): Promise<ArchiveVerification> };
+  /** Writes the line that says the archive was unavailable. */
+  warn(stage: 'correspondence_archive_search' | 'correspondence_archive_verify'): void;
   /** The ID GTD gives a saved URL. */
   conversationId(url: string): string;
   clock(): number;
@@ -156,6 +165,24 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
     return !outcome ? 'receipt_missing' as const
       : outcome.state === 'applied' || outcome.state === 'unchanged' ? 'saved_link_missing' as const : 'not_saved' as const;
   }
+  /** Search the mail archive for conversations to add. A caller who cancelled is answered unavailable, with no line. */
+  async function findArchived(query: string, signal: AbortSignal): Promise<ArchiveMatches> {
+    try { return await ports.archive.search({ query, limit: 15 }, signal); }
+    catch {
+      if (!signal.aborted) ports.warn('correspondence_archive_search');
+      return { status: 'unavailable' };
+    }
+  }
+  /** Resolve an archive result to its conversation link: unresolved unless the link is a mail conversation GTD can save. */
+  async function verifyArchived(selection: { account: string; id: number }, signal: AbortSignal): Promise<ArchiveVerification> {
+    try {
+      const result = await ports.archive.resolve(selection, signal);
+      return result.status === 'verified' && !mailProvider(result.url) ? { status: 'unresolved' } : result;
+    } catch {
+      if (!signal.aborted) ports.warn('correspondence_archive_verify');
+      return { status: 'unavailable' };
+    }
+  }
   /** Save a conversation its provider confirms. A repeated operation ID answers its first outcome. */
   const add = async (input: Reference & { url: string; title: string; status?: 'active' | 'archived'; expectedHash?: string;
     operationId: string }, signal: AbortSignal) => {
@@ -182,6 +209,6 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
   };
-  return { view, read, open, archive, change, refresh, add, inspectReview };
+  return { view, read, open, archive, change, refresh, add, inspectReview, findArchived, verifyArchived };
 }
 export type CorrespondenceOperations = ReturnType<typeof correspondenceOperations>;

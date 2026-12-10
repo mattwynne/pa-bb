@@ -2,7 +2,7 @@ import { mailProvider, mailStatus, type MailStatus } from '../core/correspondenc
 import { conversationId, registerCorrespondenceTools } from '../core/correspondence-tools.ts';
 import { correspondenceOf, correspondenceOperations } from '../application/correspondence-operations.ts';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
-import { rpcContract } from '../contract.ts';
+import { msgvaultArchive } from '../adapters/mail-archive.ts';
 import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { type Handlers } from './answers.ts';
@@ -27,32 +27,12 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
     return lookup;
   };
   const mailActions = correspondenceOperations({ conversations, project: ref => localProject(ref)?.project.id, mail: lookupMail,
-    waiting: imports.conversationWaiting, conversationId, clock: reactivationClock });
+    waiting: imports.conversationWaiting, archive: msgvaultArchive(guarded.sdk), warn: stage => guarded.log.warn(`GTD ${stage} unavailable`),
+    conversationId, clock: reactivationClock });
   registerCorrespondenceTools(guarded, mailActions);
   return { lookupMail, rpc: {
-      async findArchivedMail({ query }, context) {
-        try {
-          return await guarded.sdk.plugins.callRpc({
-            pluginId: 'msgvault', method: 'searchArchivedMail', input: { query, limit: 15 },
-            outputSchema: rpcContract.findArchivedMail.output, signal: context.experimental_signal,
-          });
-        } catch {
-          if (!context.experimental_signal.aborted) guarded.log.warn('GTD correspondence_archive_search unavailable');
-          return { status: 'unavailable' } as const;
-        }
-      },
-      async verifyArchivedMail(input, context) {
-        try {
-          const result = await guarded.sdk.plugins.callRpc({
-            pluginId: 'msgvault', method: 'resolveArchivedConversation', input,
-            outputSchema: rpcContract.verifyArchivedMail.output, signal: context.experimental_signal,
-          });
-          return result.status === 'verified' && !mailProvider(result.url) ? { status: 'unresolved' } as const : result;
-        } catch {
-          if (!context.experimental_signal.aborted) guarded.log.warn('GTD correspondence_archive_verify unavailable');
-          return { status: 'unavailable' } as const;
-        }
-      },
+      findArchivedMail: ({ query }, context) => mailActions.findArchived(query, context.experimental_signal),
+      verifyArchivedMail: (input, context) => mailActions.verifyArchived(input, context.experimental_signal),
       addCorrespondence: (input, context) => mailActions.add(input, context.experimental_signal),
       inspectReviewCorrespondence(input, context) {
         const caller = context.experimental_caller;
