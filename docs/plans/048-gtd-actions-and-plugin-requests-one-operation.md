@@ -134,6 +134,10 @@ These branches can be reached only by replaying a request ID recorded while Obsi
 - `contract.ts`: `saved_locally_pending_sync` and `uncertain` in the `changeNoteAction` and `changeAreaAction` output schemas. No other plugin reads these schemas: GTD's panel is their only caller. Agents see the same values in the Action tools' answers. Inbox Zero reads none of them.
 - `changeAreaAction` and `readAreaActions`, entry points nothing calls.
 
+**Done** in [050](050-gtd-remove-obsidian-owned-list-code.md), except two items this inventory got wrong, which a front door still reaches and which stay:
+- the delivery's check that an adding request belongs to the list's generation. A change naming an addition applied before GTD's store has no record of it reaches the check, and without it delivery would edit an Action by its words;
+- the panel's unconfirmed-save state, its alert, operation ID and "Reload actions" button. A lost reply sets them; only the `uncertain` branch and the success term were dead.
+
 ## Review
 
 An independent read-only review compared the code before and after, line by line. It found no change to an answer, refusal, log line, transaction boundary or order of effects. It also found no request that could now be applied twice, lost, or reported applied before the store committed it. It confirmed that every method passed without its object is a closure, and that both late-bound ports are bound before any door or schedule can call them.
