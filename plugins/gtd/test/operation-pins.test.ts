@@ -26,13 +26,11 @@ function actions(overrides: Partial<ActionPorts<ActionChangeInput>> = {}) {
   return { operations: actionOperations(ports), changes, prefixed, at: (time: number) => { now = time; } };
 }
 
-test('a thread start names the receipt when the in-progress write is unconfirmed, and asks for a refresh when it fails', async () => {
+test('a thread start asks for a refresh when the in-progress write is not saved or fails', async () => {
   for (const [state, warning] of [
-    ['pending', 'Thread started. Check Obsidian receipt op to confirm the action status.'],
-    ['needs_attention', 'Thread started. Check Obsidian receipt op to confirm the action status.'],
     ['unavailable', 'Thread started. Refresh the action to check its status.'],
     ['throws', 'Thread started. Refresh the action to check its status.'],
-    ['applied', undefined], ['local', undefined], ['unchanged', undefined],
+    ['local', undefined], ['unchanged', undefined],
   ] as const) {
     const { operations } = actions({
       change: () => { if (state === 'throws') throw new Error('store'); return state; },

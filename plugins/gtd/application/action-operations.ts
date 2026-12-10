@@ -163,12 +163,9 @@ export function actionOperations<C extends ActionChangeInput>(ports: ActionPorts
           },
           async onCreated() {
             try {
+              // A new operation ID, so the change is never a replay: saved, unchanged or not saved.
               const saved = await change({ ...target, operation: 'edit', line, version, status: 'in_progress' }, signal);
-              if (saved.outcome === 'saved_locally_pending_sync' || saved.outcome === 'saved_in_gtd' || saved.outcome === 'unchanged') return;
-              if (saved.outcome === 'uncertain') {
-                actionStatusWarning = `Thread started. Check Obsidian receipt ${saved.operationId} to confirm the action status.`;
-                return;
-              }
+              if (saved.outcome === 'saved_in_gtd' || saved.outcome === 'unchanged') return;
             } catch {
               // The action write path logs its own failure. Keep the confirmed thread available.
             }
