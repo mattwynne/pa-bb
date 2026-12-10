@@ -159,6 +159,8 @@ Inbox Zero's iCloud sync rehearsal "approved project correspondence" fails, with
 
 So the failure is in the rehearsal's expectations and setup, not in what GTD or Inbox Zero does for the owner. Porting the rehearsal is its own task.
 
+**Done** in [049](049-inbox-zero-correspondence-rehearsal.md): the rehearsal asserts GTD's own write path and passes in all three cases.
+
 ## Rendered review
 
 The default run of the rendered review was run in a disposable BB with synthetic data, at 1280 and 390 px, on the build before the slice and the build after. It covers every mode except `flow-history` and `person-avatar`, and so every mode that shows an Action added, changed, completed, converted to a Project or started as a thread: `project-actions`, `project-actions-list`, `area-actions`, `action-contexts` and `browser-flow`. Both builds passed all 54 checks.

@@ -1948,17 +1948,34 @@ async function syncCorrespondence(t, mode) {
   const { reviewSyncFixture } = await import('../../icloud/test/review-sync-fixture.mjs');
   for (const scenario of ['ordinary scan', 'idle', 'changed before write']) await t.test(scenario, async subtest => {
     const scanning = scenario === 'ordinary scan';
-    const rejected = scenario === 'changed before write';
+    const edited = scenario === 'changed before write';
     const f = fixture();
     const emailUrl = f.messages[0].url;
-    const vault = await reviewSyncFixture(subtest, project, emailUrl, { mode, rejectBeforeWrite: rejected });
-    const { publish, submit, until, view } = await customReview(subtest, undefined, f);
+    const vault = await reviewSyncFixture(subtest, project, emailUrl, { mode });
+    const { deck, diagnostics, publish, submit, until, view } = await customReview(subtest, undefined, f);
+    const noteHash = text => createHash('sha256').update(text).digest('hex');
+    const { source, id } = project;
+    const section = '\n## Active conversations\n\n- [Loading entrance](<' + emailUrl + '>)\n';
+    // The owner adds a line to the note in Obsidian on another device; iCloud brings it to this server.
+    const ownerEdit = vault.note + 'Owner note.\n';
+    // GTD's writes to the Project note, as they reach Obsidian.
+    const writes = [];
+    vault.hooks.beforeSectionWrite = async input => {
+      writes.push(input);
+      if (edited && writes.length === 1) {
+        await vault.writeReplica(ownerEdit);
+        await vault.scanAgain();
+        assert.equal(await vault.canonical(), ownerEdit);
+      }
+    };
     const saveFinished = Promise.withResolvers();
     const checkingLink = Promise.withResolvers();
     const releaseReadBack = Promise.withResolvers();
     const inspections = [];
+    const gtdCalls = [];
     let request, saveResult;
     f.extra.addCorrespondence = async (input, signal) => {
+      gtdCalls.push('addCorrespondence');
       request = input;
       try {
         saveResult = await vault.gtd('addCorrespondence', input, signal);
@@ -1966,6 +1983,7 @@ async function syncCorrespondence(t, mode) {
       } finally { saveFinished.resolve(); }
     };
     f.extra.readCorrespondence = async (input, signal) => {
+      gtdCalls.push('readCorrespondence');
       if (saveResult?.state === 'added') {
         checkingLink.resolve();
         await releaseReadBack.promise;
@@ -1973,8 +1991,17 @@ async function syncCorrespondence(t, mode) {
       return vault.gtd('readCorrespondence', input, signal);
     };
     f.extra.inspectReviewCorrespondence = (input, signal) => {
+      gtdCalls.push('inspectReviewCorrespondence');
       inspections.push(input.operationId);
       return vault.gtd('inspectReviewCorrespondence', input, signal);
+    };
+    const conversations = async () => (await vault.catalog()).conversations;
+    /** GTD's conversation catalog once it satisfies the check, waiting on GTD's own work only. */
+    const eventually = async check => {
+      let current;
+      for (let attempt = 0; attempt < 200 && !check(current = await conversations()); attempt++) await setTimeout(25);
+      assert.ok(check(current), JSON.stringify([current, writes.length]));
+      return current;
     };
     const item = { type: 'correspondence', project };
     const ready = await publish([item]);
@@ -1983,38 +2010,61 @@ async function syncCorrespondence(t, mode) {
     const finished = () => ['done', 'needs_you'].includes(view().conversations[0]?.status);
     try {
       await saveFinished.promise;
-      assert.equal(saveResult?.state, rejected ? 'not_saved' : 'added', JSON.stringify([saveResult, vault.logs()]));
+      // GTD records the conversation in its own store and answers for the review's operation.
+      assert.equal(saveResult?.state, 'added', JSON.stringify(saveResult));
       assert.match(request.operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
-      assert.deepEqual(vault.saves.map(save => save.operationId), [request.operationId]);
       assert.equal(saveResult.operationId, request.operationId);
-      const evidence = await vault.evidence(request.operationId);
-      if (rejected) {
-        assert.equal(saveResult.reason, 'changed');
-        assert.equal(evidence.receipt, null);
-        assert.equal(await vault.canonical(), vault.note + 'Concurrent edit.\n');
-        await until(finished, 50);
-        assert.equal(view().conversations[0].status, 'needs_you');
-        assert.deepEqual(operationNames(f), []);
-        assert.deepEqual(inspections, []);
-        const { result } = view().conversations[0];
-        assert.equal(result.archiveState, 'not_run');
-        assert.equal(result.items[0].diagnostic.operationId, request.operationId);
-        return;
-      }
+      // GTD's own reads show it under the Project.
+      assert.deepEqual(await vault.gtd('readCorrespondence', { source, id }), {
+        active: { links: [{ title: 'Loading entrance', url: emailUrl }] }, archived: { links: [] }, snoozed: { links: [] },
+      });
+      assert.equal(await vault.gtd('inspectReviewCorrespondence', { source, id, url: emailUrl, operationId: request.operationId }), 'linked');
       await checkingLink.promise;
       assert.equal(view().conversations[0].status, 'applying');
       assert.deepEqual(operationNames(f), []);
+      // GTD writes the note after its change, from the note as it read it; nothing goes through Obsidian's link writer.
+      await eventually(current => edited ? current.notUpdated.length : !current.awaitingObsidian);
+      assert.deepEqual(vault.saves, []);
+      assert.ok(writes.length, 'GTD wrote the Project note');
+      assert.deepEqual(writes.map(({ vaultId, path, heading }) => [vaultId, path, heading]),
+        writes.map(() => [source, id, 'Active conversations']));
+      assert.equal(writes[0].expectedHash, noteHash(vault.note));
+      if (edited) {
+        // The owner's edit reached the note after GTD read it: Obsidian refuses the write and GTD holds the list for the next pass.
+        assert.equal(writes.length, 1);
+        assert.equal((await vault.evidence(writes[0].operationId)).receipt, null);
+        assert.deepEqual(await conversations(), { state: 'imported', conversations: 1, awaitingObsidian: 1,
+          notUpdated: [{ id: /^id: (project-.+)$/m.exec(vault.note)[1], reason: 'save_refused' }] });
+        assert.equal(await vault.canonical(), ownerEdit);
+        // The review depends on GTD's answer, not on the note: it finishes and archives while the note waits.
+        assert.equal(await vault.gtd('inspectReviewCorrespondence', { source, id, url: emailUrl, operationId: request.operationId }), 'linked');
+        releaseReadBack.resolve();
+        await until(finished, 50);
+        assert.equal(view().conversations[0].status, 'done', JSON.stringify(view().conversations[0].result));
+        assert.deepEqual(operationNames(f), ['archive']);
+        const calls = JSON.stringify([gtdCalls, f.gtdReads, f.deliveryAttempts, f.operations]);
+        // GTD's scheduled pass writes the note against the owner's version.
+        await vault.catchUp();
+        await eventually(current => !current.awaitingObsidian);
+        for (let wake = 0; wake < 5; wake++) await deck.wake();
+        // The finished review stays finished: no further GTD call and no second archive.
+        assert.equal(JSON.stringify([gtdCalls, f.gtdReads, f.deliveryAttempts, f.operations]), calls);
+        assert.equal(view().conversations[0].status, 'done');
+        assert.equal(writes.length, 2);
+        assert.equal(writes[1].expectedHash, noteHash(ownerEdit));
+      }
+      assert.deepEqual(await conversations(), { state: 'imported', conversations: 1, awaitingObsidian: 0, notUpdated: [] });
+      const before = edited ? ownerEdit : vault.note;
       const text = await vault.logical();
-      const noteHash = text => createHash('sha256').update(text).digest('hex');
-      assert.equal(text, vault.note + '\n## Active conversations\n\n- [Loading entrance](<' + emailUrl + '>)\n');
+      assert.equal(text, before + section);
+      const evidence = await vault.evidence(writes.at(-1).operationId);
       assert.equal(evidence.receipt, 'saved_locally_pending_sync');
       assert.equal(evidence.hash, noteHash(text));
       assert.equal(evidence.receiptHash, evidence.hash);
-      assert.equal(evidence.receiptPreviousHash, noteHash(vault.note));
+      assert.equal(evidence.receiptPreviousHash, noteHash(before));
       assert.deepEqual(vault.commits.map(commit => commit.operationId), mode === 'legacy' ? [request.operationId] : []);
       assert.equal(await vault.canonical(), scanning && mode === 'legacy' ? vault.note : text);
       if (scanning) {
-        const { source, id } = project;
         const unrelated = { source, id, url: f.original('M2', 'T2').url, operationId: randomUUID() };
         assert.equal(await vault.gtd('inspectReviewCorrespondence', unrelated), 'receipt_missing');
       }
@@ -2024,7 +2074,11 @@ async function syncCorrespondence(t, mode) {
       assert.deepEqual(operationNames(f), ['archive']);
       assert.deepEqual(inspections, []);
       if (scanning) assert.equal((await vault.status()).mirrors[0].filesystem, vault.scanningFilesystem);
-      assert.doesNotMatch(vault.logs(), /invalid_path|Loading entrance|T1.M1/);
+      // Nothing private reaches GTD's, Obsidian's or iCloud's logs, or the review's diagnostics.
+      const logged = [vault.logs(), JSON.stringify([diagnostics, f.diagnostics])].join('\n');
+      const leaks = ['Loading entrance', emailUrl, project.title, 'Owner note'].filter(value => logged.includes(value));
+      assert.deepEqual([...leaks, ...(/\bM1\b/.test(logged) ? ['message ID'] : [])], []);
+      assert.doesNotMatch(vault.logs(), /invalid_path/);
     } finally { releaseReadBack.resolve(); }
   });
 }

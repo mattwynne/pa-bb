@@ -10,7 +10,7 @@ import { emptyState } from '../core/ports.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
 import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 
-export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBeforeWrite = false, areaId }) {
+export async function reviewSyncFixture(t, project, emailUrl, { mode, areaId }) {
   assert.ok(mode === 'direct' || mode === 'legacy');
   const scanningFilesystem = mode === 'direct' ? 'ready' : 'guarded';
   const directory = await mkdtemp('/tmp/pa-review-sync-');
@@ -51,7 +51,6 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
         if (method === 'addSectionLink') {
           saves.push(input);
           await hooks.beforeLinkSave?.(input);
-          if (rejectBeforeWrite) await writeFile(join(local, project.id), note + 'Concurrent edit.\n');
         }
         if (method === 'fileCommit') commits.push(input);
         if (method === 'applyNoteChange') {
@@ -163,7 +162,8 @@ export async function reviewSyncFixture(t, project, emailUrl, { mode, rejectBefo
     scanAgain: () => cloud.harness.behavior.runSchedule('selected-folder-sync'),
     evidence: (operationId, path = project.id) => rpc('gtd', 'obsidian', 'noteEvidence',
       { vaultId: project.source, path, operationId, includeReceiptHash: true }),
-    logs: () => JSON.stringify(obsidian.harness.inspection.logEntries),
+    /** What GTD, Obsidian and iCloud logged. */
+    logs: () => JSON.stringify([...hosts.values()].map(({ harness }) => harness.inspection.logEntries)),
     canonical: (path = project.id) => readFile(join(local, path), 'utf8'),
     async logical(path = project.id) {
       if (mode === 'direct') return this.canonical(path);
