@@ -9,7 +9,7 @@
   },
   "bb": {
     "name": "Inbox Zero",
-    "description": "Review Fastmail decisions, capture GTD actions and apply standing cleanup rules.",
+    "description": "Review Fastmail with approved plans and standing cleanup rules.",
     "branding": {
       "icon": "Inbox"
     },
@@ -22,11 +22,9 @@
   "scripts": {
     "build": "bb plugin build",
     "test": "cucumber-js --format progress && node --test test/*.test.mjs",
-    "test:sync": "PA_TEST_REVIEW_SYNC=1 ../icloud/node_modules/.bin/tsx --test --test-name-pattern 'through iCloud sync' test/review.test.mjs",
     "typecheck": "tsc --noEmit && bb plugin types --check"
   },
   "dependencies": {
-    "bb-plugin-gtd": "file:../gtd",
     "react-markdown": "10.1.0",
     "remark-breaks": "4.0.0",
     "remark-gfm": "4.0.1",

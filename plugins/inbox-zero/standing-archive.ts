@@ -1,7 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mailId } from './deck-contract.ts';
-import { evidence } from './review-execution.ts';
+import { evidence } from './review-mail.ts';
 
 export const standingScope = z.strictObject({
   emailId: mailId, paths: z.array(z.string().min(1).max(512)).min(1).max(25),

@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createRequire } from 'node:module';
 import fastmail from '../../fastmail/dist/server.js';
 import { decisionDeck } from '../deck.ts';
-import { reviewExecution } from '../review-execution.ts';
+import { reviewMail } from '../review-mail.ts';
 
 const requireFastmail = createRequire(new URL('../../fastmail/package.json', import.meta.url));
 const { createFakePluginHost } = await import(requireFastmail.resolve('@get-bb/plugin-sdk/testing'));
@@ -26,6 +26,7 @@ test('Fastmail account churn during preview and the original body read still yie
   t.after(() => host.harness.lifecycle.dispose());
   let writes = 0;
   let bodyReads = 0;
+  let busy = true;
   let memberIds = [emailId];
   let state = 0;
   await fastmail(host.bb, undefined, async (url, init) => {
@@ -40,6 +41,7 @@ test('Fastmail account churn during preview and the original body read still yie
       case 'Mailbox/get': return reply({ list: ['inbox', 'archive'].map(role => ({
         id: role, role, name: role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true },
       })), notFound: [] });
+      case 'Email/query': return reply({ ids: [], total: 0 });
       case 'Thread/get': return reply({ list: [{ id: conversationId, emailIds: memberIds }], notFound: [] });
       case 'Email/get':
         // A different conversation changes between every Email/get, including during body reads.
@@ -60,7 +62,7 @@ test('Fastmail account churn during preview and the original body read still yie
   const rows = [{ conversationId, emailId, subject: message.subject }];
   const diagnostics = [];
   const diagnose = (...failure) => diagnostics.push(failure);
-  const review = reviewExecution(mail, async () => assert.fail('Unexpected GTD call'), diagnose);
+  const review = reviewMail(mail);
   let stateOnDisk = { revision: 0, session: null };
   const deck = decisionDeck({ read: () => structuredClone(stateOnDisk), save: state => { stateOnDisk = structuredClone(state); } }, {
     review, diagnose,
@@ -72,7 +74,8 @@ test('Fastmail account churn during preview and the original body read still yie
       (await call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false })).rows,
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
     spawn: async () => 'thread', matches: async threadId => threadId === 'thread',
-    state: async () => ({ busy: true, pending: [] }), send: async () => {}, archive: async () => assert.fail('Unexpected thread archive'),
+    state: async () => ({ busy, pending: [] }), send: async () => {}, archive: async () => assert.fail('Unexpected thread archive'),
+    checklist: async () => [], progress: async keys => Object.fromEntries(keys.map(key => [key, { done: 0, total: 0 }])),
   });
   t.after(() => deck.dispose());
   const view = () => deck.view().session;
@@ -89,8 +92,7 @@ test('Fastmail account churn during preview and the original body read still yie
   const body = await deck.reviewOriginal('thread', sessionId, conversationId, emailId);
   assert.equal(body.text, 'The venue is available on Saturday.');
   assert.equal(bodyReads, 1);
-  await deck.publish('thread', { context: 'Venue availability confirmed.', excerpt: body.text, items: [] },
-    { inboxReviewSession: sessionId, inboxReviewConversation: conversationId });
+  await deck.ready('thread', sessionId, conversationId, { brief: 'Venue availability confirmed.', excerpt: body.text, archive: true });
   await until(() => view().current === conversationId);
   const [card] = view().conversations;
   assert.equal(card.status, 'ready');
@@ -99,7 +101,8 @@ test('Fastmail account churn during preview and the original body read still yie
   assert.equal(writes, 0);
 
   memberIds = [...memberIds, 'Mnew'];
-  await deck.submit({ sessionId, conversationId, revision: card.revision, requestId: randomUUID(), selected: [] });
-  await until(() => view().conversations[0].status === 'preparing');
-  assert.equal(writes, 0, 'a reply in the reviewed conversation invalidates the old approval');
+  await deck.approve({ sessionId, conversationId, fingerprint: card.card.plan.fingerprints.archive, requestId: randomUUID(), archive: true }, 'thread');
+  busy = false;
+  await until(() => view().conversations[0].status === 'needs_you');
+  assert.equal(writes, 0, 'a reply in the reviewed conversation prevents the archive');
 });

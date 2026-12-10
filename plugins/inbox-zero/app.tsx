@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, UrlLink, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc } from './deck-contract.ts';
-import { ConversationChat, ReviewCard, type Row } from './review-card.tsx';
+import { ConversationChat, PlanSteps, ReviewCard, type Row } from './review-card.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import './history.css';
 import './deck.css';
@@ -15,12 +15,11 @@ const tabs = [
 ] as const;
 type Tab = typeof tabs[number][0];
 const tabKey = 'inbox-zero-review-tab';
-const resultLabels = { done: 'Done', needs_you: 'Needs you', not_run: 'Not run', pending: 'Follow-up' };
 const preparationLabels: Partial<Record<Row['status'], string>> = {
-  screening: 'Screening', preparing: 'Preparing checklist', ready: 'Ready and waiting', blocked: 'Preparation stopped',
+  screening: 'Screening', preparing: 'Preparing plan', ready: 'Ready and waiting', blocked: 'Preparation stopped',
 };
 const recheckLabels = { queued: 'Recheck queued.', working: 'Rechecking preparation…', recovered: 'Recheck complete.', failed: 'Recheck stopped.' };
-const workLabels = { queued: 'Approved and queued', running: 'Applying checklist', follow_up: 'Follow-up in progress', archive: 'Checking the deferred archive', gtd: 'Waiting for GTD before archiving' };
+const workLabels = { queued: 'Approved and queued', running: 'Carrying out plan', archive: 'Checking and archiving' };
 const subjectOf = (row: Row) => row.subject || '(No subject)';
 
 /** One plain-language line for what Review is doing now. */
@@ -61,22 +60,19 @@ function ConversationLinks({ row }: { row: Row }) {
   </div>;
 }
 
-function ItemOutcomes({ row }: { row: Row }) {
-  if (!row.result?.items.length) return null;
-  return <ul className="deck-item-results">
-      {row.result.items.map(item => <li key={item.id}>
-        <span>{item.label}</span>
-        <span className={'deck-badge deck-badge-' + item.status}>{item.followUpOutcome === 'unconfirmed' ? 'Unconfirmed' : resultLabels[item.status]}</span>
-        <small className="deck-muted">{item.sentence}{item.nextStep && ' ' + item.nextStep}</small>
-      </li>)}
-    </ul>;
-}
-
-function DraftLink({ row }: { row: Row }) {
-  const draft = row.result?.items.find(item => item.draft)?.draft;
-  return draft ? <div className="deck-row-links">
-    <UrlLink href={draft.url} target="_blank" rel="noreferrer">Open draft in Fastmail</UrlLink>
-  </div> : null;
+function ApplyingPlan({ row }: { row: Row }) {
+  return <>
+    {row.planUnavailable && <p className="deck-muted" role="status">Plan progress unavailable.</p>}
+    {row.progress && <p role="status">{row.progress.done} of {row.progress.total} steps complete
+      {row.progress.active && <> · {row.progress.active}</>}</p>}
+    {row.planChange && <div className="deck-notice">
+      <strong role="status">Plan changed since approval</strong>
+      <div className="deck-plan-comparison">
+        <div><strong>Approved steps</strong><PlanSteps steps={row.planChange.approved} /></div>
+        <div><strong>Current steps</strong><PlanSteps steps={row.planChange.current} /></div>
+      </div>
+    </div>}
+  </>;
 }
 
 function AttentionBadge() {
@@ -123,13 +119,11 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
             onClick={event => { if (!busy) archiveResult(row, event.currentTarget); }}>Archive</button>
         </div>
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
-        <DraftLink row={row} />
         {row.attention && <AttentionDetails attention={row.attention} />}
         <AttentionThread row={row} busy={busy} open={openThread} />
-        {(row.result?.markedDoneAt || Boolean(row.result?.items.length) || row.threadId || row.mail || row.sourceUrl) && <details>
+        {(row.result?.markedDoneAt || row.threadId || row.mail || row.sourceUrl) && <details>
           <summary>Outcome details</summary>
           {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
-          <ItemOutcomes row={row} />
           <ConversationLinks row={row} />
         </details>}
       </li>)}
@@ -144,11 +138,7 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
         {row.attention && <AttentionDetails attention={row.attention} />}
         <AttentionThread row={row} busy={busy} open={openThread} />
         {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
-        <DraftLink row={row} />
-        {tab === 'applying' && (row.attention && row.result?.items.length ? <details>
-          <summary>Outcome details</summary>
-          <ItemOutcomes row={row} />
-        </details> : <ItemOutcomes row={row} />)}
+        {tab === 'applying' && <ApplyingPlan row={row} />}
         <ConversationLinks row={row} />
         {(row.recheckKey || rechecking || row.markDoneKey) && <div className="deck-row-actions">
           {(row.recheckKey || rechecking) && <button className="deck-primary" type="button" aria-disabled={busy || rechecking}
@@ -178,7 +168,6 @@ function ReviewPanel() {
     return tabs.find(([id]) => id === saved)?.[0] ?? (saved === 'results' ? 'applying' : 'now');
   });
   const setTab = (value: Tab) => { sessionStorage.setItem(tabKey, value); setTabState(value); };
-  const [selection, setSelection] = useState<{ revision: string; ids: string[] }>();
   const requests = useRef(new Map<string, string>());
   const running = useRef(false);
   const checkedClear = useRef(false);
@@ -200,13 +189,13 @@ function ReviewPanel() {
   function accept(next: State) {
     setState(previous => !previous || next.revision >= previous.revision ? next : previous);
   }
-  async function perform(activity: string, work: () => Promise<State>, failure: string) {
+  async function perform(activity: string, work: () => Promise<State>, failure: string | ((error: unknown) => string)) {
     if (running.current) return false;
     running.current = true;
     setRequest(activity);
     setError('');
     try { accept(await work()); return true; }
-    catch { setError(failure); return false; }
+    catch (error) { setError(typeof failure === 'string' ? failure : failure(error)); return false; }
     finally { running.current = false; setRequest(undefined); }
   }
   async function loadFolders() {
@@ -263,15 +252,19 @@ function ReviewPanel() {
     void perform(session ? 'Changing mailbox…' : 'Starting review…', () => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: mailbox }),
       'Could not change the mailbox. Check the Fastmail connection and try again.').then(ok => { if (ok) setTab('now'); });
   }
-  function apply(row: Row & { revision: string }, ids: string[], includeEventSourceLink: boolean) {
+  function approve(row: Row, fingerprint: string, archive: boolean) {
     if (!session) return;
-    const key = JSON.stringify([session.id, row.conversationId, row.revision, ids, includeEventSourceLink]);
+    const key = JSON.stringify([session.id, row.conversationId, fingerprint]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
-    void perform('Sending your decision…', () => rpc.call('deckSubmit', {
-      sessionId: session.id, conversationId: row.conversationId, requestId, revision: row.revision, selected: ids,
-      ...(includeEventSourceLink ? { includeEventSourceLink: true as const } : {}),
-    }), 'Your decision could not be confirmed. Check Applying before trying again.').then(ok => { if (ok) requests.current.delete(key); });
+    void perform('Sending your approval…', () => rpc.call('deckApprove', {
+      sessionId: session.id, conversationId: row.conversationId, requestId, fingerprint, archive,
+    }), error => error instanceof Error && error.message.includes('The plan changed, look again.') ?
+      'The plan changed, look again.' : error instanceof Error && error.message.includes('The plan is unavailable.') ?
+        'Plan unavailable. Check Checklist in the BB conversation.' :
+        'Your approval could not be confirmed. Check Applying before trying again.').then(ok => {
+      if (ok) requests.current.delete(key);
+    });
   }
 
   function openThread(row: Row) {
@@ -288,9 +281,6 @@ function ReviewPanel() {
   const text = request ?? line?.text ?? (!state && !readError ? 'Loading review…' : undefined);
   const working = Boolean(request) || Boolean(line?.working) || (!state && !readError);
   const changed = session && mailbox && mailbox !== session.mailbox.mailboxId;
-  const selected = current?.card && current.revision
-    ? selection?.revision === current.revision ? selection.ids : current.card.items.filter(item => item.recommended && item.available).map(item => item.id)
-    : [];
   const folderName = (id: string) => catalog?.folders.find(row => row.id === id)?.path ?? 'the selected mailbox';
 
   return <main className="deck">
@@ -307,7 +297,7 @@ function ReviewPanel() {
         {session ? 'Switch to ' + folderName(mailbox) : 'Start review'}</button>}
       {folderError && <button type="button" onClick={() => void loadFolders()}>Retry</button>}
       {changed && <p className="deck-muted deck-small deck-wide">Switching ends the {session.folder} review after any change in progress finishes.</p>}
-      {!session && catalog && <p className="deck-muted deck-small deck-wide">Review queues conversations oldest first and shows the first ready checklist. Standing rules archive clear matches.</p>}
+      {!session && catalog && <p className="deck-muted deck-small deck-wide">Review queues conversations oldest first and shows the first ready plan. Standing rules archive clear matches.</p>}
     </form>}
     {folderError && <p className="deck-error" role="alert">Could not load Fastmail mailboxes. Check the Fastmail connection.</p>}
     {catalog && !catalog.folders.length && <p>No Fastmail mailboxes are available for review.</p>}
@@ -380,9 +370,9 @@ function ReviewPanel() {
           {current.attention && current.refresh?.status !== 'failed' && <AttentionDetails attention={current.attention} />}
           <AttentionThread row={current} busy={busy || readError || session.phase === 'switching'} open={openThread} />
           {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
-          <ReviewCard key={current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
-            selected={selected} select={ids => setSelection({ revision: current.revision!, ids })} busy={busy || readError}
-            apply={include => apply({ ...current, revision: current.revision! }, selected, include)}
+          <ReviewCard key={session.id + '/' + current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
+            busy={busy || readError} open={() => openThread(current)}
+            approve={(fingerprint, archive) => approve(current, fingerprint, archive)}
             skip={() => void perform('Skipping…', () => rpc.call('deckSkip', { sessionId: session.id, conversationId: current.conversationId }),
               'Could not skip this email. Try again.')}
             refresh={() => void perform('Refreshing context…', () => rpc.call('deckRefresh', {

@@ -16,7 +16,7 @@
 .deck h2 { font-size: 1.25rem; }
 .deck a { color: var(--link, var(--foreground)); text-decoration: underline; overflow-wrap: anywhere; }
 .deck-error { color: var(--destructive); }
-.deck-muted, .deck summary, .deck-check small { color: var(--muted-foreground); }
+.deck-muted, .deck summary { color: var(--muted-foreground); }
 .deck-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .deck-session { align-items: center; justify-content: space-between; }
 .deck-session-actions { align-items: center; }
@@ -48,20 +48,14 @@
 .deck-email { display: grid; gap: 10px; }
 .deck-email > a { justify-self: start; }
 .deck-email-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.deck-sender { display: flex; align-items: center; gap: 9px; }
-.deck-sender > span:last-child, .deck-check > span, .deck-check-content, .deck-check-details { display: grid; }
-.deck-avatar { display: grid; place-items: center; flex: 0 0 36px; height: 36px; background: var(--muted); border-radius: 50%; font-weight: 650; overflow: hidden; }
-.deck-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .deck-received { font-size: .875rem; }
 .deck-received strong { color: var(--foreground); font-size: 1rem; font-weight: 650; }
 .deck-received time > span { white-space: nowrap; }
-.deck-email-quote { display: grid; gap: 4px; }
-.deck-email-quote h3 { font-size: .875rem; }
 .deck-other-emails ul { list-style: none; padding: 0; }
 .deck-other-emails li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px;
   border-top: 1px solid var(--border); padding: 6px 0; }
 .deck blockquote { border-inline-start: 2px solid var(--border); padding-inline-start: 10px; }
-.deck-draft, .deck-excerpt { white-space: pre-wrap; }
+.deck-excerpt { white-space: pre-wrap; }
 .deck-advice { display: grid; gap: 8px; min-width: 0; padding: 10px 12px;
   border-inline-start: 3px solid var(--timeline-accent, var(--primary)); border-radius: 6px;
   background: color-mix(in srgb, var(--timeline-accent, var(--primary)) 10%, var(--card)); color: var(--foreground); }
@@ -72,22 +66,7 @@
 .deck-markdown ol { list-style: decimal; }
 .deck-markdown :is(pre, table) { overflow: auto; max-width: 100%; }
 .deck-markdown table { display: block; }
-.deck-mentions { display: flex; flex-wrap: wrap; gap: 7px; }
-.deck a.deck-mention { color: var(--foreground); text-decoration: none; background: var(--muted); border-color: var(--border); }
-.deck a.deck-mention:hover { background: var(--accent); }
-.deck-mention-icon { width: 14px; height: 14px; align-self: center; flex: none; }
 .deck-checklist { display: grid; gap: 8px; }
-.deck fieldset { display: grid; border: 0; padding: 0; min-width: 0; }
-.deck-check { display: flex; align-items: baseline; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
-label.deck-check, .deck-check:not(:has(input:disabled)) .deck-check-content > label { cursor: pointer; }
-.deck-check:has(input:disabled) { cursor: default; color: var(--muted-foreground); }
-.deck-check input { width: 1rem; height: 1rem; flex: none; margin: 0; accent-color: var(--primary); }
-.deck-check-content, .deck-check-details { min-width: 0; }
-.deck-check-details { gap: 2px; }
-.deck-event-source { margin-inline-start: 26px; }
-.deck-action-text .gtd-action-text-pills { margin-block-end: 0; }
-.deck-action-where { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; color: var(--muted-foreground); font-size: 13px; }
-.deck-action-due { border: 1px solid var(--border); border-radius: 4px; padding-inline: 5px; font-size: 12px; }
 .deck summary { width: fit-content; cursor: pointer; padding-block: 4px; }
 .deck-thread { min-width: 0; border-top: 1px solid var(--border); padding-top: 8px; display: grid; gap: 8px; }
 .deck-thread > summary { font-weight: 600; color: var(--foreground); }
@@ -101,11 +80,7 @@ label.deck-check, .deck-check:not(:has(input:disabled)) .deck-check-content > la
 .deck-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .deck-row-links { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: .875rem; }
 .deck-row-links:empty { display: none; }
-.deck-item-results { list-style: none; padding: 0; display: grid; gap: 4px; }
-.deck-item-results li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
-.deck-item-results small { flex-basis: 100%; }
 .deck-badge { font-size: .8125rem; border-radius: 999px; padding: 1px 8px; background: var(--muted); color: var(--muted-foreground); white-space: nowrap; }
-.deck-badge-done { color: var(--foreground); }
 .deck-badge-needs_you, .deck-badge-blocked { background: var(--destructive); color: var(--destructive-foreground, var(--background)); }
 .deck-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; border-bottom: 1px solid var(--border); }
 .deck-tabs [role="tab"] { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted-foreground);
@@ -123,9 +98,6 @@ label.deck-check, .deck-check:not(:has(input:disabled)) .deck-check-content > la
 .deck-wide { flex-basis: 100%; }
 .deck-small { font-size: .875rem; }
 .deck-notice { border-inline-start: 3px solid var(--primary); padding-inline-start: 10px; }
-.deck-problem { color: var(--destructive); }
-.deck-legend { font-weight: 600; padding: 0 0 6px; }
-.deck-draft-envelope { display: grid; gap: 2px; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .deck { padding: 12px; }
 }
@@ -148,3 +120,8 @@ label.deck-check, .deck-check:not(:has(input:disabled)) .deck-check-content > la
 @media (prefers-reduced-motion: reduce) {
   .deck-spinner { animation: none; }
 }
+
+.deck-plan-steps { list-style: decimal; margin: .5rem 0; padding-inline-start: 1.45rem; overflow-wrap: anywhere; }
+.deck-plan-steps li + li { margin-top: .375rem; }
+.deck-plan-comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .75rem; margin-top: .5rem; }
+.deck-archive-choice { cursor: pointer; display: flex; align-items: center; gap: .5rem; margin-block: .75rem; }

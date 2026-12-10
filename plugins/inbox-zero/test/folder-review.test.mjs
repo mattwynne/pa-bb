@@ -72,20 +72,18 @@ function harness(cleanup, { plain = false } = {}) {
         evidence.push(candidate.emailId);
         return { text: 'The supplier confirmed AC-724 shipped.' };
       },
-      readContactProof: async () => undefined,
-      readReplyContext: async () => ({ status: 'checked', sent: [], drafts: [] }),
-      prepare: async (_target, _source, value) => value.items.map((item, index) => ({ id: 'i' + index, type: item.type, item,
-        label: 'Synthetic ' + item.type, detail: 'Synthetic detail', recommended: item.recommended, available: true })),
-      execute: async (target, _current, selected, signal) => {
+      readRelatedSnapshot: async () => ({ matches: [], incomplete: false }),
+      archiveSource: async (_target, before, after) => JSON.stringify(before) === JSON.stringify(after),
+      archive: async ({ emailId }, _mailbox, signal) => {
         controls.executing?.resolve();
-        try { await abortable(controls.holdWrites, signal); }
-        catch { return { result: { status: 'needs_you', sentence: 'Stopped before confirmation.', items: [] } }; }
-        assert.ok(target.emailIds.every(id => inFolder.delete(id)), 'each target is archived once');
-        writes.push(target.emailIds);
-        return { result: { status: 'done', sentence: 'Archived the email.', items: selected.map(row =>
-          ({ id: row.id, label: row.label, status: 'done', sentence: 'Done.' })) } };
+        if (controls.holdWrites) await abortable(controls.holdWrites, signal);
+        assert.ok(inFolder.delete(emailId), 'each target is archived once');
+        writes.push(emailId);
+        return 'confirmed';
       },
     },
+    checklist: async () => [],
+    progress: async keys => Object.fromEntries(keys.map(key => [key, { done: 0, total: 0 }])),
     find: async (_project, _session, id) => threads.has(id) ? id : undefined,
     matches: async (thread, _session, id) => thread === id && threads.has(id),
     parent: async () => { parents.push('review-parent'); await setImmediate(); return 'review-parent'; },
@@ -93,7 +91,7 @@ function harness(cleanup, { plain = false } = {}) {
     archive: async () => 'archived',
     spawn: async (_project, _session, id, prompt, _subject, parent) => { threads.set(id, { prompt, busy: true, parent }); return id; },
     state: async id => ({ busy: threads.get(id).busy, pending: [], ...(archived.has(id) ? { archived: true } : {}) }),
-    send: async (id, prompt) => { threads.set(id, { ...threads.get(id), prompt, busy: true }); },
+    send: async (id, prompt) => { threads.set(id, { ...threads.get(id), prompt, busy: !prompt.includes('Approved plan (data)') }); },
     diagnose: () => {},
   };
   let deck = decisionDeck(store, ports);
@@ -110,19 +108,12 @@ function harness(cleanup, { plain = false } = {}) {
     }
     assert.fail('The synthetic review did not reach the expected state');
   };
-  const identity = (session, conversationId) => ({ inboxReviewSession: session.id, inboxReviewConversation: conversationId });
   const prepare = async () => {
     const session = view();
     for (const row of session.conversations.filter(row => row.status === 'preparing' && row.threadId)) {
       const thread = threads.get(row.threadId);
-      if (!thread.busy) continue;
-      let context = 'Synthetic proposal.';
-      if (thread.prompt.includes('Related candidates (data):') && row.conversationId === 'T1') {
-        assert.match(thread.prompt, /"emailId":"M114"/);
-        assert.doesNotMatch(thread.prompt, /M115|confirmed AC-724 shipped/);
-        context = (await deck.relatedOriginal(row.threadId, session.id, row.conversationId, 'M114')).text;
-      }
-      await deck.publish(row.threadId, { context, items: [] }, identity(session, row.conversationId));
+      if (!thread.busy || archived.has(row.threadId)) continue;
+      await deck.ready(row.threadId, session.id, row.conversationId, { brief: 'Synthetic plan.', archive: true });
       thread.busy = false;
     }
     await tick();
@@ -131,10 +122,10 @@ function harness(cleanup, { plain = false } = {}) {
   const decision = () => {
     const session = view();
     const row = session.conversations.find(row => row.conversationId === session.current);
-    return { sessionId: session.id, conversationId: row.conversationId, revision: row.revision, selected: [], requestId: randomUUID() };
+    return { sessionId: session.id, conversationId: row.conversationId, fingerprint: row.card.plan.fingerprints.archive, archive: true, requestId: randomUUID() };
   };
   return { get deck() { return deck; }, store, view, tick, until, prepare, ready, decision, threads, controls, evidence,
-    scans, writes, pages, inFolder, inventory, reopened, archived, identity, parents,
+    scans, writes, pages, inFolder, inventory, reopened, archived, parents,
     async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
   };
 }
@@ -169,10 +160,10 @@ test('one oldest-first review accounts for every starting conversation and check
     }
     assert.ok(session.conversations.filter(row => ['screening', 'preparing', 'ready'].includes(row.status)).length <= 6);
     const request = h.decision();
-    const accepted = await h.deck.submit(request);
-    assert.notEqual(accepted.session.current, id, 'the next card appears as soon as the decision is accepted');
-    assert.equal((await h.deck.submit(request)).revision, h.deck.view().revision, 'a repeated request is accepted once');
-    await assert.rejects(async () => h.deck.submit({ ...request, selected: ['i0'] }), /different submission/);
+    const accepted = await h.deck.approve(request);
+    assert.notEqual(accepted.view.session.current, id, 'the next card appears as soon as the decision is accepted');
+    assert.equal((await h.deck.approve(request)).view.revision, h.deck.view().revision, 'a repeated request is accepted once');
+    await assert.rejects(async () => h.deck.approve({ ...request, fingerprint: 'f'.repeat(64) }), /plan changed/);
     await h.tick();
   }
   await h.until(() => h.view().phase === 'clear');
@@ -188,44 +179,6 @@ test('one oldest-first review accounts for every starting conversation and check
   await h.ready();
   assert.equal(h.view().current, 'Tnew');
   assert.deepEqual(h.view().counts, { total: 1, finished: 0, automatic: 0, moved: 0, complete: true });
-  await h.deck.dispose();
-});
-
-test('related mail found after preparation re-prepares the card at the single check before writes', async () => {
-  const h = harness();
-  const late = Promise.withResolvers();
-  h.controls.skimHold = late.promise;
-  await h.deck.start(scope);
-  await h.until(() => h.view().counts.complete);
-  await h.ready();
-  assert.equal(h.view().current, 'T1');
-  const old = h.decision();
-  await h.until(() => h.scans.length === 100);
-  await h.restart();
-  assert.equal(h.decision().revision, old.revision);
-  assert.equal(h.store.read().session.discovery.skimOffset, 100);
-  late.resolve();
-  await h.until(() => h.scans.length === 116);
-  assert.equal(h.view().current, 'T1', 'a ready card is not refreshed in the background');
-  await h.deck.submit(old);
-  await h.until(() => h.view().conversations.find(row => row.conversationId === 'T1').status !== 'applying');
-  const refreshed = h.view().conversations.find(row => row.conversationId === 'T1');
-  assert.equal(refreshed.status, 'preparing');
-  assert.match(refreshed.notice, /changed/);
-  assert.deepEqual(h.writes, []);
-  assert.equal(h.view().current, 'T2', 'a later ready card can advance while the first is re-prepared');
-  await h.until(() => h.threads.get('T1').busy);
-  await h.prepare();
-  assert.deepEqual(h.evidence, ['M114']);
-  const current = h.view().conversations.find(row => row.conversationId === 'T1');
-  assert.equal(current.card.context, 'The supplier confirmed AC-724 shipped.');
-  assert.equal(h.view().current, 'T2');
-  h.deck.skip({ sessionId: h.view().id, conversationId: 'T2' });
-  assert.equal(h.view().current, 'T1');
-  await assert.rejects(async () => h.deck.submit({ ...old, requestId: randomUUID() }), /card changed/);
-  await h.deck.submit(h.decision());
-  await h.until(() => h.writes.length === 1);
-  assert.deepEqual(h.writes[0], ['M1', 'M26', 'M51']);
   await h.deck.dispose();
 });
 
@@ -313,8 +266,8 @@ test('an eligible card opens while a later page and screening are held', async (
     await h.until(() => h.threads.has(held) && h.view().counts.complete);
     assert.match(h.view().cleanup.issue, /could not be checked/);
     assert.equal(screens.filter(id => id === initial).length, 1);
-    assert.equal(h.decision().revision, request.revision);
-    await h.deck.submit(request);
+    assert.equal(h.decision().fingerprint, request.fingerprint);
+    await h.deck.approve(request);
     await h.until(() => h.writes.length === 1);
     await h.ready();
     assert.equal(h.view().current, held);
@@ -333,9 +286,9 @@ test('changing the mailbox during a running write lets it settle, then starts th
   await h.deck.start(scope);
   await h.ready();
   const first = h.view().id;
-  await h.deck.submit(h.decision());
+  await h.deck.approve(h.decision());
   await h.tick();
-  await h.controls.executing.promise;
+  await h.until(() => h.view().conversations.find(row => row.conversationId === "T1").work === "archive");
   const switching = (await h.deck.start(inbox)).session;
   assert.equal(switching.phase, 'switching');
   assert.equal(switching.id, first);
@@ -346,7 +299,7 @@ test('changing the mailbox during a running write lets it settle, then starts th
   assert.equal(h.view().id, first);
   hold.resolve();
   await h.until(() => h.view().id !== first);
-  assert.equal(h.writes.length, 1, 'the running write finished once');
+  assert.equal(h.writes.length, 3, 'the running conversation archived each message once');
   assert.deepEqual(h.view().mailbox, inbox);
   assert.equal(h.view().folder, 'Inbox');
   await h.until(() => h.view().phase === 'clear');
@@ -366,37 +319,11 @@ test('archiving the parent or an email thread never stops the review; Review reo
   await h.prepare();
   await h.until(() => h.reopened.includes('T3'));
   assert.equal(h.view().phase, 'active');
-  assert.match(h.threads.get('T3').prompt, /Prepare one Inbox Zero Review checklist/);
+  assert.match(h.threads.get('T3').prompt, /preparing one Inbox Zero email review/);
   await h.ready();
-  await h.deck.submit(h.decision());
-  await h.until(() => h.threads.has('T7') && h.writes.length === 1);
+  await h.deck.approve(h.decision());
+  await h.until(() => h.threads.has('T7') && h.writes.length === 3);
   assert.ok(h.reopened.includes('review-parent'));
-  await h.deck.dispose();
-});
-
-test('a restart during writes never replays them', async () => {
-  const h = harness(undefined, { plain: true });
-  await h.deck.start(scope);
-  await h.ready();
-  const hold = Promise.withResolvers();
-  h.controls.holdWrites = hold.promise;
-  h.controls.executing = Promise.withResolvers();
-  await h.deck.submit(h.decision());
-  await h.tick();
-  await h.controls.executing.promise;
-  await h.restart();
-  const stopped = h.view().conversations.find(row => row.conversationId === 'T1');
-  assert.equal(stopped.status, 'needs_you');
-  // A crash leaves the write marked as started without an in-memory execution.
-  const state = h.store.read();
-  const crashed = state.session.conversations.find(row => row.conversationId === 'T3');
-  Object.assign(crashed, { status: 'applying', apply: { requestId: randomUUID(), selected: [], queuedAt: 1, started: true } });
-  h.store.save(state);
-  await h.restart();
-  await h.tick();
-  assert.equal(h.view().conversations.find(row => row.conversationId === 'T3').status, 'needs_you');
-  assert.deepEqual(h.writes, []);
-  hold.resolve();
   await h.deck.dispose();
 });
 
@@ -413,7 +340,7 @@ test('Skip moves the current card to the end and retired sessions are treated as
   await assert.rejects(async () => h.deck.skip({ sessionId: id, conversationId: 'Tmissing' }), /no longer waiting/);
   await h.deck.dispose();
   const legacy = harness();
-  legacy.store.save({ revision: 9, session: { id: randomUUID(), phase: 'stopped', items: [], queue: [], results: [] } });
+  legacy.store.save({ revision: 9, session: { id: randomUUID(), phase: 'active', conversations: [{ conversationId: 'T1', status: 'applying', apply: { selected: [], started: true } }] } });
   assert.equal(legacy.deck.view().session, null);
   await legacy.deck.start(scope);
   assert.equal(legacy.view().phase, 'active');

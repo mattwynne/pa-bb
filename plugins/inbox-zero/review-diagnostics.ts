@@ -2,23 +2,6 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 
-export const correspondenceDiagnostic = z.object({
-  stage: z.enum(['gtd_add', 'project_read', 'provider_verification', 'obsidian_save', 'gtd_read_back']),
-  code: z.enum(['forbidden', 'not_found', 'conflict', 'invalid', 'invalid_json', 'invalid_input', 'handler_error', 'invalid_output',
-    'non_json_result', 'unknown_method', 'transport_error', 'invalid_response', 'unknown_error', 'unsupported', 'invalid_section', 'mail_unverified', 'account_missing',
-    'account_mismatch', 'incomplete', 'unavailable', 'changed', 'not_saved', 'uncertain',
-    'receipt_mismatch', 'busy', 'cancelled', 'source_unavailable', 'invalid_source', 'invalid_configuration',
-    'unconfigured', 'incompatible', 'cursor_expired', 'capacity', 'link_missing']),
-  operationId: z.uuid(),
-  outcome: z.enum(['not_saved', 'unconfirmed']),
-});
-export type CorrespondenceDiagnostic = z.infer<typeof correspondenceDiagnostic>;
-
-export function rpcFailure(error: unknown) {
-  if (error instanceof experimental_PluginRpcCallError) return error.code;
-  return error instanceof z.ZodError ? 'invalid_output' : 'unavailable';
-}
-
 export type Diagnose = (stage: string, reason: string, scope?: {
   sessionId: string; emailId: string; outcome: 'blocked' | 'uncertain' | 'ambiguous';
 }) => void;
@@ -52,7 +35,7 @@ export async function reviewCheck<T>(stage: string, work: () => Promise<T>, emai
 export function reviewDiagnostics(warn: (message: string) => void): Diagnose {
   const key = randomBytes(32);
   return (stage, reason, scope) => {
-    if (!scope) { warn('Inbox Zero ' + stage + ' ' + reason); return; }
+    if (!scope) { warn('Inbox Zero stage=' + stage + ' reason=' + reason); return; }
     const base = 'Inbox Zero stage=' + stage + ' reason=' + reason;
     const message = createHmac('sha256', key).update(JSON.stringify([scope.sessionId, scope.emailId])).digest('hex').slice(0, 24);
     warn(base + ' outcome=' + scope.outcome + ' session=' + scope.sessionId + ' message=' + message);
