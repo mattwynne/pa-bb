@@ -2,16 +2,14 @@ import { threadLinkOperations } from '../application/thread-links.ts';
 import { readThreadMetadata } from '../core/thread-references.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { splitActionContexts } from '../core/contexts.ts';
 import { decideThreadSuggestionInput, rpcContract, reference, newThreadInput } from '../contract.ts';
 import { threadActions } from '../core/threads.ts';
-import { ActionChangedError } from '../domain/errors.ts';
 import { threadSuggestions } from '../core/thread-suggestions.ts';
 import type { Gtd } from './compose.ts';
 import type { ActionSurface } from './actions.ts';
 import { answerTool, plainText, type Handlers } from './answers.ts';
 
-export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions, actionPorts, suggestActionProjectName, createProjectFromAction, undoActionProjectRemoval }: ActionSurface) {
+export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: ActionSurface) {
   const { writes, catalog, ready, localProject, localArea, select, selectAreas, dependencies } = gtd;
   const threads = threadActions(guarded, select, selectAreas, dependencies?.askActionThreadTitle, async target => {
     if (target.kind === 'project' && catalog.scope()) {
@@ -29,42 +27,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
   const suggestions = threadSuggestions(guarded, select, selectAreas, links.autoLink, dependencies?.proposeThreadLink);
   /** Start a linked thread; each request starts at most one. */
   const start = (...args: Parameters<typeof threads.newThread>) => writes.withWrite(() => threads.newThread(...args));
-  const startActionThread = ({ kind, source, id, requestId, version, line }: z.output<typeof rpcContract.startActionThread.input>,
-    signal: AbortSignal) => writes.withWrite(() => {
-    const target = { kind, source, id };
-    const start = async () => {
-      let actionStatusWarning: string | undefined;
-      try {
-        const result = await threads.newThread({ source, id, requestId }, signal, {
-          kind, purpose: 'action',
-          line, version, readText: async () => {
-            const snapshot = await readNoteActions(target, signal);
-            const action = snapshot.actions.find(action => action.line === line);
-            if (snapshot.version !== version || !action) throw new ActionChangedError();
-            return splitActionContexts(action.text).body;
-          },
-          async onCreated() {
-            try {
-              const saved = await actionPorts.change({ ...target, operation: 'edit', line, version, status: 'in_progress' }, signal);
-              if (saved.outcome === 'saved_locally_pending_sync' || saved.outcome === 'saved_in_gtd' || saved.outcome === 'unchanged') return;
-              if (saved.outcome === 'uncertain') {
-                actionStatusWarning = `Thread started. Check Obsidian receipt ${saved.operationId} to confirm the action status.`;
-                return;
-              }
-            } catch {
-              // The action write path logs its own failure. Keep the confirmed thread available.
-            }
-            actionStatusWarning = 'Thread started. Refresh the action to check its status.';
-          },
-        });
-        return actionStatusWarning ? { ...result, actionStatusWarning } : result;
-      } catch (error) {
-        if (error instanceof ActionChangedError) return { changed: true } as const;
-        throw error;
-      }
-    };
-    return start();
-  });
+  actions.threads.bind({ start: threads.newThread });
   const startAreaRelationshipReview = (input: z.output<typeof rpcContract.startAreaRelationshipReview.input>, signal: AbortSignal, apply: boolean) =>
     start(input, signal, { kind: 'area', purpose: 'relationship-review', apply });
   answerTool(guarded, {
@@ -87,13 +50,13 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
   }
   const versionedTarget = 'Use the exact source, note ID, kind, line, and version from a fresh gtd_list_actions result.';
   registerActionWorkflow('gtd_start_action_thread', rpcContract.startActionThread.input,
-    `Start a personal BB thread working on the selected action only when explicitly requested and mark the action in progress. ${versionedTarget} Use a fresh request UUID and retain it for verification. Report any actionStatusWarning alongside the confirmed thread.`, startActionThread);
+    `Start a personal BB thread working on the selected action only when explicitly requested and mark the action in progress. ${versionedTarget} Use a fresh request UUID and retain it for verification. Report any actionStatusWarning alongside the confirmed thread.`, actions.startThread);
   registerActionWorkflow('gtd_suggest_action_project_name', rpcContract.suggestActionProjectName.input,
-    `Suggest a project name from a selected action. ${versionedTarget} No note is changed.`, suggestActionProjectName);
+    `Suggest a project name from a selected action. ${versionedTarget} No note is changed.`, actions.suggestProjectName);
   registerActionWorkflow('gtd_create_project_from_action', rpcContract.createProjectFromAction.input,
-    `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.`, createProjectFromAction);
+    `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.`, actions.convertToProject);
   registerActionWorkflow('gtd_restore_converted_action', rpcContract.undoActionProjectRemoval.input,
-    'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.', undoActionProjectRemoval);
+    'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.', actions.restoreConverted);
   answerTool(guarded, {
     name: 'gtd_create_project_thread', parameters: newThreadInput,
     description: 'Create a personal conversation only when the user requests it, linked to an existing GTD project. Supply exact source.id and backend project id from gtd_list_projects, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',
@@ -139,7 +102,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
       newThread: (input, context) => start(input, context.experimental_signal),
       newAreaThread: (input, context) => start(input, context.experimental_signal, { kind: 'area' }),
       startAreaRelationshipReview: (input, context) => startAreaRelationshipReview(input, context.experimental_signal, true),
-      startActionThread: (input, context) => startActionThread(input, context.experimental_signal),
+      startActionThread: (input, context) => actions.startThread(input, context.experimental_signal),
   } satisfies Partial<Handlers> };
 }
 export type ThreadSurface = ReturnType<typeof threadSurface>;
