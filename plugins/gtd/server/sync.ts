@@ -1,0 +1,219 @@
+import { posix } from 'node:path';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { conversationSource, obsidianProjection, obsidianVault, projectionPass, ProjectionHold } from '../adapters/project-obsidian.ts';
+import type { sqliteProjectStore } from '../adapters/project-sqlite.ts';
+import type { sqliteAreaStore } from '../adapters/area-sqlite.ts';
+import type { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
+import type { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
+import type { projectActionOwnership } from '../adapters/project-action-ownership.ts';
+import { ObsidianBackend } from '../adapters/obsidian.ts';
+import { scopeFor, type SourceSelection } from '../adapters/settings.ts';
+import { StandardUnreadable, type AreaStandards, type StandardSource } from '../application/areas.ts';
+import type { Checks } from '../application/checks.ts';
+import type { ProjectConversations } from '../application/correspondence.ts';
+import type { inStep } from '../application/in-step.ts';
+import { keepingPeople, type ListingCopies } from '../application/listings.ts';
+import { PROFILE_CHECK_MS, type PeopleProfiles } from '../application/people.ts';
+import type { Readiness } from './imports.ts';
+import type { Writes } from './writes.ts';
+
+type Scope = { source: string; root: string };
+export type SyncSources = {
+  log: BbPluginApi['log']; projectionSdk: BbPluginApi['sdk']; run: Checks['run']; writes: Writes; sources: SourceSelection; ready: Readiness;
+  catalog: ReturnType<typeof sqliteProjectStore>; areaCatalog: ReturnType<typeof sqliteAreaStore>; peopleCatalog: ReturnType<typeof sqlitePeopleStore>;
+  conversationCatalog: ReturnType<typeof sqliteConversationStore>; production: ReturnType<typeof projectActionOwnership>;
+  standards: AreaStandards; conversations: ProjectConversations; profiles: PeopleProfiles; listings: ListingCopies; inStepView: ReturnType<typeof inStep>;
+};
+
+/**
+ * Keeping Obsidian in step with GTD: the projection that writes what GTD committed, and the refreshes that copy or take
+ * in what Obsidian owns. Each records its run as its job through `run`. Obsidian being unavailable changes nothing.
+ */
+export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, catalog, areaCatalog, peopleCatalog, conversationCatalog,
+  production, standards, conversations, profiles, listings, inStepView }: SyncSources) {
+  /** What the projection writes a Project's note with. Before the Area import, a Project's Area references are still paths. */
+  const projector = (scope: NonNullable<ReturnType<typeof catalog.scope>>, areas?: typeof areaCatalog) =>
+    obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
+      { hold: production.holdOwner, rebind: production.rebind, follow: production.follow }, catalog.aliasOwner, areas);
+  // Obsidian catches up with committed Project state. A failure leaves the Project marked for the next pass.
+  let projecting: Promise<void> | undefined;
+  let projectAgain = false;
+  function wakeProjection() {
+    if (writes.closing()) return;
+    if (projecting) { projectAgain = true; return; }
+    setTimeout(() => void runProjection().catch(() => log.warn('GTD projection outcome=held reason=unavailable')), 0).unref?.();
+  }
+  function runProjection(signal = AbortSignal.any([writes.lifetime, AbortSignal.timeout(45_000)])): Promise<void> {
+    if (writes.closing()) return Promise.resolve();
+    const scope = catalog.scope();
+    if (!scope) return Promise.resolve();
+    if (projecting) return projecting;
+    projectAgain = false;
+    let more = false;
+    projecting = writes.withWrite(async () => void await run('projection', async () => {
+      const areas = areaCatalog.imported() ? areaCatalog : undefined;
+      const project = projector(scope, areas);
+      // Roles are projected once People are imported, to the note each Project or Area now has.
+      const roles = ready.people() ? {
+        pending: (limit: number) => peopleCatalog.pending(limit).map(item => {
+          const project = catalog.resolve({ source: scope.source, id: item.ownerId });
+          const area = project ? undefined : areaCatalog.resolve(item.ownerId);
+          const owner = project ?? area;
+          return { ...item, generation: owner?.generation ?? '', path: area?.area.folder ? null : owner?.path ?? null };
+        }),
+        projected: peopleCatalog.projected, failed: peopleCatalog.failed,
+        person: (path: string) => peopleCatalog.store.byPath(path)?.id,
+        pendingPeople: peopleCatalog.pendingPeople, personProjected: peopleCatalog.personProjected, personFailed: peopleCatalog.personFailed,
+      } : undefined;
+      // A People note renamed in Obsidian is followed by the ID it declares before anything is written.
+      if (roles) await refreshPeople(scope, signal);
+      // An Obsidian edit to a Standard section is taken in before any Standard is written.
+      const standardMarks = ready.standards() ? (await refreshStandards(scope, signal), {
+        pending: areaCatalog.pendingStandards, delivered: standards.delivered, held: standards.held }) : undefined;
+      const pass = await projectionPass(catalog, project, signal, 32, areas, roles, standardMarks, ready.conversations()
+        ? { pending: conversationCatalog.pending, delivered: conversations.delivered, held: conversations.held } : undefined);
+      more = pass.more;
+      inStepView.observe();
+      const covered = pass.projects + pass.areas + pass.roles + pass.people + pass.standards + pass.conversations;
+      if (!covered) return { covered, result: 'complete' };
+      log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} people=${pass.people} standards=${pass.standards} conversations=${pass.conversations} ` +
+        `vault_changes=${pass.changed} failed=${pass.failed}${pass.reasons.length ? ' reasons=' + pass.reasons.join(',') : ''}`);
+      return { covered, result: pass.failed ? 'held' : 'complete' };
+    })).finally(() => {
+      projecting = undefined;
+      if (projectAgain || more) wakeProjection();
+    });
+    return projecting;
+  }
+  // When the profiles and the Standards were last checked in full; the imports set them when they finish.
+  const checked = { profiles: 0, standards: 0 };
+  let standardsLogged = false;
+  /** Every Area with a note, where its Standard section is read and written. */
+  const standardNotes = () => areaCatalog.listed().filter(area => area.notePath?.endsWith('.md'))
+    .map(area => ({ id: area.id, title: area.title, path: area.notePath! }));
+  /** Each Area note's Standard section, read exactly through the Obsidian plugin. */
+  const standardSource = (scope: Scope): StandardSource => {
+    const vault = obsidianVault(projectionSdk, scope.source, scope.root);
+    return {
+      noteVersion: async (path, signal) => (await vault.note(path, signal))?.hash ?? null,
+      async readStandard(path, signal) {
+        try {
+          const section = await vault.checkedSection(path, 'Standard', signal);
+          return section && { text: section.text, version: section.hash };
+        } catch (error) {
+          throw error instanceof ProjectionHold && error.reason === 'section_unreadable' ? new StandardUnreadable() : error;
+        }
+      },
+      async listNotes(signal) {
+        const { config } = await sources.configured('areasFolder');
+        const { targets } = await new ObsidianBackend(projectionSdk, scopeFor(config)).readListings(signal);
+        return targets ? new Set(targets.items.flatMap(item => item.kind === 'note' ? [item.path] : [])) : null;
+      },
+    };
+  };
+  /** Every PROFILE_CHECK_MS, take in each Standard section whose note changed. */
+  async function refreshStandards(scope: Scope, signal: AbortSignal) {
+    // Every pass reads the notes of Areas GTD has not read yet; every note's version is checked every PROFILE_CHECK_MS.
+    const due = Date.now() - checked.standards >= PROFILE_CHECK_MS;
+    const notes = due ? standardNotes() : standards.unread(standardNotes());
+    // The version check every PROFILE_CHECK_MS is the job; a pass that only reads unread notes is not.
+    if (!notes.length) return due ? run('standards', () => 0) : undefined;
+    return due ? run('standards', readStandards) : readStandards();
+    async function readStandards() {
+      try {
+        const started = performance.now();
+        const { takenIn, unread, held, cleared } = await standards.refresh(notes, standardSource(scope), signal);
+        if (due) checked.standards = Date.now();
+        // A Standard that starts or stops waiting is logged once; a check that finds nothing new is logged only after a start.
+        if (!standardsLogged || takenIn || unread || held || cleared) {
+          standardsLogged = true;
+          log[unread || held ? 'warn' : 'info'](`GTD standard_refresh notes=${notes.length} taken_in=${takenIn} held=${held} ` +
+            `cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
+        }
+        return { covered: notes.length, result: unread ? 'unread' : held ? 'held' : 'complete' };
+      } catch {
+        if (!signal.aborted) log.warn('GTD standard_refresh unavailable');
+        return { covered: 0, result: 'unavailable' };
+      }
+    }
+  }
+  /** Each Project note's three conversation sections, read exactly through the Obsidian plugin. */
+  const conversationReader = (scope: Scope & { projectsFolder: string }) => {
+    const vault = obsidianVault(projectionSdk, scope.source, scope.root);
+    // A listing that is not complete shows no note has gone.
+    return conversationSource(vault, signal => vault.inventory([posix.join(scope.root, scope.projectsFolder)], signal)
+      .then(({ notes }) => new Set(notes.map(note => note.path)), () => null));
+  };
+  let conversationsLogged = false;
+  /**
+   * Take in the conversation sections of each Project note the TODO audit just read, where the note changed since GTD
+   * last wrote or read them.
+   */
+  async function refreshConversations(seen: { generation: string; version: string }[], auditMs: number, signal: AbortSignal) {
+    const scope = catalog.scope();
+    if (!scope || !ready.conversations()) return;
+    return run('conversations', async () => {
+      const notes = seen.flatMap(({ generation, version }) => {
+        const project = conversationCatalog.byGeneration(generation);
+        return project?.path ? [{ id: project.id, path: project.path, version }] : [];
+      });
+      try {
+        const started = performance.now();
+        const { takenIn, unread, held, cleared } = await conversations.refresh(notes, conversationReader(scope), signal);
+        // The first check after a start is logged with how long the audit step took; after that, only what changed.
+        if (!conversationsLogged || takenIn || unread || held || cleared) {
+          conversationsLogged = true;
+          log[unread || held ? 'warn' : 'info'](`GTD conversation_refresh notes=${notes.length} audit_ms=${Math.round(auditMs)} ` +
+            `taken_in=${takenIn} held=${held} cleared=${cleared} unread=${unread} ms=${Math.round(performance.now() - started)}`);
+        }
+        return { covered: notes.length, result: unread ? 'unread' : held ? 'held' : 'complete' };
+      } catch {
+        if (!signal.aborted) log.warn('GTD conversation_refresh unavailable');
+        return { covered: 0, result: 'unavailable' };
+      }
+    });
+  }
+  /** One listing of the Contexts and Areas folders into GTD's copies. An incomplete listing changes nothing. */
+  const refreshListings = (signal: AbortSignal) => run('listings', async () => {
+    try {
+      const { config } = await sources.configured('areasFolder');
+      const changed = await listings.refresh(new ObsidianBackend(projectionSdk, scopeFor(config)), signal);
+      if (changed.contexts || changed.targets) log.info(`GTD listing_refresh contexts=${changed.contexts} area_targets=${changed.targets}`);
+      const { contexts, areaTargets } = listings.counts();
+      return { covered: (contexts ?? 0) + (areaTargets ?? 0), result: 'complete' };
+    } catch {
+      if (!signal.aborted) log.warn('GTD listing_refresh unavailable');
+      return { covered: 0, result: 'unavailable' };
+    }
+  });
+  /**
+   * Bring GTD's People up to date with a complete People folder listing, copy anyone who has no copy yet, and every
+   * PROFILE_CHECK_MS re-read each note whose version changed.
+   */
+  const refreshPeople = (scope: Scope, signal: AbortSignal) => run('people_follow', async () => {
+    try {
+      const { config } = await sources.configured('projectsFolder');
+      // The setting names the vault and its folder together; the catalog's scope keeps them apart.
+      const selected = scopeFor(config);
+      if (selected.vaultId !== scope.source || selected.root !== scope.root) return { covered: 0, result: 'other_scope' };
+      const source = keepingPeople(new ObsidianBackend(projectionSdk, selected), listings);
+      const people = () => peopleCatalog.counts().people;
+      if (!peopleCatalog.filled()) return { covered: people(), result: await profiles.follow(source, signal) ? 'complete' : 'incomplete' };
+      const check = Date.now() - checked.profiles >= PROFILE_CHECK_MS;
+      const refresh = async () => {
+        const { complete, copied, unread } = await profiles.refresh(source, signal, check);
+        if (check && complete && !unread) checked.profiles = Date.now();
+        if (copied || unread) log[unread ? 'warn' : 'info'](`GTD people_refresh copied=${copied} unread=${unread}`);
+        return { covered: people(), result: !complete ? 'incomplete' : unread ? 'unread' : 'complete' };
+      };
+      // The version check every PROFILE_CHECK_MS is recorded as its own job.
+      return check ? await run('people_versions', refresh) : await refresh();
+    } catch {
+      if (!signal.aborted) log.warn('GTD people_follow unavailable');
+      return { covered: 0, result: 'unavailable' };
+    }
+  });
+  return { projector, wakeProjection, runProjection, checked, standardNotes, standardSource, conversationReader, refreshConversations,
+    refreshListings };
+}
+export type ObsidianSync = ReturnType<typeof obsidianSync>;

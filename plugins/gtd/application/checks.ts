@@ -1,9 +1,22 @@
-/** The scheduled work GTD does, each with how often it runs. */
-export const jobIntervals = {
-  listings: 60_000, projection: 60_000, people_follow: 60_000, people_versions: 5 * 60_000, standards: 5 * 60_000,
-  todo_audit: 60_000, conversations: 60_000, imports: 60_000, plugin_requests: 60_000, reactivation: 60_000, history: 60 * 60_000,
+const minute = 60_000;
+/**
+ * The scheduled work GTD does: how often each job is due, and what starts it, a BB schedule or the job it runs inside.
+ * Four BB schedules start them all (server/schedule.ts).
+ */
+export const jobTable = {
+  listings:        { every: minute,      starts: 'production-action-delivery' },
+  projection:      { every: minute,      starts: 'production-action-delivery' },
+  people_follow:   { every: minute,      starts: 'projection' },
+  people_versions: { every: 5 * minute,  starts: 'people_follow' },
+  standards:       { every: 5 * minute,  starts: 'projection' },
+  todo_audit:      { every: minute,      starts: 'production-action-delivery' },
+  conversations:   { every: minute,      starts: 'production-action-delivery' },
+  imports:         { every: minute,      starts: 'production-action-delivery' },
+  plugin_requests: { every: minute,      starts: 'deliver-mutations' },
+  reactivation:    { every: minute,      starts: 'project-reactivation' },
+  history:         { every: 60 * minute, starts: 'flow-history' },
 } as const;
-export type Job = keyof typeof jobIntervals;
+export type Job = keyof typeof jobTable;
 /** One run as GTD records it: times, how many notes or entities it covered, and a result category. Never names or content. */
 export type JobRun = { job: Job; startedAt: number; finishedAt: number | null; covered: number | null; ms: number | null; result: string | null;
   /** When a run last finished with a result GTD can stand on; a run Obsidian refused or left incomplete does not count. */
@@ -49,8 +62,8 @@ export function checks(store: CheckStore, clock: () => number) {
     status(imported: boolean) {
       const now = clock(), runs = new Map(store.all().map(run => [run.job, run]));
       const done = new Set<Job>(imported ? ['imports'] : afterImports);
-      const jobs = (Object.keys(jobIntervals) as Job[]).map(job => {
-        const run = runs.get(job), interval = jobIntervals[job];
+      const jobs = (Object.keys(jobTable) as Job[]).map(job => {
+        const run = runs.get(job), interval = jobTable[job].every;
         return { job, intervalMs: interval, startedAt: run?.startedAt ?? null, finishedAt: run?.finishedAt ?? null,
           covered: run?.covered ?? null, ms: run?.ms ?? null, result: run?.result ?? null, okAt: run?.okAt ?? null,
           overdue: !done.has(job) && now - Math.max(run?.okAt ?? 0, startedAt) > 3 * interval };
