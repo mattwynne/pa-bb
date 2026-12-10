@@ -7,8 +7,8 @@ const parts: Record<HoldPart, string> = { note: 'note', todo: 'actions', relatio
   conversations: 'conversations', person: 'note' };
 // The second half of each sentence: what clears a hold that waits for the owner, or that GTD tries again by itself.
 const later = 'GTD tries again shortly.', onChange = 'GTD tries again when the note changes.', stays = 'GTD leaves the note where it is until';
-const edited = '{Note} in Obsidian has a different {what}. GTD shows its own and leaves the note alone until one of them is changed to match the other.';
-const invalid = '{Note} in Obsidian has a {what} GTD cannot keep. GTD shows its own and leaves the note alone until the note is changed.';
+const edited = '{Note} in Obsidian has {a}different {what}. GTD shows its own and leaves the note alone until one of them is changed to match the other.';
+const invalid = '{Note} in Obsidian has {a}{what} GTD cannot keep. GTD shows its own and leaves the note alone until the note is changed.';
 const refused = (verb: string) => `Obsidian did not ${verb} {note}. ${later}`;
 const words: Record<string, string> = {
   standard_edited: edited, conversations_edited: edited, relationships_edited: edited, standard_invalid: invalid, conversations_invalid: invalid,
@@ -45,7 +45,8 @@ export function holdWords(owner: HoldOwner, part: HoldPart, reason: string): str
     : part === 'note' ? `GTD keeps the ${owner === 'area' ? 'Area' : 'project'} and updates the note if it returns.` : 'GTD keeps the {what} and adds them to the note if the note returns.'}`
     : reason === 'binding' ? part === 'todo' ? '{Note}\'s ID or place in Obsidian does not match what GTD expects. GTD leaves the actions alone until they match again.'
       : `GTD is moving {note} first. ${later}` : words[reason] ?? `Obsidian does not show this yet. ${later}`;
-  return sentence.replaceAll('{Note}', note[0]!.toUpperCase() + note.slice(1)).replaceAll('{note}', note).replaceAll('{what}', parts[part]);
+  return sentence.replaceAll('{Note}', note[0]!.toUpperCase() + note.slice(1)).replaceAll('{note}', note).replaceAll('{what}', parts[part])
+    .replaceAll('{a}', part === 'conversations' || part === 'todo' ? '' : 'a ');
 }
 
 /** Each scheduled check, in the owner's words. */
