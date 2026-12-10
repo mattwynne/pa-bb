@@ -84,3 +84,28 @@ Feature: Areas are saved in GTD
     Then a personal thread titled "School" is started, linked to the Area "School"
     When the agent asks again with the same request
     Then no second thread is started
+
+  @installation
+  Scenario: An Area that is only a folder gets its note with its Actions in order once Obsidian takes it
+    Given an installation whose Area "Garden" is only a folder holding the note "Areas/Garden/Beds.md", and Obsidian refuses new notes
+    When an agent adds the Actions "Dig the beds", "Sow the seeds" and "Water the rows" to the Area "Garden"
+    And Obsidian catches up
+    Then GTD's out-of-step view says of the Area "Garden": "Obsidian did not create the Area note. GTD tries again shortly."
+    When Obsidian takes new notes again
+    And Obsidian catches up
+    Then the note "Areas/Garden.md" declares the Area "Garden" and lists "Dig the beds", "Sow the seeds" and "Water the rows" in that order
+    And GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
+    And only that note was added to the vault, and nothing else in it changed
+
+  @installation
+  Scenario: The owner's edits to an Area's new note are taken in, and its Standard reaches it
+    Given an installation whose Area "Garden" is only a folder holding the note "Areas/Garden/Beds.md", and Obsidian refuses new notes
+    And an agent adds the Actions "Dig the beds", "Sow the seeds" and "Water the rows" to the Area "Garden"
+    And Obsidian takes new notes again
+    And Obsidian catches up
+    When someone changes the Action "Dig the beds" to "Dig the north beds" in the note "Areas/Garden.md"
+    And GTD checks Obsidian for changes
+    Then the Area "Areas/Garden.md" lists "Dig the north beds", "Sow the seeds" and "Water the rows"
+    When an agent saves the Standard "Beds weeded weekly." for the Area "Garden"
+    And Obsidian catches up
+    Then the note "Areas/Garden.md" has the Standard "Beds weeded weekly."

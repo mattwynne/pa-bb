@@ -42,6 +42,8 @@ export class Installation implements StandInVault {
   refuseFolderMove = false;
   /** Obsidian's section writer refuses every section save, as it does a section it cannot store exactly. */
   refuseSections = false;
+  /** Obsidian refuses to create any note. */
+  refuseNotes = false;
   /** The mail status Fastmail reports for each conversation URL. */
   mailbox = new Map<string, unknown>();
   /** Obsidian is not running: every call to it fails. */

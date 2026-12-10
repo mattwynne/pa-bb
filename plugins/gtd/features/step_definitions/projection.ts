@@ -214,3 +214,108 @@ Then('GTD shows that Obsidian is not yet updated for the Area {string} because i
   assert.match(listed!.obsidianReason!.text, /^The Area note is missing in Obsidian\./);
   assert.deepEqual(this.areaCatalog!.failures(), [{ reason: 'note_missing', count: 1 }]);
 });
+
+// An Area that is only a folder: GTD gives it a landing note beside the folder, once.
+Given('GTD has imported the Areas and the folder-only Area {string} with the nested note {string}',
+  function (this: GtdWorld, title: string, nested: string) {
+    const folder = `Areas/${title}`, rows = [...['Home', 'Work'].map(name => ({ title: name, path: areaId(name), parentId: null, folder: false })),
+      { title, path: folder + '/', parentId: null, folder: true }];
+    const ids = rows.map(() => 'area-' + randomUUID());
+    const child = { title: nested.split('/').at(-1)!.replace(/\.md$/u, ''), path: nested, parentId: ids[2]!, folder: false };
+    this.areaCatalog!.importAreas(() => [...rows, child].map((row, i) => ({ area: { id: ids[i] ?? 'area-' + randomUUID(), title: row.title,
+      parentId: row.parentId, folder: row.folder }, path: row.path, generation: randomUUID(), aliases: [] })), toId => this.catalog!.rewriteAreas(toId));
+    this.vault!.folders.add(folder);
+    this.vault!.entries.set(nested, { properties: {}, body: '## TODO\n\n- [ ] Edge the beds\n' });
+    this.vault!.entries.set(`${folder}/plan.png`, { file: 'image' });
+    this.vaultBefore = this.vault!.snapshot();
+  });
+Then('the note {string} declares the Area {string} and nothing else', function (this: GtdWorld, path: string, title: string) {
+  assert.deepEqual(note(this, path), { properties: { id: this.area(title).id }, body: '' });
+});
+Then('GTD has the Area {string} at {string} and nothing waits', function (this: GtdWorld, title: string, path: string) {
+  const area = this.area(title);
+  assert.equal(area.folder, false);
+  assert.equal(this.areaCatalog!.pathOf(area.id), path);
+  assert.equal(this.areaCatalog!.listed().find(row => row.id === area.id)?.notePath, path);
+  assert.deepEqual([this.areaCatalog!.pendingCount(), this.areaCatalog!.failures(), this.catalog!.pendingCount()], [0, [], 0]);
+});
+Then('nothing but that note changed in the vault', function (this: GtdWorld) {
+  const [entries, folders] = JSON.parse(this.vault!.snapshot()) as [[string, unknown][], string[]];
+  const [before, beforeFolders] = JSON.parse(this.vaultBefore!) as [[string, unknown][], string[]];
+  const added = entries.filter(([path]) => !before.some(([was]) => was === path)).map(([path]) => path);
+  assert.equal(added.length, 1);
+  assert.deepEqual(entries.filter(([path]) => path !== added[0]), before);
+  assert.deepEqual(folders, beforeFolders);
+});
+Then('the vault is as it was', function (this: GtdWorld) {
+  assert.equal(this.vault!.snapshot(), this.vaultBefore);
+});
+Given('the note for {string} links to the folder {string}', function (this: GtdWorld, title: string, folder: string) {
+  const { id } = this.byTitle(title);
+  assert.equal(this.projects.assign({ requestId: randomUUID(), id, areaIds: [this.area(folder.split('/')[1]!).id] }).state, 'applied');
+  const path = this.pathOf(title)!;
+  const entry = note(this, path)!;
+  this.vault!.entries.set(path, { ...entry, properties: { ...entry.properties, area: folder } });
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('the note for {string} still links to the folder {string}', function (this: GtdWorld, title: string, folder: string) {
+  assert.equal(note(this, this.pathOf(title)!)?.properties.area, folder);
+  assert.deepEqual([this.catalog!.pendingCount(), this.catalog!.failure(this.byTitle(title).id) ?? null], [0, null]);
+});
+When('I create the Project {string} in the Area {string}', async function (this: GtdWorld, title: string, area: string) {
+  this.outcome = this.projects.create({ requestId: randomUUID(), title, areaIds: [this.area(area).id] });
+  assert.equal(this.outcome.state, 'applied');
+  await this.catchUp();
+});
+Given('someone adds a note {string} without an id', function (this: GtdWorld, path: string) {
+  this.vault!.entries.set(path, { properties: {}, body: '# Notes\n' });
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('someone adds a note {string} with the Area\'s id', function (this: GtdWorld, path: string) {
+  this.vault!.entries.set(path, { properties: { id: this.area('Garden').id }, body: '' });
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('someone adds a note {string} with another Area\'s id', function (this: GtdWorld, path: string) {
+  this.vault!.entries.set(path, { properties: { id: this.area('Work').id }, body: '' });
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('the Area {string} was once at {string}', function (this: GtdWorld, title: string, path: string) {
+  assert.equal(this.areaCatalog!.claim(path, this.area(title).id), true);
+});
+Then('GTD shows that Obsidian is not yet updated for the Area {string} because {word}', function (this: GtdWorld, title: string, reason: string) {
+  const listed = this.areaCatalog!.listed().find(area => area.title === title);
+  assert.equal(listed?.obsidian, 'not_updated');
+  assert.equal(listed?.obsidianReason?.code, reason);
+  assert.equal(this.area(title).folder, true);
+});
+Given('Obsidian saves the next note but cannot confirm it', function (this: GtdWorld) {
+  this.vault!.unconfirmedCreates = 1;
+});
+Then('one note was created', function (this: GtdWorld) {
+  assert.equal(this.vault!.created.length, 1);
+});
+When('GTD projects the Area {string} again', async function (this: GtdWorld, title: string) {
+  this.areaCatalog!.reproject(this.areaCatalog!.generation(this.area(title).id)!);
+  await this.project();
+});
+Given('someone deletes the folder {string} in Obsidian', function (this: GtdWorld, folder: string) {
+  this.vault!.folders.delete(folder);
+  for (const path of [...this.vault!.entries.keys()]) if (path.startsWith(folder + '/')) this.vault!.entries.delete(path);
+  this.vaultBefore = this.vault!.snapshot();
+});
+When('I file {string} in the nested note {string} without letting the projection run', function (this: GtdWorld, title: string, path: string) {
+  const outcome = this.areas.fileProject({ requestId: randomUUID(), projectId: this.byTitle(title).id, areaIds: [],
+    children: [{ parentId: this.area(path.split('/')[1]!).id, title: path.split('/').at(-1)!.replace(/\.md$/u, ''), path }] });
+  assert.equal(outcome.state, 'applied');
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('the Area {string} waits to be projected', function (this: GtdWorld, title: string) {
+  assert.ok(this.areaCatalog!.pending(32).some(row => row.area.id === this.area(title).id));
+});
+Then('nothing was written to the vault for the Area {string} and nothing waits', function (this: GtdWorld, title: string) {
+  assert.ok(!this.areaCatalog!.pending(32).some(row => row.area.id === this.area(title).id));
+  assert.deepEqual(this.areaCatalog!.failures(), []);
+  const others = (snapshot: string) => JSON.stringify((JSON.parse(snapshot) as [[string, Note][], string[]])[0]
+    .map(([path, entry]) => [path, path.startsWith('Projects/') ? { ...entry, properties: { ...entry.properties, area: undefined } } : entry]));
+  assert.equal(others(this.vault!.snapshot()), others(this.vaultBefore!));
+});

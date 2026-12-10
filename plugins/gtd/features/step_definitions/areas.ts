@@ -221,3 +221,66 @@ Then('no second thread is started', function (this: AreaWorld) {
   assert.equal(spawns(this).length, 1);
   assert.deepEqual(this.repeated, this.areaThread);
 });
+
+// An Area that is only a folder, in an installation: GTD gives it a landing note, then its TODO section.
+Given('an installation whose Area {string} is only a folder holding the note {string}, and Obsidian refuses new notes',
+  async function (this: AreaWorld, title: string, nested: string) {
+    const installation = this.installation = new Installation();
+    installation.folders.push(`Areas/${title}`);
+    installation.notes.set(nested, '## Notes\n\nCompost first.\n');
+    installation.project('Projects/Active/Plant the beds.md', '## TODO\n\n', { area: `"Areas/${title}/"` });
+    installation.refuseNotes = true;
+    await installation.imported();
+    this.before = JSON.stringify([[...installation.notes].sort(), [...installation.folders].sort()]);
+  });
+When('an agent adds the Actions {string}, {string} and {string} to the Area {string}',
+  async function (this: AreaWorld, first: string, second: string, third: string, title: string) {
+    const { id } = await areaId(this, title);
+    for (const text of [first, second, third]) {
+      const added = await this.installation!.tool('gtd_add_action', { source: 'vault', id, kind: 'area', text });
+      assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+    }
+  });
+When('Obsidian takes new notes again', function (this: AreaWorld) { this.installation!.refuseNotes = false; });
+Then('GTD\'s out-of-step view says of the Area {string}: {string}', async function (this: AreaWorld, title: string, words: string) {
+  const { id } = await areaId(this, title);
+  const view = await this.installation!.tool('gtd_read_in_step', {});
+  assert.deepEqual(view.holds.filter((hold: { id: string }) => hold.id === id).map((hold: { part: string; words: string }) => [hold.part, hold.words]),
+    [['note', words]]);
+});
+Then('the note {string} declares the Area {string} and lists {string}, {string} and {string} in that order',
+  async function (this: AreaWorld, path: string, title: string, first: string, second: string, third: string) {
+    const text = this.installation!.notes.get(path);
+    assert.ok(text, [...this.installation!.notes.keys()].join(', '));
+    assert.equal(text, `---\nid: ${(await areaId(this, title)).id}\n---\n\n## TODO\n\n- [ ] ${first}\n- [ ] ${second}\n- [ ] ${third}\n`);
+    assert.deepEqual(await listed(this, (await areaId(this, title)).id), [first, second, third]);
+  });
+Then('GTD lists the Area {string} at {string}, and its out-of-step view shows nothing held or waiting',
+  async function (this: AreaWorld, title: string, path: string) {
+    const area = await areaId(this, title) as { notePath: string; obsidian?: string };
+    assert.deepEqual([area.notePath, area.obsidian], [path, undefined]);
+    const view = await this.installation!.tool('gtd_read_in_step', {});
+    assert.deepEqual([view.holds, view.writing.count], [[], 0]);
+  });
+Then('only that note was added to the vault, and nothing else in it changed', function (this: AreaWorld) {
+  const installation = this.installation!;
+  const [notes, folders] = JSON.parse(this.before!) as [[string, string][], string[]];
+  const now = [...installation.notes].sort();
+  assert.deepEqual(now.filter(([path]) => !notes.some(([was]) => was === path)).length, 1);
+  assert.deepEqual(now.filter(([path]) => notes.some(([was]) => was === path)), notes);
+  assert.deepEqual([...installation.folders].sort(), folders);
+});
+Then('the Area {string} lists {string}, {string} and {string}', async function (this: AreaWorld, path: string, first: string, second: string, third: string) {
+  assert.deepEqual(await listed(this, path), [first, second, third]);
+});
+When('an agent saves the Standard {string} for the Area {string}', async function (this: AreaWorld, text: string, title: string) {
+  const ref = { source: 'vault', id: (await areaId(this, title)).id };
+  const read = await this.installation!.tool('gtd_read_area_standard', ref);
+  assert.equal(typeof read.hash, 'string', JSON.stringify(read));
+  const saved = await this.installation!.tool('gtd_save_area_standard', { ...ref, text, expectedHash: read.hash, operationId: randomUUID() });
+  assert.equal(saved.outcome, 'saved_in_gtd', JSON.stringify(saved));
+});
+Then('the note {string} has the Standard {string}', function (this: AreaWorld, path: string, text: string) {
+  const note = this.installation!.notes.get(path) ?? '';
+  assert.match(note, new RegExp(`## Standard\\n\\n${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`), note);
+});

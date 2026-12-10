@@ -64,6 +64,10 @@ export class FakeVault implements ProjectVault {
   /** `false` when the vault cannot be listed completely. */
   listed = true;
   writes = 0;
+  /** Each note created, by path. */
+  created: string[] = [];
+  /** Obsidian saves this many more new notes without confirming them, as when its reply is lost. */
+  unconfirmedCreates = 0;
 
   async note(path: string) {
     this.reachable();
@@ -104,6 +108,8 @@ export class FakeVault implements ProjectVault {
       try { return [key, JSON.parse(value)]; } catch { return [key, value]; }
     }));
     this.entries.set(path, { properties, body });
+    this.created.push(path);
+    if (this.unconfirmedCreates > 0 && this.unconfirmedCreates--) throw new ProjectionHold('uncertain');
   }
   async setProperties(path: string, expectedHash: string, set: Record<string, unknown>, remove: string[]) {
     this.reachable();

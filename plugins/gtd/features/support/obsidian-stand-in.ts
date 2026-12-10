@@ -27,6 +27,8 @@ export type StandInVault = {
   refuseFolderMove: boolean;
   /** Obsidian's section writer refuses every section save, as it does a section it cannot store exactly. */
   refuseSections: boolean;
+  /** Obsidian refuses to create any note. */
+  refuseNotes?: boolean;
   /** Runs before each note evidence read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
 };
@@ -90,7 +92,7 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
   }
   if (method === 'createNote') {
-    if (vault.notes.has(input.path)) return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
+    if (vault.notes.has(input.path) || vault.refuseNotes) return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
     vault.writes.push(method);
     vault.notes.set(input.path, input.text);
     return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };

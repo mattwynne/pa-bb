@@ -314,3 +314,76 @@ Feature: Obsidian shows what GTD decided
     And I mark "Paint the fence" Done
     Then its note and companion folder are in the Done folder
     And GTD shows that Obsidian is not yet updated for the conversations of "Paint the fence" because conversations_edited
+
+  Scenario: An Area that is only a folder gets its note, and nothing in the folder changes
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    When the projection runs
+    Then the note "Areas/Garden.md" declares the Area "Garden" and nothing else
+    And GTD has the Area "Garden" at "Areas/Garden.md" and nothing waits
+    And nothing but that note changed in the vault
+    And "Areas/Garden/Beds.md" still refers to the Area "Beds"
+    When the projection runs again
+    Then nothing in the vault changes
+
+  Scenario: A Project filed in an Area that is only a folder links to its note once it has one
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And the note for "Paint the fence" links to the folder "Areas/Garden/"
+    When the projection runs
+    Then the note for "Paint the fence" still links to the folder "Areas/Garden/"
+    When I create the Project "Fix the gate" in the Area "Garden"
+    Then the Active folder has a note "Fix the gate" linked to "Garden"
+
+  Scenario Outline: A note GTD would give an Area that is only a folder is never made over something else
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And <taken>
+    When the projection runs
+    Then the vault is as it was
+    And GTD shows that Obsidian is not yet updated for the Area "Garden" because destination_occupied
+
+    Examples:
+      | taken                                                       |
+      | someone adds a note "Areas/Garden.md" without an id         |
+      | someone adds a note "Areas/garden.md" with the Area's id    |
+      | someone adds a note "Areas/Garden.md" with another Area's id |
+      | the Area "Work" was once at "Areas/Garden.md"               |
+
+  Scenario: An Area that is only a folder gets its note once Obsidian is back
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And Obsidian is not connected
+    When the projection runs
+    Then the vault is as it was
+    When Obsidian is connected again
+    Then the note "Areas/Garden.md" declares the Area "Garden" and nothing else
+    And GTD has the Area "Garden" at "Areas/Garden.md" and nothing waits
+
+  Scenario: A note whose creation Obsidian could not confirm is found by its id and not made twice
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And Obsidian saves the next note but cannot confirm it
+    When the projection runs
+    And the projection runs
+    Then the note "Areas/Garden.md" declares the Area "Garden" and nothing else
+    And GTD has the Area "Garden" at "Areas/Garden.md" and nothing waits
+    And one note was created
+
+  Scenario: A note GTD made for an Area and the owner then deleted is not made again
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And the projection has brought the vault up to date
+    And someone deletes the note for the Area "Garden" in Obsidian
+    When GTD projects the Area "Garden" again
+    Then no note is created for it
+    And GTD shows that Obsidian is not yet updated for the Area "Garden" because its note is missing
+
+  Scenario: An Area that is only a folder whose folder has gone gets no note
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And someone deletes the folder "Areas/Garden" in Obsidian
+    When the projection runs
+    Then no note is created for it
+    And GTD shows that Obsidian is not yet updated for the Area "Garden" because note_missing
+
+  Scenario: A child Area recorded by filing is projected once and changes nothing
+    Given GTD has imported the Areas and "Home" has a companion folder
+    And the nested note "Areas/Home/Garden.md"
+    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md" without letting the projection run
+    Then the Area "Garden" waits to be projected
+    When the projection runs
+    Then nothing was written to the vault for the Area "Garden" and nothing waits
