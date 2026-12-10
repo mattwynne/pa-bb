@@ -28,6 +28,12 @@ export class ThreadHost {
   /** Archiving a thread already archived answers it again, as BB may. */
   repeatArchived = false;
   spawned: { title: string; pluginMetadata: Record<string, unknown>; prompt: string }[] = [];
+  /** What a hidden helper thread answers once it settles, as the Project naming helper reads it; none when undefined. */
+  helperOutput?: string;
+  /** Runs as each link write reaches BB, before BB stores it. */
+  onLink?: (threadId: string, change: { set?: Record<string, unknown>; remove?: string[] }) => Promise<void>;
+  /** Runs inside each spawn before the thread exists, to change something while GTD starts it. */
+  onSpawn?: () => Promise<void>;
   add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
   /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */
   tree(id: string): string[] {
@@ -58,6 +64,7 @@ export class ThreadHost {
           return t ? { ...metadata(t), ...(t.creationRequest && { creationRequest: t.creationRequest }) } : {};
         },
         async updatePluginMetadata({ threadId, set = {}, remove = [] }: { threadId: string; set?: Record<string, Ref>; remove?: string[] }) {
+          await host.onLink?.(threadId, { set, remove });
           if (host.failLink) throw new Error('PRIVATE_LINK_SENTINEL');
           const t = host.threads.get(threadId) ?? { id: threadId };
           for (const key of remove) delete (t as Record<string, unknown>)[key];
@@ -80,6 +87,7 @@ export class ThreadHost {
         },
         async spawn(input: { title: string; pluginMetadata: Record<string, unknown>; prompt: string }) {
           if (host.failSpawn) throw new Error('PRIVATE_SPAWN_SENTINEL');
+          await host.onSpawn?.();
           host.spawned.push({ title: input.title, pluginMetadata: input.pluginMetadata, prompt: input.prompt });
           const id = 'thread-' + randomUUID();
           host.add({ id, ...input.pluginMetadata as Partial<Thread> });
@@ -87,6 +95,9 @@ export class ThreadHost {
           return { id };
         },
         events: { list: async () => [] },
+        async wait() { return { matched: host.helperOutput !== undefined }; },
+        async output() { return { output: host.helperOutput ?? null }; },
+        async stop() { return { ok: true }; },
       },
     };
   }
@@ -100,6 +111,13 @@ export class Doors {
   async rpc(method: string, input: unknown, signal?: AbortSignal): Promise<any> {
     try { return await this.installation.host.harness.behavior.callRpc(method, input, signal ? { signal } : {}); }
     catch (error) { return { thrown: (error as Error).message }; }
+  }
+  /** An RPC method's answer to another BB plugin, by default Inbox Zero, or `{ thrown }` with the message it receives. */
+  async plugin(method: string, input: unknown, { pluginId = 'inbox-zero', signal }: { pluginId?: string; signal?: AbortSignal } = {}): Promise<any> {
+    try {
+      return await this.installation.host.harness.behavior.callRpc(method, input,
+        { experimental_caller: { kind: 'plugin', pluginId }, ...(signal && { signal }) });
+    } catch (error) { return { thrown: (error as Error).message }; }
   }
   /** A tool's answer: its JSON value, or its words when it answers text; `isError` when it refused. */
   async tool(name: string, input: unknown, threadId = 'thr_caller', signal?: AbortSignal): Promise<any> {
