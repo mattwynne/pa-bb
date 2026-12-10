@@ -21,6 +21,8 @@ export type CorrespondencePorts = {
   project(input: Reference): string | undefined;
   /** A conversation's mail status from its provider. */
   mail(url: string): Promise<MailStatus>;
+  /** Which part of the one-time import GTD waits for. */
+  waiting(): { stage: 'projects' | 'areas' | 'people' | 'profiles' | 'standards' | 'correspondence'; reason: string; categories: string[] };
   /** The ID GTD gives a saved URL. */
   conversationId(url: string): string;
   clock(): number;
@@ -77,6 +79,20 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
   const find = (input: Reference & { conversationId: string }) => {
     const current = view(input);
     return current && { current, row: current.conversations.find(row => ports.conversationId(row.url) === input.conversationId) };
+  };
+  /** The Project's conversations, or why there are none to read: GTD waits for its import, or has no such Project. */
+  const read = (input: Reference) => {
+    const current = view(input);
+    return current === null ? { state: 'waiting' as const, waiting: ports.waiting() }
+      : !current ? { state: 'unknown' as const } : { state: 'ready' as const, ...current };
+  };
+  /** A saved conversation's link and its provider, or why it cannot be opened. */
+  const open = (input: Reference & { conversationId: string }): { state: 'not_read' | 'not_listed' | 'unsupported' }
+    | { state: 'found'; row: Conversation; provider: 'gmail' | 'fastmail' } => {
+    const found = find(input), row = found?.row;
+    if (!row) return { state: found === null ? 'not_read' : 'not_listed' };
+    const provider = mailProvider(row.url);
+    return provider ? { state: 'found', row, provider } : { state: 'unsupported' };
   };
   const request = (input: Reference & { operationId: string }, url: string) =>
     ({ requestId: 'conversation:' + input.operationId, projectId: ports.project(input)!, url });
@@ -157,6 +173,6 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
   };
-  return { view, find, archive, change, refresh, add };
+  return { view, read, open, archive, change, refresh, add };
 }
 export type CorrespondenceOperations = ReturnType<typeof correspondenceOperations>;

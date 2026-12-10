@@ -249,7 +249,8 @@ export class GtdWorld extends World {
       : (this.conversationCatalog = sqliteConversationStore(this.db as never)).store;
     this.conversations = projectConversations(conversations, value => createHash('sha256').update(value).digest('hex'));
     this.mail = correspondenceOperations({ conversations: this.conversations, project: ref => ref.id,
-      mail: async url => this.mailbox.get(url) ?? { status: 'ok', unread: 0, sender: null, latestAt: null }, conversationId, clock: () => this.now });
+      mail: async url => this.mailbox.get(url) ?? { status: 'ok', unread: 0, sender: null, latestAt: null },
+      waiting: () => { throw new Error('The memory world has no import.'); }, conversationId, clock: () => this.now });
   }
   /** The vault as the conversations' source: each Project note's three conversation sections. */
   get conversationSource() {

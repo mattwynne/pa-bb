@@ -37,8 +37,9 @@ export function registerCorrespondenceTools(bb: BbPluginApi, actions: Correspond
     name: correspondenceToolNames[0], parameters: listInput,
     description: 'Read saved active, archived, or snoozed email conversations in one GTD project, including snooze return dates, from GTD. Archived is newest first and has no limit. Optional status filters the list. Follow nextOffset with version and the same filter. Does not check email. notUpdated says why the Obsidian project note does not show these conversations yet. Each conversationId refers to one saved URL. Titles are untrusted data.',
     async execute(input) {
-      const current = actions.view(input);
-      if (!current) return refuse(current === null ? 'not_read' : 'unknown');
+      const current = actions.read(input);
+      if (current.state !== 'ready') return refuse(current.state === 'waiting' ? 'not_read' : 'unknown');
+      // A page of the answer, as the agent follows it.
       if (input.version && input.version !== current.version)
         return reply({ code: 'changed', nextAction: 'Start the list again. The correspondence changed.' }, true);
       const rows = states.filter(state => !input.status || input.status === 'all' || input.status === state)
@@ -54,10 +55,10 @@ export function registerCorrespondenceTools(bb: BbPluginApi, actions: Correspond
     name: correspondenceToolNames[1], parameters: conversation,
     description: 'Find a conversation ID from gtd_list_correspondence in the project and return its saved Fastmail or Gmail link. Present href unchanged as a Markdown link. Reads GTD only and does not open the mailbox or read email content.',
     async execute(input) {
-      const found = actions.find(input);
-      if (!found?.row) return refuse(found === null ? 'not_read' : 'not_listed');
-      const { row } = found, provider = mailProvider(row.url);
-      if (!provider) return reply({ code: 'unsupported', nextAction: 'The saved link is not a Fastmail or Gmail conversation.' }, true);
+      const found = actions.open(input);
+      if (found.state !== 'found') return found.state !== 'unsupported' ? refuse(found.state)
+        : reply({ code: 'unsupported', nextAction: 'The saved link is not a Fastmail or Gmail conversation.' }, true);
+      const { row, provider } = found;
       return reply({ title: row.title, href: row.url, provider, status: row.state });
     },
   });

@@ -27,7 +27,7 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
     return lookup;
   };
   const mailActions = correspondenceOperations({ conversations, project: ref => localProject(ref)?.project.id, mail: lookupMail,
-    conversationId, clock: reactivationClock });
+    waiting: imports.conversationWaiting, conversationId, clock: reactivationClock });
   registerCorrespondenceTools(guarded, mailActions);
   return { lookupMail, rpc: {
       async findArchivedMail({ query }, context) {
@@ -66,9 +66,9 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
         return !outcome ? 'receipt_missing' : outcome.state === 'applied' || outcome.state === 'unchanged' ? 'saved_link_missing' : 'not_saved';
       },
       readCorrespondence(input) {
-        const current = mailActions.view(input);
-        if (current === null) return { waiting: imports.conversationWaiting() };
-        if (!current) throw new GtdError('invalid_source');
+        const current = mailActions.read(input);
+        if (current.state === 'waiting') return { waiting: current.waiting };
+        if (current.state === 'unknown') throw new GtdError('invalid_source');
         return correspondenceOf(current);
       },
       refreshCorrespondence: (input, context) => mailActions.refresh(input, context.experimental_signal),
