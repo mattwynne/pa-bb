@@ -1,6 +1,6 @@
 # 050 — GTD: remove what only an Obsidian-owned list could reach
 
-**Status** · Implemented and reviewed; go-live pending. Follows up [048](048-gtd-actions-and-plugin-requests-one-operation.md#follow-up-remove-what-only-an-obsidian-owned-list-can-reach).
+**Status** · Delivered and running on local-path BB (2026-12-10). Follows up [048](048-gtd-actions-and-plugin-requests-one-operation.md#follow-up-remove-what-only-an-obsidian-owned-list-can-reach).
 
 GTD owns every Action list. Plan 048 listed the code that only a list Obsidian owned could reach, and two RPC methods nothing calls. This slice proved each item dead, from the code and from counts of the owner's stored records, and removed it. It kept two items 048 had listed, because a front door still reaches them. Nothing a person or an agent can do behaves differently, except one answer: repeating an Action change that was saved through Obsidian now answers `saved_in_gtd`.
 
@@ -112,4 +112,27 @@ Its findings:
 
 ## Rendered review
 
+- **The action modes** (`browser-flow`, `project-actions`, `project-actions-list`, `area-actions`, `action-contexts`, `create-project`) passed 12 of 12 on the build before the slice and on the build after it, twice each. The screenshots that differ between builds differ the same way between two runs of one build: a toast still sliding in, or a breadcrumb not yet loaded.
+- **The unconfirmed state after a lost reply** is shown by `project-actions-list` ("Synthetic lost reply"): the "Save unconfirmed" alert, the Operation ID field and "Reload actions". It passes on the after build.
+- **The default run** (every mode) first failed on both builds, at the same step: the `normal` mode at 1280 px, waiting for the Areas page after the sidebar preference reloads the app. The app refused connections at that moment and the GTD sidebar entry was missing; the server log was empty. Retried once on each build (origin/main before the slice, and the final build), it passed on both, with the same 54 checked steps. No open fault is recorded.
+
 ## Go-live
+
+GTD was reloaded on 2026-12-10 at 15:25 UTC from the shared checkout, through BB's build and reload, with no import and no data change.
+
+Before the reload:
+- no Inbox Zero review was in progress, and the request queue held nothing pending or prepared;
+- GTD had been quiet for nearly two hours;
+- a consistent database backup was taken and checked, and the vault's Areas, Projects, People and Contexts folders were checksummed;
+- the way back (reverting the task's commits, then a build and reload) was recorded;
+- Inbox Zero's own tests and its iCloud sync rehearsal gave the same counts on origin/main and on the final build: typecheck clean, 6 scenarios, 152 tests passed with 6 skipped, and the rehearsal 9 passed, 0 failed, 3 skipped. In a pa-scratch job the rehearsal first failed on both builds: the job's long temporary directory made rclone's socket path longer than the iCloud plugin allows. It passed with a shorter temporary directory;
+- the final build ran over fresh copies of the database and vault folders through one full audit rotation, beside the base build. Neither changed a list, count, hold or vault file, and neither attempted a write;
+- every page section was captured.
+
+After the reload, by reads only:
+- every page section matched the capture;
+- every scheduled job ran with the same coverage, and none was overdue;
+- `gtd_read_in_step` was unchanged: in step, no holds, nothing waiting to be written;
+- a fresh agent session was offered the same 47 tools in the same order, with the two new description sentences;
+- no vault file changed, and GTD logged no warnings;
+- a fresh backup showed the 4 `applied` Action records from before present and unchanged. None was replayed.
