@@ -571,13 +571,17 @@ async function lookupDoors(t: TestContext) {
   return { d, mail, porch: byTitle(projects, 'Porch'), attic: byTitle(projects, 'Attic'), barnId: byTitle(projects, 'Barn'),
     home: byTitle(areas, 'Home'), work: byTitle(areas, 'Work') };
 }
+/** A test that holds a call ends with a failure, not a wait, if what it holds never comes. */
+const held = { timeout: 30_000 };
 /** Wait until the mail host has received `count` calls. */
 async function calls(mail: MailHost, count: number) {
   for (let turn = 0; turn < 200 && mail.calls.length < count; turn++) await setImmediate();
+  // A held call is released before a failure, so the test ends instead of waiting.
+  if (mail.calls.length !== count) mail.release();
   assert.equal(mail.calls.length, count);
 }
 
-test('one lookup serves both doors: one call per conversation in flight, and at most four in flight', async t => {
+test('one lookup serves both doors: one call per conversation in flight, and at most four in flight', held, async t => {
   const { d, mail, porch, attic, barnId, home } = await lookupDoors(t);
   // The Project's refresh and the Area's mail at once ask the provider once for the conversation they share.
   mail.hold();
@@ -616,7 +620,7 @@ test('one lookup serves both doors: one call per conversation in flight, and at 
   assert.equal(mail.calls.length, 5);
 });
 
-test('each provider call carries the output schema, a 20-second timeout and no caller signal; MsgVault calls carry the caller\'s', async t => {
+test('each provider call carries the output schema, a 20-second timeout and no caller signal; MsgVault calls carry the caller\'s', held, async t => {
   const { d, mail, porch } = await lookupDoors(t);
   const timeouts: number[] = [];
   const timeout = AbortSignal.timeout.bind(AbortSignal);
@@ -679,7 +683,7 @@ test('readAreaMailStatus answers each Project\'s mail state by Area and status',
   assert.deepEqual(mail.calls, []);
 });
 
-test('readAreaMailStatus shares a scan by its key, runs at most three, and checks the source again before answering', async t => {
+test('readAreaMailStatus shares a scan by its key, runs at most three, and checks the source again before answering', held, async t => {
   const { d, mail, porch, attic, barnId, home } = await lookupDoors(t);
   const timeouts: number[] = [];
   const timeout = AbortSignal.timeout.bind(AbortSignal);
@@ -712,7 +716,7 @@ test('readAreaMailStatus shares a scan by its key, runs at most three, and check
   assert.deepEqual(await answer(d, changed), quiet({ thrown: 'GTD source unavailable.' }));
 });
 
-test('after shutdown begins, each Mail door answers as it does today, and no mail lookup is made', async t => {
+test('after shutdown begins, each Mail door answers as it does today, and no mail lookup is made', held, async t => {
   const { d, mail, fence, home } = await mailDoors(t);
   const P = { source, id: fence };
   mail.archive = call => call.method === 'searchArchivedMail' ? { status: 'unconfigured' } : { status: 'ambiguous' };
@@ -720,9 +724,9 @@ test('after shutdown begins, each Mail door answers as it does today, and no mai
   mail.status.set(receipt, ok());
   // Hold one write open, as a thread start does, then begin shutdown.
   let release!: () => void, reached!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
+  const writing = new Promise<void>(resolve => { release = resolve; });
   const arrived = new Promise<void>(resolve => { reached = resolve; });
-  d.threads.onSpawn = async () => { reached(); await held; };
+  d.threads.onSpawn = async () => { reached(); await writing; };
   const holding = d.rpc('newThread', { source, id: fence, requestId: randomUUID() });
   await arrived;
   d.threads.onSpawn = undefined;
