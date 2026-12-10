@@ -37,6 +37,15 @@ Feature: A Project's saved conversations are GTD's
       Then the conversations of "Paint the fence" are "active: Invoice, Quote"
       And the journal records the conversation changes "archive, snooze, snooze, unsnooze, unsnooze"
 
+    Scenario: In the evening in Vancouver a return date is judged by Vancouver's day, not UTC's
+      Given it is 6:30 pm on 2026-12-09 in Vancouver, already 2026-12-10 in UTC
+      When I snooze "Invoice" in "Paint the fence" until 2026-12-09
+      Then the change is refused as date_due
+      When I snooze "Invoice" in "Paint the fence" until 2026-12-10
+      Then the conversations of "Paint the fence" are "active: Quote; snoozed: Invoice until 2026-12-10"
+      When I snooze "Invoice" in "Paint the fence" until 2026-12-11
+      Then the conversations of "Paint the fence" are "active: Quote; snoozed: Invoice until 2026-12-11"
+
     Scenario: A repeated change changes nothing and a reused request is refused
       When I archive "Quote" in "Paint the fence" twice with the same request
       Then the journal records the conversation changes "archive"
@@ -213,6 +222,16 @@ Feature: A Project's saved conversations are GTD's
       And Inbox Zero links "Receipt" to "Paint the fence"
       Then the panel, the agent and Inbox Zero show "active: Invoice, Receipt; archived: Quote" for "Paint the fence"
       And Inbox Zero's check of that link finds it linked
+
+    Scenario: In the evening in Vancouver the panel snoozes until tomorrow in Vancouver and changes the date
+      Given an installation at 6:30 pm on 2026-12-09 in Vancouver whose Project "Paint the fence" has the conversations "active: Quote, Invoice"
+      When the panel snoozes "Invoice" in "Paint the fence" until 2026-12-09
+      Then the panel is told the date is due
+      When the panel snoozes "Invoice" in "Paint the fence" until 2026-12-10
+      Then the panel is told it is snoozed
+      When the panel snoozes "Invoice" in "Paint the fence" until 2026-12-11
+      Then the panel is told it is snoozed
+      Then the panel, the agent and Inbox Zero show "active: Quote; snoozed: Invoice until 2026-12-11" for "Paint the fence"
 
     Scenario: Opening the Project page returns due snoozed conversations to Active as one change, with Obsidian offline
       Given an installation whose Project "Paint the fence" has the conversations "active: Quote; snoozed: Invoice until 2026-12-01"

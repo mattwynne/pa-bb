@@ -424,3 +424,33 @@ test('while the import waits, the panel says which part waits and why instead of
   expect(slot.queryByText(/could not load/)).toBeNull();
   slot.lifecycle.unmount();
 });
+
+test('in the evening in Vancouver the return date field starts at tomorrow in Vancouver, not the day after', async () => {
+  // 6:30 pm on 9 December in Vancouver is already 10 December in UTC.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.parse('2026-12-10T01:30:00Z'));
+  try {
+    const gmail = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzQ';
+    const links = { active: { links: [{ title: 'Quote', url: gmail + 'a' }] }, archived: { links: [] },
+      snoozed: { links: [{ title: 'Invoice', url: gmail + 'b', returnDate: '2026-12-12' }] } };
+    const ok = { status: 'ok', unread: 0, sender: null, latestAt: null };
+    const panel = app.navPanels.find(panel => panel.path === woodwork.panel)!;
+    const slot = renderSlot(panel, { subPath: woodwork.subPath ?? '' }, { rpc: {
+      inventoryRevision: async () => null,
+      browseInventory: async () => ({ projects: { source, projects: [project], complete: true, warnings: [] },
+        areas: { source, areas: [{ id: 'Areas/Learning.md', title: 'Learning' }], complete: true, warnings: [] } }),
+      readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
+      readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
+      readThreadLinks: async () => ({}),
+      readCorrespondence: async () => links,
+      refreshCorrespondence: async () => ({ correspondence: links, returned: [], snoozedMailIncomplete: false,
+        mail: [{ url: gmail + 'a', mail: ok }, { url: gmail + 'b', mail: ok }] }),
+    }, sidebarThreads: { status: 'ready', threads: [] } } as never);
+    fireEvent.click(await slot.findByRole('button', { name: 'Snooze Quote' }));
+    expect((slot.getByLabelText('Return date') as HTMLInputElement).min).toBe('2026-12-10');
+    fireEvent.click(slot.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(slot.getByRole('button', { name: 'Change return date for Invoice' }));
+    expect((slot.getByLabelText('Return date') as HTMLInputElement).min).toBe('2026-12-10');
+    slot.lifecycle.unmount();
+  } finally { vi.useRealTimers(); }
+});

@@ -135,6 +135,9 @@ Given('{string} has the snoozed conversations {string}', function (this: GtdWorl
 When('I refresh email for {string}', async function (this: ConversationWorld, title: string) {
   this.returned = (await this.mail.refresh(ref(this, title), AbortSignal.timeout(5000))).returned.map(row => row.title);
 });
+Given('it is 6:30 pm on 2026-12-09 in Vancouver, already 2026-12-10 in UTC', function (this: GtdWorld) {
+  this.now = Date.parse('2026-12-10T01:30:00Z');
+});
 When('it is noon on {word}', function (this: GtdWorld, date: string) { this.now = Date.parse(date + 'T19:00:00Z'); });
 Given('while the mailbox is asked about {string}, {string} is snoozed in {string} until {word}',
   function (this: ConversationWorld, asked: string, conversation: string, title: string, date: string) {
@@ -246,8 +249,8 @@ const noteText = (spec: string) => states.map(state => {
   const rows = parse(spec).filter(row => row.state === state);
   return rows.length ? `## ${correspondenceSections[state]}\n\n${renderSection('', rows, state === 'snoozed')}\n\n` : '';
 }).join('');
-async function installed(world: ConversationWorld, title: string, spec: string, area?: string) {
-  const installation = world.installation = new Installation();
+async function installed(world: ConversationWorld, title: string, spec: string, area?: string, clock?: () => number) {
+  const installation = world.installation = new Installation({ clock });
   installation.folders.push('People');
   installation.notes.set('People/Alex Example.md', '# Alex\n');
   if (area) installation.notes.set(`Areas/${area}.md`, '## TODO\n\n');
@@ -261,6 +264,17 @@ Given('an installation whose Project {string} has the conversations {string}', a
 });
 Given('an installation whose Project {string} in the Area {string} has the conversations {string}',
   async function (this: ConversationWorld, title: string, area: string, spec: string) { await installed(this, title, spec, area); });
+Given('an installation at 6:30 pm on 2026-12-09 in Vancouver whose Project {string} has the conversations {string}',
+  async function (this: ConversationWorld, title: string, spec: string) {
+    await installed(this, title, spec, undefined, () => Date.parse('2026-12-10T01:30:00Z'));
+  });
+When('the panel snoozes {string} in {string} until {word}', async function (this: ConversationWorld, conversation: string, title: string, date: string) {
+  const outcome = await this.installation!.host.harness.behavior.callRpc('changeCorrespondenceSnooze', { ...projectRef(title), url: url(conversation),
+    change: { kind: 'snooze', returnDate: date }, operationId: randomUUID() }) as { state: string; reason?: string };
+  this.refused = outcome.state === 'blocked' ? outcome.reason : outcome.state;
+});
+Then('the panel is told it is snoozed', function (this: ConversationWorld) { assert.equal(this.refused, 'snoozed'); });
+Then('the panel is told the date is due', function (this: ConversationWorld) { assert.equal(this.refused, 'date_due'); });
 When('an agent archives {string} in {string}', async function (this: ConversationWorld, conversation: string, title: string) {
   const outcome = await this.installation!.tool('gtd_archive_correspondence', { ...projectRef(title),
     conversationId: conversationId(url(conversation)), operationId: randomUUID() });
