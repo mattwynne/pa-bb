@@ -19,7 +19,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     // An Area link keeps the Area's ID; an earlier path still finds it.
     const area = target.kind === 'area' && ready.areas() ? localArea(target) : undefined;
     if (area) return { id: area.area.id, title: area.area.title, stableId: area.area.id };
-  });
+  }, gtd.linked);
   const links = threadLinkOperations({ threads, suggestions: () => suggestions, warn: line => guarded.log.warn(line), withWrite: writes.withWrite,
     metadata: (threadIds, signal) => readThreadMetadata(guarded.sdk, threadIds, signal), reference: value => reference.safeParse(value).data,
     projects: () => catalog.scope() ? ref => localProject(ref)?.project.id : undefined,

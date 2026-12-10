@@ -2,7 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import { actionThreadTitle } from './action-thread-title.ts';
 import type { askGtdHelper } from './project-emoji.ts';
-import { readThreadReferences } from './thread-references.ts';
+import type { LinkedThreads } from '../application/thread-links.ts';
 import { ActionChangedError } from '../domain/errors.ts';
 import { newThreadInput, reference, type threadTarget } from '../contract.ts';
 import { areaSnapshotSchema, snapshotSchema, type AreaBackendSelection, type BackendSelection } from './model.ts';
@@ -15,7 +15,8 @@ type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
 
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>,
   askActionThreadTitle?: typeof askGtdHelper,
-  catalogProject?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string; status?: 'active' | 'deferred' | 'someday' | 'done' } | undefined>) {
+  catalogProject?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string; status?: 'active' | 'deferred' | 'someday' | 'done' } | undefined>,
+  linked?: LinkedThreads<unknown>) {
   const db = bb.storage.database();
   db.exec('CREATE TABLE IF NOT EXISTS thread_requests (id TEXT PRIMARY KEY, reference TEXT NOT NULL, thread_id TEXT)');
   const resolve = async (ref: ProjectReference, signal: AbortSignal, activeOnly = false) => {
@@ -76,11 +77,13 @@ export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSele
         if (prior) {
           if (prior.reference !== encoded) throw new Error('The request belongs to a different reference.');
           if (prior.thread_id) return { threadId: prior.thread_id };
-          const scan = await readThreadReferences(bb.sdk, ref.source, signal);
+          if (!linked) throw new Error('Thread evidence is unavailable.');
+          const scan = await linked({ kind, source: ref.source, id: stableId ?? ref.id }, signal, true);
           if (scan.warnings.length) throw new Error('Thread evidence is incomplete.');
           const matches = [];
-          for (const candidate of scan.refs) {
-            if (candidate.kind !== kind || candidate.id !== ref.id && candidate.id !== stableId) continue;
+          for (const candidate of scan.threads) {
+            // GTD linked the thread it started by one of these two; it reads no other linked thread's metadata.
+            if (candidate.id !== ref.id && candidate.id !== stableId) continue;
             const metadata = await bb.sdk.threads.getPluginMetadata({threadId: candidate.threadId, signal});
             if (metadata.creationRequest === input.requestId) matches.push(candidate.threadId);
           }
