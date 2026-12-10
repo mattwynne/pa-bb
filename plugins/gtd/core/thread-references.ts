@@ -5,6 +5,8 @@ type Thread = { threadId: string; archived: boolean; id: string; kind: 'project'
 
 export async function readThreadReferences(sdk: BbPluginApi['sdk'], source: string, signal: AbortSignal, includeAreas = true) {
   const refs: Thread[] = [], warnings = new Set<string>(), seen = new Set<string>();
+  /** The unarchived threads as listed, for what archiving one would reach. */
+  const open: Awaited<ReturnType<typeof sdk.threads.list>> = [];
   for (const archived of [false,true]) {
     for (let offset = 0; ; ) {
       signal.throwIfAborted();
@@ -14,6 +16,7 @@ export async function readThreadReferences(sdk: BbPluginApi['sdk'], source: stri
       const ids = page.map(t => t.id);
       if (ids.some(id => seen.has(id))) { warnings.add('thread_listing_changed'); break; }
       for (const id of ids) seen.add(id);
+      if (!archived) open.push(...page);
       const data = await sdk.threads.experimental_listPluginMetadata({ threadIds: ids });
       const returned = new Set<string>();
       for (const t of data.threads) {
@@ -30,7 +33,7 @@ export async function readThreadReferences(sdk: BbPluginApi['sdk'], source: stri
       offset += page.length;
     }
   }
-  return { refs, warnings: [...warnings] };
+  return { refs, warnings: [...warnings], open };
 }
 
 /** Each thread's plugin metadata, for the threads that have any, read 200 threads at a time. */

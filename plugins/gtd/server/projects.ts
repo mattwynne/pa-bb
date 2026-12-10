@@ -22,7 +22,7 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     },
     blocked: imports.blockedUntilImport, waiting: () => imports.importWaiting().message, invalidate, newId: randomUUID,
     emoji: { leading: leadingEmoji, choose: async (title, signal) => parseProjectEmoji(await (dependencies?.chooseEmoji ?? chooseProjectEmoji)(title, signal)) },
-    archiveThreads: (source, ids, signal) => archiveConversations(guarded, source, ids, signal),
+    archiveThreads: (source, ids, signal, keep) => archiveConversations(guarded, source, ids, signal, keep),
     warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code) });
   const listAreas = async (input: z.infer<typeof areaListInput>, signal: AbortSignal, owner: string) => {
     try {
@@ -79,9 +79,15 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
       // Keep the tool's established answer: a saved deferral reports `deferred`.
       return 'project' in result ? { ...result, state: 'deferred', deferUntil: input.deferUntil, dateVerified: true } : result;
     }, changeRefusal('GTD project_defer not_confirmed'));
-  answerTool(guarded, { name: changeNames[2], parameters: changeInput, description: 'Apply one requested project change directly. Use its exact source and ID. Use name to rename, status active, someday or done, areaPaths for the complete list of Area IDs ([] clears), or gtd_defer_project to set a deferral date. Reuse any supplied requestId for the same save.' },
-    (input, context) => operations.change(input, input.name !== undefined ? { name: input.name } : input.status ? { status: input.status }
-      : { areaPaths: input.areaPaths ?? (input.areaPath ? [input.areaPath] : []) }, context.signal), changeRefusal('GTD project_change not_confirmed'));
+  answerTool(guarded, { name: changeNames[2], parameters: changeInput, description: 'Apply one requested project change directly. Use its exact source and ID. Use name to rename, status active, someday or done, areaPaths for the complete list of Area IDs ([] clears), or gtd_defer_project to set a deferral date. Reuse any supplied requestId for the same save. Status done also archives the Project\'s linked threads, except the calling thread and any thread running a turn.' },
+    async (input, context) => {
+      const result = await operations.change(input, input.name !== undefined ? { name: input.name } : input.status ? { status: input.status }
+        : { areaPaths: input.areaPaths ?? (input.areaPath ? [input.areaPath] : []) }, context.signal, { keep: context.threadId });
+      if (!('threads' in result) || !result.threads) return result;
+      const { threads, ...outcome } = result;
+      return threads === 'unconfirmed' ? { ...outcome, threadArchive: threads }
+        : { ...outcome, threadsArchived: threads.archived, threadsLeftRunning: threads.leftRunning, callerThreadLeftOpen: threads.callerLeftOpen };
+    }, changeRefusal('GTD project_change not_confirmed'));
   const renameAreaInput = reference.extend({
     id: reference.shape.id.describe('Exact Area ID from gtd_list_areas.'),
     newFilename: z.string().min(4).max(243).endsWith('.md').describe('New Markdown filename including .md, for the Area\'s new name.'),

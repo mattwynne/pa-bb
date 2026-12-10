@@ -54,13 +54,92 @@ test('the panel\'s Done archives every thread linked to the Project, and what BB
     archived: ['thr_archived', 'thr_by_id', 'thr_by_path', 'thr_child', 'thr_fork', 'thr_later'], asked: [] });
 });
 
-test('an agent\'s Done archives no thread', async t => {
-  const { d, fence } = await linked();
+// Deliberate change (slice 11): an agent's Done archives linked threads too, as the panel's does, but never the calling thread,
+// any thread whose archive would take the caller with it, or a thread whose archive would stop a running turn.
+const project = (id: string, status = 'done') => ({ id, title: 'Paint the fence', status, areaIds: [], deferUntil: null });
+const agentDone = (id: string, threads: object) => ({ state: 'applied', project: project(id), ...threads });
+const agent = (d: Awaited<ReturnType<typeof linked>>['d'], input: object, caller = 'thr_caller') => effects(d, d.tool('gtd_change_project', input, caller));
+
+test('an agent\'s Done archives the threads linked to the Project and counts what BB archives with them', async t => {
+  const { d, fence, gate } = await linked();
   t.after(() => d.dispose());
-  d.threads.add({ id: 'thr_by_id', project: fence });
-  const result = await effects(d, d.tool('gtd_change_project', { ...fence, status: 'done' }));
-  assert.deepEqual(result, { answer: { state: 'applied', project: { id: fence.id, title: 'Paint the fence', status: 'done', areaIds: [], deferUntil: null } },
-    logs: [], archived: [], asked: [] });
+  assert.deepEqual(await agent(d, { ...fence, status: 'done' }),
+    { answer: agentDone(fence.id, { threadsArchived: 0, threadsLeftRunning: 0, callerThreadLeftOpen: false }), logs: [], archived: [], asked: [] });
+  await d.tool('gtd_change_project', { ...fence, status: 'active' });
+  d.threads.add(
+    { id: 'thr_caller', status: 'active' },
+    { id: 'thr_by_id', project: fence },
+    { id: 'thr_by_path', project: { source, id: 'Projects/Paint the fence.md' } },
+    { id: 'thr_child', parentThreadId: 'thr_by_id', project: gate },
+    { id: 'thr_fork', sourceThreadId: 'thr_by_path', visibility: 'hidden' },
+    { id: 'thr_gate', project: gate },
+    { id: 'thr_other_source', project: { source: 'other', id: fence.id } },
+  );
+  d.threads.failArchive = true;
+  assert.deepEqual(await agent(d, { ...fence, status: 'done' }),
+    { answer: { state: 'applied', project: project(fence.id), threadArchive: 'unconfirmed' }, logs: [unconfirmed], archived: [], asked: ['thr_by_id'] });
+  d.threads.failArchive = false;
+  // Done again on a Project already Done archives what is left, as the panel's does.
+  assert.deepEqual(await agent(d, { ...fence, status: 'done' }), { answer: { state: 'unchanged', project: project(fence.id),
+    threadsArchived: 4, threadsLeftRunning: 0, callerThreadLeftOpen: false }, logs: [],
+    archived: ['thr_by_id', 'thr_by_path', 'thr_child', 'thr_fork'], asked: ['thr_by_id', 'thr_by_path'] });
+});
+
+test('an agent\'s Done leaves open the calling thread, what its archive would reach, and running turns', async t => {
+  const caller = { id: 'thr_caller', status: 'active' } as const;
+  const cases: [string, object[], [number, number, boolean], string[]][] = [
+    ['the caller is linked', [{ ...caller, project: true }], [0, 0, true], []],
+    ['the caller is a child of a linked thread', [{ id: 'thr_parent', project: true }, { ...caller, parentThreadId: 'thr_parent', project: 'gate' }], [0, 0, true], []],
+    ['the caller is a grandchild', [{ id: 'thr_top', project: true }, { id: 'thr_mid', parentThreadId: 'thr_top' }, { ...caller, parentThreadId: 'thr_mid' }], [0, 0, true], []],
+    ['a linked thread owns the caller\'s lifecycle', [{ id: 'thr_owner', project: true }, { ...caller, lifecycleOwnerThreadId: 'thr_owner' }], [0, 0, true], []],
+    ['the caller is a hidden fork', [{ id: 'thr_source', project: true }, { ...caller, sourceThreadId: 'thr_source', visibility: 'hidden' }], [0, 0, true], []],
+    // A visible fork is not archived with its source.
+    ['the caller is a visible fork', [{ id: 'thr_source', project: true }, { ...caller, sourceThreadId: 'thr_source' }], [1, 0, false], ['thr_source']],
+    // Left open for both reasons: reported once, as the caller's.
+    ['the caller\'s parent is running a turn', [{ id: 'thr_parent', status: 'active', project: true }, { ...caller, parentThreadId: 'thr_parent' }], [0, 0, true], []],
+    ['linked threads are running, queued, starting or stopping a turn, or have one under them', [caller,
+      { id: 'thr_running', status: 'active', project: true }, { id: 'thr_pending', status: 'pending', project: true },
+      { id: 'thr_starting', status: 'starting', project: true }, { id: 'thr_stopping', status: 'stopping', project: true },
+      { id: 'thr_idle', project: true }, { id: 'thr_busy', status: 'active', parentThreadId: 'thr_idle' },
+      { id: 'thr_done', project: true }, { id: 'thr_done_child', parentThreadId: 'thr_done' }, { id: 'thr_error', status: 'error', project: true }],
+    [3, 5, false], ['thr_done', 'thr_done_child', 'thr_error']],
+  ];
+  for (const [name, threads, [threadsArchived, threadsLeftRunning, callerThreadLeftOpen], archived] of cases) {
+    const { d, fence, gate } = await linked();
+    try {
+      d.threads.add(...threads.map(({ project: to, ...thread }: any) => to ? { ...thread, project: to === 'gate' ? gate : fence } : thread));
+      assert.deepEqual(await agent(d, { ...fence, status: 'done' }), { answer: agentDone(fence.id, { threadsArchived, threadsLeftRunning, callerThreadLeftOpen }),
+        logs: [], archived, asked: archived.filter(id => (threads as any[]).find(t => t.id === id)?.project) }, name);
+    } finally { await d.dispose(); }
+  }
+});
+
+test('an agent\'s change that does not make the Project Done archives nothing', async t => {
+  const { d, fence, gate } = await linked();
+  d.threads.add({ id: 'thr_by_id', project: fence }, { id: 'thr_gate', project: gate });
+  const nothing = async (input: object) => {
+    const { answer, ...rest } = await agent(d, { ...fence, ...input });
+    assert.deepEqual(rest, { logs: [], archived: [], asked: [] }, JSON.stringify(input));
+    return answer.state;
+  };
+  assert.equal(await nothing({ name: 'Paint the old fence' }), 'applied');
+  assert.equal(await nothing({ name: 'Paint the fence' }), 'applied');
+  assert.equal(await nothing({ areaPaths: ['Areas/Home.md'] }), 'applied');
+  assert.equal(await nothing({ areaPaths: [] }), 'applied');
+  assert.equal(await nothing({ status: 'someday' }), 'applied');
+  assert.equal(await nothing({ status: 'deferred' }), 'invalid');
+  assert.equal(await nothing({ id: 'project-nope', status: 'done' }), 'not_found');
+  const requestId = '0190c9a8-1b2c-7d3e-8f40-123456789abe';
+  assert.equal(await nothing({ status: 'active', requestId }), 'applied');
+  assert.equal(await nothing({ status: 'done', requestId }), 'conflict');
+  assert.equal(await nothing({ id: gate.id, name: 'Paint the fence' }), 'exists');
+  await d.dispose();
+  // Before the import, a Done is refused before anything is read or archived.
+  const before = await doors(i => { fence.id = i.project('Projects/Paint the fence.md'); }, {}, false);
+  t.after(() => before.dispose());
+  before.threads.add({ id: 'thr_by_id', project: fence });
+  const { answer, ...rest } = await agent(before, { ...fence, status: 'done' });
+  assert.deepEqual([answer.state, rest], ['blocked', { logs: [], archived: [], asked: [] }]);
 });
 
 test('no archive failure reaches the log or the answer in its own words', async t => {

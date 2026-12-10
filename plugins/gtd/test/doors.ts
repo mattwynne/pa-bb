@@ -7,7 +7,7 @@ export const source = 'vault';
 type Ref = { source: string; id: string };
 /** A BB thread as the synthetic host lists it, with GTD's links in its plugin metadata. */
 export type Thread = {
-  id: string; status?: 'active' | 'idle'; parentThreadId?: string; lifecycleOwnerThreadId?: string; sourceThreadId?: string;
+  id: string; status?: 'active' | 'idle' | 'error' | 'pending' | 'starting' | 'stopping'; parentThreadId?: string; lifecycleOwnerThreadId?: string; sourceThreadId?: string;
   visibility?: 'visible' | 'hidden'; archived?: boolean; project?: Ref | Record<string, unknown>; area?: Ref | Record<string, unknown>;
 };
 

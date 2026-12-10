@@ -75,13 +75,26 @@ export function areaTargets(settings: () => Promise<Config>, copies: Pick<Listin
 }
 
 /** Archive every unarchived BB thread linked to a Project under any of its IDs, its own or an earlier path. */
-export async function archiveConversations(bb: BbPluginApi, source: string, projectIds: string[], signal: AbortSignal) {
+/**
+ * Archive the unarchived threads linked to any of these Project IDs; BB archives each with everything under it. Given a `keep`
+ * thread, leave open each linked thread whose archive would reach it or a turn that is running, queued, starting or stopping.
+ */
+export async function archiveConversations(bb: BbPluginApi, source: string, projectIds: string[], signal: AbortSignal, keep?: string) {
   const ids = new Set(projectIds);
-  const { refs, warnings } = await readThreadReferences(bb.sdk, source, signal, false);
+  const { refs, warnings, open } = await readThreadReferences(bb.sdk, source, signal, false);
   if (warnings.length) throw new Error('Incomplete thread listing.');
+  const under = (id: string): typeof open => [open.find(t => t.id === id)!, ...open.filter(t => t.parentThreadId === id
+    || t.lifecycleOwnerThreadId === id || t.visibility === 'hidden' && t.sourceThreadId === id).flatMap(t => under(t.id))];
+  const left = new Map<string, 'caller' | 'running'>();
+  for (const ref of keep === undefined ? [] : refs) {
+    if (ref.archived || !ids.has(ref.id)) continue;
+    const reached = under(ref.threadId);
+    if (reached.some(t => t.id === keep)) left.set(ref.threadId, 'caller');
+    else if (reached.some(t => !['idle', 'error'].includes(t.status))) left.set(ref.threadId, 'running');
+  }
   let archived = 0;
   for (const ref of refs) {
-    if (ref.archived || !ids.has(ref.id)) continue;
+    if (ref.archived || !ids.has(ref.id) || left.has(ref.threadId)) continue;
     signal.throwIfAborted();
     const metadata = await bb.sdk.threads.getPluginMetadata({ threadId: ref.threadId });
     const linked = reference.safeParse(metadata.project).data;
@@ -93,9 +106,10 @@ export async function archiveConversations(bb: BbPluginApi, source: string, proj
       throw new Error('Thread archive unconfirmed.');
   }
   const result = await readThreadReferences(bb.sdk, source, signal, false);
-  if (result.warnings.length || result.refs.some(ref => ids.has(ref.id) && !ref.archived))
+  if (result.warnings.length || result.refs.some(ref => ids.has(ref.id) && !ref.archived && !left.has(ref.threadId)))
     throw new Error('Thread archive incomplete.');
-  return { archived, callerLeftOpen: false, leftRunning: 0 };
+  const reasons = [...left.values()];
+  return { archived, callerLeftOpen: reasons.includes('caller'), leftRunning: reasons.filter(r => r === 'running').length };
 }
 
 /** Which child Area a nested note in a known top-level Area becomes: one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */
