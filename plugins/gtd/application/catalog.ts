@@ -63,9 +63,9 @@ export function catalogOperations<Scope, Areas, Note extends Projected>(ports: C
         problems: found.filter(row => !information.includes(row)).map(({ title, reason }) => ({ title, reason })),
         information: information.map(({ title, reason }) => ({ title, reason })) };
     },
-    /** One number that changes whenever any subject the panel shows changes; null before the one-time import. */
     /** The ID of the Area a panel link names; none before GTD has imported the Areas. */
     areaReference: (ref: { source: string; id: string }) => ready.areas() ? ports.area(ref)?.area.id ?? null : null,
+    /** One number that changes whenever any subject the panel shows changes; null before the one-time import. */
     revision() {
       if (!catalog.scope()) return null;
       const [epoch, value] = catalog.revision().split(':');

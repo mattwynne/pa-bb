@@ -146,6 +146,7 @@ export function inventorySurface(guarded: BbPluginApi, gtd: Gtd) {
       id: kind,
       label,
       async search({ query }) {
+        // rankMentions offers nothing for a blank query too; answering here first skips reading the inventory.
         if (!query.trim()) return [];
         // Stay within BB's two-second mention search budget.
         const signal = AbortSignal.any([mentionLifetime.signal, AbortSignal.timeout(1750)]);
