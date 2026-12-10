@@ -34,7 +34,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
   /** What the projection writes a Project's note with. Before the Area import, a Project's Area references are still paths. */
   const projector = (scope: NonNullable<ReturnType<typeof catalog.scope>>, areas?: typeof areaCatalog) =>
     obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-      { hold: production.holdOwner, rebind: production.rebind, follow: production.follow }, catalog.aliasOwner, areas);
+      { hold: production.holdOwner, rebind: production.rebind, follow: production.follow, attach: production.attach }, catalog.aliasOwner, areas);
   // Obsidian catches up with committed Project state. A failure leaves the Project marked for the next pass.
   let projecting: Promise<void> | undefined;
   let projectAgain = false;

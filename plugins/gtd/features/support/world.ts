@@ -363,7 +363,7 @@ export class GtdWorld extends World {
   async project() {
     const vault = this.vault!;
     const areas = this.areaCatalog?.imported() ? this.areaCatalog : undefined;
-    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {}, follow: async () => {} }, this.catalog!.aliasOwner, areas);
+    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {}, follow: async () => {}, attach: async () => {} }, this.catalog!.aliasOwner, areas);
     // Roles are projected to each owner's current note.
     const people = this.peopleCatalog!;
     const roles = { projected: people.projected, failed: people.failed, pending: (limit: number) => people.pending(limit).map(item => {

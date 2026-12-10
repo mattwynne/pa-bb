@@ -93,7 +93,7 @@ Feature: Areas are saved in GTD
     Then GTD's out-of-step view says of the Area "Garden": "Obsidian did not create the Area note. GTD tries again shortly."
     When Obsidian takes new notes again
     And Obsidian catches up
-    Then the note "Areas/Garden.md" declares the Area "Garden" and lists "Dig the beds", "Sow the seeds" and "Water the rows" in that order
+    Then the note "Areas/Garden.md" declares the Area "Garden" and lists "Water the rows", "Sow the seeds" and "Dig the beds", in GTD's order
     And GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
     And only that note was added to the vault, and nothing else in it changed
 
@@ -105,7 +105,7 @@ Feature: Areas are saved in GTD
     And Obsidian catches up
     When someone changes the Action "Dig the beds" to "Dig the north beds" in the note "Areas/Garden.md"
     And GTD checks Obsidian for changes
-    Then the Area "Areas/Garden.md" lists "Dig the north beds", "Sow the seeds" and "Water the rows"
+    Then the Area "Areas/Garden.md" lists "Water the rows", "Sow the seeds" and "Dig the north beds"
     When an agent saves the Standard "Beds weeded weekly." for the Area "Garden"
     And Obsidian catches up
     Then the note "Areas/Garden.md" has the Standard "Beds weeded weekly."

@@ -83,14 +83,14 @@ Feature: An existing installation upgrades itself
     When GTD starts on the new version
     Then every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area's Actions
     And Projects are filed by Area ID
-    And the first projection changes nothing in the vault but each People note's ID
+    And the first projection makes only the landing note "Areas/Hobbies.md", with 0 Actions, and each People note's ID
 
   Scenario: An Area whose Actions GTD held keeps them
     Given an installation where GTD holds Actions for "Areas/Garden.md" and Obsidian now has "Garden" only as a folder
     When GTD starts on the new version
     Then the Area "Garden" lists the Actions GTD held
     And "Areas/Garden.md" refers to the Area "Garden"
-    And the first projection changes nothing in the vault but each People note's ID
+    And the first projection makes only the landing note "Areas/Garden.md", with 2 Actions, and each People note's ID
 
   Scenario: An old Area link opens the Area; an unknown one stays unavailable
     Given an installation that has already imported
@@ -122,7 +122,7 @@ Feature: An existing installation upgrades itself
     Given an installation with People notes and Relationships tables whose Projects and Areas are already imported
     When GTD starts on the new version
     Then every People note is a Person and every role is served from GTD
-    And the folder Area has no roles
+    And the Area that was only a folder has its note and no roles
     And the only change in the vault is one added ID property in each People note, including after another projection pass
     When GTD starts again
     Then no People import runs and the People and roles are the same

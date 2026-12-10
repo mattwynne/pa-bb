@@ -108,6 +108,19 @@ Then('every Project is served from GTD with its previous ID, status, deferral da
   const links = await this.installation.rpcCall('readThreadLinks', { threadIds: ['thread-1'] }) as Record<string, any>;
   assert.deepEqual(links['thread-1'].project, { source: 'vault', id: this.expected[0].id });
 });
+Then('the first projection makes only the landing note {string}, with {int} Actions, and each People note\'s ID',
+  async function (this: UpgradeWorld, path: string, actions: number) {
+    await areasProjected(this);
+    const status = await this.installation.projected();
+    assert.deepEqual([status.notUpdated, status.areas.notUpdated], [[], []]);
+    const people = [...this.installation.notes.keys()].filter(note => /^People\/[^/]+\.md$/.test(note)).sort();
+    // The note GTD made, then its TODO section when it has Actions; each People note's ID.
+    assert.deepEqual([[...this.installation.writes].sort(), this.installation.propertyWrites.sort()],
+      [['createNote', ...people.map(() => 'writeProperties'), ...actions ? ['writeNoteSection'] : []].sort(), people]);
+    const text = this.installation.notes.get(path)!;
+    assert.match(text, /^---\nid: area-[0-9a-f-]+\n---\n/);
+    assert.equal([...text.matchAll(/^- \[ \] /gm)].length, actions);
+  });
 Then('the first projection changes nothing in the vault but each People note\'s ID', async function (this: UpgradeWorld) {
   // The first scheduled pass projects the catalog and checks every Action list against its note.
   await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
@@ -347,6 +360,15 @@ Then('the catalog check lists {string} as information and nothing else', async f
 // Areas at the upgrade.
 type ListedArea = { id: string; title: string; notePath: string; parentId?: string };
 const areaIdPattern = /^area-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+/** Run the scheduled pass until no Area waits for the projection. */
+async function areasProjected(world: UpgradeWorld) {
+  for (let pass = 0; pass < 20; pass++) {
+    await world.installation.host.harness.behavior.runSchedule('production-action-delivery');
+    const status = await world.installation.projected();
+    if (status.areas.awaitingObsidian === 0) return;
+  }
+  throw new Error('Areas did not settle');
+}
 async function areasOf(world: UpgradeWorld) {
   return (await world.installation.rpcCall('listAreas', {}) as { areas: ListedArea[] }).areas;
 }
@@ -383,9 +405,11 @@ Given('an installation whose Areas are notes with and without an id, a folder, a
 Then('every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area\'s Actions',
   async function (this: UpgradeWorld) {
     assert.equal(this.status.areas.state, 'imported', JSON.stringify(this.status));
+    // The Area that is only a folder gets its landing note from the first projection.
+    await areasProjected(this);
     const areas = await areasOf(this);
     assert.deepEqual(areas.map(({ title, notePath }) => [title, notePath]).sort(), [
-      ['Garden', 'Areas/Home/Garden.md'], ['Hobbies', 'Areas/Hobbies/'], ['Home', 'Areas/Home.md'], ['Work', 'Areas/Work.md']]);
+      ['Garden', 'Areas/Home/Garden.md'], ['Hobbies', 'Areas/Hobbies.md'], ['Home', 'Areas/Home.md'], ['Work', 'Areas/Work.md']]);
     for (const area of areas) assert.match(area.id, areaIdPattern);
     const byTitle = new Map(areas.map(area => [area.title, area]));
     assert.match(this.installation.notes.get('Areas/Home.md')!, new RegExp(`id: ${byTitle.get('Home')!.id}`));
@@ -411,9 +435,10 @@ Given('an installation where GTD holds Actions for {string} and Obsidian now has
   });
 Then('the Area {string} lists the Actions GTD held', async function (this: UpgradeWorld, title: string) {
   assert.equal(this.status.areas.state, 'imported', JSON.stringify(this.status));
+  await areasProjected(this);
   const area = (await areasOf(this)).find(row => row.title === title)!;
   assert.equal(area.id, this.ids.get('held'));
-  assert.equal(area.notePath, `Areas/${title}/`);
+  assert.equal(area.notePath, `Areas/${title}.md`);
   assert.deepEqual((await areaActions(this, area.id)).sort(), ['Order seeds', 'Prune the roses']);
 });
 Then('{string} refers to the Area {string}', async function (this: UpgradeWorld, path: string, title: string) {

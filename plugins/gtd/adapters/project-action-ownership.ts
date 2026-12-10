@@ -652,6 +652,15 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       await rebind(generation, path, signal);
     });
   }
+  /**
+   * Bind an Action owner GTD alone holds to the note GTD has made for its Area at another path, and deliver its TODO
+   * section. Any other owner, including one whose own note has gone, is left as it is. Runs under the owner's hold.
+   */
+  async function attach(generation: string, path: string, signal: AbortSignal) {
+    const row = registry.generation(generation);
+    if (!row?.localOnly || row.path === path) return;
+    await rebind(generation, path, signal);
+  }
   /** Remove one open Project or Area Action for a conversion inside the caller's transaction. */
   function takeAction(generation: string, actionId: string, requestId: string, kind: OwnerKind = 'project') {
     const owner = { kind, id: generation };
@@ -928,7 +937,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   let observationOffset = 0;
   return { request: find, status, guardedSdk, undelivered,
-    importCatalog, importAreas, holdOwner, rebind, follow, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
+    importCatalog, importAreas, holdOwner, rebind, follow, attach, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);

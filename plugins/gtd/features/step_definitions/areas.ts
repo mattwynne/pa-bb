@@ -248,12 +248,16 @@ Then('GTD\'s out-of-step view says of the Area {string}: {string}', async functi
   assert.deepEqual(view.holds.filter((hold: { id: string }) => hold.id === id).map((hold: { part: string; words: string }) => [hold.part, hold.words]),
     [['note', words]]);
 });
-Then('the note {string} declares the Area {string} and lists {string}, {string} and {string} in that order',
+Then('the note {string} declares the Area {string} and lists {string}, {string} and {string}, in GTD\'s order',
   async function (this: AreaWorld, path: string, title: string, first: string, second: string, third: string) {
     const text = this.installation!.notes.get(path);
     assert.ok(text, [...this.installation!.notes.keys()].join(', '));
-    assert.equal(text, `---\nid: ${(await areaId(this, title)).id}\n---\n\n## TODO\n\n- [ ] ${first}\n- [ ] ${second}\n- [ ] ${third}\n`);
-    assert.deepEqual(await listed(this, (await areaId(this, title)).id), [first, second, third]);
+    const { id } = await areaId(this, title);
+    // The frontmatter GTD made, then only the TODO section the Action delivery wrote.
+    assert.ok(text.startsWith(`---\nid: ${id}\n---\n\n## TODO\n`), text);
+    assert.deepEqual([...text.matchAll(/^#+ (.*)$/gm)].map(match => match[1]), ['TODO']);
+    assert.deepEqual([...text.matchAll(/^- \[ \] (.*)$/gm)].map(match => match[1]), [first, second, third]);
+    assert.deepEqual(await listed(this, id), [first, second, third]);
   });
 Then('GTD lists the Area {string} at {string}, and its out-of-step view shows nothing held or waiting',
   async function (this: AreaWorld, title: string, path: string) {

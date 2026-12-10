@@ -67,11 +67,12 @@ Then('every People note is a Person and every role is served from GTD', async fu
   assert.deepEqual(people.map((person: { notePath: string }) => person.notePath).sort(),
     ['People/Alex Example.md', 'People/Jo Example.md', 'People/Sam Example.md']);
 });
-Then('the folder Area has no roles', async function (this: PeopleUpgradeWorld) {
+Then('the Area that was only a folder has its note and no roles', async function (this: PeopleUpgradeWorld) {
   const { areas } = await this.installation.tool('gtd_list_areas', {});
   const garden = areas.find((area: { title: string }) => area.title === 'Garden');
-  const result = await this.installation.host.harness.behavior.callAgentTool('gtd_list_relationships', { kind: 'area', source: 'vault', id: garden.id });
-  assert.ok(typeof result !== 'string' && result.isError);
+  assert.equal(garden.notePath, 'Areas/Garden.md');
+  const read = await this.installation.tool('gtd_list_relationships', { kind: 'area', source: 'vault', id: garden.id });
+  assert.deepEqual(read.relationships, []);
 });
 Then('the only change in the vault is one added ID property in each People note, including after another projection pass',
   async function (this: PeopleUpgradeWorld) {

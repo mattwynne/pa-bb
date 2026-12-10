@@ -25,7 +25,7 @@ const words: Record<string, string> = {
   destination_occupied: `Another note or folder in Obsidian already has the name GTD would give {note}. ${stays} that name is free.`,
   status_folder_missing: `The Projects folder in Obsidian has no folder for this status. ${stays} the folder is added.`,
   status_folder_ambiguous: `The Projects folder in Obsidian has more than one folder for this status. ${stays} only one remains.`,
-  area_unresolved: 'An Area this project is filed in has no note in Obsidian. GTD leaves the note\'s Areas as they are until that Area has a note or the project is filed elsewhere.',
+  area_unresolved: 'An Area this project is filed in has no note or folder in Obsidian. GTD leaves the note\'s Areas as they are until that Area has a note or the project is filed elsewhere.',
   conflict: 'Obsidian has an unresolved sync conflict on {note}. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian.',
   legacy_pending: 'A change from before GTD kept its own projects is still being saved. GTD tries again once it is saved.',
   scope: 'GTD\'s access to this part of the vault has changed. GTD leaves the note alone until access is granted again.',

@@ -10,6 +10,8 @@ import { doors, source, type Doors } from './doors.ts';
 
 function vault(i: Doors['installation']) {
   i.folders.push('Areas/Work', 'Areas/Garden');
+  // The folder Area stays only a folder: Obsidian refuses the landing note GTD would make for it.
+  i.refuseNotes = true;
   i.notes.set('Areas/Home.md', '## Standard\n\nKeep it tidy.\n\n## TODO\n\n- [ ] Sweep\n');
   i.notes.set('Areas/Work.md', '## TODO\n\n');
   i.notes.set('Areas/Work/Child.md', '# Child\n');

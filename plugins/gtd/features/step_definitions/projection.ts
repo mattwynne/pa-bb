@@ -246,6 +246,7 @@ Then('nothing but that note changed in the vault', function (this: GtdWorld) {
   assert.equal(added.length, 1);
   assert.deepEqual(entries.filter(([path]) => path !== added[0]), before);
   assert.deepEqual(folders, beforeFolders);
+  this.vaultBefore = this.vault!.snapshot();
 });
 Then('the vault is as it was', function (this: GtdWorld) {
   assert.equal(this.vault!.snapshot(), this.vaultBefore);

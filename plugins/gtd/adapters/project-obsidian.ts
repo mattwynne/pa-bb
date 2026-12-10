@@ -40,6 +40,8 @@ export interface ProjectOwners {
   rebind(generation: string, path: string, signal: AbortSignal): Promise<void>;
   /** Re-point a child Area's owner after its parent's folder moved. */
   follow(generation: string, path: string, signal: AbortSignal): Promise<void>;
+  /** Bind an owner GTD alone holds to the note GTD made for its Area, then deliver its TODO section. Otherwise nothing. */
+  attach(generation: string, path: string, signal: AbortSignal): Promise<void>;
 }
 export type Layout = { root: string; projectsFolder: string; areasFolder: string };
 export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
@@ -106,7 +108,7 @@ const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.l
  * `areaPath` gives the note path a Project's Area reference is written as.
  */
 export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: ProjectOwners,
-  aliasOwner: (path: string) => string | undefined, areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner' | 'claim'>) {
+  aliasOwner: (path: string) => string | undefined, areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner' | 'claim' | 'landed'>) {
   const projectRoot = posix.join(layout.root, layout.projectsFolder);
   const areaRoot = posix.join(layout.root, layout.areasFolder);
   return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
@@ -237,14 +239,17 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     return out;
   }
 
-  /** Move each renamed Area's note and companion folder. GTD never creates an Area note. */
+  /**
+   * Move each renamed Area's note and companion folder. A top-level Area that is only a folder gets its landing note,
+   * once; GTD never makes any other Area note.
+   */
   async function projectAreas(items: AreaProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
     const results: ProjectionResult[] = [];
     for (const item of items) {
       if (signal.aborted) break;
       try {
         results.push({ id: item.area.id, ...item.area.parentId ? await followParent(item, signal)
-          : await owners.hold(item.generation, () => projectArea(item, signal)) });
+          : await owners.hold(item.generation, () => item.area.folder ? land(item, signal) : projectArea(item, signal)) });
       } catch (error) {
         results.push({ id: item.area.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
       }
@@ -257,9 +262,29 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     await owners.follow(generation, path, signal);
     return { path, changed: 0 };
   }
+  /**
+   * Make the landing note of a top-level Area that is only a folder, beside the folder and named as it is. The note
+   * declares the Area's id; its Actions reach its TODO section through the Action owner. Nothing is made over another note
+   * or folder, or a path another Area has held. A note with this Area's id already there, from a create Obsidian could
+   * not confirm, is taken as made.
+   */
+  async function land({ area, generation, path: lastPath }: AreaProjectionItem, signal: AbortSignal) {
+    const folder = lastPath.replace(/\/$/, ''), destination = folder + '.md';
+    const scan = await vault.inventory([areaRoot], signal);
+    // An Area whose folder has gone has nothing to land beside.
+    if (posix.dirname(folder) !== areaRoot || !scan.folders.includes(folder)) throw new ProjectionHold('note_missing');
+    const made = scan.notes.find(note => note.path === destination && note.properties.id === area.id);
+    const taken = [...scan.folders, ...scan.notes.map(note => note.path)].some(path => pathKey(path) === pathKey(destination));
+    // Another note declaring this Area's id would make two.
+    const declared = scan.notes.some(note => note.properties.id === area.id && note.path !== destination);
+    if (!made && (taken || declared || (areas?.aliasOwner(destination) ?? area.id) !== area.id || areas && !areas.claim(destination, area.id)))
+      throw new ProjectionHold('destination_occupied');
+    if (!made) await vault.create(destination, `---\nid: ${area.id}\n---\n`, signal);
+    areas?.landed(area.id, destination);
+    await owners.attach(generation, destination, signal);
+    return { path: destination, changed: made ? 0 : 1 };
+  }
   async function projectArea({ area, generation, path: lastPath }: AreaProjectionItem, signal: AbortSignal) {
-    // Only an Area with its own note directly in the Areas folder can be renamed.
-    if (area.folder) return { path: lastPath, changed: 0 };
     const scan = await vault.inventory([areaRoot], signal);
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const keys = new Set([...scan.folders, ...scan.notes.map(note => note.path)].map(pathKey));
@@ -292,6 +317,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       changed++;
     }
     if (changed) await owners.rebind(generation, destination, signal);
+    // A landing note whose Actions were not yet delivered when GTD made it gets them now.
+    else await owners.attach(generation, destination, signal);
     return { path: destination, changed };
   }
 

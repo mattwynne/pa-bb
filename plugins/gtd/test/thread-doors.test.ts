@@ -199,7 +199,9 @@ test('a new linked thread is started once per request through either door', asyn
 
 test('gtd_create_area_thread starts the thread newAreaThread starts, and refuses what it refuses', async t => {
   let fence = '';
-  const setup = (i: Doors['installation']) => { i.notes.set('Areas/Home.md', '## TODO\n\n'); i.folders.push('Areas/Practice'); fence = i.project('Projects/Paint the fence.md'); };
+  // The folder Area stays only a folder: Obsidian refuses the landing note GTD would make for it.
+  const setup = (i: Doors['installation']) => { i.notes.set('Areas/Home.md', '## TODO\n\n'); i.folders.push('Areas/Practice'); i.refuseNotes = true;
+    fence = i.project('Projects/Paint the fence.md'); };
   const d = await doors(setup);
   t.after(() => d.dispose());
   const areas = (await d.tool('gtd_list_areas', {})).areas as { id: string; title: string; notePath: string }[];

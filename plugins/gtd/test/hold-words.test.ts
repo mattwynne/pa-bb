@@ -48,3 +48,8 @@ test('every TODO hold says that GTD tries again, what the owner does, or that th
     assert.match(holdWords(owner, 'todo', 'gtd_fault'), /GTD's to fix\. GTD shows its own actions and leaves the note alone\.$/);
   }
 });
+test('a Project filed in an Area that Obsidian has neither as a note nor as a folder says so, and what clears it', () => {
+  assert.equal(holdWords('project', 'note', 'area_unresolved'), 'An Area this project is filed in has no note or folder in Obsidian. ' +
+    'GTD leaves the note\'s Areas as they are until that Area has a note or the project is filed elsewhere.');
+  assert.equal(holdWords('area', 'note', 'create_refused'), 'Obsidian did not create the Area note. GTD tries again shortly.');
+});

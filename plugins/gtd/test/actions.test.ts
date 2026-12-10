@@ -16,6 +16,8 @@ test('the Actions view reads active projects and Areas and preserves context suf
   const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
   installation.folders.push('Areas/Folder', 'Contexts', 'Contexts/Nested');
+  // The folder Area stays only a folder: Obsidian refuses the landing note GTD would make for it.
+  installation.refuseNotes = true;
   for (const [name, color] of [['Anna'], ['Deep Work', '#7C3AED'], ['Errands', 'red'], ['Nested/Other']])
     installation.notes.set(`Contexts/${name}.md`, color ? `---\ncolor: "${color}"\n---\n` : '');
   installation.notes.set(area, '## TODO\n\n- [/] Replace the filter\n');

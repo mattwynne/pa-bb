@@ -35,6 +35,8 @@ export function sqliteAreaStore(db: Db) {
     ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_area_standards_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
   `);
+  // A top-level Area that is only a folder waits for the projection until GTD has made its landing note.
+  db.prepare('UPDATE gtd_areas SET pending = 1 WHERE folder = 1 AND parent_id IS NULL AND pending = 0').run();
   type StandardRow = { area_id: string; text: string; revision: number; baseline: string; version: string | null; pending: number; failure: string | null };
   const standardOf = (row: StandardRow): AreaStandard => ({ text: row.text, revision: row.revision, baseline: row.baseline,
     version: row.version, pending: row.pending === 1, failure: row.failure });
@@ -70,8 +72,8 @@ export function sqliteAreaStore(db: Db) {
     get(id) { const row = record(id); return row && state(row); },
     byPath(path) { const row = record(ownerOf(path) ?? ''); return row && state(row); },
     add(area, path) {
-      // A child Area's Action owner is created with it; its generation is the Area's own.
-      insert(area, area.id, path, 0);
+      // A child Area's Action owner is created with it; its generation is the Area's own. The projection checks its note.
+      insert(area, area.id, path, 1);
       if (!alias(path, area.id)) throw new Error('Area path in use');
     },
     save(area) {
@@ -116,6 +118,16 @@ export function sqliteAreaStore(db: Db) {
     aliasOwner: ownerOf,
     /** Reserve a path for an Area before its note moves there. False if another Area has it. */
     claim: alias,
+    /**
+     * Record the landing note GTD made for an Area that was only a folder. From then on it is an Area with a note: GTD
+     * never makes its note again, and a note that goes missing waits as any other does.
+     */
+    landed(id: string, path: string) {
+      db.transaction(() => {
+        db.prepare('UPDATE gtd_areas SET path = ?, folder = 0 WHERE id = ? AND folder = 1').run(path, id);
+        alias(path, id);
+      }).immediate();
+    },
     /** One transaction, all or nothing: every Area, its aliases, and Project Area references rewritten from paths to IDs. */
     importAreas: (prepare: () => ImportedArea[], projectAreas: (toId: (path: string) => string | undefined) => void) =>
       db.transaction(() => {
@@ -123,7 +135,7 @@ export function sqliteAreaStore(db: Db) {
         let aliased = 0, skipped = 0;
         const areas = prepare();
         for (const { area, generation, path } of areas) {
-          insert(area, generation, path, 0);
+          insert(area, generation, path, Number(area.folder && area.parentId === null));
           if (!alias(path, area.id)) throw new Error('Duplicate Area path');
         }
         // An earlier path refers to its Area unless a current one or another alias already claims it.
